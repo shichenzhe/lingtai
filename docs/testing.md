@@ -693,7 +693,7 @@ scripts/ui-verify.sh --build --keep      # rebuild first; keep the work dir (scr
 
 On the colima dev profile:
 
-- **PG17 all-in-one instance** `lingtai-pg17-all` @127.0.0.1:15436 (age 1.7.0-rc0 + pg_search 0.27.0 + vector 0.8.7; compose definition in `environments/pg17-all/`) carries the two-way PG test matrix via database isolation:
+- **PG17 all-in-one instance** `lingtai-pg17-all` @127.0.0.1:15436 (age 1.7.0-rc0 + pg_search 0.27.0 + vector 0.8.7 — the AGE extension ships in the image but no test has used it since 2026-12-14; compose definition in `environments/pg17-all/`) carries the two-way PG test matrix via database isolation:
   - `lingtai_test` — pg_search main path
   - `lingtai_tantivy` — escape-hatch fixture
 - Instance-level bootstrap (`lingtai_ro` CONNECT-only role / `lingtai_noext` / `lingtai_test_restore` databases) must be redone after a container rebuild.

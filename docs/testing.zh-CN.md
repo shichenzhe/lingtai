@@ -682,7 +682,7 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 - **证据欠账——置信度判定提示词**：写入面判定器（`[governance] judge_confidence`）目前只有接线测试覆盖（判定器在场 / 缺席 / 失败 → 缺省分与不自动批准）。**提示词与给分语义未经真模型验证**——依赖自动批准之前，须在目标模型上跑多采样矩阵并回填于此（CLAUDE.md 的行为门）。
 - **开跑前先做脚本语法门**（`scripts/ui-verify/syntax-check.cjs`）：`static/js` 与套件脚本逐个 `node --check`，有语法错误直接退出码 2 并点名文件与出错行，不进构建。带 `import` 的 `.js` 是复制成 `.mjs` 再查的——`node --check` 对这类文件不报错（恒回 0），直接查等于没查。
 - **何时跑**：动过 `static/` 下任何文件、`ui.rs` / `auth.rs` 的 `/app`、`/static`、`/login` 路由，或 OAuth 授权流之后。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
-- **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插实体图数据）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
+- **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插实体图谱数据）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
 
 ## 5. 测试容器矩阵与环境陷阱
 
@@ -690,7 +690,7 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 
 colima dev profile 上：
 
-- **PG17 三合一实例** `lingtai-pg17-all` @127.0.0.1:15436（age 1.7.0-rc0 + pg_search 0.27.0 + vector 0.8.7；compose 定义 `environments/pg17-all/`）以 database 隔离承载两路 PG 测试矩阵：
+- **PG17 三合一实例** `lingtai-pg17-all` @127.0.0.1:15436（age 1.7.0-rc0 + pg_search 0.27.0 + vector 0.8.7——AGE 扩展随镜像在场，2026-12-14 起已没有用例使用；compose 定义 `environments/pg17-all/`）以 database 隔离承载两路 PG 测试矩阵：
   - `lingtai_test`——pg_search 主路径
   - `lingtai_tantivy`——逃生舱夹具
 - 实例级引导（`lingtai_ro` 仅 CONNECT 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做。

@@ -703,7 +703,7 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 - v4/v5 vector tables (`memory_vectors` + HNSW on PG, `mem_vec` on SQLite): a probe-missing table is rebuilt **empty** — vectors are a rebuildable cache, `lingtai embed` refills them.
 - v6 scope_acl / v7 gen_cache / v12 project_team: a probe-missing table is rebuilt empty by one idempotent statement — ACL rows and project→team mappings are not recovered (re-grant / re-map); gen_cache recomputes on the next request.
 - v8 users: only an **empty table** is rebuilt — account rows are not recovered; the super-admin recreates accounts via `POST /api/users` / UI `/app/users`.
-- v11 memory_edges (+ `idx_edges_dst`): table and index replay together; an emptied edge table is rebuilt empty (the link pass is retired — nothing writes new rows).
+- v11 memory_edges (+ `idx_edges_dst`): table and index replay together; a **dropped** edge table is recreated empty — stock rows are not recovered, and nothing writes new ones (the link pass is retired).
 - v13 handoffs (+ its dual indexes): table and indexes replay together; handoff notes are not recovered — lost active notes void the release, and recipients request a new note.
 - v14 entities / entity_relations: existing entities and relations are not recovered — they re-accumulate only from newly extracted memories (the entity watermark is already past, the v18 alias case below).
 - v15 team_members/scope_meta: membership/tier rows are not recovered — re-grant / fall back to the default internal (a lost tier row falling back to internal is a drift toward openness, an acceptable self-heal semantic).
@@ -1555,6 +1555,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 - **Domain fine-tuning** of the embedding model on LingTai's own corpus (the finetune-data pipeline feeds it; recipe in recipes/finetune-bge-m3.md).
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).
 - Typed `kind` memory edges — moot: the memory-edge graph was retired on 2026-12-14 (`memory_edges` is kept unwritten; dropping the table is a recorded debt). (A former candidate here has landed and moved into the body: the entity REST management face for alias add/remove and mis-merge correction, in the entity-graph boundary above.)
+- **Graph-database backing for the entity graph** — deferred until `entity_neighborhood` P95 becomes a bottleneck on real data (the entity graph stays on the relational tables, §2.4).
 - Per-tool identity at the MCP session layer; stats UI drill-down; `generate --all-scopes`.
 - Business-time validity: the `valid_at` interval and the `invalid_at` edge (the single-sided business time `occurred_at` has landed — §3.5).
 - Shelved / cut long-term lines (recorded so they are not re-proposed as new): the transactive-memory / KM face (a "who knows what" meta-memory portrait) — shelved until the IM-push attention face exists (a sedimentation face without an attention face is a ghost town); IRT-weighted evaluation — waits on a large item bank (a data precondition); a QPP retriever-quality predictor — cut (no production deployment record; the half that was kept, the low-confidence hint, has shipped in §6.1).

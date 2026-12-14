@@ -349,7 +349,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.backfill_secs` | 300 | 嵌入回填调度间隔秒（钳 ≥60）：周期驱动 `Lingtai::backfill_embeddings` 收敛缺向量行（dims 漂移 / embed 服务宕机窗口落下的缺行——此前只有手动触发点，`lingtai embed`）。记忆与会话段两面都收敛（采集时没有 embedder 的段在这里补上向量）。只补缺行，已有向量不重算：换嵌入模型后须手动 `lingtai embed --force`（中断后可用 `--cursor` 续跑）。embedder 未配置时空转 no-op；无缺行零嵌入调用；0 = 关闭 |
 | `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点且不超过 `f32::MAX`——≤0/NaN/inf/超过 `f32::MAX` 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
 | ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **已移除**：MMR 选择段与 transcript 通道会话级两级重排经真实语料消融判负移除（C1 四臂全负、multi-hop 单调恶化；session 重排 −0.38pp——业界 7 家成熟记忆产品零采纳）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。读数存档：testing.zh-CN.md §2.1（M91 与 C1 块） |
-| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图——受 `dream.entity_graph.enabled` 门控（缺省关，§6），且只在精确 `personal:` scope 上锚定 |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。本行当年保留未动的记忆边层已于 2026-12-14 退役（§16）；`graph_hits` 上下文块（实体图谱）仍在排序外消费图——受 `dream.entity_graph.enabled` 门控（缺省关，§6），且只在精确 `personal:` scope 上锚定 |
 
 ## 14. MCP 面（[mcp]）
 
@@ -428,7 +428,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 **已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）；`dream.decay_soft_days` / `dream.decay_hard_days` / `dream.decay_type_days` / `dream.quality_sample`（随 dream decay / quality pass 一并退役）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键同样：残留行使 TOML 解析失败并指名该键。四个退役的 `dream.*` 键同样。客户端侧（§15）：`client.memory_dir` / `client.watch_scope`——随 `lingtai watch` 一并移除，残留行使 TOML 解析失败并指名该键，`config set` 也不再接受。
 
-自 2026-12-13（批 B）起随检索反馈线退役的三键——**自该日起存量配置残留即启动失败**：TOML 解析被拒并报 ``unknown field `<键名>` ``。升级前先删掉这些行：
+自 2026-12-13（奥卡姆批 B）起随检索反馈线退役的三键——**自该日起存量配置残留即启动失败**：TOML 解析被拒并报 ``unknown field `<键名>` ``。升级前先删掉这些行：
 
 - `[dream.feedback]`——整段（`rejected_floor` / `actors_floor` / `window_days`），随 dream 反馈隔离级退役；报错指名 `feedback`。
 - `search.exposure_log`——随检索曝光日志退役（§13）；报错指名 `exposure_log`。
@@ -438,9 +438,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 自 2026-12-14（奥卡姆批 C）起随记忆边图谱退役的三处配置——**存量配置残留即启动失败**：TOML 解析被拒并报 ``unknown field `<键名>` ``。升级前先删掉这些行：
 
-- `storage.postgres.graph_backend`——随图引擎这条轴一并退役；报错指名 `graph_backend`。**两份样例配置都带着 `graph_backend = "relational"`**——照任一份样例配出来的部署升级时都会撞上。
+- `storage.postgres.graph_backend`——随图引擎这条轴一并退役；报错指名 `graph_backend`。**两份样例配置都带着这一行**——照任一份样例配出来的部署升级时都会撞上（与 `storage.backend` 取值无关，一样被拒）。
 - `[storage.graph]`——整段（含 `neo4j` 子表）；报错指名 `graph`。
-- `[dream.link]`——整段（`top_n` / `sim_floor`），随 dream link pass 退役；报错指名 `link`。
+- `[dream.link]`——整段（`top_n` / `sim_floor`），随 dream link pass 退役；报错指名 `link`。**两份样例配置同样带着整段生效行**——同一趟删掉（解析在第一个未知字段处就停）。
 
 由 `crates/lingtai-server/src/config/tests.rs` 的 `retired_memory_graph_keys_are_rejected` 锁定。
 

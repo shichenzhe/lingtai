@@ -61,7 +61,7 @@
 ### 3.4 配置、装配与依赖
 
 - 删 `LinkCfg`（`[dream.link]`）、`GraphCfg` 与 `Neo4jCfg`（`[storage.graph]` 段）、`StorageCfg.graph`、`PostgresCfg.graph_backend` 五处结构体或字段；`crates/lingtai-server/src/storage.rs` 的 `open_lingtai` 里六个分支（SQLite 的 relational / age 拒绝 / neo4j，PG 的 relational / age / neo4j）收成一个不分形态的打开路径，「sqlite + age 拒绝」的校验随删。
-- **升级锐边——存量配置残留即启动失败**：`graph_backend = "relational"` 在**两份样例配置**（`config.example.toml` 与 `config.server.example.toml`）的 `[storage.postgres]` 段里都有；配置整体严格解析，与 `backend` 取值无关——照旧样例配出来的部署升级时都会因 `unknown field \`graph_backend\`` 起不来，须先删这一行。这与批 B 删 `[dream.feedback]` 段和 `search.exposure_log` 是同一类锐边，并非本批独有：批 B 之前两份样例里同时带着 `[dream.link]` 段、`[dream.feedback]` 段、`search.exposure_log` 与这一行，跨批次升级的部署按升级清单把残留行逐一删掉即可（清单在 configuration §16，批 B、批 C 各一块）。沿「退役即删」的既定口径不设兼容期、不加「已移除键照收」的分支；冻结契约档案里记为「门槛（每批）」清单的一条（本批对 MCP wire 零变更，不进 MCP wire 破例清单），部署文档的升级须知置顶。业界对照（知识面，未逐条核实）：主流产品移除配置键的两条路是「拒绝并指名」（Kubernetes 服务端严格校验对未知字段报错、Elasticsearch 对未知设置报错）与「接受并告警一个版本」（PostgreSQL 对无法识别的参数只告警）；本仓属前者，报错带行号与键名，属通行形态。更友好的「已移除键迁移提示」是跨批欠账（批 B 终审已记），不在本批。
+- **升级锐边——存量配置残留即启动失败**：`graph_backend = "relational"` 与 `[dream.link]` 段（`top_n` / `sim_floor`）在**两份样例配置**（`config.example.toml` 与 `config.server.example.toml`）里都是生效行（前者在 `[storage.postgres]` 段）；配置整体严格解析，与 `backend` 取值无关——照旧样例配出来的部署升级时都会因 `unknown field \`graph_backend\`` 起不来；解析在第一个未知字段处就停，删掉这一行后下次启动接着报 `unknown field \`link\``，两处都要删。这与批 B 删 `[dream.feedback]` 段和 `search.exposure_log` 是同一类锐边，并非本批独有：批 B 之前两份样例里同时带着 `[dream.link]` 段、`[dream.feedback]` 段、`search.exposure_log` 与这一行，跨批次升级的部署按升级清单把残留行逐一删掉即可（清单在 configuration §16，批 B、批 C 各一块）。沿「退役即删」的既定口径不设兼容期、不加「已移除键照收」的分支；冻结契约档案里记为「门槛（每批）」清单的一条（本批对 MCP wire 零变更，不进 MCP wire 破例清单），部署文档的升级须知置顶。业界对照（知识面，未逐条核实）：主流产品移除配置键的两条路是「拒绝并指名」（Kubernetes 服务端严格校验对未知字段报错、Elasticsearch 对未知设置报错）与「接受并告警一个版本」（PostgreSQL 对无法识别的参数只告警）；本仓属前者，报错带行号与键名，属通行形态。更友好的「已移除键迁移提示」是跨批欠账（批 B 终审已记），不在本批。
 - `crates/lingtai-graph/Cargo.toml` 去掉 `neo4rs`，workspace 根 `Cargo.toml` 的 `[workspace.dependencies]` 同步；`Cargo.lock` 由构建自动收敛。
 - **`/api/system/config` 的 `auth.secrets.neo4j_password` 密钥位一并删**（后端 `api/system.rs`、前端 `system.js` 与 `i18n.js`、`tests/system.rs` 的用例）：它是 Neo4j 配置的附属读数，留着就是指向已删配置的恒 `false`。
 
@@ -166,7 +166,7 @@
 | R-C-1 | 退役即删，不留开关、不留别名（总账裁定 1） |
 | R-C-2 | `memory_edges` 表停写不删；建表、自愈迁移、purge 与合规清除里的删行保留；整表 DROP 记欠账 |
 | R-C-3 | `/api/graph/entities` 路径不改名——冻结路径，改名是纯涟漪 |
-| R-C-4 | `[storage.postgres] graph_backend` 与 `[storage.graph]` 一并删除；两份样例都带着这一行，照旧样例配的存量部署升级须先删行，记冻结契约例外与置顶的升级须知；不设兼容期、不加「已移除键照收」的分支（迁移提示是跨批欠账） |
+| R-C-4 | `[storage.postgres] graph_backend` 与 `[storage.graph]` 一并删除；两份样例都带着两处生效行（`[storage.postgres] graph_backend` 与 `[dream.link]` 段），解析在第一个未知字段处就停，两处都要删——照旧样例配的存量部署升级须先删行，记冻结契约例外与置顶的升级须知；不设兼容期、不加「已移除键照收」的分支（迁移提示是跨批欠账） |
 | R-C-5 | `cytoscape` 前端库保留（实体页在用） |
 | R-C-6 | `--warmup-secs` 选项保留给管线臂；记忆臂的边集轮询退役 |
 | R-C-7 | `lingtai-graph` crate 保留，只剩实体面；不并 crate |
@@ -178,7 +178,7 @@
 
 **已知边界**
 
-- 带已删配置键（`[dream.link]` 段、`[storage.graph]` 段、`[storage.postgres] graph_backend`）的存量配置升级时启动失败，错误报出键名与行号；**照两份样例配置（`config.example.toml` 或 `config.server.example.toml`）部署的实例都会遇到**——两份的 `[storage.postgres]` 段都带着 `graph_backend = "relational"`。
+- 带已删配置键（`[dream.link]` 段、`[storage.graph]` 段、`[storage.postgres] graph_backend`）的存量配置升级时启动失败，错误报出键名与行号；**照两份样例配置（`config.example.toml` 或 `config.server.example.toml`）部署的实例都会遇到**——两份都带着两处生效行：`[storage.postgres]` 段的 `graph_backend = "relational"` 与 `[dream.link]` 段；解析在第一个未知字段处就停，两处都要删。
 - `memory_edges` 表与存量行留在库里；purge 响应里的 `edges` 计数键仍在（可能恒为 0 或存量数）。
 - 已建的 AGE 图（`lingtai` 图）与 Neo4j 镜像不再被读写；扩展与数据留在实例上，不在本批清理。
 - webhook 订阅的种类选择器仍列着已退役的 `dream.link`（目录项为旧事件的标题而保留，处理方式同批 A / B 的 `retired` 标记欠账）。

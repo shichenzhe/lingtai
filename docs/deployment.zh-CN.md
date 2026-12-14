@@ -92,9 +92,9 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 用 `lingtai doctor` 经服务器地址验证（§5.6）。
 
-### 3.4 实体图（无图数据库）
+### 3.4 实体图谱（无图数据库）
 
-实体图（`entities` / `entity_relations`，由 dream `entity` pass 产出）直接在关系表上做邻接遍历，经 `GET /api/graph/entities`、`/api/entities*`、`/app/entities` 页与 `graph_hits` 上下文块暴露——没有图引擎这条轴，也没有图引擎配置键。此前此处的记忆边图谱（`memory_edges` 写入、dream link pass、`/api/graph`、Apache AGE / Neo4j 查询投影）已于 2026-12-14 退役（奥卡姆批 C）：`memory_edges` 表留在 schema 里停写不删，`lingtai-pg17-all` 镜像仍带 AGE 扩展——没有任何代码再加载它。
+实体图谱（`entities` / `entity_relations`，由 dream `entity` pass 产出）直接在关系表上做邻接遍历，经 `GET /api/graph/entities`、`/api/entities*`、`/app/entities` 页与 `graph_hits` 上下文块暴露——没有图引擎这条轴，也没有图引擎配置键。此前此处的记忆边图谱（`memory_edges` 写入、dream link pass、`/api/graph`、Apache AGE / Neo4j 查询投影）已于 2026-12-14 退役（奥卡姆批 C）：`memory_edges` 表留在 schema 里停写不删，`lingtai-pg17-all` 镜像仍带 AGE 扩展——没有任何代码再加载它。退役形态的遗留物无须处理：独立 Neo4j 实例（或开发机上的 Neo4j 测试容器）可以停掉并删除——它只是 `memory_edges` 的镜像，边表本身留在库里；库里已建的 AGE 图原样留着，没有任何代码读它。
 
 ### 3.5 成员机
 
@@ -135,7 +135,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 - **SQLite** 经 `PRAGMA user_version` 记版本；**PG** 经 `schema_migrations` 表（单行，记当前版本）。当前 schema 版本 = **SQLite 28 / PG 29**。
 - 迁移内建于 connect/启动，且**历史链已截断**（项目从未发过版本）：新库一步建到当前全形；停在中间版本的库被**拒绝——须重建**（不再提供升级路径）；处于当前版本的库走结构自愈。**升级 lingtai = 换二进制 + 重启**——没有手工迁移步骤（迁移账见 [architecture.zh-CN.md](architecture.zh-CN.md) §3.2）。
-- **升级须知——2026-12-14 起删除的配置键**（记忆边图谱退役，奥卡姆批 C）：配置里仍带 `[storage.postgres]` 段的 `graph_backend`、`[storage.graph]` 段（含 `neo4j` 子表）或 `[dream.link]` 段的，**启动失败**——TOML 解析被拒，错误指名该键（``unknown field `graph_backend` `` / ``unknown field `graph` `` / ``unknown field `link` ``）。**两份样例配置都带着 `graph_backend = "relational"`**，照任一份样例配出来的部署升级时都会撞上：升级前先删掉这一行。同批摘除了 `GET /api/graph` 与 `/app/graph` 页（实体图谱路由不动），`/api/system/config` 去掉 `neo4j_password` 密钥位；完整的已删键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。
+- **升级须知——2026-12-14 起删除的配置键**（记忆边图谱退役，奥卡姆批 C）：配置里仍带 `[storage.postgres]` 段的 `graph_backend`、`[storage.graph]` 段（含 `neo4j` 子表）或 `[dream.link]` 段的，**启动失败**——TOML 解析被拒，错误指名该键（``unknown field `graph_backend` `` / ``unknown field `graph` `` / ``unknown field `link` ``）。**两份样例配置都带着其中两处生效行**——`[storage.postgres]` 段的 `graph_backend = "relational"`（与 `storage.backend` 取值无关，一样被拒）与 `[dream.link]` 段（`top_n` / `sim_floor`）——照任一份样例配出来的部署升级时都会撞上：升级前两处都删掉。解析在第一个未知字段处就停，只删 `graph_backend` 那一行，下次启动会接着报 ``unknown field `link` ``。同批摘除了 `GET /api/graph` 与 `/app/graph` 页（实体图谱路由不动）——部署目录里若放了 `static/` 覆盖目录（服务端静态资源磁盘优先——源码树路径 → CWD 相对 `static/` → 内嵌表，见 `crates/lingtai-server/src/ui.rs` 的 `read_static`），升级时一并刷新，否则旧的图谱页壳与侧栏入口还会被送出、点进去数据面 404。同批 `/api/system/config` 去掉 `neo4j_password` 密钥位；完整的已移除键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。
 - **升级须知——2026-12-13 起删除的配置键**（检索反馈线退役，奥卡姆批 B）：配置里仍带 `[dream.feedback]` 段、`search.exposure_log` 或 `governance.auto_invalidate` 的，**启动失败**——TOML 解析被拒、错误指名键名（残留段报 ``unknown field `feedback` ``）。升级前先删掉这些行；完整的已移除键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。同批另摘除两个 MCP 工具（`session_capture` 与 `memory_feedback`）——缓存了旧工具清单的 MCP 客户端须重连才刷新（已记录的破例见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
 - **降级守卫**：由更新版本 LingTai 创建的库（记账版本高于本二进制）在 connect 即拒绝、明确报错，版本号绝不向下回写——勿把旧二进制指向新库。
 - **客户端 / serve 版本偏差**：wire 上的加键是单向的——旧 serve 会静默丢弃新客户端发来的 `occurred_at` 键，新客户端读旧 serve 则拿到空的 `occurred_at`（而非承诺的 RFC3339 UTC 值）。schema 守卫已禁止同库混版本，这里说的只是客户端对远端 serve 的偏差。先升 serve，再升客户端（`lingtai local`、MCP direct）。
