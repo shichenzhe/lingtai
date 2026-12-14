@@ -1219,25 +1219,24 @@ Expected: 全部能编译。mcp 侧 `default_scores_of_both_crates_agree` 绿，
 - [ ] **Step 4: `crates/lingtai-mcp/src/judge.rs`**——在 `impl ConfidenceJudge for LlmConfidenceJudge` 块之后追加：
 
 ```rust
-/// 经共享判定槽求置信度：槽内无判定器 → 缺省分且视为已判（与无判定器
-/// 的新增写入同语义）；判定器在场取其分，调用失败 → 已判位置假
-/// （调用方 fail-closed）。
-pub(crate) async fn slot_judge(slot: &crate::direct::JudgeSlot, input: &JudgeInput<'_>) -> (f64, bool) {
-    let Some(judge) = crate::direct::slot_take(slot) else {
-        return (DEFAULT_ADD_CONFIDENCE, true);
-    };
-    match judge.judge(input).await {
-        Ok(score) => (score, true),
-        Err(_) => (DEFAULT_ADD_CONFIDENCE, false),
+/// 经共享判定槽求置信度：槽内无判定器 → 缺省分（与无判定器的新增写入
+/// 同语义）；判定器在场取其分，其失败连根因上抛（告警由调用方打）。
+pub(crate) async fn slot_judge(
+    slot: &crate::direct::JudgeSlot,
+    input: &JudgeInput<'_>,
+) -> anyhow::Result<f64> {
+    match crate::direct::slot_take(slot) {
+        Some(judge) => judge.judge(input).await,
+        None => Ok(DEFAULT_ADD_CONFIDENCE),
     }
 }
 ```
 
-（`slot_take` 现为 `pub(crate)`——若不是则改为 `pub(crate)`；`Err` 的告警留在调用方，避免重复打点。）
+（`slot_take` 现为 `pub(crate)`——若不是则改为 `pub(crate)`。失败**上抛而不是折成已判位**：新增面的告警现状带 `error = %e` 根因，折掉就退化，提案面的告警也只剩一句空话。）
 
 - [ ] **Step 5: `crates/lingtai-mcp/src/direct.rs`**
 
-5a. `resolve_confidence` 改为委托 `slot_judge`（行为逐字节同现状）：
+5a. `resolve_confidence` 改为委托 `slot_judge`（分值、已判位与告警文案——含 `error = %e`——逐字节同现状）：
 
 ```rust
     /// 写入面置信度：判定器在场取模型分，缺席取缺省分；判定失败置
@@ -1248,18 +1247,20 @@ pub(crate) async fn slot_judge(slot: &crate::direct::JudgeSlot, input: &JudgeInp
         title: Option<&str>,
         body: &str,
     ) -> (f64, bool) {
-        let (score, judged) = crate::judge::slot_judge(
+        match crate::judge::slot_judge(
             &self.judge,
             &crate::judge::JudgeInput { type_, title, body },
         )
-        .await;
-        if !judged {
-            tracing::warn!(
-                "confidence judge failed; memory keeps default confidence and stays pending \
-                 (fail-closed)"
-            );
+        .await
+        {
+            Ok(score) => (score, true),
+            Err(e) => {
+                tracing::warn!(error = %e,
+                    "confidence judge failed; memory keeps default confidence and stays pending \
+                     (fail-closed)");
+                (crate::judge::DEFAULT_ADD_CONFIDENCE, false)
+            }
         }
-        (score, judged)
     }
 ```
 
@@ -1284,7 +1285,7 @@ pub(crate) async fn slot_judge(slot: &crate::direct::JudgeSlot, input: &JudgeInp
             extractor: std::sync::Arc::new(std::sync::RwLock::new(None)),
             judge: std::sync::Arc::new(std::sync::RwLock::new(None)),
         };
-        backend.lt.set_proposal_gate(auto_review.map(|policy| {
+        backend.lt.set_proposal_gate(backend.auto_review.clone().map(|policy| {
             lingtai_memory::ProposalGate {
                 policy,
                 judge: Some(std::sync::Arc::new(SlotJudge {
@@ -1296,14 +1297,14 @@ pub(crate) async fn slot_judge(slot: &crate::direct::JudgeSlot, input: &JudgeInp
     }
 ```
 
-注意：结构体字段里 `auto_review` 已在构造时被移动进 `Self`，上面 `auto_review.map(…)` 读不到它——须写成先 `let auto_review = auto_review;` 再在两处使用，或构造后读 `backend.auto_review.clone()`。**按后者落笔**：`backend.lt.set_proposal_gate(backend.auto_review.clone().map(|policy| { … }));`。
+注意：结构体字段里 `auto_review` 已在构造时被移动进 `Self`，所以 gate 读的是构造后的 `backend.auto_review.clone()`（`AutoReviewPolicy: Clone`）；不要改回构造前读被移动的字段。
 
 5c. 在 `impl DirectBackend` 之外（`pub type JudgeSlot = …` 之后）追加：
 
 ```rust
 /// 提案自动审的判定句柄：运行时读共享判定槽（模型接入热刷新换新后，
-/// 后续提案自然用新值）；槽内无判定器答缺省分，判定失败上抛 Err
-/// （门面留提案 pending）。
+/// 后续提案自然用新值）；槽内无判定器答缺省分，判定失败连根因上抛
+/// （门面留提案 pending 并落 warn）。
 struct SlotJudge {
     slot: JudgeSlot,
 }
@@ -1311,7 +1312,7 @@ struct SlotJudge {
 #[async_trait::async_trait]
 impl lingtai_memory::ProposalJudge for SlotJudge {
     async fn judge(&self, input: &lingtai_memory::ProposalJudgeInput<'_>) -> anyhow::Result<f64> {
-        let (score, judged) = crate::judge::slot_judge(
+        crate::judge::slot_judge(
             &self.slot,
             &crate::judge::JudgeInput {
                 type_: input.type_,
@@ -1319,10 +1320,7 @@ impl lingtai_memory::ProposalJudge for SlotJudge {
                 body: input.body,
             },
         )
-        .await;
-        judged
-            .then_some(score)
-            .ok_or_else(|| anyhow::anyhow!("confidence judge failed"))
+        .await
     }
 }
 ```
