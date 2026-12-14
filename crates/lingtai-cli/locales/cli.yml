@@ -226,9 +226,6 @@ gen.finetune_done:
 gen.finetune_limit_note:
   zh: '（--limit 截断，库内共 %{n} 条）'
   en: ' (--limit truncated; %{n} in store)'
-gen.skill_done:
-  zh: '共生成 %{n} 个 skill（scope: %{scope}）'
-  en: 'Generated %{n} skills (scope: %{scope})'
 gen.ft_mem_fail:
   zh: '提示：记忆 %{id} 查询生成失败（%{e}），跳过'
   en: 'note: query generation failed for memory %{id} (%{e}); skipped'

@@ -52,11 +52,11 @@ pub enum Command {
     /// 向量嵌入回填（REST 调 POST /api/admin/embed-backfill；服务端持有 embedder）
     Embed(EmbedArgs),
     /// skill 目录面——active procedural 记忆的
-    /// `lingtai-<id>：description` 行目录（hooks 会话注入用；与
-    /// skill_list 工具同源）。
+    /// `<id>：description` 行目录（hooks 会话注入用；description
+    /// 与原生 skills 的 frontmatter 同源）。
     Skills(SkillsArgs),
     /// 到期目录面——已触发未 ack 的提醒行
-    /// `lingtai-<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
+    /// `<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
     /// 会话注入用；空结果零输出——hook 契约零噪音）。
     Due(DueArgs),
     /// 交接单域命令组：inbox（发给我的活跃交接单目录——hooks 会话注入用）
@@ -68,7 +68,7 @@ pub enum Command {
     ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
     Pull(PullArgs),
     /// 从 active 记忆生成 Agent 规则/产物文件（AGENTS.md / CLAUDE.md /
-    /// Cursor rules / skills / 微调 JSONL；REST 拉取）
+    /// Cursor rules / 微调 JSONL；REST 拉取）
     Generate(GenerateArgs),
     /// 检索质量评测（自起临时 serve，seeded 数据集，recall@k / MRR；
     ///   --dataset-file 外部数据集，公开基准对齐）
@@ -374,12 +374,12 @@ pub struct IngestArgs {
 /// generate 子命令 payload。
 #[derive(Debug, Args)]
 pub struct GenerateArgs {
-    /// 生成目标：agents-md | claude-md | cursor-rules | skill-md | finetune-data
+    /// 生成目标：agents-md | claude-md | cursor-rules | finetune-data
     #[arg(long, value_enum)]
     pub target: GenerateTarget,
     /// 输出路径（agents-md / claude-md 是文件，缺省 ./AGENTS.md 与
-    /// ./CLAUDE.md；cursor-rules 是目录，缺省 ./.cursor/rules；skill-md
-    /// 缺省 ./.claude/skills；finetune-data 缺省 ./finetune-data.jsonl）
+    /// ./CLAUDE.md；cursor-rules 是目录，缺省 ./.cursor/rules；
+    /// finetune-data 缺省 ./finetune-data.jsonl）
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// scope 过滤（缺省跨全部 scope）
@@ -723,10 +723,6 @@ pub enum GenerateTarget {
     /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
     #[value(name = "cursor-rules")]
     CursorRules,
-    /// skill 目录树（每条 active procedural 记忆一目录 lingtai-<id>/SKILL.md，
-    /// agentskills.io 开放标准，Claude Code 等客户端直接装载）
-    #[value(name = "skill-md")]
-    SkillMd,
     /// 微调数据集 JSONL（每条 active 记忆 LLM 生成 N 查询 + 检索取 hard
     /// negatives，FlagEmbedding 格式）
     #[value(name = "finetune-data")]
@@ -1192,21 +1188,14 @@ mod tests {
     }
 
     #[test]
-    fn generate_target_skill_md_parses() {
-        // 第三 target skill-md（flag 值是对外契约）——构造 argv → parse → 断言 target
-        let cli = Cli::try_parse_from(["lingtai", "generate", "--target", "skill-md"]).unwrap();
-        match cli.command {
-            Command::Generate(GenerateArgs { target, .. }) => {
-                assert!(matches!(target, GenerateTarget::SkillMd))
-            }
-            other => panic!("应解析为 Generate，实际 {other:?}"),
-        }
+    fn generate_target_skill_md_is_rejected() {
+        // skill-md 目标已退役：flag 值不再是合法值域（与不存在的值同样被拒）
+        assert!(Cli::try_parse_from(["lingtai", "generate", "--target", "skill-md"]).is_err());
     }
 
     #[test]
     fn generate_target_claude_md_parses() {
-        // 第五 target claude-md（flag 值是对外契约；skill-md 同款先例）——
-        // 构造 argv → parse → 断言 target
+        // claude-md（flag 值是对外契约）——构造 argv → parse → 断言 target
         let cli = Cli::try_parse_from(["lingtai", "generate", "--target", "claude-md"]).unwrap();
         match cli.command {
             Command::Generate(GenerateArgs { target, .. }) => {
@@ -1214,12 +1203,6 @@ mod tests {
             }
             other => panic!("应解析为 Generate，实际 {other:?}"),
         }
-    }
-
-    #[test]
-    fn generate_target_skill_md_rejects_underscore_alias() {
-        // bogus 值仍拒——`skill_md`（下划线形态）不在合法值域
-        assert!(Cli::try_parse_from(["lingtai", "generate", "--target", "skill_md"]).is_err());
     }
 
     #[test]
