@@ -1977,4 +1977,60 @@ exit 0
         let path = dir.join("session-end.sh").display().to_string();
         assert!(lines[0].contains(&path), "{lines:?}");
     }
+
+    /// 参考接收器自检：`python3 -I integrations/reminders/due-wake.py
+    /// --selftest` 须退出 0（验签向量 / 去重 / 起真接收器的协议矩阵）；
+    /// python3 缺席的环境跳过。同测做源码静态守卫：仅标准库、恒时比较。
+    #[test]
+    fn due_wake_receiver_selftest_passes() {
+        const SRC: &str = include_str!("../../../../../integrations/reminders/due-wake.py");
+        assert!(SRC.contains("hmac.compare_digest"), "验签须恒时比较");
+        let stdlib = [
+            "hashlib",
+            "hmac",
+            "http",
+            "json",
+            "os",
+            "subprocess",
+            "sys",
+            "tempfile",
+            "threading",
+            "time",
+            "urllib",
+        ];
+        for line in SRC.lines() {
+            let name = line.strip_prefix("import ").or_else(|| {
+                line.strip_prefix("from ")
+                    .and_then(|rest| rest.split(" import").next())
+            });
+            if let Some(name) = name {
+                let root = name.split('.').next().unwrap_or(name);
+                assert!(
+                    stdlib.contains(&root),
+                    "接收器仅标准库，发现清单外的导入：{line}"
+                );
+            }
+        }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../integrations/reminders/due-wake.py"
+        );
+        let out = match std::process::Command::new("python3")
+            .arg("-I")
+            .arg(path)
+            .arg("--selftest")
+            .output()
+        {
+            Ok(out) => out,
+            Err(_) => {
+                eprintln!("python3 缺席，跳过接收器自检");
+                return;
+            }
+        };
+        assert!(
+            out.status.success(),
+            "selftest 须退出 0：{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
