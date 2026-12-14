@@ -68,7 +68,7 @@ def verify(secret, sig_header, body):
 
 
 class Seen:
-    """投递去重：状态文件一行一个投递 id（at-least-once 投递端的幂等面）。"""
+    """事件去重：状态文件一行一个事件 id（at-least-once 投递端的幂等面）。"""
 
     def __init__(self, path, cap=5000):
         self.path = path
@@ -81,15 +81,15 @@ class Seen:
         except FileNotFoundError:
             pass
 
-    def add(self, delivery_id):
+    def add(self, event_id):
         """首次见到 → True 并落盘；已见过 → False。"""
         with self.lock:
-            if delivery_id in self.ids:
+            if event_id in self.ids:
                 return False
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             with open(self.path, "a", encoding="utf-8") as handle:
-                handle.write(delivery_id + "\n")
-            self.ids.add(delivery_id)
+                handle.write(event_id + "\n")
+            self.ids.add(event_id)
             if len(self.ids) > 2 * self.cap:
                 self._rewrite()
             return True
@@ -215,7 +215,10 @@ class Launcher:
                 proc.kill()
                 proc.wait()
             if log_handle is not None:
-                log_handle.close()
+                try:
+                    log_handle.close()
+                except OSError:
+                    pass
             if workdir is not None:
                 discard(workdir, cfg_path)
             self.lock.release()
@@ -304,11 +307,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         # 去重认事件 id：投递端每次重试都新铸投递号，同一事件的重投只有
         # 事件 id 不变；投递号只在信封缺 id 时回退用
-        delivery = str(event.get("id") or "") or self.headers.get("x-lingtai-delivery") or ""
-        if not delivery or not app.seen.add(delivery):
+        seen_key = str(event.get("id") or "") or self.headers.get("x-lingtai-delivery") or ""
+        if not seen_key or not app.seen.add(seen_key):
             return
         if not app.launcher.launch(event):
-            log("agent busy; reminder left in the due list: %s" % delivery)
+            log("agent busy; reminder left in the due list: %s" % seen_key)
 
     def log_message(self, format, *args):
         pass
