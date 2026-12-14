@@ -220,6 +220,25 @@ async fn check_error_ewma_alert_and_quiet_rounds() {
     assert_eq!(monitor_round(&state2, &cfg, &mut cd2).await.unwrap(), 0);
     append_encode_checked(&state2.lt, "b", 0, 5).await;
     assert_eq!(monitor_round(&state2, &cfg, &mut cd2).await.unwrap(), 1);
+
+    // 零候选的轮不占样本窗的名额：失效轮之后再来 20 轮零候选，窗里
+    // 仍是那 3 条健康 + 5 条失效，照常告警
+    let dir3 = tempfile::tempdir().unwrap();
+    let state3 = test_state(dir3.path());
+    for _ in 0..3 {
+        append_encode_checked(&state3.lt, "c", 5, 0).await;
+    }
+    for _ in 0..5 {
+        append_encode_checked(&state3.lt, "c", 0, 5).await;
+    }
+    for _ in 0..20 {
+        append_encode_checked(&state3.lt, "c", 0, 0).await;
+    }
+    let mut cd3 = Cooldowns::default();
+    assert_eq!(monitor_round(&state3, &cfg, &mut cd3).await.unwrap(), 1);
+    let rows = alerts(&state3.lt).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].payload["window"], 8);
 }
 
 /// 配置：整段缺省值锁 + 分段覆盖 + 浮点校验拒（NaN/越界）。

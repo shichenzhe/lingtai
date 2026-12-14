@@ -305,7 +305,7 @@ pub(crate) enum Note {
 /// 一条候选的裁决与处置（开关关闭或熔断已开则不裁决）。返回留痕与
 /// 报告四格里的这一格：`[checked, corrected, pending, errors]`——入账
 /// 由调用方在 add 成功后做。
-#[allow(clippy::too_many_arguments)] // 出参是报告的三个累加位；参数面沿 encode_owner 既有位置风格
+#[allow(clippy::too_many_arguments)] // 出参是报告的两个累加位与一轮共用的熔断器；参数面沿 encode_owner 既有位置风格
 pub(crate) async fn check_and_apply(
     chat: &ChatClient,
     item: &mut NewMemory,

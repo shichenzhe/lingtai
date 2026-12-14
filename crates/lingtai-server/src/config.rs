@@ -128,9 +128,10 @@ pub struct MonitorCfg {
     pub scan_secs: u64,
     /// Rule A：per-owner 连续零产出轮数阈值（≥1，消费侧钳）。
     pub zero_rounds: u32,
-    /// Rule B：EWMA 平滑系数；(0,1]，NaN/±inf 启动校验拒。
+    /// 规则 B、C 共用的 EWMA 平滑系数；(0,1]，NaN/±inf 启动校验拒。
     pub ewma_alpha: f64,
-    /// Rule B：llm 错误率 EWMA 告警上限；[0,1]，NaN/±inf 启动校验拒。
+    /// 规则 B、C 的 EWMA 告警上限（编码调用错误率、写入时校验失败率）；
+    /// [0,1]，NaN/±inf 启动校验拒。
     pub error_ratio_max: f64,
     /// 同 (rule, owner) 告警冷却（小时）；进程内存，重启重置。
     pub cooldown_hours: u64,

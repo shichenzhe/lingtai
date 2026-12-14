@@ -21,8 +21,8 @@ use crate::{AppState, MonitorCfg};
 
 /// 单轮读取的 encode 事件窗（覆盖 per-owner streak 与 EWMA 窗足够）。
 const READ_WINDOW: u32 = 64;
-/// 比率类规则（B、C）的 EWMA 样本窗（最近 N 条 encode 事件，owner
-/// 混合 = 全局面）。
+/// 比率类规则（B、C）的 EWMA 样本窗（最近 N 个进样本的 encode 事件，
+/// owner 混合 = 全局面）。
 const EWMA_WINDOW: usize = 20;
 /// 比率类规则（B、C）的最小样本数（少于此不判——单轮噪声不足以告警）。
 const EWMA_MIN_SAMPLE: usize = 3;
@@ -274,9 +274,9 @@ fn zero_yield_owners(evs: &[Event], k: usize) -> Vec<(String, usize, ZeroRound)>
         .collect()
 }
 
-/// 比率类规则的 EWMA（规则 B 与 C 共用）：`ratio_of` 给出单事件的比率
-/// 样本（`None` = 该事件不进样本），最近 EWMA_WINDOW 条事件里按
-/// oldest→newest 折叠。返回 (ewma 值, 参与样本数)。
+/// 比率类规则的 EWMA（规则 B 与 C 共用）：`ratio_of` 给出单事件的比率样本
+/// （`None` = 不进样本），最近 EWMA_WINDOW 个样本按 oldest→newest 折叠——
+/// 不进样本的事件不占名额，零候选的轮挤不掉带样本的轮。返回 (ewma 值, 样本数)。
 fn ewma_of(
     evs_newest_first: &[Event],
     alpha: f64,
@@ -284,8 +284,8 @@ fn ewma_of(
 ) -> Option<(f64, usize)> {
     let mut ratios: Vec<f64> = evs_newest_first
         .iter()
-        .take(EWMA_WINDOW)
         .filter_map(|e| ratio_of(&e.payload))
+        .take(EWMA_WINDOW)
         .collect();
     if ratios.is_empty() {
         return None;
@@ -423,6 +423,21 @@ mod tests {
         let (v, n) = ewma_of(&evs, 0.5, check_error_ratio_of).unwrap();
         assert_eq!(n, 2);
         assert!((v - 0.5).abs() < 1e-12);
+    }
+
+    /// 样本窗数的是进样本的事件：规则 C 不进样本的零候选轮不占名额。
+    #[test]
+    fn ewma_window_counts_sampled_events_only() {
+        // 最旧三条进样本（0、1、1），其后 25 条零候选轮
+        let mut evs: Vec<Event> = (0..25)
+            .map(|i| ev(&format!("{i:02}"), enc_payload_checked(0, 0)))
+            .collect();
+        evs.push(ev("98", enc_payload_checked(0, 5)));
+        evs.push(ev("97", enc_payload_checked(0, 5)));
+        evs.push(ev("96", enc_payload_checked(5, 0)));
+        let (v, n) = ewma_of(&evs, 0.5, check_error_ratio_of).unwrap();
+        assert_eq!(n, 3);
+        assert!((v - 0.75).abs() < 1e-12, "{v}");
     }
 
     /// Rule C 样本：`check_errors / (check_checked + check_errors)`；本轮

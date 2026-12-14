@@ -148,7 +148,7 @@ if audit_on_write {
 
 - [ ] **Step 1: 架构板块**：pass 数七 → 六（概览表、分层段、目录树、流程图说明、调度序、模型路由表、参数表）；「audit」小节换成「写入时校验」小节（判决器、四种处置、失败放行与熔断、四计数）；冲突表与生效路径表里 audit 的提法改写；kill switches 去两键；统计六键说明补 audit 退役；已知边界里的相关句随动。流程图 `docs/images/dream-passes.svg` 若画了 audit 节点则重画。
 - [ ] **Step 2: 配置板块**：两键删除；`audit_on_write` 语义扩写；`chat_small` 路由表加写入时校验。
-- [x] **Step 3: API 板块**：`/api/stats` 六键说明（audit 退役恒 null）；事件种类目录里保留的退役条目一句；`invalidation.by_audit` 标只读历史。`dream.encode` payload 四键不逐键列在 API 板块（那里不列事件 payload），落在架构板块 §7.4 与 §8.1。
+- [x] **Step 3: API 板块**：`/api/stats` 六键说明（audit 退役恒 null）；事件种类目录里保留的退役条目一句；`invalidation.by_audit` 标只读历史。`dream.encode` payload 四键不逐键列在 API 板块（那里不逐键列 `dream.encode` 的 payload），落在架构板块 §7.4 与 §9.4。
 - [ ] **Step 4: 测试板块**：全量标准句随合并点读数校准（Task 4 填）；行为门读数落 §2；容器与评测口径里 audit 的提法随动。
 - [ ] **Step 5: 冻结契约档案、recipes、README 两语、CLAUDE.md**：pass 数与 audit 提法随动。
 - [ ] **Step 6: 终扫**：`grep -rnE "audit_sample|audit_auto_confidence|audit pass|七 pass|seven pass|AUDIT_SYSTEM_PROMPT|random_active_episodic|audit_pass"` 在 src / tests / static / scripts / docs / integrations / config*.toml 零命中（保留的历史提法须带「已退役」字样，逐一列进 ledger）。
@@ -156,7 +156,7 @@ if audit_on_write {
 
 ### Task 4: 行为门、全量门与收口
 
-- [ ] **Step 1: 行为门 F-B-1**（真模型，串行）：新二进制 + 私有 serve，编码本地 Qwen3.6-35B（关思考）、判别 glm-5.4、语料 75 段；读 `dream.encode` 四计数；再用冻结二进制的 audit pass 对库里的 active episodic 全量复判一轮。
+- [ ] **Step 1: 行为门 F-B-1**（真模型，串行）：新二进制 + 私有 serve，编码本地 Qwen3.6-35B（配置了 `enable_thinking = false`，端点仍推理）、判别 glm-5.4、语料 75 段；读 `dream.encode` 四计数；再用冻结二进制的 audit pass 对库里的 active episodic 全量复判一轮。
 - [ ] **Step 2: 行为门 F-B-2**：`lingtai eval --encode-quality`，同编码模型下校验开 / 关各两遍。
 - [ ] **Step 3: 行为门 F-B-3**：判别换 glm-5.3-flash，只记读数。
 - [ ] **Step 4: 全量门**：`scripts/test-all.sh`（私有 PG 库，与别的会话排队）；`scripts/ui-verify.sh`（动了 `static/`）；验收 `/tmp/lt-occam-c-ctrl/run-accept.sh`。

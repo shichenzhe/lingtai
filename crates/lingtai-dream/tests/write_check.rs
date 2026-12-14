@@ -504,6 +504,7 @@ async fn corrected_body_duplicating_an_existing_memory_is_skipped() {
         .await
         .unwrap();
 
+    let approved_before = events_of(dir.path(), "memories.approved").len();
     let (rep, _, audit) = run(
         &lt,
         ONE_ITEM,
@@ -519,6 +520,13 @@ async fn corrected_body_duplicating_an_existing_memory_is_skipped() {
     assert_eq!((rep.memories_created, rep.skipped_dup_item), (0, 1));
     assert_eq!(counts(&rep), (0, 0, 0, 0), "校验计数只记落库的记忆");
     assert_eq!(memories(&lt, MemoryStatus::Active).await.len(), 1);
+    // 被判重跳过的更正行没有入库：不留 approved，也不留 added
+    assert_eq!(
+        events_of(dir.path(), "memories.approved").len(),
+        approved_before,
+        "更正后被判重跳过的行不留 approved"
+    );
+    assert!(events_of(dir.path(), "memories.added").is_empty());
 }
 
 /// 熔断器一轮一个、各 owner 共用：判别端点连续失败到阈值后，同一轮里
@@ -763,6 +771,42 @@ async fn correction_from_judge_is_redacted_before_it_is_stored() {
     assert_eq!((rep.check_corrected, rep.redacted), (1, 0));
     let active = memories(&lt2, MemoryStatus::Active).await;
     assert!(active[0].body.contains(GITHUB_TOKEN), "关态产出直通");
+}
+
+/// 留审臂的判词同样先脱敏再落事件：`memories.added` 的 `check_reason`
+/// 是替换后的标记，不带明文凭据。
+#[tokio::test]
+async fn held_reason_is_redacted_before_it_lands_on_the_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(&lt, "s-1", CONTENT).await;
+    let verdict = ok(&format!(
+        r#"{{"verdict":"contradictory","reason":"流水相反，token {GITHUB_TOKEN} 写错了"}}"#
+    ));
+
+    let (rep, _, _) = run_redacting(&lt, ONE_ITEM, vec![verdict], true, true).await;
+    assert_eq!(
+        (rep.check_checked, rep.check_corrected, rep.check_pending),
+        (1, 0, 1),
+        "{rep:?}"
+    );
+    let pending = memories(&lt, MemoryStatus::Pending).await;
+    assert_eq!(pending.len(), 1);
+    let added = events_of(dir.path(), "memories.added");
+    assert_eq!(added.len(), 1);
+    assert_eq!(
+        added[0].1,
+        json!({
+            "memory_id": pending[0].id,
+            "scope": "personal:default:lingtai",
+            "check": "contradictory",
+            "check_reason": format!(
+                "流水相反，token {} 写错了",
+                lingtai_dream::redact::redacted_marker("github_token")
+            ),
+        }),
+        "留审行的判词脱敏后才落事件"
+    );
 }
 
 /// 原文取编码器看到的那一段：超过截断上限的长段，判别请求里的原文与

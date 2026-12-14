@@ -43,9 +43,8 @@ pub const EVENT_CONFLICT_OPENED: &str = "conflicts.opened";
 /// payload 带 conflict_id/action/keep/actor；失败仅 warn 不炸响应。
 pub const EVENT_CONFLICT_RESOLVED: &str = "conflicts.resolved";
 /// dream 产出遥测门告警事件 kind（monitor 调度器单点落）：payload 带
-/// rule（encode_zero_yield / encode_llm_error_ewma /
-/// encode_check_error_ewma）与触发读数；
-/// actor = "monitor"。
+/// rule（encode_zero_yield / encode_llm_error_ewma / encode_check_error_ewma）
+/// 与触发读数；actor = "monitor"。
 pub const EVENT_MONITOR_ALERT: &str = "monitor.alert";
 /// events 分级保留自审计事件 kind（events_retention 调度器单点落，
 /// spec 2026-12-08-events-retention）：payload 带 kind/deleted/before；

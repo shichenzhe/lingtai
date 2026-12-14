@@ -1090,7 +1090,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
 
 ### 7.2 LLM 路由——小/主两列（`[llm.chat_small]`）
 
-`dream_sched` 建双客户端 `DreamChats`，把判别/抽取与生成分级，对齐 Graphiti 的分级做法：判别类调用是短裁决调用，便宜模型即可胜任；撰写记忆正文的 pass 保主模型质量。但判别类调用并非对模型强弱无所谓：判别模型越弱，写入时校验与 cross_check 钩子的调用失败越多、整轮 encode 越慢（思考模型做判别端时输出额度大多花在推理上）——读数见 testing.md §2 的批 F 行为门（2026-12-15）。恒等式：**small 与 main 同 Some 同 None**——缺省或配置无效（单次 warn）时 small 回落主客户端同一 Arc 实例（零漂移：不配置与现状逐字节一致）；无 `[llm.chat]` 时双 None——LLM 级关闭。
+`dream_sched` 建双客户端 `DreamChats`，把判别/抽取与生成分级，对齐 Graphiti 的分级做法：判别类调用是短裁决调用，便宜模型即可胜任；撰写记忆正文的 pass 保主模型质量。但判别类调用并非对模型强弱无所谓：判别模型越弱，写入时校验的调用失败越多、整轮 encode 越慢（思考模型做判别端时输出额度大多花在推理上）——读数见 testing.md §2 的批 F 行为门（2026-12-15）；横向对账钩子共用这一槽位、机理相同，但没有单独量过（推断）。恒等式：**small 与 main 同 Some 同 None**——缺省或配置无效（单次 warn）时 small 回落主客户端同一 Arc 实例（零漂移：不配置与现状逐字节一致）；无 `[llm.chat]` 时双 None——LLM 级关闭。
 
 | pass | 客户端 |
 |---|---|
@@ -1416,14 +1416,14 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 
 `/api/stats` 的结构化（无维度）总账来自 `LlmMeter`——进程内 AtomicU64 账本，唯一写点 `complete_with_usage`；宏面（带维度，`/metrics`）与快照面（无维度，`llm_usage` 段带 `approximate`/`reset` 声明）互补，都不落 events/DB。
 
-**dream 产出遥测门（`[monitor]`）**：独立调度器纯消费 events 表（非 metric 族；缺省开，`scan_secs = 600` 钳 ≥60——`enabled = false` 或 `scan_secs = 0` 即不 spawn 循环）：每 tick 对最近的 `dream.encode` 事件按三固定阈值规则评估——per-owner 零产出 streak（`scanned>0 && created==0 && dup<scanned`；M106 签名 = LLM「成功」返回空产出）、全局编码调用错误率 EWMA（`skipped_llm_error / transcripts_scanned`）与全局写入时校验失败率 EWMA（`check_errors / (check_checked + check_errors)`——没有候选的轮、校验关闭的轮与校验上线前的事件都不进样本；规则名 `encode_check_error_ewma`），两条 EWMA 规则共用窗 20、最小样本 3 与 `error_ratio_max` 阈值——越限落 `monitor.alert` 事件（actor `monitor`），同 (rule, owner) 冷却 24h；稳态安静；webhook 订阅方（空 kinds 或 `monitor.*`）经既有 kind 匹配即收到。刻意不进 `/metrics` 族也不进 stats 段：告警是审计事实（events 表可回放），不是计数器。键与缺省见 [configuration.zh-CN.md](configuration.zh-CN.md) §17。
+**dream 产出遥测门（`[monitor]`）**：独立调度器纯消费 events 表（非 metric 族；缺省开，`scan_secs = 600` 钳 ≥60——`enabled = false` 或 `scan_secs = 0` 即不 spawn 循环）：每 tick 对最近的 `dream.encode` 事件按三固定阈值规则评估——per-owner 零产出 streak（`scanned>0 && created==0 && dup<scanned`；M106 签名 = LLM「成功」返回空产出）、全局编码调用错误率 EWMA（`skipped_llm_error / transcripts_scanned`）与全局写入时校验失败率 EWMA（`check_errors / (check_checked + check_errors)`——没有候选的轮、校验关闭的轮与校验上线前的事件都不进样本；规则名 `encode_check_error_ewma`），两条 EWMA 规则共用窗（最近 20 个进样本的事件，不进样本的事件不占名额）、最小样本 3 与 `error_ratio_max` 阈值——越限落 `monitor.alert` 事件（actor `monitor`），同 (rule, owner) 冷却 24h；稳态安静；webhook 订阅方（空 kinds 或 `monitor.*`）经既有 kind 匹配即收到。刻意不进 `/metrics` 族也不进 stats 段：告警是审计事实（events 表可回放），不是计数器。键与缺省见 [configuration.zh-CN.md](configuration.zh-CN.md) §17。
 
 ## 10. 已知边界与远期路线
 
 **已知边界**（均有测试或文档锁定，改动需过对应门槛）：
 
 - **检索与排序**：over-fetch 截断语义（§6.1——极端同分挤占下界内项仍可能被截）；亚 µs 时间滑窗（§6.3）；reranker 其余形状端点不进管线（tei/cohere 双形态在管）；redact 漏检面（§9.3）；L0 的 owner 过滤与「未经审核」定位（§6.4）。
-- **写入时校验的判别端**（§7.4）：熔断只兜调用失败——判别端「慢而不坏」时一轮 encode 最多被拖长「候选条数 × 60 秒」（尚无专用超时或轮预算）；召回有限（校准认定的 5 条坏记忆首轮只拦到 1 条）；留审条目的判词在它的 `memories.added` 事件上，评审页暂不显示；带提醒时刻的留审条目原样带着 `trigger_at`，批准之后才触发。
+- **写入时校验的判别端**（§7.4）：熔断只兜调用失败——判别端「慢而不坏」时一轮 encode 最多被拖长「候选条数 × 60 秒」（尚无专用超时或轮预算）；召回有限（校准认定的 5 条坏记忆首轮只拦到 1 条）；留审条目的判词在它的 `memories.added` 事件上，评审页暂不显示；带提醒时刻的留审条目原样带着 `trigger_at`，批准之后才触发。留痕键里带着正文（更正行被换掉的草稿与判词）：`/api/events` 的投影不出它们（只出 id 键），`/api/audit` 与 webhook 投递看得到全量 payload，与 `memory.due` 的正文一样不随 per-user 抹除清理。
 - **transcripts 租户隔离**：
   - **default_user 同名冲突**——配置为具名 owner 同名值时同落 `personal:alice`，profile 反解恒取 default、画像单键后写覆盖（版本链留痕可回滚）；
   - **default 共享采集租户**——MCP 采集面已退役：采集经 REST `POST /api/capture` 到达 serve（serve 侧 ingest 调度器进程内直调同一门面方法），owner 由呈递凭证解析：无鉴权与单 token 部署的采集恒落 `default`（仅特权请求——超管或无鉴权信任态——可代声明 `owner`），其 rewrite 联动跨库全量命中（撞键面 = 无鉴权/单 token 面）。
