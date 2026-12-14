@@ -293,8 +293,13 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         .await;
     assert!(unknown.is_err(), "未知工具必须返回错误: {unknown:?}");
 
-    // 退役锁：反馈线摘除的两名 MCP 旧工具名必须仍报未知工具（-32602）
-    for retired in ["memory_feedback", "session_capture"] {
+    // 退役锁：摘除的 MCP 旧工具名必须仍报未知工具（-32602）
+    for retired in [
+        "memory_feedback",
+        "session_capture",
+        "skill_list",
+        "skill_read",
+    ] {
         let gone = client
             .call_tool(
                 CallToolRequestParams::new(retired).with_arguments(args(serde_json::json!({}))),
