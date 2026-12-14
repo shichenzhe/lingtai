@@ -907,8 +907,8 @@ async fn forwarded_for_spread_over_two_header_lines_reads_as_one() {
 }
 
 /// IPv6 按 /64 归并计地址维度：一个终端通常至少握有整个 /64，逐地址计数
-/// 等于没限。同 /64 内换地址、换账号都还是同一份配额，别的 /64 不受牵连；
-/// 审计行的 `ip` 仍记精确地址。
+/// 等于没限。同 /64 内换地址、换账号都还是同一份配额；同一个 /48 里别的
+/// /64 不受牵连（归并没有粗到 /48）；审计行的 `ip` 仍记精确地址。
 #[tokio::test]
 async fn ipv6_addresses_in_one_prefix_share_the_address_window() {
     let dir = DataDir::new();
@@ -944,7 +944,7 @@ async fn ipv6_addresses_in_one_prefix_share_the_address_window() {
     assert_eq!(
         rest(
             &app,
-            Some("2001:db8:2::10".parse().unwrap()),
+            Some("2001:db8:1:1::10".parse().unwrap()),
             &[],
             "dave",
             "wrong"
@@ -952,7 +952,7 @@ async fn ipv6_addresses_in_one_prefix_share_the_address_window() {
         .await
         .status(),
         StatusCode::UNAUTHORIZED,
-        "别的 /64 不受牵连"
+        "同一个 /48 里别的 /64 不受牵连"
     );
     // 事件按落的先后排（`list_events_by_kind` 新的在前）
     let mut ips: Vec<String> = failed_login_events(&lt)
@@ -961,7 +961,7 @@ async fn ipv6_addresses_in_one_prefix_share_the_address_window() {
         .map(|ev| ev.payload["ip"].as_str().unwrap().to_string())
         .collect();
     ips.sort();
-    let mut expected: Vec<String> = [first, rotated, "2001:db8:2::10"]
+    let mut expected: Vec<String> = [first, rotated, "2001:db8:1:1::10"]
         .iter()
         .map(|raw| raw.parse::<std::net::Ipv6Addr>().unwrap().to_string())
         .collect();

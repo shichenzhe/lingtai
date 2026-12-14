@@ -5087,12 +5087,13 @@ fn ldap_throttle_cfg(probe: &str, per_account: u32, per_ip: u32, trusted: &[&str
     }
 }
 
-/// alice 的空口令登录；`forged` = 自填的 `X-Forwarded-For`。返回状态码。
-async fn forged_login(base: &str, forged: &str) -> u16 {
+/// 空口令登录（计失败、不外呼）；`forged` = 自填的 `X-Forwarded-For`。
+/// 返回状态码。
+async fn forged_login(base: &str, forged: &str, account: &str) -> u16 {
     reqwest::Client::new()
         .post(format!("{base}/api/auth/login"))
         .header("x-forwarded-for", forged)
-        .json(&serde_json::json!({ "username": "alice", "password": "" }))
+        .json(&serde_json::json!({ "username": account, "password": "" }))
         .send()
         .await
         .unwrap()
@@ -5100,15 +5101,20 @@ async fn forged_login(base: &str, forged: &str) -> u16 {
         .as_u16()
 }
 
-/// 接线锚：run() 把 `[auth.ldap]` 的三个 `login_*` 键装进登录失败限流
-///（删掉接线行、恒用缺省策略的话此前只有真进程冒烟看得出来）。真起服，
-/// 账号阈值配 2，空口令连打三次——前两次 401（早拒，各计一次失败），
-/// 第三次 429；缺省阈值是 10，接线没生效时第三次仍是 401。
+/// 接线锚：run() 把 `[auth.ldap]` 的两个阈值键各装进登录失败限流自己的
+/// 维度（删掉接线行、恒用缺省策略的话此前只有真进程冒烟看得出来）。真
+/// 起服，账号阈值配 2、地址阈值配 3、受信代理 127.0.0.1，两次都走转发头：
+/// - 同一账号换着地址连打三次——前两次 401（早拒，各计一次失败），第三
+///   次 429。账号键没接过去（缺省 10）或两个键接反了（账号阈值成了 3），
+///   第三次都是 401；
+/// - 同一个地址换着账号连打四次——前三次 401，第四次 429。地址键没接
+///   过去（缺省 30）第四次仍是 401；接反了（地址阈值成了 2）是
+///   `[401, 401, 429, 429]`。
 #[tokio::test]
 async fn run_wiring_login_throttle_takes_its_thresholds_from_ldap_config() {
     let probe = "tok-run-wiring-login-throttle";
     let (base, _dir) = spawn_run_serve_cfg(
-        ldap_throttle_cfg(probe, 2, 30, &[]),
+        ldap_throttle_cfg(probe, 2, 3, &["127.0.0.1"]),
         DataDir::new(),
         Some(probe),
     )
@@ -5116,9 +5122,10 @@ async fn run_wiring_login_throttle_takes_its_thresholds_from_ldap_config() {
     let client = reqwest::Client::new();
     let mut statuses = Vec::new();
     let mut retry_after = Vec::new();
-    for _ in 0..3 {
+    for forged in ["198.51.100.1", "198.51.100.2", "198.51.100.3"] {
         let resp = client
             .post(format!("{base}/api/auth/login"))
+            .header("x-forwarded-for", forged)
             .json(&serde_json::json!({ "username": "alice", "password": "" }))
             .send()
             .await
@@ -5131,10 +5138,23 @@ async fn run_wiring_login_throttle_takes_its_thresholds_from_ldap_config() {
                 .map(str::to_string),
         );
     }
-    assert_eq!(statuses, [401, 401, 429], "账号阈值 2 经 run() 装进限流");
+    assert_eq!(
+        statuses,
+        [401, 401, 429],
+        "账号阈值 2 经 run() 装进账号维度：{statuses:?}"
+    );
     assert!(
         retry_after[2].is_some() && retry_after[..2] == [None, None],
         "只有被拒的那次带 Retry-After：{retry_after:?}"
+    );
+    let mut statuses = Vec::new();
+    for account in ["bob", "carol", "dave", "erin"] {
+        statuses.push(forged_login(&base, "198.51.100.9", account).await);
+    }
+    assert_eq!(
+        statuses,
+        [401, 401, 401, 429],
+        "地址阈值 3 经 run() 装进地址维度：{statuses:?}"
     );
 }
 
@@ -5161,7 +5181,7 @@ async fn run_wiring_login_throttle_gets_the_trusted_proxy_list() {
         "198.51.100.2",
         "198.51.100.2",
     ] {
-        statuses.push(forged_login(&base, forged).await);
+        statuses.push(forged_login(&base, forged, "alice").await);
     }
     assert_eq!(
         statuses,

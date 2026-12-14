@@ -1,28 +1,30 @@
 //! 登录失败限流的日志留痕（语义见 docs/architecture.md §10）：被拒的尝试
-//! 不落审计行、不外呼，只进日志——拦着的键累计被拒第 1 次与之后每个数量级
-//! 各告警一行（WARN，带账号、地址、在拦的维度与累计数），其余每次一行 debug。
+//! 不落审计行、不外呼，只进日志——告警节律见 lingtai-identity `login.rs` 的
+//! `refusal_worth_a_warning`（WARN 行带账号、地址、在拦的维度与累计数），
+//! 其余每次一行 debug。
 //!
 //! 单独成一个测试文件、不并入 `tests/login_throttle.rs`：断言靠捕获 tracing
-//! 输出（`common::log_capture`），而 tracing 的 callsite 兴趣缓存是进程级且
-//! 粘住的——同一个日志点若先在没有 subscriber 的线程上第一次求值（同一
-//! 二进制里并行跑的别的用例也会走到被拒这一步），就被钉成 never，之后装上
-//! subscriber 也捕不到。本文件只有这一条用例，那两个日志点只在这里求值。
-//! 缺省策略（账号 10 次 / 15 分钟）：空口令连错 10 次把账号维度打满——空口令
-//! 计失败且不外呼——再连打 100 次看日志。
+//! 输出（`common::log_capture`）。tracing 的 callsite 兴趣缓存是进程级的：
+//! `log_capture` 建订阅器时会全量重算一次，但此后、本线程求值某日志点之前，
+//! 它若先在没有 subscriber 的线程上求值（并入别的用例后，并行跑的用例也
+//! 会走到被拒这一步），就被钉成 never 直到下一次重算，装了也捕不到（并入
+//! 时实测约 1/20）。本文件只有这一条用例，那两个日志点只在这里求值。
+//! 缺省策略（账号 10 次 / 15 分钟）：验证器编排 10 次凭据错，同一个错口令
+//! 连打 10 次把账号维度打满，再连打 100 次看日志。
 
 mod common;
 
 use axum::body::Body;
 use axum::extract::Request;
 use lingtai_server::LdapCfg;
-use lingtai_server::ldap::MockVerifier;
+use lingtai_server::ldap::{LdapError, MockVerifier};
 use std::sync::Arc;
 use tower::ServiceExt;
 
 use common::DataDir;
 
-/// `POST /api/auth/login`，alice 的空口令；返回状态码。
-async fn empty_password(app: &axum::Router) -> u16 {
+/// `POST /api/auth/login`，alice 的错口令；返回状态码。
+async fn wrong_password(app: &axum::Router) -> u16 {
     app.clone()
         .oneshot(
             Request::builder()
@@ -34,7 +36,7 @@ async fn empty_password(app: &axum::Router) -> u16 {
                     40000,
                 )))
                 .body(Body::from(
-                    serde_json::json!({ "username": "alice", "password": "" }).to_string(),
+                    serde_json::json!({ "username": "alice", "password": "wrong" }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -59,16 +61,19 @@ async fn refused_attempts_leave_a_trace_in_the_log() {
         Arc::clone(&mock),
     );
     for _ in 0..10 {
-        assert_eq!(empty_password(&app).await, 401);
+        mock.script(Err(LdapError::InvalidCredentials));
+        assert_eq!(wrong_password(&app).await, 401);
     }
 
     let (_guard, log) = common::log_capture();
     let mut statuses = Vec::new();
     for _ in 0..100 {
-        statuses.push(empty_password(&app).await);
+        statuses.push(wrong_password(&app).await);
     }
     assert_eq!(statuses, [429; 100]);
-    assert_eq!(mock.recorded().len(), 0, "空口令与被拒的尝试都不外呼");
+    // 同一个请求放行时会外呼（上面 10 次都有记录）：被拒的这 100 次一条
+    // 记录都没多——脚本此时已耗尽，外呼即放行、即 200
+    assert_eq!(mock.recorded().len(), 10, "被拒的尝试不外呼");
     assert_eq!(
         lt.store
             .list_events_by_kind("user.login_failed", 200)
@@ -79,7 +84,7 @@ async fn refused_attempts_leave_a_trace_in_the_log() {
         "被拒的尝试不落审计行"
     );
 
-    let out = log.take();
+    let out = log.output();
     let refused_of = |line: &str| {
         line.split_whitespace()
             .find_map(|field| field.strip_prefix("refused="))

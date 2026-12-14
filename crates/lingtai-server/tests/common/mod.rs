@@ -306,8 +306,9 @@ pub(crate) async fn create_user_token(
 }
 
 /// 捕获 tracing 输出的共享缓冲（MakeWriter）；[`log_capture`] 装成线程
-/// 局部默认 subscriber。原 serve.rs 两处用例的本地定义上移，登录限流的
-/// 日志留痕用例同法消费（纯重构零行为）。
+/// 局部默认 subscriber。原 serve.rs 两处用例的本地定义上移到这（那两处
+/// 仍各自装 subscriber、只收 INFO 及以上）；`tests/dream_sched.rs` 另有
+/// 一份同形定义，装的是进程级默认 subscriber。
 ///
 /// `#[allow(dead_code)]`：同 [`DataDir`] 的 per-binary subset 豁免。
 #[allow(dead_code)]
@@ -334,7 +335,7 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
 impl SharedBuf {
     /// 到目前为止捕获到的输出（缓冲不清空）。
     #[allow(dead_code)]
-    pub(crate) fn take(&self) -> String {
+    pub(crate) fn output(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }
@@ -343,10 +344,13 @@ impl SharedBuf {
 /// 缓冲：本线程上 poll 的请求（oneshot）打的日志都进缓冲。不装全局，免
 /// 全套件并行串扰；守卫析构即还原。
 ///
-/// 适用边界：要捕的日志点不能被同一测试二进制里**并行跑的别的用例**先
-/// 求值——tracing 的 callsite 兴趣缓存是进程级且粘住的，日志点若先在
-/// 没有 subscriber 的线程上第一次求值就被钉成 never，这里装了也捕不到
-///（实测约 1/20 概率）。会并行触达同一日志点的用例，单独成文件。
+/// 适用边界：只捕本线程 poll 的请求（oneshot）打的日志——`tokio::spawn`
+/// 出去的任务捕不到，那种场景装进程级默认 subscriber（`tests/dream_sched.rs`
+/// 先例）。tracing 的 callsite 兴趣缓存是进程级的：本函数开头的
+/// `Dispatch::new` 会全量重算一遍，把此前被钉成 never 的修回；`set_default`
+/// 不重算。此后、本线程求值某日志点之前，它若先在没有 subscriber 的线程
+/// 上求值，就被钉成 never 直到下一次重算，这里装了也捕不到（实测约 1/20）。
+/// 会并行触达同一日志点的用例，单独成文件。
 ///
 /// `#[allow(dead_code)]`：同 [`DataDir`] 的 per-binary subset 豁免。
 #[allow(dead_code)]
