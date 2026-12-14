@@ -554,7 +554,7 @@ Cost: the CLI-reported nominal cost was $5.81 over 21 sessions (C1 $1.11, C2 $1.
 
 ### 3.1 The standard and its entry point
 
-Full-suite criteria: **2337 tests pass / 100 test targets** (calibrated 2026-12-14 at the retrieval feedback retirement batch's branch tip `618837f7` — the previous calibration, 2026-12-13 at the occurred_at batch merge point, read 2362 / 101; this batch is a retirement, a net −25 tests (33 removed, 8 added) and −1 test file (3 deleted, 2 added); before that, 2026-12-05, read 1944 / 82 — the test face grows with each milestone and shrinks when a feature is retired; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
+Full-suite criteria: **2275 tests pass / 98 test targets** (calibrated 2026-12-14 at the memory-edge graph retirement batch's code tip `82ee0133` — the previous calibration, the same day at the retrieval feedback retirement batch's tip `618837f7`, read 2337 / 100; this batch is a retirement, a net −62 tests (70 removed, 8 added) and −2 test targets (3 test files deleted, 1 added); before that, 2026-12-13 at the occurred_at batch merge point read 2362 / 101, and 2026-12-05 read 1944 / 82 — the test face grows with each milestone and shrinks when a feature is retired; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
 
 The standard entry `scripts/test-all.sh` runs four stages:
 

@@ -192,8 +192,6 @@
 - **随归档会失效的路径**：本批在现行文档里新增四处指向 `docs/specs/2026-12-13-occam-b-feedback-retire.md` 的路径（architecture ×2、frozen-contracts ×2），批 J 有两处（testing ×2）；下次文档巡检把在飞账本挪进 `docs/archive/specs/` 时一并改。
 - **存量失实两处**：`docs/integrations*.md` 引用的 `assets/arch.png` 不存在；`crates/lingtai-server/src/api/mod.rs` 仍写会话结束 hook「整文件不切段」（hook 批次后已是逐段）。
 
-## 八、收口记档
-
 ## 八、收口记档（2026-12-14）
 
 **执行形态**：SDD（实现者 → 任务级评审 → 整分支终审），分支 `occam-b-feedback-retire`，分支点 main `971c1052`（执行期间 main 未移动）。Task 0（工作树、私有测试库、基线）与 Task 8（全量门、验收、浏览器级验证、三道行为门、终扫、收口）由控制者执行；Task 1–5（代码）由 sonnet 实现者完成，Task 6–7（文档）由 opus 实现者完成，任务级评审者为 sonnet；整分支终审由两位 opus 并行（代码面、文档面）。

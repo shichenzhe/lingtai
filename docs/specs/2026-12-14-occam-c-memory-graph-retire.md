@@ -191,7 +191,53 @@
 - **`memory_edges` 整表 DROP**：给存量一个版本的缓冲后，在下一版 schema 里连同 purge / 合规清除的删行一并移除。触发条件：本批合入后的下一个 schema 版本号变更。
 - **实体图的图数据库承载**：触发条件是实体邻域查询在真实数据量上成为瓶颈（先量 `entity_neighborhood` 的 P95）。
 - **种类目录的 `retired` 标记**：与批 A / B 的同一条合并。
+- **`crates/lingtai-store/src/backend/trait_def.rs` 的悬空内链**（终审顺带发现，批前已有）：`[``crate::graph``]` 等 7 处 rustdoc 内链在 lingtai-store 里没有目标（`cargo doc` 的告警面）。随下一次动这个文件时清。
+- **purge 用例的 `dst_id IN (…)` 分支没有独立钉住**（终审顺带发现，批前已有）：合法数据下边两端同 scope，`src_id IN` 与 `dst_id IN` 两分支同真同假，单靠前者就能让现有断言通过。随 `memory_edges` 整表 DROP 的欠账了结，不为它单独补用例。
 
-## 八、收口记档
+## 八、收口记档（2026-12-14）
 
-（执行后填：提交序列、执行中改判、评审轨迹、读数表。）
+**执行形态**：SDD（实现者 → 任务级评审 → 整分支终审），分支 `occam-c-memory-graph-retire`，自批 B 尖端 `2f093343` 线性叠放（批 B 停在合并确认点，未合入 main `971c1052`；执行期间 main 未移动，仍是 `c95e3d94`）。Task 0（工作树、私有测试库、行为门仪器）与 Task 11（全量门、验收、浏览器级、行为门、终扫、收口）由控制者执行；Task 1–8（代码）由 sonnet 实现者完成，Task 9–10（文档）由 opus 实现者完成；任务级评审者为 sonnet（Task 6 存储层那一刀用 opus）；整分支终审由三位 opus 并行（代码面两份——域核心、装配与前端；文档面一份），终审修复是一次派单。计划「与规格的出入」十二条在开工前全部采纳并同步进本规格书。
+
+**规模**（相对批 B 尖端，到代码尖端 `82ee0133`）：126 文件 +3568 / −8800——代码面（`crates/` 与两个 `Cargo` 文件）89 文件 +746 / −8196；文档面 26 文件 +2743 / −314（其中规格书与实施计划 +2514）；脚本、环境、编排与样例配置 11 文件 +79 / −290。六个文件整删（`lingtai-dream/src/link.rs` 804 行、`lingtai-dream/tests/link.rs` 628、`lingtai-server/tests/graph.rs` 465、`static/js/graph.js` 319、`lingtai-memory/tests/graph_default.rs` 57、`static/html/graph.html` 17）；`lingtai-graph/src/lib.rs` 2771 → 9 行；`neo4rs` 与其独占依赖共 20 个「包@版本」条目退出 `Cargo.lock`；测试属性行删 70、增 8（净减 62），测试目标 100 → 98（删 3 个测试文件、增 1 个）。
+
+**提交序列**（相对批 B 尖端，自旧到新）：`9ec76455` 规格书 → `cb7ea767` 实施计划 → `6ef9a57f` link pass → `a14726a8` 规格更正（告警的「五级」）→ `cd135be8` 告警改回五级 → `be9632f4` `GET /api/graph` → `c3a8add3` `/app/graph` 页 → `6da6f6af` 评审收尾 → `ff6ac082` 图谱配置与装配 → `52ca7773` 图后端适配层与门面四方法 → `e0629215` 存储契约两方法 → `49dbc4ce` 评审收尾 → `7784c673` 评测预热 → `af43f3b5` 测试矩阵 → `768fd7f8` 评审收尾 → `23360c4d` 文档上半 → `4a46d7d6` 「规则级照常」措辞清理 → `ea44ca58` 文档下半 → `a471920b` 文档上半的评审收尾 → `b1d8713c` promote 送判注释 → `ab3182a3` 规格更正（升级锐边）→ `18075f68` 审计白名单括注 → `e00c6e98` 终审修复（代码面）→ `d4c4654e` 终审修复（文档面）→ `82ee0133` 两处注释对齐 → 收口记档（本节所在的提交，只动文档）。
+
+**执行中的改判**（编号接 §六）：
+
+1. **启动告警保留「五级」只删括注**（R-C-11）。计划与规格原文说告警会从「五级」变「四级」——错：「五级」数的是没有 `llm.chat` 就整级跳过的 encode / audit / upgrade / merge / profile（`dream_sched.rs` 的 rustdoc 与 `run.rs` 的告警同口径），链接级无 chat 时降级跑纯规则边、从不在这个计数里。Task 1 的任务级评审以提交史与现行注释为证指出（Important 1），规格 §3.1 更正（`a14726a8`），修复回合改回（`cd135be8`）。首笔代码提交 `6ef9a57f` 的标题仍写着「启动告警改四级」，标题是错的。代价：多一轮修复。
+2. **会漂的计数去数字而不重写**（R-C-12，沿批 B 的 R-B-17）。`config/tests.rs` 三处键数 rustdoc（原文 67 / 80 / 81 早已漂移）、Task 1 修复回合一并收的同文件三处（chat_small 日志串与注释的「六 pass」、画像级注释的「第六级」）、`trait_def.rs` 首行的「120 法」（现况 131 个方法行），以及终审后的 `api/dream.rs`「一轮 ≤ 九个 kind」与 `tests/dream_sched.rs` 的序数——都改成不带数字的表述；清单本身由紧随其后的等值断言锁着。代价：读者少一个规模感。
+3. **Task 6 的实现者对 store crate 设两路私有库 DSN 跑 PG 臂**（R-C-13）。`lingtai_r` / `lingtai_rpg` 是本轮专用库、无跨进程共享，不触「共享测试库互 truncate」的坑；这一刀改的正是 PG 侧的 DAO 与钩子，只跑 sqlite 臂等于把 PG 臂的风险全部推到全量门。
+4. **`environments/pg17-all/` 不动、记欠账**（R-C-8 的兜底分支落地）。验证构建要读 `environments/pg17-all/build/` 下的 deb 产物，用户的全局权限规则拒绝读任何 build 目录（控制者实测 `ls` / `stat` 被拒），也不借 docker 构建上下文绕过。口径统一写成「镜像定义仍带 AGE 扩展、测试矩阵不再使用 AGE 库；去 AGE 的镜像定义待一次构建验证」；同目录 `docker-compose.yml` 的「AGE 由会话 LOAD」注释因此仍过时，随这条欠账一起处理。
+5. **低置信提示的 wire 值 `rephrase-or-graph` 不动**（R-C-14）。它是文档在册的稳定契约（api 两语、configuration 两语），`tests/search_hint.rs` 有断言；值里的「graph」读作仍在的实体图谱照样成立，改名是纯涟漪。`crates/lingtai-search/src/engine.rs` 的 rustdoc 改指 `/api/graph/entities`。
+6. **批 C 的契约记档落在「门槛（每批）」清单第 6 条，不进「已记录的 MCP wire 破例」清单**（R-C-15）。批 C 对 MCP wire 零变更（`crates/lingtai-mcp` 自批 B 尖端起唯一的改动是 `tests/direct.rs` 的测试替身删两段契约转发）；放进 MCP 破例清单会让该节标题与中文「仅此三处受认可」失真。计划 Task 10 的 Step 5.2 原文作废，中文计数句不动。
+7. **升级锐边不是本批独有**（R-C-16）。计划与规格原文「这是照样例配置的部署升级时人人会撞上的第一次退役 / 升级影响比前几批大」与 git 史不符：main 尖端 `c95e3d94`（批 B 之前）的两份样例里，`[dream.link]` 段、`[dream.feedback]` 段、`search.exposure_log = true`、`graph_backend = "relational"` 全是生效行，批 B 删键时照样例配置的部署同样启动失败。Task 10 的实现者发现并拦下，规格 §3.4 更正（`ab3182a3`）；终审的文档面又指出升级须知只点了 `graph_backend` 一行、漏了同样生效的 `[dream.link]` 段（解析在第一个未知字段处就停，只删一行下次启动接着报 `link`——用 debug 二进制对批前样例实测过），随终审修复补全六处文档与规格书三处。
+8. **存量失实的文案顺手改准，范围限于被本批变成假话的**（R-C-17）：(a) 无 chat 时 dream 里没有任何纯规则级（`entity` / `promote` 在 pass 内以 `skipped_reason = "no chat"` 自跳过），调度器的两条日志文案与 rustdoc、`run.rs` / `config.rs` 里的「规则级照常 / 规则级各走各的降级」全部改掉（`4a46d7d6` 与终审修复；三处启动判据的语义不动）；(b) `promote.rs` 四处注释写「脱敏后截断 / 120 / 480」，而 `sanitize_for_judge` 的实现是任何长度不截断（`b1d8713c`）——本批的文档新句以实现为准，代码注释是唯一残差；(c) `engine_stages.rs` 里检索图路「开时 / 关时」的旧说法（图路 2026-11-25 就废弃）。批前就与 link 无关的存量项只记档，见 §七 与下面「顺带发现」。
+9. **文档上半的评审收尾四条**（R-C-18）：快速数字表的行标签 `Graph engine` / `图引擎` 改 `Graph` / `图谱`（值格已换成实体图谱的三件套）；配方里「判别五 pass 调用量通常是主模型的 3-5 倍」去掉没随 link 退役重测的倍数；`memory_edges` DDL 块内两条写入时口径的注释不动（描述存量行的存储不变量，块首已有停写注）；两处格式偏离简报字面的处理接受（DDL 续行缩进取文件既有的 34 列；`data-model.svg` 英文新标签字号 10 → 9，本机渲染两侧留 10.7 / 8.8px）。
+10. **两个实现者并行时的提交纪律**（R-C-19）。文件面不相交的任务可以并行派实现者（Task 7 的评审与 Task 8、Task 9 的修复回合与 Task 10），但同一工作树里只允许一方暂存与提交——后进的一方只改不提交，由控制者在另一方提交之后统一提交；两方都会 `git add` 的窗口里，先提交的一方会把对方已暂存的文件卷进自己的提交。
+11. **终扫的允许项比计划多两类、行为门 C1 扩到 24 项并修正仪器**（R-C-20）。终扫多出的两类允许项是配置面的退役键锁（Task 4 的锁自带键名字面量）与 architecture 的两行退役记档（Task 9 的简报自己写的句子）。C1 新增一项核对调度器无 chat 告警的文案。对照臂的仪器坑：服务端静态资源是磁盘优先（编译期烤进的源码树路径 → CWD 相对 → 内嵌表），改前二进制照常起服时送出的是工作树现行 `static/`、不是它内嵌的改前副本——页面退役落地后对照臂两条假红。处置：两臂一律经 `sandbox-exec` 禁读该目录并换到中立 cwd，送出的都是各自内嵌的副本（发布形态）。对照臂首跑（06:03，22 / 22）时工作树的 `static/` 尚未改动，读数仍成立。
+12. **终审修复一次派单覆盖 25 条**（R-C-21）：本批引入的全部，加批前已有但被本批变成假话、或文件本批动过的；不修只记档 4 条。其中改了测试与脚本的五处——内嵌资产守卫补反向断言（内嵌表 ⊆ 磁盘）、cytoscape 用例真的锁「唯一消费方」、`/app/graph` 缺席断言扩到整个 `static/` 与 `locales/`、页面套件补回普通用户的正向侧栏断言并对两条 `/api/graph` 退役路由加空响应体断言、评测预热臂改回 `match` 以恢复穷尽性检查。
+
+**评审轨迹**：十个任务的任务级评审全部过审。Task 1 首审 Needs fixes（Important 1：告警「四级」是计划与规格之误；Minor 3）→ 修复回合 1 → 过；Task 2 Approved（Minor 2，无需改）；Task 3 Approved（Minor 2）→ 控制者收尾 `6da6f6af`；Task 4 Approved（Minor 3，皆无需改代码；`open_lingtai` 重写经评审逐步对照旧 relational 路径零漂移）；Task 5 Approved（Minor 1，不改）；Task 6 Approved（opus；Minor 9）→ 控制者收尾 `49dbc4ce`；Task 7 Approved（Minor 2：`if let` 失去穷尽性留给终审；一行重写注释里的过程编号不改）；Task 8 Approved（Minor 1）→ 控制者收尾 `768fd7f8`；Task 9 Approved（Minor 2）→ 修复回合 1 → 定向复审 4 / 4；Task 10 Approved（Minor 2）→ 控制者一笔 `18075f68`（两处申报偏离——删「第一次退役」、「图引擎配置键」——均核验成立）。整分支终审（`2f093343..18075f68`）：三份都无阻断合并的问题——代码面 A Critical 0 / Important 0 / Minor 12，代码面 B 0 / 0 / 12，文档面 0 / 2 / 8 → 一次修复派单 25 条（`e00c6e98`、`d4c4654e`、`82ee0133`）→ 定向复审「全部落实、无遗留、无越界」。
+
+**读数**：
+
+| 门 | 读数 | 测量点 |
+|---|---|---|
+| 全量门 `scripts/test-all.sh`（预跑） | ALL PASS，2274 通过 / 98 个测试目标 / 0 失败 / 0 忽略；728 秒 | 代码尖端 `768fd7f8` |
+| 全量门（最终） | ALL PASS，2275 通过 / 98 个测试目标 / 0 失败 / 0 忽略；703 秒 | 代码尖端 `82ee0133`（见下方「最终尖端复跑」） |
+| 端到端验收 `scripts/accept-m3.sh` | ALL PASS（两次，rc=0，SKIP 0） | `b1d8713c`、`82ee0133` |
+| 浏览器级全套 `scripts/ui-verify.sh`（源码树形态 + 发布形态替身 × 页面 / OAuth / 管理控制台） | 593 / 593 → 595 / 595（页面套件每形态 85 → 86：终审修复补的一条正向侧栏断言） | `b1d8713c` → `82ee0133` |
+| 行为门 C1（真二进制、无模型、内嵌静态资源形态，24 项） | 改前对照臂 24 / 24；改后臂 24 / 24 | 对照臂用批 B 代码面的二进制；改后臂 `4a46d7d6`、`82ee0133` 两次 |
+| 行为门 C2（调用方核实） | `GET /api/graph`（不含 `/api/graph/entities`）与 `/app/graph` 在 `integrations/`、两份样例配置、现行文档零引用，只剩退役锁、缺席断言、浏览器级脚本与退役记档；`graph_hits` 测试族的 diff 只有测试替身的两条转发；`cargo test -p lingtai-graph` 10 / 0，serve 的 `graph_hits` 族 2 / 0，MCP 三形态 direct 2 / rest 1 / smoke_stdio 1 | `b1d8713c`；终审修复后终扫在 `82ee0133` 复核仍为 0 |
+| 终扫（八模式 × 462 个文件） | 意外命中 0 | `b1d8713c`、`82ee0133` |
+| 测试增减 | 对账批 B 尖端的 2337 / 100：净减 62 条测试（删 70、增 8）、净减 2 个测试目标（删 3 个测试文件、增 1 个） | 全量门结果行求和 |
+
+C1 的 24 项：`GET /api/graph` 带凭证与不存在的种子都是路由层的空体 404；`/api/graph/entities` 真实种子仍 200、未知种子答带 JSON 的 404；`/app/graph` 页与 `static/js/graph.js` 404；`common.js` 的菜单与 `i18n.js` 不再有图谱入口与 `gph.*` 键；启动告警「五级」在场、括注已删；三处被删配置键起服失败并指名（`graph_backend` / `graph` / `link`）；`/mcp tools/list` 仍十二件；`eval --help` 保留 `--warmup-secs` 且不再写边集；PG 零图谱配置能起（私有库）；无 chat 时调度器告警在场且不再写「规则级照常」。本批不改任何 prompt（link 的 prompt 随模块删除）、不改检索可见性，真模型行为门不适用。
+
+**环境备注**：(1) Task 6 执行中上一个 Claude Code 进程退出，实现者随之丢失、没有汇报；控制者复核现场（尖端未动、21 个未提交文件全在 `crates/lingtai-store/src`）后派续做者「不要推倒重来」，只有 `rows.rs` 一处 rustdoc 需要按更正收行。(2) 机器在 08:15–08:58 之间停摆约 44 分钟（Task 9 的实现者相邻两次工具调用间隔 44 分钟），恢复后各方续跑、没有丢失工作。(3) 控制者自己的四处失误：Task 6 的收尾提交把「打印测试日志」与「提交」串在一条命令里、没先看 clippy（两处多余借用让 `-D warnings` 红，amend 修正）；Task 9 的派单说明把 `SHELL_TITLE_KEYS` 的行数写成 21（实为 22 行含登录页，工作台 21 页），即时更正；Task 5 的派单说明里带了一行拼错的 `CARGO_TARGET_DIR`（实现者没用它）；账本里凭印象写的「23 笔提交、100 文件」经原始命令核为 22 笔、121 文件。(4) 全量门经包装脚本跑：排队等别的会话的全量、LDAP 容器由脚本起停、PG 走本轮私有库 `lingtai_r` / `lingtai_rpg` / `lingtai_rrestore`（`test-all.sh` 对 DSN 是「未设才取缺省」的写法，私有库生效；日志头行打印的是缺省库名）。预跑时宿主 load1=8.20、`lingtai%` 库上有 1 条外部连接，没有出红。(5) 共享 PG 实例上留有 7 个 `lingtai_test_boot_a_<pid>` 库与 1 个更早的 `lingtai_test_ageboot_a_82398`（都是 0 连接——并发首连 / 并发建图用例被中断时的残留形态，来源未查明），还有一批里程碑时代的 `lingtai_m5x`–`lingtai_m9x_*` 库；都不属于本批，没有动，留给用户处置。
+
+**顺带发现（批前已有，不在本批）**：`trait_def.rs` 的 7 处悬空 rustdoc 内链与 purge 用例 `dst_id IN` 分支未独立钉住——已记进 §七的欠账候选。服务端静态资源磁盘优先的设计（部署目录里放了 `./static/` 覆盖目录又没随版本刷新时，旧的壳页与侧栏入口还会被送出）——升级须知里加了提醒（部署文档 §4.3），设计本身不动。`docs/images/dream-passes*.svg` 第二行的空槽不重排；`data-model.svg` 英文新标签在缺 Helvetica / Arial 的环境里可能贴框。仓库外：用户本机的 `~/.lingtai-ui-verify/config-pg.toml` 还带着 `[storage.graph]` 与 `graph_backend = "age"`，本批合入后 PG 形态的 UI 验收会起不来，删掉这两行即可；项目记忆 `lingtai-pg-test-env` 的实例级引导步骤里关于 `lingtai_age` 库的说法也已过时。
+
+**停在合并确认点**（R-C-10）：分支尖端是 `82ee0133` 之上的收口记档提交（只动文档：本节、§七的欠账补记、`docs/specs/README.md` 与总账的状态行、`docs/testing*.md` 的全量标准校准句、批 B 规格书里一个重复的空标题）。不合并、不推送；合并后的 `docs/milestones*.md` 两语补行、合并点全量门沿前几批的收口手法，等用户发话。
+
+**最终尖端复跑**：收口记档落笔之后、提交之前，在代码尖端 `82ee0133` 加未提交的收口文档改动上跑 `scripts/test-all.sh`（没有测试读取文档文件，与在收口提交上跑等价）：ALL PASS，2275 通过 / 98 个测试目标 / 0 失败 / 0 忽略，703 秒；`panicked at` 只有允许项 `env_restore_guard_survives_panic`，`skip-warn` 只剩「测试服务端自带 pg_search」与未设的 rerank URL 两类。
