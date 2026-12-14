@@ -176,8 +176,8 @@ impl PgStore {
     ///   命中、计数恒 0（WHERE 刻意不含「actor 已是 purged 形态」支，
     ///   含之会把已改写行再计一遍）。payload 是 JSONB（恒合法 JSON），
     ///   `jsonb_typeof = 'object'` 守卫非对象行（数组/标量 `->>` 得
-    ///   NULL 不命中，实测无错路径）；改写用 `jsonb_set`（只动
-    ///   username 键，其余键原样）。
+    ///   NULL 不命中，实测无错路径）；改写用 `jsonb_set`（username 键
+    ///   改写、ip 键删除，其余键原样）。
     /// - tombstone 同事务末落（[`EVENT_USER_PURGED`]），payload 十一键
     ///   counts 与返回值同源。
     /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
@@ -362,14 +362,15 @@ impl PgStore {
             }
         };
         // ⑦ events 匿名化（两档恒做，幂等——单语句 CASE 形态见方法注；
-        //    白名单 kind 集 = ANY($4) 参数绑定，与 SQLite 版字面 IN 同集）
+        //    白名单 kind 集 = ANY($4) 参数绑定，与 SQLite 版字面 IN 同集；
+        //    payload.username 改写、payload.ip 键删除——`-` 对不存在的键原样返回）
         let events_anonymized = sqlx::query(
             "UPDATE events SET
                actor = CASE WHEN actor = $1::text THEN $2::text ELSE actor END,
                payload = CASE WHEN kind = ANY($4)
                                   AND jsonb_typeof(payload) = 'object'
                                   AND payload->>'username' = $3::text
-                             THEN jsonb_set(payload, '{username}', to_jsonb($2::text))
+                             THEN jsonb_set(payload - 'ip', '{username}', to_jsonb($2::text))
                              ELSE payload END
              WHERE actor = $1::text
                 OR (kind = ANY($4)

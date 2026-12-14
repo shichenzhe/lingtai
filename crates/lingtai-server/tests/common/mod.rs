@@ -304,3 +304,63 @@ pub(crate) async fn create_user_token(
         .expect("建号响应应含 token")
         .to_string()
 }
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter）；[`log_capture`] 装成线程
+/// 局部默认 subscriber。原 serve.rs 两处用例的本地定义上移到这（那两处
+/// 仍各自装 subscriber、只收 INFO 及以上）；`tests/dream_sched.rs` 另有
+/// 一份同形定义，装的是进程级默认 subscriber。
+///
+/// `#[allow(dead_code)]`：同 [`DataDir`] 的 per-binary subset 豁免。
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct SharedBuf(pub(crate) Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
+    type Writer = SharedBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl SharedBuf {
+    /// 到目前为止捕获到的输出（缓冲不清空）。
+    #[allow(dead_code)]
+    pub(crate) fn output(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// 装一个只写缓冲的线程局部默认 subscriber（debug 及以上），返回守卫与
+/// 缓冲：本线程上 poll 的请求（oneshot）打的日志都进缓冲。不装全局，免
+/// 全套件并行串扰；守卫析构即还原。
+///
+/// 适用边界：只捕本线程 poll 的请求（oneshot）打的日志——`tokio::spawn`
+/// 出去的任务捕不到，那种场景装进程级默认 subscriber（`tests/dream_sched.rs`
+/// 先例）。tracing 的 callsite 兴趣缓存是进程级的：本函数开头的
+/// `Dispatch::new` 会全量重算一遍，把此前被钉成 never 的修回；`set_default`
+/// 不重算。此后、本线程求值某日志点之前，它若先在没有 subscriber 的线程
+/// 上求值，就被钉成 never 直到下一次重算，这里装了也捕不到（实测约 1/20）。
+/// 会并行触达同一日志点的用例，单独成文件。
+///
+/// `#[allow(dead_code)]`：同 [`DataDir`] 的 per-binary subset 豁免。
+#[allow(dead_code)]
+pub(crate) fn log_capture() -> (tracing::dispatcher::DefaultGuard, SharedBuf) {
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .finish();
+    let dispatch = tracing::Dispatch::new(sub);
+    (tracing::dispatcher::set_default(&dispatch), buf)
+}

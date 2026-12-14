@@ -218,6 +218,7 @@
 | 会话结束 hook 根治（feat/session-end-hook-flush） | 审计第三批设计稿的方案 C 落地：SessionEnd hook 只把会话文件路径登记进 `~/.lingtai/spool/`（垫片恒退出 0、不读会话文件），脱离会话的后台进程 `lingtai session flush --drain` 走与 `session ingest` 同一段代码投递，同键幂等收敛；失败分三类（瞬时：退避八轮后放弃、跨触发计满五次进 `failed/`；鉴权：整轮收手、留队；永久：直接隔离并附原因）；认领制保证一次投递只动自己那一份；旧版 `outbox/` 的整文件载荷自动转送；`session-start.sh` 开头补送上次放弃的；`lingtai doctor` 接脚本漂移提示与队列积压；三轮独立审查（20 + 13 + 12 条）全部处置。合并点全量门 2339 / 0；真模型实验 E-A / E-C 没跑 | 0f9027db |
 | occurred_at（奥卡姆批 J 一级） | 业务发生时间——`memories.occurred_at`（SQLite v28 / PG v29）；encode 取会话事件时间、upgrade 取簇最早、promote 与 audit 继承；`MemoryDto.occurred_at`；`since` / `until` 换轴到发生时间（`COALESCE(occurred_at, created_at)`）；镜像导出往返；eval `--qa-context-date` 改读列（指针回溯退役）；行为门 A / B / C 读数见 testing.md §2.6。合并点全量门 2362 / 0、验收 ALL PASS | 68146600 |
 | 速修第五批（fix-audit-batch5） | 登录失败限流与审计：按账号（10 次）与客户端地址（30 次）两个独立维度的滑动窗（15 分钟），配了 `[auth.ldap]` 即生效；到阈值答 429 且不外呼 LDAP；判定即占位，并发突发时真去验凭证的次数不超过阈值；每次真做了凭证校验的失败落一条 `user.login_failed`（`blocked_by` 标出落定时已到阈值的维度，不含口令）；认证失败审计中间件跳过登录端点（登录端点的 401 恒为口令错）；CLI 分辨两种 429。两路独立审查的处置、对标业界与读数见 `docs/specs/2026-12-12-code-audit-fixes.md` §十三。合并点全量门 2407 / 0 | dc1ee92f |
+| 速修第六批（fix-audit-batch6） | 登录限流的遗留项与客户端地址取值：按人抹除时删掉错口令 `user.login_failed` 行的 `ip` 键（按被尝试的用户名匹配）；`X-Forwarded-For` 的全部头行当同一个列表、在字节上自右向左读到第一个非受信地址即停（读不出的条目只在真实客户端右侧才让整个头作废）；限流地址键 IPv6 按 /64 计（审计行仍记精确地址）；被拒的尝试进日志留痕（每轮拦截第 1 次与之后每个数量级各一行告警）；补 `run()` 接线锚与「验证通过后答 503 也清账」的用例。NIST 的累计上限经核实后裁定不做。两路独立审查的处置与读数见 `docs/specs/2026-12-12-code-audit-fixes.md` §十四。合并点全量门 2421 / 0 | 9ecc9627 |
 
 ---
 

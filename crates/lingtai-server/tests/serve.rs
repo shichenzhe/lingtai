@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{DataDir, authed_test_app, create_user_via_api};
+use common::{DataDir, SharedBuf, authed_test_app, create_user_via_api};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -960,27 +960,6 @@ model = "bge-m3"
     assert_eq!(rr.api_key, None);
     // 只有 reranker、无 embedding：互不影响（向量召回关、精排开都是合法态）
     assert_eq!(cfg.llm.embedding, None);
-}
-
-/// 捕获 tracing 输出的共享缓冲（MakeWriter）。
-#[derive(Clone)]
-struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for SharedBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
-    type Writer = SharedBuf;
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
 }
 
 /// 以线程局部默认 subscriber 跑一次能力日志，返回捕获到的输出。
@@ -4776,15 +4755,20 @@ async fn spawn_run_serve(default_user: Option<&str>) -> (String, DataDir) {
         },
         ..Default::default()
     };
-    spawn_run_serve_cfg(cfg, DataDir::new()).await
+    spawn_run_serve_cfg(cfg, DataDir::new(), None).await
 }
 
 /// [`spawn_run_serve`] 的全量 cfg 形态（M45 T3）：调用方自带
 /// `ServeConfig`（`[llm.embedding]` 等按需注入——
 /// run() 配置接线锚需要真配置面起服）；`server.bind` 与
 /// `storage.data_dir` 由本 helper 覆写（随机端口 + 传入目录），就绪
-/// 探测与快败语义与 [`spawn_run_serve`] 同源。
-async fn spawn_run_serve_cfg(mut cfg: ServeConfig, dir: DataDir) -> (String, DataDir) {
+/// 探测与快败语义与 [`spawn_run_serve`] 同源。`probe_token`：鉴权开启的
+/// 形态下 `/api/index` 对无凭据请求答 401，就绪探测须带 bootstrap token。
+async fn spawn_run_serve_cfg(
+    mut cfg: ServeConfig,
+    dir: DataDir,
+    probe_token: Option<&str>,
+) -> (String, DataDir) {
     let port = {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
@@ -4798,13 +4782,14 @@ async fn spawn_run_serve_cfg(mut cfg: ServeConfig, dir: DataDir) -> (String, Dat
         let _ = err_tx.send(res.map(|()| String::new()).map_err(|e| e.to_string()));
     });
     let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
     let mut ready = false;
     for _ in 0..100 {
-        if let Ok(Ok(r)) = tokio::time::timeout(
-            Duration::from_secs(2),
-            reqwest::get(format!("{base}/api/index")),
-        )
-        .await
+        let mut probe = client.get(format!("{base}/api/index"));
+        if let Some(token) = probe_token {
+            probe = probe.bearer_auth(token);
+        }
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(2), probe.send()).await
             && r.status().as_u16() == 200
         {
             ready = true;
@@ -5052,6 +5037,133 @@ async fn run_wiring_direct_owner_defaults_to_default() {
         prop["sources"],
         serde_json::json!([format!("lt:edit:{mine}")]),
         "提案经 lt:edit: 指针锚定目标行"
+    );
+}
+
+/// 登录限流接线锚的起服配置：`[auth.ldap]`（地址指向不存在的端口——用例
+/// 只用空口令，计失败且不外呼，不依赖目录）+ bootstrap token（就绪探测用）
+/// + 按用例给的两个阈值与受信代理名单。
+fn ldap_throttle_cfg(probe: &str, per_account: u32, per_ip: u32, trusted: &[&str]) -> ServeConfig {
+    ServeConfig {
+        auth: Some(lingtai_server::AuthSection {
+            ldap: Some(lingtai_server::LdapCfg {
+                url: "ldap://127.0.0.1:1".into(),
+                dn_template: Some("uid={login},ou=people,dc=example,dc=com".into()),
+                login_max_failures_per_account: per_account,
+                login_max_failures_per_ip: per_ip,
+                ..lingtai_server::LdapCfg::default()
+            }),
+            oauth: None,
+        }),
+        server: lingtai_server::ServerCfg {
+            auth_token: Some(probe.into()),
+            trusted_proxies: trusted.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// 空口令登录（计失败、不外呼）；`forged` = 自填的 `X-Forwarded-For`。
+/// 返回状态码。
+async fn forged_login(base: &str, forged: &str, account: &str) -> u16 {
+    reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .header("x-forwarded-for", forged)
+        .json(&serde_json::json!({ "username": account, "password": "" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// 接线锚：run() 把 `[auth.ldap]` 的两个阈值键各装进登录失败限流自己的
+/// 维度（删掉接线行、恒用缺省策略的话此前只有真进程冒烟看得出来）。真
+/// 起服，账号阈值配 2、地址阈值配 3、受信代理 127.0.0.1，两次都走转发头：
+/// - 同一账号换着地址连打三次——前两次 401（早拒，各计一次失败），第三
+///   次 429。账号键没接过去（缺省 10）或两个键接反了（账号阈值成了 3），
+///   第三次都是 401；
+/// - 同一个地址换着账号连打四次——前三次 401，第四次 429。地址键没接
+///   过去（缺省 30）第四次仍是 401；接反了（地址阈值成了 2）是
+///   `[401, 401, 429, 429]`。
+#[tokio::test]
+async fn run_wiring_login_throttle_takes_its_thresholds_from_ldap_config() {
+    let probe = "tok-run-wiring-login-throttle";
+    let (base, _dir) = spawn_run_serve_cfg(
+        ldap_throttle_cfg(probe, 2, 3, &["127.0.0.1"]),
+        DataDir::new(),
+        Some(probe),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let mut statuses = Vec::new();
+    let mut retry_after = Vec::new();
+    for forged in ["198.51.100.1", "198.51.100.2", "198.51.100.3"] {
+        let resp = client
+            .post(format!("{base}/api/auth/login"))
+            .header("x-forwarded-for", forged)
+            .json(&serde_json::json!({ "username": "alice", "password": "" }))
+            .send()
+            .await
+            .unwrap();
+        statuses.push(resp.status().as_u16());
+        retry_after.push(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        );
+    }
+    assert_eq!(
+        statuses,
+        [401, 401, 429],
+        "账号阈值 2 经 run() 装进账号维度：{statuses:?}"
+    );
+    assert!(
+        retry_after[2].is_some() && retry_after[..2] == [None, None],
+        "只有被拒的那次带 Retry-After：{retry_after:?}"
+    );
+    let mut statuses = Vec::new();
+    for account in ["bob", "carol", "dave", "erin"] {
+        statuses.push(forged_login(&base, "198.51.100.9", account).await);
+    }
+    assert_eq!(
+        statuses,
+        [401, 401, 401, 429],
+        "地址阈值 3 经 run() 装进地址维度：{statuses:?}"
+    );
+}
+
+/// 接线锚：run() 把 `[server] trusted_proxies` 交给登录失败限流的地址维度
+///（漏了这一步，反代之后的全部客户端共用代理那一个地址窗）。真起服，受信
+/// 代理 = 127.0.0.1，地址阈值配 2、账号阈值放到够不着：同一自填地址第三次
+/// 429，换一个自填地址又是新窗——名单没接过去的话键恒为对端，第四次起
+/// 全是 429。
+#[tokio::test]
+async fn run_wiring_login_throttle_gets_the_trusted_proxy_list() {
+    let probe = "tok-run-wiring-trusted-proxies";
+    let (base, _dir) = spawn_run_serve_cfg(
+        ldap_throttle_cfg(probe, 100, 2, &["127.0.0.1"]),
+        DataDir::new(),
+        Some(probe),
+    )
+    .await;
+    let mut statuses = Vec::new();
+    for forged in [
+        "198.51.100.1",
+        "198.51.100.1",
+        "198.51.100.1",
+        "198.51.100.2",
+        "198.51.100.2",
+        "198.51.100.2",
+    ] {
+        statuses.push(forged_login(&base, forged, "alice").await);
+    }
+    assert_eq!(
+        statuses,
+        [401, 401, 429, 401, 401, 429],
+        "转发头里的地址是地址维度的键"
     );
 }
 
@@ -6058,15 +6170,21 @@ fn anon_limited_app_with(
 }
 
 /// 注入 ConnectInfo extension 的无凭据 GET（anon IP 键数据源——生产
-/// `into_make_service_with_connect_info` 注入同款 extension）。
-async fn get_anon_ip(app: &axum::Router, uri: &str, ip: [u8; 4]) -> axum::http::Response<Body> {
+/// `into_make_service_with_connect_info` 注入同款 extension）；`ip` 给
+/// `[u8; 4]` 或 `std::net::IpAddr`（IPv6 对端）。
+async fn get_anon_ip(
+    app: &axum::Router,
+    uri: &str,
+    ip: impl Into<std::net::IpAddr>,
+) -> axum::http::Response<Body> {
     app.clone()
         .oneshot(
             Request::builder()
                 .uri(uri)
-                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-                    ip, 40000,
-                ))))
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    ip.into(),
+                    40000,
+                )))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -6149,21 +6267,22 @@ async fn anon_ip_rate_limit_429_token_exempt_and_ui_passthrough() {
     assert_eq!(v["auth"]["anon_throttled"], 1);
 }
 
-/// [`get_anon_ip`] 的带转发头形态：`xff = Some(..)` 时附
-/// `X-Forwarded-For`（反代转发的请求形状）。
+/// [`get_anon_ip`] 的带转发头形态（反代转发的请求形状）：`xff` 每项一条
+/// `X-Forwarded-For` 头行。
 async fn get_anon_fwd(
     app: &axum::Router,
     uri: &str,
-    ip: [u8; 4],
-    xff: Option<&str>,
+    ip: impl Into<std::net::IpAddr>,
+    xff: &[&str],
 ) -> axum::http::Response<Body> {
     let mut b = Request::builder()
         .uri(uri)
-        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-            ip, 40000,
-        ))));
-    if let Some(v) = xff {
-        b = b.header("x-forwarded-for", v);
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            ip.into(),
+            40000,
+        )));
+    for line in xff {
+        b = b.header("x-forwarded-for", *line);
     }
     app.clone()
         .oneshot(b.body(Body::empty()).unwrap())
@@ -6186,12 +6305,12 @@ async fn anon_ip_rate_limit_uses_forwarded_for_behind_trusted_proxy() {
         &["127.0.0.1", "10.0.0.0/8"],
     );
     // 代理（127.0.0.1，受信）转发的客户端 A：第 2 次 429
-    let a = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], Some("198.51.100.1")).await;
+    let a = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], &["198.51.100.1"]).await;
     assert_eq!(a.status(), StatusCode::UNAUTHORIZED);
-    let a2 = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], Some("198.51.100.1")).await;
+    let a2 = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], &["198.51.100.1"]).await;
     assert_eq!(a2.status(), StatusCode::TOO_MANY_REQUESTS, "同一客户端打满");
     // 另一客户端经同一代理：新配额
-    let b = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], Some("198.51.100.2")).await;
+    let b = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], &["198.51.100.2"]).await;
     assert_eq!(
         b.status(),
         StatusCode::UNAUTHORIZED,
@@ -6202,7 +6321,7 @@ async fn anon_ip_rate_limit_uses_forwarded_for_behind_trusted_proxy() {
         &app,
         "/api/stats",
         [10, 0, 0, 9],
-        Some("1.2.3.4, 198.51.100.2, 10.0.0.5"),
+        &["1.2.3.4, 198.51.100.2, 10.0.0.5"],
     )
     .await;
     assert_eq!(
@@ -6211,27 +6330,74 @@ async fn anon_ip_rate_limit_uses_forwarded_for_behind_trusted_proxy() {
         "落在真实客户端 198.51.100.2（配额已用完），不是自填的 1.2.3.4"
     );
     // 直连伪造：对端不在受信网段，头不读——换头也换不出新配额
-    let d1 = get_anon_fwd(
-        &app,
-        "/api/stats",
-        [203, 0, 113, 50],
-        Some("198.51.100.200"),
-    )
-    .await;
+    let d1 = get_anon_fwd(&app, "/api/stats", [203, 0, 113, 50], &["198.51.100.200"]).await;
     assert_eq!(d1.status(), StatusCode::UNAUTHORIZED);
-    let d2 = get_anon_fwd(
-        &app,
-        "/api/stats",
-        [203, 0, 113, 50],
-        Some("198.51.100.201"),
-    )
-    .await;
+    let d2 = get_anon_fwd(&app, "/api/stats", [203, 0, 113, 50], &["198.51.100.201"]).await;
     assert_eq!(d2.status(), StatusCode::TOO_MANY_REQUESTS, "直连换头无效");
     // 受信代理没带转发头：退回按代理计
-    let e = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 2], None).await;
+    let e = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 2], &[]).await;
     assert_eq!(e.status(), StatusCode::UNAUTHORIZED);
-    let e2 = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 2], None).await;
+    let e2 = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 2], &[]).await;
     assert_eq!(e2.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// 代理把追加的地址写成另一条 `X-Forwarded-For` 头行（不并入同一行）：
+/// 多条头行当一行读——客户端自填的第一行不采信，换自填行换不出新配额。
+#[tokio::test]
+async fn anon_ip_rate_limit_reads_forwarded_for_lines_as_one() {
+    let dir = DataDir::new();
+    let (app, _lt) = anon_limited_app_with(dir.path(), 1, "m101-bootstrap", &["127.0.0.1"]);
+    let first = get_anon_fwd(
+        &app,
+        "/api/stats",
+        [127, 0, 0, 1],
+        &["9.9.9.1", "198.51.100.1"],
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+    let again = get_anon_fwd(
+        &app,
+        "/api/stats",
+        [127, 0, 0, 1],
+        &["9.9.9.2", "198.51.100.1"],
+    )
+    .await;
+    assert_eq!(
+        again.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "计的是代理追加的那个地址，不是自填的第一行"
+    );
+    let other = get_anon_fwd(
+        &app,
+        "/api/stats",
+        [127, 0, 0, 1],
+        &["9.9.9.1", "198.51.100.2"],
+    )
+    .await;
+    assert_eq!(
+        other.status(),
+        StatusCode::UNAUTHORIZED,
+        "别的客户端不受牵连"
+    );
+}
+
+/// IPv6 按 /64 计：同一个 /64 里的地址共用配额（一个终端至少握有整个
+/// /64，逐地址计数等于没限）；别的 /64 不受牵连。
+#[tokio::test]
+async fn anon_ip_rate_limit_counts_ipv6_per_prefix() {
+    let dir = DataDir::new();
+    let (app, _lt) = anon_limited_app(dir.path(), 1, "m101-bootstrap");
+    let peer = |raw: &str| std::net::IpAddr::V6(raw.parse().unwrap());
+    let a = get_anon_ip(&app, "/api/stats", peer("2001:db8::1")).await;
+    assert_eq!(a.status(), StatusCode::UNAUTHORIZED);
+    let b = get_anon_ip(&app, "/api/stats", peer("2001:db8::ffff:1")).await;
+    assert_eq!(
+        b.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "同 /64 内轮换地址换不出新配额"
+    );
+    let c = get_anon_ip(&app, "/api/stats", peer("2001:db8:0:1::1")).await;
+    assert_eq!(c.status(), StatusCode::UNAUTHORIZED, "别的 /64 新配额");
 }
 
 /// anon 限流缺省关零漂移（M101 C5）：anon_per_min = 0 → 无凭据连打全

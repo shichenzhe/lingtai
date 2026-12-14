@@ -352,7 +352,8 @@ impl SqliteStore {
                 (transcripts, handoffs)
             }
         };
-        // ⑦ events 匿名化（两档恒做，幂等——单语句 CASE 形态见方法注）
+        // ⑦ events 匿名化（两档恒做，幂等——单语句 CASE 形态见方法注）：
+        //    payload.username 改写、payload.ip 键删除（键不在时 json_remove 原样返回）
         let kinds = PURGE_PAYLOAD_KINDS.join("', '");
         let events_anonymized = tx
             .execute(
@@ -363,7 +364,7 @@ impl SqliteStore {
                                           AND json_valid(payload)
                                           AND json_type(payload) = 'object'
                                           AND json_extract(payload, '$.username') = ?3
-                                     THEN json_set(payload, '$.username', ?2)
+                                     THEN json_set(json_remove(payload, '$.ip'), '$.username', ?2)
                                      ELSE payload END
                      WHERE actor = ?1
                         OR (kind IN ('{kinds}')

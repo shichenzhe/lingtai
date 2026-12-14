@@ -14,7 +14,8 @@
 //! 4. 登录失败限流（[`crate::login_throttle`]，白名单之后、外呼之前）与
 //!    LDAP 验证（[`crate::ldap::LdapVerifier`]，装配注入）：地址与账号
 //!    两个维度在窗内的次数任一到阈值 → 429——这次不验凭证（被拒的
-//!    尝试若记账，刷请求就能把封期无限续下去）；放行即占位，凭据错 →
+//!    尝试若记账，刷请求就能把封期无限续下去；留痕只进日志，告警节律见
+//!    `refusal_worth_a_warning`）；放行即占位，凭据错 →
 //!    401（占位留作一次失败、落审计 `user.login_failed`；凭证验证通过
 //!    清该账号的失败）；上游不可达/超时 → 503（占位撤回、不算失败；
 //!    对称 L0「上游错如实 503」——通用文案，细节只进服务端日志）；
@@ -192,6 +193,26 @@ async fn login_audit(
     }
 }
 
+/// 审计 payload `blocked_by` 的值：在阈值上的维度名（日志行把同一份
+/// `Reached` 展成两个布尔字段，不走这里）。
+fn dimensions(reached: Reached) -> Vec<&'static str> {
+    [("account", reached.account), ("ip", reached.ip)]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(dimension, _)| dimension)
+        .collect()
+}
+
+/// 被拒的尝试留痕的节律：第 1 次与之后每个数量级（10、100、1000…）各
+/// 告警一行，其余只进 debug——洪水期间每个键的告警有上限，规模仍看得出。
+fn refusal_worth_a_warning(refused: u64) -> bool {
+    let mut n = refused;
+    while n >= 10 && n.is_multiple_of(10) {
+        n /= 10;
+    }
+    n == 1
+}
+
 /// 等待秒数（`Retry-After` 与响应体用）：向上取整——宁让客户端晚半秒
 /// 重试，不让它撞在窗尾上再吃一次拒绝；至少 1。
 fn ceil_secs(d: Duration) -> u64 {
@@ -212,11 +233,6 @@ async fn login_failed(ctx: &LoginCtx, username: &str, reached: Reached) {
             "login: 失败次数达到上限，暂缓接受登录"
         );
     }
-    let blocked_by: Vec<&str> = [("account", reached.account), ("ip", reached.ip)]
-        .into_iter()
-        .filter(|(_, on)| *on)
-        .map(|(dimension, _)| dimension)
-        .collect();
     let e = NewEvent {
         kind: USER_EVENT_LOGIN_FAILED.to_string(),
         actor: "anonymous".to_string(),
@@ -225,7 +241,7 @@ async fn login_failed(ctx: &LoginCtx, username: &str, reached: Reached) {
             "username": username,
             "ip": guard.ip(),
             "face": guard.face(),
-            "blocked_by": blocked_by,
+            "blocked_by": dimensions(reached),
         }),
     };
     if let Err(err) = ctx.store.events().append_event(&e).await {
@@ -265,10 +281,24 @@ pub async fn login_core(
     //    `attempt` 析构撤回；判定与占位在同一次加锁里，并发突发也突不破阈值
     let attempt = match ctx.throttle.reserve(&username, Instant::now()) {
         Ok(attempt) => attempt,
-        Err(retry_after) => {
-            tracing::debug!(account = %username, "login: 失败次数已达上限，这次不验凭证");
+        Err(denied) => {
+            // 被拒的不记账、不落审计（刷请求就不能把封期续下去、把审计刷爆），
+            // 留痕只进日志（告警节律见 `refusal_worth_a_warning`）
+            if refusal_worth_a_warning(denied.refused) {
+                tracing::warn!(
+                    account = %username,
+                    ip = ?ctx.throttle.ip(),
+                    account_threshold = denied.blocked_by.account,
+                    ip_threshold = denied.blocked_by.ip,
+                    retry_after_secs = ceil_secs(denied.retry_after),
+                    refused = denied.refused,
+                    "login: 失败次数已达上限，拒绝了一次登录（没有验凭证）"
+                );
+            } else {
+                tracing::debug!(account = %username, refused = denied.refused, "login: 失败次数已达上限，这次不验凭证");
+            }
             return Err(LoginDenied::Throttled {
-                retry_after_secs: ceil_secs(retry_after),
+                retry_after_secs: ceil_secs(denied.retry_after),
             });
         }
     };
@@ -291,9 +321,9 @@ pub async fn login_core(
             return Err(LoginDenied::Unreachable);
         }
     }
-    // 凭证已证实（含随后因账号禁用而 403 的情形）：清掉该账号的失败
-    // （手滑几次后登进来的人不再背着旧账）；这次尝试在地址上的占位
-    // 随 `attempt` 析构撤回
+    // 凭证已证实（含随后因账号禁用而答 403、存储层故障而答 503 的情形）：
+    // 清掉该账号的失败（手滑几次后登进来的人不再背着旧账）；这次尝试在
+    // 地址上的占位随 `attempt` 析构撤回
     ctx.throttle.verified(&username);
     // 5. users 表三分支：disabled / JIT 建号 / 继续发 token
     // TTL 生效值与到期串在分支前算好（两分支同吃）：JIT 首枚经
@@ -361,6 +391,28 @@ pub async fn login_core(
     // token 都真带到期，不为永久令牌（None）记虚值
     login_audit(ctx, USER_EVENT_TOKEN_ISSUED, &username, label, ttl).await;
     Ok((token, created))
+}
+
+#[cfg(test)]
+mod refusal_log_tests {
+    use super::refusal_worth_a_warning;
+
+    /// 被拒的尝试第 1 次一定留痕，之后每个数量级（10、100、1000…）各一行——
+    /// 洪水期间每个键的日志有上限，规模仍看得出来。
+    #[test]
+    fn a_refusal_is_reported_on_the_first_and_on_every_order_of_magnitude() {
+        assert!(!refusal_worth_a_warning(0), "0 次不是一次拒绝");
+        assert!(refusal_worth_a_warning(1));
+        for n in (2..100).filter(|n| *n != 10) {
+            assert!(!refusal_worth_a_warning(n), "{n} 次不单独告警");
+        }
+        assert!(refusal_worth_a_warning(10));
+        for n in [100u64, 1_000, 10_000, 1_000_000, 10_000_000_000] {
+            assert!(refusal_worth_a_warning(n), "{n}");
+        }
+        assert!(!refusal_worth_a_warning(1_000_000_000_000_000_001));
+        assert!(!refusal_worth_a_warning(u64::MAX));
+    }
 }
 
 #[cfg(test)]

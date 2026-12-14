@@ -6,9 +6,11 @@
 //! 装配：生产形态 AppState + `AuthFailThrottle::with_login_throttle`（策略
 //! 与受信代理网段按用例给；缺省策略那条走公共夹具 `ldap_test_app`）；
 //! MockVerifier 的脚本耗尽即放行——「被拒的尝试不外呼」靠调用记录数断言。
+//! 被拒尝试的日志留痕在 `tests/login_refusal_log.rs`（单独成文件的原因写在那里）。
 
 mod common;
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,9 +30,13 @@ use tower::ServiceExt;
 use common::DataDir;
 
 const BOOTSTRAP: &str = "tok-login-throttle-test";
-/// 三个不同的客户端地址。
-const A: [u8; 4] = [10, 0, 0, 1];
-const B: [u8; 4] = [10, 0, 0, 2];
+/// 两个不同的客户端地址。
+const A: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+const B: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+}
 
 fn policy(max_per_account: usize, max_per_ip: usize, window_secs: u64) -> LoginThrottlePolicy {
     LoginThrottlePolicy {
@@ -120,14 +126,15 @@ impl LdapVerifier for GateVerifier {
     }
 }
 
-/// 带对端地址与可选转发头的 POST（`ip = None` = 不带 ConnectInfo）。
+/// 带对端地址与转发头的 POST（`ip = None` = 不带 ConnectInfo；`xff`
+/// 每项一条 `X-Forwarded-For` 头行）。
 async fn post(
     app: &axum::Router,
     uri: &str,
     content_type: &str,
     body: String,
-    ip: Option<[u8; 4]>,
-    xff: Option<&str>,
+    ip: Option<IpAddr>,
+    xff: &[&str],
     lang: Option<&str>,
 ) -> axum::http::Response<Body> {
     let mut b = Request::builder()
@@ -135,12 +142,12 @@ async fn post(
         .uri(uri)
         .header("content-type", content_type);
     if let Some(ip) = ip {
-        b = b.extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+        b = b.extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
             ip, 40000,
-        ))));
+        )));
     }
-    if let Some(xff) = xff {
-        b = b.header("x-forwarded-for", xff);
+    for line in xff {
+        b = b.header("x-forwarded-for", *line);
     }
     if let Some(lang) = lang {
         b = b.header("cookie", format!("lt-lang={lang}"));
@@ -154,8 +161,8 @@ async fn post(
 /// `POST /api/auth/login`（JSON）。
 async fn rest(
     app: &axum::Router,
-    ip: Option<[u8; 4]>,
-    xff: Option<&str>,
+    ip: Option<IpAddr>,
+    xff: &[&str],
     username: &str,
     password: &str,
 ) -> axum::http::Response<Body> {
@@ -174,7 +181,7 @@ async fn rest(
 /// `POST /login`（表单）。
 async fn form(
     app: &axum::Router,
-    ip: Option<[u8; 4]>,
+    ip: Option<IpAddr>,
     username: &str,
     password: &str,
     lang: Option<&str>,
@@ -185,7 +192,7 @@ async fn form(
         "application/x-www-form-urlencoded",
         format!("username={username}&password={password}"),
         ip,
-        None,
+        &[],
         lang,
     )
     .await
@@ -252,11 +259,11 @@ async fn rest_login_is_refused_once_the_account_threshold_is_reached() {
     for _ in 0..3 {
         mock.script(Err(LdapError::InvalidCredentials));
         assert_eq!(
-            rest(&app, Some(A), None, "alice", "wrong").await.status(),
+            rest(&app, Some(A), &[], "alice", "wrong").await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
-    let resp = rest(&app, Some(A), None, "alice", "wrong").await;
+    let resp = rest(&app, Some(A), &[], "alice", "wrong").await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     let retry: u64 = resp
         .headers()
@@ -282,7 +289,7 @@ async fn the_form_face_shares_the_counter_and_speaks_the_visitor_language() {
     let (app, _lt, mock) = throttled_app(dir.path(), policy(3, 100, 900), &[]);
     for _ in 0..3 {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, Some(A), None, "alice", "wrong").await;
+        let _ = rest(&app, Some(A), &[], "alice", "wrong").await;
     }
     for (lang, needle) in [
         (None, "秒"),
@@ -307,14 +314,14 @@ async fn the_address_dimension_refuses_other_accounts_from_the_same_address() {
     let (app, _lt, mock) = throttled_app(dir.path(), policy(100, 3, 900), &[]);
     for name in ["alice", "bob", "carol"] {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, Some(A), None, name, "wrong").await;
+        let _ = rest(&app, Some(A), &[], name, "wrong").await;
     }
     assert_eq!(
-        rest(&app, Some(A), None, "dave", "wrong").await.status(),
+        rest(&app, Some(A), &[], "dave", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(
-        rest(&app, Some(B), None, "alice", "wrong").await.status(),
+        rest(&app, Some(B), &[], "alice", "wrong").await.status(),
         StatusCode::OK,
         "别的地址照常（脚本耗尽 = 放行）"
     );
@@ -328,10 +335,10 @@ async fn the_account_dimension_refuses_a_new_address() {
     let (app, _lt, mock) = throttled_app(dir.path(), policy(3, 100, 900), &[]);
     for octet in 1..=3u8 {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, Some([10, 0, 0, octet]), None, "alice", "wrong").await;
+        let _ = rest(&app, Some(v4(10, 0, 0, octet)), &[], "alice", "wrong").await;
     }
     assert_eq!(
-        rest(&app, Some([10, 0, 0, 9]), None, "alice", "wrong")
+        rest(&app, Some(v4(10, 0, 0, 9)), &[], "alice", "wrong")
             .await
             .status(),
         StatusCode::TOO_MANY_REQUESTS
@@ -349,7 +356,7 @@ async fn without_a_peer_address_only_the_account_dimension_counts() {
     for name in ["alice", "bob"] {
         mock.script(Err(LdapError::InvalidCredentials));
         assert_eq!(
-            rest(&app, None, None, name, "wrong").await.status(),
+            rest(&app, None, &[], name, "wrong").await.status(),
             StatusCode::UNAUTHORIZED,
             "地址阈值是 1：缺地址的第二个账号不该被拒"
         );
@@ -357,12 +364,12 @@ async fn without_a_peer_address_only_the_account_dimension_counts() {
     for _ in 0..2 {
         mock.script(Err(LdapError::InvalidCredentials));
         assert_eq!(
-            rest(&app, None, None, "carol", "wrong").await.status(),
+            rest(&app, None, &[], "carol", "wrong").await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
     assert_eq!(
-        rest(&app, None, None, "carol", "wrong").await.status(),
+        rest(&app, None, &[], "carol", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
     let events = failed_login_events(&lt).await;
@@ -382,22 +389,22 @@ async fn a_successful_login_clears_the_account_but_not_the_address() {
     let (app, _lt, mock) = throttled_app(dir.path(), policy(3, 4, 900), &[]);
     for _ in 0..2 {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, Some(A), None, "alice", "wrong").await;
+        let _ = rest(&app, Some(A), &[], "alice", "wrong").await;
     }
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "right").await.status(),
+        rest(&app, Some(A), &[], "alice", "right").await.status(),
         StatusCode::OK
     );
     for _ in 0..2 {
         mock.script(Err(LdapError::InvalidCredentials));
         assert_eq!(
-            rest(&app, Some(A), None, "alice", "wrong").await.status(),
+            rest(&app, Some(A), &[], "alice", "wrong").await.status(),
             StatusCode::UNAUTHORIZED,
             "账号的失败随成功清掉——否则累计第 3 次已是 429"
         );
     }
     assert_eq!(
-        rest(&app, Some(A), None, "bob", "wrong").await.status(),
+        rest(&app, Some(A), &[], "bob", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "地址上已有 4 次失败，成功登录不清它"
     );
@@ -412,15 +419,13 @@ async fn unreachable_and_malformed_usernames_do_not_count() {
     for _ in 0..5 {
         mock.script(Err(LdapError::Unreachable("boom".into())));
         assert_eq!(
-            rest(&app, Some(A), None, "alice", "wrong").await.status(),
+            rest(&app, Some(A), &[], "alice", "wrong").await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
     for _ in 0..5 {
         assert_eq!(
-            rest(&app, Some(A), None, "Bad User", "wrong")
-                .await
-                .status(),
+            rest(&app, Some(A), &[], "Bad User", "wrong").await.status(),
             StatusCode::BAD_REQUEST
         );
     }
@@ -431,7 +436,7 @@ async fn unreachable_and_malformed_usernames_do_not_count() {
     );
     mock.script(Err(LdapError::InvalidCredentials));
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "wrong").await.status(),
+        rest(&app, Some(A), &[], "alice", "wrong").await.status(),
         StatusCode::UNAUTHORIZED,
         "不该被前面的 503 / 400 拦住"
     );
@@ -450,13 +455,13 @@ async fn every_checked_failure_is_audited_without_the_password() {
         let _ = form(&app, Some(A), "alice", "s3cret-hush", None).await;
     }
     mock.script(Err(LdapError::InvalidCredentials));
-    let _ = rest(&app, Some(A), None, "bob", "s3cret-hush").await;
+    let _ = rest(&app, Some(A), &[], "bob", "s3cret-hush").await;
     // alice 第三次：账号第 3 次、地址第 4 次——两个维度同时被它推到阈值
     mock.script(Err(LdapError::InvalidCredentials));
     let _ = form(&app, Some(A), "alice", "s3cret-hush", None).await;
     let _ = form(&app, Some(A), "alice", "s3cret-hush", None).await; // 被拒
     mock.script(Err(LdapError::InvalidCredentials));
-    let _ = rest(&app, Some(B), None, "carol", "s3cret-hush").await;
+    let _ = rest(&app, Some(B), &[], "carol", "s3cret-hush").await;
 
     let dims = |v: &serde_json::Value| -> Vec<String> {
         v["blocked_by"]
@@ -512,16 +517,14 @@ async fn an_empty_password_counts_as_a_failed_login() {
     let (app, lt, mock) = throttled_app(dir.path(), policy(2, 100, 900), &[]);
     for _ in 0..2 {
         assert_eq!(
-            rest(&app, Some(A), None, "alice", "").await.status(),
+            rest(&app, Some(A), &[], "alice", "").await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
     assert!(mock.recorded().is_empty(), "空口令不外呼 LDAP");
     assert_eq!(failed_login_events(&lt).await.len(), 2);
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "whatever")
-            .await
-            .status(),
+        rest(&app, Some(A), &[], "alice", "whatever").await.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "两次空口令之后，带口令的第三次也被拒"
     );
@@ -535,7 +538,7 @@ async fn the_throttle_can_be_switched_off_while_failures_are_still_audited() {
     for _ in 0..12 {
         mock.script(Err(LdapError::InvalidCredentials));
         assert_eq!(
-            rest(&app, Some(A), None, "alice", "wrong").await.status(),
+            rest(&app, Some(A), &[], "alice", "wrong").await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
@@ -549,31 +552,31 @@ async fn the_throttle_can_be_switched_off_while_failures_are_still_audited() {
 async fn forwarded_for_counts_only_when_it_comes_from_a_trusted_proxy() {
     let dir = DataDir::new();
     let (app, _lt, mock) = throttled_app(dir.path(), policy(100, 2, 900), &["127.0.0.1"]);
-    let proxy = Some([127, 0, 0, 1]);
+    let proxy = Some(v4(127, 0, 0, 1));
     for _ in 0..2 {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, proxy, Some("198.51.100.7"), "alice", "wrong").await;
+        let _ = rest(&app, proxy, &["198.51.100.7"], "alice", "wrong").await;
     }
     assert_eq!(
-        rest(&app, proxy, Some("198.51.100.8"), "alice", "wrong")
+        rest(&app, proxy, &["198.51.100.8"], "alice", "wrong")
             .await
             .status(),
         StatusCode::OK,
         "同一代理后的另一个客户端不受影响（脚本耗尽 = 放行）"
     );
     assert_eq!(
-        rest(&app, proxy, Some("198.51.100.7"), "alice", "wrong")
+        rest(&app, proxy, &["198.51.100.7"], "alice", "wrong")
             .await
             .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    let direct = Some([203, 0, 113, 9]);
+    let direct = Some(v4(203, 0, 113, 9));
     for client in ["1.1.1.1", "2.2.2.2"] {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, direct, Some(client), "alice", "wrong").await;
+        let _ = rest(&app, direct, &[client], "alice", "wrong").await;
     }
     assert_eq!(
-        rest(&app, direct, Some("3.3.3.3"), "alice", "wrong")
+        rest(&app, direct, &["3.3.3.3"], "alice", "wrong")
             .await
             .status(),
         StatusCode::TOO_MANY_REQUESTS,
@@ -589,15 +592,15 @@ async fn the_block_lifts_once_the_window_has_passed() {
     let (app, _lt, mock) = throttled_app(dir.path(), policy(2, 100, 2), &[]);
     for _ in 0..2 {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, Some(A), None, "alice", "wrong").await;
+        let _ = rest(&app, Some(A), &[], "alice", "wrong").await;
     }
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "wrong").await.status(),
+        rest(&app, Some(A), &[], "alice", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
     tokio::time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "wrong").await.status(),
+        rest(&app, Some(A), &[], "alice", "wrong").await.status(),
         StatusCode::OK,
         "出窗后放行（脚本耗尽 = 放行）"
     );
@@ -617,7 +620,7 @@ async fn the_default_policy_applies_without_any_configuration() {
     let (app, _lt) = common::ldap_test_app(dir.path(), BOOTSTRAP, ldap, Arc::clone(&mock));
     for i in 0..10 {
         mock.script(Err(LdapError::InvalidCredentials));
-        let status = rest(&app, Some(A), None, "alice", "wrong").await.status();
+        let status = rest(&app, Some(A), &[], "alice", "wrong").await.status();
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
@@ -626,7 +629,7 @@ async fn the_default_policy_applies_without_any_configuration() {
         );
     }
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "wrong").await.status(),
+        rest(&app, Some(A), &[], "alice", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "第 11 次被拒"
     );
@@ -644,7 +647,7 @@ async fn a_concurrent_burst_gets_no_more_credential_checks_than_the_threshold() 
     for _ in 0..20 {
         let app = app.clone();
         in_flight.push(tokio::spawn(async move {
-            rest(&app, Some(A), None, "alice", "wrong").await.status()
+            rest(&app, Some(A), &[], "alice", "wrong").await.status()
         }));
     }
     while gate.arrivals() < 3 {
@@ -731,10 +734,10 @@ async fn blocked_by_names_the_address_dimension_alone() {
     let (app, lt, mock) = throttled_app(dir.path(), policy(100, 2, 900), &[]);
     for name in ["alice", "bob"] {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, Some(A), None, name, "wrong").await;
+        let _ = rest(&app, Some(A), &[], name, "wrong").await;
     }
     assert_eq!(
-        rest(&app, Some(A), None, "carol", "wrong").await.status(),
+        rest(&app, Some(A), &[], "carol", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "地址上已到阈值"
     );
@@ -778,28 +781,28 @@ async fn a_disabled_account_answer_is_not_a_failed_login() {
     lt.store.set_user_disabled("dave", true).await.unwrap();
     mock.script(Err(LdapError::InvalidCredentials));
     assert_eq!(
-        rest(&app, Some(A), None, "dave", "wrong").await.status(),
+        rest(&app, Some(A), &[], "dave", "wrong").await.status(),
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        rest(&app, Some(A), None, "dave", "davepass").await.status(),
+        rest(&app, Some(A), &[], "dave", "davepass").await.status(),
         StatusCode::FORBIDDEN,
         "凭证对了，因禁用被拒"
     );
     mock.script(Err(LdapError::InvalidCredentials));
     assert_eq!(
-        rest(&app, Some(A), None, "dave", "wrong").await.status(),
+        rest(&app, Some(A), &[], "dave", "wrong").await.status(),
         StatusCode::UNAUTHORIZED,
         "403 那次不计数、且凭证验证通过已清旧账——这次不该是 429"
     );
     mock.script(Err(LdapError::InvalidCredentials));
     assert_eq!(
-        rest(&app, Some(A), None, "dave", "wrong").await.status(),
+        rest(&app, Some(A), &[], "dave", "wrong").await.status(),
         StatusCode::UNAUTHORIZED,
         "清账之后的第二次失败——仍放行"
     );
     assert_eq!(
-        rest(&app, Some(A), None, "dave", "wrong").await.status(),
+        rest(&app, Some(A), &[], "dave", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "清账之后攒满两次，才到阈值"
     );
@@ -818,18 +821,16 @@ async fn the_username_whitelist_is_judged_before_the_throttle() {
     let (app, _lt, mock) = throttled_app(dir.path(), policy(100, 1, 900), &[]);
     mock.script(Err(LdapError::InvalidCredentials));
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "wrong").await.status(),
+        rest(&app, Some(A), &[], "alice", "wrong").await.status(),
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        rest(&app, Some(A), None, "bob", "wrong").await.status(),
+        rest(&app, Some(A), &[], "bob", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "这个地址已到阈值"
     );
     assert_eq!(
-        rest(&app, Some(A), None, "Bad User", "wrong")
-            .await
-            .status(),
+        rest(&app, Some(A), &[], "Bad User", "wrong").await.status(),
         StatusCode::BAD_REQUEST,
         "不合法的用户名先答 400，不轮到地址维度的 429"
     );
@@ -844,13 +845,13 @@ async fn each_dimension_can_be_switched_off_on_its_own() {
     for name in ["alice", "bob"] {
         mock.script(Err(LdapError::InvalidCredentials));
         assert_eq!(
-            rest(&app, Some(A), None, name, "wrong").await.status(),
+            rest(&app, Some(A), &[], name, "wrong").await.status(),
             StatusCode::UNAUTHORIZED,
             "账号维度关着：同一账号连错也不拦"
         );
     }
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "wrong").await.status(),
+        rest(&app, Some(A), &[], "alice", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "地址维度照常：地址上已两次"
     );
@@ -859,17 +860,147 @@ async fn each_dimension_can_be_switched_off_on_its_own() {
     let (app, _lt, mock) = throttled_app(dir.path(), policy(2, 0, 900), &[]);
     for _ in 0..2 {
         mock.script(Err(LdapError::InvalidCredentials));
-        let _ = rest(&app, Some(A), None, "alice", "wrong").await;
+        let _ = rest(&app, Some(A), &[], "alice", "wrong").await;
     }
     assert_eq!(
-        rest(&app, Some(A), None, "alice", "wrong").await.status(),
+        rest(&app, Some(A), &[], "alice", "wrong").await.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "账号维度照常"
     );
     mock.script(Err(LdapError::InvalidCredentials));
     assert_eq!(
-        rest(&app, Some(A), None, "bob", "wrong").await.status(),
+        rest(&app, Some(A), &[], "bob", "wrong").await.status(),
         StatusCode::UNAUTHORIZED,
         "地址维度关着：同一地址的别的账号不受牵连"
     );
+}
+
+/// 代理把追加的地址写成另一条 `X-Forwarded-For` 头行（不并入同一行）：
+/// 多条头行当一行读——客户端自填的第一行不采信，限流计的与审计行落的
+/// 都是代理追加的那个地址。
+#[tokio::test]
+async fn forwarded_for_spread_over_two_header_lines_reads_as_one() {
+    let dir = DataDir::new();
+    let (app, lt, mock) = throttled_app(dir.path(), policy(100, 2, 900), &["127.0.0.1"]);
+    let proxy = Some(v4(127, 0, 0, 1));
+    // 客户端 198.51.100.7 每次自填一个不同的地址，代理另起一行追加真实地址
+    for forged in ["9.9.9.1", "9.9.9.2"] {
+        mock.script(Err(LdapError::InvalidCredentials));
+        let resp = rest(&app, proxy, &[forged, "198.51.100.7"], "alice", "wrong").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let ips: Vec<String> = failed_login_events(&lt)
+        .await
+        .into_iter()
+        .map(|ev| ev.payload["ip"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ips, ["198.51.100.7"; 2], "审计行记代理追加的真实客户端");
+    // 真实客户端的地址维度已满：再自填一个新地址换不出新配额
+    assert_eq!(
+        rest(&app, proxy, &["9.9.9.3", "198.51.100.7"], "bob", "wrong")
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "被拒的这次不验凭证"
+    );
+    assert_eq!(mock.recorded().len(), 2);
+}
+
+/// IPv6 按 /64 归并计地址维度：一个终端通常至少握有整个 /64，逐地址计数
+/// 等于没限。同 /64 内换地址、换账号都还是同一份配额；同一个 /48 里别的
+/// /64 不受牵连（归并没有粗到 /48）；审计行的 `ip` 仍记精确地址。
+#[tokio::test]
+async fn ipv6_addresses_in_one_prefix_share_the_address_window() {
+    let dir = DataDir::new();
+    let (app, lt, mock) = throttled_app(dir.path(), policy(100, 2, 900), &[]);
+    let first = "2001:db8:1::10";
+    let rotated = "2001:db8:1::ffff:ffff:ffff:1";
+    for (peer, account) in [(first, "alice"), (rotated, "bob")] {
+        mock.script(Err(LdapError::InvalidCredentials));
+        assert_eq!(
+            rest(&app, Some(peer.parse().unwrap()), &[], account, "wrong")
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // 第三个地址（第三个账号）：同一个 /64，地址维度已满
+    assert_eq!(
+        rest(
+            &app,
+            Some("2001:db8:1::12".parse().unwrap()),
+            &[],
+            "carol",
+            "wrong"
+        )
+        .await
+        .status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "同 /64 内轮换地址绕不过地址维度"
+    );
+    assert_eq!(mock.recorded().len(), 2, "被拒的这次不验凭证");
+    // 另一个 /64：新配额
+    mock.script(Err(LdapError::InvalidCredentials));
+    assert_eq!(
+        rest(
+            &app,
+            Some("2001:db8:1:1::10".parse().unwrap()),
+            &[],
+            "dave",
+            "wrong"
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED,
+        "同一个 /48 里别的 /64 不受牵连"
+    );
+    // 事件按落的先后排（`list_events_by_kind` 新的在前）
+    let mut ips: Vec<String> = failed_login_events(&lt)
+        .await
+        .into_iter()
+        .map(|ev| ev.payload["ip"].as_str().unwrap().to_string())
+        .collect();
+    ips.sort();
+    let mut expected: Vec<String> = [first, rotated, "2001:db8:1:1::10"]
+        .iter()
+        .map(|raw| raw.parse::<std::net::Ipv6Addr>().unwrap().to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(ips, expected, "审计行记精确地址（地址的规范写法）");
+}
+
+/// 凭证验证通过后、因存储层读失败答 503 的那一次同样清掉该账号的失败
+/// （凭证已证实就是证实了）：手滑到阈值的人输对口令时撞上存储抖动，
+/// 存储恢复后不必再等一个窗。
+#[tokio::test]
+async fn a_verified_login_that_hits_a_broken_store_still_clears_the_account() {
+    let dir = DataDir::new();
+    let (app, _lt, mock) = throttled_app(dir.path(), policy(3, 100, 900), &[]);
+    for _ in 0..2 {
+        mock.script(Err(LdapError::InvalidCredentials));
+        let _ = rest(&app, Some(A), &[], "alice", "wrong").await;
+    }
+    // users 表读不出来：凭证验证通过后的那一步失败
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    conn.execute_batch("ALTER TABLE users RENAME TO users_parked")
+        .unwrap();
+    mock.script(Ok(()));
+    let resp = rest(&app, Some(A), &[], "alice", "right").await;
+    assert_eq!(resp.status().as_u16(), 503, "存储层读失败如实 503");
+    conn.execute_batch("ALTER TABLE users_parked RENAME TO users")
+        .unwrap();
+    drop(conn);
+    // 账号的失败已清（清账在读取 users 表之前）：存储恢复后又猜错三次才
+    // 再到阈值；没清的话旧的两次还背着，第二次错口令之后就是 429
+    let mut statuses = Vec::new();
+    for _ in 0..4 {
+        mock.script(Err(LdapError::InvalidCredentials));
+        statuses.push(
+            rest(&app, Some(A), &[], "alice", "wrong")
+                .await
+                .status()
+                .as_u16(),
+        );
+    }
+    assert_eq!(statuses, [401, 401, 401, 429], "验证通过的那次已经清账");
 }
