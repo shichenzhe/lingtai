@@ -269,6 +269,10 @@ pub(crate) const JUDGE_SYSTEM_PROMPT: &str = "你是记忆提炼质量的评审�
 {\"gold_verdicts\":[{\"idx\":0,\"status\":\"covered\",\"by\":0}],\
 \"produced_spurious\":[{\"idx\":1,\"reason\":\"一句话理由\"}]}";
 
+/// 判分调用的输出上限：思考模型做判分时先花一两千 token 推理，上限给小了
+/// 正文回空、该 case 按 fail-open 被剔出分母。
+const JUDGE_MAX_TOKENS: u32 = 8192;
+
 // ---- 报告渲染（spec §4.6 双形态：stdout 表格 + JSON） ----
 
 /// 报告行（逐 case 明细）。
@@ -626,7 +630,10 @@ async fn judge_case(
     if produced.is_empty() {
         user.push_str("（无产出）\n");
     }
-    let raw = match chat.complete(JUDGE_SYSTEM_PROMPT, &user, 2048).await {
+    let raw = match chat
+        .complete(JUDGE_SYSTEM_PROMPT, &user, JUDGE_MAX_TOKENS)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             eprintln!(
