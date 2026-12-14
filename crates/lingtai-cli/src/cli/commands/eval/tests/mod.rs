@@ -18,6 +18,7 @@ mod loader;
 mod pipeline;
 mod qa;
 mod seeding;
+mod serve_spawn;
 mod serve_toml;
 mod synth;
 mod wire_e2e;

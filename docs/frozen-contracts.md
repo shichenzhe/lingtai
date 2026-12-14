@@ -73,7 +73,9 @@ English | [简体中文](frozen-contracts.zh-CN.md)
 
 The MCP wire invariant is "tool signatures and parameter shapes do not
 change; new capabilities arrive as additive keys". These are the recorded
-deviations from it — the three below plus one more of batch B's kind recorded as item 8 of the gate list above (batch D's removal of two tools, 2026-12-14):
+deviations from it — the three below plus one more of batch B's kind
+recorded as item 8 of the gate list above (batch D's removal of two
+tools, 2026-12-14):
 
 - **`memory_search` return envelope**: the structured output used to be a bare
   `Vec<MemoryDto>` array. An array cannot take additive keys, so the envelope

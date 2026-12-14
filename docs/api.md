@@ -13,7 +13,7 @@ English | [简体中文](api.zh-CN.md)
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
 | REST | `http://<host>:8420/api/...` | 79 route entries / 99 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, entities admin + entity graph, events, stats/metrics, governance (incl. the audit browser), library export, users, team & project entities, webhooks, model access settings, self-service `/api/me`, auth/OAuth, prospective due/ack |
-| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 10 tools + optional native skills face (off by default) | frozen tool wire: agent-facing search / read / write / proposals / due-reminder ack / handoff list-read-accept; plus the opt-in SEP-2640 skills/resources supply face |
+| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway — tools only) | 10 tools + optional native skills face (off by default; rides the direct `/mcp` http form, not the gateway) | frozen tool wire: agent-facing search / read / write / proposals / due-reminder ack / handoff list-read-accept; plus the opt-in SEP-2640 skills/resources supply face |
 | Web UI | `http://<host>:8420/` | the `/app` workbench (21 pages) + `/login` | the `/app` static workbench (vanilla JS modules over REST, no build chain): search / memories / entities / transcripts / review batch+veto / handoffs / stats / profile self-service / OAuth consent + the super-admin group (acl / users / teams / webhooks / audit / system / export / settings) |
 | CLI | `lingtai <subcommand>` | 16 top-level subcommands (`memory`/`session`/`handoff` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
 

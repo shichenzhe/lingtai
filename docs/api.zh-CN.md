@@ -13,7 +13,7 @@
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
 | REST | `http://<host>:8420/api/...` | 79 route 项 / 99 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、实体图谱与 entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
-| MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 10 个工具 + 可选的原生 skills 面（缺省关） | 工具 wire 冻结：agent 面检索/读取/写入/提案/到期提醒确认/交接单列读接手；另有显式开启的 SEP-2640 skills/resources 供给面 |
+| MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关——只有工具面） | 10 个工具 + 可选的原生 skills 面（缺省关；只在直连 `/mcp` 的 http 形态上，网关不带） | 工具 wire 冻结：agent 面检索/读取/写入/提案/到期提醒确认/交接单列读接手；另有显式开启的 SEP-2640 skills/resources 供给面 |
 | Web UI | `http://<host>:8420/` | `/app` 工作台（21 页）+ `/login` | `/app` 静态工作台（原生 JS 模块走 REST，无构建链）：search / memories / entities / transcripts / review 批量+veto / handoffs / stats / profile 自助 / OAuth 授权同意 + 超管组（acl / users / teams / webhooks / audit / system / export / settings） |
 | CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session`/`handoff` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
 

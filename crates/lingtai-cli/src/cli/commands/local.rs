@@ -559,7 +559,7 @@ mod tests {
     }
 
     /// 上游 serve 直连面（DirectBackend 所在）的只读冒烟：三步会话调
-    /// `memory_search`，不传 scope 的无身份调用按缺省回填、按词命中播种行。
+    /// `memory_search`，不传 scope 的无身份调用走自由路径（不过滤），按词命中播种行。
     #[tokio::test]
     async fn upstream_mcp_memory_search_reads_direct_face() {
         let dir = tempfile::tempdir().unwrap();

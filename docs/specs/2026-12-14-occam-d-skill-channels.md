@@ -108,7 +108,7 @@ fi
 
 1. `lingtai generate --target skill-md` 不再是合法值，clap 报无效值。
 2. 此前落盘的 `.claude/skills/lingtai-*` 目录不会自动清理，需手工删：`find .claude/skills ~/.claude/skills -maxdepth 1 -type d -name 'lingtai-*' -exec rm -rf {} +`。
-3. 已安装的 hook 副本（`~/.lingtai/hooks/session-start.sh`）还写着「读全文调用 skill_read」——升级二进制后重跑 `lingtai install claude-code` 才换新；在那之前 Agent 照旧话去调会得到工具不存在。
+3. 已安装的 hook 副本（`~/.lingtai/hooks/session-start.sh`）还写着「读全文调用 skill_read」——升级二进制后重跑 `lingtai install claude-code` 才换新（`lingtai doctor` 会报「已装的 hook 脚本 … 与当前版本不一致」）；在那之前 Agent 照旧话去调会得到工具不存在。
 4. `[mcp] skills_supply` 缺省变 `false`；要 Claude Code / OpenCode 的原生 MCP skills，显式设 `true`。
 5. （输出变化）hook 注入的两个目录块行首形态变了：`lingtai skills` 与 `lingtai due` 的输出不再带 `lingtai-` 前缀，行首就是 `memory_get` / `reminder_ack` 能用的记忆 id；照旧形态解析 hook 输出的脚本去掉剥前缀那一步。
 
