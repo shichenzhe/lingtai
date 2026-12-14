@@ -44,7 +44,7 @@
 1. 删 `lingtai generate --target skill-md`（含 `write_skill_dirs`、缺省目录常量、文案键与用例）。
 2. 删 MCP 工具 `skill_list` 与 `skill_read`：工具十二件收到十件。
 3. `[mcp] skills_supply` 缺省 `true` → `false`；网关两面随缺省。
-4. hook 的 Skill 目录块改指 `memory_get`，目录行给裸 id；`lingtai skills` 的输出随之。
+4. hook 的 Skill 目录块改指 `memory_get`，目录行给裸 id；`lingtai skills` 的输出随之。到期提醒的目录行同样去掉前缀（裁定 8）。
 5. 文档、冻结契约与升级须知同步。
 
 **非目标**
@@ -53,14 +53,14 @@
 - `lingtai local`、`lingtai install`、`client.gateway_bind` 不动——批 G 之后的那一批。
 - MCP Skills 扩展的代码不动：四个方法、`supply_skills` / `supply_scope`、订阅推送、`render_skill_md` 一族全留，只翻缺省并改掉提到已删通道的注释。
 - `lingtai skills` 命令与 `MemoryBackend::list_skills` 留（hook 与供给面的数据源）。
-- 到期提醒的目录渲染（`render_due_catalog`）不动。
+- 到期提醒的窗口、ack 与排序谓词不动（只改目录行的 id 形态，裁定 8）。
 
 ## 三、设计
 
 ### 3.1 文件通道：删 `skill-md`
 
 - `GenerateTarget::SkillMd` 变体、`run` 里的 `SkillMd` 臂、`write_skill_dirs`、`DEFAULT_SKILLS_DIR`、文案键 `gen.skill_done`、帮助文本里的目标清单一并删除；`generate.rs` 不再从 `lingtai-mcp` 引 `render_skill_md`。
-- 用例：`generate.rs` 里 14 个 `skill_md_*` / `write_skill_dirs_*` 用例删除，`args.rs` 里两个 `skill-md` 解析用例删除、`claude-md` 用例里提到 `skill-md` 的注释与断言随改；`tools_coverage` 等与工具同函数的断言在 3.2 一并处理。
+- 用例：`generate.rs` 里 13 个 `skill_md_*` / `write_skill_dirs_*` 用例删除，`args.rs` 里两个 `skill-md` 解析用例删除、`claude-md` 用例里提到 `skill-md` 的注释与断言随改；`tools_coverage` 等与工具同函数的断言在 3.2 一并处理。
 - **存量产物不自动清理**：此前落盘的 `.claude/skills/lingtai-*`（或用户自定 `--out` 下的同名目录）不会再有工具去清，Claude Code 会继续把它们当原生技能装载、内容停在最后一次生成。升级须知给一行手工清理命令（§3.6）。
 - 恢复成本（供日后裁定）：渲染单点 `render_skill_md` 留在 `lingtai-mcp`（供给面在用），恢复落盘只需把 `write_skill_dirs` 与一个目标变体从 git 史取回。
 
@@ -68,7 +68,8 @@
 
 - 删后工具恰十件，按名排序：`handoff_accept`、`handoff_get`、`handoff_list`、`memory_add`、`memory_deprecate`、`memory_edit`、`memory_get`、`memory_search`、`reminder_ack`、`source_view`。
 - `skill_list` / `skill_read` 两个 `#[tool]`、入参/响应结构（`SkillListParams` / `SkillReadParams` / `SkillBrief` / `SkillListResponse` / `SkillReadResponse`）删除；工具总数锁三处（`tests/smoke_stdio.rs`、`tests/rest.rs`、`tests/direct.rs`）与两份 `tools_coverage_*` 的名单收到十件；两件的 wire 用例删除。
-- 借这两件当「随手可用的读工具」的用例改用 `memory_get` 或 `memory_search`：`local.rs` 的 8421 面读上游那一例、`mcp_stateless.rs` 里借 `skill_list` 验证身份钳制的断言。
+- 借这两件当「随手可用的读工具」的用例改用 `memory_search`：`local.rs` 的上游直连面只读冒烟那一例。`mcp_stateless.rs` 里没有借它作断言的用例，只有两处 rustdoc、另一处 rustdoc 与一处断言文案指向它，随改。
+- 退役锁：`crates/lingtai-mcp/tests/smoke_stdio.rs` 既有的退役工具名清单（`memory_feedback` / `session_capture` 须报未知工具）加上 `skill_list` / `skill_read`，与检索反馈线退役批的先例同款。
 - `get_info` 的服务器说明文字（instructions）不提技能，不动。
 - 契约：MCP 工具减少属破坏性变更，记进 `docs/frozen-contracts.md` 的例外档案；调用方得到工具不存在（tools/call 报 unknown tool）。
 
@@ -97,16 +98,19 @@ fi
 
 `lingtai skills` 命令本身不动（`--scope`、`--max-lines` 缺省 200）。
 
+到期提醒块同理（裁定 8）：`render_due_catalog` 的行从 `lingtai-<id>：<body 首行>（due <trigger_at>）` 改为 `<id>：<body 首行>（due <trigger_at>）`，块的提示句改成 `读详情调用 MCP 工具 memory_get（id 即每行冒号前的标识）；处理完成后调用 reminder_ack 摘除提醒。`——同一个 hook 输出里的两个目录块行首统一给 `memory_get` 能用的 id；窗口、ack 与排序谓词不动。
+
 ### 3.5 渲染单点的归属
 
 `skill_render.rs` 全留：`render_skill_md` / `skill_headline` / `skill_description` / `skill_name_to_id` / `skill_row_expired` 是供给面的单源，`render_skill_catalog` 是 hook 的，`render_due_catalog` 是到期提醒的。文件头与函数注解里「四通道逐字节同源」「与 gen 落盘同源」「skill_read 同口径」的说法改到现状。
 
-### 3.6 升级须知（四处锐边）
+### 3.6 升级须知（四处锐边与一处输出变化）
 
 1. `lingtai generate --target skill-md` 不再是合法值，clap 报无效值。
 2. 此前落盘的 `.claude/skills/lingtai-*` 目录不会自动清理，需手工删：`find .claude/skills ~/.claude/skills -maxdepth 1 -type d -name 'lingtai-*' -exec rm -rf {} +`。
 3. 已安装的 hook 副本（`~/.lingtai/hooks/session-start.sh`）还写着「读全文调用 skill_read」——升级二进制后重跑 `lingtai install claude-code` 才换新；在那之前 Agent 照旧话去调会得到工具不存在。
 4. `[mcp] skills_supply` 缺省变 `false`；要 Claude Code / OpenCode 的原生 MCP skills，显式设 `true`。
+5. （输出变化）hook 注入的两个目录块行首形态变了：`lingtai skills` 与 `lingtai due` 的输出不再带 `lingtai-` 前缀，行首就是 `memory_get` / `reminder_ack` 能用的记忆 id；照旧形态解析 hook 输出的脚本去掉剥前缀那一步。
 
 ### 3.7 测试环境
 
@@ -121,11 +125,11 @@ fi
 | 面 | 位置 | 改法 |
 |---|---|---|
 | MCP crate | `crates/lingtai-mcp/src/lib.rs`、`src/lib_tests.rs`、`src/skill_render.rs`；`tests/direct.rs`、`tests/rest.rs`、`tests/smoke_stdio.rs` | 3.2、3.4、3.5 |
-| CLI crate | `src/cli/args.rs`（枚举、帮助、`SkillsArgs` 注释、用例）、`src/cli/commands/generate.rs`、`src/cli/commands/skills.rs`（模块注释）、`src/cli/commands/local.rs`（两处写死值、一例）、`src/cli/commands/install.rs`（hook 用例）、`locales/cli.yml`（删一键） | 3.1–3.4 |
+| CLI crate | `src/cli/args.rs`（枚举、帮助、`Skills` / `Due` 注释、用例）、`src/cli/commands/generate.rs`、`src/cli/commands/skills.rs` 与 `due.rs`（模块注释）、`src/cli/commands/local.rs`（两处写死值、一例）、`src/cli/commands/install.rs`（hook 用例）、`locales/cli.yml`（删一键） | 3.1–3.4 |
 | server crate | `src/config.rs`（缺省）、`src/config/tests.rs`、`src/run.rs` 无需改（读配置）；`tests/serve.rs` 等依赖「缺省开」的用例显式置 `true`；`tests/mcp_stateless.rs` 的夹具已参数化 | 3.3、3.2 |
 | 接入物 | `integrations/claude-code/hooks/session-start.sh` | 3.4 |
 | 样例配置 | `config.example.toml`、`config.server.example.toml` | 3.3 |
-| `docs/api*.md` | 概览表「12 tools + skills supply face」、§3 两条工具、§3.1 的缺省与「与 generate 同源」说法、CLI 表的 `generate` 目标与 `lingtai skills` 行、Transports 段 | 3.1–3.3 |
+| `docs/api*.md` | 概览表「12 tools + skills supply face」、§3 两条工具、§3.1 的缺省与「与 generate 同源」说法、CLI 表的 `generate` 目标、`lingtai skills` 行与 `lingtai due` 行、`GET /api/due` 说明里的行形态、Transports 段 | 3.1–3.4 |
 | `docs/architecture*.md` | L3 一行、接口表、架构图两行注释、「第三消费通道」一段 | 全批 |
 | `docs/configuration*.md` | `[mcp]` 两行、缺省表一行 | 3.3 |
 | `docs/integrations*.md` | §1 表「分发回写」一行、§3.1 hook 一句、§3.4 整节 | 3.1、3.4 |
@@ -143,6 +147,7 @@ fi
   - `lingtai generate --help`：改前列 `skill-md`、改后不列；`--target skill-md` 改后被拒；
   - `lingtai skills`：播种一条 procedural 后，改前行为 `lingtai-<id>：<描述>`、改后为 `<id>：<描述>`；
   - 真跑 hook 脚本：改后输出含「读全文调用 MCP 工具 memory_get」，不含 `skill_read` / `skill_list`；空库不出 Skill 块；
+  - `lingtai due`：播种一条已触发的提醒后，改前行首 `lingtai-<id>`、改后为裸 id；hook 到期块的提示句改后点明 id 位置（裁定 8）；
   - `/mcp` 能力位：改前广告 skills / resources，改后不广告；改后设 `skills_supply = true` 重启，四个方法恢复、`skills/list` 答出播种的那条（显式开启仍可用）。
 - **行为门 D2（真模型、改前改后两臂各 6 次采样、交错起跑）**：无头 `claude -p` 直连临时 serve，prompt 开头放真跑 hook 脚本取得的注入文本，播种三条带口令的 procedural，要求「原样读出某一条流程的全文」。通过线：改后臂每次都调 `memory_get` 且 id 等于播种 id、回答含该条口令、无工具报错；改前臂用 `skill_read` 读到口令（证明场景确实走到这条通道）。开跑前在对话里报估时与费用。
 - **全量门** `scripts/test-all.sh`、**端到端验收** `scripts/accept-m3.sh`。
@@ -159,13 +164,14 @@ fi
 6. **存量 `.claude/skills/lingtai-*` 不自动清理**（R-D-6）。退役即删、不留开关，也不为清理旧产物留一条隐式路径；升级须知给命令。代价：没看升级须见的用户会留着一批停在旧版本的原生技能。
 7. **网关两面随缺省关**（R-D-7）。网关读不到服务端的 `[mcp]`，今天写死开本身就是一个不看配置的例外；随缺省关之后，想在网关形态下用原生技能的部署没有开关——网关的适用面在批 G 之后收窄，届时一并看。代价：这一小类部署暂时用不上扩展。
 
+8. **到期目录行同样去前缀**（R-D-8）。规格书初稿把 `render_due_catalog` 列为非目标；读码时发现它与 Skill 目录行是同一个问题——hook 的到期块本来就写「详情用 memory_get」，而行首的 `lingtai-<id>` 要 Agent 自己剥前缀才能用，两件 skill 工具删掉后缺省路径上没有任何工具认这个前缀，同一个 hook 输出里留两种 id 形态没有道理。业界做法也是给用户看的句柄就是工具认的句柄（Linear 的 `LIN-123`、GitHub 的 `#123`）。代价：`lingtai due` 的文本输出变了，照旧形态解析它的脚本要去掉剥前缀那一步。
+
 ## 七、已知边界与欠账
 
 - **另外四家客户端的原生技能形态**（R-D-5 的代价）：流程类记忆多的时候，`AGENTS.md` 的流程节全文内联会比技能目录占上下文。若日后有真实需求，候选做法是恢复落盘并把缺省目录改到 `.agents/skills`（渲染单点还在，成本约一个函数加一个目标变体）。
 - **扩展的订阅推送与规范的缓存语义**：扩展规范没有 `skills/list_changed`，新鲜度靠 `ttlMs` / `cacheScope`；本仓的推送走基础协议的 `notifications/resources/list_changed`，且框架把缓存提示填成最保守值（`docs/api.md` §3.1 已记）。缺省关之后这段代码只在显式开启时运行，不在本批处理。
 - **已安装 hook 副本不随二进制升级**（既有边界，`docs/integrations.md` §2.2 已记）：本批是第一次让旧副本指向一个已不存在的工具，升级须知点名。
 - **`lingtai local` 降可选**：见裁定 1，批 G 之后做；业界事实（五家都支持远程、凭证放置的公约）已核实，记在 §一之二。
-
 - **集成测试里另一份取号函数**：`crates/lingtai-cli/tests/bin_e2e.rs` 自带 `free_port()`，同样是先占后释、为子进程取号。该文件用例并发低，本批五遍基线没在那里见过红，未改；日后若出现同形态的红，照 `spawn_serve` 的写法处理。
 
 ## 八、收口记档
