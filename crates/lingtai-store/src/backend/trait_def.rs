@@ -468,8 +468,8 @@ pub trait StoreBackend: Send + Sync {
     ///   OR to_user = u`（from 是个人署名、to 是个人收件，双向归属全清）。
     /// - 匿名化（两档恒做，幂等）：events `actor = 'human:<u>'` →
     ///   [`purged_actor`] 形态；白名单 kind（[`PURGE_PAYLOAD_KINDS`]）的
-    ///   payload.username 键值同改（非对象 payload / 无该键跳过；其余键
-    ///   与其余 kind payload 不动）。**幂等计数语义**：
+    ///   payload.username 键值同改、payload.ip 键删除（非对象 payload /
+    ///   无该键跳过；其余键与其余 kind payload 不动）。**幂等计数语义**：
     ///   `events_anonymized` 只计实际改写的行（actor 改写 ∪ payload 键
     ///   改写；WHERE 不含「已是 purged 形态」支——重跑各支零命中、计数
     ///   恒 0）。幸存记忆（共享 scope 未删）的版本链 `actor = 'human:<u>'`

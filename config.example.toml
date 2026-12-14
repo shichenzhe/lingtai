@@ -36,9 +36,10 @@ rate_limit_per_min = 0     # per-user 固定窗限流：60s 内每 token 指纹�
                             # 可分恒放行。hooks 轮询形态建议 ≥300
 rate_limit_anon_per_min = 0  # 无凭据请求 per-IP 固定窗限流（M101）：60s 内
                             # 每客户端 IP 最大请求数（仅计三通道均无凭据的
-                            # 请求；0 = 关）；生效依赖 serve 注入 peer addr。
-                            # 客户端 IP 缺省 = TCP 对端；经反代部署时按下
-                            # 面 trusted_proxies 取转发头里的客户端地址
+                            # 请求；IPv6 按 /64 计；0 = 关）；生效依赖 serve
+                            # 注入 peer addr。客户端 IP 缺省 = TCP 对端；经
+                            # 反代部署时按下面 trusted_proxies 取转发头里的
+                            # 客户端地址
 trusted_proxies = []       # 受信反代网段（CIDR 如 "10.0.0.0/8"，或单个地址）：
                             # 非空时来自这些网段的连接按 X-Forwarded-For 取
                             # 客户端地址（匿名限流与登录限流的键）；缺省空 = 不读转发
@@ -80,7 +81,8 @@ metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不�
 # login_max_failures_per_account = 10    # 失败登录限流（缺省开）：同一账号在滑动窗内
 #                                          # 被接受的错口令次数，超过后登录答 429 且
 #                                          # 不再外呼 LDAP；0 = 该维度关
-# login_max_failures_per_ip = 30         # 同一客户端地址（跨账号）的上限；0 = 关
+# login_max_failures_per_ip = 30         # 同一客户端地址（跨账号）的上限，IPv6
+#                                          # 按 /64 计；0 = 关
 # login_window_secs = 900                # 滑动窗秒数（缺省 900 = 15 分钟；任一阈值
 #                                          # 非 0 时须在 1..86400）
 # dn_template = "uid={login},ou=people,dc=example,dc=com"

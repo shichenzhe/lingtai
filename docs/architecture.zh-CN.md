@@ -201,7 +201,8 @@ lingtai/
 │   │   │                #   组合根装配）
 │   │   ├── login_throttle.rs #  失败登录限流计数件：按账号 / 按客户端
 │   │   │                #   地址两个维度的滑动窗（策略 + 占位与
-│   │   │                #   落定 + 失败计数；login_core 消费）
+│   │   │                #   落定 + 失败计数；login_core 消费；limiter_address
+│   │   │                #   ——IPv6 按 /64 的地址键——匿名限流也消费）
 │   │   ├── middleware.rs   #   auth_mw 九段→AuthStep 显式有序链
 │   │   │                #   （default_chain 装配序单点、auth_mw 薄
 │   │   │                #   编排）+ PUBLIC_PATHS（挂载/放行同源）
@@ -424,7 +425,8 @@ transcripts (                     -- Agent 会话原文（dream encode 的原料
 );
 events (                          -- 审计流（append-only；仅两类受控变更 =
                                   --   purge 匿名化 UPDATE：actor / 白名单 user.* 族
-                                  --   payload.username → human:purged:<sha8(u)>——
+                                  --   payload.username → human:purged:<sha8(u)>、错口令行
+                                  --   的 ip 键删除（§8.3）——
                                   --   与分级保留白名单 DELETE（§7.8——仅 [events_retention]
                                   --   显式列入的 kind 会被清理；其余 kind 永久保留）；不存在其他 UPDATE/DELETE 路径）
   id TEXT PRIMARY KEY, kind TEXT, actor TEXT, payload TEXT, at TEXT NOT NULL
@@ -763,7 +765,7 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - GET `/login` 恒 303 到静态登录页 `/app/login`：配置了 `[auth.ldap]` 时为用户名+密码表单（零 JS 表单 POST 回 `/login`——无 CSRF token；**登录 CSRF** 以拒绝跨站提交闭合：请求带 `Sec-Fetch-Site: cross-site`（现行浏览器对由其他站点发起的请求都会带）即在解析表单、验证凭证之前拒绝——303 回登录页带错误横幅，不下发 cookie；不带该头的客户端不受影响；成功 Set-Cookie + 302 `/`）；未配置时为 token 提示模式（`?notice=token`）。POST 按呈递分岔——无凭证落既有 401、带有效凭证穿到 handler 404；既有 `?token=` 换 cookie 流不变。
 - CLI `lingtai login [--label]` 隐藏读密码（或 `LINGTAI_PASSWORD` env），token 写 `[client] auth_token`，stdout 只打尾 4 位。
 - 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）。每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。**失败登录审计姿态**：对确实携带 token 的请求答 401 落 `user.login_failed` 事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`——sha256 前缀，绝不含 token 本体；重复计入 `count`）；口令错的登录在每个面（REST、表单、经 REST 的 CLI）每做一次校验落一条 `user.login_failed`（payload `{reason:"invalid_credentials", username, ip, face, blocked_by}`，actor `anonymous`，绝不含口令）；被失败登录限流拒绝的尝试不落事件（没有做凭证校验——刷请求刷不爆审计）。
-- **失败登录限流**（`[auth.ldap]` 的 `login_*` 键，缺省即开）：错口令失败在滑动窗内按两个独立维度计数——按客户端地址（跨账号）、按账号（跨地址）。任一维度到阈值后，登录答 429（REST）或表单错误横幅（303），并且**不再外呼 LDAP**，直到最早一次失败出窗（没有永久锁定——拦截自行衰减，每出窗一次旧失败才腾出一个名额；任一窗长内至多放行阈值次）。判定与占位是同一步——并发突发时真去验凭证的次数也不会超过阈值。。只有 LDAP 的错凭据应答计数：上游不可达、用户名不合法、账号被禁用都不计；凭证验证通过即清掉该账号的失败（包括随后因账号被禁用而答 403 的情形），不清地址上的；被拒的尝试既不计数也不落事件。客户端地址沿用匿名限流的规则（`[server] trusted_proxies`）；取不到对端地址时只有账号维度生效。状态在进程内（重启即清）——边界记在 §10。
+- **失败登录限流**（`[auth.ldap]` 的 `login_*` 键，缺省即开）：错口令失败在滑动窗内按两个独立维度计数——按客户端地址（跨账号；IPv6 按 /64 计）、按账号（跨地址）。任一维度到阈值后，登录答 429（REST）或表单错误横幅（303），并且**不再外呼 LDAP**，直到最早一次失败出窗（没有永久锁定——拦截自行衰减，每出窗一次旧失败才腾出一个名额；任一窗长内至多放行阈值次）。判定与占位是同一步——并发突发时真去验凭证的次数也不会超过阈值。只有 LDAP 的错凭据应答计数：上游不可达、用户名不合法、账号被禁用都不计；凭证验证通过即清掉该账号的失败（包括随后因账号被禁用而答 403、或因存储层故障而答 503 的情形），不清地址上的；被拒的尝试既不计数也不落事件——留痕只进日志（见 §10）。客户端地址沿用匿名限流的规则（`[server] trusted_proxies`）；取不到对端地址时只有账号维度生效。状态在进程内（重启即清）——边界记在 §10。
 
 ### 4.3 用户管理面
 
@@ -1375,7 +1377,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - 抹除是**分层**的（GDPR 通行形态）：
   - 个人数据本体**物理删**（`personal:<u>` 子树：记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱；full 档加 transcripts + handoffs；显式级联表序单源在 `purge_ir.rs`——FK 依赖序一份清单两后端循环，方言占位差异经与 §2.1 同一 `Dialect` 消解）；
   - **共享资产不删**（project/team scope 保持——即使源自该用户，晋升后是团队资产）；
-  - events 审计流**purge 恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键（含错口令 `user.login_failed` 行的 `username`；该 kind 不带此键的行跳过；这些行上的 `ip` 原样保留——第一个带客户端地址的 `user.*` payload）改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）。
+  - events 审计流**purge 恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键（含错口令 `user.login_failed` 行的 `username`；该 kind 不带此键的行跳过）改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）；这些错口令行上的 `ip` 键——`user.*` payload 里唯一带客户端地址的键——删除。匹配的是**被尝试的用户名**：抹除用户 A 触及 `username` 为 A 的行，不管是谁发的——冒用 A 的攻击者留下的行同样丢掉地址，而 A 自己把用户名打成 `aalice` 留下的那行带着 A 的地址却不动（审计行不记发包者的账号——actor 是 `anonymous`——没有可用来按 A 的地址匹配的依据）；
 - 该匿名化 UPDATE 是 **append-only events 表上唯一的 UPDATE 面**（唯一的另一处受控变更是 §7.8 的分级保留 DELETE），§3.1/§8.1 如实记档（GDPR Art.30 处理记录是义务——删审计反而违约）。幸存共享 scope 版本链的 actor 同款匿名化。
 - 两档都会顺带清掉该用户的 **owner 键缓存族**，不计入 tombstone：`gen_cache` 中 `l0:o=<u>:` 前缀族的 L0 摘要，以及逐 owner 的 `dream_state` 键（`enc:o:<u>` ∪ 其 `:t:<machine>:<session>` 会话子键、`pf:o:<u>` / `lk:o:<u>` / `ent:o:<u>`）。全局键（`feedback_cursor`、遗留的 `decay_cursor`、迁移前遗留键）与记忆 id 族 memo（`ug:`/`nm:`/`mj:`/`pv:`/`gv:`）不动。
 - 事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + 十一键 counts + username_purged）——「抹除发生过」的自证。
@@ -1425,7 +1427,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - per-user 限流：`[server] rate_limit_per_min > 0` 时挂 60s 固定窗计数器，键 = **token 指纹**（sha256(token) 前 16 hex；提取与鉴权三通道同源，不查身份表；不豁免超管），一层中间件覆盖 `/api/*` + `/mcp`。
   - 超限答 HTTP 429 + `Retry-After` + `X-RateLimit-Limit`/`X-RateLimit-Remaining`（传输层防护，MCP wire 零变化）；缺省 0 = 不挂（零漂移）；无 token 请求不计数透传。
   - 键说明见 [docs/configuration.zh-CN.md](configuration.zh-CN.md) §1。
-- 匿名限流：`[server] rate_limit_anon_per_min > 0`（缺省 0 = 关）再挂一个 60s 固定窗计数器，键 = **客户端 IP**，叠在鉴权中间件外层，只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`——无凭据请求在认证之前即被拦（per-token 计数器看不到的暴力破解面）；带凭据的请求透传给 per-token 计数器，UI 静态资源 / `/login` / `/metrics` 不受罩，取不到对端地址时 fail-open。此处的 429 累计进 stats `auth.anon_throttled`。客户端 IP 缺省取 TCP 对端；`[server] trusted_proxies` 列入反代网段后改取 `X-Forwarded-For` 自右向左第一个非受信地址（名单缺省为空，直连客户端永远无法自选限流键）。
+- 匿名限流：`[server] rate_limit_anon_per_min > 0`（缺省 0 = 关）再挂一个 60s 固定窗计数器，键 = **客户端 IP**（IPv6 按 /64 计），叠在鉴权中间件外层，只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`——无凭据请求在认证之前即被拦（per-token 计数器看不到的暴力破解面）；带凭据的请求透传给 per-token 计数器，UI 静态资源 / `/login` / `/metrics` 不受罩，取不到对端地址时 fail-open。此处的 429 累计进 stats `auth.anon_throttled`。客户端 IP 缺省取 TCP 对端；`[server] trusted_proxies` 列入反代网段后改取 `X-Forwarded-For` 自右向左第一个非受信地址，全部头行当一行读（名单缺省为空，直连客户端永远无法自选限流键）。
 - 失败登录限流（§4.2）：错口令登录按账号与客户端地址两个维度在滑动窗内计数（`[auth.ldap] login_*`，缺省 15 分钟内 10 / 30 次，配了 `[auth.ldap]` 即开）；到阈值后登录答 429 且不外呼 LDAP，每次真做了校验的失败落一条 `user.login_failed`。客户端地址与匿名限流同取 `trusted_proxies` 规则。
 - L0/dream 的 LLM 输入侧 redact 是底账链路的唯一防线（L0 元数据 machine/session_id/agent 不滤——与 dream 相同处理，非凭据类）。
 - rmcp 3.12 的 streamable-http 入口自带 **Host 头 DNS rebinding 防护**（缺省允许列表仅 loopback，非 loopback Host → 403）；serve 装配面**显式关闭**（`disable_allowed_hosts()`，零漂移裁定——serve 绑 0.0.0.0 且反代/容器网流量 Host 非 loopback，此前行为与 Host 无关）；需收紧的部署在代码面改 `allowed_hosts`（不设 config 键）。差异与收紧路径记档于 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5.7。
@@ -1470,11 +1472,11 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - 计数在进程内存里——重启即清，每个 api 副本各计各的窗（全局上限交给反向代理 / 网关）；
   - 账号维度谁都能触发（知道用户名就行，即锁定式 DoS）——要可用性就配 `login_max_failures_per_account = 0`；
   - 反代之后地址维度依赖 `[server] trusted_proxies`，否则所有客户端共用反代那一个窗；
-  - 滑动窗限的是速率不是累计——账号可以一直按「每窗阈值次」的节奏被猜，没有累计上限（NIST SP 800-63B-4 要求同一账号连续失败不超过 100 次即停用认证器；永久锁定需要找回流程，灵台没有）；
-  - IPv6 不按 /64 归并——客户端在自己的网段里轮换地址，每次都是一个新地址窗，只剩账号维度管它（与匿名限流相同）；
-  - 转发头只读单条 `X-Forwarded-For`，任一条目无法解析即整头作废（回落对端地址）——继承自匿名限流，现在同时决定限流的地址键与审计行的 `ip`；
-  - 被拒的尝试不落审计行——拦截生效的唯一痕迹是把那个维度推到阈值的失败上的 `blocked_by`；此后被拒了多少次没有任何记录（OWASP 要求锁定事件留痕并复核——递延）；
-  - 每次真校验的失败落一行审计，行数随来源地址数增长（缺省阈值下每个地址每小时至多 120 行）——长期暴露的部署可以把 `"user.login_failed"` 列进 `[events_retention] retire_days`（§7.8）。行上的 `ip` 在按人抹除后保留（§8.3）。
+  - IPv6 按 /64 计（两个限流器同尺——终端通常至少握有整个 /64，逐地址计等于没限），同一个 /64 后面的多台终端（家庭、小办公网、按段给地址的容器网络、同一 Teredo 服务器的全部客户端）共用一份配额：段内一台配错口令的 agent 刷满，同段其余终端跟着等；匿名限流的 `rate_limit_anon_per_min` 同理。嫌误伤就调高 `login_max_failures_per_ip`，要按精确地址拦的在网关上做；
+  - 滑动窗限的是速率不是累计——账号可以一直按「每窗阈值次」的节奏被猜，没有累计上限（NIST SP 800-63B-4 要求同一账号连续失败不超过 100 次即停用认证器）。2026-12-14 裁定不做：定缺省值时对标过的产品（GitLab、Grafana、Keycloak、Vault、Nextcloud）缺省都没有跨窗的累计计数器——各自是限时锁定或递增等待；永久锁定（django-axes 的缺省、NIST 的要求）需要找回流程而灵台没有——日后做了找回流程再议；
+  - 被拒的尝试不落审计行、也不进 stats 计数——痕迹只在日志里：每轮拦截第 1 次被拒告警一行 WARN，之后每个数量级（10、100、1000…）各一行，其余每次一行 debug，带账号、地址、在拦的维度与累计数。REST 面的 429 在 `/metrics` 里仍按路由与状态码看得出来；表单面答 303，在那里分不出来。要复核锁定事件的部署（OWASP 的要求）对日志做告警——匹配结构化字段（`refused`、`account_threshold`、`ip_threshold`）与 target `lingtai_identity::login`，不要匹配消息文本（日志行不做本地化、不作契约面——目前以中文为主、中英混杂）；
+  - 每次真校验的失败落一行审计，行数随来源地址数增长（缺省阈值下每个地址每小时至多 120 行）——长期暴露的部署可以把 `"user.login_failed"` 列进 `[events_retention] retire_days`（§7.8）；
+  - 服务端日志同样不在抹除范围内：失败登录限流的 WARN 行带被尝试的用户名与客户端地址，日志保留期由部署方决定。
 - **实体图谱**：
   - 实体合并即 §7 三级判同（canonical 精确 → 别名精确 → 保守批量 LLM 判同；别名存于 entity_aliases，canonical 名永不改）；
   - 判同误合有**人工纠错面**：REST 实体管理四件（`/api/entities` 清单/详情 + 别名 link/unlink，Reader 读 / Writer link / Admin unlink，审计 `entities.alias_linked`/`entities.alias_unlinked`）只修别名表——实体本体删除与跨实体合并不在范围内（底账事实原则；误合当时的 `dream.entity` 事件与计数痕迹是历史、不改写）；判同质量仍依赖 LLM 的保守判定规则（`ea:` memo 防抖动）；
