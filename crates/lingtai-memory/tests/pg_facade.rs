@@ -1429,6 +1429,80 @@ async fn transcript_search_channel_gate_and_hits_across_backends() {
     }
 }
 
+/// 段通道大小写不敏感跨后端等价：记忆通道同一折叠落到段索引——tantivy
+/// 面（sqlite / PG 逃生舱）与 pg_search 主路径 native BM25 对原样 /
+/// 小写 / 全大写的查询同命中（折叠缺席时 PG 侧对与原文大小写不同的
+/// 查询零命中、tantivy 侧同理）。
+#[tokio::test]
+async fn transcript_search_case_insensitive_across_backends() {
+    let queries = ["K8s", "k8s", "K8S", "GitHub Actions", "github actions"];
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        let rec = lt
+            .store
+            .upsert_transcript_tristate_timed(
+                &nt_owner("o1", "s-w001", "部署 K8s 集群时用 GitHub Actions 构建"),
+                None,
+            )
+            .await
+            .unwrap()
+            .record;
+        lt.search.transcript_index_add(&rec).unwrap();
+        lt.apply_search_tuning(SearchTuning {
+            transcript_enabled: true,
+            ..lt.search_tuning()
+        });
+        for q in queries {
+            let hits = lt.transcript_search(q, "o1", 5, None).await.unwrap();
+            assert_eq!(
+                hits.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+                vec![rec.id.as_str()],
+                "[{name}] 查询 {q:?}"
+            );
+        }
+    }
+    // pg_search 主路径（skip-if-missing；harness 持锁窗口内 unguarded 副本）
+    let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+        if h._pg_guard.is_some() {
+            pgsearch_under_guard().await.map(|s| (s, None))
+        } else {
+            pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
+        };
+    let Some((pgs, _g)) = pgsearch else {
+        eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，pg_search 段通道大小写断言跳过");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+        .await
+        .unwrap();
+    let rec = lt
+        .store
+        .upsert_transcript_tristate_timed(
+            &nt_owner("o1", "s-w001", "部署 K8s 集群时用 GitHub Actions 构建"),
+            None,
+        )
+        .await
+        .unwrap()
+        .record;
+    lt.apply_search_tuning(SearchTuning {
+        transcript_enabled: true,
+        ..lt.search_tuning()
+    });
+    for q in queries {
+        let hits = lt.transcript_search(q, "o1", 5, None).await.unwrap();
+        assert_eq!(
+            hits.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            vec![rec.id.as_str()],
+            "pg_search 主路径 native BM25 查询 {q:?}"
+        );
+    }
+}
+
 /// 已知向量集（近/远/正交/零，dim=2）+ 查询向量 [0.95, 0.15]：
 /// top-k 序与余弦值双后端一致（容差 1e-5）。零向量（余弦无定义）
 /// 与正交向量同记 0.0 分；同分尾部不比引擎原生序，断言集合相等。
@@ -1668,6 +1742,88 @@ async fn pgsearch_bm25_or_hit_set_matches_sqlite_tantivy() {
             got,
             vec!["team:eq-a".to_string(), "team:eq-b".into()],
             "sqlite(tantivy) OR 命中 2 条（c=pending 默认不可见、conflict 不可见）"
+        );
+    }
+}
+
+/// **大小写不敏感 BM25 跨后端等价**：pg_search `pdb.jieba` 索引侧缺省挂
+/// LowerCaser，tantivy 侧索引分词与两侧查询预分词同一折叠——折叠缺席
+/// 时 PG 对带大写的查询零命中、tantivy 对与原文大小写不同的查询零
+/// 命中。语料词项两侧 jieba 均独立成词（避开 pg_search 子词召回差），
+/// 查询取原样 / 小写 / 全大写三种形态：两后端命中集逐形态相等，且都
+/// 是预期行（集合级口径同 [`pgsearch_bm25_or_hit_set_matches_sqlite_tantivy`]）。
+#[tokio::test]
+async fn pgsearch_bm25_case_insensitive_matches_sqlite_tantivy() {
+    type Id2Scope = std::collections::HashMap<String, String>;
+    async fn seed(lt: &Lingtai) -> Id2Scope {
+        for (sc, body) in [
+            ("team:case-a", "在 macOS 上用 GitHub Actions 构建 K8s 镜像"),
+            ("team:case-b", "GitHub 仓库里放着 PostgreSQL 的配置样例"),
+            ("team:case-c", "前端样式主题风格指南"),
+        ] {
+            lt.add(m16m(
+                body,
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+                sc,
+                None,
+            ))
+            .await
+            .unwrap();
+        }
+        lt.store
+            .list_memories(None, None, None, None, None, u32::MAX, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.id, m.scope))
+            .collect()
+    }
+    async fn hit_scopes(lt: &Lingtai, by_id: &Id2Scope, q: &str) -> Vec<String> {
+        let hits = lt
+            .hybrid_search(q, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        m62_scope_keys(by_id, hits.into_iter().map(|h| h.id))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt_sqlite = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let sqlite_by_id = seed(&lt_sqlite).await;
+    let pg = pgsearch_only().await;
+    let pg_seeded = match &pg {
+        Some(case) => {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(case.store.clone()))
+                .await
+                .unwrap();
+            let by_id = seed(&lt).await;
+            Some((lt, by_id))
+        }
+        None => None,
+    };
+
+    for (q, want) in [
+        ("macOS", vec!["team:case-a"]),
+        ("macos", vec!["team:case-a"]),
+        ("MACOS", vec!["team:case-a"]),
+        ("GitHub", vec!["team:case-a", "team:case-b"]),
+        ("github", vec!["team:case-a", "team:case-b"]),
+        ("K8S", vec!["team:case-a"]),
+        ("POSTGRESQL 配置", vec!["team:case-b"]),
+        ("GitLab", vec![]),
+    ] {
+        let want: Vec<String> = want.into_iter().map(str::to_string).collect();
+        let sqlite = hit_scopes(&lt_sqlite, &sqlite_by_id, q).await;
+        assert_eq!(sqlite, want, "sqlite(tantivy) 查询 {q:?}");
+        if let Some((lt, by_id)) = &pg_seeded {
+            let hits = hit_scopes(lt, by_id, q).await;
+            assert_eq!(hits, want, "pg_search 查询 {q:?}");
+        }
+    }
+    if pg_seeded.is_none() {
+        eprintln!(
+            "skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，pg_search 大小写断言跳过（sqlite 侧断言已跑）"
         );
     }
 }
