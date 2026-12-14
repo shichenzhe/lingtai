@@ -335,6 +335,38 @@ module.exports = async (ctx) => {
       });
       check(`回归 ${p} 渲染完成`, ready);
     }
+    // 统计页：提炼管道卡的分母与管道表的行数同取自在役级——退役的级
+    // 不占位（分母曾写死 4）
+    await page.goto(base + "/app/stats");
+    await page.waitForFunction(
+      () => [...document.querySelectorAll("#page-body .lt-stat .value")].some((v) =>
+        /^\d+ \/ \d+$/.test(v.textContent.trim()),
+      ),
+      null,
+      { timeout: 15000 },
+    );
+    const statDream = await page.evaluate(() => {
+      const card = [...document.querySelectorAll("#page-body .lt-stat")].find((c) =>
+        /^\d+ \/ \d+$/.test(c.querySelector(".value")?.textContent.trim() ?? ""),
+      );
+      const head = [...document.querySelectorAll("#page-body .lt-card-head > span:first-child")].find(
+        (s) => /提炼管道|dream pipelines/.test(s.textContent),
+      );
+      return {
+        value: card?.querySelector(".value")?.textContent.trim() ?? "",
+        title: head?.textContent.trim() ?? "",
+        rows: head
+          ? head.closest(".lt-card").querySelectorAll("table")[0].querySelectorAll("tbody tr").length
+          : -1,
+      };
+    });
+    check(
+      "统计页：提炼管道卡分母 = 管道表行数",
+      /^\d+ \/ \d+$/.test(statDream.value) &&
+        statDream.value.split(" / ")[1] === String(statDream.rows) &&
+        statDream.rows >= 1,
+      JSON.stringify(statDream),
+    );
     // 语言切换（en）下实体页 title
     await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
     await page.goto(base + "/app/entities");
@@ -357,6 +389,24 @@ module.exports = async (ctx) => {
         enHint,
       );
     }
+    await page.goto(base + "/app/stats");
+    await page.waitForFunction(
+      () => [...document.querySelectorAll("#page-body .lt-stat .label")].some((l) =>
+        /dream pipelines/.test(l.textContent),
+      ),
+      null,
+      { timeout: 15000 },
+    );
+    const enStat = await page.evaluate(() =>
+      [...document.querySelectorAll("#page-body .lt-stat .label, #page-body .lt-card-head > span:first-child")]
+        .map((n) => n.textContent.trim())
+        .filter((s) => /dream pipelines/.test(s)),
+    );
+    check(
+      "en：统计页提炼管道的卡名与表名不带级数",
+      enStat.length === 2 && enStat.every((s) => s === "dream pipelines"),
+      JSON.stringify(enStat),
+    );
     await page.context().close();
   }
 

@@ -375,8 +375,8 @@ fn upsert_transcript_tristate_classifies_replace() {
 
 /// 按 (owner, machine,
 /// session_id) 取该会话最新行：owner 范围唯一索引保证至多一行——
-/// 重捕获替换（DELETE+INSERT）后即最新行；查无会话 → None。audit
-/// 哈希门控对照（`latest_transcript_for` + content 哈希比对）的 DAO 底座。
+/// 重捕获替换（DELETE+INSERT）后即最新行；查无会话 → None。指针解析
+/// 哈希门控（`latest_transcript_for` + content 哈希比对）的 DAO 底座。
 #[test]
 fn latest_transcript_for_returns_replaced_latest_row() {
     let s = tmp_store();

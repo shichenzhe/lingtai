@@ -223,7 +223,7 @@ async fn upsert_transcript_timed_equivalent_across_backends() {
 // ---- memories_by_source_prefix 双后端等价 ----
 
 /// 按 (owner, machine,
-/// session_id) 取会话最新行——两后端等价（audit 哈希门控对照的 DAO
+/// session_id) 取会话最新行——两后端等价（指针解析哈希门控的 DAO
 /// 底座：重捕获替换后返回的就是最新行，查无会话 → None）。
 #[tokio::test]
 async fn latest_transcript_for_equivalent_across_backends() {

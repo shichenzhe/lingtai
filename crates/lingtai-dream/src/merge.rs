@@ -82,7 +82,7 @@ pub const MERGE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆归并器�
 
 /// 每位成员取的近邻个数（brief 指定 knn(3)）。
 const NEIGHBOR_K: usize = 3;
-/// 归并级单对裁决的 max_tokens（一个裁决对象 + 一句依据，与纠错级同额）。
+/// 归并级单对裁决的 max_tokens（一个裁决对象 + 一句依据）。
 const MERGE_MAX_TOKENS: u32 = 1024;
 /// 等价对自动归档早入者的 reason 前缀（spec §B1）：
 /// `merge: superseded by <晚者id>`——晚者 id 即保留件；前缀即人工可

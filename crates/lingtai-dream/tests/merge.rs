@@ -115,7 +115,7 @@ async fn seed_near_pair(lt: &Lingtai) -> (Memory, Memory) {
 }
 
 /// 直查 memory_versions（version_no, actor, reason）：归档/翻案落快照
-/// 时的 actor/reason 断言用（同 audit/upgrade 测试：独立连接只读直查，
+/// 时的 actor/reason 断言用（同 upgrade 测试：独立连接只读直查，
 /// WAL 允许并发读，路径按 open 约定 `<data_dir>/lingtai.db`）。
 fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String, String)> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();

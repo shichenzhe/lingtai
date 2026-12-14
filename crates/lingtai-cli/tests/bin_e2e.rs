@@ -700,8 +700,9 @@ async fn cluster_roles_two_process_e2e() {
     );
 
     // spec §6 矩阵收口：api 副本 /api/stats dream 段恒六键：accept-m7
-    // 冻结口径 encode/audit/upgrade/merge/decay/quality（后两键已退役、
-    // 恒 null）；api 只读共享库——键形不变，该级未跑过则值为 null
+    // 冻结口径 encode/audit/upgrade/merge/decay/quality（audit / decay /
+    // quality 三键已退役、恒 null）；api 只读共享库——键形不变，该级未
+    // 跑过则值为 null
     let stats: serde_json::Value = reqwest::get(format!("http://127.0.0.1:{api_port}/api/stats"))
         .await
         .expect("worker 停后 api 应继续服务 /api/stats")

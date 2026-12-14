@@ -3407,8 +3407,8 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
 }
 /// （M21 冻结面）`dream.link` 事件进事件流但不进 stats 聚合：/api/stats
 /// 的 dream 段恒六键（encode/audit/upgrade/merge/decay/quality——
-/// audit / decay / quality 已退役、恒 null）——link 报告经 events_tail/事件查询面可见，stats 面零触碰
-/// （R-M21-4 冻结铁则）。
+/// audit / decay / quality 已退役、恒 null）——link 报告经
+/// events_tail/事件查询面可见，stats 面零触碰（R-M21-4 冻结铁则）。
 #[tokio::test]
 async fn stats_dream_section_stays_six_keys_with_link_events() {
     let dir = DataDir::new();

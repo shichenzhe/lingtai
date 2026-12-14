@@ -1,4 +1,4 @@
-// 统计（AntD 风格静态前端）：指标卡 + 记忆分布 + dream 五管道 + 审计事件流
+// 统计（AntD 风格静态前端）：指标卡 + 记忆分布 + dream 管道 + 审计事件流
 // M116/R8-D：dream 卡扩「近期 runs」段——GET /api/dream/runs 列表（与
 // /api/stats 并行 allSettled，失败整段隐去不拖垮主面）+ 行点展开
 // GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
@@ -266,7 +266,8 @@ function render() {
   ${statCard(t("stat.card.memories"), m.total ?? 0, statusRow)}
   ${statCard(t("stat.card.transcripts"), d.transcripts ?? 0, t("stat.sub.transcripts"))}
   ${statCard(t("stat.card.vectors"), d.vectors ?? 0, t("stat.sub.vectors"))}
-  ${statCard(t("stat.card.dream"), Object.values(d.dream ?? {}).filter((v) => v != null).length + " / 4", t("stat.sub.dream"))}
+  ${statCard(t("stat.card.dream"), Object.values(d.dream ?? {}).filter((v) => v != null).length
+      + " / " + Object.keys(PASS_NAME).length, t("stat.sub.dream"))}
 </div>
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${t("stat.dist.title")}</span></div>

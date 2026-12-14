@@ -32,10 +32,9 @@ pub fn owner_of_scope_str(scope: &str, default_user: &str) -> Option<String> {
     }
 }
 
-/// 从 sources 的首个 `lt:t:` 指针**直取** session_id（新格式专用）：
-/// `lt:t:<machine>:<session_id>:<hash16>` 的倒数第二段。旧格式（末段
-/// 非 hash16 形）→ None（其 session 归属须经 transcript_id_of 回表，由
-/// 调用方处理）。crate 内共享（upgrade 跨场景资格的判定输入）。
+/// 从 sources 的首个 `lt:t:` 指针直取 session_id（新格式专用）：
+/// `lt:t:<machine>:<session_id>:<hash16>` 的倒数第二段；旧格式 → None
+/// （session 归属须经 transcript_id_of 回表，由调用方处理）。
 pub(crate) fn session_hint_of(m: &lingtai_types::model::Memory) -> Option<String> {
     lingtai_types::pointer::content_pointer_of(&m.sources)
         .map(|(_, session, _)| session.to_string())

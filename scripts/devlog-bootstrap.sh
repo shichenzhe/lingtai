@@ -37,7 +37,7 @@
 #   的 payload.transcripts_scanned **累计 == 总段数**——encode 只在
 #   scanned>0 时落事件，累计即已消费段数（parse_fail/llm_error 也算
 #   已消费：水位推进）；
-#   次门：memories 总量连续 4 轮轮询不变（扫描尽但 audit/merge/profile
+#   次门：memories 总量连续 4 轮轮询不变（扫描尽但 merge/profile
 #   后处理仍在动的早收防护）。
 #   **两门齐过**才算收敛；硬超时兜底（超时可 --resume 续跑）。
 set -euo pipefail
@@ -189,7 +189,7 @@ echo "  抽样保真核对通过"
 # 直查，与 at 保真硬门同款手法——encode 只在 scanned>0 落事件，累计即
 # 已消费段数；base 见上方基线注释，fresh 跑即 N）；次门：memories 总量
 # 连续 4 轮不变（纯 resume 的全 skipped_dup 轮 memories 不动——主门保
-# 住"扫完"语义，次门防 fresh 跑扫描尽但 audit/merge/profile 后处理仍在
+# 住"扫完"语义，次门防 fresh 跑扫描尽但 merge/profile 后处理仍在
 # 动的早收）。两门齐过才算收敛。
 echo "== 等 dream 消化（主门 encode 累计 scanned >= ${TARGET}〔base=$BASE_SCANNED+N〕；次门 memories 连续 4 轮 $POLL_SECS s 不变；上限 ${TIMEOUT_SECS}s）=="
 start=$(date +%s)

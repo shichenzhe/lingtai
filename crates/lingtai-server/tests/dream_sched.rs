@@ -301,6 +301,31 @@ async fn dream_scheduler_checks_memory_before_write_same_tick() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // 轮报告随轮落库：pending 记在 check_pending 上（是写入时校验留的）
+    let report_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reports = state
+            .lt
+            .store
+            .list_events_by_kind(lingtai_dream::EVENT_DREAM_ENCODE, 10)
+            .await
+            .unwrap();
+        if reports
+            .iter()
+            .any(|ev| ev.payload["check_pending"] == json!(1))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < report_deadline,
+            "10s 内轮报告应记 check_pending = 1，实得 {:?}",
+            reports
+                .iter()
+                .map(|ev| ev.payload.clone())
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     task.abort();
 }
 
@@ -623,7 +648,7 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
     task.abort();
 }
 
-/// M12-TB：调度器同轮跑画像级（第六级，merge 后）——聚合 personal:default
+/// M12-TB：调度器同轮跑画像级（merge 后）——聚合 personal:default
 /// 的 user/feedback active 记忆 → LLM 归纳 → active user 型画像
 /// （M30 自动批准；source=lt:profile:default）落库，dream.profile 事件
 /// 随轮落。造数只有 user/feedback 各一条（不同 type 不同组）：encode 无

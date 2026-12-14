@@ -226,11 +226,11 @@ audit_on_write = true      # encode 写入时检查（两道，共用本开关�
                             # 裁决一次（每条 +1 次判别调用）：有据照写；
                             # 相反且给得出更正 → 换正文；相反无更正 → 留
                             # pending 人审（不可证不拦）；② 横向对账——入库后
-                            # 同 scope
-                            # 矛盾裁决（近邻检索 + 智能门 + LLM）：supersede
-                            # = 旧条归档 + memories.approved 审计，new_suspect
-                            # = 新条置 conflict 进人审。检查失败放行、计数
-                            # 跳过，不阻断 encode 主路；false = 两道一并短路
+                            # 同 scope 矛盾裁决（近邻检索 + 智能门 + LLM）：
+                            # supersede = 旧条归档 + memories.approved 审计，
+                            # new_suspect = 新条置 conflict 进人审。检查失败
+                            # 放行、计数跳过，不阻断 encode 主路；false = 两道
+                            # 一并短路
 promote = true              # 晋升级总开关（L1 personal→project 晋升 + L2
                             # project→team 泛化，entity 之后同轮）；false =
                             # 整体短路；缺省开的零动作由 ACL 资格门保证

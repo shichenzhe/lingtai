@@ -9,7 +9,8 @@
 //! 无 embedder 部署）零 LLM 调用 ⑤`audit_on_write=false` 钩子短路的
 //! encode 集成面在 tests/encode.rs（零漂移锁）⑥失败分类（对账 chat
 //! HTTP 5xx / 整轮不可达 / 坏 JSON / old 序号越界 → 计数跳过不阻断；
-//! **查询嵌入 5xx → RetrievalError**——检索前提失败）。另锁：近邻排除新条自身、knn 限同 scope（异 scope
+//! **查询嵌入 5xx → RetrievalError**——检索前提失败）。另锁：近邻排除
+//! 新条自身、knn 限同 scope（异 scope
 //! 向量恒等也不串检）、查询向量 embed_text 同域、请求形状（prompt
 //! 逐字 + user JSON）。
 //! ③ 扩展——new_suspect 追加落 conflicts

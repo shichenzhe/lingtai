@@ -347,13 +347,9 @@ pub trait StoreBackend: Send + Sync {
         adjacent: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
-    /// 按 `(owner, machine, session_id)`
-    /// 取该 owner 会话**最新**行——owner 范围唯一索引保证至多一行（重捕获
-    /// = DELETE+INSERT 整体替换，存活行即最新）；查无会话 → `None`。
-    /// 纠错级哈希门控对照的 DAO 底座：audit 抽中新格式
-    /// `lt:t:<machine>:<session_id>:<hash16>` 指针的记忆时取此行，**行内容
-    /// 的哈希 == hash16 才对照**（原文逐字节在场）——不等（Growth/Rewrite
-    /// 后）由调用方优雅跳过，不产生伪矛盾。
+    /// 按 `(owner, machine, session_id)` 取该 owner 会话最新行（owner 范围
+    /// 唯一索引保证至多一行；查无会话 → `None`）——指针解析的底座：
+    /// 行内容哈希 == 指针 hash16 才算原文在场，不等由调用方如实交代。
     async fn latest_transcript_for(
         &self,
         owner: &str,

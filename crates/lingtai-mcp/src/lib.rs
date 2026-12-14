@@ -614,8 +614,8 @@ fn skill_uri(id: &str) -> String {
 /// `target_id` ∪ `memory_ids[]`（复数数组逐个）——四 supply-relevant kind
 /// 的真实 payload 键域全覆盖（键域以 core 落库点为准，宽容提取：缺键
 /// 跳过、非串值不取）：
-/// - `memories.approved`：`{memory_id, pipeline, reason}`（dream 六管道
-///   生产者 encode/upgrade/profile/promote/audit/cross_check 自动批准落库）
+/// - `memories.approved`：`{memory_id, pipeline, reason}`（dream 侧生产者
+///   encode/upgrade/profile/promote/cross_check 自动批准落库）
 /// - `memories.invalidated`：`{machine, session, memory_ids[], overflow}`
 ///   （rewrite 联动软失效批量，lingtai-memory `invalidate_transcript_memories`——数组形状唯一来源）
 /// - `memory.edit_applied` / `memory.deprecate_applied`：`{proposal_id,

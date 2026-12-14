@@ -384,9 +384,9 @@ pub struct DreamCfg {
     /// 调度间隔（秒）；钳 ≥1。
     pub schedule_secs: u64,
     /// owner=="default" 的 dream 落库映射用户（`scope_of_owner`）：
-    /// 未鉴权/单 token 部署的 transcripts 恒落 owner "default"，其编码落点、
-    /// scope 反解（`owner_of_scope` 为本映射之逆）、画像级聚合库三处
-    /// 同源消费本键——映射为 `personal:<default_user>`（**改前行为保持**，
+    /// 未鉴权/单 token 部署的 transcripts 恒落 owner "default"，其编码落点与
+    /// 画像级聚合库同源消费本键（画像级按 `owner_of_scope_str` 反解）——
+    /// 映射为 `personal:<default_user>`（**改前行为保持**，
     /// 配置过非 "default" 值的存量部署落点零漂移）；具名 owner
     /// 恒落 `personal:<owner>` 不受此键影响。水位键恒按原始 owner 命名
     /// 空间（`enc:o:<owner>` / `pf:o:<owner>`），映射只作用于落库 scope
@@ -414,13 +414,9 @@ pub struct DreamCfg {
     /// 在案——spec §12.10-4 铁则例外裁定；既有测试与七脚本不覆盖
     /// Rewrite 重报场景，零漂移照绿为证）。
     pub invalidate_on_rewrite: bool,
-    /// encode 写入时检查开关：true = 每条候选记忆入库前对照源段原文做
-    /// 纵向校验（有据与不可证照写；相反且给得出更正则换正文；相反无
-    /// 更正留 pending），入库后同轮横向对账（同 scope 近邻检索 → 智能门 →
-    /// LLM 矛盾裁决——supersede 旧条归档 + `memories.approved`
-    /// pipeline=audit_on_write 事件 / new_suspect 新条 conflict 进
-    /// /review 安全阀，见 lingtai-dream cross_check 模块）；false = 两道
-    /// 检查整体短路。**缺省 true**。
+    /// encode 写入时检查开关（缺省 true）：入库前纵向校验（有据与不可证
+    /// 照写、相反有更正换正文、无更正留 pending）+ 入库后同轮横向对账
+    /// （见 lingtai-dream cross_check 模块文档）；false = 两道检查整体短路。
     pub audit_on_write: bool,
     /// 晋升级总开关（spec §2.2）：true = entity 之后同轮跑
     /// [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 + L2

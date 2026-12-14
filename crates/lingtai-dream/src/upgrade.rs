@@ -75,7 +75,7 @@ const COSINE_THRESHOLD: f32 = 0.80;
 /// 否由 LLM 兜底裁决。
 const BM25_MUTUAL_TOP: usize = 5;
 const BM25_MUTUAL_MIN_SCORE: f32 = 0.5;
-/// 升级级单簇裁决的 max_tokens（一个裁决对象 + 标题/正文/标签，与纠错级同额）。
+/// 升级级单簇裁决的 max_tokens（一个裁决对象 + 标题/正文/标签）。
 const UPGRADE_MAX_TOKENS: u32 = 1024;
 /// 升级提议的固定 confidence（brief 指定 0.6）。（spec §B1）
 /// 起为遥测字段——不做批准门，沿 0.6 标记升格产出置信档。

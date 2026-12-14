@@ -1183,7 +1183,7 @@ const dicts = {
     "stat.pass.notrun": "Not run",
     "stat.dist.title": "Memory distribution",
     "stat.dist.empty": "(empty store)",
-    "stat.dream.title": "dream pipelines (4)",
+    "stat.dream.title": "dream pipelines",
     "stat.dream.note": "Family = kind without the dream. prefix; source of truth = events table replay",
     "stat.h.pass": "Pipeline",
     "stat.h.last": "Last run",

@@ -34,7 +34,7 @@ use anyhow::{Context, Result};
 use crate::backend::StoreBackend;
 use lingtai_types::model::{Memory, TranscriptRecord};
 
-/// transcripts 导出的缺省截断上限（chars）——沿 dream encode/audit/link/profile
+/// transcripts 导出的缺省截断上限（chars）——沿 dream encode/link/profile
 /// 各 pass 的 24k 口径（spec §12.27 A4-1"截断策略沿 encode 的 24k 上限或参数化"）。
 pub const DEFAULT_TRANSCRIPT_MAX_CHARS: usize = 24_000;
 

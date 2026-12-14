@@ -13,8 +13,9 @@ pub use lingtai_store::backend::{EVENT_MEMORY_ACK, EVENT_MEMORY_DUE};
 /// rewrite 软失效联动的审计事件 kind：payload 带 machine/session 标识与
 /// 截断的 memory_ids + overflow 计数。
 pub const EVENT_MEMORIES_INVALIDATED: &str = "memories.invalidated";
-/// dream 四管道（encode/merge/upgrade/profile）产出自动批准时照落的
-/// 审计事件 kind：payload 带 pipeline / reason（`auto:` 前缀）/ memory_id。
+/// dream 侧（encode / upgrade / profile / promote 与 on-write 横向对账）
+/// 自动批准时照落的审计事件 kind：payload 带 pipeline / reason（`auto:`
+/// 前缀）/ memory_id。
 pub const EVENT_MEMORIES_APPROVED: &str = "memories.approved";
 /// 用户写入面自动审后**仍 pending** 的人审介入信号事件 kind：payload 带
 /// memory_id/scope——added 是「等人审」信号非入库流水，自动批不落。
