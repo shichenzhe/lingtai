@@ -35,8 +35,7 @@
 //!    embedder 缺席的部署向量面不适用）。
 //! 4. **判定**（[`PROMOTE_SYSTEM_PROMPT`] 单条送判）：user payload
 //!    `{"project": "<slug>", "memory": {"id","title","body"}}`——title/body
-//!    先脱敏（`redact` 开关）后截断（120/480 chars，编码级 A1 裁定
-//!    同序：脱敏标记不吃截断预算）。
+//!    按 `redact` 开关脱敏，任何长度不截断（[`sanitize_for_judge`]）。
 //! 5. **路由**：见模块文档头；Active 晋升落库后挂 on-write 横向
 //!    对账钩子（[`crate::cross_check::cross_check`]，encode 同款——失败
 //!    计数跳过不阻断；**仅 Active 晋升挂**：pending 提议未经自动批准，
@@ -69,7 +68,7 @@
 //!    是搬运」的双活铁则——等价关系不产生对原件的任何触达）。
 //! 5. **判定**（[`GENERALIZE_SYSTEM_PROMPT`] 单条送判）：user payload
 //!    `{"team": "<team scope>", "memory": {...}, "equivalents":
-//!    [{"project","title","body"}...]}`——title/body 同过脱敏截断；
+//!    [{"project","title","body"}...]}`——title/body 同过脱敏（不截断）；
 //!    独立 [`parse_judge_l2`] 读 `org_level`（字段名与 L1 的
 //!    worth_sharing 分途）。
 //! 6. **路由**：org_level 且 confidence ≥ `conf_floor_l2` → team scope
@@ -356,7 +355,7 @@ fn l2_status(confidence: f64, floor: f64, require_approval: bool) -> MemoryStatu
 }
 
 /// 单条送判：拼 user payload（`{"project": slug, "memory": {id,title,
-/// body}}`——title/body 先脱敏后截断）→ `chat.complete` → [`parse_judge`]。
+/// body}}`——title/body 经 [`sanitize_for_judge`] 脱敏、不截断）→ `chat.complete` → [`parse_judge`]。
 async fn judge(chat: &ChatClient, project: &str, m: &Memory, redact: bool) -> JudgeOutcome {
     let (title, body) = sanitize_for_judge(m, redact);
     let payload = serde_json::json!({
@@ -382,7 +381,7 @@ async fn judge(chat: &ChatClient, project: &str, m: &Memory, redact: bool) -> Ju
 
 /// L2 单条送判：拼 user payload（`{"team": <scope>, "memory": {id,
 /// title, body}, "equivalents": [{project,title,body}...]}`——候选与
-/// 等价摘要同过 [`sanitize_for_judge`] 脱敏截断；equivalents 只携带
+/// 等价摘要同过 [`sanitize_for_judge`] 脱敏（不截断）；equivalents 只携带
 /// 溯源无关的 project/title/body，不带 id）→ `chat.complete` →
 /// [`parse_judge_l2`]。
 async fn judge_l2(
