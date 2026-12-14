@@ -88,7 +88,7 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 - 不把「到点拉起 Agent」做进 Rust 调度器（B 面交付物是接收器 + 配方，不是 serve 内的新子系统）。
 - 不新增 MCP 工具；不改 `MemoryBackend` 契约（现为 16 方法；不为提案审给它加内省方法）。
 - 不做「为提案单独配阈值」的新配置键——沿用 `[governance] auto_approve_min_confidence`。
-- 不动新增（`memory_add`）的自动审语义。
+- 不动新增（`memory_add`）的自动审语义——策略、提示词与解析都不变；唯一例外是两个面共用的判定调用的**输出上限**（§3.7），那是行为门 E2-A 带出的可靠性修复，不涉及语义。
 
 ## §三 设计 A：提案个人域自动审
 
@@ -117,7 +117,9 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 - `crates/lingtai-memory/src/facade.rs`：
   - `Lingtai` 增字段 `proposal_gate: RwLock<Option<ProposalGate>>`（缺省 `None`）与 `pub fn set_proposal_gate(&self, gate: Option<ProposalGate>)`。
   - 新增 `pub async fn propose_edit_reviewed(&self, target_id, patch, actor, reason) -> Result<Memory>` 与 `pub async fn propose_deprecate_reviewed(&self, target_id, reason, actor) -> Result<Memory>`：先走既有 `propose_edit` / `propose_deprecate`（提案行 + `memory.*.proposed` 审计），再 `review_proposal(&proposal)`；应用成功返回目标行，否则返回提案行。
-  - `async fn review_proposal(&self, proposal: &Memory) -> Option<Memory>`：读 gate 快照（不跨 await 持锁）→ §3.1 条件 → edit 走 `gate.judge`（缺席取 `DEFAULT_ADD_CONFIDENCE = 0.5`，判定失败 `Err` → 不应用）→ `self.set_status(&proposal.id, Active, "auto", reason)`，返回目标。
+  - `async fn review_proposal(&self, proposal: &Memory) -> Option<Memory>`：读 gate 快照（不跨 await 持锁）→ 经 `proposal_kind_of` 取 `target_id`、`get_memory_quiet` 读**目标行**判 §3.1 条件 2 / 3 → edit 走 `gate.judge`（缺席取 `DEFAULT_PROPOSAL_CONFIDENCE = 0.5`——记忆域不依赖 mcp crate，所以另立常量，与写入面 `DEFAULT_ADD_CONFIDENCE` 等值由测试锁定；判定失败 `Err` → 落 warn、不应用）→ `self.set_status(&proposal.id, Active, "auto", reason)`，返回目标。
+    - 域门槛为什么判目标行而不是提案行：store 层 deprecate 提案行的 `type_` 硬编码为 `Feedback`（`crates/lingtai-store/src/sqlite/memories.rs:622`、`pg/memories.rs:627`），判提案行会让 deprecate 打穿 procedural 豁免（实现者对码发现，R-E-11）。
+    - 留痕：判定失败与目标行读失败都落 `tracing::warn!`（`proposal judge failed` / `proposal target read failed`），与新增面 `confidence judge failed` 同款——否则判定器持续失效时自动审无声停摆，且与「低置信留审」不可区分。
 - 装配：`DirectBackend::new(lt, scope, owner, auto_review)`（`crates/lingtai-mcp/src/direct.rs:94-105`）在构造时把策略与判定槽装进门面：
   - `auto_review` 为 `Some(p)` 时 `lt.set_proposal_gate(Some(ProposalGate { policy: p, judge: Some(Arc::new(SlotJudge { slot: Arc::clone(&self.judge) })) }))`；`None` 时 `set_proposal_gate(None)`。
   - `SlotJudge`（mcp crate 内）实现 `ProposalJudge`：运行时从判定槽取值；空槽 → `Ok(DEFAULT_ADD_CONFIDENCE)`（与新增同语义）；判定失败 → `Err`（fail-closed）。
@@ -140,9 +142,9 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 
 ### 3.4 审计与回滚
 
-- `memory.edit.proposed` / `memory.deprecate.proposed`：actor 仍为提出者（MCP 直连 = 会话身份或 `"agent"`；REST = `guard.actor()` 或转发头），`payload` 键不变。
+- `memory.edit_proposed` / `memory.deprecate_proposed`：actor 仍为提出者（MCP 直连 = 会话身份或 `"agent"`；REST = `guard.actor()` 或转发头），`payload` 键不变。
 - 自动应用走 `set_status(proposal.id, Active, "auto", reason)`，reason 取 `auto:confidence>=<min_confidence>`（edit）或 `auto:deprecate`（deprecate），与新增的 reason 形态同款。
-  - **apply 分支不落调用方的 reason**：落库与版本链的 reason 由 `reasons::*_PROPOSAL_APPLY` 常量单点给出（现状），所以自动与否**由事件 actor 辨认**——应用分支落既有 `memory.edit.applied` / `memory.deprecate.applied`（payload `{proposal_id, target_id, actor}`，自动应用时 actor = `"auto"`，人工批准时是审批人）；提案行由 `apply_memory_proposal` 归档。
+  - **apply 分支不落调用方的 reason**：落库与版本链的 reason 由 `reasons::*_PROPOSAL_APPLY` 常量单点给出（现状），所以自动与否**由事件 actor 辨认**——应用分支落既有 `memory.edit_applied` / `memory.deprecate_applied`（payload `{proposal_id, target_id, actor}`，自动应用时 actor = `"auto"`，人工批准时是审批人）；提案行由 `apply_memory_proposal` 归档。
   - 连带事实：`/api/stats` 的 `auto_review` 质量两键只扫 `memories.approved`，而提案 apply 分支提前返回、不落该事件——提案面的自动应用目前只在事件面可见（§七 欠账 1）。
 - 版本链：edit 应用是既有 `apply_memory_proposal` 单事务；`rollback` 仍可回到应用前快照。
 - 不给 applied 事件加 reason 键：新增 additive 键会扩大事件契约面而眼下没有消费方；actor 已足以辨认。
@@ -164,14 +166,33 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 4. gate 未装（`auto_review = None`）时行为逐字节同现状；`lingtai local` 的 DirectBackend 按其配置装 gate，stdio 直连面同源。
 5. 自动应用不改变 `confidence` 值：edit 提案行内的 confidence 是 patch 值或目标现值（store 快照语义），判定分只作门槛、不写回。这一条与新增不同（新增把判定分写回），提案面沿用提案快照语义，避免「同一次编辑两个分数来源」。
 
+### 3.7 判定调用的输出上限（行为门带出的修复）
+
+**发现**：E2-A 的改前读数里，18 次判定有 8 次恰好是 `0.5`——判定失败时的缺省分，集中在高可信文本。直接探端点量实（`/tmp/lt-occam-e-ctrl/probe-chat4.out`，完整判定提示词 × 六段文本 × 3 采样，模型 `glm-5.3-flash`）：
+
+| 输出上限 | 截断（`finish_reason=length`） | 完成输出 token | 用时 中位 / 最大 |
+|---|---|---|---|
+| 256（原 `crates/lingtai-mcp/src/judge.rs` 的 `JUDGE_MAX_TOKENS`） | 10 / 18（高可信三段 7 / 9） | 107–256 | 3.6 / 6.1 秒 |
+| 4096 | 0 / 18 | 102–426 | 4.7 / 7.6 秒 |
+| 256 + `chat_template_kwargs.enable_thinking=false` | 1 / 6 | 192–256 | 3.1 / 4.8 秒 |
+
+**成因**：思维链模型的推理 token 计入输出上限。思维链一长就吃光 256，正文被截成 `{"confidence": 0.`，严格解析器按设计拒收 → 判定失败 → fail-closed 留 pending。受害的恰是该自动批的那一类——高可信文本 9 次里 7 次被判失败，对会思考的模型，自动审在高置信内容上接近失灵。
+
+**业界依据**（已核实，OpenAI 推理模型指南 `platform.openai.com/docs/guides/reasoning`）：推理 token 计入 `max_output_tokens`；触到上限时响应 `status=incomplete`，可能发生在任何可见输出之前，已付的推理 token 白付；处置是把上限调高。
+
+**处置**：`JUDGE_MAX_TOKENS` 256 → 4096。判定正文只有一个小 JSON 对象，余量全是推理空间；非思维链模型照常 `finish`，不受影响；让 15 秒判定超时而不是上限成为约束边界。提示词、解析与超时都不动。线上级锁：`crates/lingtai-mcp/tests/judge.rs` 断言请求体的 `max_tokens >= 2048`。本机代理不认 `enable_thinking=false`（关掉后推理 token 照出），所以「关思维」不是跨供应商的修法，放大上限才是——配置文档同时给出换非思考模型这条求快路径。
+
+**不做**：按 `finish_reason=length` 重试或单独报错——`ChatClient::complete` 不回 `finish_reason`，要做就得动公共响应结构，记欠账（§七）。
+
 ## §四 设计 B：到期提醒窗口与送达
 
 ### 4.1 窗口：缺省无界
 
 - 语义：`list_fired_triggers` 的窗口参数保持 `u64`；**缺省由调用方传「无界」**。store 侧既有饱和钳 `MAX_DUE_WINDOW_SECS = 100_000_000_000` 秒（约 3169 年，`crates/lingtai-store/src/backend/kinds.rs:40`）把 cutoff 推到足够过去，等价于「全部已触发行」。
-- CLI：`DueArgs.due_window_secs` 由 `u64` + 缺省 `86_400` 改为 `Option<u64>`（不传 = 无界，传则按秒窗口）；`lingtai due` 传 `args.due_window_secs.unwrap_or(u64::MAX)`。
-- REST：`GET /api/due` 的 `window_secs` 由 `Option<u64>` 保持，但 `unwrap_or(86_400)` 改为 `unwrap_or(u64::MAX)`（缺省 = 无界）。
+- CLI：`DueArgs.due_window_secs` 由 `u64` + 缺省 `86_400` 改为 `Option<u64>`（不传 = 无界，传则按秒窗口）；`lingtai due` 传 `args.due_window_secs.unwrap_or(lingtai_store::backend::DUE_WINDOW_UNBOUNDED)`。
+- REST：`GET /api/due` 的 `window_secs` 由 `Option<u64>` 保持，但 `unwrap_or(86_400)` 改为 `unwrap_or(lingtai_store::backend::DUE_WINDOW_UNBOUNDED)`（缺省 = 无界）。
 - MCP 契约 `list_due(scope, window_secs: u64)` **不变**（无 MCP 工具面；REST 中继传值）。
+- 无界的载体是命名常量 `lingtai_store::backend::DUE_WINDOW_UNBOUNDED = u64::MAX`（`crates/lingtai-store/src/backend/kinds.rs`）；CLI 与 REST 两处缺省都引它，不散写字面量。
 - 显式窗口仍可用（例如脚本只关心近 7 天：`--due-window-secs 604800` / `?window_secs=604800`）。
 - 文档：api 两语、architecture 两语、integrations 两语的「24h」表述全部改为「缺省无界（未 ack 不消失）」；`list_due` / `DueArgs` 的 rustdoc 同步。
 - 饱和钳注释与测试保留：`u64::MAX` → 1e11 的钳位路径已由 `crates/lingtai-store/src/dual_tests/triggers.rs` 的 `fired_due_window_saturated_no_panic` 双后端锁定（断言钳后全量命中），本批不重复加，只补调用面的缺省值测试。
@@ -213,12 +234,13 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 
 A 面（记忆域，双后端矩阵优先）：
 
-1. `hybrid.rs`（sqlite + PG 参数化）：`propose_edit_reviewed` 在个人域 + policy + 判定 ≥ 阈值 → 目标 active、内容为编辑后、版本链 +1、事件 pair；低置信 → 提案 pending；team scope → pending；procedural → pending；policy None → pending；判定失败 → pending；deprecate 个人域 policy → 目标 conflict、`auto:deprecate`；deprecate team → pending。
-2. 门面单测：gate 未装 / 装了 `judge = None` → edit 取 0.5 阈值语义；`set_proposal_gate(None)` 清空。
+1. 双后端矩阵 `reviewed_proposals_matrix_across_backends`（`crates/lingtai-memory/tests/proposals.rs`，经 `lingtai_store::test_support::harness()` 参数化——sqlite 恒在，设了 `LINGTAI_TEST_PG_DSN` 再加 PG）：个人域 + policy + 判定 ≥ 阈值 → 目标 active、返回目标行、版本链末项 actor `auto`、应用事件 actor `auto`、提案事件记提出者；策略关 / 无判定器（阈值 0.8）/ 低于阈值 / 判定失败 → 提案 pending；team 与 project → edit 与 deprecate 都 pending；procedural → edit 与 deprecate 都 pending（deprecate 一条专门锁「域门槛判目标行」）；deprecate 个人域 policy（判定器恒失败）→ 目标 conflict、应用事件 actor `auto`。
+2. sqlite 侧细粒度用例（同文件）：判定纯函数矩阵 `verdict`；应用后正文为编辑后内容、提案行归档；`judge = None` 取缺省分的阈值语义；`set_proposal_gate(None)` 清空；判定失败落 warn 痕迹（线程局部 subscriber 捕获 `proposal judge failed`）。
 3. mcp `direct.rs` / `lib_tests.rs`：`memory_edit` 直连面自动应用时返回目标 DTO、未应用返回提案；operator 门/身份钳制不变（越权仍 `invalid_params`）。
 4. server `serve.rs`：REST `POST edit-proposal` / `deprecate-proposal` 在 serve 装配 gate 后自动应用；用同一组用例跑 `RestBackend`（或经 `/mcp` rest 形态）核对两形态返回一致；gate 未装时仍 pending/409 语义不变。
 5. `kind_catalog` 不新增种类；事件 payload 锁在既有 serve 测试（`auto_review` 质量两键不受影响）。
 6. 工具描述变更由 `bin_e2e.rs` / 工具清单测试锁（10 件工具名不变）。
+6b. 判定输出上限（§3.7）：`crates/lingtai-mcp/tests/judge.rs` 断言判定请求体的 `max_tokens >= 2048`。
 
 B 面：
 
@@ -242,20 +264,27 @@ B 面：
 
 两臂，聊天里先报估时与费用再跑：
 
-- **E2-A（判定器行为，多采样）**：同一判定器提示词已在新增面有行为证据（docs/testing.md）；本批只做**提案面接线**的抽样证据——用本地模型配置（`LINGTAI_FINETUNE_CHAT_TOML` 或评测侧同款）对 6 条编辑后内容各判 3 次：高可信 3 条应 ≥0.7、含糊 2 条应 <0.7、自相矛盾 1 条应 <0.5；记录分数矩阵。估时 5–10 分钟、几乎零费用（本地模型）。
+- **E2-A（判定器给分矩阵 + 提案面自动应用，多采样）**：真模型（本机代理的 OpenAI 兼容端点）起 sqlite serve（阈值 0.7），六段文本各写入 N 次取判定分；再对高可信 / 含糊 / 自相矛盾各一段文本提 edit 提案。**通过线先于读数定死，脚本自判**（`/tmp/lt-occam-e-ctrl/e2a.py <二进制> <标签> <N>`）：
+  - P1 判定失败告警 0 行（serve 日志的 `confidence judge failed` / `proposal judge failed`）；
+  - P2 高可信三段：每段至少 N−1 次给分 ≥ 0.7 且写入即 active；
+  - P3 含糊两段：每段至少 N−1 次给分 < 0.7 且留 pending；
+  - P4 自相矛盾一段：N 次全部 < 0.5 且留 pending；
+  - P5 提案面：高可信文本的 edit 提案应用（返回目标行、`memory.edit_applied` 恰一条且 actor `auto`）；含糊与自相矛盾文本的 edit 提案留 pending。
+
+  改前读数（`e2a-pre.json`，输出上限 256，N=3）：18 次里 8 次是判定失败的缺省分（成因见 §3.7），三条提案全 pending。估时 2–3 分钟；费用是 flash 档模型的分级别（约 30 次调用）。
 - **E2-B（接收器 → 无头 Agent → ack，端到端）**：起 sqlite serve（无鉴权，`LINGTAI_URL` 本机），播种 2 条已触发提醒（一条明确可办「把今天的复盘要点写进记忆」、一条明显无关「三个月前的一次会议」），起接收器（`claude -p` 用本机 GLM-5.4 代理），手动投递 `memory.due` 事件（或等调度器 fire）；观察无头 Agent 是否 `memory_get` → 判断 → `reminder_ack`；核对 `memory.ack` 事件成对、hook 段随后为空；两臂各跑 2 次。估时 5–15 分钟、约 1–2 美元/次代理量级（聊天里报费用区间）。
 - 若 E2-B 的无头 Agent 不稳定（例如模型不遵守工具白名单），按失败形态记录并按「接收器协议正确、Agent 行为面记欠账」缩小结论，**不**把失败静默为通过。
 
 ### 5.4 语义等价与全量门
 
-- 双后端等价：A 面决策在记忆域，跑 hybrid 双后端矩阵；B 面窗口 SQL 双后端矩阵补一条无界用例。
+- 双后端等价：A 面决策在记忆域，`tests/proposals.rs` 的 `harness()` 矩阵在 sqlite 与 PG 上各跑一遍（全量门注入 DSN 时 PG 臂生效）；B 面不改 SQL——`u64::MAX` 经既有饱和钳的路径已由 `crates/lingtai-store/src/dual_tests/triggers.rs` 的 `fired_due_window_saturated_no_panic` 双后端锁定，本批只补调用面的缺省值测试。
 - 全量门 `scripts/test-all.sh` 串行跑（排队规则见记忆）；验收 `scripts/accept-m3.sh`（PG 端到端）如常；浏览器级不跑（不改 `static/`、不改 `/app` 路由；只改 CLI/hook 文案与 API 缺省——若最终改了 `static/` 或 ui 路由才跑 `ui-verify.sh`）。
 - 变异核验至少两处：把「personal 域」条件去掉（team 提案自动应用）与把「procedural 豁免」去掉，确认用例能杀。
 
 ## §六 风险与兼容
 
 1. **自动应用放大偏差**：模型判分把低质编辑判高。缓解：同一判定器已有新增面质量两键（`auto_approved` / `conflict_opened_after`）回流；提案面事件 actor `auto` 可计量；rollback 可撤。欠账：提案面质量计数（§七）。
-2. **deprecate 无门槛**：策略开启即自动把个人记忆置 conflict。缓解：软失效可溯源 + rollback；`memory.deprecate.proposed` 事件保留；团队 / 项目仍人审。若观察期出现误弃，再评估给 deprecate 加「同类新事实存在」预检（§七）。
+2. **deprecate 无门槛**：策略开启即自动把个人记忆置 conflict。缓解：软失效可溯源 + rollback；`memory.deprecate_proposed` 事件保留；团队 / 项目仍人审。若观察期出现误弃，再评估给 deprecate 加「同类新事实存在」预检（§七）。
 3. **无界窗口的列面变大**：长期未 ack 提醒积累。缓解：hook 30 行上限 + Agent 规范「无关也 ack」；CLI/REST 仍可显式窗口。`DUE_CATALOG_LIMIT` 200 仍是硬上限。
 4. **接收器是非 Rust 交付物**：配方质量决定可用性。缓解：E1 协议矩阵 + E2 端到端；stdlib-only；不碰投递协议。
 5. **升级锐边**：已安装 hook 副本需重跑 `lingtai install claude-code`；无鉴权部署的提案行为变化写入 deployment 升级须知。
@@ -268,6 +297,8 @@ B 面：
 3. 接收器的多实例并发（同机多 worker）只靠状态文件去重，没有文件锁；单机单 worker 是缺省形态，多 worker 部署配方里标注。
 4. `lingtai due` 的 `--max-lines` 是客户端截断（store 仍取 200），不是 SQL LIMIT 下沉；行数极多时多取少截，可接受。
 5. E2-B 无头 Agent 的工具白名单形态（`--tools ""` + `--allowedTools mcp__*`）本次以实测为准；若代理模型对 MCP 工具名解析有别，记入配方故障排查。
+6. 判定失败的可诊断性只到「失败」这一步：`ChatClient::complete` 不回 `finish_reason`，截断（撞上限或超时）与模型答非所问在日志上不可区分；要区分须给公共响应结构加 `finish_reason`（§3.7 的「不做」）。
+7. `/api/stats` 的 `prospective.fired_24h` 仍是 24 小时口径（`crates/lingtai-server/src/api/dream.rs:259`），而到期清单本批改成无界——键名与口径都不动，要不要随清单改口径等读数再说。
 
 ## §八 执行记档
 
