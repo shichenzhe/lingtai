@@ -22,7 +22,7 @@ use lingtai_store::export;
 use lingtai_store::sqlite::SqliteStore;
 use lingtai_types::model::{
     ConflictAction, ConflictRecord, ConflictSide, Memory, MemoryStatus, NewEvent, NewMemory,
-    NewTranscript, ProposalPatch, TranscriptRecord,
+    NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, proposal_kind_of,
 };
 
 /// 核心门面。
@@ -49,6 +49,9 @@ pub struct Lingtai {
     /// [`Self::append_event`] 读本槽向 payload 注 `run_id` additive 键。
     /// 读取克隆快照，不跨 await 持锁（embedder 同款纪律）。
     run_context: Arc<RwLock<Option<String>>>,
+    /// 提案自动审装配件（serve 的写入面装配经 DirectBackend 注入；
+    /// None = 关——提案恒 pending）。
+    proposal_gate: RwLock<Option<crate::ProposalGate>>,
 }
 
 /// 记忆写路径的跨域检索副作用：转发检索引擎（MemoryService 经本
@@ -179,6 +182,7 @@ impl Lingtai {
             // dream run 上下文缺省 None（无 run 语义——scheduler
             // 轮首 set / 轮尾 clear；CLI 直跑路径恒走缺省态）
             run_context: Arc::new(RwLock::new(None)),
+            proposal_gate: RwLock::new(None),
         })
     }
 
@@ -275,6 +279,89 @@ impl Lingtai {
         self.mem_svc()
             .propose_deprecate(target_id, reason, actor)
             .await
+    }
+
+    /// 提案自动审装配件：`None` = 关（提案恒 pending）。
+    pub fn set_proposal_gate(&self, gate: Option<crate::ProposalGate>) {
+        *self
+            .proposal_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    /// edit 提案 + 自动审：先落提案行与 proposed 审计，再按
+    /// [`Self::review_proposal`] 判定；自动应用返回目标行，否则返回提案行。
+    pub async fn propose_edit_reviewed(
+        &self,
+        target_id: &str,
+        patch: &ProposalPatch,
+        actor: &str,
+        reason: &str,
+    ) -> Result<Memory> {
+        let proposal = self.propose_edit(target_id, patch, actor, reason).await?;
+        Ok(self.review_proposal(&proposal).await.unwrap_or(proposal))
+    }
+
+    /// deprecate 提案 + 自动审（语义同 [`Self::propose_edit_reviewed`]）。
+    pub async fn propose_deprecate_reviewed(
+        &self,
+        target_id: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<Memory> {
+        let proposal = self.propose_deprecate(target_id, reason, actor).await?;
+        Ok(self.review_proposal(&proposal).await.unwrap_or(proposal))
+    }
+
+    /// 提案自动审：按指针取目标行判域门槛 → edit 判编辑后内容、deprecate
+    /// 不判 → 达标即经 [`Self::set_status`] 应用（actor "auto"）；任一步
+    /// 不达标或应用失败返回 None（提案留 pending）。
+    async fn review_proposal(&self, proposal: &Memory) -> Option<Memory> {
+        let gate = self
+            .proposal_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let (kind, target_id) = proposal_kind_of(&proposal.sources)?;
+        // 域门槛判目标行：deprecate 提案的 type 恒为 feedback，提案行
+        // 自身不承载目标的 procedural 豁免。
+        let target = self
+            .store
+            .get_memory_quiet(&target_id)
+            .await
+            .ok()
+            .flatten()?;
+        if !crate::proposal_review::in_auto_domain(&target) {
+            return None;
+        }
+        let confidence = match (kind, &gate.judge) {
+            (ProposalKind::Deprecate, _) => None,
+            (ProposalKind::Edit, None) => Some(crate::DEFAULT_PROPOSAL_CONFIDENCE),
+            (ProposalKind::Edit, Some(judge)) => judge
+                .judge(&crate::ProposalJudgeInput {
+                    type_: proposal.type_.as_str(),
+                    title: proposal.title.as_deref(),
+                    body: &proposal.body,
+                })
+                .await
+                .ok(),
+        };
+        let crate::ProposalReviewVerdict::Apply(reason) =
+            crate::proposal_review::verdict(kind, &gate.policy, confidence)
+        else {
+            return None;
+        };
+        match self
+            .set_status(&proposal.id, MemoryStatus::Active, "auto", &reason)
+            .await
+        {
+            Ok(applied) => Some(applied),
+            Err(e) => {
+                tracing::warn!(proposal_id = %proposal.id, error = %e,
+                    "proposal auto-review apply failed; proposal stays pending");
+                None
+            }
+        }
     }
 
     /// 设置 dream run 上下文（scheduler 轮首）：此后经 [`Self::append_event`]
