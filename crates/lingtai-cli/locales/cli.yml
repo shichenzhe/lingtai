@@ -257,6 +257,8 @@ eval.note_skipped:
 handoff.inbox_more:
   zh: '共 %{n} 张活跃交接单未列出，完整清单用 MCP 工具 handoff_list 查看。'
   en: '%{n} more active handoff notes are not listed — call the handoff_list tool for the full list.'
+
+# ---- due（到期目录）----
 due.more_unlisted:
   zh: '另有 %{n} 条更晚触发的提醒未列出——调大 --max-lines 可看全部。'
   en: '%{n} later reminders are not listed — raise --max-lines to see them all.'
