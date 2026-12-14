@@ -550,11 +550,83 @@ Cost: the CLI-reported nominal cost was $5.81 over 21 sessions (C1 $1.11, C2 $1.
 - Two pre-existing quirks of the query rewriter: "by ⟨date⟩" / "as of ⟨date⟩" questions can get an inverted window (dropped by fail-open), and 2.8%–4.5% of passes emit no window on questions that should carry one.
 - Relative windows on backfilled corpora: the rewriter anchors to today while the corpus events are years earlier.
 
+### 2.7 Case-insensitive BM25 on both backends (2026-12-14)
+
+The retrieval-only behaviour evidence for the batch that aligned case folding between the two BM25 backends (ledger: `docs/specs/2026-12-12-code-audit-fixes.md` §十五). No model ran: every arm is pure BM25 (no embedder, no chat), and every number below is a script output.
+
+**What changed.** The PG form indexes through pg_search's `pdb.jieba`, which lowercases by default; the query side used to keep the original case, so a capitalized term (`macOS`, `Caroline`, a sentence-initial `What`) never matched on PG. Since the batch both sides fold case — the tantivy index tokenizer and the pre-tokenized `|||` arrays share one `jieba_folded_tokens` body.
+
+**Instrument.**
+
+- Corpus: LoCoMo `locomo10.json`, memory arm — 5882 turns and 1973 questions with evidence (the eval converter's mapping; 4 questions without evidence and 9 with dangling evidence are skipped).
+- Harness: a real `lingtai serve` per arm with the eval's minimal config, 5882 `POST /api/memories`, then `GET /api/search?limit=20` per question. Metrics as in `lingtai eval` (R@5, R@20, MRR@20 = reciprocal rank of the first gold hit within the returned list); a 400 is skipped per question, as in the eval.
+- **The two backends skip different questions.** The tantivy road parses queries strictly and answers 400 to 323 questions (16.4%): 315 carry an odd number of apostrophes (tantivy reads `'` as a phrase quote); the rest are `CS:GO`, a stray quote and a backtick. The pg_search road takes pre-tokenized arrays and has no syntax surface: 0 skipped. Paired comparisons therefore run on the 1650 questions both backends answer; PG's own-set figures are on 1973.
+- **State control.** Every arm starts from a fresh library (SQLite: a fresh copy of one seeded library with `last_accessed_at` cleared; PG: a freshly seeded private database) and runs in a new process, serially and interleaved under the same machine load. This is not optional: retrieval writes `last_accessed_at` back on every hit, and the pure-BM25 road is reweighted with the default recency term (`recency_weight = 0.1`, τ = 30 days). On a shared PG database the second arm read +1.40pp R@5 above the first **with the same binary**.
+- Binaries: release builds of main `6aef3cf2` (before) and of the branch tip (after). Two discarded rounds are recorded in the ledger: one where the "after" binary linked the "before" libraries (two checkouts sharing one build directory), one where the PG arms shared a database.
+- Binary behaviour probe — hit counts for the capitalized and the lowercase form of proper nouns that occur only capitalized in the corpus:
+
+| | `Caroline` | `caroline` | `LGBTQ` | `lgbtq` |
+|---|---|---|---|---|
+| SQLite before | 20 | 0 | 20 | 0 |
+| SQLite after | 20 | 20 | 20 | 20 |
+| PG before | 0 | 20 | 0 | 20 |
+| PG after | 20 | 20 | 20 | 20 |
+
+**Readings — each arm on its own question set.**
+
+| Arm | Questions | R@5 | R@20 | MRR@20 |
+|---|---|---|---|---|
+| SQLite before (run 1 / run 2) | 1650 | 0.3492 / 0.3492 | 0.4849 / 0.4849 | 0.2904 / 0.2904 |
+| SQLite after (run 2 / run 3) | 1650 | 0.3617 / 0.3617 | 0.4972 / 0.4972 | 0.3061 / 0.3061 |
+| PG before (run 1 / run 2) | 1973 | 0.3111 / 0.3133 | 0.4218 / 0.4256 | 0.2643 / 0.2646 |
+| PG after (run 2 / run 3) | 1973 | 0.3709 / 0.3708 | 0.5022 / 0.5027 | 0.3146 / 0.3151 |
+
+**Readings — paired on the 1650 common questions.** "up / down" counts the questions whose metric rose or fell; "gold in / out" counts the questions where a gold turn entered or left the top-k.
+
+| Pair | R@5 up / down (net) | R@20 up / down (net) | MRR@20 up / down (net) | gold in / out, top-5 | gold in / out, top-20 |
+|---|---|---|---|---|---|
+| Noise — SQLite before, run 1 → run 2 | 0 / 0 (+0.00pp) | 0 / 0 (+0.00pp) | +1 / −0 (+0.00pp) | 0 / 0 | 0 / 0 |
+| Noise — SQLite after, run 2 → run 3 | 0 / 0 (+0.00pp) | 0 / 0 (+0.00pp) | +3 / −0 (+0.00pp) | 0 / 0 | 0 / 0 |
+| Noise — PG before, run 1 → run 2 | +5 / −2 (+0.17pp) | +6 / −3 (+0.25pp) | +42 / −31 (−0.03pp) | 4 / 2 | 6 / 1 |
+| Noise — PG after, run 2 → run 3 | +1 / −3 (−0.02pp) | +2 / −1 (+0.03pp) | +31 / −23 (−0.00pp) | 1 / 2 | 1 / 1 |
+| **SQLite before → after** (run 2 → run 2) | **+51 / −38 (+1.25pp)** | **+51 / −28 (+1.24pp)** | **+232 / −203 (+1.57pp)** | 47 / 33 | 45 / 21 |
+| **PG before → after** (run 2 → run 2) | **+154 / −37 (+5.75pp)** | **+190 / −26 (+7.78pp)** | **+412 / −152 (+5.45pp)** | 141 / 33 | 170 / 26 |
+
+**Where the gain sits** — questions grouped by mechanism. On PG the index side is all lowercase, so before the batch every capitalized query term was a dead term; a question can gain only through a term its gold turns contain.
+
+| Group (PG view) | Questions | PG before → after: R@5 / R@20 / MRR@20 (net) | SQLite before → after: R@5 / R@20 / MRR@20 (net) |
+|---|---|---|---|
+| Dead terms are function words only (`What`, `When`, …) | 6 | −16.67pp / +0.00pp / −4.27pp | −8.33pp / +0.00pp / +7.38pp |
+| A content dead term, absent from the gold turns | 163 | −3.99pp / −7.98pp / −6.84pp | −0.31pp / +0.61pp / +1.34pp |
+| A content dead term present in the gold turns | 1481 | +6.92pp / +9.55pp / +6.84pp | +1.46pp / +1.31pp / +1.57pp |
+| SQLite view: the fold is what makes a query term match the gold turns | 233 | +8.75pp / +9.98pp / +8.70pp | +12.82pp / +10.45pp / +11.87pp |
+
+- The PG gain sits where the mechanism predicts: the 1481 questions whose gold turns contain a capitalized term. The 163 questions in the second row **lose** on PG (−7.98pp R@20): their capitalized term really does occur in other turns, and once it matches, those turns compete with the gold. Before the batch that term contributed nothing — the baseline was broken, not better. SQLite has always behaved this way, and on SQLite the same group is flat within the noise band.
+- SQLite's gain is concentrated in the 233 questions where folding is what makes a term match the gold turns (+12.82pp R@5, gold into the top-5 in 33 questions and out in 3); elsewhere it is flat. Nothing on SQLite regresses beyond the noise band.
+
+**Cross-backend agreement** (same question, the two backends' top-k: mean intersection over k, and whether "a gold turn is in the top-k" agrees):
+
+| | top-5 overlap | top-20 overlap | gold@5 agrees | gold@20 agrees |
+|---|---|---|---|---|
+| Before (2 pairs) | 0.421–0.422 | 0.430–0.431 | 83.6% | 82.1–82.2% |
+| After (2 pairs) | 0.625 | 0.649 | 86.1% | 86.2–86.3% |
+
+An exact-set criterion is not usable here (0 of 1650 questions, before and after): the two structural differences recorded in architecture §10 remain — pg_search's jieba keeps sub-words (search_mode) and tantivy applies the title×2 boost.
+
+**With recency off** (`[search] recency_weight = 0.0`, SQLite, one run each — with recency off retrieval no longer depends on the order of hits, so the state-contamination channel of the note above is gone): before 0.3576 / 0.4903 / 0.2969 → after 0.3687 / 0.5026 / 0.3104 (+1.11pp / +1.23pp / +1.34pp; paired +49 / −34, +49 / −23, +225 / −190). The before figure matches the README's pure-BM25 LoCoMo row (0.3579 / 0.4891 / 0.2964) to within 0.15pp — the harness sanity check.
+
+**The standard instrument** — the repo's own eval entry (`lingtai eval --dataset-file locomo10.json --dataset-format locomo --k 5,20 --json`, SQLite, pure BM25), before and after binaries back to back on the same machine: 0.3576 / 0.4891 / 0.2964 → 0.3685 / 0.5023 / 0.3103 (+1.09pp / +1.32pp / +1.39pp), 323 questions skipped with a 400 in both runs, 1650 scored. The before figure reproduces the README's pure-BM25 LoCoMo row (0.3579 / 0.4891 / 0.2964). The eval's library state differs from the matrix arms — after seeding it heterogenizes the corpus (confidence 0.4–0.9 per memory, every third memory read once) — so its readings stand next to the matrix, not inside it; the shift is the same size as the matrix's SQLite gain.
+
+**Score-threshold consumers.** Two call sites compare the `score` of `bm25_search(memory body, same scope, top 5)` against a threshold: dream upgrade's mutual-neighbour coarse filter (`BM25_MUTUAL_MIN_SCORE = 0.5`) and the optional `governance.auto_approve_conflict_floor`. Folding moves the score distribution, so it was measured with the body of every 12th memory as the query (491 bodies), self-hit excluded.
+
+- PG: the top non-self hit's score rises from a mean of 31.5 to 37.7 (median 30.1 → 36.3; P25 25.5 → 30.9; P75 36.2 → 42.7) — up in 482 of the 491 bodies, down in 9. All 491 bodies keep their five neighbours above 0.5 before and after (2455 neighbour slots), so the dream coarse filter admits the same candidates. A user-set conflict floor does move: the share of bodies whose top hit reaches the floor reads 78.8% → 98.6% at 25, 50.7% → 79.8% at 30, 27.3% → 55.4% at 35 and 14.5% → 32.2% at 40 — more rows are held for review, the safe direction. configuration's row therefore says to re-check `x` after a tokenization change.
+- SQLite: the distribution hardly moves — the top non-self hit's mean reads 21.751 before and 21.619 after (median 20.805 → 20.607; P25 16.741 → 16.840; P75 25.387 → 25.738; up in 175 of the 491 bodies, down in 313, equal in 3). Folding on the index side merges case variants of one term and raises that term's document frequency, which offsets the neighbours the fold newly matches. No body crosses the 0.5 line (0 crossings, both directions); the share reaching a floor reads 26.1% → 26.5% at 25, 12.6% → 12.8% at 30 and 4.7% → 4.5% at 35 — within noise for the decision these thresholds make.
+
 ## 3. Full-suite testing standard
 
 ### 3.1 The standard and its entry point
 
-Full-suite criteria: **2421 tests pass / 103 test targets** (calibrated 2026-12-14 at the failed-login throttle leftovers batch's merge point — 14 tests and 1 target on top of the previous point, 2407 / 102 at the failed-login throttle batch's merge point; before it 2362 / 101 at the occurred_at batch merge point and 2339 / 100 at the session-end hook batch's merge point on 2026-12-13 — that batch's closeout note reads 2371 / 102 because it was measured on its branch before batch A retired two dream test files — then 1944 / 82 on 2026-12-05; the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
+Full-suite criteria: **2428 tests pass / 103 test targets** (calibrated 2026-12-14 on the BM25 case-folding batch's branch tip — 7 tests on top of the previous point, 2421 / 103 at the failed-login throttle leftovers batch's merge point, itself 14 tests and 1 target on top of 2407 / 102 at the failed-login throttle batch's merge point; before it 2362 / 101 at the occurred_at batch merge point and 2339 / 100 at the session-end hook batch's merge point on 2026-12-13 — that batch's closeout note reads 2371 / 102 because it was measured on its branch before batch A retired two dream test files — then 1944 / 82 on 2026-12-05; the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
 
 The standard entry `scripts/test-all.sh` runs four stages:
 
@@ -617,6 +689,7 @@ Representative families from later milestones (summary granularity; assertion de
 - **Memory-TTL family** — `expires_at` read-side dynamic invisibility (list/search filtered by default, visible via `include_expired`, direct get).
 - **Stateless-MCP family** (`tests/mcp_stateless.rs`, 21 cases) — the 2026-07-28 sessionless identity chain with tool-layer clamping; `server/discover` dual-generation advertisement; bare POST without `_meta` keeping legacy session semantics; `subscriptions/listen` establish + honest filter ack, plus poll back-off while reads fail (doubling to 60 s, reset on success — the event-read and supply-read arms). The family later extends with the skills supply face: `skills/list` projection (active procedural only, TTL-expired excluded), the non-super-admin clamp to `personal:<sub>`, `resources/read` byte identity against `render_skill_md`, `skills_supply = false` hiding the capabilities, the `skills/get` three arms (entry + digest cross-check / off-supply -32602 / hidden capability -32601), the SEP-2243 wire-gate negative path (missing `mcp-method` header → 400 -32020), and the stateless super free-scope arm; the three subscription arms light the notifications — `resourcesListChanged` on a memory change, per-URI `resourceUpdated` (including the invalidated-batch array shape with the no-false-promise side assertion). Plus the OAuth `iss` authorization-response assertions in `oauth_flow`.
 - **Vector-backfill family** — the missing-row backfill pages the segment store by id cursor and takes only live, indexable rows (untrusted and PDF-chunk-key segments stay out; an existing vector is never overwritten); the capture path and the backfill share one live-row segment-vector write (`transcript_upsert_vec_live`, dual-backend — a stale record never creates a placeholder row); forced re-embed walks memories then segments in id order under a cursor, exactly once per row (`tests/backfill_matrix.rs` in lingtai-memory runs the same assertion set on SQLite and PG; the orchestration detail cases stay in `hybrid.rs`), with the REST step face and the CLI driver (old-server detection, `--cursor` resume) each under test.
+- **BM25 case-folding family** — the SQLite side of the alignment, tokenizer level: `jieba_tokens_fold_case_on_both_sides` locks the folded terms, the byte offsets into the original text and the position sequence on one mixed corpus; `fold_case_is_per_char_like_lower_caser` pins the fold algorithm to pg_search's `LowerCaser` (`ΟΛΟΣ` → `ολοσ`, no final-sigma rule; `İstanbul STRASSE ẞ` → `i̇stanbul strasse ß`). Behaviour on the tantivy face: `search_is_case_insensitive_and_highlights_original_text` runs `macOS` / `Macos` / `MACOS` / `macos` and `K8S` / `k8s` against a capitalized-only corpus, asserts the snippet still highlights the original text (`<b>GitHub</b> <b>Actions</b>`), keeps the DSL leaf and phrase faces folding (`title:MACOS`, `"GITHUB actions"`) and an empty `title:前端` arm; `transcript_search_is_case_insensitive` covers the segment channel. The cross-backend face is on the real-PG matrix: `pgsearch_bm25_case_insensitive_matches_sqlite_tantivy` (capitalized-only corpus incl. `Café` / `École` / `Straße`, `STRASSE` staying cold under the per-char fold) and `transcript_search_case_insensitive_across_backends` (segment channel, with named negative controls — `GitLab`, and another owner's session).
 
 ### 3.4 The rmcp-upgrade acceptance record (0.6.4 → 3.12.0)
 

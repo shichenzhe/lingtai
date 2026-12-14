@@ -168,20 +168,54 @@ pub fn shared_jieba() -> &'static Jieba {
     J.get_or_init(Jieba::new)
 }
 
-/// jieba 查询预分词公共体（`cut(q, true)` + 空白 token 过滤）：memories
-/// 通道（[`Indexer::tokenize_query`]——索引自有 jieba 实例）与段通道
-/// （[`tokenize_transcript_query`]——进程级共享单例）的同一函数体单点
-/// （两处逐字重复的 DRY；分词器实例不同但
-/// jieba-rs 词典静态内嵌且实例不可变，任一实例分词结果恒同——行为
-/// 逐位零漂移）。空串/纯空白 → 空 token 数组（调用方 0 命中短路）。
-pub fn jieba_query_tokens(jieba: &Jieba, q: &str) -> Vec<String> {
+/// jieba 切分出的单个 token：`offset_from..offset_to` 是**原文**字节区间
+/// （snippet 高亮按它截原文），`text` 是 [`fold_case`] 折成小写后的词项。
+#[derive(Debug)]
+pub struct JiebaToken {
+    pub offset_from: usize,
+    pub offset_to: usize,
+    pub text: String,
+}
+
+/// 大小写折叠，与 pg_search `pdb.jieba` 过滤器链里的 tantivy `LowerCaser`
+/// 同一算法：ASCII 折 ASCII，其余逐字符取 Unicode 小写——不施词尾 sigma
+/// 的语境规则，两侧逐 token 恒等价而不依赖切分粒度。
+pub fn fold_case(text: &str) -> String {
+    if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.chars().flat_map(char::to_lowercase).collect()
+    }
+}
+
+/// jieba 切分 + 空白 token 剔除 + 大小写折叠的单一函数体，四个消费位
+/// 共用：tantivy 记忆/段索引侧分词、记忆/段两通道的查询预分词；折叠与
+/// pg_search 索引侧同口径，两侧须同折，任一侧缺席即对大小写不同的词零命中。
+pub fn jieba_folded_tokens(jieba: &Jieba, text: &str) -> Vec<JiebaToken> {
     let mut out = Vec::new();
-    for seg in jieba.cut(q, true) {
+    let mut off = 0usize;
+    for seg in jieba.cut(text, true) {
+        let end = off + seg.len();
         if !seg.trim().is_empty() {
-            out.push(seg.to_string());
+            out.push(JiebaToken {
+                offset_from: off,
+                offset_to: end,
+                text: fold_case(seg),
+            });
         }
+        off = end;
     }
     out
+}
+
+/// jieba 查询预分词（[`jieba_folded_tokens`] 取词项）：记忆通道
+/// （lingtai-search `Indexer::tokenize_query`）与段通道共用；空串/纯空白
+/// → 空数组（调用方 0 命中短路）。
+pub fn jieba_query_tokens(jieba: &Jieba, q: &str) -> Vec<String> {
+    jieba_folded_tokens(jieba, q)
+        .into_iter()
+        .map(|t| t.text)
+        .collect()
 }
 
 /// 段通道查询预分词：pg_search `|||` 数组由此构造（预分词

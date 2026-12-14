@@ -1,6 +1,6 @@
 # docs 审计后的代码侧问题复核与速修（2026-12-12）
 
-**性质**：2026-12-12 的 docs 同步审计（分支 `docs-sync-audit`）在收尾时报了约 30 条代码侧待办。用户令「认真看一下这些代码问题是否真的值得改，或者说真的是问题」——逐条回码复核、分三类裁定；看完裁定后用户令「继续」「合并」。**分支** `fix-audit-batch1`（自 `main`@`9ec247e`，2026-12-12 合入 main `d5021dd`）。本账本记裁定、实测依据与欠账；本批合入 main 之前这些结论只在对话里。
+**性质**：2026-12-12 的 docs 同步审计（分支 `docs-sync-audit`）在收尾时报了约 30 条代码侧待办。用户令「认真看一下这些代码问题是否真的值得改，或者说真的是问题」——逐条回码复核、分三类裁定；看完裁定后用户令「继续」「合并」。**分支** `fix-audit-batch1`（自 `main`@`9ec247e`，2026-12-12 合入 main `d5021dd`）。速修第二至第七批的裁定与记档见 §七–§十五；最后一节是第七批的 BM25 大小写两后端对齐（分支 `fix-bm25-case-fold`，待用户裁定合并）。本账本记裁定、实测依据与欠账；本批合入 main 之前这些结论只在对话里。
 
 ## 一、复核裁定
 
@@ -859,3 +859,130 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 - **多副本各计各的窗**（既有，§10 已记）：全局上限交给反向代理 / 网关。
 - **R2（墓碑化裸 session-id 行）**仍未裁定，不做；E-A / E-C 手动实验是用户自己跑。
 - **本机残留**（待用户清理，见收口报告里的一行命令）：工作树 `/private/tmp/lt-fix5-wt`、构建缓存 `/private/tmp/lt-fix5-target`、审查用副本 `/tmp/lt-fix5-rev` 与 `/private/tmp/lt-fix6-rev`、脚本与日志 `/tmp/lt-fix5`。
+
+（§十五 起是本账本的第七批记档：BM25 大小写两后端对齐，与上列遗留无关；分支待用户裁定合并。）
+
+## 十五、第七批：BM25 大小写两后端对齐（2026-12-14）
+
+**状态：分支 `fix-bm25-case-fold` 上完成，待用户裁定合并（不推送）。** 基线 main `6aef3cf2`；分支尖端全量门 ALL PASS（2428 / 0 / 103）。不是 docs 审计带出的条目：它来自 2026-12-12 Web UI 验收时的行为发现，记在本账本是因为速修批次都记在这里、提交说明的 `Refs` 指向同一处。两路独立审查（正确性与等价性 / 用例与对照设计）读的是 `6aef3cf2..21f74f61` 加未提交的文档，处置见「审查处置」；实施落点与提交序列见 `docs/superpowers/plans/2026-12-14-bm25-case-fold.md`。
+
+### 起因与裁定
+
+2026-12-12 在 PG 形态的验收容器里撞到：同一个库、同一条查询 `macOS`，SQLite 命中、PG 零命中；换成 `macos` 就反过来。当时记为「行为发现待修」。2026-12-14 第六批合入后用户令「继续」，把剩余待办逐条回码核了一遍，这一件是其中唯一影响用户可见正确性的——中文不受影响，英文的专名、缩写、句首大写的词在 PG 形态上查不到——定为第七批。修法上没有需要用户裁定的分叉：PG 索引侧的小写化是 pg_search 的缺省，改它要重建每张表的 bm25 索引，而且方向与业界全文检索的缺省相反，所以对齐的方向是 SQLite 跟上 PG，不是反过来。
+
+### 开工前核实（防返工规约第一条）
+
+| 断言 | 核实结果 |
+|---|---|
+| PG 索引侧分词会小写化 | 属实，两层证据。容器里 `paradedb.tokenize('{"type":"jieba"}', …)` 实测：`macOS`→`macos`、`École`→`é`+`cole`、`ẞ`→`ß`、`İstanbul`→`i̇`+`stanbul`、全角 `ＡＢＣ`→`ａｂｃ`；源码 paradedb v0.27.0 `tokenizers/src/manager.rs`：`pdb.jieba` = `tantivy_jieba::JiebaTokenizer::with_ordinal_position_mode(true)` 加过滤器链，`lower_caser()` 只有显式 `lowercase=false` 才关。审查者甲另核了 v0.25.0 同一函数（0.26.x 夹在中间，推断一致） |
+| 查询侧不折叠、`|||` 数组元素按字面 term 匹配 | 属实。改前新写的门面用例在真 PG 上红：查 `macOS` 零命中；与 2026-12-12 的容器现象一致 |
+| 两侧 jieba 同源词典、切分相同 | **前半属实、后半不属实**。词典同源（`南京市长江大桥` 两边都出「南京市」「长江大桥」），但 pg_search 的 jieba 开着 search_mode，复合词的子词也留下（`南京│京市│南京市│长江│大桥│长江大桥`），Rust 侧 `cut` 只留整词。这是既有差异，architecture §10 已记为「子词召回面」，不在本批 |
+| Rust 侧的折叠要自己写成逐字符才与 tantivy `LowerCaser` 等价 | **不需要，但写成逐字符更稳**。jieba-rs 0.7.4 的 `RE_HAN_DEFAULT` 只把 CJK 与 ASCII 字母数字连成块，其余片段逐字输出（`lib.rs` 的 `cut_internal`），所以含非 ASCII 字母的 token 恒为单字，`str::to_lowercase` 的词尾 sigma 语境规则触发不到；首版用整串折叠是对的，审查后改成与 `LowerCaser` 同算法（见「设计裁定」D3） |
+| 改 tantivy 分词器需要迁移磁盘上的旧索引 | **不属实**。`SearchEngine::new` 每次启动都经 `open_index_dir` / `open_transcript_index_dir` 按底账全量 `rebuild`，旧索引目录只是被覆盖的缓存 |
+| 查询串进入 tantivy 的路径只有一条 | **不属实，是两条**。`Indexer::search` / `search_lenient` 走 `QueryParser`（用已注册的 "jieba" 分词器切查询串），PG 通道走 `tokenize_query` 的数组。两条都落在同一个分词器 / 同一个函数上，改一处两个都跟上；但「只折查询预分词」时 tantivy 不受影响——首版单测的注释把这层说反了（审查乙 F8，已改） |
+| 全仓有别的代码依赖 token 的原始大小写 | 没有。grep `jieba_query_tokens` / `tokenize_transcript_query` / `JiebaTokenizer` / `tokenize_query`：消费点只有 `engine.rs` 的 `bm25_channel`、`pg/retrieval.rs` 两处、`index.rs` 自身；唯一依赖「大小写敏感」的是评测装载器的一条注释（已改） |
+| 拿 BM25 分数当阈值的地方不受影响 | **受影响，已量化**。两处：dream upgrade 的互近邻粗筛 `BM25_MUTUAL_MIN_SCORE = 0.5`，写入自动审的 `governance.auto_approve_conflict_floor`。折叠后带大写的词项从「不贡献」变成「贡献」、大小写变体并成一个词项，分数分布会动。读数见「取证」的「分数阈值消费面」；配置文档的那一行补了「升级后复核」 |
+| 其余在飞的批次不碰分词面 | 属实（接手前核过另一会话的批次清单，E–I 不涉及 BM25 分词） |
+
+### 设计裁定
+
+- **D1 目标语义是两后端都不分大小写**，对齐 PG 与业界缺省。中文没有大小写面，行为不变；拉丁字母、带音符字母、希腊/西里尔、全角字母都折。
+- **D2 折叠落在切分之后、逐 token 做**，与 pg_search 的 `LowerCaser` 同序同粒度；不做「先把整段文本小写再切分」——那会让偏移对不上原文（snippet 高亮按偏移截原文），且多字符展开（`İ`→`i̇`）时偏移会漂。token 的偏移与位置仍按原文算。
+- **D3 折叠算法与 tantivy `LowerCaser` 逐字符同算法**（`fold_case`：ASCII 折 ASCII，其余逐字符取 Unicode 小写，不施词尾 sigma 的语境规则）。首版用 `str::to_lowercase`，在 jieba 产出的 token 上结果相同（见上表），但相同依赖「非 ASCII 字母恒单字成 token」这个切分粒度上的隐含前提；审查者甲指出后改成不依赖前提的写法，并用 `fold_case_is_per_char_like_lower_caser` 钉住算法本身（`ΟΛΟΣ` → `ολοσ`）。
+- **D4 切分、剔空白、折叠收成一个函数体** `jieba_folded_tokens`（lingtai-store `backend/search_contract.rs`），四个消费位共用：tantivy 记忆索引侧分词、tantivy 段索引侧分词、记忆通道查询预分词、段通道查询预分词。改前是两份各写一遍的循环（索引侧 `token_stream` 一份、查询侧 `jieba_query_tokens` 一份），「两侧一致」靠一条单测盯着；现在两侧不可能各改各的。PG 索引侧是 pg_search 自己的分词器，对不上函数，靠口径对齐（D2、D3）加真 PG 的门面用例。
+- **D5 PG 侧什么都不动**：索引定义、迁移、`|||` 的查询形状照旧；只动查询数组里的 token。子词召回差、tantivy 的 title×2 加权、PG 无高亮这三项既有的集合级差异不在本批。
+- **D6 索引侧的小写化从「召回前提」变成了「正确性前提」，写进文档**（审查甲-6）：改前若某个库的 bm25 索引被 DBA 手工以 `lowercase=false` 建过，查询与原文大小写一致时仍能命中；改后查询恒小写，带大写的词永远不命中。受支持版本上缺省折叠，只有手工关过才会踩；architecture §2.4 写明了这个前提。
+- **D7 行为证据不跑真模型**（用户既定裁定）。用纯 BM25（不配 embedder、不配 LLM）的检索对照：两后端 × 改前/改后 × 重复遍，真 serve、真 REST、公开语料。
+
+### 对标业界成熟做法
+
+| 产品 / 组件 | 缺省对大小写 | 依据 |
+|---|---|---|
+| Elasticsearch / OpenSearch 的 `standard`、`cjk`、`icu_analyzer` | 小写化（分析器里都带 lowercase 过滤器） | 推断（凭官方参考手册的印象，未取原文核对） |
+| PostgreSQL 内置全文检索（`to_tsvector('english', …)` 等） | 小写化 | 推断（同上） |
+| Meilisearch、Typesense | 缺省大小写不敏感 | 推断（同上） |
+| ParadeDB pg_search 的 `pdb.jieba` | 小写化（`LowerCaser`，显式 `lowercase=false` 才关） | 已核源码与容器实测 |
+| tantivy-jieba（jieba-rs 的 tantivy 封装）的推荐用法 | 串 `LowerCaser` | 推断（取 README 时网络超时，没核到） |
+| zhparser（PG 的中文分词扩展） | 不转小写，要自己在 `to_tsvector` 外套 `lower()` | 推断 |
+
+差距：灵台的 PG 形态本来就在业界缺省上，SQLite 形态是例外——分词器两边都没串小写化。修正后两形态一致。上表标「推断」的几行没有核对原文，不作为论据；结论只立在已核的 pg_search 一行与「主流全文检索缺省不分大小写」这个共识上。
+
+### 涟漪清单
+
+- **代码**（相对主干尖端 `6aef3cf2`，5 个文件）：lingtai-store `backend/search_contract.rs`（新增 `JiebaToken`、`fold_case`、`jieba_folded_tokens`，`jieba_query_tokens` 改为取词项）与 `backend/tests.rs`；lingtai-search `index.rs`（`JiebaTokenizer::token_stream` 改走统一函数，`tokenize_query` 的 rustdoc 收成三行）；lingtai-memory `tests/pg_facade.rs`（两个跨后端用例）；lingtai-cli `eval/tests/loader.rs`（一条注释）。依赖方向不变（search → store 是既有方向）。
+- **契约**：新增两个 `pub` 项（`JiebaToken`、`fold_case`）与一个 `pub fn`（`jieba_folded_tokens`），都在 lingtai-store 的 `backend` 下；`jieba_query_tokens` 签名不变、输出改为小写形。store 契约方法数不变；配置键无新增；schema 与迁移不变；REST / MCP wire 不变。**对外行为变化只有一处**：`q` 里的拉丁字母不再区分大小写——对调用方是放宽，原先不命中的大小写变体现在命中。
+- **走 BM25 的面都受影响**：REST `GET /api/search`、MCP 检索工具、混合检索的 BM25 路、段通道 `transcript_search`、dream 的 body 原文相似检索（`Lingtai::bm25_search`）、`lingtai eval`。不走 BM25 的面不受影响：scope / type / status 过滤（raw 字段，`Team:*` 不命中 `team:*` 照旧）、向量路、`timeannot`（本就按小写匹配）、实体名规范化（本就折叠）。
+- **升级与回滚**：升级后第一次启动按底账全量重建 tantivy 索引（耗时随库大小线性增长），数据无损；回滚到旧二进制同样在启动时按旧分词器重建，PG 侧索引从头到尾没动过。两个二进制之间没有迁移。
+- **测试**：+7 个用例、0 个新目标（lingtai-search 单测 +3、lingtai-store 单测 +2、lingtai-memory 集成 +2）。
+- **文档**（两语成对）：architecture（§2.4 两条、§6.1 一条、§10 一条，并删掉指向 README 里已不存在的「跨后端已知差异」节的引用）、api（`q` 那一行）、configuration（`governance.auto_approve_conflict_floor` 一行）、testing（§2.7 新小节、§3.3 测试族一条、全量标准校准）、README（评测表下的说明）、账本 §十五、在飞账本索引行、实施记录。
+- **没有联动的面及理由**：`docs/milestones*.md`——合并进 main 时补；`integrations/`、`static/`、MCP 工具描述、`frozen-contracts` 不涉及（wire 没变）；两份配置样例不涉及（没有新键）。
+### 审查处置
+
+两路独立审查读的是 `fix-bm25-case-fold` 上 `6aef3cf2..21f74f61` 加未提交的文档与实验记录。甲审正确性与等价性（10 条），乙审用例与对照设计（F1–F11、M4/M6、e.1–e.5）。
+
+| 编号 | 意见 | 处置 |
+|---|---|---|
+| 甲-1 | testing 文档引用了不存在的 §2.7 | 写了：§2.7「两后端的 BM25 大小写不敏感（2026-12-14）」——仪器、跳过口径、状态控制、行为探针、自集读数、配对读数（含噪声行）、机理分组、跨后端一致度、关 recency 的读数、分数阈值消费面、标准仪器 |
+| 甲-2 | 两处拿 BM25 分数当阈值的地方要评估 | 已量（见「取证」的分数分布）：dream 粗筛的 0.5 线两侧放行同样的候选；用户自设的冲突阈值会移动，configuration 那一行补「分词类改动后复核 `x`」 |
+| 甲-3 | `str::to_lowercase` 与 tantivy `LowerCaser` 不是逐字符等价 | 采纳：`fold_case` 改成与 `LowerCaser` 同算法（ASCII 折 ASCII、其余逐字符；`1d1ed26a`），单测钉住算法（`ΟΛΟΣ` → `ολοσ`、`İstanbul STRASSE ẞ` → `i̇stanbul strasse ß`） |
+| 甲-4 | api 文档 `q` 那一行的措辞含糊 | 采纳：写成「查询词折小写以匹配小写化的索引项」 |
+| 甲-5 | rustdoc 超三行 | 采纳：`JiebaTokenizer` 与 `Indexer::tokenize_query` 的注释各收成三行，深语义指 architecture §6.1 |
+| 甲-6 | 索引侧的小写化成了正确性前提，要写明 | 采纳（D6）：architecture §2.4 写明「BM25 索引是缺省配置的 `pdb.jieba`」这个前提，手工以 `lowercase=false` 建过索引的库上带大写的词永不命中 |
+| 甲-7 | 收口的涟漪面要逐项落 | 采纳：涟漪清单见上，文档两语逐项联动（本节「取证」末尾的文档核对） |
+| 甲-8 | DSL 叶词与短语面也要有用例 | 采纳：`title:MACOS`、`"GITHUB actions"` 与 `title:前端` 空臂（`bbf7bb93`） |
+| 甲-9 | 性能面 | 无变化：切分次数不变，每 token 多一次折叠；tantivy 索引每次启动都按底账重建 |
+| 甲-10 | `JiebaToken` 只 derive `Debug`；「零行为变化」要有条件 | 采纳：derive 只留 `Debug`；architecture 那句补上「(zero behavior change when pg_search mode was introduced)」 |
+
+| 编号 | 意见（乙） | 处置 |
+|---|---|---|
+| F1 | 首轮矩阵的「改后」二进制实际链的是改前 rlib（两个检出共用同一个 `CARGO_TARGET_DIR`，cargo 按 mtime 判源新鲜、复用了另一检出编出的产物） | 采纳：重建「改后」二进制（release，14:22），首轮数据全部作废；加二进制行为探针表作前置校验——每次重建二进制后先看探针表再信读数 |
+| F2 | PG 各臂共用库，recency 回写让后跑的臂凭空 +1.40pp R@5（同一份二进制） | 采纳：每臂新库（SQLite 每臂新副本并清空 `last_accessed_at`）；状态控制写进 testing §2.7，列为不可选项 |
+| F3 | 分组定义错——按「查询里有没有大写」只圈出 26 道「受影响」题 | 采纳：改按机理分组（死词项是否只有虚词 / 实义死词项在不在 gold 轮里），加 SQLite 视角的「折叠才对上 gold」组 |
+| F4 | 跨后端只比指标不够，要看重合与一致率 | 采纳：top-5 / top-20 重合与「gold 在不在 top-k」一致率进 §2.7 |
+| F5 | REST 严格口的 400 两后端不对称，不写明会误读基线 | 采纳：写明 323 道（16.4%）只在 SQLite 侧被跳过、成因是撇号被 tantivy 当短语引号；配对比较收缩到 1650 道公共题 |
+| F6 | 矩阵脚本 `cp -R` 在目标已存在时拷成嵌套目录；PG 臂 `CREATE DATABASE` 出错被吞 | 采纳：目标已存在即报错退出；建库失败即中止 |
+| F7 | 结果行数 / 题集口径 / MRR 口径没有自断言 | 采纳：题数 1973 断言、自集口径、MRR@20（返回列表内首个 gold 的倒数名次） |
+| F8 | 单测注释把「只折查询预分词」的影响面说反了 | 采纳（`bbf7bb93`）：只折查询侧时 tantivy 不受影响——索引侧原样、查询折后反而不命中 |
+| F9 | 硬编码的切分期望脆弱 | 保留期望值（与真实分词器输出核过再写下）；另加关系断言 `t.text == q[from..to].to_lowercase()` 与位置断言，防「期望本身写错」 |
+| F10 | 语料全是 ASCII，非 ASCII 折叠面没有行为证据 | 采纳：跨后端语料加 `Café` / `École` / `Straße`，`STRASSE` 作阴性对照（逐字符折叠下 `ß` 不折成 `ss`，与 `LowerCaser` 一致） |
+| F11 | 阴性对照不足 | 采纳：`GitLab`、另一 owner 的会话、`title:前端` 空臂 |
+| M4 | 「折叠放在剔空白之前」是等价变异 | 确认等价：折叠不改变「是否空白」，对所有空白 token 两种顺序同结果；不记为存活缺口 |
+| M6 | 位置改成偏移——原以为不可杀 | 可杀：补位置断言与短语查询后被杀（短语需要位置，跨 token 的位置错位会被短语命中破掉） |
+| e.1–e.5 | 实验侧五条：二进制行为探针、状态控制、分析脚本、重合度、分数取值 | 全部落地：探针表、每臂新库、`analyze2.py` 重写（含 no-op 断言清除）、§2.7 重合表、正文探针用 `explain.final` 取分 |
+
+### 落地差异与实施中的改判
+
+- **折叠改逐字符**（甲-3）：首版 `str::to_lowercase` 在 jieba 的 token 上结果相同，但相同依赖「非 ASCII 字母恒单字成 token」这个切分粒度上的前提；改成与 `LowerCaser` 同算法后不依赖它。
+- **首轮实验全部作废**（乙 F1、F2）：共享构建缓存让「改后」二进制链了改前的 rlib；PG 各臂共用库被 recency 回写污染（每命中一行回写 `last_accessed_at`，纯 BM25 路按缺省 recency 项重加权）。两条都不是代码问题，但足以让读数指错方向。处置：一检出一个缓存目录、重建后先跑行为探针、每臂新库。
+- **分组口径改判**（乙 F3）：首版按「查询里有没有大写」分组只圈出 26 道；按机理重分后 1650 道公共题里 1481 / 163 / 6。
+- **进程内 SQLite 正文探针首轮编译失败**（缺 `use std::io::Write`）：补后重跑，11–15 秒跑完 491 条。
+- **变异核验驱动的两处问题**：PATH 覆盖没带系统路径，编译失败被记成「存活」——改为先设完整 PATH，并把「跑失败」单列成状态；`M2` 初版是等价变异（索引侧自己也折了），重定为「索引侧折叠、查询预分词不折」后被杀。
+- **一处断言写反**：偏移断言写成 `to_uppercase`；改成 `t.text == q[from..to].to_lowercase()`。
+
+### 取证
+
+- **单测与集测（分支尖端）**：lingtai-search 库测 41 过；lingtai-store 库测 298 过；lingtai-memory `--test pg_facade` 20 过（真 PG）；此前各 crate `--all-targets` 与 cli eval 用例 108 过；`cargo fmt --all -- --check` 干净。新增 7 个用例：lingtai-search +3（折叠词项/偏移/位置、tantivy 行为与高亮、段通道）、lingtai-store +2（`tokenize_transcript_query` 折叠、`fold_case` 逐字符算法）、lingtai-memory +2（记忆通道与段通道的真 PG 交叉用例）。
+- **行为矩阵**（纯 BM25、真 serve、LoCoMo 记忆臂 5882 条记忆 / 1973 道题、真前/改后二进制、每臂新库、串行交错、同机负载）。二进制行为探针（只以大写形态出现在语料里的专名，两种写法的命中数，limit 20）：
+
+| | `Caroline` | `caroline` | `LGBTQ` | `lgbtq` |
+|---|---|---|---|---|
+| SQLite 改前 | 20 | 0 | 20 | 0 |
+| SQLite 改后 | 20 | 20 | 20 | 20 |
+| PG 改前 | 0 | 20 | 0 | 20 |
+| PG 改后 | 20 | 20 | 20 | 20 |
+
+  自集读数：S 改前 0.3492 / 0.4849 / 0.2904（两遍相同）→ 改后 0.3617 / 0.4972 / 0.3061；P 改前 0.3111 / 0.4218 / 0.2643 与 0.3133 / 0.4256 / 0.2646 → 改后 0.3709 / 0.5022 / 0.3146 与 0.3708 / 0.5027 / 0.3151。1650 道公共题配对：S +51/−38 R@5（+1.25pp）、+51/−28 R@20（+1.24pp）、+232/−203 MRR（+1.57pp）；P +154/−37（+5.75pp）、+190/−26（+7.78pp）、+412/−152（+5.45pp）。噪声行（同二进制两遍）：S 全 0；P +5/−2 R@5 等，净 ±0.25pp 以内。机理分组、跨后端重合（top-5 0.421→0.625、gold@5 一致 83.6%→86.1%）与关 recency 的读数（S 0.3576 → 0.3687）在 testing §2.7 与 `analysis-2.txt`（本机临时目录）。作废的两轮（F1、F2）未进读数。
+- **分数阈值消费面**（每第 12 条记忆的正文当查询，491 条，排除自命中）：PG 非自身 top-1 分数均值 31.510 → 37.696（中位 30.068 → 36.273；升 482 / 降 9）；2455 个近邻槽两侧全在 0.5 以上，dream 粗筛放行同样的候选；用户自设冲突阈值下「top-1 达到阈值」的占比 25 时 78.8% → 98.6%、30 时 50.7% → 79.8%、35 时 27.3% → 55.4%、40 时 14.5% → 32.2%。SQLite 均值 21.751 → 21.619（升 175 / 降 313 / 平 3），跨 0.5 双向 0 次穿越；25/30/35 阈值占比 26.1% → 26.5%、12.6% → 12.8%、4.7% → 4.5%。
+- **标准仪器**（内置 `lingtai eval`，SQLite，纯 BM25，`--dataset-file locomo10.json --dataset-format locomo --k 5,20`）：改前 0.3576 / 0.4891 / 0.2964 → 改后 0.3685 / 0.5023 / 0.3103（R@5 / R@20 / MRR@20；各 1650 道计分、323 道因 400 跳过，同一台机器背靠背，1421 秒 / 1457 秒），净 +1.09pp / +1.32pp / +1.39pp；改前读数复现 README 的纯 BM25 行（0.3579 / 0.4891 / 0.2964）。评测播种后会异质化语料（confidence 0.4–0.9、每第 3 条读一次），库状态与矩阵臂不同，所以只并排报、不并表。README 评测表下已补说明；表里那一行保留折叠前的读数（它的 QA 列量在同一份折叠前的检索上，重跑要真模型，不在本批）。
+- **变异核验**（16 个变异，15 杀、1 等价，清单与逐变异日志在 `/tmp/lt-fix7/mut/`，不入库）：单元组 13 个——M1 索引侧不折（6 杀）、M2 查询预分词不折（3 杀，含真 PG `dual_tests::retrieval`）、M2b 查询改大写（4 杀）、M3 全改大写（6 杀）、M3b `str::to_lowercase`（仅 `fold_case_is_per_char_like_lower_caser` 杀）、M5/M5b 偏移平移（各 2 杀）、M6 位置=偏移（2 杀）、M10 位置恒 0（2 杀）、M11 空白 token 不剔（4 杀）、M12 ASCII 不折（4 杀）、M13 非 ASCII 不折（3 杀）；真 PG 组 3 个——M7 段通道查询大写、P1 PG 段通道传大写 token、P2 PG 记忆通道传大写 token，均被门面交叉用例杀。M4（折叠移到剔空白之前）确认等价。
+- **全量门**（分支尖端 `bbf7bb93` 的代码，工作树 `/private/tmp/lt-fix7-wt`，独立缓存，LDAP 测试容器从主检出以 `-p lingtai-ldap` 起）：`== test-all ALL PASS ==` / `EXIT rc=0`——2428 个用例通过 / 0 失败 / 103 个测试目标（workspace `--all-targets` 2403 + examples 25），四段用时 651 / 17 / 46 / 1 秒，总计 715 秒；比上一个校准点（2421 / 103）多的 7 个正是本批新增的用例。启动时两条 WARN：宿主 load1 = 5.13（`fseventsd` 在评测临时目录删除后满载，没有别的 cargo / 测试进程）、PG 实例 `lingtai%` 库残留 3 条外部连接（随后查 `pg_stat_activity` 已无外部会话）；都不改变结论。浏览器级验证没跑（`static/` 与 Web 路由文件同主干）；真进程冒烟没另跑（改动面在检索库与分词器，行为证据是上面的矩阵）。
+- **文档核对**（两语数字、锚点引用、相对链接三项；基线 = 主干 `6aef3cf2` 的独立检出用同一套脚本对跑）：两语数字差异节 97 → 97、带差异标记的行 125 → 125（§2.7 首稿有一处代码字面量被译成了中文，改回原文后持平）；锚点引用 61 → 62（新增一处指向 testing §2.7）、失配 1 → 1（既有的 configuration §9.3）；相对链接 337 → 339（architecture 两语各加一处指向 testing.md 的链接）、失配 8 → 8（既有）。收口前又跑了一遍，三项读数不变（标准仪器一段的两语数字曾差一处「third / 3」，改写后持平）。
+
+### 遗留（交用户裁定或另批处理）
+
+- **PG 的 jieba search_mode 与 Rust 侧切分差**（既有，architecture §10 已记为「子词召回面」）：pg_search 保留复合词的子词，Rust 的 `cut` 只留整词；版本号形态的 token（`v1.2.3`）在 PG 上仍可能查不到。本批不动。
+- **SQLite 严格查询口对含撇号的英文题回 400**（本批量出 323 道 = 16.4%）：tantivy 把 `'` 当短语引号；PG 的预分词路没有语法面、0 跳过。这是两后端的既有不对等（同一道题 PG 能答、SQLite 400），要不要在 REST 层转义或回退到宽松路，属查询语法面的裁定，不在本批。
+- **检索尾部位次跨进程、跨次不可复现**（既有，testing §2.6 已记）：逐条比对类的行为门因此不可用。
+- **SQLite 写路径约 6 adds/s、PG 约 196 adds/s**（本批仪器调试时量到，未归因）：SQLite 每条 add 触发 tantivy 提交与段合并，日志有 `couldn't find segment in SegmentManager` 告警噪声。性能面不在本批，未立项。
+- **R2（墓碑化裸 session-id 行）**仍未裁定，不做；E-A / E-C 的真实模型实验仍归用户手动跑。
+- **本机残留**（待用户清理，见收口报告里的一行命令）：工作树 `/private/tmp/lt-fix7-wt` 与 `/private/tmp/lt-fix7-base-wt`、构建缓存 `/private/tmp/lt-fix7-target`、`/private/tmp/lt-fix7-target-rel`、`/private/tmp/lt-fix7-base-target`、脚本与数据 `/tmp/lt-fix7`、被停掉的评测进程留下的两个 `/var/folders/…/T/.tmp*` 目录；PG 私有库 `lingtai_fix7_*` 八个（`seed`、`pbefore1`/`2`、`pafter1`/`2`/`3`、`pb-before`、`pb-after`，本批自建，收口时删）。

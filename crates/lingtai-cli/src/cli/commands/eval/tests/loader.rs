@@ -260,8 +260,8 @@ fn dataset_file_loader_rejects_table_driven() {
 /// 单会话 gold ×2，subset = LOCOMO category 名）。**英文且查询词仅在
 /// gold 正文出现**（小写逐字）：纯 BM25 下 top-k 恒为 gold（含 gold 的
 /// 文档必被 OR 词项命中、其余文档零词项命中不进结果），recall/MRR 可
-/// 精确断言（索引 jieba 分词无 LowerCaser——大小写敏感，查询词全取
-/// 正文中小写形态）。
+/// 精确断言（BM25 索引与查询两侧同一大小写折叠——大小写不敏感，
+/// 查询词取小写只为与正文逐字对得上）。
 pub(super) const BENCH_DATASET_FIXTURE: &str = r#"{
       "memories": [
         {"id": "conv-42-s1-t1", "body": "[2:00 pm on 3 March, 2024] Janet: I finally finished the stained glass lampshade for the community art fair.", "tags": ["locomo", "session-1"]},
