@@ -15,6 +15,7 @@
 - 分支 `occam-e-proposal-auto-and-due-delivery`（工作树 `/private/tmp/lt-occam2-wt`，缓存 `CARGO_TARGET_DIR=/private/tmp/lt-occam2-target`）。不合并进 main、不推送、不 `git pull`。
 - 不合并两个工具；不新增 MCP 工具；不改 `MemoryBackend` 契约（现 16 方法）；不新增配置键；不改 webhook 投递协议；不放松 REST `set_status` 的 Admin 门；team / project 域不给任何自动应用通道。
 - 自动应用条件：策略在场 × 目标 scope 是个人域（`owner_of_scope(scope).is_some()`）× 目标 type 非 `procedural` ×（edit：编辑后内容判定分 `>= min_confidence`；deprecate：不看分）。判定失败留 pending；无判定器取缺省分 `0.5`。`conflict_floor` 不用于提案。
+- 判定调用输出上限 `JUDGE_MAX_TOKENS = 4096`（`crates/lingtai-mcp/src/judge.rs`）：思维链的推理 token 计入该上限，不得回到 256 量级（行为门读数：256 时 18 次判定 10 次截断）。判定提示词、解析与 15 秒超时不动。
 - 自动应用的 actor 恒 `"auto"`；reason 取 `auto:confidence>=<min_confidence>`（edit）或 `auto:deprecate`（deprecate）；提案事件（`memory.*.proposed`）的 actor 仍是提出者。
 - 返回语义：应用后返回目标行（edit → `active`、deprecate → `conflict`），否则返回提案行（`pending`）。
 - 到期窗口：CLI `--due-window-secs` 与 REST `window_secs` 缺省 = 不限（`lingtai_store::backend::DUE_WINDOW_UNBOUNDED = u64::MAX`，经既有饱和钳等价全量）；显式窗口保留。
@@ -128,8 +129,8 @@ async fn assert_pending(lt: &Lingtai, out: &Memory, target: &Memory, prefix: &st
     let fresh = lt.get(&target.id).await.unwrap().unwrap();
     assert_eq!(fresh.status, MemoryStatus::Active, "目标行不动");
     assert_eq!(fresh.body, target.body, "目标正文不动");
-    assert!(events(lt, "memory.edit.applied").await.is_empty());
-    assert!(events(lt, "memory.deprecate.applied").await.is_empty());
+    assert!(events(lt, "memory.edit_applied").await.is_empty());
+    assert!(events(lt, "memory.deprecate_applied").await.is_empty());
 }
 
 #[test]
@@ -177,10 +178,10 @@ async fn reviewed_edit_auto_applies_in_personal_scope_above_threshold() {
     let vs = lt.versions_of(&t.id).await.unwrap();
     assert_eq!(vs.last().unwrap().1, "auto", "版本链 actor=auto（可回滚）");
 
-    let proposed = events(&lt, "memory.edit.proposed").await;
+    let proposed = events(&lt, "memory.edit_proposed").await;
     assert_eq!(proposed.len(), 1);
     assert_eq!(proposed[0].0, "human:hjx", "提案事件记提出者");
-    let applied = events(&lt, "memory.edit.applied").await;
+    let applied = events(&lt, "memory.edit_applied").await;
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].0, "auto", "应用事件 actor=auto");
     assert_eq!(applied[0].1["target_id"], t.id);
@@ -205,7 +206,7 @@ async fn reviewed_edit_stays_pending_below_threshold() {
         .unwrap();
 
     assert_pending(&lt, &out, &t, "lt:edit:").await;
-    assert_eq!(events(&lt, "memory.edit.proposed").await.len(), 1);
+    assert_eq!(events(&lt, "memory.edit_proposed").await.len(), 1);
 }
 
 #[tokio::test]
@@ -310,10 +311,10 @@ async fn reviewed_deprecate_auto_applies_in_personal_scope() {
 
     assert_eq!(out.id, t.id, "自动应用返回目标行");
     assert_eq!(out.status, MemoryStatus::Conflict);
-    let proposed = events(&lt, "memory.deprecate.proposed").await;
+    let proposed = events(&lt, "memory.deprecate_proposed").await;
     assert_eq!(proposed.len(), 1);
     assert_eq!(proposed[0].0, "human:hjx");
-    let applied = events(&lt, "memory.deprecate.applied").await;
+    let applied = events(&lt, "memory.deprecate_applied").await;
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].0, "auto");
     assert_eq!(applied[0].1["target_id"], t.id);
@@ -357,7 +358,7 @@ Expected: 编译失败（`lingtai_memory::proposal_review` 等未定义）。
 
 use std::sync::Arc;
 
-use lingtai_types::model::{Memory, MemoryType, ProposalKind, proposal_kind_of};
+use lingtai_types::model::{Memory, MemoryType, ProposalKind};
 use lingtai_types::pointer::owner_of_scope;
 
 use crate::AutoReviewPolicy;
@@ -396,10 +397,11 @@ pub enum ProposalReviewVerdict {
     KeepPending,
 }
 
-/// 域门槛（与判定分无关）：提案在个人域且目标不是 procedural——
-/// team / project 留人审，procedural 是 Agent 执行面不静默改写。
-pub fn in_auto_domain(proposal: &Memory) -> bool {
-    owner_of_scope(&proposal.scope).is_some() && proposal.type_ != MemoryType::Procedural
+/// 域门槛（与判定分无关）：目标在个人域且不是 procedural——team /
+/// project 留人审，procedural 是 Agent 执行面不静默改写。判目标行而非
+/// 提案行：deprecate 提案的 type 恒为 feedback，不承载目标的豁免。
+pub fn in_auto_domain(target: &Memory) -> bool {
+    owner_of_scope(&target.scope).is_some() && target.type_ != MemoryType::Procedural
 }
 
 /// 终判（纯函数）：deprecate 不看置信度；edit 须判定分达阈值；
@@ -489,32 +491,38 @@ pub use service::{AutoReviewPolicy, MemoryService};
         Ok(self.review_proposal(&proposal).await.unwrap_or(proposal))
     }
 
-    /// 提案自动审：域门槛 → edit 判编辑后内容、deprecate 不判 → 达标即经
-    /// [`Self::set_status`] 应用（actor "auto"）；任一步不达标或应用失败
-    /// 返回 None（提案留 pending）。
+    /// 提案自动审：按指针取目标行判域门槛 → edit 判编辑后内容、deprecate
+    /// 不判 → 达标即经 [`Self::set_status`] 应用（actor "auto"）；任一步
+    /// 不达标或应用失败返回 None（提案留 pending）。
     async fn review_proposal(&self, proposal: &Memory) -> Option<Memory> {
         let gate = self
             .proposal_gate
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
-        if !crate::proposal_review::in_auto_domain(proposal) {
+        let (kind, target_id) = proposal_kind_of(&proposal.sources)?;
+        // 域门槛判目标行：deprecate 提案的 type 恒为 feedback，提案行
+        // 自身不承载目标的 procedural 豁免。
+        let target = self
+            .store
+            .get_memory_quiet(&target_id)
+            .await
+            .ok()
+            .flatten()?;
+        if !crate::proposal_review::in_auto_domain(&target) {
             return None;
         }
-        let (kind, _) = proposal_kind_of(&proposal.sources)?;
         let confidence = match (kind, &gate.judge) {
             (ProposalKind::Deprecate, _) => None,
             (ProposalKind::Edit, None) => Some(crate::DEFAULT_PROPOSAL_CONFIDENCE),
-            (ProposalKind::Edit, Some(judge)) => {
-                judge
-                    .judge(&crate::ProposalJudgeInput {
-                        type_: proposal.type_.as_str(),
-                        title: proposal.title.as_deref(),
-                        body: &proposal.body,
-                    })
-                    .await
-                    .ok()
-            }
+            (ProposalKind::Edit, Some(judge)) => judge
+                .judge(&crate::ProposalJudgeInput {
+                    type_: proposal.type_.as_str(),
+                    title: proposal.title.as_deref(),
+                    body: &proposal.body,
+                })
+                .await
+                .ok(),
         };
         let crate::ProposalReviewVerdict::Apply(reason) =
             crate::proposal_review::verdict(kind, &gate.policy, confidence)
@@ -537,10 +545,12 @@ pub use service::{AutoReviewPolicy, MemoryService};
 
 5d. `facade.rs` 顶部 `use lingtai_types::model::{…}` 补入 `ProposalKind` 与 `proposal_kind_of`（`Memory` / `MemoryStatus` / `ProposalPatch` 已在导入表里）。
 
+执行记档（实现者按现实修正、控制者已对码）：域门槛判**目标行**而不是提案行——deprecate 提案行的 `type_` 在 `crates/lingtai-store/src/sqlite/memories.rs:622` 与 `pg/memories.rs:627` 都硬编码为 `MemoryType::Feedback`，判提案行会让 deprecate 打穿 procedural 豁免。Step 1 测试块的最终形态见提交 `4a7e87ad`：事件 kind 是下划线形（`crates/lingtai-memory/src/events.rs:25-31` 单源），`reviewed_edit_without_gate_or_without_judge` 的各场景拆成独立实例（同实例的达标场景会落 `memory.edit_applied`，污染后续「无 applied 事件」断言）。
+
 - [ ] **Step 6: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-memory --test proposals` 与 `cargo test -p lingtai-memory --lib`
-Expected: 全绿（新增 7 个用例：1 纯函数 + 6 异步）。
+Expected: 全绿（新增 8 个用例：1 纯函数 + 7 异步）。
 
 - [ ] **Step 7: 格式与 lint**
 
@@ -554,12 +564,160 @@ rtk proxy git -C /private/tmp/lt-occam2-wt add crates/lingtai-memory/src/proposa
 rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(memory): 提案自动审——个人域的 edit / deprecate 提案按新增同款策略判定，门面 propose_*_reviewed 单点编排"
 ```
 
+- [ ] **Step 9: 双后端矩阵**（规格 §5.1 第 1 条、§5.4；控制者补派——Step 1 的用例只在 sqlite 上跑）——在 `crates/lingtai-memory/tests/proposals.rs` 末尾追加。复用本文件的夹具 `active_of` / `patch` / `events` / `assert_pending` / `review_gate` / `review_policy` / `FailingJudge`；后端来自 `lingtai_store::test_support::harness()`（sqlite 恒在，设了 `LINGTAI_TEST_PG_DSN` 再加 PG），夹具单点与 `tests/pg_facade.rs` 的双后端矩阵同源：
+
+```rust
+// ---- 双后端矩阵：同一组场景在 sqlite 与 PG 上逐后端等价 ----
+
+use lingtai_store::test_support::harness;
+
+/// 提案自动审决策矩阵按后端参数化（`LINGTAI_TEST_PG_DSN` 未设时只跑
+/// sqlite）。留 pending 的场景先跑——`assert_pending` 断言的是全库无
+/// applied 事件；应用的场景后跑。
+#[tokio::test]
+async fn reviewed_proposals_matrix_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        eprintln!("reviewed proposals matrix on backend {name}");
+        let dir = tempdir();
+        let lt = Lingtai::open_with_backend(dir.path(), std::sync::Arc::clone(b))
+            .await
+            .unwrap();
+        let failing_gate = |min: f64| {
+            Some(ProposalGate {
+                policy: review_policy(min),
+                judge: Some(std::sync::Arc::new(FailingJudge)),
+            })
+        };
+
+        // —— 留 pending 的场景（先跑）——
+        lt.set_proposal_gate(None);
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(&t.id, &patch("矩阵：未装自动审的修正正文，长度足够"), "a", "t")
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(Some(ProposalGate {
+            policy: review_policy(0.8),
+            judge: None,
+        }));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(&t.id, &patch("矩阵：无判定器取缺省分的修正正文，长度足够"), "a", "t")
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(review_gate(0.8, 0.3));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(&t.id, &patch("矩阵：低于阈值的修正正文，长度足够"), "a", "t")
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(failing_gate(0.5));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(&t.id, &patch("矩阵：判定失败的修正正文，长度足够"), "a", "t")
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        // 域外：team / project / procedural——判定分再高也留 pending，deprecate 同
+        lt.set_proposal_gate(review_gate(0.5, 0.99));
+        for scope in ["team:eng", "project:demo"] {
+            let t = active_of(&lt, MemoryType::Semantic, scope).await;
+            let out = lt
+                .propose_edit_reviewed(&t.id, &patch("矩阵：域外库的修正正文，长度足够"), "a", "t")
+                .await
+                .unwrap();
+            assert_pending(&lt, &out, &t, "lt:edit:").await;
+            let t = active_of(&lt, MemoryType::Semantic, scope).await;
+            let out = lt
+                .propose_deprecate_reviewed(&t.id, "矩阵：域外库的弃用理由，长度足够", "a")
+                .await
+                .unwrap();
+            assert_pending(&lt, &out, &t, "lt:deprecate:").await;
+        }
+        let t = active_of(&lt, MemoryType::Procedural, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(&t.id, &patch("矩阵：流程记忆的修正正文，长度足够"), "a", "t")
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+        let t = active_of(&lt, MemoryType::Procedural, "personal:hjx").await;
+        let out = lt
+            .propose_deprecate_reviewed(&t.id, "矩阵：流程记忆的弃用理由，长度足够", "a")
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:deprecate:").await;
+
+        // —— 应用的场景（后跑）——
+        lt.set_proposal_gate(review_gate(0.8, 0.9));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(&t.id, &patch("矩阵：达标应用的修正正文，长度足够"), "human:hjx", "t")
+            .await
+            .unwrap();
+        assert_eq!(out.id, t.id, "{name}：edit 自动应用返回目标行");
+        assert_eq!(out.status, MemoryStatus::Active, "{name}");
+        assert_eq!(out.body, "矩阵：达标应用的修正正文，长度足够", "{name}");
+        let applied = events(&lt, "memory.edit_applied").await;
+        assert_eq!(applied.len(), 1, "{name}");
+        assert_eq!(applied[0].0, "auto", "{name}：应用事件 actor=auto");
+        assert_eq!(applied[0].1["target_id"], t.id, "{name}");
+        assert!(
+            events(&lt, "memory.edit_proposed")
+                .await
+                .iter()
+                .any(|(actor, payload)| actor == "human:hjx" && payload["target_id"] == t.id),
+            "{name}：提案事件记提出者"
+        );
+        assert_eq!(
+            lt.versions_of(&t.id).await.unwrap().last().unwrap().1,
+            "auto",
+            "{name}：版本链 actor=auto"
+        );
+
+        // deprecate 不看判定分：判定器恒失败也照常应用
+        lt.set_proposal_gate(failing_gate(0.8));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_deprecate_reviewed(&t.id, "矩阵：被新结论取代的弃用理由，长度足够", "human:hjx")
+            .await
+            .unwrap();
+        assert_eq!(out.id, t.id, "{name}：deprecate 自动应用返回目标行");
+        assert_eq!(out.status, MemoryStatus::Conflict, "{name}");
+        let applied = events(&lt, "memory.deprecate_applied").await;
+        assert_eq!(applied.len(), 1, "{name}");
+        assert_eq!(applied[0].0, "auto", "{name}：应用事件 actor=auto");
+    }
+}
+```
+
+（`events` 夹具的事件上限是 10 条：pending 阶段落 7 条 `memory.edit_proposed`，应用阶段第 8 条——在上限内；再往矩阵里加 edit 的 pending 场景前先数一遍。）
+
+Run: `LINGTAI_TEST_PG_DSN=postgres://… cargo test -p lingtai-memory --test proposals reviewed_proposals_matrix_across_backends -- --nocapture`（DSN 取 `scripts/test-all.sh` 里的缺省值；不设则只跑 sqlite，输出里有一行 `skip-warn`）
+Expected: PASS，标准错误里两个后端名各出现一次。
+然后不带过滤跑 `cargo test -p lingtai-memory --test proposals`：11 passed。
+
+- [ ] **Step 10: 提交（矩阵一笔）**
+
+```bash
+rtk proxy git -C /private/tmp/lt-occam2-wt add crates/lingtai-memory/tests/proposals.rs
+rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "test(memory): 提案自动审的双后端矩阵——同一组场景经 harness 在 sqlite 与 PG 上逐后端等价"
+```
+
 ---
 
 ### Task 2: 两面接线——直连 /mcp 与 REST 提案路由共用决策点
 
 **Files:**
-- Modify: `crates/lingtai-mcp/src/judge.rs`（`slot_judge` 共用函数）
+- Modify: `crates/lingtai-mcp/src/judge.rs`（`JUDGE_MAX_TOKENS` 放大、`slot_judge` 共用函数）
+- Test: `crates/lingtai-mcp/tests/judge.rs`（判定请求输出上限的锁）
 - Modify: `crates/lingtai-mcp/src/direct.rs`（`new` 装 gate、`SlotJudge`、`resolve_confidence` 委托、两个 `*_as` 改调 reviewed）
 - Modify: `crates/lingtai-mcp/src/lib.rs`（两件工具描述、trait 文档）
 - Modify: `crates/lingtai-server/src/api/memories.rs:305-421`（两个处理器改调 reviewed + rustdoc）
@@ -570,6 +728,62 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(memory): 提案自动
 **Interfaces:**
 - Consumes: Task 1 的全部 Produces。
 - Produces: `lingtai_mcp::judge::DEFAULT_PROPOSAL_CONFIDENCE` 无——mcp 侧槽内无判定器时答 `lingtai_mcp::DEFAULT_ADD_CONFIDENCE`；两常量等值由测试锁定。
+
+- [ ] **Step 0: 判定调用输出上限**（行为门 E2-A 带出的修复，设计见规格 §3.7）——现行 `JUDGE_MAX_TOKENS = 256`（`crates/lingtai-mcp/src/judge.rs:35`）对会思考的模型不够：推理 token 计入输出上限，思维链一长就把正文挤成 `{"confidence": 0.`，严格解析器拒收、判定按失败处理（实测该提示词下 18 次里 10 次截断；上限 4096 时 0 次）。先写锁：
+
+0a. 在 `crates/lingtai-mcp/tests/judge.rs` 末尾（「6：模型判定器」一节之后）追加：
+
+```rust
+/// 判定调用的输出上限要给思维链留余量：推理 token 计入 `max_tokens`，
+/// 上限太小时正文被截断、判定按失败处理。锁请求体上的下限。
+#[tokio::test]
+async fn llm_judge_request_leaves_room_for_reasoning_tokens() {
+    let server = chat_returning("{\"confidence\": 0.9}").await;
+    let chat_cfg = lingtai_llm::ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let judge = LlmConfidenceJudge::new(lingtai_llm::ChatClient::new(&chat_cfg).unwrap());
+    judge
+        .judge(&JudgeInput {
+            type_: "semantic",
+            title: None,
+            body: "网关超时缺省是 30 秒",
+        })
+        .await
+        .unwrap();
+    let received = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    let max_tokens = body["max_tokens"].as_u64().expect("请求体带 max_tokens");
+    assert!(
+        max_tokens >= 2048,
+        "判定输出上限须容纳思维链的推理 token，实际 {max_tokens}"
+    );
+}
+```
+
+Run: `cargo test -p lingtai-mcp --test judge llm_judge_request_leaves_room_for_reasoning_tokens`
+Expected: FAIL，断言文案以 `实际 256` 结尾。
+
+0b. `crates/lingtai-mcp/src/judge.rs` 的常量与注释改为（提示词、解析与超时都不动）：
+
+```rust
+/// 判定调用输出 token 上限：正文只有一个小 JSON 对象，余量留给思维链
+/// 模型的推理 token——它计入输出上限，挤占后正文被截断、判定失败。
+const JUDGE_MAX_TOKENS: u32 = 4096;
+```
+
+Run: 同一条聚焦测试，然后 `cargo test -p lingtai-mcp --test judge`
+Expected: PASS；整文件全绿。
+
+0c. 提交（单独一笔，便于回滚）：
+
+```bash
+rtk proxy git -C /private/tmp/lt-occam2-wt add crates/lingtai-mcp/src/judge.rs crates/lingtai-mcp/tests/judge.rs
+rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "fix(mcp): 判定调用输出上限 256 → 4096——思维链的推理 token 计入上限，256 时正文被截断、判定失败留审"
+```
 
 - [ ] **Step 1: 写失败测试（mcp）**——在 `crates/lingtai-mcp/src/lib_tests.rs` 末尾追加：
 
@@ -932,7 +1146,7 @@ async fn rest_deprecate_auto_applies_in_personal_scope_only() {
 
     let applied = lt
         .store
-        .list_events_by_kind("memory.deprecate.applied", 10)
+        .list_events_by_kind("memory.deprecate_applied", 10)
         .await
         .unwrap();
     assert_eq!(applied.len(), 1);
@@ -2044,6 +2258,12 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(integrations): 到期
 中文：`同一策略也审个人库上的 edit / deprecate 提案：编辑后内容判定达阈值的 edit 提案同调用内应用，deprecate 提案不看阈值直接应用，两者都返回目标行；团队 / 项目库与 procedural 记忆的提案恒留 pending 交人工审批（矛盾预检 floor 不作用于提案）。`
 
 `:423` `server.auth_token` 行的括注同步补「（个人库提案的自动审也随之缺省开）」/`(personal-library proposals are auto-reviewed under it as well)`。
+
+`governance.judge_confidence` 行末尾（竖线之前）再补判定输出上限一句（Task 2 Step 0 的文档面）。
+
+英文：`One judge call allows 4096 output tokens: the answer is a single small JSON object and the rest is headroom for a thinking model's reasoning tokens, which count toward the output limit. A thinking model adds seconds and a few hundred output tokens to every write; for speed use a non-thinking model, or set llm.chat.enable_thinking = false where the endpoint honors that switch.`
+
+中文：`单次判定允许 4096 个输出 token：正文只是一个小 JSON 对象，余量留给思考模型的推理 token（它计入输出上限）。思考模型会让每次写入多出数秒与几百个输出 token；求快可换非思考模型，或在端点支持的前提下配 llm.chat.enable_thinking = false。`
 
 - [ ] **Step 5: `docs/architecture*.md`**——入口表的提案行（英文 `:981`，中文入口路径表同款行）在「the target row is untouched while the proposal is open」之前补自动审语义：
 
