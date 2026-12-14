@@ -10,7 +10,7 @@
 
 | 接入面 | 命令 / 机制 | 作用 |
 |---|---|---|
-| MCP 接入 | `lingtai install <target>`，或手写 `mcpServers.lingtai` 条目 | Agent 客户端经 MCP 工具集检索/写入记忆，另有可选的原生 skills 供给面（缺省关） |
+| MCP 接入 | `lingtai install <target>`，或手写 `mcpServers.lingtai` 条目 | Agent 客户端经 MCP 工具集检索/写入记忆，另有可选的原生 skills 供给面（缺省关；`lingtai local` 网关不带这一面——须用直连 `/mcp` 的 http 形态） |
 | REST API | `http://<host>:8420/api/...` | 脚本/服务直连集成（[api.zh-CN.md](api.zh-CN.md)） |
 | Web UI | `http://<host>:8420/` | `/app` 静态工作台（检索/审核/管理面） |
 | 会话底账自动同步 | Claude Code session-end hook / serve `[ingest]` 调度器 / `lingtai session ingest` | 会话原文按事件或周期自动入库（§4） |
@@ -91,11 +91,11 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 active procedural 记忆（「技能」——可复用的流程）缺省经一条推送通道到达 Agent；原生 MCP skills 面是可选的第二条。
 
 - **会话启动目录 + `memory_get`**（缺省通道；Claude Code——hooks 接入物只为它提供，见 §3.1）：只要有 active procedural 记忆，`hooks/session-start.sh` 就注入一段【LingTai Skill 目录】——`lingtai skills --scope personal:<user> --max-lines 30`，每条记忆一行 `<id>：<description>`（title 在场取 title，缺席取 body 首行，截 300 字符），库内实时读取，改了下次会话启动即生效；至多 30 行、最近修改的在前，控注入体积。行首是裸记忆 id：Agent 按 description 选用，用 `memory_get(id)` 读全文。块的尾行原文：「读全文调用 MCP 工具 memory_get（id 即每行冒号前的标识）；这里最多列最近修改的 30 条，找更多用 memory_search（type=procedural）。」不落目录、无须重跑。
-- **没有 hook 的客户端**（Codex、Cursor、Gemini CLI、OpenCode 等）：流程类记忆经规则文件到达——`lingtai generate --target agents-md` / `claude-md` 的流程节带每条 active procedural 记忆的全文（§8；[docs/architecture.md](architecture.zh-CN.md) §6.5）——以及检索（`memory_search` 跨类型；`type=procedural` 收窄）。MCP 面不再有按类型列目录的工具。
+- **没有 hook 的客户端**（Codex、Cursor、Gemini CLI、OpenCode 等）：流程类记忆经规则文件到达——`lingtai generate --target agents-md` / `claude-md` 的流程节带拉取到的每条 active procedural 记忆的全文（每类拉取封顶 200 条，§8；[docs/architecture.md](architecture.zh-CN.md) §6.5）——以及检索（`memory_search` 跨类型；`type=procedural` 收窄）。MCP 面不再有按类型列目录的工具。
 - **原生 MCP skills——可选、缺省关**：`[mcp] skills_supply = true`（[configuration.zh-CN.md](configuration.zh-CN.md) §14）时 serve 广告 MCP Skills 扩展（`io.modelcontextprotocol/skills`）：`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（`skill://lingtai-<id>/SKILL.md`，name `lingtai-<id>`；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。客户端覆盖（2026-12-14 官方清单）：Claude Code（公测）与 OpenCode（实验开关）；Codex、Cursor、Gemini CLI 不支持。Claude Code 的装载行为（v2.1.331+，走 2026-07-28 代际）：每个技能以 `lingtai:lingtai-<id>` 出现（`<server>:<skill>` 形态，每服务器至多 100 个）；缺省的 auto 模式不弹提示、由分类器决定是否加载，Manual / `acceptEdits` 模式按版本询问「Allow this version」。`lingtai local` 网关不带这一面（它读不到服务端的 `[mcp]`）。除非确有客户端消费，否则保持关闭：与 hook 同时开着时，同一批技能在一次会话里会列两遍，且每服务器 100 个的上限与分类器都不受灵台控制。
 - **已于 2026-12-14 退役（奥卡姆批 D）**：文件通道 `lingtai generate --target skill-md`（落盘 `.claude/skills/lingtai-<id>/SKILL.md` 目录树，内容与规则文件的流程节完全重合）与 MCP 工具 `skill_list` / `skill_read`（`memory_get` 与 hook 目录已覆盖其作用；现在对两者 `tools/call` 一律报工具不存在）。记档：`docs/specs/2026-12-14-occam-d-skill-channels.md`。升级锐边：
-  - **此前落盘的 `.claude/skills/lingtai-*` 目录不再有工具清理**——Claude Code 会继续把它们当原生技能装载、内容停在最后一次生成。手工删：`find .claude/skills ~/.claude/skills -maxdepth 1 -type d -name 'lingtai-*' -exec rm -rf {} +`（用了自定义 `--out` 的按实际路径调整）。
-  - **已安装的 hook 副本不随二进制升级**：`~/.lingtai/hooks/session-start.sh` 保留旧尾行——仍写着已退役的 `skill_read` / `skill_list`——直到重跑 `lingtai install claude-code`（§2.2；`lingtai doctor` 会提示副本过期）；在那之前 Agent 照旧话去调会得到工具不存在。
+  - **此前落盘的 `.claude/skills/lingtai-*` 目录不再有工具清理**——Claude Code 会继续把它们当原生技能装载、内容停在最后一次生成。手工删：`find .claude/skills ~/.claude/skills -maxdepth 1 -type d -name 'lingtai-*' -exec rm -rf {} +`（某一层从未生成过时会打印一行 not-found，无碍；用了自定义 `--out` 的按实际路径调整）。
+  - **已安装的 hook 副本不随二进制升级**：`~/.lingtai/hooks/session-start.sh` 保留旧尾行——仍写着已退役的 `skill_read` / `skill_list`——直到重跑 `lingtai install claude-code`（§2.2；`lingtai doctor` 会报「已装的 hook 脚本 … 与当前版本不一致」）；在那之前 Agent 照旧话去调会得到工具不存在。
   - **目录行形态变了**：`lingtai skills` 与 `lingtai due` 的行不再带 `lingtai-` 前缀——行首就是 `memory_get` / `reminder_ack` 能用的记忆 id；照旧形态解析的脚本去掉剥前缀那一步。
 
 ## 4. 会话底账自动同步

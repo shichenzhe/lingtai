@@ -375,7 +375,7 @@ Posture notes:
 
 - The supply face is rendered by the `render_skill_md` single source (`skill_render.rs` — the same module renders the hook's skill and due catalogs); there is no second content path.
 - Limits are fixed constants, not config keys: the supply caps at the **newest 100** skills (the client per-server limit; `modified_at` descending) and skips a rendered SKILL.md over **100KB** — both warn in the logs when they bite.
-- Identity clamping: a non-super-admin session sees only its own `personal:<sub>` skills (the `supply_scope` single point — the same own-library clamp as the `lingtai skills` catalog); super admin / no-auth see the whole library.
+- Identity clamping: a non-super-admin session sees only its own `personal:<sub>` skills (the `supply_scope` single point — the `resolve_scope` own-library clamp the MCP tool face uses); super admin / no-auth see the whole library.
 - `config.example.toml` carries this key with its default value (`skills_supply = false`).
 
 ## 15. Client (~/.lingtai/config.toml, [client] + [llm.vision])

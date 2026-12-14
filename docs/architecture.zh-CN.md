@@ -1061,7 +1061,7 @@ CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供
 - 写面：`POST /api/transcripts`（api.md §1.4）是 additive 的 REST 写入口（eval 管线/自举形态）；owner 由身份解析强制，不可客户端声明。
 - **已清理的段不出命中**：段行被 tombstone（保留期清理、docs 孤儿清理）时同步出索引——段向量行与段索引文档一起摘（门面 `deindex_transcript` / `tombstone_transcript_sessions`）。读侧另有一道兜底：摘索引失败、或修复前留下的存量向量行，`transcript_knn` 在两后端都按 `purged_at IS NULL` 过滤，通道回读到已清理的行直接丢弃，不出片段为空的命中。残留的向量行无害但不回收（没有自愈面）。
 
-### 6.7 MCP skills 供给面
+### 6.7 Skill 向 Agent 的分发（hook 目录 + `memory_get`；可选的 MCP skills 供给面）
 
 procedural 记忆到 Agent 的通道收成两条。缺省的一条是**会话启动 hook 的 Skill 目录 + `memory_get` 读全文**：`lingtai skills` 把 active procedural 记忆从库内实时渲染成目录——每条一行 `<id>：<description>`，行首就是 `memory_get` 能用的裸记忆 id；Claude Code 的会话启动 hook 注入它（截 30 行），Agent 用 `memory_get` 读选中技能的全文（找更多走 `memory_search` 的 `type=procedural`）；没有 hook 的客户端靠 `generate` 规则文件的流程节（§6.5）与检索到达流程类记忆。另一条是**经 MCP Skills 扩展（`io.modelcontextprotocol/skills`，SEP-2640）的 DB 直供**——显式开启的可选通道：全部 active procedural 记忆实时投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 供给，不落任何目录（方法语义见 [docs/api.zh-CN.md](api.zh-CN.md) §3.1；门键 `[mcp] skills_supply`，缺省关——客户端覆盖只有 Claude Code 公测与 OpenCode 实验开关，所以不做缺省）。供给语义：身份钳制走 `supply_scope` 单点（api.md §3.1），钳最新 100 条、超 100KB 的 SKILL.md 跳过——皆为固定常量，api.md §3.1。`skill_render.rs` 是两者的渲染单点——供给面的 SKILL.md（`render_skill_md`）与 hook 的 Skill 目录、到期目录。文件形态的 `generate --target skill-md` 与两件工具 `skill_list` / `skill_read` 已于 2026-12-14 退役，记档在 `docs/specs/2026-12-14-occam-d-skill-channels.md`。
 
