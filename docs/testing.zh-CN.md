@@ -656,7 +656,7 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 
 当初支撑归档的 cargo 覆盖：
 
-- dream 专测 9 文件（七个 pass；文件为各 pass 套件加 cross_check / redact）；
+- dream 专测 9 文件（六个 pass；文件为各 pass 套件加 cross_check / redact / write_check）；
 - MCP 测试 5 文件（wire 三件 direct/rest/smoke_stdio + 置信度判定集成 `judge` + 交接单工具双形态 wire 件 `handoffs`）；
 - `tests/{handoffs,project_team}.rs`；
 - cli real-serve e2e——auth_tests/doctor/embed/pull/local/list-active 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；仅在 `LINGTAI_TEST_PGSEARCH_DSN` 未设时 skip-warn 跳过——已设时（经 `test-all.sh` 恒如此）容器未起是响亮红。会话结束 hook 的待发队列另有 `session_flush_e2e.rs`（真二进制：登记即唤起脱离的后台投递、待发封顶、空队列不起投递进程、hook 脚本行为、真 hook 脚本 + 真 serve 的端到端、`--drain --config` 读到 `[llm.vision]` 时的图片描述接线（最小 HTTP 应答器当视觉端点与 serve）；同文件用例串行——新构建二进制的首次执行检查会拖慢进程创建）。

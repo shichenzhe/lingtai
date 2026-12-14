@@ -47,7 +47,7 @@
    `graph_weight` / `edge_weight_floor` 键、explain 的 `graph_rank` 键与
    `rrf_add_road` 均不存在。记忆边层已于 2026-12-14 退役（`memory_edges` 表停写不删）；实体图谱是唯一的图面。
    `graph_hits` 刻意在**排序之外**消费图。
-2. **`/api/stats` dream 段恒六键**（encode / audit / upgrade / merge / decay / quality——保留为稳定消费面；原 accept-m7 五键锁自此承接，2026-12-08 additive 扩入 `quality` 键）。奥卡姆批 A（2026-12）起 `decay` 与 `quality` 已退役：两键保留在段内、恒为 `null`（不再从 events 回放）。
+2. **`/api/stats` dream 段恒六键**（encode / audit / upgrade / merge / decay / quality——保留为稳定消费面；原 accept-m7 五键锁自此承接，2026-12-08 additive 扩入 `quality` 键）。奥卡姆批 A（2026-12）起 `decay` 与 `quality` 已退役：两键保留在段内、恒为 `null`（不再从 events 回放）。2026-12-15（奥卡姆批 F）起 `audit` 同入此列——键保留、恒为 `null`、不回放。
 3. **基线语义**（原 accept-m1）：save 返回 ULID（stdout 末行）；REST save /
    MCP `memory_add` 先落 pending，到达 active 只有三条路：(a) 人工批准；
    (b) 自动审政策——显式 `[governance] auto_approve_min_confidence`，或

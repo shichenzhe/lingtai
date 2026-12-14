@@ -37,7 +37,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 | Web UI | the `/app` static workbench (21 pages; JS modules over REST, no build chain) |
 | MCP | 10 tools (wire frozen) + optional native skills face (off by default) |
 | CLI | 16 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
-| Dream pipeline | seven passes (7 pass functions; the cross_check hook is built into encode, not a pass slot) |
+| Dream pipeline | six passes (6 pass functions; encode carries two write-time checks — the write-time check and the cross_check hook — neither is a pass slot) |
 | Graph | `entities` / `entity_relations` tables, adjacency walk, `graph_hits` pipeline (the memory-edge graph is retired) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
 
@@ -49,7 +49,7 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 
 - **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store`: the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. The two backends' query faces converge on single-sourced construction: the `list_memories` WHERE clause is built once by the dialect IR (`query_ir.rs` — a `Dialect` trait carrying every WHERE difference between the backends across its eleven methods: placeholder form, text/int/timestamptz cast resolution, boolean literals, empty-stack anchor, TTL-now and time-bound binding forms, the tags multi-value traversal forms (`tags_source` / `tags_elem`); row mapping/execution/paging stay per backend), the four-channel visibility predicate is a database view (`v_scope_visible`, created and self-healed on both engines, equivalence-locked against the frozen inline template — §4.7), the purge cascade's table order is one shared list (`purge_ir.rs`), and the SQLite migration ladder is folded to the same two-phase shape as PG (§3.2). The same IR also builds the audit-browse WHERE (`build_events_where`: kind IN → actor equality → an `at` range — a half-open `[since, until)`, unlike the memories' closed interval on the business event time `occurred_at` (rows without one fall back to `created_at`; §3.4)). The shared `lingtai-types` kernel is driver-free (CoreError carries `Db(String)`; driver errors convert to text at the store edge). Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
 - **L1 — the service (`lingtai-server`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the static Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / transcripts-retention / events-retention / webhook delivery / prospective due scan / monitor telemetry / embed backfill). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
-- **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, extract entities, promote to shared scopes. Ingest adapters feed the raw layer through 11 implemented adapters (10 Agent formats + the docs channel) plus 2 registered stubs. Dream outputs are auto-approved with a rollback-able safety net.
+- **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries (each candidate memory checked against its source transcript before it is stored), upgrade to semantic, merge equivalents, build profiles, extract entities, promote to shared scopes. Ingest adapters feed the raw layer through 11 implemented adapters (10 Agent formats + the docs channel) plus 2 registered stubs. Dream outputs are auto-approved with a rollback-able safety net.
 - **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP ten-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). Beyond the tool surface, the optional native MCP **skills supply face** — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, off by default; §6.7), with resource subscription notifications lit through `subscriptions/listen` when it is on.
 - **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/app/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge — plus the tiered events-retention scheduler (whitelist-only pruning of the event kinds listed in `[events_retention]` — the default whitelist holds only the retired `memory.exposed` at 30 days, to drain its stock — self-audited as `events.pruned`; unlisted kinds including every future event constant stay forever — the audit-ledger safety edge; the GDPR anonymization UPDATE in §8.3 remains the sole other mutation face).
 
@@ -246,11 +246,12 @@ lingtai/
 │   │                    #   JPEG q85 / fail-open throughout) + the docs channel's
 │   │                    #   PDF text extraction (pdf-extract, pinned =0.7.12) and
 │   │                    #   ruzstd (deepseek-harness multi-frame zstd decoding)
-│   ├── lingtai-dream    # L2 offline distillation, seven passes: encode (with the built-in
-│   │                    #   cross_check on-write hook) / audit / upgrade / merge / profile /
-│   │                    #   entity / promote (lib.rs: PASS_ORDER = the execution-order
-│   │                    #   single source; per-pass files encode / audit_pass / upgrade /
+│   ├── lingtai-dream    # L2 offline distillation, six passes: encode (with the built-in
+│   │                    #   cross_check on-write hook + the write-time check) / upgrade /
+│   │                    #   merge / profile / entity / promote (lib.rs: PASS_ORDER = the
+│   │                    #   execution-order single source; per-pass files encode / upgrade /
 │   │                    #   merge / profile / entity / promote +
+│   │                    #   write_check (encode's write-time check, not a pass) +
 │   │                    #   cross_check (the hook) + redact (the shared pattern library) +
 │   │                    #   common (the owner↔scope mapping and LLM-output helpers); enc:o:
 │   │                    #   ug: nm: mj: pf:o: ent:o: pv: gv: lt:e: lt:profile:
@@ -282,7 +283,7 @@ lingtai/
 │   │                    #   auth domain's implementation homed in lingtai-identity;
 │   │                    #   serve keeps the composition-root assembly
 │   │                    #   face + the REST/UI login transport shells) + backup
-│   │                    #   scheduling + dream_sched (seven passes; discriminative/
+│   │                    #   scheduling + dream_sched (six passes; discriminative/
 │   │                    #   generative dual-client routing via [llm.chat_small]) +
 │   │                    #   ingest_sched (incremental capture; [llm.vision] -> docs image
 │   │                    #   description + session image backfill, cache under
@@ -508,7 +509,6 @@ dream_state (                     -- v3: KV watermark/memo table (sqlite TEXT kv
   --   webhook:att:/next:/dead: delivery retry / backoff / dead-letter state,
   --   settings:llm the Web-UI model-access overrides document (§9.3);
   --   the legacy encode_watermark is read-only migration residue.
-  -- (audit has no watermark - each round samples independently at random)
 );
 gen_cache (                       -- v7: server-side generated-artifact cache (currently L0 only)
   cache_key TEXT PRIMARY KEY,     -- server-constant-derived (key shape in §9), no user input face
@@ -644,9 +644,13 @@ conflicts (                       -- v22: the conflict adjudication queue
   id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('on_write_suspect','audit_unverifiable')),
-                                  -- two sources: the encode-embedded audit hook's new-entry
-                                  --   suspicion / the audit_pass's unverifiable fallback (§8.2;
-                                  --   legacy rows of the retired feedback pass's quarantine stay)
+                                  -- kinds: on_write_suspect = the encode-embedded cross-check
+                                  --   hook's new-entry suspicion (the only current producer);
+                                  --   audit_unverifiable = the audit pass's unverifiable
+                                  --   fallback until its retirement (2026-12-15; the retired
+                                  --   feedback pass's quarantine rows stay as stock) — no
+                                  --   producer for that kind any more, stock rows stay
+                                  --   readable (§8.2)
   left_id TEXT NOT NULL, right_id TEXT,  -- the suspect pair (on_write: left old, right new;
                                   --   unverifiable: left = memory id, right NULL)
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
@@ -727,7 +731,7 @@ Version guards are two-directional: `user_version > SCHEMA_VERSION` (a newer lib
 
 ![Memory lifecycle and state machine](images/memory-lifecycle.svg)
 
-The machine in one sentence: new writes land **pending** and reach active only through human approval (the gated upsert-by-source branch aside — §5); dream outputs enter active directly; from active, the audit-unverifiable fallback pushes entries to **conflict** for human adjudication, merge/upgrade reconciliations archive the superseded original, and human archive is the terminal move — every transition leaves a version-chain snapshot, so any past state is rollback-reachable.
+The machine in one sentence: new writes land **pending** and reach active only through human approval (the gated upsert-by-source branch aside — §5); dream outputs enter active directly; from active, the Rewrite soft-invalidation linkage pushes old-source entries to **conflict** for human adjudication (the on-write cross-check's new_suspect lands its row in **conflict** at write time), merge/upgrade reconciliations archive the superseded original, and human archive is the terminal move — every transition leaves a version-chain snapshot, so any past state is rollback-reachable.
 
 - **Effectiveness semantics for machine writes**: REST save / MCP `memory_add` land pending first (active only via human approval or the auto-review policy, §7.3); dream pipeline outputs are auto-approved straight to active; the upsert-by-source new-source branch remains the only other write surface landing active directly (panorama in §5, the require_approval gate in §5.2).
 - Every edit (PATCH), status flip (status), and rollback (rollback) appends a memory_versions snapshot; actor records the identity (`human:<user>` for people, `dream` / `monitor` / `retention` / `webhook` / `ingest` / `capture` / `prospective` for the system writers, `anonymous` for a rejected credential). The snapshot is a 13-key JSON object (the 12 previous keys plus `occurred_at` — when the remembered event happened; pre-column snapshots carry 12 and read back with the `created_at` fallback).
@@ -761,7 +765,7 @@ The `since`/`until` query parameters (memory list and search) normalize into a *
 | upsert-by-source (house mirror import) | update branch: absent = kept; create branch: absent = creation time |
 | dream encode | the session row's `at` |
 | dream upgrade | the earliest member of the cluster |
-| dream promote (copy / generalize), audit correction rows, `memory_edit` / `memory_deprecate` proposal rows | inherited from the source memory (they describe the same event) |
+| dream promote (copy / generalize), `memory_edit` / `memory_deprecate` proposal rows | inherited from the source memory (they describe the same event) |
 | dream profile | not set |
 | export / mirror import | frontmatter `occurred_at:` written only when the event time differs from `created_at` |
 
@@ -973,7 +977,7 @@ Three entry paths govern how anything becomes effective, and the figure carries 
 |---|---|
 | REST `POST /api/memories` (save) | **Pending** first (the review contract; the auto-review policy below may then approve it); the stored confidence is **system-judged** (`[governance] judge_confidence`, default on — one LLM call per write; a client-supplied `confidence` is ignored); with `[governance] extract_on_add` on, a qualifying long body is first split into N atomic facts that land pending individually — the raw body row is not stored (the response's first row + additive `extracted_ids` represent the batch; failure/<2 facts falls back to the raw single entry) |
 | MCP `memory_add` (direct / gateway) | **Pending** first (the same extraction as the REST row above — one `DirectBackend::add` single point serves both faces); then the auto-review policy (§7.3) — an explicit `[governance] auto_approve_min_confidence`, or, **when the auth chain is not mounted and the key is unset**, a default-injected AutoReviewPolicy min=0.5: a non-procedural row whose system-judged confidence clears the bar auto-approves to active (a client-supplied `confidence` is ignored; with no judge model the confidence is the default 0.5; procedural is always exempt; a failed judge call stays pending) |
-| dream encode/upgrade/profile/audit output + promote L1 + L2 generalization under `generalize_require_approval = false` | **Directly active** (the auto-approval policy — the dream pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge; L2 generalization under the default `generalize_require_approval = true` lands **pending** for human review instead — §7.4) |
+| dream encode/upgrade/profile output + promote L1 + L2 generalization under `generalize_require_approval = false` | **Directly active** (the auto-approval policy — the dream pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge; L2 generalization under the default `generalize_require_approval = true` lands **pending** for human review instead — §7.4) |
 | dream entity pass | Produces **entities/entity_relations/entity_aliases three-table rows** (not memory writes; the disambiguation step additionally lands alias rows, source=`dream.entity`; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
 | The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review. **Source-asymmetry gate**: a dream-sourced new entry may not directly archive a human-curated old one (sources without dream pointers) — the supersede downgrades to new_suspect (human review); read failure of the old entry fails safe into review |
 | REST `POST /api/memories/upsert-by-source` **new-source branch** | **Lands active by default** (machine-source mtime arbitration for imports — the only user-facing write that reaches active with neither a human nor the auto-review policy); a new source matching a `require_approval` prefix lands pending (see below) |
@@ -1150,13 +1154,13 @@ Procedural memories reach Agents over two channels. The default one is **the ses
 
 ## 7. Dream Distillation and Evolution (How It Grows)
 
-dream (`lingtai-dream`) turns raw sessions into layered memory offline: seven passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, untrusted isolation, and prospective triggers.
+dream (`lingtai-dream`) turns raw sessions into layered memory offline: six passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, untrusted isolation, and prospective triggers.
 
-![Dream seven-pass flow](images/dream-passes.svg)
+![Dream six-pass flow](images/dream-passes.svg)
 
 ### 7.1 Scheduling and Round Identity
 
-- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → entity → promote (7 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven — the order has exactly one consumption point).
+- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → upgrade → merge → profile → entity → promote (6 pass functions; encode carries the write-time check and the cross_check hook). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven — the order has exactly one consumption point).
 - Without `[llm.chat]`, LLM-level stages auto-skip every tick (one startup warn, not a flood) while the scheduler loop keeps running. The loop staying alive is what lets models configured later from the settings page take effect without a restart.
 - **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — promote's judgment input goes through this switch (redacted, **not truncated** — the judge sees the redacted full text; the 120/480 truncation applies only to the entity inputs). Replaced markers are **self-explaining** (`[REDACTED:<class>（此处原为敏感信息，已由系统脱敏移除）]`, single `redacted_marker` template) and encode pairs them with a redact addendum on the system face plus a conditional user-message note — the three-piece set that stops the encode model from abandoning redacted segments wholesale (experiment matrix and readings in testing.md §1.6).
 - **Run identity (`run_id`)**: the scheduler mints a lowercase ULID at each round's head and sets it as the facade's run context —
@@ -1173,8 +1177,8 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: seven pa
 | pass | client |
 |---|---|
 | encode — summarization body | main `[llm.chat]` |
-| encode → **cross_check** hook (on-write contradiction adjudication) | small `[llm.chat_small]` |
-| audit (sampling cross-check) | small |
+| encode → **write-time check** (each candidate memory vs its source transcript) | small `[llm.chat_small]` |
+| encode → **cross_check** hook (on-write contradiction adjudication) | small |
 | upgrade (semantic distillation) | main |
 | merge (equivalence adjudication) | small |
 | profile (user/portrait summarization) | main |
@@ -1187,9 +1191,9 @@ The scheduler-started info log carries the additive `chat_small` field (whether 
 
 The four pipelines' outputs take effect **with zero human touch**:
 
-- encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/app/review` page's "Auto-approved (dream)" section replays the latest 20);
-- merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches;
-- human quality control narrows to the unverifiable fallback; the `/app/review` queue = unverifiable + legacy unadjudicated rows (rows quarantined by the retired feedback pass are `audit_unverifiable`-kind stock and follow the current adjudication flow). The veto loop: restoring such a row to active is a human veto (the review page signs it `veto:review`); dream-side suppression is keyed on the **endorsement prefix** — audit skips a row whose version chain already carries an `audit: unverifiable` entry, so the veto sticks even though the restored row re-enters the sampling pool; the veto counter and per-source split stay observable in stats `invalidation`;
+- encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/app/review` page's "Auto-approved (dream)" section replays the latest 20). One exception inside encode: the write-time check holds a contradictory-without-correction candidate **pending** instead — it lands `memories.added`, not `memories.approved` (§7.4);
+- merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced);
+- the review queue's current source is the on-write cross-check's `on_write_suspect`; the `audit_unverifiable` class has no producer any more (its stock — landed by the audit pass until its 2026-12-15 retirement, earlier by the retired feedback pass's quarantine — stays in the queue and follows the current adjudication flow). The veto loop lives on for that stock: restoring such a row to active is a human veto (the review page signs it `veto:review`); the veto counter and per-source split stay observable in stats `invalidation`;
 - confidence becomes a telemetry field **populated by the write-face judge** (`[governance] judge_confidence`, default on — one LLM call scores each user write; without a judge the default 0.5 applies, and a failed call withholds auto-approval for that row); REST save / MCP memory_add land **pending first** — they reach active only through (a) human approval, (b) the auto-review policy: an explicit `[governance] auto_approve_min_confidence`, or — when the auth chain is not mounted (an unauthenticated deployment) and the key is unset — a default-injected min=0.5 (without a judge model the confidence is the default 0.5, so non-procedural writes auto-approve with reason `auto:confidence>=0.5`; procedural is exempt; a failed judge call stays pending), or (c) the dream pipelines' auto-approval.
 - Auto-review details: the policy runs after the row has landed pending (`add_reviewed`); an optional `[governance] auto_approve_conflict_floor` holds the row for review when a same-scope Active BM25 top-5 hit (self excluded) scores ≥ floor — the pre-check fails open on a retrieval failure; a row left pending lands `memories.added`, an auto-approved one `memories.approved` (actor `auto`, reason `auto:confidence>=<min>`); the `extract_on_add` split entries each walk the same pending/auto-approve gate. The same policy also reviews edit / deprecate proposals on personal libraries: an applied proposal lands `memory.edit_applied` / `memory.deprecate_applied` with actor `auto` (never `memories.approved`).
 
@@ -1199,22 +1203,20 @@ Summary first; per-pass detail after. All watermarks/memos live in the dream_sta
 
 | pass | one-line role | idempotency instrument |
 |---|---|---|
-| encode (+ cross_check hook) | transcripts → active memories, per owner (episodic by default; user / feedback only when the model's self-reported type passes the whitelist) | `enc:o:` cursors + content-addressed hashes |
-| audit | random-sample cross-check against the ledger | none (independent sampling) |
+| encode (+ write-time check + cross_check hook) | transcripts → active memories, per owner (episodic by default; user / feedback only when the model's self-reported type passes the whitelist) | `enc:o:` cursors + content-addressed hashes |
 | upgrade | episodic → semantic distillation | `lt:e:` pointers + `ug:` memo |
 | merge | equivalent-pair merge | `nm:`/`mj:` memos (the `mj:` value carries the generation + watermark) |
 | profile | per-owner (∪ team) portrait summarization | `pf:o:` watermark |
 | entity | triple extraction + three-level same-judgment | `ent:o:` watermark + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memos + triple dedup |
 
-Tunable parameters and defaults of the seven passes (kill switches in §7.7):
+Tunable parameters and defaults of the six passes (kill switches in §7.7):
 
 | Parameter | Default | Role |
 |---|---|---|
 | `[dream] schedule_secs` | `3600` | scheduling period (seconds; 0 = the dream scheduler off) |
 | `[dream] redact` | `true` | double redaction of LLM input and output |
-| `[dream] audit_on_write` | `true` | the encode-embedded audit hook switch |
-| `[dream] audit_sample` | `20` | audit's per-round sample size |
+| `[dream] audit_on_write` | `true` | the switch for both write-time checks inside encode (the write-time check + the cross_check hook) |
 | `[dream] upgrade_scan` | `2000` | upgrade's per-round window of the latest active episodic entries (0 = the upgrade stage off) |
 | `[dream] merge_scan` | `1000` | merge's per-round window of the latest active memories (0 = the merge stage off) |
 | `[dream] default_user` | `"default"` | the owner the ownerless world is named after (owner `default` maps to `personal:<default_user>`) |
@@ -1249,16 +1251,19 @@ Tunable parameters and defaults of the seven passes (kill switches in §7.7):
 - **Same-slot supersession doctrine**: the supersede verdict carries two hard constraints — the prompt's same-slot doctrine (supersession only when the same subject's **same attribute slot** gets its old value replaced; same subject across different slots → coexist) plus a code-level **temporal inversion guard** (both `event_date`s present and the old later than the new → downgrade to new_suspect for human review; single-direction block — missing/ordered dates pass; the productionized equivalent of StaleBench's earlier-year filter). A **source-asymmetry gate** rides the same downgrade: a dream-sourced new entry may not directly archive a human-curated old one (old sources without dream pointers) — supersede downgrades to new_suspect for human review, and a failed read of the old entry fails safe the same way. `event_date` = the date face of the transcript row resolved from the first `lt:t:` pointer in sources (missing pointer / unresolvable owner / Missing / read failure → null, never falling back to row time); it rides the existing payload (`new_memory.event_date` + `neighbors[].event_date`) at zero extra LLM cost.
 - No watermark; `[dream] audit_on_write` defaults on.
 
-**audit** — the sampling cross-check.
+**Write-time check (inside encode).**
 
-- Each round randomly samples `audit_sample=20` active episodic entries and cross-checks them against the ledger for correction (the hallucination defense line — the only proactive quality-control surface since auto-approval).
-- Two pointer generations take separate paths: the old format looks rows up by row id; the new format goes through **hash gating** —
-  - the owner is reverse-derived from the memory's scope, the latest row of that owner's session is taken, and the cross-check happens only when the row content hash == the pointer's hash16 (the original text present byte-for-byte);
-  - on mismatch or a missing row it skips gracefully and counts `skipped_no_transcript` (guarding against fabricated contradictions); new-format pointers on non-personal scopes count `skipped_non_personal`.
-- **Three-branch arbitration**: contradictory+correction → the new replaces the old; contradictory without correction → void the old entry (no new entry produced); coexist → both stay active untouched; unverifiable → conflict fallback into /review. The `conflicts` counter splits into the three keys `superseded`/`coexist`/`unverifiable`.
-- **Veto suppression**: a row whose version chain already carries an `audit: unverifiable` endorsement (it entered review and a human restored it) is not re-queued — counted `unverifiable`, skipped (audit has no watermark and resamples independently every round, so without the prefix scan a restored row would keep re-entering the queue). A tombstoned transcript is never used as the cross-check source — it degrades to the no-transcript path like the hash gate (feeding blanked content to the LLM would fabricate contradictions).
-- **Contradictory confidence floor**: with `[governance] audit_auto_confidence = θ` set, an LLM verdict of contradictory whose `confidence` is missing or `< θ` degrades to the unverifiable path (human review) instead of auto-applying — the safety valve fires before auto-archival (missing-field tolerance = degrade to review, the conservative direction); unset = verdicts taken at face value, byte-for-byte zero drift. The verdict parse carries the additive `confidence` key.
-- No watermark: each round `random_active_episodic` (`ORDER BY RANDOM()`) samples independently (entries whose state changed naturally exit the sampling pool).
+- What it is: before each candidate memory is stored (after the item-level dedup gate), encode judges it once against the same source segment the encoder just read — already redacted and truncated to 24k chars, the exact input the summarizer saw. Each candidate is checked exactly once; there is no after-the-fact sampling. The judgment input (memory × source text) is content-hash addressed and immutable from the moment of writing, so one write-time verdict is final.
+- The judge: the retired audit pass's prompt verbatim (`CHECK_SYSTEM_PROMPT`); output cap 4096; metric `lingtai_dream_llm_tokens_total{pass="check"}`; routed to the small client (`chat_small`).
+- Four dispositions:
+  - **consistent / coexist / unverifiable** → written active as drafted (unverifiable does not block — it misfired too often in measurement to serve as a blocking basis);
+  - **contradictory with a correction** → the body is replaced by the correction (redacted), the title is dropped (the original title may be wrong the same way; the correction is self-contained), and the row lands active;
+  - **contradictory without a correction** → held **pending**: it lands `memories.added` (actor `dream`, payload `{memory_id, scope}`), no `memories.approved`, no background embed, no cross-check;
+  - **failed call or unparseable output** → written active, counted `check_errors`.
+- Fail-open and the breaker: the check is a gain, not a correctness precondition — a failed or unparseable call always admits the row; after 5 consecutive failures the rest of the round skips checking (each such item still counted `check_errors`), so an unreachable endpoint costs at most a few timeouts per round.
+- Switch: `[dream] audit_on_write` (default `true`) governs both write-time checks — this one and the cross_check hook; `false` short-circuits both.
+- Report: the `dream.encode` payload carries four additive keys — `check_checked` (verdicts obtained), `check_corrected` (bodies replaced by corrections), `check_pending` (contradictory-without-correction holds), `check_errors` (no verdict obtained).
+- Provenance: since 2026-12-15 this replaces the audit pass's per-round random sampling (measurements in [docs/specs/2026-12-15-occam-f-measurement.md](specs/2026-12-15-occam-f-measurement.md)); the encode stage's token volume is roughly 2.2–3.4× what it was.
 
 **upgrade** — episodic → semantic distillation.
 
@@ -1278,7 +1283,7 @@ Tunable parameters and defaults of the seven passes (kill switches in §7.7):
 - Output: LLM summarization in Chinese → an **active user-type profile** upserted under the single key `lt:profile:<that ledger's user segment>` (auto-approved; no-op when content is unchanged; the same id's version chain is rollback-able — the update branch emits no approved event; one `dream.profile` event per owner).
 - Idempotency: `pf:o:<owner>` input watermark (max modified_at — status flips advance the watermark too); team owners go straight into the `pf:o:team:<name>` namespace; the memo is written only after the summarization settles (failed rounds retry).
 
-**entity** (sixth position, same round after profile).
+**entity** (fifth position, same round after profile).
 
 - For each new active memory in an owner's two-segment `personal:<owner>` base scope — **the only scan set**: team / project scopes always hold an empty graph and three-segment project sub-scopes stay outside it (the coverage boundary in §7.5/§10) — the LLM extracts "entity-predicate-entity" triples → entity names normalized (case folding) + **three-level same-judgment**:
   - (1) exact hit on the scope's canonical names reuses the id → (2) exact hit on an alias (entity_aliases) resolves to its canonical id → (3) the unresolved remainder goes through **one batched conservative LLM disambiguation** ("same" only when clearly the same real-world object);
@@ -1290,7 +1295,7 @@ Tunable parameters and defaults of the seven passes (kill switches in §7.7):
 - `[dream.entity_graph] enabled` defaults **false** (a cost gate — one LLM call per memory; the default is revisited once readings land); self-skips inside the pass without chat; event `dream.entity` (payload carries the additive `aliases_linked`/`disambiguated` counters; the mis-merge observability boundary is recorded in §10).
 - Idempotency: `ent:o:<owner>` watermark (the first sweep backfills the stock at full — the watermark starts from zero); re-extracting the same memory does not duplicate entities (UNIQUE(scope,name) idempotent merge); the disambiguation veto memo `ea:<owner>:<hash16>` (an unchanged (pending-names × canonical-set) content hash is not resubmitted to the LLM; cost converges: disambiguation runs only on exact-miss names, so a rich alias library reaches a steady state of zero judgment LLM calls).
 
-**promote** (seventh position, same-round finale after entity).
+**promote** (sixth position, same-round finale after entity).
 
 - **L1 personal→project promotion + L2 project→team generalization (immediately following in the same round)**: a near window (`promote_scan=500`, no watermark) of active three-segment personal semantic/procedural entries.
 - Each through "eligibility gate → triple dedup defense → LLM judgment":
@@ -1328,13 +1333,12 @@ On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations
 - The dream segment of `/api/stats` always carries exactly six keys (encode/audit/upgrade/merge/decay/quality — frozen; `decay` and `quality` are retired and stay `null`, no longer replayed from events), the four live ones each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution; the full set is replayable via events_tail/the events table).
 - `dream.profile`, `dream.link`, `dream.entity`, `dream.promote` are visible via events_tail (outside the frozen stats six keys).
 - The additive top-level `prospective` segment `{pending, fired_24h}` (semantics in §7.8) sits outside the frozen dream segment — the auto_review additive-segment precedent.
-- Two more additive segments: top-level `invalidation` — the dream auto-invalidation quality loop: the most recent 2000 scan events with `actor=="dream"` split by endorsement prefix (`by_decay` / `by_feedback` (both historical only — the passes are retired) / `by_audit`, `auto_invalidated` = the sum) + `vetoed` (human vetoes, scanned off the `veto:`-prefixed restore reasons) + `conflict_open` (reused from `memories_by_status`); top-level `auth` — `{invalid_token_5m, anon_throttled}`, in-memory process-lifetime counters read off the auth-fail throttle and the anonymous rate limiter (§4.1/§8.1).
+- Two more additive segments: top-level `invalidation` — the dream auto-invalidation quality loop: the most recent 2000 scan events with `actor=="dream"` split by endorsement prefix (`by_decay` / `by_feedback` / `by_audit` — all three historical only, their passes retired, so the numbers reflect stock events; `auto_invalidated` = the sum) + `vetoed` (human vetoes, scanned off the `veto:`-prefixed restore reasons) + `conflict_open` (reused from `memories_by_status`); top-level `auth` — `{invalid_token_5m, anon_throttled}`, in-memory process-lifetime counters read off the auth-fail throttle and the anonymous rate limiter (§4.1/§8.1).
 - Write-surface observation, one more additive top-level segment: `auto_review` — `{auto_approved, conflict_opened_after}`, each over the latest 2000 events of its kind (auto-approvals = the distinct ids of `memories.approved` rows whose reason carries the `auto:confidence` prefix; then how many of those were later cited by a `conflicts.opened` — the precision signal for threshold calibration, read as "already contradicted by evidence", not "certainly right").
 - Kill switches:
-  - `[dream] profile = false` skips the profile stage; `audit_sample`/`upgrade_scan`/`merge_scan` at 0 disables the corresponding stage;
+  - `[dream] profile = false` skips the profile stage; `upgrade_scan`/`merge_scan` at 0 disables the corresponding stage;
   - `promote = false` or `promote_scan = 0` disables the promote stage;
   - `[dream.entity_graph] enabled = false` (the default) short-circuits the whole stage — re-enabling resumes from the last watermark without losing stock;
-  - governance knob: `[governance] audit_auto_confidence` (default unset) keeps the audit pass in its human-review posture — unset = zero drift;
   - the three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.
 
 ### 7.8 Retention, TTL, Untrusted Isolation, and Prospective Triggers
@@ -1400,7 +1404,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 
 **The conflict adjudication flow.**
 
-- Sources: the dream side's two suspicion branches land rows — the on-write hook's new_suspect (`on_write_suspect`, old-left/new-right pair) and the audit_pass's unverifiable fallback (`audit_unverifiable`, left = the memory id, right null) — each setting the target(s) to conflict **and** appending a `conflicts.opened` audit event as the conflicts row lands (legacy rows of the retired feedback pass's quarantine carry the same `audit_unverifiable` shape with the additive `trigger: "feedback"` marker on their `conflicts.opened` event and remain adjudicable).
+- Sources: the queue's current producer is the on-write cross-check hook's new_suspect (`on_write_suspect`, old-left/new-right pair) — it sets the target(s) to conflict **and** appends a `conflicts.opened` audit event as the conflicts row lands. The `audit_unverifiable` kind (left = the memory id, right null) was landed by the audit pass until its retirement (2026-12-15), and before that by the retired feedback pass's quarantine (its `conflicts.opened` events carry the additive `trigger: "feedback"` marker); no producer remains for that kind, and the stock rows stay adjudicable under the current flow.
 - The queue = `GET /api/conflicts` (owner-gated, with the explicit-other-owner 403 tightening); human adjudication is the terminal single point `Lingtai::resolve_conflict` (REST `POST /api/conflicts/{id}/resolve`), a four-branch state machine: two-sided confirm keeps one side (conflict→active restored) and archives the other through the version-chain snapshot (reason-signed, rollback-able); one-sided confirm restores the target; dismiss restores both present sides as a false positive; the row goes resolved/dismissed one-shot (re-adjudication 409).
 - **The veto signature**: the other restore road — the status face flipping a conflict row back to active (`POST /{id}/status`) — is the human-veto channel for dream auto-invalidations: the review page signs it `reason = "veto:review"`, and the reason lands verbatim in the `memories.approved` event and the version-chain snapshot. The stats `invalidation.vetoed` counter scans exactly this prefix; dream-side suppression (§7.3) reads the endorsement prefix already on the chain, so a vetoed row is never re-proposed.
 - Memory migration + row terminal state commit in one DAO transaction, the search index syncs per migrated row (conflict/archived immediately invisible to retrieval), and `conflicts.resolved` audits the terminal (warn-not-fail).
@@ -1433,7 +1437,7 @@ Memory poisoning — adversarial content entering the store through documents, s
 | Defense direction (industry) | LingTai mechanism | Where |
 |---|---|---|
 | Human-in-the-loop checkpoints | The write gate: REST save / MCP `memory_add` land **pending** first (the auto-review policy of §7.3 aside — a confidence-gated machine approval, on by default in unauthenticated deployments, not a human one); agent self-edits ride the proposal gate. With the default-visible set Active-only, pending rows are invisible to retrieval — content that stays below the bar cannot leak through the read face before a human passes it; what is auto-approved is held by the three layers below. | §5.2, §7.3, §8.2 |
-| Anomaly detection over writes | On-write cross-check five-verdict adjudication — a new row contradicting better-trusted neighbors is `new_suspect`: it lands **conflict** and enters `/app/review`, not the visible set. The audit pass's confidence floor auto-holds weak rows below the review threshold, and the veto signature suppresses dream re-proposals of human-rejected invalidations. | §8.2, §7 |
+| Anomaly detection over writes | Encode's write-time check first adjudicates each candidate against its source transcript — contradictory with a correction swaps the corrected body in, contradictory without one holds the row **pending** (invisible until a human approves it) — then the on-write cross-check five-verdict adjudication: a new row contradicting better-trusted neighbors is `new_suspect`, landing **conflict** and entering `/app/review`, not the visible set. | §8.2, §7 |
 | Provenance verification | Every distilled memory carries the pointer family back to its source (`lt:t:`/`lt:e:`); the events audit is append-only (who / which pipeline / when — purge anonymizes rather than removes); scope ACL filters rows at read time, and tenant identity is server-resolved from the token, never client-claimed. | §8.1, §7, §4.7 |
 | Untrusted-source isolation (LingTai-specific) | The capture face's optional `untrusted` payload key: the row lands, reads, and keeps its `lt:t:` provenance exactly as normal — but the dream encode gate excludes `untrusted = 1` rows in SQL pushdown, so scraped/pasted external context can never enter the distilled layer. | §7.8 |
 | Cryptographic signing | **Not implemented, by ruling** — a known boundary. The threat model does not support application-layer signing here: an attacker able to tamper with the store can equally exfiltrate or tamper with any signing key stored alongside it; the real remedy belongs to the external-key domain (KMS / full-disk encryption), the same ruling logic as encryption-at-rest (deployment §5). The events audit + version chain remain the tamper-*evidence* layer: any mutation is reconstructible and rollback-able. | this section (the ruling above) |
@@ -1484,7 +1488,7 @@ The serve process exposes runtime metrics as a Prometheus text endpoint — `GET
 Metric families (all process-lifetime counters/histograms; scrape-side `rate()` handles restart resets):
 
 - `lingtai_http_requests_total` (`method`/`route`/`status`) + `lingtai_http_request_duration_seconds` (`route`) — the outermost middleware observes every response including 401/404; the `route` label is the **route template** (`/api/memories/{id}`), never a concrete id (cardinality guard; unmatched/fallback reads `unmatched`);
-- `lingtai_dream_llm_tokens_total` (`pass`/`direction`) — prompt/completion token tally per pass, recorded at the `complete_metered` call sites (all dream passes + `cross_check`; `l0` and `query_rewrite` self-record through `complete_with_usage`). Four sites call the unmetered `complete` and are not in this family: encode's parse-retry call, the write-surface extractor, the confidence judge, and the model-settings probe;
+- `lingtai_dream_llm_tokens_total` (`pass`/`direction`) — prompt/completion token tally per pass, recorded at the `complete_metered` call sites (all dream passes + `cross_check` + the write-time check (`pass="check"`); `l0` and `query_rewrite` self-record through `complete_with_usage`). Four sites call the unmetered `complete` and are not in this family: encode's parse-retry call, the write-surface extractor, the confidence judge, and the model-settings probe;
 - `lingtai_dream_pass_duration_seconds` (`pass`) — per-pass wall time in the dream scheduler loop;
 - `lingtai_search_duration_seconds` — the hybrid retrieval inner path;
 - `lingtai_scheduler_ticks_total` (`scheduler`) — the shared tick-loop skeleton (`spawn_tick_loop`) counts each scheduler's wake;
@@ -1500,7 +1504,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 
 - **Retrieval and ranking**: over-fetch truncation semantics (§6.1 — under extreme score ties, in-window items may still be truncated); the sub-µs time sliding window (§6.3); other reranker shapes are not in the pipeline (the tei/cohere dual forms are in); the redact miss surface (§9.3); the L0 owner-based scoping and its "unreviewed" positioning (§6.4).
 - **transcripts tenant isolation**:
-  - **default_user name collision** — when configured to a named owner's same-name value, both land in `personal:alice`; audit reverse-derivation always takes default; the profile's single key is later-write-overwrites (the version chain keeps the trail, rollback-able);
+  - **default_user name collision** — when configured to a named owner's same-name value, both land in `personal:alice`; profile reverse-derivation always takes default; the profile's single key is later-write-overwrites (the version chain keeps the trail, rollback-able);
   - **the shared `default` capture tenant** — the MCP capture face is retired: capture reaches serve over REST `POST /api/capture` (the serve-side ingest scheduler enters the same facade method in-process), and the owner is resolved from the presented credential: unauthenticated and single-token deployments keep landing every capture in `default` (only a privileged request — super-admin or the no-auth trust state — may declare another `owner`), so their rewrite linkage hits across ledgers at full breadth (the collision surface = the no-auth / single-token face).
 - **docs ingestion orphan cleanup** (serve scheduler only; semantics in [docs/integrations.md](integrations.md) §6.4): the diff domain is restricted to roots successfully scanned this round — a root removed from config, a scan failure, or the root directory itself being absent (mount flap / network drive / wholesale deletion are indistinguishable) are all missing observations, not vanished files (no cleanup; prevents "disabling docs scanning wipes all transcripts" and a wholesale tombstone that would renew every row id and dangle existing `lt:t:` pointers); pre-upgrade watermarks without the session list are skipped until that file is re-ingested once (abs → session_id is not reversible); the retention block's two exemptions do not apply — the trigger is source-of-truth disappearance, not retention expiry (derived memories stay; `lt:t:` pointer consumers get the purged placeholder). Tombstoned segments leave the index in the same step (vector row + index document, through the facade's `tombstone_transcript_sessions`) — a tombstone without the index linkage left deleted documents occupying both roads of the transcript channel.
 - **pg_search mode**:

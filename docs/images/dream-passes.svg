@@ -8,7 +8,7 @@
   <rect x="0" y="0" width="1136" height="490" fill="#FFFFFF"/>
 
   <!-- Title -->
-  <text x="568" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">dream offline distillation: seven passes</text>
+  <text x="568" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">dream offline distillation: six passes</text>
 
   <!-- Entry: transcripts -->
   <g>
@@ -23,42 +23,33 @@
   <g>
     <rect x="249" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
     <text x="315" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">encode</text>
-    <text x="315" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">transcript→episodic</text>
-    <text x="315" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">with cross_check hook</text>
+    <text x="315" y="127" font-size="10.5" fill="#5F6368" text-anchor="middle">transcript→episodic</text>
+    <text x="315" y="143" font-size="10.5" fill="#5F6368" text-anchor="middle">write-time check +</text>
+    <text x="315" y="159" font-size="10.5" fill="#5F6368" text-anchor="middle">cross_check hook</text>
   </g>
 
   <line x1="383" y1="122" x2="401" y2="122" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
-  <!-- audit -->
+  <!-- upgrade -->
   <g>
     <rect x="405" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="471" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">audit</text>
-    <text x="471" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">episodic→conflicts</text>
-    <text x="471" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">queued for adjudication</text>
+    <text x="471" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">upgrade</text>
+    <text x="471" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">event→semantic</text>
+    <text x="471" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">events become semantic</text>
   </g>
 
   <line x1="539" y1="122" x2="557" y2="122" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
-  <!-- upgrade -->
-  <g>
-    <rect x="561" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="627" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">upgrade</text>
-    <text x="627" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">event→semantic</text>
-    <text x="627" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">events become semantic</text>
-  </g>
-
-  <line x1="695" y1="122" x2="713" y2="122" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
-
   <!-- merge -->
   <g>
-    <rect x="717" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="783" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">merge</text>
-    <text x="783" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">semantic→semantic</text>
-    <text x="783" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">synonymous memories</text>
+    <rect x="561" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="627" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">merge</text>
+    <text x="627" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">semantic→semantic</text>
+    <text x="627" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">synonymous memories</text>
   </g>
 
   <!-- Snake turn: merge → profile -->
-  <path d="M 783 164 V 192 H 1029 V 214" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 627 164 V 192 H 1029 V 214" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <!-- profile -->
   <g>

@@ -37,7 +37,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | Web UI | `/app` 静态工作台（21 页；JS 模块走 REST，无构建链） |
 | MCP | 10 个工具（wire 冻结）+ 可选的原生 skills 面（缺省关） |
 | CLI | 16 个顶层子命令（`memory`/`session`/`handoff` 名词组；`config` 另含 3 个子命令） |
-| Dream 管道 | 七 pass（7 个 pass 函数；cross_check 为 encode 内挂钩子，不占 pass 位） |
+| Dream 管道 | 六 pass（6 个 pass 函数；encode 内挂两道写入时检查——写入时校验与 cross_check 横向对账，都不占 pass 位） |
 | 图谱 | `entities` / `entity_relations` 两表 + 邻接遍历 + `graph_hits` 管线（记忆边图谱已退役） |
 | 采集 | 11 家已实现 + 2 家注册 stub（已知 agent 名 13 个） |
 
@@ -49,7 +49,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 - **L0——底账（存储）。** 存储抽象现居 `lingtai-store`：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱，外加 `Store` 门面暴露 13 个窄仓储视图（`store.memories()` 等）——消费方经窄视图取数，不传递整 `Store`。两后端查询面收敛为单源构造：`list_memories` 的 WHERE 子句由方言 IR 单份构造（`query_ir.rs`——`Dialect` trait 以十一个方法承载两后端 WHERE 的全部差异：占位符形态、text/int/timestamptz 消解、布尔字面量、空栈承接锚、TTL-now 与时间界绑定形态、tags 多值遍历形态（`tags_source` / `tags_elem`）；行映射/执行/分页仍在各后端），四通道可见性谓词落库为视图（`v_scope_visible`，两引擎建视图并自愈，与冻结内联模板等价锁——§4.7），purge 级联表序为共享单份清单（`purge_ir.rs`），SQLite 迁移链折叠为与 PG 同款的两段式（§3.2）。同一份 IR 还构造审计浏览面的 WHERE（`build_events_where`：kind IN → actor 等值 → `at` 区间——左闭右开 `[since, until)`，与 §3.4 记忆面业务发生时间 `occurred_at` 上的闭区间不同（缺值行回落 `created_at`））。共享内核 `lingtai-types` 零驱动依赖（CoreError 走 `Db(String)`，驱动错误在 store 侧转字符串）。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
 - **L1——服务（`lingtai-server`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、静态 Web UI、认证、备份调度与各调度器（dream / ingest / transcripts 保留 / events 分级保留 / webhook 外发 / 到期触发扫描 / monitor 遥测 / 嵌入回填）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
-- **L2——提炼（`lingtai-dream` + `lingtai-ingest`）。** 把原始会话变成分层记忆的离线 pass：encode 情景摘要、audit 对账、upgrade 语义化、merge 归并、profile 画像、entity 实体抽取、promote 晋升共享。采集适配层经 11 家已实现适配器（10 家 Agent 格式 + docs 通道）加 2 家已注册 stub 喂给原始层。dream 产出自动批准，安全网是可回滚的版本链。
+- **L2——提炼（`lingtai-dream` + `lingtai-ingest`）。** 把原始会话变成分层记忆的离线 pass：encode 情景摘要（每条候选记忆入库前对照源段做写入时校验）、upgrade 语义化、merge 归并、profile 画像、entity 实体抽取、promote 晋升共享。采集适配层经 11 家已实现适配器（10 家 Agent 格式 + docs 通道）加 2 家已注册 stub 喂给原始层。dream 产出自动批准，安全网是可回滚的版本链。
 - **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 十件套工具面（stdio / http 双传输）——rmcp 3.12 上**双协议代际并存**（2026-07-28：无会话直连，无 initialize/`Mcp-Session-Id`，经逐请求 `_meta` 信号；2025-06-18：老代际 initialize 会话——两代际同时广告，客户端自选）、新端点 `server/discover` 与 `subscriptions/listen`、身份贯穿链不变（auth_mw 双插 AuthContext + MemIdentity 进 request extensions，rmcp 以 `http::request::Parts` 载入工具上下文、`IdentityPart` 提取——两条路径同构），外加每机本地网关（8421）与 Claude Code hooks 三件（session-start / session-end / precompact）。工具面之外另有可选的原生 MCP **skills 供给面**——SEP-2640 的 `skills/list` / `skills/get` / `resources/list` / `resources/read` 直供全部 active procedural 记忆（`[mcp] skills_supply` 把门，缺省关；§6.7），开启时资源订阅通知经 `subscriptions/listen` 点亮。
 - **L4——治理。** 叠在一切之上的人工审核面与护栏：`/app/review` 队列、写入门禁（require_approval）、TTL 与保留、矛盾裁决队列、ACL/团队/档位管理、append-only events 审计、per-user 导出/抹除——外加 events 分级保留调度器（只对 `[events_retention]` 列入的 kind 做白名单清理——缺省白名单只有已退役的 `memory.exposed` 30 天一项、用于排空存量——以 `events.pruned` 自审计；未列入的 kind（含未来新增的事件常量）永久保留——审计底账的安全边；§8.3 的 GDPR 匿名化 UPDATE 仍是唯一的另一处变更面）。
 
@@ -216,11 +216,12 @@ lingtai/
 │   │                    #   1568 缩放 + JPEG q85/全链 fail-open）+ docs 通道的
 │   │                    #   PDF 文本抽取（pdf-extract，钉 =0.7.12）与 ruzstd
 │   │                    #   （deepseek-harness 多帧 zstd 解码）
-│   ├── lingtai-dream    # L2 离线提炼七 pass：encode（内挂 cross_check on-write
-│   │                    #   钩子）/audit/upgrade/merge/profile/entity/
-│   │                    #   promote（lib.rs：PASS_ORDER = 执行序单点；
-│   │                    #   逐 pass 文件 encode/audit_pass/upgrade/merge/profile/
-│   │                    #   entity/promote + cross_check（钩子）
+│   ├── lingtai-dream    # L2 离线提炼六 pass：encode（内挂 cross_check on-write
+│   │                    #   钩子 + 写入时校验）/upgrade/merge/profile/
+│   │                    #   entity/promote（lib.rs：PASS_ORDER = 执行序单点；
+│   │                    #   逐 pass 文件 encode/upgrade/merge/profile/
+│   │                    #   entity/promote + write_check（encode 的
+│   │                    #   写入时校验，非 pass）+ cross_check（钩子）
 │   │                    #   + redact（共享模式库）+ common（owner↔scope 映射与
 │   │                    #   LLM 输出助手）；enc:o: ug: nm: mj: pf:o:
 │   │                    #   ent:o: pv: gv: lt:e: lt:profile: lt:promote:
@@ -244,7 +245,7 @@ lingtai/
 │   ├── lingtai-server    # axum：REST + /mcp streamable-http + 静态工作台 UI + auth（auth
 │   │                    #   域实现体归 lingtai-identity；serve 留组合根
 │   │                    #   装配面 + REST/UI 登录传输壳）+
-│   │                    #   备份调度 + dream_sched（七 pass；判别/生成双客户端
+│   │                    #   备份调度 + dream_sched（六 pass；判别/生成双客户端
 │   │                    #   路由 [llm.chat_small]）/ ingest_sched（增量采集；
 │   │                    #   [llm.vision] → docs 图片描述 + session 图片回填，
 │   │                    #   缓存 <data_dir>/imgcache、原料 <data_dir>/imgraw）
@@ -447,7 +448,6 @@ dream_state (                     -- v3：KV 水位/memo 表（sqlite TEXT kv / 
   --   webhook:att:/next:/dead: 投递重试/退避/死信状态、
   --   settings:llm Web UI 模型接入覆盖文档（§9.3）；
   --   遗留键 encode_watermark 为只读迁移残留。
-  -- （audit 无水位——每轮随机独立抽样）
 );
 gen_cache (                       -- v7：服务端生成物缓存（当前仅 L0）
   cache_key TEXT PRIMARY KEY,     -- 服务端常量派生（键式样见 §9），无用户输入面
@@ -571,9 +571,11 @@ conflicts (                       -- v22：矛盾裁决队列
   id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('on_write_suspect','audit_unverifiable')),
-                                  -- 两源：encode 内挂审计钩子的新条嫌疑 /
-                                  --   audit_pass 的不可验证兜底（§8.2；已退役 feedback pass
-                                  --   的隔离留有存量行）
+                                  -- 两类：on_write_suspect = encode 内挂横向对账钩子的
+                                  --   新条嫌疑（唯一现行生产者）；
+                                  --   audit_unverifiable = 抽查 pass 退役（2026-12-15）前
+                                  --   的不可验证兜底（已退役 feedback pass 的隔离存量行
+                                  --   照留）——该类现已无生产者，存量行照读（§8.2）
   left_id TEXT NOT NULL, right_id TEXT,  -- 矛盾对（on_write：左旧右新；
                                   --   unverifiable：左 = 记忆 id、右 NULL）
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
@@ -654,7 +656,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 ![记忆生命周期与状态机](images/memory-lifecycle.zh-CN.svg)
 
-状态机一句话：新建写入落 **pending**，经人工批准达 active（被门的 upsert-by-source 分支除外——§5）；dream 产出直接 active；自 active 起，audit 不可验证兜底把条目推入 **conflict** 待人裁，merge/upgrade 对账归档被取代的原件，人工归档是终点——每次翻转都留版本链快照，任意历史状态可回滚到达。
+状态机一句话：新建写入落 **pending**，经人工批准达 active（被门的 upsert-by-source 分支除外——§5）；dream 产出直接 active；自 active 起，Rewrite 软失效联动把旧 source 条目推入 **conflict** 待人裁（横向对账的 new_suspect 则在写入时即以 **conflict** 落行），merge/upgrade 对账归档被取代的原件，人工归档是终点——每次翻转都留版本链快照，任意历史状态可回滚到达。
 
 - **机器写入的生效规则**：REST save / MCP `memory_add` 先落 pending（仅经人工批准或自动审政策到达 active，§7.3）；dream 管道产出自动批准、直接 active；upsert-by-source 新 source 分支是其余写入面中唯一可直落 active 的一条（全景见 §5，require_approval 门禁见 §5.2）。
 - 每次编辑（PATCH）、状态翻转（status）、回滚（rollback）都追加 memory_versions 快照；actor 记录身份（人是 `human:<user>`；系统写入方为 `dream` / `monitor` / `retention` / `webhook` / `ingest` / `capture` / `prospective`；被拒的凭据记 `anonymous`）。快照是 13 键 JSON 对象（原 12 键加 `occurred_at`——这条记忆所述的事何时发生；列落地前的快照是 12 键，读回回落 `created_at`）。
@@ -688,7 +690,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 | upsert-by-source（本家 mirror 导入） | update 分支：不传 = 保留；create 分支：缺省 = 创建时刻 |
 | dream encode | 会话行的 `at` |
 | dream upgrade | 簇成员里最早的一个 |
-| dream promote（复制、泛化）、audit 更正条、`memory_edit` / `memory_deprecate` 提案行 | 继承原件（讲的是同一件事） |
+| dream promote（复制、泛化）、`memory_edit` / `memory_deprecate` 提案行 | 继承原件（讲的是同一件事） |
 | dream profile | 不设 |
 | 导出 / mirror 导入 | frontmatter 的 `occurred_at:` 仅在发生时间 ≠ `created_at` 时写 |
 
@@ -898,7 +900,7 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 |---|---|
 | REST `POST /api/memories`（save） | **先 pending**（审核契约；随后可能被下一行的自动审政策批准）；落库的置信度**由系统判定**（`[governance] judge_confidence`，缺省开——每次写入一次模型调用；请求自报的 `confidence` 不采信）；`[governance] extract_on_add` 开启时，达标长正文先拆为 N 条原子事实逐条落 pending——原文行不落库（响应首行 + additive `extracted_ids` 代表该批；失败/<2 条回退原文单条） |
 | MCP `memory_add`（直连 / 网关） | **先 pending**（抽取同上行 REST 面——`DirectBackend::add` 单点两面共用）；随后走自动审政策（§7.3）——显式 `[governance] auto_approve_min_confidence`，或**鉴权链未挂载且该键未设**时缺省注入 AutoReviewPolicy min=0.5：非 procedural 行的系统判定置信度过线即自动批准为 active（请求自报的 `confidence` 不采信；无判定模型时置信度取缺省 0.5；procedural 恒豁免；判定调用失败留审） |
-| dream encode/upgrade/profile/audit 产出 + promote L1 + `generalize_require_approval = false` 时的 L2 泛化 | **直接 active**（自动批准政策——dream 管道零人工生效 + `memories.approved` 事件；merge 等价即并归档早入者；缺省 `generalize_require_approval = true` 下 L2 泛化改落 **pending** 人审——§7.4） |
+| dream encode/upgrade/profile 产出 + promote L1 + `generalize_require_approval = false` 时的 L2 泛化 | **直接 active**（自动批准政策——dream 管道零人工生效 + `memories.approved` 事件；merge 等价即并归档早入者；缺省 `generalize_require_approval = true` 下 L2 泛化改落 **pending** 人审——§7.4） |
 | dream entity pass | 产 **entities/entity_relations/entity_aliases 三表行**（非记忆写入；判同级另落别名行，source=`dream.entity`；实体面不滤记忆状态——关系是抽取面底账事实，archived/conflict 溯源记忆由消费方自行裁量） |
 | on-write audit 钩子（encode 内） | supersede → 新条 active + 旧条归档；new_suspect → conflict 进 /review。**来源不对称门**：dream 来源的新条不得直接淘汰人工策展的旧条（sources 不带 dream 指针）——supersede 降级为 new_suspect 人审；旧条读取失败同样安全落人审 |
 | REST `POST /api/memories/upsert-by-source` **新 source 分支** | **缺省直落 active**（导入面机器源的 mtime 仲裁语义所需——用户面写入中唯一不经人工、也不经自动审政策即达 active 的一条）；新 source 命中 `require_approval` 前缀才落 pending（见下） |
@@ -1072,13 +1074,13 @@ procedural 记忆到 Agent 的通道收成两条。缺省的一条是**会话启
 
 ## 7. 提炼与演化（怎么长）
 
-dream（`lingtai-dream`）把原始会话离线加工成分层记忆：七 pass 顺序执行（7 个 pass 函数；另有 encode 内挂的 cross_check 钩子），产出自动批准，安全网是可回滚的版本链与可回放的 events 审计。§7.1 讲调度与轮身份，§7.2 讲 LLM 路由，§7.3 讲批准政策，§7.4 逐条讲 pass，§7.5–§7.7 是实体图谱价值、实证读数与 stats/关停开关；§7.8 收生命周期边界——transcripts 保留、记忆 TTL、不可信隔离与到期触发。
+dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 顺序执行（6 个 pass 函数；encode 内挂写入时校验与 cross_check 钩子），产出自动批准，安全网是可回滚的版本链与可回放的 events 审计。§7.1 讲调度与轮身份，§7.2 讲 LLM 路由，§7.3 讲批准政策，§7.4 逐条讲 pass，§7.5–§7.7 是实体图谱价值、实证读数与 stats/关停开关；§7.8 收生命周期边界——transcripts 保留、记忆 TTL、不可信隔离与到期触发。
 
-![dream 七级 pass 流程](images/dream-passes.zh-CN.svg)
+![dream 六级 pass 流程](images/dream-passes.zh-CN.svg)
 
 ### 7.1 调度与轮身份
 
-- 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → entity → promote（7 个 pass 函数 + **cross_check**：encode 内挂 on-write 钩子，非独立 pass 位）。serve 侧调度器迭代 `lingtai_dream::PASS_ORDER` 分派（表驱动——执行序恰一个真消费单点）。
+- 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → upgrade → merge → profile → entity → promote（6 个 pass 函数；encode 内挂写入时校验与 cross_check 钩子）。serve 侧调度器迭代 `lingtai_dream::PASS_ORDER` 分派（表驱动——执行序恰一个真消费单点）。
 - 无 `[llm.chat]` 时 LLM 级每轮自动跳过（启动单次 warn 不刷屏），调度循环照常运行。循环保持存活，设置页后来配置的模型才能不重启就生效。
 - **redact 默认开**（`[dream] redact = true`）：LLM 输入侧 + 产出 body 双重过滤；false = 直通——promote 判定输入过本开关（脱敏、**不截断**——判定器看脱敏全文；120/480 截断只用于 entity 的输入）。替换标记**自解释化**（`[REDACTED:<类>（此处原为敏感信息，已由系统脱敏移除）]`，`redacted_marker` 单点模板），encode 侧配套 system 面增补段 + user 消息条件说明——三件套防 encode 模型对脱敏段整段放弃（实验矩阵与读数见 testing.md §1.6）。
 - **轮身份（`run_id`）**：scheduler 轮首生成小写 ULID 并 set 为门面 run 上下文——
@@ -1093,8 +1095,8 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：七 pass 
 | pass | 客户端 |
 |---|---|
 | encode——总结正文 | 主 `[llm.chat]` |
-| encode → **cross_check** 钩子（on-write 矛盾对账） | 小 `[llm.chat_small]` |
-| audit（抽查对账） | 小 |
+| encode → **写入时校验**（每条候选记忆对照源段原文） | 小 `[llm.chat_small]` |
+| encode → **cross_check** 钩子（on-write 矛盾对账） | 小 |
 | upgrade（语义蒸馏） | 主 |
 | merge（等价裁决） | 小 |
 | profile（画像归纳） | 主 |
@@ -1107,9 +1109,9 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：七 pass 
 
 四管道产出**零人工直接生效**：
 
-- encode/upgrade/profile 产新条直接 active + 逐条 `memories.approved` 审计事件（payload 带 pipeline / `auto:` 前缀 reason；`/app/review` 页「自动批准（dream）」段回放最近 20 条）；
-- merge 等价即并（早入者软删归档、不产新批准）；audit 三分支仲裁；
-- 人工质控收窄至 unverifiable 兜底；`/app/review` 队列 = unverifiable + 存量未裁行（已退役 feedback pass 隔离出的行是 `audit_unverifiable` 形态的存量，照现行流程裁决）。否决回路：恢复此类行回 active 即人工否决（审核页落款 `veto:review`）；dream 侧抑制按**落款前缀**判定——版本链已有 `audit: unverifiable` 条目的行 audit 级跳过，故恢复行虽重回抽样池，否决仍然持久生效；否决计数与分源分列在 stats `invalidation` 持续可观测；
+- encode/upgrade/profile 产新条直接 active + 逐条 `memories.approved` 审计事件（payload 带 pipeline / `auto:` 前缀 reason；`/app/review` 页「自动批准（dream）」段回放最近 20 条）。encode 内一个例外：写入时校验对「相反且无更正」的候选留 **pending**——落 `memories.added`、不落 `memories.approved`（§7.4）；
+- merge 等价即并（早入者软删归档、不产新批准）；
+- 评审队列的现行来源是横向对账的 `on_write_suspect`；`audit_unverifiable` 一类已无生产者（存量行——抽查 pass 退役（2026-12-15）前落的、更早由已退役 feedback pass 隔离的——仍在队列里、按现行流程裁决）。否决回路对这部分存量仍然成立：恢复此类行回 active 即人工否决（审核页落款 `veto:review`）；否决计数与分源分列在 stats `invalidation` 持续可观测；
 - confidence 降为遥测字段，**由写入面判定器填充**（`[governance] judge_confidence`，缺省开——每次用户写入一次模型调用给分；无判定器取缺省 0.5，调用失败则不对该行自动批准）；REST save / MCP memory_add **先落 pending**——到达 active 只有三条路：(a) 人工批准；(b) 自动审政策：显式 `[governance] auto_approve_min_confidence`，或鉴权链未挂载（无鉴权部署）且该键未设时缺省注入 min=0.5（无判定模型时置信度取缺省 0.5，故非 procedural 写入会以 `auto:confidence>=0.5` 自动批；procedural 豁免；判定调用失败留审）；(c) dream 管道的自动批准。
 - 自动审细节：策略在行落 pending 之后才运行（`add_reviewed`）；可选的 `[governance] auto_approve_conflict_floor` 会在同 scope Active 的 BM25 top-5（排除自身）命中分数 ≥ floor 时把该行留审——预检遇检索失败 fail-open 放行；留审的行落 `memories.added`，自动批准的落 `memories.approved`（actor `auto`，reason `auto:confidence>=<min>`）；`extract_on_add` 拆出的条目逐条走同一道 pending/自动批门。同一策略也审个人库的 edit / deprecate 提案：应用落 `memory.edit_applied` / `memory.deprecate_applied`、actor 记 `auto`（不落 `memories.approved`）。
 
@@ -1119,22 +1121,20 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：七 pass 
 
 | pass | 一行职责 | 幂等手段 |
 |---|---|---|
-| encode（+ cross_check 钩子） | transcripts → active 记忆，逐 owner（缺省 episodic；仅模型自报 type 过白名单时落 user / feedback） | `enc:o:` 游标 + 内容寻址哈希 |
-| audit | 随机抽查对照底账 | 无（独立抽样） |
+| encode（+ 写入时校验 + cross_check 钩子） | transcripts → active 记忆，逐 owner（缺省 episodic；仅模型自报 type 过白名单时落 user / feedback） | `enc:o:` 游标 + 内容寻址哈希 |
 | upgrade | episodic → semantic 蒸馏 | `lt:e:` 指针 + `ug:` memo |
 | merge | 等价对归并 | `nm:`/`mj:` memo（`mj:` 的值携代数 + 水位） |
 | profile | 逐 owner（∪ team）画像归纳 | `pf:o:` 水位 |
 | entity | 三元组抽取 + 三级判同 | `ent:o:` 水位 + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memo + 三路防重 |
 
-七 pass 的可调参数与缺省值（关停开关见 §7.7）：
+六 pass 的可调参数与缺省值（关停开关见 §7.7）：
 
 | 参数 | 缺省 | 作用 |
 |---|---|---|
 | `[dream] schedule_secs` | `3600` | 调度周期（秒；0 = dream 调度器关） |
 | `[dream] redact` | `true` | LLM 输入与产出双重脱敏 |
-| `[dream] audit_on_write` | `true` | encode 内挂审计钩子开关 |
-| `[dream] audit_sample` | `20` | audit 每轮抽样条数 |
+| `[dream] audit_on_write` | `true` | encode 内两道写入时检查的开关（写入时校验 + cross_check 钩子） |
 | `[dream] upgrade_scan` | `2000` | upgrade 每轮扫描的最近 active episodic 窗口条数（0 = 关闭升级级） |
 | `[dream] merge_scan` | `1000` | merge 每轮扫描的最近 active 记忆窗口条数（0 = 关闭归并级） |
 | `[dream] default_user` | `"default"` | 无主世界所用的 owner 名（owner `default` 映射到 `personal:<default_user>`） |
@@ -1169,16 +1169,19 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：七 pass 
 - **同槽取代教义**：supersede 判定面双约束——prompt 同槽教义（同主体**同槽位**旧值被新值替换才算；同主体异槽 coexist）+ 代码级**时间倒挂硬守卫**（新旧 `event_date` 双在场且旧晚于新 → 降级 new_suspect 人审；单方向硬拦——缺失/正序放行，StaleBench earlier-year 过滤的产品化等价）。**来源不对称门**走同一降级：dream 来源的新条不得直接淘汰人工策展的旧条（旧条 sources 不带 dream 指针）——supersede 降级为 new_suspect 人审；旧条读取失败同样安全落人审。`event_date` = sources 首个 `lt:t:` 指针回溯 transcript 行 `at` 的日期面（无指针/反解不出/Missing/读失败 → null 不回落行时间），骑既有 payload（`new_memory.event_date` + `neighbors[].event_date`）零增量 LLM 成本。
 - 无水位；`[dream] audit_on_write` 缺省开。
 
-**audit**——抽查对账。
+**写入时校验（encode 内）。**
 
-- 每轮随机抽查 `audit_sample=20` 条 active episodic 对照底账纠错（hallucination 防线——自动批准后唯一主动质控面）。
-- 两代指针分径：旧格式按行 id 回表；新格式走**哈希门控**——
-  - owner 从记忆 scope 反解，取该 owner 会话最新行，行内容哈希 == 指针 hash16（原文逐字节在场）才对照；
-  - 不等或查无行时优雅跳过，计 `skipped_no_transcript`（防伪矛盾）；非 personal scope 的新格式指针计 `skipped_non_personal`。
-- **三分支仲裁**：contradictory+correction → 新代旧；contradictory 无 correction → 作废旧条（不产新条）；coexist → 双 active 不动；unverifiable → conflict 兜底进 /review。`conflicts` 计数拆 `superseded`/`coexist`/`unverifiable` 三键。
-- **否决抑制**：版本链已有 `audit: unverifiable` 落款的行（曾入人审并被人工恢复）不再入队——计入 `unverifiable` 后跳过（audit 无水位、每轮独立重抽，没有前缀扫描时恢复过的行会被反复再入队）。tombstone 过的 transcript 不作对照原文——与哈希门控同向降级为无原文路径（把清空内容送给 LLM 会造出伪矛盾）。
-- **contradictory 置信门槛**：设 `[governance] audit_auto_confidence = θ` 时，LLM 裁决 contradictory 但 `confidence` 缺失或 `< θ` → 降级走 unverifiable 路径进人审、不自动 apply——安全阀优先于自动归档（缺字段容错 = 降级人审，保守方向）；未设 = 裁决按面值采信，逐字节零漂移。verdict 解析携带 additive `confidence` 键。
-- 无水位：每轮 `random_active_episodic`（`ORDER BY RANDOM()`）独立抽样（状态改变后自然退出抽样池）。
+- 是什么：encode 每条候选记忆在条目级判重之后、入库之前，对照编码器刚看过的同一段原文裁决一次——原文已脱敏、已截断到 24k 字符，与总结器所见完全相同。每条恰一次，没有事后抽查。判决输入（记忆 × 源段原文）按内容哈希寻址、从写入起不变，写入时判一次即终判。
+- 判决器：原抽查 pass 的 prompt 逐字沿用（`CHECK_SYSTEM_PROMPT`）；输出上限 4096；指标 `lingtai_dream_llm_tokens_total{pass="check"}`；路由走小客户端（`chat_small`）。
+- 四种处置：
+  - **consistent / coexist / unverifiable** → 照草稿写 active（不可证不拦——测量里误拦多，不作拦阻依据）；
+  - **contradictory 且给得出更正** → 正文换成更正（脱敏后）、标题不带（原题可能同错，更正自含事实），照写 active；
+  - **contradictory 无更正** → 留 **pending**：落 `memories.added`（actor `dream`，payload `{memory_id, scope}`），不落 `memories.approved`、不做后台嵌入、不进横向对账；
+  - **调用失败或输出不可解析** → 照写 active，计 `check_errors`。
+- 失败放行与熔断：校验是增益件非正确性前置——失败或不可解析一律放行；连续 5 次失败后本轮余下条目不再校验（每条仍计 `check_errors`），端点不可达时一轮最多白等几次超时。
+- 开关：`[dream] audit_on_write`（缺省 `true`）同管两道写入时检查——本道与 cross_check 横向对账；`false` 两道一并短路。
+- 报告：`dream.encode` payload 带 additive 四键——`check_checked`（拿到有效判决的条数）、`check_corrected`（正文换成更正的条数）、`check_pending`（相反无更正留 pending 的条数）、`check_errors`（没拿到有效判决的条数）。
+- 来历：2026-12-15 起取代按轮随机抽查的 audit pass（测量见 [docs/specs/2026-12-15-occam-f-measurement.md](specs/2026-12-15-occam-f-measurement.md)）；encode 阶段的 token 量约为原来的 2.2–3.4 倍。
 
 **upgrade**——episodic → semantic 蒸馏。
 
@@ -1198,7 +1201,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：七 pass 
 - 产出：LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（自动批准；内容不变 no-op；同 id 版本链可回滚——update 分支不落 approved 事件；逐 owner 一条 `dream.profile` 事件）。
 - 幂等：`pf:o:<owner>` 输入水位（max modified_at——状态翻转也推进水位）；team owner 直入 `pf:o:team:<name>` 命名空间；memo 仅在归纳落定后写（失败轮重试）。
 
-**entity**（第六位，profile 后同轮）。
+**entity**（第五位，profile 后同轮）。
 
 - 对 owner 两段 `personal:<owner>` base scope 内的每条新 active 记忆——**唯一的扫描集**：team / project scope 恒为空图，三段 project 子 scope 不在扫描集内（覆盖边界见 §7.5/§10）——LLM 逐条抽「实体-谓词-实体」三元组 → 实体名规范化（大小写折叠）+ **三级判同**：
   - ① canonical 名精确命中 → 复用 id → ② 别名精确命中（entity_aliases）→ 解析到 canonical id → ③ 未命中者**批量单次保守 LLM 判同**（「明确同一现实对象才 same」）；
@@ -1210,7 +1213,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：七 pass 
 - `[dream.entity_graph] enabled` 缺省 **false**（成本闸门——逐记忆一次 LLM 调用，读数后再议缺省）；无 chat 时 pass 内自 skip。事件 `dream.entity` 的 payload 带 additive `aliases_linked`/`disambiguated` 计数键（误合观测边界记档在 §10）。
 - 幂等：`ent:o:<owner>` 水位（首扫全量回填存量——水位零起）；同记忆重抽不重复建实体（UNIQUE(scope,name) 幂等合并）；判同否决 memo `ea:<owner>:<hash16>`（待判名集 × canonical 集的内容哈希不变不重送 LLM）。成本收敛：判同只发生在精确未命中的名上，别名库丰富后稳态零判同 LLM 调用。
 
-**promote**（第七位，entity 后同轮收尾）。
+**promote**（第六位，entity 后同轮收尾）。
 
 - **L1 personal→project 晋升 + L2 project→team 泛化（同轮紧随）**：近窗（`promote_scan=500`，无水位）active 三段 personal semantic/procedural。
 - 每条依次过「资格门 → 防重三路 → LLM 判定」：
@@ -1249,13 +1252,12 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 - `/api/stats` 的 dream 段恒六键（encode/audit/upgrade/merge/decay/quality——冻结；`decay` 与 `quality` 已退役、恒为 `null`，不再从 events 回放），四个在役键各取该 kind **最新一条**事件 payload。encode 级逐 owner 落多条事件后，该段显示**最近处理 owner** 的报告（调度层才消费聚合报告；payload additive `owner` 键标识归属，全量经 events_tail/events 表回放可见）。
 - `dream.profile`、`dream.link`、`dream.entity`、`dream.promote` 经 events_tail 可见（stats 六键冻结不含）。
 - additive 顶层 `prospective` 段 `{pending, fired_24h}`（语义见 §7.8）在 dream 冻结段之外——沿 auto_review additive 段先例。
-- 另增两个 additive 段：顶层 `invalidation`——dream 自动失效质量回路：最近 2000 条 `actor=="dream"` 扫描事件按落款前缀分列（`by_decay` / `by_feedback`（两者仅历史——对应 pass 已退役）/ `by_audit`，`auto_invalidated` = 三者之和）+ `vetoed`（人工否决——扫 `veto:` 前缀恢复 reason）+ `conflict_open`（复用 `memories_by_status`）；顶层 `auth`——`{invalid_token_5m, anon_throttled}`，认证失败节流器与匿名限流器的进程生命周期内存计数直读（§4.1/§8.1）。
+- 另增两个 additive 段：顶层 `invalidation`——dream 自动失效质量回路：最近 2000 条 `actor=="dream"` 扫描事件按落款前缀分列（`by_decay` / `by_feedback` / `by_audit`——三者均仅历史读数：对应 pass 都已退役，数字只反映存量事件；`auto_invalidated` = 三者之和）+ `vetoed`（人工否决——扫 `veto:` 前缀恢复 reason）+ `conflict_open`（复用 `memories_by_status`）；顶层 `auth`——`{invalid_token_5m, anon_throttled}`，认证失败节流器与匿名限流器的进程生命周期内存计数直读（§4.1/§8.1）。
 - 写入面观测，另增一个 additive 顶层段：`auto_review`——`{auto_approved, conflict_opened_after}`，各按该 kind 最近 2000 条事件统计（自动批准 = reason 带 `auto:confidence` 前缀的 `memories.approved` 行的去重 id 数；再看其中有多少随后被 `conflicts.opened` 指涉——阈值校准的精度回流信号，读作「已被证据推翻」而非「一定正确」）。
 - 关停开关：
-  - `[dream] profile = false` 跳过画像级；`audit_sample`/`upgrade_scan`/`merge_scan` 为 0 时对应级关闭；
+  - `[dream] profile = false` 跳过画像级；`upgrade_scan`/`merge_scan` 为 0 时对应级关闭；
   - `promote = false` 或 `promote_scan = 0` 关闭晋升级；
   - `[dream.entity_graph] enabled = false`（缺省）整体短路——重新启用从上次水位续扫，不丢存量；
-  - 治理旋钮：`[governance] audit_auto_confidence`（缺省未设）保持 audit 级的人审姿态——未设 = 零漂移；
   - 三浮点键（promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim）消费时钳 [0,1]，NaN 启动校验报错。
 
 ### 7.8 保留、TTL、不可信隔离与到期触发
@@ -1321,7 +1323,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 
 **矛盾裁决流。**
 
-- 两源：dream 侧两个嫌疑分支落表——on-write 钩子的 new_suspect（`on_write_suspect`，左旧右新对）与 audit_pass 的 unverifiable 兜底（`audit_unverifiable`，左 = 记忆 id、右 NULL）——置目标 Conflict 态**并**在 conflicts 行落表时追加 `conflicts.opened` 审计事件（已退役 feedback pass 隔离出的存量行同为 `audit_unverifiable` 形态、其 `conflicts.opened` 带 additive 的 `trigger: "feedback"` 标记，仍按现行流程裁决）。
+- 来源：队列的现行生产者只有 on-write 钩子的 new_suspect（`on_write_suspect`，左旧右新对）——置目标 Conflict 态**并**在 conflicts 行落表时追加 `conflicts.opened` 审计事件。`audit_unverifiable` 一类（左 = 记忆 id、右 NULL）由抽查 pass 落至其退役（2026-12-15）为止，更早由已退役 feedback pass 的隔离产生（其 `conflicts.opened` 事件带 additive 的 `trigger: "feedback"` 标记）；该类现已无生产者，存量行仍按现行流程可裁。
 - 队列 = `GET /api/conflicts`（owner 门；显式他人 owner 403）；人工裁决是终态单点 `Lingtai::resolve_conflict`（REST `POST /api/conflicts/{id}/resolve`），四分支状态机：双侧 confirm 择留（kept 侧 Conflict→active 恢复，被弃侧走版本链快照归档，reason 签名可回滚）；单侧 confirm 恢复裁决对象；dismiss 按误报恢复在场两侧；行一次性转 resolved/dismissed（再裁 409）。
 - **否决落款**：另一条恢复路——status 面把 conflict 行翻回 active（`POST /{id}/status`）——是 dream 自动失效的人工否决通道：审核页落款 `reason = "veto:review"`，reason 原样进 `memories.approved` 事件与版本链快照。stats `invalidation.vetoed` 恰好扫描该前缀；dream 侧抑制（§7.3）读链上已有落款前缀，被否决行不再二提。
 - 记忆迁移 + 行终态 DAO 单事务落定、逐迁移行同步检索索引（Conflict/Archived 即时对检索不可见）、`conflicts.resolved` 审计终态（warn-not-fail）。
@@ -1354,7 +1356,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 | 防御方向（业界） | 灵台机制 | 位置 |
 |---|---|---|
 | Human-in-the-loop checkpoints | 写门：REST save / MCP `memory_add` 先落 **pending**（§7.3 的自动审政策除外——那是按置信度过线的机器批准，在无鉴权部署中缺省开启，不是人工批准）；agent 自编辑走提案门。缺省可见集 = Active-only，pending 行对检索不可见——留在门下的内容无法从读面外溢；被自动批准的内容由下面三层把守。 | §5.2, §7.3, §8.2 |
-| 对写入的异常检测 | on-write 对账五裁决——新条与更可信既有记忆矛盾时判 `new_suspect`：落 **conflict** 进 `/app/review`，不进可见集。audit pass 置信门槛自动压住弱置信行不越阈值，否决落款抑制 dream 对人工否决失效的再提案。 | §8.2, §7 |
+| 对写入的异常检测 | encode 的写入时校验先对照源段裁决——相反且给得出更正就换更正正文入库、相反无更正留 **pending**（人工批准前不可见），再由 on-write 对账五裁决：新条与更可信既有记忆矛盾时判 `new_suspect`，落 **conflict** 进 `/app/review`，不进可见集。 | §8.2, §7 |
 | Provenance 验证 | 每条提炼记忆携指针族回指来源（`lt:t:`/`lt:e:`）；events 审计 append-only（谁 / 哪条管线 / 何时——purge 只匿名化不删除）；scope ACL 在读时过滤行，租户身份由服务端从 token 解析、客户端不可声明。 | §8.1, §7, §4.7 |
 | 不受信来源隔离（灵台独有） | 采集面可选 `untrusted` payload 键：行照常落库、照常可读、`lt:t:` 溯源不受影响——但 dream encode 门在 SQL 下推中排除 `untrusted = 1` 行，抓取/粘贴的外部上下文永不进提炼层。 | §7.8 |
 | 加密签名 | **裁定不实现**——已知边界。威胁模型不支持应用层签名：能篡改库的攻击者同样能窃取/篡改同库存放的应用层签名密钥；真解法属外部密钥域（KMS / 全盘加密），与静态加密同一裁定逻辑（deployment §5）。events 审计 + 版本链仍是篡改**取证**层：任何改写可重构、可回滚。 | 本节（上文裁定） |
@@ -1405,7 +1407,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 指标族（全部进程生命周期 counter/histogram；重启 reset 由抓取端 `rate()` 处理）：
 
 - `lingtai_http_requests_total`（`method`/`route`/`status`）+ `lingtai_http_request_duration_seconds`（`route`）——最外层中间件全量观测（含 401/404）；`route` 标签恒为**路由模板**（`/api/memories/{id}`），具体 id 值不入标签（基数守卫；未匹配/fallback 读 `unmatched`）；
-- `lingtai_dream_llm_tokens_total`（`pass`/`direction`）——逐 pass 的 prompt/completion token 计量，记录点 = `complete_metered` 调用点（全部 dream pass + `cross_check`；`l0` 与 `query_rewrite` 经 `complete_with_usage` 自记）。有四处调用未计量的 `complete`、不在本族内：encode 的解析重试调用、写入面抽取器、置信判定器与模型设置探测；
+- `lingtai_dream_llm_tokens_total`（`pass`/`direction`）——逐 pass 的 prompt/completion token 计量，记录点 = `complete_metered` 调用点（全部 dream pass + `cross_check` + 写入时校验（`pass="check"`）；`l0` 与 `query_rewrite` 经 `complete_with_usage` 自记）。有四处调用未计量的 `complete`、不在本族内：encode 的解析重试调用、写入面抽取器、置信判定器与模型设置探测；
 - `lingtai_dream_pass_duration_seconds`（`pass`）——dream 调度循环的逐 pass 耗时；
 - `lingtai_search_duration_seconds`——混合检索内芯路径；
 - `lingtai_scheduler_ticks_total`（`scheduler`）——共享 tick 循环骨架（`spawn_tick_loop`）计各调度器醒次；
@@ -1421,7 +1423,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 
 - **检索与排序**：over-fetch 截断语义（§6.1——极端同分挤占下界内项仍可能被截）；亚 µs 时间滑窗（§6.3）；reranker 其余形状端点不进管线（tei/cohere 双形态在管）；redact 漏检面（§9.3）；L0 的 owner 过滤与「未经审核」定位（§6.4）。
 - **transcripts 租户隔离**：
-  - **default_user 同名冲突**——配置为具名 owner 同名值时同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖（版本链留痕可回滚）；
+  - **default_user 同名冲突**——配置为具名 owner 同名值时同落 `personal:alice`，profile 反解恒取 default、画像单键后写覆盖（版本链留痕可回滚）；
   - **default 共享采集租户**——MCP 采集面已退役：采集经 REST `POST /api/capture` 到达 serve（serve 侧 ingest 调度器进程内直调同一门面方法），owner 由呈递凭证解析：无鉴权与单 token 部署的采集恒落 `default`（仅特权请求——超管或无鉴权信任态——可代声明 `owner`），其 rewrite 联动跨库全量命中（撞键面 = 无鉴权/单 token 面）。
 - **docs 摄取孤儿清理**（仅 serve 调度面，语义见 [docs/integrations.md](integrations.zh-CN.md) §6.4）：diff 域收口在本轮成功扫描且目录在场的 root 内——root 移出配置、扫描失败、root 目录本身不在场（挂载抖动/网络盘/整体删除不可分辨）均为观测缺失非文件消失，不清（防「关掉 docs 扫描 = 抹全部 transcripts」与整域 tombstone 致全部行 id 翻新、既存 `lt:t:` 指针集体悬空）；升级前旧水位无会话清单容缺跳过（abs → session_id 不可逆，该文件重摄取一次后纳入）；保留两档豁免（被引用/未提炼）不适用——触发是事实源消失而非保留期，派生记忆不动、`lt:t:` 指针消费面回 purged 占位。被 tombstone 的段同步出索引（段向量行 + 段索引文档，走门面 `tombstone_transcript_sessions`）——只标记不摘索引，已删文档的段会继续占段检索两路的名额。
 - **pg_search 形态**：

@@ -55,7 +55,7 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    the `graph_rank` explain key, and `rrf_add_road` therefore do not exist.
    The memory-edge layer was retired on 2026-12-14 (`memory_edges` stays in the schema, unwritten); the entity graph is the only graph surface.
    `graph_hits` deliberately consumes the graph **outside** ranking.
-2. **`/api/stats` dream segment carries exactly six keys** (encode / audit / upgrade / merge / decay / quality — kept as a stable consumer surface; the former accept-m7 five-key lock lives here, extended by the additive `quality` key on 2026-12-08). Since the Occam batch A (2026-12) `decay` and `quality` are retired: both keys stay in the segment and are always `null` (no longer replayed from events).
+2. **`/api/stats` dream segment carries exactly six keys** (encode / audit / upgrade / merge / decay / quality — kept as a stable consumer surface; the former accept-m7 five-key lock lives here, extended by the additive `quality` key on 2026-12-08). Since the Occam batch A (2026-12) `decay` and `quality` are retired: both keys stay in the segment and are always `null` (no longer replayed from events). Since 2026-12-15 (Occam batch F) `audit` joins them — the key stays, always `null`, never replayed.
 3. **Baseline semantics** (former accept-m1): save returns a ULID (last stdout
    line); REST save / MCP `memory_add` land pending first and reach active
    only by (a) human approval, (b) the auto-review policy — explicit

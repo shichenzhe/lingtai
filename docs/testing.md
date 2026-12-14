@@ -659,7 +659,7 @@ Milestone acceptance locks end-to-end behavior; the contract clauses themselves 
 
 Cargo coverage that had backed the archived surface:
 
-- 9 dedicated dream test files (seven passes; the files are the pass suites plus cross_check / redact);
+- 9 dedicated dream test files (six passes; the files are the pass suites plus cross_check / redact / write_check);
 - the five MCP test files (the three wire pieces direct/rest/smoke_stdio + the confidence-judge integration `judge` + the handoff tools' dual-form wire piece `handoffs`);
 - `tests/{handoffs,project_team}.rs`;
 - cli real-serve e2e — auth_tests/doctor/embed/pull/local/list-active series; the cluster-role split adds the two-process cluster case `cluster_roles_two_process_e2e` in `bin_e2e.rs`: api+worker on one PG database — coexistence, api writes landing, second-worker fail-fast, api surviving the worker's death; skips with a skip-warn only when `LINGTAI_TEST_PGSEARCH_DSN` is unset — with it set (always under `test-all.sh`) a down container is a loud red. The session-end hook's pending queue has its own `session_flush_e2e.rs` (real binary: registering wakes a detached drainer, the pending cap, an empty queue starts no drainer, the hook scripts' behavior, a real-hook-script + real-serve end-to-end run, and the `[llm.vision]` image-description wiring of `--drain --config` (a minimal HTTP responder standing in for the vision endpoint and serve); the cases in that file run serially — the first-execution check on a freshly built binary slows process creation down).
