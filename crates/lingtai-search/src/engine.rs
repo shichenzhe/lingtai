@@ -192,8 +192,8 @@ type SearchOutcome = (
 /// QPP 降级保留半边）：confident 时 None（wire 键缺席零漂移）。
 /// reasons：`thin`（返回命中 < 3，Google "no great matches" 先例）/
 /// `rerank_score`（精排跑过且 top 分 < 阈值——RAG 生产成熟形态；精排分
-/// 跨后端可比）。suggestion 固定引导换问法或走 /api/graph（关系类问题
-/// graph_hits +3.2pp 已证）。
+/// 跨后端可比）。suggestion 是稳定 wire 值，引导换问法或走实体图谱
+/// （`/api/graph/entities`，关系类问题 graph_hits +3.2pp 已证）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub struct LowConfidenceHint {
     pub hint: String,

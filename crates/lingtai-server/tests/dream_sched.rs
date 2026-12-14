@@ -182,7 +182,7 @@ async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
     let _ = upsert_transcript(&state.lt).await; // 有待编码内容，但无 chat → 必须安静跳过
 
     let mut cfg = ServeConfig::default();
-    cfg.dream.schedule_secs = 1; // 无 chat：LLM 五级静默跳过，循环存活（规则级照常、不刷屏）
+    cfg.dream.schedule_secs = 1; // 无 chat：LLM 五级静默跳过，循环存活（entity / promote 在 pass 内自跳过、不刷屏）
     let task = spawn_dream_scheduler(state.clone(), &cfg);
 
     tokio::time::sleep(Duration::from_millis(300)).await;

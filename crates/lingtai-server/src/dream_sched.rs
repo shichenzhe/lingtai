@@ -70,13 +70,13 @@ impl DreamChats {
     // pub 面向集成测试装配（同上）。
     /// small 缺省/无效 → `main.clone()`（零漂移：不配时判别 pass 打主
     /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = LLM
-    /// 级关闭，规则级照常）。
+    /// 五级在分派处跳过，entity / promote 在 pass 内自跳过）。
     pub fn build(llm: &crate::LlmCfg) -> Self {
         let main: Option<Arc<ChatClient>> = llm.chat.as_ref().and_then(|c| {
             match ChatClient::new(c) {
                 Ok(client) => Some(Arc::new(client)),
                 Err(e) => {
-                    tracing::warn!(error = %e, "dream LLM 五级关闭：llm.chat 配置无效（单次提示；规则级照常）");
+                    tracing::warn!(error = %e, "dream LLM 五级关闭：llm.chat 配置无效（单次提示；entity / promote 亦在 pass 内自跳过）");
                     None
                 }
             }
@@ -210,7 +210,7 @@ pub fn spawn_dream_scheduler_with_chat_slot(
                 // 下一轮即生效）；各级各走各的降级——LLM 五级静默跳过
                 tracing::warn!(
                     schedule_secs,
-                    "dream LLM 五级跳过：未配置 llm.chat；规则级照常\
+                    "dream LLM 五级跳过：未配置 llm.chat；entity / promote 在 pass 内自跳过\
                      （单次提示；在设置页配置模型接入后下一轮自动生效）"
                 );
             }
