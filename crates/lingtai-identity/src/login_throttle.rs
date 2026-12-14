@@ -36,12 +36,24 @@ impl Default for LoginThrottlePolicy {
     }
 }
 
-/// 一次失败落定时，哪些维度正好被它推到阈值（审计 payload 的
-/// `blocked_by`）。
+/// 哪些维度正好在阈值上：一次失败落定时它推满的维度（审计 payload 的
+/// `blocked_by`），或一次尝试被拒时在拦的维度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Reached {
     pub account: bool,
     pub ip: bool,
+}
+
+/// 这次尝试被拒的详情（等待建议 + 留痕用的两个数）：两个维度都在拦时
+/// `refused` 报账号维度的累计，否则报地址维度的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Denied {
+    /// 距最早一次失败出窗（那一次出窗即恢复）。
+    pub retry_after: Duration,
+    /// 现在在拦的维度。
+    pub blocked_by: Reached,
+    /// 拦着的键在这一轮拦截里累计被拒了多少次（再被放行即从头数）。
+    pub refused: u64,
 }
 
 /// 键表达到这个条数时，下一次占位顺带全扫一遍：清掉出窗的时刻与空键
@@ -94,9 +106,9 @@ pub struct LoginGuard {
 }
 
 impl LoginGuard {
-    /// 这次尝试放不放行；放行即占位。`Err` = 建议等待（两个维度都拦时
-    /// 取较长者）。
-    pub(crate) fn reserve(&self, account: &str, now: Instant) -> Result<Reservation, Duration> {
+    /// 这次尝试放不放行；放行即占位。`Err` = 被拒的详情（两个维度都拦时
+    /// 等待取较长者）。
+    pub(crate) fn reserve(&self, account: &str, now: Instant) -> Result<Reservation, Denied> {
         self.tracker
             .reserve(&self.policy, self.ip.as_ref(), account, now)
             .map(|reached| Reservation {
@@ -172,12 +184,20 @@ struct FailureTracker {
     table: RwLock<Table>,
 }
 
-/// 键表：各键的失败时刻表 + 下一次清扫的触发条数。
+/// 键表：各键的格 + 下一次清扫的触发条数。
 #[derive(Debug, Default)]
 struct Table {
-    cells: HashMap<String, VecDeque<Instant>>,
+    cells: HashMap<String, Cell>,
     /// 上次清扫后在窗键数的两倍（0 = 还没扫过，按 [`CLEANUP_THRESHOLD`]）。
     sweep_at: usize,
+}
+
+/// 一个键上的账：失败时刻表（占位与落定的失败都算）与这一轮拦截里
+/// 累计被拒的次数（键再被放行即清零）。
+#[derive(Debug, Default)]
+struct Cell {
+    times: VecDeque<Instant>,
+    refused: u64,
 }
 
 impl FailureTracker {
@@ -187,27 +207,29 @@ impl FailureTracker {
         }
     }
 
-    /// 判定并占位：任一在用的维度在窗内已到阈值 → 拒（不占位）。
+    /// 判定并占位：任一在用的维度在窗内已到阈值 → 拒（不占位，拦着的
+    /// 键的被拒计数各加一）。
     fn reserve(
         &self,
         policy: &LoginThrottlePolicy,
         ip: Option<&IpAddr>,
         account: &str,
         now: Instant,
-    ) -> Result<Reached, Duration> {
+    ) -> Result<Reached, Denied> {
         let mut table = self.write();
         // 清扫腾不出位置（键都在窗内）时把触发线抬到在窗键数的两倍：
         // 两次清扫之间至少进了同样多的新键，摊还 O(1)——否则键表停在
         // 线上时每次占位都全扫一遍，耗时随在窗键数线性涨，还是在写锁里
         if table.cells.len() >= table.sweep_at.max(CLEANUP_THRESHOLD) {
-            table.cells.retain(|_, times| {
-                drop_expired(times, policy.window, now);
-                !times.is_empty()
+            table.cells.retain(|_, cell| {
+                drop_expired(&mut cell.times, policy.window, now);
+                !cell.times.is_empty()
             });
             table.sweep_at = table.cells.len().saturating_mul(2);
         }
         let cells = &mut table.cells;
         let mut wait = None;
+        let mut blocking = Reached::default();
         if policy.max_per_account > 0 {
             wait = wait_until(
                 cells,
@@ -216,20 +238,33 @@ impl FailureTracker {
                 policy.window,
                 now,
             );
+            blocking.account = wait.is_some();
         }
         if policy.max_per_ip > 0
             && let Some(addr) = ip
         {
-            wait = wait.max(wait_until(
-                cells,
-                &ip_key(addr),
-                policy.max_per_ip,
-                policy.window,
-                now,
-            ));
+            let ip_wait = wait_until(cells, &ip_key(addr), policy.max_per_ip, policy.window, now);
+            blocking.ip = ip_wait.is_some();
+            wait = wait.max(ip_wait);
         }
         if let Some(retry_after) = wait {
-            return Err(retry_after);
+            let mut refused = 0;
+            if blocking.account {
+                refused = bump_refused(cells, &account_key(account));
+            }
+            if blocking.ip
+                && let Some(addr) = ip
+            {
+                let on_ip = bump_refused(cells, &ip_key(addr));
+                if !blocking.account {
+                    refused = on_ip;
+                }
+            }
+            return Err(Denied {
+                retry_after,
+                blocked_by: blocking,
+                refused,
+            });
         }
         let mut reached = Reached::default();
         if policy.max_per_account > 0 {
@@ -323,8 +358,27 @@ fn account_key(account: &str) -> String {
     format!("a:{account}")
 }
 
+/// 限流用的地址键：IPv6 取前 64 位——一个终端通常至少握有整个 /64，逐
+/// 地址计数等于没限；IPv4 映射的 IPv6 先归一为 IPv4。审计记的仍是原地址。
+pub fn limiter_address(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
 fn ip_key(ip: &IpAddr) -> String {
-    format!("i:{ip}")
+    format!("i:{}", limiter_address(*ip))
+}
+
+/// 这个键又被拒了一次；返回这一轮的累计。
+fn bump_refused(cells: &mut HashMap<String, Cell>, key: &str) -> u64 {
+    let cell = cells.get_mut(key).expect("在拦的键窗内必有失败，格一定在");
+    cell.refused = cell.refused.saturating_add(1);
+    cell.refused
 }
 
 /// 丢掉已出窗的时刻。
@@ -340,12 +394,12 @@ fn drop_expired(times: &mut VecDeque<Instant>, window: Duration, now: Instant) {
 /// 这个键在窗内的次数（占位与落定的失败都算）与最早一次的时刻；没有
 /// 在窗的条目时为 `None`（只读，不改动时刻表）。
 fn in_window(
-    cells: &HashMap<String, VecDeque<Instant>>,
+    cells: &HashMap<String, Cell>,
     key: &str,
     window: Duration,
     now: Instant,
 ) -> Option<(usize, Instant)> {
-    let times = cells.get(key)?;
+    let times = &cells.get(key)?.times;
     let mut fresh = times.iter().filter(|t| now.duration_since(**t) < window);
     let oldest = *fresh.next()?;
     Some((fresh.count() + 1, oldest))
@@ -353,7 +407,7 @@ fn in_window(
 
 /// 这个键现在拦不拦：窗内的次数到了阈值就拦，等到最老的一次出窗。
 fn wait_until(
-    cells: &HashMap<String, VecDeque<Instant>>,
+    cells: &HashMap<String, Cell>,
     key: &str,
     limit: usize,
     window: Duration,
@@ -364,7 +418,7 @@ fn wait_until(
 }
 
 fn is_full(
-    cells: &HashMap<String, VecDeque<Instant>>,
+    cells: &HashMap<String, Cell>,
     key: &str,
     limit: usize,
     window: Duration,
@@ -373,28 +427,30 @@ fn is_full(
     in_window(cells, key, window, now).is_some_and(|(count, _)| count >= limit)
 }
 
-/// 记一笔（占位）；返回记完后这个键是否正好到阈值。
+/// 记一笔（占位）；放行说明这个键现在不拦，上一轮的被拒计数作废。
+/// 返回记完后这个键是否正好到阈值。
 fn push(
-    cells: &mut HashMap<String, VecDeque<Instant>>,
+    cells: &mut HashMap<String, Cell>,
     key: String,
     limit: usize,
     window: Duration,
     now: Instant,
 ) -> bool {
-    let times = cells.entry(key).or_default();
-    drop_expired(times, window, now);
-    times.push_back(now);
-    times.len() >= limit
+    let cell = cells.entry(key).or_default();
+    drop_expired(&mut cell.times, window, now);
+    cell.times.push_back(now);
+    cell.refused = 0;
+    cell.times.len() >= limit
 }
 
 /// 摘掉一笔占位；键空了连键一起摘。
-fn remove_one(cells: &mut HashMap<String, VecDeque<Instant>>, key: &str, at: Instant) {
+fn remove_one(cells: &mut HashMap<String, Cell>, key: &str, at: Instant) {
     let now_empty = match cells.get_mut(key) {
-        Some(times) => {
-            if let Some(pos) = times.iter().position(|t| *t == at) {
-                times.remove(pos);
+        Some(cell) => {
+            if let Some(pos) = cell.times.iter().position(|t| *t == at) {
+                cell.times.remove(pos);
             }
-            times.is_empty()
+            cell.times.is_empty()
         }
         None => return,
     };
@@ -409,6 +465,10 @@ mod tests {
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn v6(s: &str) -> IpAddr {
+        s.parse().unwrap()
     }
 
     /// 自定义策略（窗 60 秒）；阈值按用例给。
@@ -436,7 +496,14 @@ mod tests {
 
     /// 这次尝试的等待建议：`None` = 放行（占位随即撤回，不占名额）。
     fn wait_of(g: &LoginGuard, account: &str, now: Instant) -> Option<Duration> {
-        g.reserve(account, now).err()
+        g.reserve(account, now)
+            .err()
+            .map(|denied| denied.retry_after)
+    }
+
+    /// 这次尝试被拒的详情（放行则 panic）。
+    fn denied_of(g: &LoginGuard, account: &str, now: Instant) -> Denied {
+        g.reserve(account, now).expect_err("应被拒")
     }
 
     #[test]
@@ -524,6 +591,60 @@ mod tests {
             wait_of(&guard(&st, Some(v4(10, 0, 0, 2))), "alice", t0 + secs(1)),
             None,
             "别的地址不受牵连"
+        );
+    }
+
+    /// 限流用的地址键：IPv6 归到 /64（一个终端通常至少握有整个 /64，
+    /// 逐地址计数等于没限）；IPv4 映射的 IPv6 归一为 IPv4。
+    #[test]
+    fn limiter_address_keeps_the_first_half_of_an_ipv6_address() {
+        assert_eq!(
+            limiter_address(v6("2001:db8:1:2:3:4:5:6")),
+            v6("2001:db8:1:2::")
+        );
+        assert_eq!(
+            limiter_address(v6("::ffff:198.51.100.7")),
+            v4(198, 51, 100, 7)
+        );
+        let v4 = v4(198, 51, 100, 7);
+        assert_eq!(limiter_address(v4), v4);
+    }
+
+    /// 地址维度按 /64 计：同一段里的地址共用一份配额，别的段不受牵连
+    ///（`2001:db8:1::10` 与 `2001:db8:1::ffff:1` 同段）。
+    #[test]
+    fn the_address_dimension_counts_ipv6_per_prefix() {
+        let (st, t0) = (LoginThrottleState::new(policy(100, 2)), Instant::now());
+        assert_eq!(
+            fail(&guard(&st, Some(v6("2001:db8:1::10"))), "alice", t0),
+            Reached::default(),
+            "段上第一次：还没到阈值"
+        );
+        assert_eq!(
+            fail(&guard(&st, Some(v6("2001:db8:1::ffff:1"))), "bob", t0),
+            Reached {
+                account: false,
+                ip: true
+            },
+            "同段的第二个地址把这一段推到阈值"
+        );
+        assert_eq!(
+            wait_of(
+                &guard(&st, Some(v6("2001:db8:1::abcd"))),
+                "bob",
+                t0 + secs(1)
+            ),
+            Some(secs(59)),
+            "同 /64 内轮换地址绕不过"
+        );
+        assert_eq!(
+            wait_of(
+                &guard(&st, Some(v6("2001:db8:2::10"))),
+                "alice",
+                t0 + secs(1)
+            ),
+            None,
+            "别的 /64 不受牵连"
         );
     }
 
@@ -749,6 +870,70 @@ mod tests {
             None,
             "10.0.0.1 与 10.0.0.10 不是同一个键"
         );
+    }
+
+    /// 被拒的次数按键累计、随每次拒绝报出来：拦着的键从第 1 次被拒起
+    /// 往上数，再被放行过一次就从头数（新的一轮拦截）。
+    #[test]
+    fn refusals_are_counted_until_the_key_is_admitted_again() {
+        let (st, t0) = (LoginThrottleState::new(policy(2, 100)), Instant::now());
+        let g = guard(&st, Some(v4(10, 0, 0, 1)));
+        fail(&g, "alice", t0);
+        fail(&g, "alice", t0);
+        assert_eq!(denied_of(&g, "alice", t0 + secs(1)).refused, 1);
+        assert_eq!(denied_of(&g, "alice", t0 + secs(2)).refused, 2);
+        assert_eq!(denied_of(&g, "alice", t0 + secs(3)).refused, 3);
+        // 被拒不占名额：两次失败出窗后照常放行
+        fail(&g, "alice", t0 + secs(60));
+        fail(&g, "alice", t0 + secs(61));
+        assert_eq!(
+            denied_of(&g, "alice", t0 + secs(62)).refused,
+            1,
+            "放行过之后从 1 数起"
+        );
+    }
+
+    /// 报哪一份计数：两个维度都在拦时报账号维度的（同一个账号被堵的
+    /// 规模），只有地址维度在拦时报地址键的（同一地址上跨账号累计）。
+    #[test]
+    fn the_reported_count_follows_the_blocking_dimension() {
+        let (st, t0) = (LoginThrottleState::new(policy(100, 2)), Instant::now());
+        let g = guard(&st, Some(v4(10, 0, 0, 1)));
+        fail(&g, "alice", t0);
+        fail(&g, "bob", t0);
+        let d = denied_of(&g, "carol", t0 + secs(1));
+        assert_eq!(
+            d.blocked_by,
+            Reached {
+                account: false,
+                ip: true
+            }
+        );
+        assert_eq!(d.refused, 1);
+        assert_eq!(
+            denied_of(&g, "dave", t0 + secs(2)).refused,
+            2,
+            "同一地址上的别的账号也记在这份里"
+        );
+
+        let (st, t0) = (LoginThrottleState::new(policy(2, 2)), Instant::now());
+        let g = guard(&st, Some(v4(10, 0, 0, 1)));
+        fail(&g, "alice", t0);
+        fail(&g, "alice", t0);
+        assert_eq!(
+            denied_of(&g, "bob", t0).refused,
+            1,
+            "bob 的账号没满，是地址在拦"
+        );
+        let d = denied_of(&g, "alice", t0);
+        assert_eq!(
+            d.blocked_by,
+            Reached {
+                account: true,
+                ip: true
+            }
+        );
+        assert_eq!(d.refused, 1, "两个维度都在拦：报账号维度的计数");
     }
 
     /// 判定即占位：阈值 3 的键上同时挂 20 个在途尝试，只有 3 个拿得到
