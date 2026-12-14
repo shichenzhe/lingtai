@@ -1310,14 +1310,14 @@ mod tests {
     fn session_start_hook_emits_skill_catalog_block() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        // PATH 桩：`skills` 回显收到的参数（既当目录文本，也验 scope 透传）；
-        // 其余子命令一律静默成功（零噪音）
+        // PATH 桩：`skills` 回显收到的参数（验 scope 透传）并回一行裸 id
+        // 目录行（当目录文本）；其余子命令一律静默成功（零噪音）
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let stub = bin.join("lingtai");
         fs::write(
             &stub,
-            "#!/bin/sh\nif [ \"$1\" = skills ]; then echo \"stub-skills:$*\"; fi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = skills ]; then echo \"stub-skills:$*\"; echo \"01a：桩技能（裸 id 目录行）\"; fi\nexit 0\n",
         )
         .unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1342,7 +1342,27 @@ mod tests {
             stdout.contains("stub-skills:skills --scope personal:u7 --max-lines 30"),
             "目录文本来自 `lingtai skills` 且 scope 透传：{stdout}"
         );
-        assert!(stdout.contains("skill_read"), "读全文指引须在场：{stdout}");
+        assert!(
+            stdout.contains("01a：桩技能（裸 id 目录行）"),
+            "桩目录行（裸 id 形态）原样进段：{stdout}"
+        );
+        assert!(stdout.contains("memory_get"), "读全文指引须在场：{stdout}");
+        assert!(
+            stdout.contains("最近修改的 30 条"),
+            "截断说明须在场：{stdout}"
+        );
+        assert!(
+            stdout.contains("memory_search"),
+            "找更多指引须在场：{stdout}"
+        );
+        assert!(
+            !stdout.contains("skill_read"),
+            "已退役工具不得再被指引：{stdout}"
+        );
+        assert!(
+            !stdout.contains("skill_list"),
+            "已退役工具不得再被指引：{stdout}"
+        );
     }
 
     /// session-start 第四段（交接单注入）内容锁定：`lingtai handoff inbox`

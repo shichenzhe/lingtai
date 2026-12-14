@@ -23,15 +23,14 @@ if [ -n "$profile" ]; then
   echo "$profile"
   echo "画像过时时可经 memory_add 提出修正（会进 dream 对账）。"
 fi
-# skill 目录注入（会话启动推送——agent 不会自发发现工具）：active
-# procedural 记忆的 skill 投影目录，与 .claude/skills 落盘
-# 同源但库内直读（改即生效）；截 30 行控注入体积，完整目录/全文走 MCP。
+# skill 目录注入（会话启动推送——启动时看不到就不会被选用）：active
+# procedural 记忆单列一类、库内直读（改即生效）；截 30 行控注入体积。
 skill_catalog="$(lingtai skills --scope "personal:${LINGTAI_USER:-default}" --max-lines 30 2>/dev/null || true)"
 if [ -n "$skill_catalog" ]; then
   echo ""
-  echo "【LingTai Skill 目录】以下为可复用技能（active procedural 记忆投影，执行任务前可对照选用）："
+  echo "【LingTai Skill 目录】以下为可复用技能（active procedural 记忆，执行任务前可对照选用）："
   echo "$skill_catalog"
-  echo "读全文调用 MCP 工具 skill_read（name 用上行 lingtai-<id>）；列完整目录用 skill_list。"
+  echo "读全文调用 MCP 工具 memory_get（id 即每行冒号前的标识）；这里最多列最近修改的 30 条，找更多用 memory_search（type=procedural）。"
 fi
 # 到期提醒注入（有才输出——hook 契约零噪音）
 due_list="$(lingtai due --scope "personal:${LINGTAI_USER:-default}" 2>/dev/null || true)"
@@ -39,7 +38,7 @@ if [ -n "$due_list" ]; then
   echo ""
   echo "【LingTai 到期提醒】以下是已触发待处理的事项（过去 24h）："
   echo "$due_list"
-  echo "详情用 memory_get；处理完成后调用 reminder_ack 摘除提醒。"
+  echo "读详情调用 MCP 工具 memory_get（id 即每行冒号前的标识）；处理完成后调用 reminder_ack 摘除提醒。"
 fi
 # 交接单注入（有才输出——零噪音契约同上）：其他用户发给我的活跃交接单目录
 # （待接手 pending 与已接手 accepted 都在，条目带状态）。正文是对端用户写的

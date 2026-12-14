@@ -1,6 +1,6 @@
 //! due 子命令：到期目录面——已触发未 ack 的提醒行
-//! （`lingtai-<id>：<body 首行>（due <trigger_at>）` 行目录——hooks 会话
-//! 注入用；窗口/ack/升序谓词在 serve/core 单点，`list_due` trait 面）。
+//! （`<id>：<body 首行>（due <trigger_at>）` 行目录——hooks 会话注入用；
+//! 窗口/ack/升序谓词在 serve/core 单点，`list_due` trait 面）。
 //! 原文直出、空结果零输出（hook 契约零噪音）；行数上限在
 //! DUE_CATALOG_LIMIT 单点（due 行稀疏），不设 --max-lines。
 

@@ -1271,12 +1271,9 @@ mod m92_skill_catalog_tests {
         ]);
         let lines: Vec<&str> = cat.lines().collect();
         assert_eq!(lines.len(), 2, "每条 skill 一行：{cat:?}");
-        assert!(
-            lines[0].starts_with("lingtai-01a："),
-            "行首是 skill name：{lines:?}"
-        );
+        assert!(lines[0].starts_with("01a："), "行首是裸记忆 id：{lines:?}");
         assert!(lines[0].contains("发布流程"), "title 优先为 description 源");
-        assert!(lines[1].starts_with("lingtai-01b："));
+        assert!(lines[1].starts_with("01b："));
         assert!(lines[1].contains("部署前先备份"), "body 首行兜底");
         assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
     }
@@ -1316,10 +1313,8 @@ mod m96_due_catalog_tests {
         }
     }
 
-    /// ①渲染格式（brief Step 1）：每条一行
-    /// `lingtai-<id>：<body 首行>（due <trigger_at>）`——body 首行（spec
-    /// §六原文，与 skill 目录的 title 优先不同）、多行 body 截首行、
-    /// 行序保持输入序；末行不带换行（index 视图原文契约同款）。
+    /// 渲染格式：每条一行 `<id>：<body 首行>（due <trigger_at>）`——取 body
+    /// 首行、多行截首行、行序保持输入序；末行不带换行（index 视图原文契约同款）。
     #[test]
     fn due_catalog_lines_are_body_head_with_due_stamp() {
         let cat = render_due_catalog(&[
@@ -1333,11 +1328,11 @@ mod m96_due_catalog_tests {
         let lines: Vec<&str> = cat.lines().collect();
         assert_eq!(lines.len(), 2, "每条提醒一行：{cat:?}");
         assert_eq!(
-            lines[0], "lingtai-01a：十二月五号和小王复盘项目（due 2026-12-05T00:00:00.000000000Z）",
-            "行形态 = name：body 首行（due trigger_at）：{lines:?}"
+            lines[0], "01a：十二月五号和小王复盘项目（due 2026-12-05T00:00:00.000000000Z）",
+            "行形态 = id：body 首行（due trigger_at）：{lines:?}"
         );
         assert_eq!(
-            lines[1], "lingtai-01b：归还图书馆的书（due 2026-12-01T00:00:00.000000000Z）",
+            lines[1], "01b：归还图书馆的书（due 2026-12-01T00:00:00.000000000Z）",
             "行序保持输入序"
         );
         assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
