@@ -44,8 +44,8 @@
 | `/api/memories/{id}/ack` | POST | 行 scope 的 admin（status 面同门） | 到期提醒消费确认——`trigger_at`/`fired_at` 归零、行保留；幂等 `200 {acked:n}` |
 | `/api/memories/{id}/versions` | GET | reader | 版本链列表 |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | 回滚到第 N 号快照 |
-| `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 门禁编辑提案——批准前目标不动 |
-| `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer | 门禁弃用提案 |
+| `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 编辑提案——个人库且自动审开启时同调用内应用，否则门禁（批准前目标不动） |
+| `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer | 弃用提案——个人库且自动审开启时同调用内应用，否则门禁 |
 | `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽，留给单次大体量的导入；其余 JSON 端点沿框架缺省 2 MiB。session-end hook 自 2026-12-13 起经适配器路径逐段上送，不再整文件上送） |
 | `/api/index` | GET | reader | scope 索引视图（MEMORY.md 式列表） |
 | `/api/due` | GET | 带 `scope=` 逐段 reader + 行级视图 | 到期目录——已触发未 ack 行（缺省不限时间窗——已触发行 ack 前一直在列），hooks 会话启动注入的数据面 |

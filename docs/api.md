@@ -44,8 +44,8 @@ Conventions that hold across the whole `/api` surface:
 | `/api/memories/{id}/ack` | POST | admin on row scope (status-face gate) | due-reminder consumption ack — clears `trigger_at`/`fired_at`, row kept; idempotent `200 {acked:n}` |
 | `/api/memories/{id}/versions` | GET | reader | version-chain listing |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | roll the row back to snapshot N |
-| `/api/memories/{id}/edit-proposal` | POST | writer on target scope | gated edit proposal — target untouched until approved |
-| `/api/memories/{id}/deprecate-proposal` | POST | writer on target scope | gated deprecation proposal |
+| `/api/memories/{id}/edit-proposal` | POST | writer on target scope | edit proposal — auto-applied in a personal library under auto-review, otherwise gated (target untouched until approved) |
+| `/api/memories/{id}/deprecate-proposal` | POST | writer on target scope | deprecation proposal — auto-applied in a personal library under auto-review, otherwise gated |
 | `/api/capture` | POST | writer+ | archive a session transcript / event under the requester's owner; body limit 64 MiB (raised on this route only, kept for large one-shot imports; other JSON endpoints keep the framework default of 2 MiB. Since 2026-12-13 the session-end hook delivers segment by segment through the adapter path instead of uploading the file whole) |
 | `/api/index` | GET | reader | scope index view (MEMORY.md-style outline) |
 | `/api/due` | GET | reader per `scope=` + row-level view | due catalog — fired-not-yet-acked rows (no time-window limit by default — fired rows stay listed until acked) for the hooks session-start injection |
