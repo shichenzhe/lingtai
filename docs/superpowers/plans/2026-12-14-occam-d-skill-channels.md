@@ -127,10 +127,9 @@ Expected: 上述两个用例 FAIL。
 - [ ] **Step 2: 改渲染**
 
 ```rust
-/// skill 目录行渲染（会话启动 hook 用）：每条 active procedural
-/// 一行 `<id>：<description>`——行首直接给 `memory_get` 能用的记忆 id，
-/// description 与 SKILL.md frontmatter 同源（路由触发对）；空集 → 空串。
-/// 末行不带换行，注入方自行定界。
+/// skill 目录行渲染（会话启动 hook 用）：每条 active procedural 一行
+/// `<id>：<description>`——行首给 `memory_get` 能用的记忆 id，description 与
+/// SKILL.md frontmatter 同源；空集 → 空串，末行不带换行（注入方自行定界）。
 pub fn render_skill_catalog(mems: &[MemoryDto]) -> String {
     mems.iter()
         .map(|m| format!("{}：{}", m.id, skill_description(m)))
