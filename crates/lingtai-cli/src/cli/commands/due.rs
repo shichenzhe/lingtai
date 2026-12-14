@@ -30,3 +30,46 @@ pub fn execute(args: DueArgs) -> Result<()> {
     print!("{}", lingtai_mcp::render_due_catalog(&mems));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{DueArgs, execute};
+
+    /// 缺省不限窗：不带 `--due-window-secs` 时，中继请求里的 `window_secs`
+    /// 是无界取值（未 ack 不出局）；显式窗口原样透传。
+    #[test]
+    fn due_window_defaults_to_unbounded_and_explicit_window_passes_through() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let setup = tokio::runtime::Runtime::new().unwrap();
+        let server = setup.block_on(MockServer::start());
+        setup.block_on(async {
+            for window in [u64::MAX.to_string(), "3600".to_string()] {
+                Mock::given(method("GET"))
+                    .and(path("/api/due"))
+                    .and(query_param("window_secs", window))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = crate::config::settings::Settings::skeleton();
+        settings
+            .set("client", "server_url", server.uri().as_str())
+            .unwrap();
+        let cfg = dir.path().join("config.toml");
+        settings.save_to(&cfg).unwrap();
+        let args = |due_window_secs| DueArgs {
+            scope: None,
+            due_window_secs,
+            max_lines: 200,
+            config: Some(cfg.clone()),
+        };
+
+        execute(args(None)).unwrap();
+        execute(args(Some(3600))).unwrap();
+    }
+}
