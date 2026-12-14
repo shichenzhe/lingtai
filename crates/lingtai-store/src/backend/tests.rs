@@ -153,6 +153,20 @@ fn normalize_entity_name_folds_case_only() {
     assert_eq!(normalize_entity_name(""), "");
 }
 
+/// 段通道查询预分词同一折叠（pg_search `pdb.jieba` 索引侧缺省
+/// LowerCaser 的查询侧对位——`|||` 数组元素按字面 term 匹配，不折即
+/// 对带大写的查询零命中）：token 取小写形；空白 token 照旧剔除。
+#[test]
+fn tokenize_transcript_query_folds_case() {
+    assert_eq!(
+        tokenize_transcript_query("部署 K8s 集群 GitHub"),
+        vec!["部署", "k8s", "集群", "github"]
+    );
+    assert_eq!(tokenize_transcript_query("MACOS"), vec!["macos"]);
+    assert_eq!(tokenize_transcript_query("İstanbul"), vec!["i̇", "stanbul"]);
+    assert!(tokenize_transcript_query("  ").is_empty());
+}
+
 /// ensure_entity_input / ensure_scope_input 域：空白名（含纯空白——
 /// 折叠不动空白）与空白 scope 拒绝；合法（含 CJK/带空白名）放行。
 #[test]

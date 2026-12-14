@@ -17,7 +17,7 @@ use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{Index, IndexWriter, TantivyDocument, Term, doc};
 
-use lingtai_store::backend::jieba_query_tokens;
+use lingtai_store::backend::{jieba_folded_tokens, jieba_query_tokens};
 #[cfg(test)]
 use lingtai_types::model::MemoryType;
 use lingtai_types::model::{Memory, MemoryStatus, TranscriptRecord};
@@ -27,9 +27,9 @@ const WRITER_HEAP_BYTES: usize = 64 * 1024 * 1024;
 
 // ---- jieba 分词接入 tantivy ----
 
-/// jieba 实例的共享形态：`JiebaTokenizer`（索引侧分词）与
-/// [`Indexer::tokenize_query`]（查询预分词）持同一 Arc——同一实例
-/// 同一函数体逻辑，两侧分词一致性由同源同版本分词器保证（spec §12.12-4）。
+/// jieba 分词器（索引侧）：与查询预分词走同一函数体
+/// [`jieba_folded_tokens`]——切分、空白 token 剔除、大小写折叠三步在
+/// 两侧逐 token 一致；token 偏移指原文（snippet 高亮用）。
 #[derive(Default, Clone)]
 pub struct JiebaTokenizer {
     jieba: Arc<Jieba>,
@@ -39,23 +39,17 @@ impl Tokenizer for JiebaTokenizer {
     type TokenStream<'a> = JiebaTokenStream;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> JiebaTokenStream {
-        let mut tokens = Vec::new();
-        let mut pos = 0usize;
-        let mut off = 0usize;
-        for seg in self.jieba.cut(text, true) {
-            let len = seg.len();
-            if !seg.trim().is_empty() {
-                tokens.push(Token {
-                    offset_from: off,
-                    offset_to: off + len,
-                    position: pos,
-                    text: seg.to_string(),
-                    position_length: 1,
-                });
-                pos += 1;
-            }
-            off += len;
-        }
+        let tokens = jieba_folded_tokens(&self.jieba, text)
+            .into_iter()
+            .enumerate()
+            .map(|(position, t)| Token {
+                offset_from: t.offset_from,
+                offset_to: t.offset_to,
+                position,
+                text: t.text,
+                position_length: 1,
+            })
+            .collect();
         JiebaTokenStream { tokens, i: 0 }
     }
 }
@@ -391,14 +385,12 @@ impl Indexer {
         }
     }
 
-    /// 查询预分词 helper（spec §12.12-4，暴露给门面消费）：
-    /// `jieba.cut(text, true)` + 空白 token
-    /// 过滤——与索引侧 `JiebaTokenStream` 同一实例（共享 Arc）同一函数
-    /// 体逻辑。pg_search 通道的 `|||` 查询数组由此构造：与 tantivy 通道
-    /// 同源同版本分词器，且预分词数组形式天然规避 pg_search jieba 把
-    /// 空格本身作为 token 的污染陷阱（查询串直传 `|||` 会使含空格 body
-    /// 全命中）。空串/纯空白 → 空 token 数组（调用方短路为 0 命中——
-    /// 与 tantivy 空查询语义对齐）。
+    /// 查询预分词 helper（暴露给门面消费）：与索引侧 `JiebaTokenStream`
+    /// 同一实例（共享 Arc）同一函数体 [`jieba_folded_tokens`]。pg_search
+    /// 通道的 `|||` 查询数组由此构造：预分词数组形式天然规避 pg_search
+    /// jieba 把空格本身作为 token 的污染陷阱（查询串直传 `|||` 会使含
+    /// 空格 body 全命中）。空串/纯空白 → 空 token 数组（调用方短路为
+    /// 0 命中——与 tantivy 空查询语义对齐）。
     ///
     /// 本层**不做** token 清洗——pg_search 通道的
     /// `|||` 数组元素经容器实证（15433）按**字面 term** 匹配（`连*`/
@@ -711,6 +703,82 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "01");
         assert!(!hits[0].snippet.is_empty());
+    }
+
+    /// 大小写不敏感检索：任一大小写形态都命中同一条；snippet 高亮落在
+    /// 原文区间（原文大小写不动）；折叠只并大小写变体，不放宽词项
+    /// （别的词仍不命中）。
+    #[test]
+    fn search_is_case_insensitive_and_highlights_original_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        let mut doc = m(
+            "01",
+            "在 macOS 上用 GitHub Actions 构建 K8s 镜像",
+            MemoryType::Semantic,
+            MemoryStatus::Active,
+        );
+        doc.title = Some("macOS 部署手册".into());
+        let other = m(
+            "02",
+            "前端样式主题配置指南",
+            MemoryType::Semantic,
+            MemoryStatus::Active,
+        );
+        ix.rebuild(&[doc, other]).unwrap();
+        for q in ["macOS", "Macos", "MACOS", "macos", "K8S", "k8s"] {
+            let hits = ix.search(q, &MemFilter::default(), 10).unwrap();
+            assert_eq!(ids(&hits), vec!["01"], "查询 {q:?}");
+        }
+        // 跨 title / body 两字段的两种大小写并存（查询小写也命中 title 里的大写形）
+        let hits = ix.search("macos 部署", &MemFilter::default(), 10).unwrap();
+        assert_eq!(ids(&hits), vec!["01"]);
+        let hits = ix
+            .search("github actions", &MemFilter::default(), 10)
+            .unwrap();
+        assert_eq!(ids(&hits), vec!["01"]);
+        assert!(
+            hits[0].snippet.contains("<b>GitHub</b> <b>Actions</b>"),
+            "高亮保留原文大小写：{}",
+            hits[0].snippet
+        );
+        assert!(
+            ix.search("GitLab", &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
+            "折叠不放宽词项匹配"
+        );
+    }
+
+    fn ids(hits: &[SearchHit]) -> Vec<&str> {
+        hits.iter().map(|h| h.id.as_str()).collect()
+    }
+
+    /// 段索引同一折叠：段通道 tantivy 侧任一大小写形态都命中。
+    #[test]
+    fn transcript_search_is_case_insensitive() {
+        let seg = TranscriptRecord {
+            id: "id-a".into(),
+            at: "2026-01-01T00:00:00Z".into(),
+            owner: "o".into(),
+            machine: "m".into(),
+            project: "p".into(),
+            session_id: "s-w001".into(),
+            agent: "a".into(),
+            content: "部署 K8s 集群时用 GitHub Actions 构建".into(),
+            purged_at: None,
+            untrusted: false,
+        };
+        let ix = TranscriptIndexer::create_in_ram().unwrap();
+        ix.rebuild(&[seg]).unwrap();
+        for q in ["K8s", "k8s", "K8S", "GitHub Actions", "github actions"] {
+            let hits = ix.search(q, "o", 5).unwrap();
+            assert_eq!(
+                hits.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
+                vec!["id-a"],
+                "查询 {q:?}"
+            );
+        }
     }
 
     #[test]
@@ -1081,6 +1149,38 @@ mod tests {
         }
         // 切非空（纯标点经 HMM 可能保留标点 token，但空白串恒空——只锚定后者）
         assert!(!ix.tokenize_query("记忆").is_empty());
+    }
+
+    /// 大小写折叠：索引侧分词与查询预分词两侧都折成小写，且与
+    /// pg_search `pdb.jieba` 缺省的 LowerCaser 逐 token 一致（样本取自
+    /// 容器 `paradedb.tokenize` 实测）。两侧只折一侧即失配——只折查询
+    /// 侧 tantivy 零命中，只折索引侧 PG 零命中。偏移仍指原文（高亮用）。
+    #[test]
+    fn jieba_tokens_fold_case_on_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        for (q, want) in [
+            (
+                "macOS GitHub K8s École 中文 mixedCase",
+                vec!["macos", "github", "k8s", "é", "cole", "中文", "mixedcase"],
+            ),
+            ("ΟΛΟΣ", vec!["ο", "λ", "ο", "σ"]),
+            ("İstanbul STRASSE ẞ", vec!["i̇", "stanbul", "strasse", "ß"]),
+        ] {
+            let mut stream = JiebaTokenizer::default().token_stream(q);
+            let mut indexed = Vec::new();
+            while stream.advance() {
+                let t = stream.token();
+                assert_eq!(
+                    t.text,
+                    q[t.offset_from..t.offset_to].to_lowercase(),
+                    "索引侧：token 是原文区间的小写形：{q:?}"
+                );
+                indexed.push(t.text.to_string());
+            }
+            assert_eq!(indexed, want, "索引侧分词折叠：{q:?}");
+            assert_eq!(ix.tokenize_query(q), want, "查询预分词折叠：{q:?}");
+        }
     }
 
     // ---- DSL 炸样本的安全检索口 search_lenient ----
