@@ -592,8 +592,8 @@ fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<()
 }
 
 // ---- skills 供给面——SEP-2640 skills/list + skills/get + resources 读
-// 承载 SKILL.md。原生 skills 通道（`[mcp] skills_supply` 开关），渲染单源
-// [`render_skill_md`]。 ----
+// 承载 SKILL.md。原生 skills 通道（缺省关，`[mcp] skills_supply` 开），渲染
+// 单源 [`render_skill_md`]。 ----
 
 /// skills 供给面客户端上限（Claude Code 每 server 100 skills）。
 const SKILL_SUPPLY_MAX: usize = 100;
@@ -712,9 +712,7 @@ impl MemServer {
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
-    /// skills 供给开关——`true` 广告 skills/resources capability 并
-    /// 供给 skills 面；`false` 关闭：不广告，四个供给方法答 method_not_found
-    /// （企业自审场景）。缺省 `true`（全量投影）。
+    /// 原生 skills 通道开关（缺省关；`[mcp] skills_supply` 开）。
     pub skills_supply: bool,
 }
 
@@ -726,7 +724,7 @@ impl MemServer {
         Self {
             backend,
             default_scope: default_scope.into(),
-            skills_supply: true,
+            skills_supply: false,
         }
     }
 

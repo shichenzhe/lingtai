@@ -494,21 +494,20 @@ fn effective_auth_token_rejects_unsafe_charset_at_startup() {
 
 // ---- M5-T1：[search] 检索加权配置 ----
 
-/// （M95，spec §3.3）`[mcp]` 节解析：段缺失 = 缺省 `skills_supply: true`
-/// （零漂移——既有部署无此节照常供给）；显式 `false` 生效（企业自审
-/// 场景关 capabilities 广告）。
+/// `[mcp]` 节解析：段缺失 = 缺省 `skills_supply: false`（原生 skills
+/// 通道显式开启）；显式 `true` 生效。
 #[test]
-fn config_mcp_skills_supply_defaults_true_and_overridable() {
-    assert!(ServeConfig::default().mcp.skills_supply, "缺省 true");
+fn config_mcp_skills_supply_defaults_false_and_overridable() {
+    assert!(!ServeConfig::default().mcp.skills_supply, "缺省 false");
     // 段缺失 → 缺省（serde(default)，与既有段语义一致）
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
-    assert!(cfg.mcp.skills_supply, "段缺失 → 缺省 true（零漂移）");
-    // 显式 false 生效
-    let cfg = parse_cfg("[mcp]\nskills_supply = false\n");
-    assert!(!cfg.mcp.skills_supply, "显式 false 生效（企业自审）");
-    // 显式 true 同缺省
+    assert!(!cfg.mcp.skills_supply, "段缺失 → 缺省 false");
+    // 显式 true 生效
     let cfg = parse_cfg("[mcp]\nskills_supply = true\n");
-    assert!(cfg.mcp.skills_supply);
+    assert!(cfg.mcp.skills_supply, "显式 true 生效");
+    // 显式 false 同缺省
+    let cfg = parse_cfg("[mcp]\nskills_supply = false\n");
+    assert!(!cfg.mcp.skills_supply);
 }
 
 /// 缺省 = 校准落定 0.1/0/τ30（M12，spec §12.8-1 矩阵 + 冻结验收的

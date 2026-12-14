@@ -716,7 +716,10 @@ async fn skills_list_and_read_resource_over_stdio_gateway() -> anyhow::Result<()
         auth_token: None,
         timeout: None,
     });
-    let gateway = MemServer::new(backend, "personal:hjx");
+    let gateway = MemServer {
+        skills_supply: true,
+        ..MemServer::new(backend, "personal:hjx")
+    };
 
     let (server_transport, client_transport) = tokio::io::duplex(4096);
     let server_handle = tokio::spawn(async move {

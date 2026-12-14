@@ -7,6 +7,9 @@ use crate::source_view::{SOURCE_MAX_CHARS, truncate_content};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::direct::DirectBackend;
+    use lingtai_memory::Lingtai;
+    use std::sync::Arc;
 
     fn srcs(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
@@ -213,6 +216,18 @@ mod tests {
         assert_eq!(dto.occurred_at, "", "旧版 wire（无该键）回空串");
         let v = serde_json::to_value(&dto).unwrap();
         assert_eq!(v["occurred_at"], "", "序列化恒带键");
+    }
+
+    /// 构造函数的供给开关缺省关：原生 skills 通道要显式开启。
+    #[test]
+    fn mem_server_new_defaults_skills_supply_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::with_defaults(lt)),
+            "personal:default",
+        );
+        assert!(!srv.skills_supply);
     }
 }
 

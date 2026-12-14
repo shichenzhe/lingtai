@@ -78,7 +78,7 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
             let server = MemServer {
                 backend,
                 default_scope,
-                skills_supply: true,
+                skills_supply: false,
             };
             let (stdin, stdout) = rmcp::transport::io::stdio();
             let running = server.serve((stdin, stdout)).await?;
@@ -139,7 +139,7 @@ fn mcp_router(backend: Arc<RestBackend>, default_scope: String) -> Router {
             Ok(MemServer {
                 backend,
                 default_scope: default_scope.clone(),
-                skills_supply: true,
+                skills_supply: false,
             })
         },
         // rmcp 3.12 起每个 SSE 流首部发空载荷 priming

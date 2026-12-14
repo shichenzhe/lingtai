@@ -435,11 +435,13 @@ interval_secs = 3600        # 清理循环间隔（秒；钳 ≥60——清理�
                             # 频次过高无收益）
 
 [mcp]
-skills_supply = true        # skills 供给开关：active procedural 记忆投影为
-                            # skills/resources 面供客户端发现加载；false =
-                            # 关闭 skills/resources capability 广告，四个供给
-                            # 方法直接请求也答 method_not_found（企业自审场景
-                            # 的来源管控——客户端只见工具面）
+skills_supply = false       # 原生 MCP skills 通道
+                            # （io.modelcontextprotocol/skills）：缺省关。想让
+                            # Claude Code / OpenCode 把 active procedural 记忆
+                            # 当原生技能装载时设 true（true = 广告
+                            # skills/resources 能力位并供给 skills/list、
+                            # skills/get、resources/list、resources/read；
+                            # false = 四方法答 method_not_found）
 
 [prospective]
 scan_secs = 60              # 到期触发扫描间隔（秒；钳 ≥30）：trigger_at 到期

@@ -283,20 +283,12 @@ impl Default for WebhookCfg {
 }
 
 /// MCP 面配置（`[mcp]`，spec §3.3；整段可缺省 = 缺省值）。
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpCfg {
-    /// skills 供给开关：false 关闭 capabilities 广告、四个供给方法答
-    /// method_not_found（企业自审场景）。
+    /// 原生 skills 通道开关（缺省关）：true 广告 skills / resources
+    /// 能力位并供给四个方法；false 不广告、四方法答 method_not_found。
     pub skills_supply: bool,
-}
-
-impl Default for McpCfg {
-    fn default() -> Self {
-        Self {
-            skills_supply: true,
-        }
-    }
 }
 
 /// `[auth]` 段（窄结构）：仅允许 `ldap`（含
