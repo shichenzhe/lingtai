@@ -42,7 +42,7 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
             tracing::info!(model = %c.model, base_url = %c.base_url, "llm.chat ready");
         }
         None => {
-            tracing::warn!("dream LLM 五级将跳过：未配置 llm.chat")
+            tracing::warn!("dream LLM 四级将跳过：未配置 llm.chat")
         }
     }
     match &cfg.llm.embedding {
@@ -316,7 +316,7 @@ pub(crate) fn build_rate_limiter(
 
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// ）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
-/// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过，循环照常
+/// dream 调度器（未配置 llm.chat 时 LLM 四级单次 warn 后跳过，循环照常
 /// 运行——entity / promote 在 pass 内自跳过，热加载需要循环在场）。
 /// 优雅退出：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
 /// （`SHUTDOWN_DRAIN_SECS` 超时后放弃等待强退——runtime 收尾切断连接）；

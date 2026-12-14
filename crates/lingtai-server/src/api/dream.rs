@@ -237,8 +237,8 @@ async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value>
 }
 
 /// GET /api/stats：只读统计——memories 总数与 by_type/by_status 分布、
-/// transcripts / vectors 计数、dream 五级最新报告（events 回放，该级从未
-/// 落事件 → null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
+/// transcripts / vectors 计数、dream 六键（现役 pass 的最新报告 events 回放，
+/// 该级从未落事件 → null；退役键恒 null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
 /// 跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
 /// reader 可见，README 治理节注明；中间件 401 已拒未认证）。
 pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {

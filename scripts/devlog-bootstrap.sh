@@ -2,7 +2,7 @@
 # LingTai M35 devpipeline Task 2：devlog 自举落库 + dream 全链跑真。
 # 输入 = Claude Code 会话 jsonl 目录（多 Agent 采集改造：`lingtai session
 # ingest claude-code --path` 落库——切段/脱敏/时间保真 at 由 lingtai-ingest 公共层
-# 施加；原 convert_devlog example 已退役），等 dream 五级消化收敛，产出库
+# 施加；原 convert_devlog example 已退役），等 dream 四级消化收敛，产出库
 # 快照目录（默认 /tmp/lingtai-devlog-pre）。
 #
 # 用法：

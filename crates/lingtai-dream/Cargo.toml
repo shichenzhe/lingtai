@@ -6,7 +6,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-# 七 pass 传参 `lt: Arc<Lingtai>`——门面本体迁
+# 六 pass 传参 `lt: Arc<Lingtai>`——门面本体迁
 # lingtai-memory::facade
 lingtai-memory.workspace = true
 # 批 13b T6：shim 清退切 canonical——backend/tpointer_store 面

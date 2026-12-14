@@ -236,7 +236,7 @@ async fn settings_llm_hot_reload_updates_running_slots() {
     );
 }
 
-/// 零配置启动（无 chat、无嵌入器）→ dream 循环存活、LLM 五级静默跳过；
+/// 零配置启动（无 chat、无嵌入器）→ dream 循环存活、LLM 四级静默跳过；
 /// 设置页保存 chat 后槽位原地重建，下一轮即开始编码——不需要重启。
 #[tokio::test]
 async fn settings_llm_hot_reload_revives_dream_started_without_chat() {
@@ -289,7 +289,7 @@ async fn settings_llm_hot_reload_revives_dream_started_without_chat() {
             .await
             .unwrap()
             .is_none(),
-        "无 chat 时 LLM 五级必须静默跳过"
+        "无 chat 时 LLM 四级必须静默跳过"
     );
 
     // 设置页保存 chat → 下一轮开始编码（假 chat 回空数组：0 条记忆但水位推进）

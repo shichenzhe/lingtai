@@ -493,7 +493,7 @@ CREATE TABLE IF NOT EXISTS webhooks (
 /// v22 迁移的 conflicts 建表步（与 PG
 /// `MIGRATE_V22` 建表语句语义等价）：矛盾裁决队列底座——`kind` 两源
 /// 枚举（on_write_suspect = cross_check 新条嫌疑 / audit_unverifiable =
-/// audit pass 不可验证）；`status` 三态（open → resolved/dismissed，
+/// 抽查 pass 的不可验证；该 pass 已退役，此类不再产生）；`status` 三态（open → resolved/dismissed，
 /// 单次裁决终态）；`left_id`/`right_id` 记矛盾对（on_write：左旧右新；
 /// unverifiable：左 = 记忆 id，右 NULL）；`evidence` 存脱敏后的 LLM
 /// 裁决理由摘要（redact 通道）；裁决人/时刻/结论留审计面。CHECK 枚举
