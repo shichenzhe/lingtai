@@ -979,7 +979,7 @@ async fn rest_and_direct_faces_agree() {
 - [ ] **Step 3: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-mcp --lib proposal_auto_review` 与 `cargo test -p lingtai-server --test proposals rest_`
-Expected: mcp 侧 `default_scores_of_both_crates_agree` 可过，其余因提案恒 pending 而红；server 侧编译失败（`DirectBackend::new` 之后的 `reviewed_app` 能编译，但自动应用断言红——实际先看到的是断言红，不是编译错）。
+Expected: 全部能编译。mcp 侧 `default_scores_of_both_crates_agree` 绿，其余 4 条因提案恒 pending 而红；server 侧 `rest_judge_failure_and_team_scope_stay_pending` 绿，其余 3 条因自动应用断言而红。
 
 - [ ] **Step 4: `crates/lingtai-mcp/src/judge.rs`**——在 `impl ConfidenceJudge for LlmConfidenceJudge` 块之后追加：
 
