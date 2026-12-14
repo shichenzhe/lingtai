@@ -304,3 +304,32 @@ async fn llm_judge_parses_score_and_fails_closed_on_garbage() {
     let m = b.add(add_req(None)).await.unwrap();
     assert_eq!(m.status, MemoryStatus::Pending.as_str());
 }
+
+/// 判定调用的输出上限要给思维链留余量：推理 token 计入 `max_tokens`，
+/// 上限太小时正文被截断、判定按失败处理。锁请求体上的下限。
+#[tokio::test]
+async fn llm_judge_request_leaves_room_for_reasoning_tokens() {
+    let server = chat_returning("{\"confidence\": 0.9}").await;
+    let chat_cfg = lingtai_llm::ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let judge = LlmConfidenceJudge::new(lingtai_llm::ChatClient::new(&chat_cfg).unwrap());
+    judge
+        .judge(&JudgeInput {
+            type_: "semantic",
+            title: None,
+            body: "网关超时缺省是 30 秒",
+        })
+        .await
+        .unwrap();
+    let received = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    let max_tokens = body["max_tokens"].as_u64().expect("请求体带 max_tokens");
+    assert!(
+        max_tokens >= 2048,
+        "判定输出上限须容纳思维链的推理 token，实际 {max_tokens}"
+    );
+}

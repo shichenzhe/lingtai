@@ -31,8 +31,9 @@ pub trait ConfidenceJudge: Send + Sync {
 /// 前段足以下判，避免长文本的整段 token 开销。
 const JUDGE_INPUT_MAX_CHARS: usize = 4000;
 
-/// 判定调用输出 token 上限（单个小 JSON 对象）。
-const JUDGE_MAX_TOKENS: u32 = 256;
+/// 判定调用输出 token 上限：正文只有一个小 JSON 对象，余量留给思维链
+/// 模型的推理 token——它计入输出上限，挤占后正文被截断、判定失败。
+const JUDGE_MAX_TOKENS: u32 = 4096;
 
 /// 模型判定器：持独立 ChatClient 实例（超时收紧由构造方负责——
 /// AddExtractor 先例）。
