@@ -20,7 +20,7 @@ api_key = "sk-local-vllm"                     # vLLM --api-key 启用时填；�
                                                # 不配此键正文会留在 reasoning_content
 
 # 小模型——判别/抽取面：audit 矛盾审计 / entity 三元组抽取+判同 /
-# link 边精化 / merge / promote（含 encode 内挂 cross_check）。高频短
+# merge / promote（含 encode 内挂 cross_check）。高频短
 # 输出，7B 级够用。可指向不同端点（ollama / 另一 vLLM 实例）。
 # 整段缺省 = 全走主模型（零漂移）。
 [llm.chat_small]
@@ -52,7 +52,7 @@ dims = 1024                                    # 必须与实际输出一致，�
 # ════════ dream 离线提炼 ════════
 
 [dream]
-schedule_secs = 3600                           # 每小时一轮八 pass
+schedule_secs = 3600                           # 每小时一轮七 pass
 default_user = "default"                       # 缺省即 "default"，不写也行；
                                                 # 写了须与 CLI 侧同值
 audit_on_write = true                          # 写入时矛盾对账（走小模型）
@@ -95,7 +95,7 @@ model = "qwen2.5-vl-7b-instruct"
 
 ## 3. 三条实践提醒
 
-1. **端点分离是 `[llm.chat_small]` 独立段的意义**——主模型走网关/大显存机器，小模型塞本地 ollama；判别六 pass 调用量通常是主模型的 3-5 倍，这一段省的钱最多。
+1. **端点分离是 `[llm.chat_small]` 独立段的意义**——主模型走网关/大显存机器，小模型塞本地 ollama；判别五 pass 调用量通常是主模型的 3-5 倍，这一段省的钱最多。
 2. **`entity_graph.enabled` 别漏**——显式成本闸门（逐记忆 LLM 抽取），缺省 false；配了小模型后开启的边际成本才合理。
 3. **bge-m3 别动**——两轮终局选型（8B 满血也只持平），换嵌入模型等于重建全库向量。
 

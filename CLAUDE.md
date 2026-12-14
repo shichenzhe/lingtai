@@ -51,9 +51,9 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 | `lingtai-llm` | OpenAI 兼容 LLM 客户端：chat/embed/rerank 三端口 + 共享 http 构造器；手写 reqwest 不引 SDK，缺省 60s 总超时。 |
 | `lingtai-memory` | 记忆域核心：事件常量单点 + MemoryService/LedgerService + 跨域 hooks 端口 + `Lingtai` 组合门面（装配与 pub 方法族转发）。 |
 | `lingtai-search` | 检索域：SearchEngine BM25/向量双路融合 + 条件 rerank + transcripts 段通道 + tantivy/jieba 索引与余弦/RRF/时间加权纯函数。 |
-| `lingtai-graph` | 图谱域：GraphBackend 三实现（关系 CTE / AGE / Neo4j 镜像）+ GraphService + graph_hits 管线。 |
+| `lingtai-graph` | 图谱域（实体面）：GraphService + graph_hits 管线（记忆边图谱的查询后端已退役）。 |
 | `lingtai-identity` | 身份域：AuthStep 有序链 + login_core 六步管道（三面共用）+ 内置 OAuth AS + JWT/LDAP 原语（手写不引 SDK）。 |
-| `lingtai-dream` | L2 离线提炼八 pass（encode→entity→promote 等；PASS_ORDER 执行序单点），transcripts 沉淀为记忆并挂矛盾审计。 |
+| `lingtai-dream` | L2 离线提炼七 pass（encode→entity→promote 等；PASS_ORDER 执行序单点），transcripts 沉淀为记忆并挂矛盾审计。 |
 | `lingtai-mcp` | MCP 工具十二件套（memory_*/source_*/skill_*/reminder_*/handoff_* 前缀）；direct（进程内直调门面）与 rest（网关转发）双形态同 schema。 |
 | `lingtai-server` | axum 组合根：REST `/api` + MCP `/mcp` + Web UI + 五形态鉴权装配 + dream/备份/ingest 调度 + 治理审计。 |
 | `lingtai-cli` | 唯一二进制 `lingtai`：名词-动词树 16 顶层子命令（serve/local/memory/session/eval 等）。 |
@@ -64,7 +64,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 ### 关键结构决策
 
 - **serve 是唯一写入点**；`lingtai local` 是每台机器的 MCP 网关——单进程双监听（stdio + 本地挂载的 streamable-http 端点 127.0.0.1:8421），两面都经 REST `/api/*` 调 serve。REST save / MCP memory_add 先落 pending：有鉴权且未配阈值时留人审；无鉴权部署未配 `[governance] auto_approve_min_confidence` 时缺省注入自动审 min=0.5（置信度达标的非 procedural 写入同调用内自动批 active）；dream 四管道自动批准直 active（安全网 = 版本链可回滚 + events 审计）。
-- **双后端等价铁则**：同一套行为语义在 SQLite 与 PG 上逐测试等价。PG 形态 BM25 缺省走 pg_search（内置），tantivy 是逃生舱；图谱面与存储面正交（sqlite + Neo4j 合法，sqlite + age 拒绝）。
+- **双后端等价铁则**：同一套行为语义在 SQLite 与 PG 上逐测试等价。PG 形态 BM25 缺省走 pg_search（内置），tantivy 是逃生舱。
 - **PG 单写者守卫**：session advisory lock 启动强制 + 守卫连接周期探活，失联/失锁 fail-closed 退出。
 - **transcripts 按 `(owner, machine, session_id)` upsert**，Rewrite 触发旧 source 记忆软失效联动（置 conflict 不删除）；owner 由 token 解析，租户不可客户端声明。
 - **指针族**：`lt:t:`（transcript T0 原文）、`lt:e:`（encode 簇）、`lt:promote:`/`lt:generalize:`（晋升/泛化）、`lt:edit:`/`lt:deprecate:`（提案→目标原件），消费面 = REST `GET /api/transcripts/:id`（双语义）+ MCP `source_view`。
@@ -77,7 +77,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/八 pass/安全/已知边界）/ api.md（80 路由条目 + MCP 十二件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/七 pass/安全/已知边界）/ api.md（79 路由条目 + MCP 十二件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
 2. **README.md**：入口（定位 / 特性速览 / Quickstart 三步 / 文档地图——CLI 速查与配置示例已移 docs/api.md、docs/configuration.md）
 3. `docs/archive/`（已收口的 specs 与实施 plans，2026-12-12 归档）、`docs/specs/`（仍在修订的在飞账本）与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 

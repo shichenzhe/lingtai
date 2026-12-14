@@ -12,7 +12,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 - A first-time reader building a mental model: read §1–§3 in order, then jump to the question you care about — §4 identity and access, §5 write paths, §6 retrieval, §7 dream distillation, §8 governance.
 - A contributor changing behavior: treat §2 (overall shape), §3 (data model), and §5 (write surfaces) as the load-bearing map, and check §10 before assuming something is missing rather than deliberately bounded.
-- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (80 REST route entries / 12 MCP tools / 16 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
+- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (79 REST route entries / 12 MCP tools / 16 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
 
 ---
 
@@ -33,12 +33,12 @@ The architecture rests on four principles (established at kickoff, derived from 
 |---|---|
 | Crates | 12 (`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`) + 1 integration directory |
 | Core tables | 19 (migrations v1..v28, PG chain v1..v29 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
-| REST | 80 route entries (100 method handlers) |
-| Web UI | the `/app` static workbench (22 pages; JS modules over REST, no build chain) |
+| REST | 79 route entries (99 method handlers) |
+| Web UI | the `/app` static workbench (21 pages; JS modules over REST, no build chain) |
 | MCP | 12 tools (wire frozen) + skills supply face (SEP-2640) |
 | CLI | 16 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
-| Dream pipeline | eight passes (8 pass functions; the cross_check hook is built into encode, not a pass slot) |
-| Graph engine | 3 implementations (Relational / AGE / Neo4j) |
+| Dream pipeline | seven passes (7 pass functions; the cross_check hook is built into encode, not a pass slot) |
+| Graph engine | `entities` / `entity_relations` tables, adjacency walk, `graph_hits` pipeline (the memory-edge graph is retired) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
 
 ## 2. Overall Shape
@@ -49,7 +49,7 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 
 - **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store`: the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. The two backends' query faces converge on single-sourced construction: the `list_memories` WHERE clause is built once by the dialect IR (`query_ir.rs` — a `Dialect` trait carrying every WHERE difference between the backends across its eleven methods: placeholder form, text/int/timestamptz cast resolution, boolean literals, empty-stack anchor, TTL-now and time-bound binding forms, the tags multi-value traversal forms (`tags_source` / `tags_elem`); row mapping/execution/paging stay per backend), the four-channel visibility predicate is a database view (`v_scope_visible`, created and self-healed on both engines, equivalence-locked against the frozen inline template — §4.7), the purge cascade's table order is one shared list (`purge_ir.rs`), and the SQLite migration ladder is folded to the same two-phase shape as PG (§3.2). The same IR also builds the audit-browse WHERE (`build_events_where`: kind IN → actor equality → an `at` range — a half-open `[since, until)`, unlike the memories' closed interval on the business event time `occurred_at` (rows without one fall back to `created_at`; §3.4)). The shared `lingtai-types` kernel is driver-free (CoreError carries `Db(String)`; driver errors convert to text at the store edge). Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
 - **L1 — the service (`lingtai-server`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the static Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / transcripts-retention / events-retention / webhook delivery / prospective due scan / monitor telemetry / embed backfill). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
-- **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer through 11 implemented adapters (10 Agent formats + the docs channel) plus 2 registered stubs. Dream outputs are auto-approved with a rollback-able safety net.
+- **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, extract entities, promote to shared scopes. Ingest adapters feed the raw layer through 11 implemented adapters (10 Agent formats + the docs channel) plus 2 registered stubs. Dream outputs are auto-approved with a rollback-able safety net.
 - **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP twelve-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). Beyond the tool surface, the MCP **skills supply face** — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
 - **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/app/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge — plus the tiered events-retention scheduler (whitelist-only pruning of the event kinds listed in `[events_retention]` — the default whitelist holds only the retired `memory.exposed` at 30 days, to drain its stock — self-audited as `events.pruned`; unlisted kinds including every future event constant stay forever — the audit-ledger safety edge; the GDPR anonymization UPDATE in §8.3 remains the sole other mutation face).
 
@@ -174,25 +174,16 @@ lingtai/
 │   │   │                #   recency pure functions
 │   │   └── timeannot.rs #   TranscriptRender + deterministic time-notation
 │   │                    #   primitives (no LLM, no IO)
-│   ├── lingtai-graph    # graph domain (depends on types+store, the Lingtai
-│   │                    #   facade keeps one-line delegations; dev-deps =
-│   │                    #   tempfile / serde_json / lingtai-store test-util) —
-│   │   ├── lib.rs       #   GraphBackend, its own trait (not a StoreBackend
-│   │   │                #   extension), three implementations:
-│   │   │                #   RelationalGraph (recursive-CTE semantics reused
-│   │   │                #   via edges_for) / AgeGraph (openCypher mirror,
-│   │   │                #   same-transaction sync hook) / Neo4jGraph (bolt
-│   │   │                #   native parameter binding + EdgeMirrorHook
-│   │   │                #   eventually-consistent mirror)
-│   │   ├── service.rs   #   GraphService — the graph's three facade slots
-│   │   │                #   (graph backend / edge mirror / entity-graph
-│   │   │                #   query, merged into one facade slot) + 9 methods
-│   │   │                #   (the 3 setters + replace_edges /
-│   │   │                #   graph_neighborhood / entity_neighborhood /
-│   │   │                #   entity_graph_enabled / entity_graph_hops /
-│   │   │                #   search_graph_hits; one-line delegations off the
-│   │   │                #   Lingtai facade, setters injected by the serve
-│   │   │                #   open chain)
+│   ├── lingtai-graph    # graph domain (depends on store; the Lingtai facade
+│   │                    #   keeps one-line delegations; dev-deps = tempfile /
+│   │                    #   serde_json / lingtai-types / tokio / async-trait) —
+│   │   ├── lib.rs       #   module declarations + re-exports only (the
+│   │   │                #   memory-edge GraphBackend adapter layer is retired)
+│   │   ├── service.rs   #   GraphService — the entity-graph query slot
+│   │   │                #   (enabled / hops) + search_graph_hits /
+│   │   │                #   entity_neighborhood + the TTL filter; one-line
+│   │   │                #   delegations off the Lingtai facade, the setter
+│   │   │                #   injected by the serve open chain)
 │   │   └── hits.rs      #   graph_hits consumption primitives: the GraphHit
 │   │                    #   family + graph_hits_anchor + the
 │   │                    #   search_graph_hits pipeline — one shared source
@@ -251,14 +242,14 @@ lingtai/
 │   │                    #   JPEG q85 / fail-open throughout) + the docs channel's
 │   │                    #   PDF text extraction (pdf-extract, pinned =0.7.12) and
 │   │                    #   ruzstd (deepseek-harness multi-frame zstd decoding)
-│   ├── lingtai-dream    # L2 offline distillation, eight passes: encode (with the built-in
+│   ├── lingtai-dream    # L2 offline distillation, seven passes: encode (with the built-in
 │   │                    #   cross_check on-write hook) / audit / upgrade / merge / profile /
-│   │                    #   link / entity / promote (lib.rs: PASS_ORDER = the execution-order
+│   │                    #   entity / promote (lib.rs: PASS_ORDER = the execution-order
 │   │                    #   single source; per-pass files encode / audit_pass / upgrade /
-│   │                    #   merge / profile / link / entity / promote +
+│   │                    #   merge / profile / entity / promote +
 │   │                    #   cross_check (the hook) + redact (the shared pattern library) +
 │   │                    #   common (the owner↔scope mapping and LLM-output helpers); enc:o:
-│   │                    #   ug: nm: mj: pf:o: lk:o: ent:o: pv: gv: lt:e: lt:profile:
+│   │                    #   ug: nm: mj: pf:o: ent:o: pv: gv: lt:e: lt:profile:
 │   │                    #   lt:promote: lt:generalize: - the pointer and watermark keys)
 │   ├── lingtai-mcp      # MCP dual transport: DirectBackend (stdio) / RestBackend (http);
 │   │                    #   the twelve tools memory_search/memory_get/memory_add/source_view/
@@ -289,7 +280,7 @@ lingtai/
 │   │                    #   auth domain's implementation homed in lingtai-identity;
 │   │                    #   serve keeps the composition-root assembly
 │   │                    #   face + the REST/UI login transport shells) + backup
-│   │                    #   scheduling + dream_sched (eight passes; discriminative/
+│   │                    #   scheduling + dream_sched (seven passes; discriminative/
 │   │                    #   generative dual-client routing via [llm.chat_small]) +
 │   │                    #   ingest_sched (incremental capture; [llm.vision] -> docs image
 │   │                    #   description + session image backfill, cache under
@@ -382,11 +373,7 @@ serve defaults to port **8420**; the local gateway to **8421**.
   - tantivy is retained for the **sqlite full pipeline** (zero behavior change) and the **PG tantivy escape hatch** (`bm25_backend="tantivy"`, for managed PG that cannot preload); "BM25 always tantivy" is retired in PG mode (retained in SQLite mode);
   - the query-side tantivy **whitespace chunking** semantics stay as-is (dodging QueryParser phrase semantics — whole natural-language sentences would zero-hit).
 - **axum + static workbench**: the Web UI is vanilla JS modules over REST with no frontend build chain (one vendored library, cytoscape); Rust renders no workbench page — dynamic text is escaped at every interpolation client-side, and the permission gate lives on the REST face. Absolute times are rendered in the browser's timezone through one shared `fmtAt` (server stamps are always UTC; a zone-less stamp is read as UTC).
-- **Graph-engine adapter**: the `GraphBackend` trait has three implementations —
-  - default Relational (recursive CTE, zero dependencies on both backends);
-  - Apache AGE (same-database, same-transaction strongly-consistent mirror on PG);
-  - Neo4j (neo4rs bolt native parameter binding, cross-service eventually-consistent mirror).
-- The memory_edges table is always the source of truth; graph engines only mirror the query/display surface — retrieval fusion is untouched. See [docs/deployment.md](deployment.md) for details.
+- **Entity graph without a graph database**: the entity graph (`entities` / `entity_relations`, produced by the dream `entity` pass) is walked on the relational tables by recursive CTE and served by `GET /api/graph/entities`, `/api/entities*`, the `/app/entities` page, and the `graph_hits` context block. The memory-edge graph that used to sit here — `memory_edges` writes, the dream link pass, `GET /api/graph`, and the Apache AGE / Neo4j query projections — was retired on 2026-12-14 (Occam batch C); the `memory_edges` table stays in the schema, unwritten.
 - **tokio fully async**; rusqlite isolated via `on_blocking_pool`.
 - **pdf-extract pinned `=0.7.12`** (the docs channel's PDF text extraction): deliberate — under 0.x semver a minor bump is a breaking change, so the pin is not to be normalized back to `^0.7`.
 - **ring 0.17**: the AEAD primitive behind the model-access settings seal (§9.3) — the whole settings document is sealed with AES-256-GCM (12-byte random nonce) under a key HKDF-derived (SHA-256, domain-separated) from the `[security] secrets_key` master key; the JWT / token primitives elsewhere stay hand-written, no SDK.
@@ -425,7 +412,7 @@ Inventory first, DDL after. Vector storage and the PG full-text index are delibe
 | 7 | `gen_cache` | Server-side generated-artifact cache (currently L0 only) |
 | 8 | `users` | User accounts (super-admin flag, soft-disable) |
 | 9 | `user_tokens` | Multi-token credentials (hash-only, per-token label and optional TTL) |
-| 10 | `memory_edges` | memory↔memory undirected edges (the memory-graph substrate) |
+| 10 | `memory_edges` | memory↔memory undirected edges (legacy — no longer written since the memory-edge graph was retired on 2026-12-14; the table is kept, not dropped) |
 | 11 | `project_team` | project→team ownership mapping (promote L2's resolution source) |
 | 12 | `handoffs` | Cross-user handoff notes (the session-handoff channel's ledger) |
 | 13 | `entities` | Entity-graph nodes (normalized names) |
@@ -503,7 +490,8 @@ dream_state (                     -- v3: KV watermark/memo table (sqlite TEXT kv
   --   encoding-hash watermark (content-addressed dedup),
   --   enc:fail:<owner>:<rowid> per-row fail counter (capped at 3),
   --   pf:o:<owner> (incl. pf:o:team:<name>) profile watermark,
-  --   lk:o:<owner> link watermark, ent:o:<owner> entity watermark,
+  --   lk:o:<owner> link watermark (legacy — the link pass is retired),
+  --   ent:o:<owner> entity watermark,
   --   ea:<owner>:<hash16> same-judgment veto memo (content-addressed over the
   --   pending-names x canonical-set product - an unchanged set is not re-sent to
   --   the LLM), nm:/mj: merge memos (the mj:<early>:<late> value carries the
@@ -552,7 +540,8 @@ user_tokens (                     -- v16: multiple coexisting tokens (one per ma
                                   --   filters null-or-future
   -- idx_user_tokens_username(username): the auth JOIN and per-user revocation
 );
-memory_edges (                    -- v11: memory↔memory undirected edges (canonical storage order)
+memory_edges (                    -- v11: memory↔memory undirected edges (canonical storage order;
+                                  --   no longer written since 2026-12-14 — kept, not dropped)
   src_id TEXT NOT NULL,           -- both endpoint ids sorted lexicographically before the
                                   --   write, the smaller becomes src (guards duplicate
                                   --   bidirectional edges)
@@ -714,7 +703,7 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 - v4/v5 vector tables (`memory_vectors` + HNSW on PG, `mem_vec` on SQLite): a probe-missing table is rebuilt **empty** — vectors are a rebuildable cache, `lingtai embed` refills them.
 - v6 scope_acl / v7 gen_cache / v12 project_team: a probe-missing table is rebuilt empty by one idempotent statement — ACL rows and project→team mappings are not recovered (re-grant / re-map); gen_cache recomputes on the next request.
 - v8 users: only an **empty table** is rebuilt — account rows are not recovered; the super-admin recreates accounts via `POST /api/users` / UI `/app/users`.
-- v11 memory_edges (+ `idx_edges_dst`): table and index replay together; an emptied edge table is rebuilt by the link pass rescan.
+- v11 memory_edges (+ `idx_edges_dst`): table and index replay together; an emptied edge table is rebuilt empty (the link pass is retired — nothing writes new rows).
 - v13 handoffs (+ its dual indexes): table and indexes replay together; handoff notes are not recovered — lost active notes void the release, and recipients request a new note.
 - v14 entities / entity_relations: existing entities and relations are not recovered — they re-accumulate only from newly extracted memories (the entity watermark is already past, the v18 alias case below).
 - v15 team_members/scope_meta: membership/tier rows are not recovered — re-grant / fall back to the default internal (a lost tier row falling back to internal is a drift toward openness, an acceptable self-heal semantic).
@@ -1064,7 +1053,7 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
   - Backfilled at the two facade choke points: the fusion road assembles from the by-id candidate metadata, zero extra queries; the pure-BM25 degraded road batch-fetches `memories_by_ids` ≤limit after truncation, failure warns and leaves empty — availability-side degradation.
   - The tantivy / pg_search engine roads construct it empty for the facade to fill (both tracks equivalent); the sync-contract face and dream's `bm25_search` keep sources permanently empty (no provenance consumer there).
   - REST/MCP consumer faces still return MemoryDto (which has carried `sources` all along) — this field closes the core-struct completeness gap so direct SearchHit consumers need no second `source_view`/per-id get (conclusion-level citation, the Honcho form).
-- **The edge layer today**: `memory_edges`, the dream link pass, `/api/graph`, and the AGE/Neo4j projections are unaffected shared infrastructure — retrieval carries no graph ranking road; storage and the explicit query surfaces were never touched.
+- **The edge layer today**: the memory-edge graph — `memory_edges` writes, the dream link pass, `GET /api/graph`, and the AGE/Neo4j projections — was retired on 2026-12-14 with no ranking road ever returning; retrieval carries no graph ranking road, and the `memory_edges` table stays, unwritten.
 
 ### 6.2 Parameters and Calibrated Defaults
 
@@ -1159,15 +1148,15 @@ The procedural-memory skill distribution gains a third consumption channel: **DB
 
 ## 7. Dream Distillation and Evolution (How It Grows)
 
-dream (`lingtai-dream`) turns raw sessions into layered memory offline: eight passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, untrusted isolation, and prospective triggers.
+dream (`lingtai-dream`) turns raw sessions into layered memory offline: seven passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, untrusted isolation, and prospective triggers.
 
-![Dream eight-pass flow](images/dream-passes.svg)
+![Dream seven-pass flow](images/dream-passes.svg)
 
 ### 7.1 Scheduling and Round Identity
 
-- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → link → entity → promote (8 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven — the order has exactly one consumption point).
-- Without `[llm.chat]`, LLM-level stages auto-skip every tick (one startup warn, not a flood) while the scheduler loop keeps running: link without chat degrades to rule edges when an embedder is present (it skips without one). The loop staying alive is what lets models configured later from the settings page take effect without a restart.
-- **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — link always redacts LLM input regardless of this switch (conservative bias); promote's judgment input goes through this switch (redacted, **not truncated** — the judge sees the redacted full text; the 120/480 truncation applies only to the link / entity inputs). Replaced markers are **self-explaining** (`[REDACTED:<class>（此处原为敏感信息，已由系统脱敏移除）]`, single `redacted_marker` template) and encode pairs them with a redact addendum on the system face plus a conditional user-message note — the three-piece set that stops the encode model from abandoning redacted segments wholesale (experiment matrix and readings in testing.md §1.6).
+- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → entity → promote (7 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven — the order has exactly one consumption point).
+- Without `[llm.chat]`, LLM-level stages auto-skip every tick (one startup warn, not a flood) while the scheduler loop keeps running. The loop staying alive is what lets models configured later from the settings page take effect without a restart.
+- **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — promote's judgment input goes through this switch (redacted, **not truncated** — the judge sees the redacted full text; the 120/480 truncation applies only to the entity inputs). Replaced markers are **self-explaining** (`[REDACTED:<class>（此处原为敏感信息，已由系统脱敏移除）]`, single `redacted_marker` template) and encode pairs them with a redact addendum on the system face plus a conditional user-message note — the three-piece set that stops the encode model from abandoning redacted segments wholesale (experiment matrix and readings in testing.md §1.6).
 - **Run identity (`run_id`)**: the scheduler mints a lowercase ULID at each round's head and sets it as the facade's run context —
   - every event the round's passes write through `Lingtai::append_event` (dream.* reports plus in-pass conflicts.opened / memories.approved) carries the same additive `run_id` payload key — one round = one run, rounds naturally isolated;
   - the context clears at the round's tail: events outside a scheduler round (REST/MCP user faces, login/ingest/retention/webhook schedulers, manual adjudication) and the CLI direct-run path carry no run key, byte-identical with history;
@@ -1177,7 +1166,7 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: eight pa
 
 `dream_sched` builds a two-client `DreamChats` (discriminative/extraction vs generative tiering, the Graphiti convention — discriminative passes are short-verdict calls that a cheap model serves; the passes that author memory bodies keep the main model's quality).
 
-- Invariant: **small is Some iff main is Some** — unconfigured, or configured but invalid (single warn), small falls back to the main client's same Arc instance (zero drift: not configuring it is byte-identical); both None without `[llm.chat]` — the LLM-level dream stages stay off while the rule-only stages keep running.
+- Invariant: **small is Some iff main is Some** — unconfigured, or configured but invalid (single warn), small falls back to the main client's same Arc instance (zero drift: not configuring it is byte-identical); both None without `[llm.chat]` — the LLM-level dream stages stay off.
 
 | pass | client |
 |---|---|
@@ -1187,7 +1176,6 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: eight pa
 | upgrade (semantic distillation) | main |
 | merge (equivalence adjudication) | small |
 | profile (user/portrait summarization) | main |
-| link — LLM confirm stage (no chat → rule edges) | small |
 | entity (triple extraction + disambiguation) | small |
 | promote (L1/L2 eligibility judgment) | small |
 
@@ -1214,11 +1202,10 @@ Summary first; per-pass detail after. All watermarks/memos live in the dream_sta
 | upgrade | episodic → semantic distillation | `lt:e:` pointers + `ug:` memo |
 | merge | equivalent-pair merge | `nm:`/`mj:` memos (the `mj:` value carries the generation + watermark) |
 | profile | per-owner (∪ team) portrait summarization | `pf:o:` watermark |
-| link | memory↔memory edge production | `lk:o:` watermark + no-vector barrier |
 | entity | triple extraction + three-level same-judgment | `ent:o:` watermark + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memos + triple dedup |
 
-Tunable parameters and defaults of the eight passes (kill switches in §7.7):
+Tunable parameters and defaults of the seven passes (kill switches in §7.7):
 
 | Parameter | Default | Role |
 |---|---|---|
@@ -1232,8 +1219,6 @@ Tunable parameters and defaults of the eight passes (kill switches in §7.7):
 | `[dream] encode_prompt` | unset | operator override of the encode system prompt (unset = the built-in production constant, byte-identical) |
 | `[dream] profile` / `[dream] promote` | `true` | stage switches (`false` skips the stage) |
 | `[dream] invalidate_on_rewrite` | `true` | on a transcript Rewrite, soft-invalidate the old-source memories to conflict (§5.1) |
-| `[dream.link] top_n` | `8` | knn rule-candidate neighbor count |
-| `[dream.link] sim_floor` | `0.35` | rule-edge cosine floor |
 | `[dream] promote_scan` | `500` | promotion scan window |
 | `[dream] promote_confidence_floor` | `0.7` | L1 promotion confidence floor |
 | `[dream] generalize_confidence_floor` | `0.8` | L2 generalization confidence floor (stricter than L1) |
@@ -1258,7 +1243,7 @@ Tunable parameters and defaults of the eight passes (kill switches in §7.7):
 
 **cross_check (on-write audit hook, inside encode).**
 
-- After each new memory from encode lands: same-scope near neighbors (**N=5, pure vector knn** — same scope, Active status, the new entry itself removed) clear a similarity gate (top-1 cosine ≥ 0.35, otherwise zero LLM calls) and go to LLM contradiction adjudication — supersede → the new replaces the old (new entry active + old entry archived) / new_suspect → conflict into /review; failures skip without blocking the encode main road; without an embedder the hook is **gated** (no query-vector source — the link pass's whole-pass-skip semantic), not degraded to BM25.
+- After each new memory from encode lands: same-scope near neighbors (**N=5, pure vector knn** — same scope, Active status, the new entry itself removed) clear a similarity gate (top-1 cosine ≥ 0.35, otherwise zero LLM calls) and go to LLM contradiction adjudication — supersede → the new replaces the old (new entry active + old entry archived) / new_suspect → conflict into /review; failures skip without blocking the encode main road; without an embedder the hook is **gated** (no query-vector source — a whole-pass skip), not degraded to BM25.
 - **Same-slot supersession doctrine**: the supersede verdict carries two hard constraints — the prompt's same-slot doctrine (supersession only when the same subject's **same attribute slot** gets its old value replaced; same subject across different slots → coexist) plus a code-level **temporal inversion guard** (both `event_date`s present and the old later than the new → downgrade to new_suspect for human review; single-direction block — missing/ordered dates pass; the productionized equivalent of StaleBench's earlier-year filter). A **source-asymmetry gate** rides the same downgrade: a dream-sourced new entry may not directly archive a human-curated old one (old sources without dream pointers) — supersede downgrades to new_suspect for human review, and a failed read of the old entry fails safe the same way. `event_date` = the date face of the transcript row resolved from the first `lt:t:` pointer in sources (missing pointer / unresolvable owner / Missing / read failure → null, never falling back to row time); it rides the existing payload (`new_memory.event_date` + `neighbors[].event_date`) at zero extra LLM cost.
 - No watermark; `[dream] audit_on_write` defaults on.
 
@@ -1291,25 +1276,19 @@ Tunable parameters and defaults of the eight passes (kill switches in §7.7):
 - Output: LLM summarization in Chinese → an **active user-type profile** upserted under the single key `lt:profile:<that ledger's user segment>` (auto-approved; no-op when content is unchanged; the same id's version chain is rollback-able — the update branch emits no approved event; one `dream.profile` event per owner).
 - Idempotency: `pf:o:<owner>` input watermark (max modified_at — status flips advance the watermark too); team owners go straight into the `pf:o:team:<name>` namespace; the memo is written only after the summarization settles (failed rounds retry).
 
-**link** — memory-edge production.
-
-- memory↔memory undirected edge production (the edge source for the memory-graph surface — consumed by `/api/graph` and the graph-engine projections): two stages — knn rule candidates (top_n=8, cosine ≥ sim_floor=0.35; seeds are the owner's own new memories in the two-segment base scope — any status — and candidates are knn'd in that same scope with status Active or Pending) → with `[llm.chat]` present an LLM judges related/weight/reason; when absent, on blocked failures, or on illegal entries it degrades to rule edges (weight fixed at 0.5, reason `rule:knn`); no embedder → the whole pass skips.
-- Canonical order + `replace_edges` full-swap per touched endpoint for idempotency; cross-scope refused; one `dream.link` event per owner.
-- Idempotency: `lk:o:<owner>` per-owner watermark (the first scan is a full sweep); **no-vector barrier** — the watermark only advances up to the first vectorless new memory (guarding against encode's same-tick embedding race causing permanent skips); rows above the barrier are rescanned every round (ops: run the embed backfill first — the link pass needs vectors).
-
-**entity** (seventh position, same round after link).
+**entity** (sixth position, same round after profile).
 
 - For each new active memory in an owner's two-segment `personal:<owner>` base scope — **the only scan set**: team / project scopes always hold an empty graph and three-segment project sub-scopes stay outside it (the coverage boundary in §7.5/§10) — the LLM extracts "entity-predicate-entity" triples → entity names normalized (case folding) + **three-level same-judgment**:
   - (1) exact hit on the scope's canonical names reuses the id → (2) exact hit on an alias (entity_aliases) resolves to its canonical id → (3) the unresolved remainder goes through **one batched conservative LLM disambiguation** ("same" only when clearly the same real-world object);
   - a `same` verdict lands the new name as an alias row (source=`dream.entity`; **the canonical name is never rewritten**, preserving the UNIQUE(scope,name) merge invariant and id stability);
   - `distinct` / a failed or unparseable disambiguation call falls back to creating a new entity (counted and skipped, the watermark not rolled back; an unreachable chat aborts the whole round instead).
-- **Input is always redacted and truncated**: title / body go through redact regardless of the `[dream] redact` switch, then truncate at 120 / 480 chars (the link pass's member-field budgets) — the same 120/480 limits appear only on these two passes' LLM inputs.
+- **Input is always redacted and truncated**: title / body go through redact regardless of the `[dream] redact` switch, then truncate at 120 / 480 chars (the entity pass's own budgets — these 120/480 limits appear on no other pass's LLM input).
 - Relations merge into entities/entity_relations (**every relation carries source_memory_id provenance** — Mem0 lacks this, a LingTai differentiator; directed triples do not fold direction; scope discipline as everywhere else — invisible across scopes).
-- Asynchronous graph production does not block the add main road (Mem0 extracts synchronously at add time — the dream async form shares the encode/link philosophy). Without chat the whole pass skips — there is no rule-degradation channel (a single warn).
+- Asynchronous graph production does not block the add main road (Mem0 extracts synchronously at add time — the dream async form shares the encode philosophy). Without chat the whole pass skips — there is no rule-degradation channel (a single warn).
 - `[dream.entity_graph] enabled` defaults **false** (a cost gate — one LLM call per memory; the default is revisited once readings land); self-skips inside the pass without chat; event `dream.entity` (payload carries the additive `aliases_linked`/`disambiguated` counters; the mis-merge observability boundary is recorded in §10).
 - Idempotency: `ent:o:<owner>` watermark (the first sweep backfills the stock at full — the watermark starts from zero); re-extracting the same memory does not duplicate entities (UNIQUE(scope,name) idempotent merge); the disambiguation veto memo `ea:<owner>:<hash16>` (an unchanged (pending-names × canonical-set) content hash is not resubmitted to the LLM; cost converges: disambiguation runs only on exact-miss names, so a rich alias library reaches a steady state of zero judgment LLM calls).
 
-**promote** (eighth position, same-round finale after entity).
+**promote** (seventh position, same-round finale after entity).
 
 - **L1 personal→project promotion + L2 project→team generalization (immediately following in the same round)**: a near window (`promote_scan=500`, no watermark) of active three-segment personal semantic/procedural entries.
 - Each through "eligibility gate → triple dedup defense → LLM judgment":
@@ -1330,7 +1309,7 @@ Vector retrieval answers "what is similar to X" — but the relational questions
 
 The dream entity pass fills that gap: it extracts "entity-predicate-entity" triples from memories (every relation carrying its `source_memory_id` provenance), and retrieval hits attach `graph_hits` as an independent context block — the linearized text of the matched entities' 1-2 hop relation subgraph — so an Agent can bring the whole relation network into the prompt without multi-round retrieval.
 
-- Division of labor with the memory-edge graph (the `memory_edges` table + graph-engine adapter): memory edges answer "which memories are similar"; the entity graph answers "what relation network surrounds the entities".
+- No division of labor with a memory-edge graph: `memory_edges` (memory↔memory similarity edges) was retired on 2026-12-14 — the entity graph alone answers "what relation network surrounds the entities".
 - The dream side runs **three-level same-judgment** (alias/disambiguation — see the entity pass above) and the query side (`search_graph_hits`) matches tokens against the candidate name set = **canonical names ∪ aliases** (an alias hit resolves to its canonical id into the seed — the `graph_hits` wire is unchanged, aliases are consumed inside the matching process; the alias pull is fail-open).
 - The entity graph also has a **direct REST read face**: `GET /api/graph/entities?seed=<name>&hops=1|2&scope=` returns the seeded neighborhood with in-subgraph undirected `degree` per node and directed triples with provenance (REST-only, MCP wire untouched; a ledger-fact gauge — no status filtering, unlike graph_hits which annotates `src_status` for the retrieval block).
 - **Coverage boundary**: the dream pass scans only two-segment `personal:<owner>` base scopes, so team / project ledgers hold an empty graph and three-segment project sub-scopes are not extracted (§10). On the query side `graph_hits` needs two more conditions: the request's scope must be an **exact** `personal:` scope — a scope-less search or a trailing-star prefix search anchors on nothing and returns an empty block — and `[dream.entity_graph] enabled` must be on (default off).
@@ -1351,7 +1330,7 @@ On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations
 - Write-surface observation, one more additive top-level segment: `auto_review` — `{auto_approved, conflict_opened_after}`, each over the latest 2000 events of its kind (auto-approvals = the distinct ids of `memories.approved` rows whose reason carries the `auto:confidence` prefix; then how many of those were later cited by a `conflicts.opened` — the precision signal for threshold calibration, read as "already contradicted by evidence", not "certainly right").
 - Kill switches:
   - `[dream] profile = false` skips the profile stage; `audit_sample`/`upgrade_scan`/`merge_scan` at 0 disables the corresponding stage;
-  - `[dream.link] top_n = 0` disables the link stage; `promote = false` or `promote_scan = 0` disables the promote stage;
+  - `promote = false` or `promote_scan = 0` disables the promote stage;
   - `[dream.entity_graph] enabled = false` (the default) short-circuits the whole stage — re-enabling resumes from the last watermark without losing stock;
   - governance knob: `[governance] audit_auto_confidence` (default unset) keeps the audit pass in its human-review posture — unset = zero drift;
   - the three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.
@@ -1463,7 +1442,7 @@ The composite claim is the defense: no single mechanism stands alone — pending
 
 ### 9.1 Deployment Forms
 
-Two serve forms plus the per-machine gateway (modes and ports in §2.3; the full matrix with provisioning, runbooks, and the graph-engine axis is [docs/deployment.md](deployment.md)): standalone `lingtai serve` on default SQLite; team serve on the PostgreSQL trio (fact tables + pgvector + pg_search BM25) with cluster roles — stateless `role=api` replicas ×N plus the single lock-holding `worker` (one scheduler holder per database); `lingtai local` as the per-machine MCP gateway.
+Two serve forms plus the per-machine gateway (modes and ports in §2.3; the full matrix with provisioning and runbooks is [docs/deployment.md](deployment.md)): standalone `lingtai serve` on default SQLite; team serve on the PostgreSQL trio (fact tables + pgvector + pg_search BM25) with cluster roles — stateless `role=api` replicas ×N plus the single lock-holding `worker` (one scheduler holder per database); `lingtai local` as the per-machine MCP gateway.
 
 ![Deployment topologies](images/deployment-topologies.svg)
 
@@ -1524,12 +1503,9 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 - **pg_search mode**:
   - TopK two-column (score,id) push-down is unsupported at 0.27.0 (tiebreak on the Rust side); pdb.jieba treats spaces as tokens (the query side must use pre-tokenized arrays — internalized);
   - paradedb allows a single bm25 index per table (adding columns requires DROP+CREATE); the extversion ≥ 0.25 generational gate;
-  - first-connect bootstrap (`CREATE EXTENSION` plus migration on a fresh database) is serialized behind a database-level advisory lock since 2026-12-11 — three containers booting against a fresh database no longer have losing starters, and AGE graph creation takes the same lock ([deployment.md](deployment.md) §4.3, the bootstrap lock); what remains is the concurrent self-heal rebuild window on a database already at the current version (a DBA drops an object, several instances restart at once), fail-closed and retryable;
+  - first-connect bootstrap (`CREATE EXTENSION` plus migration on a fresh database) is serialized behind a database-level advisory lock since 2026-12-11 — three containers booting against a fresh database no longer have losing starters ([deployment.md](deployment.md) §4.3, the bootstrap lock); what remains is the concurrent self-heal rebuild window on a database already at the current version (a DBA drops an object, several instances restart at once), fail-closed and retryable;
   - cross-backend BM25 scores/ordering are not bit-comparable (the set-level criterion — tantivy's title×2 boost / pdb.jieba's subword recall surface / no snippet highlighting, three differences; the README's "cross-backend known differences" section).
-- **Memory-edge graph** (the `memory_edges` table and graph-engine adapter surface):
-  - scaling edge contributions by `weight` has no consumption surface (§6.1 carries no graph ranking road — the real-corpus A/B measured negative); typed edges (a `kind` column) deferred;
-  - during the link pass's no-vector barrier period, processed rows are rescanned every round (ops: run the embed backfill first);
-  - the retrieval fusion road keeps its no-result-injection boundary (explicit graph queries go through the separate `/api/graph` surface).
+- **Memory-edge graph (retired)**: the `memory_edges` table and its rows stay in existing databases, unwritten — nothing reads them (purge and compliance deletes still clear them, `PurgeCounts.edges` stays as a key, possibly always 0 or the legacy count). Dropping the table together with its purge / compliance delete statements is a recorded debt for the next schema version.
 - **As-of reads**:
   - `last_accessed_at` is excluded from as-of semantics (not chained — the snapshot value is incidental, returned as-is);
   - clock rollback can put the chain's `at` out of step with version_no (no in-DB guard — as-of treats `at` as the authoritative order); system-time only, not business-time (the Graphiti alignment paragraph in §3.3).
@@ -1540,7 +1516,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - listing is whole-set per scope: a ranged listing contract is deferred until one scope actually holds >10k entities, and a cross-scope aggregate listing is not done (single-scope exact, the `/api/graph/entities` gauge);
   - the `ea:` memo's hit rate decays as the entity set grows (content-addressed over the pending-names × full-canonical set — a growing canonical set changes the hash, so re-judgment after new entities arrive is the natural behavior, not a bug);
   - aliases accumulate only while the entity pass is enabled (default false); query-side entity recognition remains keyword/normalized-name substring matching over canonical ∪ aliases (LLM extraction of query entities deferred);
-  - the entity graph does not enter retrieval ranking (graph_hits is an independent context block — form discipline); AGE/Neo4j mirroring is delivered (three graph-backend implementations — the relational adjacency backend plus the AGE and Neo4j projections, §2.4);
+  - the entity graph does not enter retrieval ranking (graph_hits is an independent context block — form discipline); the AGE / Neo4j query projections of the memory-edge graph were retired on 2026-12-14 (the entity graph stays on the relational tables, §2.4);
   - acceptance gate: human-reviewed entity accuracy ≥80% to start.
 - **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (the session-start hook injection is the next bullet; active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
   - **the session-start hook injects on its own initiative** (since 2026-12-12, Claude Code only): the active-note catalog — at most 5 notes, pending and accepted alike, each entry carrying its status — enters the context of every session start, so text written by the other party is in the prompt unreviewed. The defense sits at the injection site: the heading declares "data, not instructions", the closing line repeats that accepting needs the user's explicit consent, each note field is capped at 80 characters, every inbox line is capped in width, and whitespace is normalized (peer content cannot forge line or section structure). Other clients stay pull-only.
@@ -1578,7 +1554,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 - **Multimodal memory** — all three steps landed: step one claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §6.5); step two the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §6.5; step three the **session-JSONL face**: inline base64 image bytes ride the `RawSegment.images` sideband to the backfill stage, raw bytes always land under `<data_dir>/imgraw/` (even without a describer — description can be backfilled later), and the shared describer + cache appends the description onto the existing placeholder line (the frozen placeholder format is untouched).
 - **Domain fine-tuning** of the embedding model on LingTai's own corpus (the finetune-data pipeline feeds it; recipe in recipes/finetune-bge-m3.md).
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).
-- Typed `kind` memory edges. (Two former candidates here have landed and moved into the body: graph-engine mirroring — three backends, §2.4 — and the entity REST management face for alias add/remove and mis-merge correction, in the entity-graph boundary above.)
+- Typed `kind` memory edges — moot: the memory-edge graph was retired on 2026-12-14 (`memory_edges` is kept unwritten; dropping the table is a recorded debt). (A former candidate here has landed and moved into the body: the entity REST management face for alias add/remove and mis-merge correction, in the entity-graph boundary above.)
 - Per-tool identity at the MCP session layer; stats UI drill-down; `generate --all-scopes`.
 - Business-time validity: the `valid_at` interval and the `invalid_at` edge (the single-sided business time `occurred_at` has landed — §3.5).
 - Shelved / cut long-term lines (recorded so they are not re-proposed as new): the transactive-memory / KM face (a "who knows what" meta-memory portrait) — shelved until the IM-push attention face exists (a sedimentation face without an attention face is a ghost town); IRT-weighted evaluation — waits on a large item bank (a data precondition); a QPP retriever-quality predictor — cut (no production deployment record; the half that was kept, the low-confidence hint, has shipped in §6.1).

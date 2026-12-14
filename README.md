@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 
 ### Memory core
 
-- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — eight passes, rollback-able, fully audited
+- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — seven passes, rollback-able, fully audited
 - **Hybrid retrieval**: keyword and semantic roads fused, with optional rerank and query rewrite (results below)
 - **Memory TTL**: every memory may carry an expiry; expired rows vanish, data stays reversible
 - **Prospective memory**: commitments may carry a due trigger — a background scan fires reminders that surface in the session-start injection (TTL's mirror: due-point surfacing vs expiry-point vanishing)
@@ -112,7 +112,7 @@ lingtai memory search "config preference"   # zero-config serve auto-approves wr
 lingtai memory get <ULID>                   # ULID from memory add's last line / the search table's id column
 ```
 
-Open `http://127.0.0.1:8420/` for the Web UI — `/` redirects to the `/app` static workbench (search, memories, review, stats, graph, admin pages; vanilla JS over REST, no build step). The workbench ships inside the binary: its static assets are embedded at build time, and a `static/` directory in the working directory (or the source tree) takes precedence at runtime. Persist client addressing to skip the per-shell export: `lingtai config set server_url http://127.0.0.1:8420`. Full REST / MCP / CLI reference → **docs/api.md**; configuration → **docs/configuration.md**; the team PG template and deployment topologies → **docs/deployment.md**.
+Open `http://127.0.0.1:8420/` for the Web UI — `/` redirects to the `/app` static workbench (search, memories, review, stats, entities, admin pages; vanilla JS over REST, no build step). The workbench ships inside the binary: its static assets are embedded at build time, and a `static/` directory in the working directory (or the source tree) takes precedence at runtime. Persist client addressing to skip the per-shell export: `lingtai config set server_url http://127.0.0.1:8420`. Full REST / MCP / CLI reference → **docs/api.md**; configuration → **docs/configuration.md**; the team PG template and deployment topologies → **docs/deployment.md**.
 
 ### 3. Connect Claude Code
 
@@ -132,9 +132,9 @@ Authority order: the docs/ section (code prevails) > this README; `docs/archive/
 |---|---|
 | README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
-| docs/api.md | Interface panorama: REST 80 route entries / MCP 12 tools + skills supply face / Web UI: the `/app` workbench (22 pages) / CLI 16 top-level subcommands + provenance pointers |
+| docs/api.md | Interface panorama: REST 79 route entries / MCP 12 tools + skills supply face / Web UI: the `/app` workbench (21 pages) / CLI 16 top-level subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
-| docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration / graph engine |
+| docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration |
 | docs/integrations.md | Client access + ingestion matrix (13 registered names: 10 Agent session adapters + the docs channel + 2 stubs) + third-party import + Claude Code deep integration + offline cache |
 | docs/testing.md | Testing system / container matrix / pitfalls / acceptance / full eval readings |
 | docs/frozen-contracts.md | Contract surface of the restructure era + design rulings that survive on merit |
@@ -151,7 +151,7 @@ scripts/test-all.sh   # standard entry, four fail-fast stages: workspace tests (
                       # log at target/test-all.log; the trailing `== test-all EXIT rc=N ==` line is the completion marker
 ```
 
-PG / LDAP real-database cases depend on the container matrix (`lingtai-pg17-all` @15436 + `lingtai-openldap-test` @1389; Neo4j @17687 is opt-in via `LINGTAI_TEST_NEO4J_URI`). Through `scripts/test-all.sh` the DSNs are always injected, so **a container that is down fails loudly instead of degrading to sqlite** — grep the log for `skip-warn` to confirm nothing was skipped. Silent skipping (cases drop to sqlite, test count unchanged) happens only under bare `cargo test` with the variables unset. Pitfalls and acceptance details → **docs/testing.md**.
+PG / LDAP real-database cases depend on the container matrix (`lingtai-pg17-all` @15436 + `lingtai-openldap-test` @1389). Through `scripts/test-all.sh` the DSNs are always injected, so **a container that is down fails loudly instead of degrading to sqlite** — grep the log for `skip-warn` to confirm nothing was skipped. Silent skipping (cases drop to sqlite, test count unchanged) happens only under bare `cargo test` with the variables unset. Pitfalls and acceptance details → **docs/testing.md**.
 
 ## License
 

@@ -12,7 +12,7 @@
 
 ### 记忆核心
 
-- **分层记忆**：离线管线自动把会话蒸馏成结构化记忆——八 pass 提炼，产出可回滚、全程审计
+- **分层记忆**：离线管线自动把会话蒸馏成结构化记忆——七 pass 提炼，产出可回滚、全程审计
 - **混合检索**：关键词与语义双路融合，可选精排与查询改写（效果见下方评测结果）
 - **记忆 TTL**：每条可设过期时刻，过期自动隐去、数据可逆
 - **到期触发**：约定/待办可挂到期时刻，后台扫描到期提醒、会话启动注入（TTL 的镜像——到点浮现 vs 到点消失）
@@ -112,7 +112,7 @@ lingtai memory search "配置偏好"   # 零配置 serve 自动批准写入（ST
 lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表格 id 列
 ```
 
-浏览器打开 `http://127.0.0.1:8420/` 即 Web UI——`/` 跳转 `/app` 静态工作台（检索、记忆、审核、统计、图谱与管理页；原生 JS 走 REST，无构建步骤）。工作台随二进制一起交付：静态资源在构建期内嵌，运行时若工作目录（或源码树）下有 `static/` 则磁盘文件优先。客户端寻址可落盘免每次 export：`lingtai config set server_url http://127.0.0.1:8420`。REST / MCP / CLI 全参考见 **docs/api.zh-CN.md**，配置全参考见 **docs/configuration.zh-CN.md**，团队 PG 模板与部署形态见 **docs/deployment.zh-CN.md**。
+浏览器打开 `http://127.0.0.1:8420/` 即 Web UI——`/` 跳转 `/app` 静态工作台（检索、记忆、审核、统计、实体与管理页；原生 JS 走 REST，无构建步骤）。工作台随二进制一起交付：静态资源在构建期内嵌，运行时若工作目录（或源码树）下有 `static/` 则磁盘文件优先。客户端寻址可落盘免每次 export：`lingtai config set server_url http://127.0.0.1:8420`。REST / MCP / CLI 全参考见 **docs/api.zh-CN.md**，配置全参考见 **docs/configuration.zh-CN.md**，团队 PG 模板与部署形态见 **docs/deployment.zh-CN.md**。
 
 ### 3. 接入 Claude Code
 
@@ -131,10 +131,10 @@ lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表�
 | 文档 | 内容 |
 |---|---|
 | README.zh-CN.md（本文） | 入口：特性一览 + 评测结果 + 装 / 起 / 接三步 |
-| docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 八 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
-| docs/api.zh-CN.md | 接口全景：REST 80 路由条目 / MCP 12 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 16 顶层子命令 + 溯源指针族 |
+| docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 七 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
+| docs/api.zh-CN.md | 接口全景：REST 79 路由条目 / MCP 12 工具 + skills 供给面 / Web UI：`/app` 工作台（21 页）/ CLI 16 顶层子命令 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` 逐键说明 |
-| docs/deployment.zh-CN.md | 部署形态（含拓扑图）：SQLite / PG 三件套 / 单写者守卫 / 快照灾备 / schema 迁移 / 图引擎 |
+| docs/deployment.zh-CN.md | 部署形态（含拓扑图）：SQLite / PG 三件套 / 单写者守卫 / 快照灾备 / schema 迁移 |
 | docs/integrations.zh-CN.md | 客户端接入 + 采集矩阵（13 个注册名：10 个 Agent 会话适配器 + docs 通道 + 2 个 stub）+ 他牌导入 + Claude Code 深度集成 + 离线缓存 |
 | docs/testing.zh-CN.md | 测试体系 / 容器矩阵 / 测试陷阱 / 验收 / 评测全貌与完整读数 |
 | docs/frozen-contracts.zh-CN.md | 重构期契约面 + 凭价值存续的设计裁定 |
@@ -151,7 +151,7 @@ scripts/test-all.sh   # 标准入口四段 fail-fast：workspace 测试（--all-
                       # 日志落 target/test-all.log，尾行 `== test-all EXIT rc=N ==` 是完成标记
 ```
 
-PG / LDAP 真库用例依赖容器矩阵（`lingtai-pg17-all` @15436 + `lingtai-openldap-test` @1389；Neo4j @17687 经 `LINGTAI_TEST_NEO4J_URI` 显式开启）。经 `scripts/test-all.sh` 跑时 DSN 恒被注入，所以**容器未起是响亮红，不会降级只跑 sqlite**——在日志里 grep `skip-warn` 可确认没有用例被跳过。静默跳过（用例只跑 sqlite、测试数不变）只发生在裸 `cargo test` 且环境变量未设时。测试陷阱与验收细节 → **docs/testing.zh-CN.md**。
+PG / LDAP 真库用例依赖容器矩阵（`lingtai-pg17-all` @15436 + `lingtai-openldap-test` @1389）。经 `scripts/test-all.sh` 跑时 DSN 恒被注入，所以**容器未起是响亮红，不会降级只跑 sqlite**——在日志里 grep `skip-warn` 可确认没有用例被跳过。静默跳过（用例只跑 sqlite、测试数不变）只发生在裸 `cargo test` 且环境变量未设时。测试陷阱与验收细节 → **docs/testing.zh-CN.md**。
 
 ## 许可
 
