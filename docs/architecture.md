@@ -38,7 +38,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 | MCP | 12 tools (wire frozen) + skills supply face (SEP-2640) |
 | CLI | 16 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
 | Dream pipeline | seven passes (7 pass functions; the cross_check hook is built into encode, not a pass slot) |
-| Graph engine | `entities` / `entity_relations` tables, adjacency walk, `graph_hits` pipeline (the memory-edge graph is retired) |
+| Graph | `entities` / `entity_relations` tables, adjacency walk, `graph_hits` pipeline (the memory-edge graph is retired) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
 
 ## 2. Overall Shape
@@ -979,7 +979,7 @@ Three entry paths govern how anything becomes effective, and the figure carries 
 | UI forms | The memories page's create form lands **pending** through the REST save path above (no confidence input — system-judged); every other form edits / adjudicates / rolls back |
 | `POST /api/capture` | transcripts/events (not memory writes); goes through the Lingtai facade's `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; the callers are `lingtai session ingest`, the session-end hook drainer, and hand-built requests — the serve-side ingest scheduler enters the same facade method in-process; REST always 204) |
 
-**Standing semantic revisions**: (1) the **default retrieval visible set is active only** — pending exits the default recall of all four retrieval roads (tantivy / pg_search / PG KNN / MCP+REST passthrough); explicit `status=pending` queries remain for the review/CLI management faces; the due-fire gate already carried `status='active'` on both backends. (2) L2 generalization (`[dream] generalize_require_approval`, default true) lands **pending** for human review — the team-wide trust boundary gets a human gate (pending skips the on-write cross-check; `false` restores the confidence route). (3) Batch adjudication: `POST /api/memories/status-batch` (≤100 ids, per-item results). (4) promote judge/share same-view: full text to the judge, redacted full text lands (no truncation split). (5) link verdicts anchor by chunk-local `idx` echo — positional alignment retired.
+**Standing semantic revisions**: (1) the **default retrieval visible set is active only** — pending exits the default recall of all four retrieval roads (tantivy / pg_search / PG KNN / MCP+REST passthrough); explicit `status=pending` queries remain for the review/CLI management faces; the due-fire gate already carried `status='active'` on both backends. (2) L2 generalization (`[dream] generalize_require_approval`, default true) lands **pending** for human review — the team-wide trust boundary gets a human gate (pending skips the on-write cross-check; `false` restores the confidence route). (3) Batch adjudication: `POST /api/memories/status-batch` (≤100 ids, per-item results). (4) promote judge/share same-view: full text to the judge, redacted full text lands (no truncation split). (5) (historical — the link pass was retired on 2026-12-14) link verdicts anchor by chunk-local `idx` echo — positional alignment retired.
 
 ### 5.2 The require_approval Write Gate
 
