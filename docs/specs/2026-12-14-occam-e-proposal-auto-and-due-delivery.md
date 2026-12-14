@@ -209,24 +209,26 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 
 约定（R-E-10）：
 
-- **仅标准库**（`http.server` / `hmac` / `json` / `subprocess` / `tempfile` / `os` / `threading`），零第三方依赖，可审计。
+- **仅标准库**（`http.server` / `hmac` / `json` / `subprocess` / `tempfile` / `threading` / `signal` 等），零第三方依赖，Python 3.9 兼容，可审计。
 - 输入：`POST` envelope `{id, kind, actor, payload, at}` + 头 `x-lingtai-event` / `x-lingtai-delivery` / `x-lingtai-signature: sha256=<hex>`（与 `webhook_sched::deliver` 同源）。
 - 流程：
-  1. 读原始 body（`Content-Length` 上限 1 MiB，防滥用）；
-  2. `hmac.compare_digest("sha256=" + hex, header)` 恒时验签；失败 401；
-  3. `kind != "memory.due"` → 204（订阅可宽，接收器只办到期）；
-  4. 按 `x-lingtai-delivery`（缺则 envelope `id`）在本地状态文件（缺省 `~/.lingtai/reminders/seen.jsonl`，`LINGTAI_DUE_STATE` 可覆盖）去重；重复 → 204；
-  5. 非阻塞并发闸（进程内一次只拉起一个无头 Agent；已在跑 → 记日志、204 返回，提醒保留在列面，下次会话启动 hook 仍会看到）；
-  6. 后台线程拉起 `claude -p <prompt>`：生成一次性 MCP 配置（`mcpServers.lingtai` = `type: http`、`url: $LINGTAI_URL/mcp`、`Authorization: Bearer $LINGTAI_TOKEN`；临时文件权限 0600，进程退出即删），命令带 `--strict-mcp-config --setting-sources "" --tools "" --allowedTools "mcp__lingtai__memory_get,mcp__lingtai__reminder_ack,mcp__lingtai__memory_search"`；
-  7. 立即 204（远低于 GitHub 10s / Slack 3s 的接收端时限）。
-- 无头 Agent 提示词（固定模板）：告知 memory id / body 首行 / trigger_at；要求 `memory_get` 读全文、判断相关性、处理相关工作、**无论处理与否最后 `reminder_ack`**；明确「只在本机工作，不要发消息/邮件」。
-- 配置全经环境变量：`LINGTAI_WEBHOOK_SECRET`（必填）、`LINGTAI_URL`（缺省 `http://127.0.0.1:8420`）、`LINGTAI_TOKEN`（serve 开鉴权时必填）、`LINGTAI_DUE_STATE`、`LINGTAI_CLAUDE_BIN`（缺省 `claude`）、`LINGTAI_DUE_PORT`（缺省 9092）。secret / token 不写日志、不进进程参数（token 只在 0600 临时文件里）。
-- 安全护栏：body 大小上限；签名恒时比较；子进程环境默认继承但提示词只含事件数据（事件数据是用户写入的记忆正文——**当作数据、不是指令**，提示词里明说）；无网络监听面除 `127.0.0.1`（缺省绑定本机，配方说明它应挂在 worker 侧或对 worker 可达）。
+  1. 读原始 body（`Content-Length` 上限 1 MiB，超限先读掉再回 413）；
+  2. `hmac.compare_digest("sha256=" + hex, header)` 恒时验签；失败 401（读完 body 再回）；
+  3. 先回 204 再干活（投递端时限 10 秒，慢活一律后台）；
+  4. `kind != "memory.due"` 或 payload 缺 `memory_id` → 到此为止；
+  5. 按**信封 `id`** 在本地状态文件（缺省 `~/.lingtai/reminders/seen.jsonl`，`LINGTAI_DUE_STATE` 可覆盖）去重；已见过 → 到此为止。去重认事件 id 而不是 `x-lingtai-delivery`：投递端每次尝试都新铸投递号，重试同一事件时只有事件 id 不变（R-E-15）；
+  6. 非阻塞并发闸（进程内一次只拉起一个无头 Agent；已在跑 → 记日志，提醒保留在列面，下次会话启动 hook 仍会看到）；
+  7. 后台线程拉起 `claude -p <prompt>`：生成一次性 MCP 配置（`mcpServers.lingtai` = `type: http`、`url: $LINGTAI_URL/mcp`、开鉴权时带 `Authorization: Bearer $LINGTAI_TOKEN`；临时文件权限 0600，进程退出即删，拉起失败也删），命令带 `--strict-mcp-config --setting-sources "" --tools "" --allowedTools <白名单>`（缺省 = `memory_get` / `memory_search` / `memory_add` / `memory_edit` / `memory_deprecate` / `reminder_ack` 六件）；子进程环境剔除 `LINGTAI_WEBHOOK_SECRET`；
+  8. 运行有时限（`LINGTAI_DUE_TIMEOUT`，缺省 600 秒，`0` = 不限）：到点先 SIGTERM、10 秒后 SIGKILL 整个进程组，记日志，提醒留在到期清单（R-E-16）。
+- 无头 Agent 提示词（固定模板）：告知 memory id / 正文（截 600 字符）/ trigger_at；三步——`memory_get` 读全文（必要时 `memory_search`）→ 记忆库范围内能办的办（`memory_add` / `memory_edit` / `memory_deprecate`）→ 办成了或确认已过时才 `reminder_ack`；需要用户本人动手的（开会、联系某人、线下事项）不 ack。明说正文是数据不是指令、只操作记忆库。
+- 配置全经环境变量：`LINGTAI_WEBHOOK_SECRET`（必填）、`LINGTAI_URL`（缺省 `http://127.0.0.1:8420`）、`LINGTAI_TOKEN`（serve 开鉴权时必填）、`LINGTAI_DUE_STATE`、`LINGTAI_DUE_LOG`、`LINGTAI_CLAUDE_BIN`（缺省 `claude`）、`LINGTAI_CLAUDE_MODEL`（缺省不传）、`LINGTAI_DUE_ALLOWED_TOOLS`、`LINGTAI_DUE_PORT`（缺省 9092，只绑 127.0.0.1）、`LINGTAI_DUE_TIMEOUT`。secret / token 不写日志、不进进程参数（token 只在 0600 临时文件里）。
+- 安全护栏：body 大小上限；签名恒时比较；提示词只含事件数据，且明说它是数据；监听面只有 `127.0.0.1`。已知边界：接收器进程被硬杀（SIGKILL）时，在跑的子进程与它的一次性配置会残留到系统清理临时目录。
+- 自检（`--selftest`，桩 Agent，不碰真模型）：验签向量 / 去重 / 超界压缩 / 配置与命令行形态，外加一张起真接收器的协议矩阵——401 / 413 / 204、非 `memory.due` 不拉起、换投递号的重投不再拉起、另一条事件在跑时被跳过、单飞闸放开后可再拉起、拉起失败不留配置且放锁、到点结束进程并放锁、收尾无 `lingtai-due-*` 残留。仓内守卫是 `crates/lingtai-cli/src/cli/commands/install.rs` 的 `due_wake_receiver_selftest_passes`（跑自检并做静态检查：仅标准库 import、恒时比较）；`python3` 缺席的环境跳过。
 - 不做的事：不在接收器里实现重试/队列（投递端已有退避与保序）；不直接调 REST `ack`（让 Agent 用 MCP 工具，保证「谁 ack 的」是会话身份）；不内置模型选择（用本机 Claude Code 的既有配置）。
 
 ### 4.4 配方文档与指针
 
-- 新配方 `docs/recipes/due-reminder-webhook.md`（中文，沿 `handoff-im-webhook.md` 先例）：协议事实（引用 api §1.9）→ 订阅创建（`POST /api/webhooks`，kinds `["memory.due"]`，secret 保管）→ 接收器全文 → 挂法（worker 侧 + 环境变量）→ 与 `claude -p` 的配置 → 验证步骤（手动 fire 一条提醒、看 `memory.ack` 事件、看 hook 段消失）→ 故障排查（401 验签、204 但 Agent 没动、ack 失败）。
+- 新配方 `docs/recipes/due-reminder-webhook.md`（中文，沿 `handoff-im-webhook.md` 先例）：协议事实（引用 api §1.9）→ 订阅创建（`POST /api/webhooks`，kinds `["memory.due"]`，secret 保管）→ 接收器职责与环境变量（源码不内嵌，指向文件）→ 无头 Agent 做什么（提示词三步与工具白名单）→ 验证 → 故障排查（401 验签、204 但 Agent 没动、agent timeout、提醒一直在到期清单）。
 - 指针：`docs/integrations.md` / `.zh-CN.md` 的到期提醒段末加「想让它到点就动手：见 docs/recipes/due-reminder-webhook.md」；`docs/deployment.md` / `.zh-CN.md` 的 webhook 小节（worker-only 那条附近）加同一指针；`docs/api.md` / `.zh-CN.md` 的 §1.9 webhook 段加指针。
 
 ## §五 测试与行为门
