@@ -304,3 +304,59 @@ pub(crate) async fn create_user_token(
         .expect("建号响应应含 token")
         .to_string()
 }
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter）；[`log_capture`] 装成线程
+/// 局部默认 subscriber。原 serve.rs 两处用例的本地定义上移，登录限流的
+/// 日志留痕用例同法消费（纯重构零行为）。
+///
+/// `#[allow(dead_code)]`：同 [`DataDir`] 的 per-binary subset 豁免。
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct SharedBuf(pub(crate) Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for SharedBuf {
+    type Writer = SharedBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl SharedBuf {
+    /// 到目前为止捕获到的输出（缓冲不清空）。
+    #[allow(dead_code)]
+    pub(crate) fn take(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// 装一个只写缓冲的线程局部默认 subscriber（debug 及以上），返回守卫与
+/// 缓冲：本线程上 poll 的请求（oneshot）打的日志都进缓冲。不装全局，免
+/// 全套件并行串扰；守卫析构即还原。
+///
+/// 适用边界：要捕的日志点不能被同一测试二进制里**并行跑的别的用例**先
+/// 求值——tracing 的 callsite 兴趣缓存是进程级且粘住的，日志点若先在
+/// 没有 subscriber 的线程上第一次求值就被钉成 never，这里装了也捕不到
+///（实测约 1/20 概率）。会并行触达同一日志点的用例，单独成文件。
+///
+/// `#[allow(dead_code)]`：同 [`DataDir`] 的 per-binary subset 豁免。
+#[allow(dead_code)]
+pub(crate) fn log_capture() -> (tracing::dispatcher::DefaultGuard, SharedBuf) {
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .finish();
+    let dispatch = tracing::Dispatch::new(sub);
+    (tracing::dispatcher::set_default(&dispatch), buf)
+}
