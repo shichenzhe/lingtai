@@ -1593,7 +1593,15 @@ pub struct DueArgs {
 }
 ```
 
-- [ ] **Step 5: `crates/lingtai-cli/src/cli/commands/due.rs`**——模块文档改为 5 行（缺省不限窗、`--max-lines` 客户端截断），`execute` 改为：
+- [ ] **Step 5: `crates/lingtai-cli/src/cli/commands/due.rs`**——模块文档改为下面 5 行（缺省不限窗、`--max-lines` 客户端截断），`execute` 改为：
+
+```rust
+//! due 子命令：到期目录面——已触发未 ack 的提醒行
+//! （`<id>：<body 首行>（due <trigger_at>）` 行目录——hooks 会话注入用；
+//! 谓词/ack/升序在 serve 单点，`list_due` trait 面）。缺省不限时间窗
+//! （未 ack 不出局；`--due-window-secs` 传值才按窗口筛）；`--max-lines`
+//! 缺省 200，客户端截断。原文直出、空结果零输出（hook 契约零噪音）。
+```
 
 ```rust
 pub fn execute(args: DueArgs) -> Result<()> {
