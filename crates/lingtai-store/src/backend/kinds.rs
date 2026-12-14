@@ -19,15 +19,9 @@ pub const EVENT_MEMORY_ACK: &str = "memory.ack";
 /// 用户名或 `"agent"`），「谁 ack 的」审计可辨。
 pub(crate) const PROSPECTIVE_ACTOR: &str = "prospective";
 
-/// 到期目录批上限（消费面——mcp `list_due` / serve
-/// `GET /api/due` 两调用方共用单源）：due 行天然稀疏（提醒的消费节奏），
-/// 200 与 serve 扫描批（due_sched `MEMORY_DUE_BATCH`）同量级；升序 +
-/// LIMIT = 超限保最老（最逾期优先呈现）。病态堆积（数百条未 ack）属
-/// 治理面（stats prospective 段排障），不扩目录面。
-/// **serve `/api/due` 的 LIMIT-截断边缘**：行级可见视图
-/// 是 SQL LIMIT **之后**的内存后滤——不可见行填满上限时可见行可能被截
-/// （病态：堆积 × 越权视角叠加；due 行稀疏前提下不可达）。根治须视图
-/// 谓词下推 SQL（`list_memories_ranged` 同构）。
+/// 到期目录批上限（mcp `list_due` / serve `GET /api/due` 共用单源）：升序 + LIMIT，
+/// 超限保最老——不限窗下积压的未 ack 行会占满列面，`lingtai due` 截断时出尾注提示。
+/// 已知边界：行级可见视图是 LIMIT 之后的内存后滤，不可见行填满上限时可见行可能被截。
 pub const DUE_CATALOG_LIMIT: u32 = 200;
 
 /// 到期窗口秒数的饱和上界：三重险面中最紧的是

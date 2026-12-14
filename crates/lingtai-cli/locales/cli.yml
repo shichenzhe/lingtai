@@ -257,6 +257,12 @@ eval.note_skipped:
 handoff.inbox_more:
   zh: '共 %{n} 张活跃交接单未列出，完整清单用 MCP 工具 handoff_list 查看。'
   en: '%{n} more active handoff notes are not listed — call the handoff_list tool for the full list.'
+due.more_unlisted:
+  zh: '另有 %{n} 条更晚触发的提醒未列出——调大 --max-lines 可看全部。'
+  en: '%{n} later reminders are not listed — raise --max-lines to see them all.'
+due.more_unlisted_capped:
+  zh: '另有至少 %{n} 条更晚触发的提醒未列出（已到 200 行的目录上限）——先 ack 掉已处理的，或用 --due-window-secs 缩小范围查看。'
+  en: 'At least %{n} later reminders are not listed (the 200-row catalog cap is full) — ack the handled ones first, or narrow the range with --due-window-secs.'
 
 # ---- session flush（会话结束 hook 的待发队列）----
 flush.summary:
