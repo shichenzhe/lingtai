@@ -1268,9 +1268,8 @@ pub(crate) async fn slot_judge(
 
 ```rust
     /// 全参构造（serve 的 /mcp 直连落点：`default_scope` / `owner` 与
-    /// `[dream] default_user` 同键注入，`auto_review` 取 `[governance]`
-    /// 自动审策略，None = 关）。策略与判定槽同时装进门面的提案自动审
-    /// 闸——REST 提案路由与直连工具面共用这一份。
+    /// `[dream] default_user` 同键注入，`auto_review` 取自动审策略，None =
+    /// 关）。策略与判定槽同时装进门面的提案自动审闸，REST 与直连面共用。
     pub fn new(
         lt: Arc<Lingtai>,
         default_scope: impl Into<String>,
@@ -1379,6 +1378,13 @@ impl lingtai_memory::ProposalJudge for SlotJudge {
 方法体内标注「actor 恒 "agent"」「身份联动递延」的旧注释一并改成与现状一致的说法（actor = operator 在场时的会话用户名，缺省 "agent"）。
 
 6b. `MemoryBackend` 契约里 `propose_edit` / `propose_edit_as` / `propose_deprecate` / `propose_deprecate_as` 的 rustdoc（`crates/lingtai-mcp/src/lib.rs:392-419`）补一句自动审语义：提案行先落 pending，个人域 + 策略在场时同调用内应用并返回目标行（direct 形态决策在门面；rest 形态由 serve 端同一门面判定）。
+四个方法**一个都不能漏**；其中 `propose_deprecate_as` 的 rustdoc 整体换成：
+
+```rust
+    /// 身份感知 deprecate 提案：自动审语义同 [`Self::propose_deprecate`]；
+    /// rest 形态显式委托 [`MemoryBackend::propose_deprecate`]（治理在 serve
+    /// 端——同 [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
+```
 
 - [ ] **Step 7: `crates/lingtai-server/src/api/memories.rs`**——两个处理器改调 reviewed：
 
@@ -1426,8 +1432,7 @@ impl lingtai_memory::ProposalJudge for SlotJudge {
 ```rust
 /// 锚形态：`[dream] default_user = "accept"` 部署的真 `run()` 起服下，
 /// 无身份 /mcp 会话调 `memory_edit`——`personal:accept` 目标行放行并同
-/// 调用自动应用（无鉴权缺省自动审）、`personal:bob` 目标行拒 "outside
-/// operator scope"（`dream_owner` 接线行）。
+/// 调用自动应用（无鉴权缺省自动审），`personal:bob` 目标行拒（owner 接线行）。
 ```
 
 第二条改为
