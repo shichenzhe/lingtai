@@ -286,11 +286,9 @@ pub(super) async fn patch_memory(
     }
 }
 
-/// POST /api/memories/{id}/edit-proposal（spec §5）：{body?, title?,
-/// tags?, confidence?} 至少一项 → 门面 propose_edit_reviewed → 200
-/// 提案 Dto（个人域 + 自动审开启时同调用内应用并返回目标行）。
-/// 门 = Writer-on-目标scope（沿 PATCH get→denied 顺序）；actor =
-/// guard.actor()，缺失回落 x-lingtai-actor 头（rest 面=传输身份）。
+/// POST /api/memories/{id}/edit-proposal：{body?, title?, tags?, confidence?} 至少一项 →
+/// 门面 propose_edit_reviewed → 200 提案 Dto（个人域 + 自动审开启时同调用内应用并返回
+/// 目标行）。门 = Writer-on-目标scope（沿 PATCH 顺序）；actor = guard.actor() 或 x-lingtai-actor 头。
 #[derive(Deserialize)]
 pub(super) struct EditProposalRequest {
     #[serde(default)]
