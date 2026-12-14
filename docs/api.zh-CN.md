@@ -44,7 +44,7 @@
 | `/api/memories/{id}/ack` | POST | 行 scope 的 admin（status 面同门） | 到期提醒消费确认——`trigger_at`/`fired_at` 归零、行保留；幂等 `200 {acked:n}` |
 | `/api/memories/{id}/versions` | GET | reader | 版本链列表 |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | 回滚到第 N 号快照 |
-| `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 编辑提案——个人库且自动审开启时同调用内应用，否则门禁（批准前目标不动） |
+| `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 编辑提案——个人库且自动审开启、编辑后内容判定达阈值时同调用内应用，否则门禁（批准前目标不动） |
 | `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer | 弃用提案——个人库且自动审开启时同调用内应用，否则门禁 |
 | `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽，留给单次大体量的导入；其余 JSON 端点沿框架缺省 2 MiB。session-end hook 自 2026-12-13 起经适配器路径逐段上送，不再整文件上送） |
 | `/api/index` | GET | reader | scope 索引视图（MEMORY.md 式列表） |
@@ -106,7 +106,7 @@
 
 **版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。每行除 `version_no`/`actor`/`reason`/`at` 外带结构化 `snapshot` 对象（additive）：改动前记忆形态的 13 键 JSON 对象（id / type / scope / title / body / confidence / status / tags / sources / created_at / modified_at / last_accessed_at / occurred_at——TTL 与 prospective 三键 `expires_at` / `trigger_at` / `fired_at` 不入快照），供内容 diff（Web UI「对比相邻版本」与回滚摘要消费）；服务端解析，损坏快照降级为 `null` 不炸列表。未知 id 在此答 200 `[]` 而非 404。回滚只覆盖 type / scope / title / body / confidence / status / tags / sources / created_at / occurred_at（列落地前写入的 12 键快照保留该行现值）——不还原这三个未入快照的键（行保留当前 TTL / 触发状态）——未知版本号 → 404。
 
-**门禁提案**——创建独立的 **pending 提案行**；个人库且自动审开启时提案同调用内应用（见上面两条路由行）、目标随即改动，其余情况提案待审期间目标不动：
+**门禁提案**——创建独立的 **pending 提案行**；个人库且自动审开启时提案同调用内应用（edit 须编辑后内容判定达阈值，deprecate 不设阈值——见上面两条路由行）、目标随即改动，其余情况提案待审期间目标不动：
 
 - edit：`POST /api/memories/{id}/edit-proposal` body `{body?, title?, tags?, confidence?}`（至少一项内容字段）；deprecate：`POST /api/memories/{id}/deprecate-proposal` body `{reason}`（必填）。两者都返回 200——个人库自动审形态返回应用后的目标行，其余返回提案行 DTO。
 - 提案的 `sources` 携带 `lt:edit:<目标id>` / `lt:deprecate:<目标id>` 溯源指针，评审期间目标行照常提供检索服务；
@@ -420,13 +420,13 @@ HTTP/1.1 409 Conflict
 - `GET` 列全部订阅 `{id, url, kinds, enabled, last_delivered_id, created_at, secret_tail}`，secret 脱敏为 `secret_tail`（尾 4 位）；
 - `PATCH {url?, kinds?, enabled?}` 部分更新（未传不动）并答 200 + 行；`DELETE` 删除——204；两者未知 id 都答 404；
 - 审计 `webhook.created/updated/deleted`；payload 永不含 secret；
-- 投递本身是 events 流拉取式：按订阅、按序投递，队头阻塞（失败事件挡住其后的，直到成功或重试耗尽——未实现乱序并行投递），at-least-once、指数退避 + 死信禁用。**接收方契约**：每个事件一次 `POST <url>`，带 JSON 信封 `{id, kind, actor, payload, at}` 与头 `X-Lingtai-Event`（kind）/ `X-Lingtai-Delivery`（每次投递一枚——去重键）/ `X-Lingtai-Signature: sha256=<HMAC-SHA256(secret, 原始请求体)>`，`User-Agent: lingtai-webhook`；任一 2xx 即成功，超时 10s，保留系统代理设置。重试耗尽的事件被跳过并落一条 `webhook.skipped` 事件（自反馈守卫：被跳过的事件本身是 `webhook.skipped` 时不再生成新的）。调度旋钮见 [docs/configuration.md](configuration.zh-CN.md) §10；端到端示例见 [docs/recipes/handoff-im-webhook.md](recipes/handoff-im-webhook.md)；拉起无头 Agent 的到期提醒接收器见 [docs/recipes/due-reminder-webhook.md](recipes/due-reminder-webhook.md)。
+- 投递本身是 events 流拉取式：按订阅、按序投递，队头阻塞（失败事件挡住其后的，直到成功或重试耗尽——未实现乱序并行投递），at-least-once、指数退避 + 死信禁用。**接收方契约**：每个事件一次 `POST <url>`，带 JSON 信封 `{id, kind, actor, payload, at}` 与头 `X-Lingtai-Event`（kind）/ `X-Lingtai-Delivery`（每次投递尝试新铸一枚，重试会换号——不是去重键；接收方按信封 `id` 去重）/ `X-Lingtai-Signature: sha256=<HMAC-SHA256(secret, 原始请求体)>`，`User-Agent: lingtai-webhook`；任一 2xx 即成功，超时 10s，保留系统代理设置。重试耗尽的事件被跳过并落一条 `webhook.skipped` 事件（自反馈守卫：被跳过的事件本身是 `webhook.skipped` 时不再生成新的）。调度旋钮见 [docs/configuration.md](configuration.zh-CN.md) §10；端到端示例见 [docs/recipes/handoff-im-webhook.md](recipes/handoff-im-webhook.md)；拉起无头 Agent 的到期提醒接收器见 [docs/recipes/due-reminder-webhook.md](recipes/due-reminder-webhook.md)。
 
 **回放**（`POST /api/webhooks/{id}/replay`）——body `{after?}` = 某条既有 events ULID：投递游标回拨到该事件**之后**；不传/空 = 回拨到最早（全量回放，补订阅前历史与故障窗口漏投）。JSON body 本身必带——全量回放发 `{}`；不带 body 的请求是 extractor 4xx，不会被读成「未传」：
 
 - 未知 id → 404；禁用订阅 → 409（错误体言明先 `PATCH enabled=true`）；`after` 之后没有任何事件 → 400——探测的是「`after` 之后的第一条事件」，所以未知 ULID 与合法但已是最新的 ULID 同样 400（其后没有可补的事件）；
 - 响应 `200 {replayed_from, note}`——既有调度器自下个 tick 起补投（零新投递逻辑；按时间点回放的 `since=RFC3339` 形态暂未提供，客户端自行换算 ULID）；
-- 重放投递仍是 at-least-once——接收方按 `X-Lingtai-Delivery` / `X-Lingtai-Event` 信封头去重；退避/死信语义全部继承；
+- 重放投递仍是 at-least-once——接收方按签过名的信封 `id` 去重（投递号每次尝试都会换）；退避/死信语义全部继承；
 - 审计 `webhook.replayed`（payload：webhook_id/url/after，永不含 secret）。
 
 ### 1.10 认证：LDAP login、OAuth AS 组与 JWT 通道

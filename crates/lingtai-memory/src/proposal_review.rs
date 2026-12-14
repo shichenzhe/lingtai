@@ -37,7 +37,7 @@ pub struct ProposalGate {
 /// 一次判定的结论。
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProposalReviewVerdict {
-    /// 自动应用，携带落版本链的 reason。
+    /// 自动应用；携带的 reason 只作判定留痕，版本链落的是 apply 常量。
     Apply(String),
     /// 留 pending 交人工审批。
     KeepPending,

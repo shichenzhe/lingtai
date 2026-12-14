@@ -888,7 +888,7 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 
 ## 5. 写入与生效（怎么进·路）
 
-三条入口路径决定一切如何生效，由下图承载：**人/agent 面先落 pending**（REST save、MCP `memory_add`——达 active 唯经人工批准或自动审政策，§7.3）；**dream 管道自动批准直 active**（§7.3）；**agent 改既有记忆走提案门**（§8.2——人批准前目标行零改动）。三条路之下的安全网是可回滚的版本链 + 可回放的 events 审计。
+三条入口路径决定一切如何生效，由下图承载：**人/agent 面先落 pending**（REST save、MCP `memory_add`——达 active 唯经人工批准或自动审政策，§7.3）；**dream 管道自动批准直 active**（§7.3）；**agent 改既有记忆走提案门**（§8.2——个人库且自动审策略在场时提案同调用内应用、actor 记 `auto`；其余人批准前目标行零改动）。三条路之下的安全网是可回滚的版本链 + 可回放的 events 审计。
 
 ![写入三径与落点](images/write-paths.zh-CN.svg)
 
@@ -1111,7 +1111,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：七 pass 
 - merge 等价即并（早入者软删归档、不产新批准）；audit 三分支仲裁；
 - 人工质控收窄至 unverifiable 兜底；`/app/review` 队列 = unverifiable + 存量未裁行（已退役 feedback pass 隔离出的行是 `audit_unverifiable` 形态的存量，照现行流程裁决）。否决回路：恢复此类行回 active 即人工否决（审核页落款 `veto:review`）；dream 侧抑制按**落款前缀**判定——版本链已有 `audit: unverifiable` 条目的行 audit 级跳过，故恢复行虽重回抽样池，否决仍然持久生效；否决计数与分源分列在 stats `invalidation` 持续可观测；
 - confidence 降为遥测字段，**由写入面判定器填充**（`[governance] judge_confidence`，缺省开——每次用户写入一次模型调用给分；无判定器取缺省 0.5，调用失败则不对该行自动批准）；REST save / MCP memory_add **先落 pending**——到达 active 只有三条路：(a) 人工批准；(b) 自动审政策：显式 `[governance] auto_approve_min_confidence`，或鉴权链未挂载（无鉴权部署）且该键未设时缺省注入 min=0.5（无判定模型时置信度取缺省 0.5，故非 procedural 写入会以 `auto:confidence>=0.5` 自动批；procedural 豁免；判定调用失败留审）；(c) dream 管道的自动批准。
-- 自动审细节：策略在行落 pending 之后才运行（`add_reviewed`）；可选的 `[governance] auto_approve_conflict_floor` 会在同 scope Active 的 BM25 top-5（排除自身）命中分数 ≥ floor 时把该行留审——预检遇检索失败 fail-open 放行；留审的行落 `memories.added`，自动批准的落 `memories.approved`（actor `auto`，reason `auto:confidence>=<min>`）；`extract_on_add` 拆出的条目逐条走同一道 pending/自动批门。
+- 自动审细节：策略在行落 pending 之后才运行（`add_reviewed`）；可选的 `[governance] auto_approve_conflict_floor` 会在同 scope Active 的 BM25 top-5（排除自身）命中分数 ≥ floor 时把该行留审——预检遇检索失败 fail-open 放行；留审的行落 `memories.added`，自动批准的落 `memories.approved`（actor `auto`，reason `auto:confidence>=<min>`）；`extract_on_add` 拆出的条目逐条走同一道 pending/自动批门。同一策略也审个人库的 edit / deprecate 提案：应用落 `memory.edit_applied` / `memory.deprecate_applied`、actor 记 `auto`（不落 `memories.approved`）。
 
 ### 7.4 pass 目录
 
@@ -1300,7 +1300,7 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 
 ## 8. 治理（怎么管）
 
-治理叠在写入路径之上：append-only events 审计（§8.1）、两条人工裁决流——矛盾裁决与 agent 提案门（§8.2，由下图承载）、per-user 导出/抹除生命周期（§8.3）——§8.4 把同一栈收拢为记忆投毒防御矩阵。
+治理叠在写入路径之上：append-only events 审计（§8.1）、两条裁决流——矛盾裁决与 agent 提案门（人工裁决，或个人库的自动审——§8.2，由下图承载）、per-user 导出/抹除生命周期（§8.3）——§8.4 把同一栈收拢为记忆投毒防御矩阵。
 
 ![治理流：矛盾裁决与提案门](images/governance-flows.zh-CN.svg)
 
@@ -1329,7 +1329,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 
 **过门禁自编辑形态（agent 只走提案）。**
 
-- 批准走唯一裁决面（`POST /{id}/status` / UI 状态按钮，Admin 门不变）。Lingtai 门面在该处检测提案行并**单事务** apply：edit 先版本链快照再全量改写 + 重嵌；deprecate 把目标置 conflict（「过时勿信但可追溯」）；提案行同事务归档；驳回只归档提案行，目标不动。
+- 批准经两扇门进同一门面 apply 分支——人工（`POST /{id}/status` / UI 状态按钮，Admin 门不变）与自动（个人库的 edit / deprecate 提案，自动审策略在场时同调用内应用、actor 记 `auto`）。Lingtai 门面在该处检测提案行并**单事务** apply：edit 先版本链快照再全量改写 + 重嵌；deprecate 把目标置 conflict（「过时勿信但可追溯」）；提案行同事务归档；驳回只归档提案行，目标不动。
 - 每目标同时至多一条 open 提案（edit/deprecate 不分）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文。
 - 信任边界（如实记）：direct 面 team/project 目标操作员可提案（受信操作员原则——批准门仍在 Admin）；personal 目标有镜像 source_view 的 owner 自查门。
 

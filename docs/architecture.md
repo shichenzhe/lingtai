@@ -963,7 +963,7 @@ Boundaries: an unmapped project sets tiers freely (no ceiling); `personal:*` is 
 
 ## 5. Write Paths and Effectiveness (How You Get In: the Road)
 
-Three entry paths govern how anything becomes effective, and the figure carries them: **human/agent faces land pending first** (REST save, MCP `memory_add` — they reach active only through human approval or the auto-review policy, §7.3); **the dream pipeline auto-approves straight to active** (§7.3); **agents editing existing memories go through the proposal gate** (§8.2 — the target row stays untouched until a human applies the proposal). The safety net underneath all three is the rollback-able version chain plus the replayable events audit.
+Three entry paths govern how anything becomes effective, and the figure carries them: **human/agent faces land pending first** (REST save, MCP `memory_add` — they reach active only through human approval or the auto-review policy, §7.3); **the dream pipeline auto-approves straight to active** (§7.3); **agents editing existing memories go through the proposal gate** (§8.2 — in a personal library under the auto-review policy the proposal is applied in the same call with actor `auto`; otherwise the target row stays untouched until a human applies the proposal). The safety net underneath all three is the rollback-able version chain plus the replayable events audit.
 
 ![Write paths and landing states](images/write-paths.svg)
 
@@ -1191,7 +1191,7 @@ The four pipelines' outputs take effect **with zero human touch**:
 - merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches;
 - human quality control narrows to the unverifiable fallback; the `/app/review` queue = unverifiable + legacy unadjudicated rows (rows quarantined by the retired feedback pass are `audit_unverifiable`-kind stock and follow the current adjudication flow). The veto loop: restoring such a row to active is a human veto (the review page signs it `veto:review`); dream-side suppression is keyed on the **endorsement prefix** — audit skips a row whose version chain already carries an `audit: unverifiable` entry, so the veto sticks even though the restored row re-enters the sampling pool; the veto counter and per-source split stay observable in stats `invalidation`;
 - confidence becomes a telemetry field **populated by the write-face judge** (`[governance] judge_confidence`, default on — one LLM call scores each user write; without a judge the default 0.5 applies, and a failed call withholds auto-approval for that row); REST save / MCP memory_add land **pending first** — they reach active only through (a) human approval, (b) the auto-review policy: an explicit `[governance] auto_approve_min_confidence`, or — when the auth chain is not mounted (an unauthenticated deployment) and the key is unset — a default-injected min=0.5 (without a judge model the confidence is the default 0.5, so non-procedural writes auto-approve with reason `auto:confidence>=0.5`; procedural is exempt; a failed judge call stays pending), or (c) the dream pipelines' auto-approval.
-- Auto-review details: the policy runs after the row has landed pending (`add_reviewed`); an optional `[governance] auto_approve_conflict_floor` holds the row for review when a same-scope Active BM25 top-5 hit (self excluded) scores ≥ floor — the pre-check fails open on a retrieval failure; a row left pending lands `memories.added`, an auto-approved one `memories.approved` (actor `auto`, reason `auto:confidence>=<min>`); the `extract_on_add` split entries each walk the same pending/auto-approve gate.
+- Auto-review details: the policy runs after the row has landed pending (`add_reviewed`); an optional `[governance] auto_approve_conflict_floor` holds the row for review when a same-scope Active BM25 top-5 hit (self excluded) scores ≥ floor — the pre-check fails open on a retrieval failure; a row left pending lands `memories.added`, an auto-approved one `memories.approved` (actor `auto`, reason `auto:confidence>=<min>`); the `extract_on_add` split entries each walk the same pending/auto-approve gate. The same policy also reviews edit / deprecate proposals on personal libraries: an applied proposal lands `memory.edit_applied` / `memory.deprecate_applied` with actor `auto` (never `memories.approved`).
 
 ### 7.4 The Pass Catalog
 
@@ -1379,7 +1379,7 @@ The lifecycle boundaries of what enters and leaves the ledger (the column-level 
 
 ## 8. Governance (How It Is Governed)
 
-Governance stacks on the write paths: the append-only events audit (§8.1), the two human adjudication flows — conflict resolution and the agent proposal gate (§8.2, carried by the figure) — and the per-user export/erasure lifecycle (§8.3) — with §8.4 collecting the same stack into a memory-poisoning defense matrix.
+Governance stacks on the write paths: the append-only events audit (§8.1), the two adjudication flows — conflict resolution and the agent proposal gate (by a human, or by the personal-library auto-review — §8.2, carried by the figure) — and the per-user export/erasure lifecycle (§8.3) — with §8.4 collecting the same stack into a memory-poisoning defense matrix.
 
 ![Governance flows: conflict adjudication and the proposal gate](images/governance-flows.svg)
 
@@ -1408,7 +1408,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 
 **The gated self-edit form (agents edit by proposal).**
 
-- Approval flows through the single adjudication face (`POST /{id}/status` / the UI status button, Admin gate unchanged), where the Lingtai facade detects a proposal row and applies it in **one transaction** (edit: version-chain snapshot then full-content rewrite + re-embed; deprecate: target to conflict — "outdated but traceable"; the proposal row archives in the same transaction; rejection archives the proposal row only, the target untouched).
+- Approval reaches the same facade apply branch by two doors — human (`POST /{id}/status` / the UI status button, Admin gate unchanged) and automatic (personal-library edit / deprecate proposals under the auto-review policy, applied in the same call with actor `auto`) — where the Lingtai facade detects a proposal row and applies it in **one transaction** (edit: version-chain snapshot then full-content rewrite + re-embed; deprecate: target to conflict — "outdated but traceable"; the proposal row archives in the same transaction; rejection archives the proposal row only, the target untouched).
 - At most one open proposal per target (edit/deprecate alike); audit events `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` record the proposal lifecycle without memory bodies.
 - Trust boundary (declared): on the direct face, team/project-scope targets are proposable by the operator (the trusted-operator doctrine — the approval gate stays Admin); personal targets carry an owner self-check mirroring source_view.
 

@@ -338,8 +338,8 @@ async fn delete(
 /// [`StoreBackend::list_events_since`] `(after, 1)` 非空即判「after 在场
 /// 或其后有事件」（语义 = 非法 after 400；合法但即最新的事件同样 400
 /// ——其后无事件可补，回放本无事可做）。重投即 at-least-once 重复
-/// （接收方按 `X-Lingtai-Delivery`/`X-Lingtai-Event` 信封头
-/// 去重，退避/死信语义全继承投递调度器）。audit `webhook.replayed`
+/// （接收方按信封 `id` 去重——投递号每次尝试都会重铸；退避/死信
+/// 语义全继承投递调度器）。audit `webhook.replayed`
 /// （payload: webhook_id/url/after——沿既有审计族，永不含 secret）。
 async fn replay(
     State(st): State<Arc<AppState>>,
