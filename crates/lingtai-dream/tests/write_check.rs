@@ -394,7 +394,7 @@ async fn contradiction_without_correction_stays_pending_and_unverifiable_passes(
 }
 
 /// 判别模型用显式 null 表示「给不出更正」：按相反无更正处置（留
-/// pending），不当解析失败——否则该留 pending的那类条目会照写 active。
+/// pending），不当解析失败——否则该留 pending 的那类条目会照写 active。
 #[tokio::test]
 async fn explicit_null_correction_is_treated_as_no_correction() {
     let dir = tempfile::tempdir().unwrap();
