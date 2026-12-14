@@ -1991,6 +1991,7 @@ exit 0
             "http",
             "json",
             "os",
+            "signal",
             "subprocess",
             "sys",
             "tempfile",

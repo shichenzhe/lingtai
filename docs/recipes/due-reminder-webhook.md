@@ -8,14 +8,14 @@
 
 - 订阅：`POST /api/webhooks {url, kinds?, secret?}`（仅超管）——显式给出
   secret 须 ≥16 字符，省略则服务端生成 32 字节 hex，且仅在 201 响应中
-  全量出现**一次**（之后的列表/更新只回尾 4 位）；kinds 精确匹配；
+  全量出现**一次**（之后的列表/更新只回尾 4 位）；kinds 条目是事件 kind 或 `prefix.*` 通配；
 - 投递：每个事件一次 `POST <url>`，带 JSON 信封 `{id, kind, actor,
   payload, at}` 与头 `x-lingtai-event`（kind）/ `x-lingtai-delivery`
-  （每次投递一枚——接收端去重键）/ `x-lingtai-signature:
-  sha256=<HMAC-SHA256(secret, 原始请求体)>`；任一 2xx 即成功，单次
-  超时 10s；at-least-once——非 2xx / 超时按指数退避重试（单订阅队头
-  阻塞保序），重试耗尽落一条 `webhook.skipped` 事件并跳过，连续跳过
-  达阈值会自动禁用订阅；
+  （每次投递尝试新铸一枚——重试会换号，不能当去重键）/
+  `x-lingtai-signature: sha256=<HMAC-SHA256(secret, 原始请求体)>`；
+  任一 2xx 即成功，单次超时 10s；at-least-once——非 2xx / 超时按
+  指数退避重试（单订阅队头阻塞保序），重试耗尽落一条
+  `webhook.skipped` 事件并跳过，连续跳过达阈值会自动禁用订阅；
 - `memory.due` 事件：serve 的到期扫描调度器在 `trigger_at` 到点的
   active 行上落档——payload 形状 `{memory_id, body, trigger_at, scope}`，
   actor 恒为系统常量 `prospective`。
@@ -41,13 +41,17 @@ serve 侧的回环，不是接收器所在的机器。
 --selftest` 可跑内建协议自检）。职责：
 
 - **验签**：`x-lingtai-signature` 恒时比较，缺失/异形/篡改一律 401；
-- **去重**：按 `x-lingtai-delivery` 头对 at-least-once 的重投幂等
-  （状态文件一行一个投递 id，超界自动压缩）；
+- **去重**：按信封里的**事件 id** 幂等——投递端重试同一事件时会换新的
+  投递号，不变的只有事件 id（状态文件一行一个事件 id，超界自动压缩；
+  要让同一事件重跑，删掉状态文件里对应那一行）；
 - **快速 204**：验签通过先回包再干活——投递端时限 10s，慢活一律后台；
 - **单飞闸**：进程内一次只跑一个无头 Agent；Agent 在跑时到达的第二条
   跳过（提醒留在到期清单，下次会话启动的 hook 仍会列出）；
-- **后台无头 Agent**：一次性 MCP 配置写临时目录（0600，跑完即删，
-  访问令牌只在配置头里），子进程环境剔除 `LINGTAI_WEBHOOK_SECRET`。
+- **后台无头 Agent**：一次性 MCP 配置写临时目录（0600，进程退出即删，
+  拉起失败也删；访问令牌只在配置头里），子进程环境剔除
+  `LINGTAI_WEBHOOK_SECRET`；超过 `LINGTAI_DUE_TIMEOUT` 结束它的整个
+  进程组（提醒留在到期清单）。接收器进程被硬杀（SIGKILL）时，在跑的
+  子进程与它的一次性配置会残留到系统清理临时目录。
 
 环境变量（与源文件 docstring 一致）：
 
@@ -62,6 +66,7 @@ serve 侧的回环，不是接收器所在的机器。
 | `LINGTAI_CLAUDE_MODEL` | 传给无头 Agent 的 `--model`（缺省不传） |
 | `LINGTAI_DUE_ALLOWED_TOOLS` | 逗号分隔的工具白名单（缺省 = 记忆库六件） |
 | `LINGTAI_DUE_PORT` | 监听端口（缺省 9092，只绑 127.0.0.1） |
+| `LINGTAI_DUE_TIMEOUT` | 无头 Agent 运行时限（秒；缺省 600，0 = 不限） |
 
 ```bash
 LINGTAI_WEBHOOK_SECRET=<订阅时下发的 secret> \
@@ -100,6 +105,9 @@ curl http://127.0.0.1:9092/healthz    # 回 ok
 - **401**：接收器的 `LINGTAI_WEBHOOK_SECRET` 与订阅不一致，或中间层
   （反代等）改写了请求体——签名对的是原始字节；
 - **204 但 Agent 没动**：看 `~/.lingtai/reminders/agent.log`；`claude`
-  不在 PATH 时设 `LINGTAI_CLAUDE_BIN` 指到可执行文件；
+  不在 PATH 时设 `LINGTAI_CLAUDE_BIN` 指到可执行文件。拉起本身失败
+  （可执行文件路径错等）的报错在接收器自己的 stderr，不在 agent.log；
+- **agent timeout**：无头 Agent 超过 `LINGTAI_DUE_TIMEOUT` 被结束——
+  模型慢或工具调用多时调大它；提醒仍在到期清单，下次会话启动会再列出；
 - **提醒一直在到期清单**：需要用户本人办的事不 ack 属预期；Agent
   在跑时到达的第二条被跳过，下次会话启动的 hook 仍会列出。
