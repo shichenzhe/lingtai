@@ -75,7 +75,7 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 3. 应用与未应用的返回可辨：应用后返回目标行，未应用返回提案行。
 4. 审计链完整：提案事件记提出者；自动应用事件 actor `"auto"`；版本链可回滚。
 5. `lingtai due` / `GET /api/due` 缺省**无界**（未 ack 不消失）；显式窗口参数保留。
-6. hook 到期段加行数上限（30，与 Skill 目录同档）并把「过去 24h」改成「已触发、待确认」，提示无关提醒也 ack。
+6. hook 到期段加行数上限（30，与 Skill 目录同档）并把「过去 24h」改成「已触发、待确认」；尾行提示改为「与本会话无关的，向用户确认不再需要后再 ack」。
 7. 参考接收器 `integrations/reminders/due-wake.py` + 配方 `docs/recipes/due-reminder-webhook.md`：验签、去重、快速 2xx、后台无头 Agent 处理并 ack。
 8. 文档（api / configuration / architecture / integrations / deployment 升级须知 / CLAUDE-memory.md）+ 两语同步。
 
@@ -200,7 +200,8 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 ### 4.2 hook：行数上限与文案
 
 - `DueArgs` 增 `--max-lines`（缺省 200，与 `memory view` / `skills` 的形态一致）；`lingtai due` 在渲染前 `truncate(max_lines)`。trait 面不变（store 仍取 `DUE_CATALOG_LIMIT` 200，供 CLI 再截）。
-- `session-start.sh` 调用改为 `lingtai due --scope ... --max-lines 30`；标题由「已触发待处理的事项（过去 24h）」改为「已触发、待确认的事项（按触发时间先后，最多列 30 条）」；尾行提示由「处理完成后调用 reminder_ack 摘除提醒」改为「处理完成后调用 reminder_ack 摘除提醒；与本会话无关的提醒也请 ack 摘除（未 ack 的会一直保留并在每次会话启动出现）」。
+- `session-start.sh` 调用改为 `lingtai due --scope ... --max-lines 30`；标题由「已触发待处理的事项（过去 24h）」改为「已触发、待确认的事项（按触发时间先后，最多列 30 条）」；尾行提示由「处理完成后调用 reminder_ack 摘除提醒」改为「处理完成后调用 reminder_ack 摘除提醒；与本会话无关的，向用户确认不再需要后再 ack——未 ack 的提醒会一直保留，每次会话启动都会出现」。
+  - 不写「与本会话无关的也请 ack」：交互会话里的 Agent 分不清「与本会话无关」与「用户不再需要」，静默 ack 会让人漏掉仍要办的事；与无头 Agent 提示词里「需要用户本人动手的不要 ack」同口径（R-E-14）。
 - `integrations/claude-code/CLAUDE-memory.md` 的「过去 24h」表述同步；`lingtai install claude-code` 重跑是既有升级路径。
 - 已安装 hook 副本的升级须知：deployment 两语提一句（重跑 install）。
 
@@ -246,7 +247,7 @@ B 面：
 
 7. `args` 解析：不传 `--due-window-secs` → `None`；传值解析；`--max-lines` 缺省 200。CLI 薄测（`cli_e2e.rs` 或 args 单测）。
 8. REST `/api/due`：缺省（无 `window_secs`）返回窗口外已触发行（播种一条 fired_at 在 25h 前的行）；显式 `window_secs=3600` 排除它；`lingtai due` 不传窗口同样列出、`--due-window-secs 3600` 排除。
-9. `lingtai due --max-lines 2` 只出两行；hook 脚本常量锁（install.rs 的 `session_start_hook_emits_due_block` 更新为带 `--max-lines 30` 与「待确认」「无关也 ack」文案）。
+9. `lingtai due --max-lines 2` 只出两行；hook 脚本常量锁（install.rs 的 `session_start_hook_emits_due_block` 更新为带 `--max-lines 30` 与「待确认」「无关的先向用户确认再 ack」文案）。
 10. `render_due_catalog` 不变（D 批刚锁定形态）。
 11. 接收器：静态守卫（文件存在、仅标准库 import、签名比较用 `compare_digest`）；行为矩阵交给 E1。
 
@@ -292,7 +293,7 @@ B 面：
 
 1. **自动应用放大偏差**：模型判分把低质编辑判高。缓解：同一判定器已有新增面质量两键（`auto_approved` / `conflict_opened_after`）回流；提案面事件 actor `auto` 可计量；rollback 可撤。欠账：提案面质量计数（§七）。
 2. **deprecate 无门槛**：策略开启即自动把个人记忆置 conflict。缓解：软失效可溯源 + rollback；`memory.deprecate_proposed` 事件保留；团队 / 项目仍人审。若观察期出现误弃，再评估给 deprecate 加「同类新事实存在」预检（§七）。
-3. **无界窗口的列面变大**：长期未 ack 提醒积累。缓解：hook 30 行上限 + Agent 规范「无关也 ack」；CLI/REST 仍可显式窗口。`DUE_CATALOG_LIMIT` 200 仍是硬上限。
+3. **无界窗口的列面变大**：长期未 ack 提醒积累。缓解：hook 30 行上限 + 尾行提示「无关的先向用户确认再 ack」；CLI/REST 仍可显式窗口。`DUE_CATALOG_LIMIT` 200 仍是硬上限。
 4. **接收器是非 Rust 交付物**：配方质量决定可用性。缓解：E1 协议矩阵 + E2 端到端；stdlib-only；不碰投递协议。
 5. **升级锐边**：已安装 hook 副本需重跑 `lingtai install claude-code`；无鉴权部署的提案行为变化写入 deployment 升级须知。
 6. **不变式**：不新增配置键、不新增 MCP 工具、不改 `MemoryBackend` 契约、不改 webhook 协议、不改 REST 提案路由的鉴权门。
