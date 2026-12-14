@@ -205,7 +205,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 |---|---|---|
 | `llm.chat.base_url/model/api_key` | 无 = 能力关 | 主 chat 模型；eval `--qa-judge` 同源消费。`api_key` 可缺省（无鉴权服务） |
 | `llm.chat.enable_thinking` | 不发送 | 思考模式开关，以 `chat_template_kwargs.enable_thinking` 透传；关思考实测大幅提速（Qwen3 系思考模型须配 `false`——否则正文留在 `reasoning_content`、该次调用按失败计）。缺键 = 请求体逐字节不变（零漂移） |
-| `llm.chat_small.*`（`base_url/model/api_key/enable_thinking`） | 无 = 判别 pass 全走主模型（零漂移） | 判别/抽取**小模型**（主/辅分级）——独立完整的 ChatCfg 形状。未配置或配置无效（base_url 不可解析等）时，启动单次 warn 后回退到主 `[llm.chat]` 客户端（同一 Arc 实例，行为逐字节一致）。路由明细见下 |
+| `llm.chat_small.*`（`base_url/model/api_key/enable_thinking`） | 无 = 判别类调用全走主模型（零漂移） | 判别/抽取**小模型**（主/辅分级）——独立完整的 ChatCfg 形状。未配置或配置无效（base_url 不可解析等）时，启动单次 warn 后回退到主 `[llm.chat]` 客户端（同一 Arc 实例，行为逐字节一致）。路由明细见下 |
 | `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝。已有库以库内向量维度为事实源：配置不符仅启动 warn 一次（此后新写入缺向量、检索报维度错——须人工对齐 `dims` 或重建库）。换成 `dims` 相同的另一个嵌入模型时，库内已有向量仍是旧模型算的：保存后跑一次 `lingtai embed --force`，让全库按新模型重算（可续跑：中断时报错里给出游标，用 `--cursor` 回传接着跑） |
 | `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无 = 无精排段 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传（未配则请求省略该字段——TEI 无 model 概念）；未知 format 启动明确报错；设置页有对应的「接口形态」下拉 |
@@ -213,7 +213,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 **在界面上覆盖**——五个槽位也可以不写配置文件，改在 `/app/settings` 页填写：取值存库（用 `[security] secrets_key` 主密钥加密，见 §2.3），**按槽整份覆盖**配置文件的对应段；配置文件仍是基线，清除某槽的覆盖即回到基线。保存后**即时生效**（在处理请求的进程上原地热刷新；其余进程——别的 api 副本、worker——约 30 秒内收敛，各自每 30 秒从库里重读一次、变了才重建客户端；无须重启）；嵌入模型的 `dims` 锁定为库内向量维度。保存前先校验、校验不过不落库：每个槽位的 `base_url` 须为 http(s)，chat 形态各槽与嵌入槽的 `model` 须非空，嵌入槽若带 `dims` 则须等于库内维度——任一槽不过整次保存被拒（400 并指名字段）。每个槽位带「测试连接」——发一次最小真实请求，不落库。设置页按槽位分页签（网址带 `#槽位`，可直达）；重排槽在页面上选「接口形态」（TEI / Cohere），TEI 形态不收模型名。保存时留空的密钥沿用——先看上一份库内覆盖，没有则取配置文件里的密钥（所以配置文件里已有密钥的槽位，在页面上只改地址不会把密钥弄丢）。
 
-**chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 encode 写入时的纵向校验（每条候选记忆对照源段原文）/ cross_check（encode 内挂的横向对账）/ entity / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
+**chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 encode 内的写入时校验（每条候选记忆入库前对照源段原文）/ 横向对账（encode 内挂的 on-write 钩子）/ entity / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
 
 **vision 详解**：
 
@@ -414,7 +414,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 未配置 | 行为 |
 |---|---|
 | `[llm.chat]` | dream 的 LLM 级每轮跳过（启动单次 warn），调度循环照常运行；检索不受影响 |
-| `[llm.chat_small]` | 判别 pass 走主 `[llm.chat]` 客户端（同一 Arc 实例） |
+| `[llm.chat_small]` | 判别类调用走主 `[llm.chat]` 客户端（同一 Arc 实例） |
 | `[llm.embedding]` | 检索退化纯 BM25（无向量路） |
 | `[llm.reranker]` | 无精排段 |
 | `[llm.vision]` | 图片引用原样保留 |
@@ -436,7 +436,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 **刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），定时采集任务这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
 
-**已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）；`dream.decay_soft_days` / `dream.decay_hard_days` / `dream.decay_type_days` / `dream.quality_sample`（随 dream decay / quality pass 一并退役）；`dream.audit_sample` / `governance.audit_auto_confidence`（随 dream 抽查 pass 一并退役）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键同样：残留行使 TOML 解析失败并指名该键。退役的 `dream.*` 键同样。客户端侧（§15）：`client.memory_dir` / `client.watch_scope`——随 `lingtai watch` 一并移除，残留行使 TOML 解析失败并指名该键，`config set` 也不再接受。
+**已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）；`dream.decay_soft_days` / `dream.decay_hard_days` / `dream.decay_type_days` / `dream.quality_sample`（随 dream decay / quality pass 一并退役）；`dream.audit_sample` / `governance.audit_auto_confidence`（随 dream 抽查 pass 一并退役）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键同样：残留行使 TOML 解析失败并指名该键。退役的 `dream.*` 键与 `governance.audit_auto_confidence` 同样。客户端侧（§15）：`client.memory_dir` / `client.watch_scope`——随 `lingtai watch` 一并移除，残留行使 TOML 解析失败并指名该键，`config set` 也不再接受。
 
 自 2026-12-13（奥卡姆批 B）起随检索反馈线退役的三键——**自该日起存量配置残留即启动失败**：TOML 解析被拒并报 ``unknown field `<键名>` ``。升级前先删掉这些行：
 
@@ -456,7 +456,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 缺省翻转（2026-12-14，奥卡姆批 D）——**两种情况都不影响启动，但缺省姿态变了**：`[mcp] skills_supply` 缺省改为 `false`（§14）。依赖旧缺省的配置升级后会失去原生 MCP skills 面——此前批准过 `lingtai:lingtai-<id>` 技能的 Claude Code 会发现技能清单消失；显式设 `skills_supply = true` 即恢复。已经显式写了该键的配置不受影响。同批退役了 `generate` 的 `skill-md` 目标与 `skill_list` / `skill_read` 两件工具——这几处锐边见 [deployment.zh-CN.md](deployment.zh-CN.md) §4.3。
 
-**2026-12-15（奥卡姆批 F）删除——带旧键启动即失败**：配置里有 `[dream] audit_sample` 或 `[governance] audit_auto_confidence` 时启动失败并报出键名，手删这两行即可。它们驾驭的抽查 pass 已退役——判决器改在 encode 里每条候选记忆入库前跑一次（写入时校验，见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7），encode 阶段的 token 量约为原来的 2.2–3.4 倍；`[dream] audit_on_write = false` 可把两道写入时检查一并关掉。
+**2026-12-15（奥卡姆批 F）删除——带旧键启动即失败**：配置里有 `[dream] audit_sample` 或 `[governance] audit_auto_confidence` 时启动失败并报出键名，手删这两行即可。它们驾驭的抽查 pass 已退役——判决器改在 encode 里每条候选记忆入库前跑一次（写入时校验，见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7.4），encode 阶段的 token 量约为原来的 2.2–3.4 倍；`[dream] audit_on_write = false` 可把两道写入时检查一并关掉。
 
 **未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段或子表（`[llm.chat]` 这类子表同样拒收未知键）。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
 

@@ -22,10 +22,10 @@
   <!-- encode -->
   <g>
     <rect x="249" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="315" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">encode</text>
-    <text x="315" y="127" font-size="10.5" fill="#5F6368" text-anchor="middle">transcript→episodic</text>
-    <text x="315" y="143" font-size="10.5" fill="#5F6368" text-anchor="middle">write-time check +</text>
-    <text x="315" y="159" font-size="10.5" fill="#5F6368" text-anchor="middle">cross_check hook</text>
+    <text x="315" y="107" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">encode</text>
+    <text x="315" y="122" font-size="10.5" fill="#5F6368" text-anchor="middle">transcript→episodic</text>
+    <text x="315" y="137" font-size="10.5" fill="#5F6368" text-anchor="middle">write-time check +</text>
+    <text x="315" y="152" font-size="10.5" fill="#5F6368" text-anchor="middle">cross_check hook</text>
   </g>
 
   <line x1="383" y1="122" x2="401" y2="122" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
@@ -93,5 +93,5 @@
   <text x="568" y="376" font-size="12.5" fill="#202124" text-anchor="middle">LLM output lands via auto-approval; safety net = version-chain rollback + events audit</text>
 
   <rect x="228" y="404" width="680" height="42" rx="9" fill="#F1F3F4"/>
-  <text x="568" y="430" font-size="12.5" fill="#202124" text-anchor="middle">judgment passes can route to a small model via [llm.chat_small]</text>
+  <text x="568" y="430" font-size="12.5" fill="#202124" text-anchor="middle">judgment calls can route to a small model via [llm.chat_small]</text>
 </svg>

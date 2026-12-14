@@ -50,15 +50,16 @@
   </g>
   <g>
     <rect x="170" y="247" width="170" height="76" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="255" y="271" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">Four dream pipelines</text>
-    <text x="255" y="291" font-size="10" fill="#5F6368" text-anchor="middle">encode · upgrade</text>
-    <text x="255" y="309" font-size="10" fill="#5F6368" text-anchor="middle">merge · promote …</text>
+    <text x="255" y="271" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">Dream pipelines</text>
+    <text x="255" y="291" font-size="10" fill="#5F6368" text-anchor="middle">encode · upgrade · merge</text>
+    <text x="255" y="309" font-size="10" fill="#5F6368" text-anchor="middle">profile · promote</text>
   </g>
   <line x1="344" y1="285" x2="376" y2="285" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
   <g>
     <rect x="380" y="247" width="130" height="76" rx="10" fill="#FDD663" stroke="#F9AB00" stroke-width="1.5"/>
     <text x="445" y="277" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">Auto-approve</text>
     <text x="445" y="297" font-size="10.5" fill="#5F6368" text-anchor="middle">straight to active</text>
+    <text x="445" y="314" font-size="9.5" fill="#5F6368" text-anchor="middle">held rows → pending</text>
   </g>
   <line x1="514" y1="285" x2="546" y2="285" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
   <g>
