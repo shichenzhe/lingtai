@@ -58,7 +58,7 @@ use seeding::{
     adopt_pipeline_note, adopt_skip_note, fetch_vectors, heterogenize_corpus, load_seed_map,
     memory_count, save_seed_map, seed_store, transcript_count, warmup_memory_note,
 };
-use serve_infra::{free_port, log_tail, serve_toml, shallow_backend, shutdown_child, wait_ready};
+use serve_infra::{serve_toml, shallow_backend, shutdown_child, spawn_serve};
 use warmup::warmup_encode_converge;
 
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
@@ -1171,34 +1171,15 @@ async fn run_eval_with_bin(
         (None, Some(_)) => work.path().join("data"),
         (None, None) => work.path().join("data"),
     };
-    let port = free_port()?;
     let cfg_path = work.path().join("eval-serve.toml");
     let log_path = work.path().join("serve.log");
-    std::fs::write(&cfg_path, serve_toml(&data_root, port, embedding, pg_dsn))?;
-
-    let mut child = tokio::process::Command::new(bin)
-        .args(["serve", "--config"])
-        .arg(&cfg_path)
-        .stderr(std::fs::File::create(&log_path)?)
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("spawn 临时 serve（{} serve --config …）", bin.display()))?;
-
-    let base =
-        reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).context("拼临时 serve 基地址")?;
-    let backend = RestBackend {
-        base,
-        auth_token: None,
-
-        timeout: None,
-    };
-    if let Err(e) = wait_ready(&backend).await {
-        shutdown_child(&mut child).await;
-        bail!(
-            "临时 serve 未就绪：{e:#}\nserve.log 尾部：\n{}",
-            log_tail(&log_path)
-        );
-    }
+    let (mut child, backend) = spawn_serve(bin, &cfg_path, &log_path, |port| {
+        Ok(std::fs::write(
+            &cfg_path,
+            serve_toml(&data_root, port, embedding, pg_dsn),
+        )?)
+    })
+    .await?;
     let mode = match embedding {
         Some((_, m)) => format!("embedding({m})"),
         None => "bm25".to_string(),
