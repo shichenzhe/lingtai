@@ -412,9 +412,9 @@ pub trait MemoryBackend: Send + Sync {
         patch: ProposalPatch,
         operator: Option<&str>,
     ) -> anyhow::Result<MemoryDto>;
-    /// 身份感知 deprecate 提案：rest 形态显式委托
-    /// [`MemoryBackend::propose_deprecate`]（治理在 serve 端——同
-    /// [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
+    /// 身份感知 deprecate 提案：自动审语义同 [`Self::propose_deprecate`]；
+    /// rest 形态显式委托 [`MemoryBackend::propose_deprecate`]（治理在 serve
+    /// 端——同 [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
     async fn propose_deprecate_as(
         &self,
         target_id: &str,

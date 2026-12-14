@@ -4964,8 +4964,7 @@ async fn run_wiring_memory_add_default_scope_defaults_to_default() {
 
 /// 锚形态：`[dream] default_user = "accept"` 部署的真 `run()` 起服下，
 /// 无身份 /mcp 会话调 `memory_edit`——`personal:accept` 目标行放行并同
-/// 调用自动应用（无鉴权缺省自动审）、`personal:bob` 目标行拒 "outside
-/// operator scope"（`dream_owner` 接线行）。
+/// 调用自动应用（无鉴权缺省自动审），`personal:bob` 目标行拒（owner 接线行）。
 #[tokio::test]
 async fn run_wiring_direct_owner_follows_dream_default_user() {
     let (base, _dir) = spawn_run_serve(Some("accept")).await;

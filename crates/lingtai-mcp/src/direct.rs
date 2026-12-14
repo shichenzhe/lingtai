@@ -107,9 +107,8 @@ impl lingtai_memory::ProposalJudge for SlotJudge {
 
 impl DirectBackend {
     /// 全参构造（serve 的 /mcp 直连落点：`default_scope` / `owner` 与
-    /// `[dream] default_user` 同键注入，`auto_review` 取 `[governance]`
-    /// 自动审策略，None = 关）。策略与判定槽同时装进门面的提案自动审
-    /// 闸——REST 提案路由与直连工具面共用这一份。
+    /// `[dream] default_user` 同键注入，`auto_review` 取自动审策略，None =
+    /// 关）。策略与判定槽同时装进门面的提案自动审闸，REST 与直连面共用。
     pub fn new(
         lt: Arc<Lingtai>,
         default_scope: impl Into<String>,
