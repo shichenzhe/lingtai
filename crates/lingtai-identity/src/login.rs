@@ -403,12 +403,10 @@ mod refusal_log_tests {
     fn a_refusal_is_reported_on_the_first_and_on_every_order_of_magnitude() {
         assert!(!refusal_worth_a_warning(0), "0 次不是一次拒绝");
         assert!(refusal_worth_a_warning(1));
-        for n in 2..10 {
+        for n in (2..100).filter(|n| *n != 10) {
             assert!(!refusal_worth_a_warning(n), "{n} 次不单独告警");
         }
         assert!(refusal_worth_a_warning(10));
-        assert!(!refusal_worth_a_warning(11));
-        assert!(!refusal_worth_a_warning(99));
         for n in [100u64, 1_000, 10_000, 1_000_000, 10_000_000_000] {
             assert!(refusal_worth_a_warning(n), "{n}");
         }

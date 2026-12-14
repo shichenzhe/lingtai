@@ -668,6 +668,15 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
         })
         .await
         .unwrap();
+        // 被抹除者自己是操作者、动的是别人（管理员禁用用户那一类事件）：
+        // actor 改写，payload.username 是别人的——不动
+        b.append_event(&NewEvent {
+            kind: "user.disabled".into(),
+            actor: "human:u1".into(),
+            payload: serde_json::json!({ "username": "u2" }),
+        })
+        .await
+        .unwrap();
         b.append_event(&NewEvent {
             kind: "user.login_failed".into(),
             actor: "anonymous".into(),
@@ -704,10 +713,10 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
                 entity_aliases: 1,
                 transcripts: 0,
                 handoffs: 0,
-                events_anonymized: 4,
+                events_anonymized: 5,
                 surviving_versions_anonymized: 1,
             },
-            "[{name}] counts 与实删数一致（events 4 = actor 改写 2 + payload 键改写 2）"
+            "[{name}] counts 与实删数一致（events 5 = actor 改写 3 + payload 键改写 2）"
         );
 
         let bundle = b.export_user_data("u1").await.unwrap();
@@ -896,6 +905,18 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
             token.payload.get("username").is_none(),
             "[{name}] 不带 username 键的行没有被补上 username"
         );
+        // 被抹除者自己是操作者、动的是别人：actor 改写，payload.username 不动
+        let disabled = b.list_events_by_kind("user.disabled", 10).await.unwrap();
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(
+            disabled[0].actor, "human:purged:bb82030d",
+            "[{name}] actor 是被抹除者——改写"
+        );
+        assert_eq!(
+            disabled[0].payload,
+            serde_json::json!({ "username": "u2" }),
+            "[{name}] payload.username 是别人——整份 payload 不动"
+        );
         let fb = b.list_events_by_kind("memory.feedback", 10).await.unwrap();
         assert_eq!(fb.len(), 1);
         assert_eq!(fb[0].actor, "human:purged:bb82030d");
@@ -929,7 +950,7 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
                 "memories": 3, "versions": 1, "vectors": 2, "edges": 1,
                 "entities": 2, "entity_relations": 1, "entity_aliases": 1,
                 "transcripts": 0, "handoffs": 0,
-                "events_anonymized": 4, "surviving_versions_anonymized": 1,
+                "events_anonymized": 5, "surviving_versions_anonymized": 1,
             })),
             "[{name}] tombstone counts 十一键与实删数一致"
         );
