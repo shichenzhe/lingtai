@@ -1590,3 +1590,203 @@ fn poll_backoff_resets_to_base_after_success() {
         "归位后重新从 2 秒翻起"
     );
 }
+
+/// 提案自动审：DirectBackend 把策略与判定槽装进门面，`propose_*_as`
+/// 经门面 reviewed 单点；owner 门仍在提案之前。
+#[cfg(test)]
+mod proposal_auto_review_tests {
+    use crate::direct::DirectBackend;
+    use crate::{ConfidenceJudge, DEFAULT_ADD_CONFIDENCE, JudgeInput, MemoryBackend};
+    use lingtai_memory::{AutoReviewPolicy, Lingtai};
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch};
+    use std::sync::Arc;
+
+    struct Fixed(f64);
+
+    #[async_trait::async_trait]
+    impl ConfidenceJudge for Fixed {
+        async fn judge(&self, _input: &JudgeInput<'_>) -> anyhow::Result<f64> {
+            Ok(self.0)
+        }
+    }
+
+    struct Failing;
+
+    #[async_trait::async_trait]
+    impl ConfidenceJudge for Failing {
+        async fn judge(&self, _input: &JudgeInput<'_>) -> anyhow::Result<f64> {
+            anyhow::bail!("judge unavailable")
+        }
+    }
+
+    fn backend(lt: &Arc<Lingtai>, min: f64) -> DirectBackend {
+        DirectBackend::new(
+            Arc::clone(lt),
+            "personal:hjx",
+            "hjx",
+            Some(AutoReviewPolicy {
+                min_confidence: min,
+                conflict_floor: None,
+            }),
+        )
+    }
+
+    async fn active(lt: &Lingtai, scope: &str) -> Memory {
+        lt.add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: None,
+            body: "直连面提案自动审的目标行正文，长度足够通过校验".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    fn edit(body: &str) -> ProposalPatch {
+        ProposalPatch {
+            title: None,
+            body: Some(body.into()),
+            tags: None,
+            confidence: None,
+        }
+    }
+
+    #[test]
+    fn default_scores_of_both_crates_agree() {
+        assert_eq!(
+            DEFAULT_ADD_CONFIDENCE,
+            lingtai_memory::DEFAULT_PROPOSAL_CONFIDENCE
+        );
+    }
+
+    /// 策略 + 判定达标：返回目标行（active、正文已改）。
+    #[tokio::test]
+    async fn direct_edit_auto_applies_with_policy_and_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = backend(&lt, 0.8).with_judge(Some(Arc::new(Fixed(0.9))));
+        let t = active(&lt, "personal:hjx").await;
+
+        let out = b
+            .propose_edit_as(
+                &t.id,
+                edit("直连面修正后的记忆正文，长度足够通过校验"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.id, t.id, "自动应用返回目标行");
+        assert_eq!(out.status, "active");
+        assert_eq!(out.body, "直连面修正后的记忆正文，长度足够通过校验");
+    }
+
+    /// 判定失败：留 pending；无判定器：取缺省分（阈值 0.5 达标）。
+    #[tokio::test]
+    async fn direct_edit_pending_on_judge_failure_and_default_score_without_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = backend(&lt, 0.5).with_judge(Some(Arc::new(Failing)));
+        let t = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_edit_as(&t.id, edit("判定器失败的修正正文，长度足够通过校验"), None)
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending");
+        assert_eq!(out.sources, vec![format!("lt:edit:{}", t.id)]);
+
+        let b = backend(&lt, 0.5);
+        let t2 = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_edit_as(
+                &t2.id,
+                edit("无判定器缺省分的修正正文，长度足够通过校验"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.id.clone(), out.status.clone()),
+            (t2.id.clone(), "active".to_string())
+        );
+    }
+
+    /// gate 读的是共享判定槽：构造后往槽里换判定器，后续提案即按新值判。
+    #[tokio::test]
+    async fn gate_reads_the_shared_judge_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = backend(&lt, 0.8);
+        let t = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_edit_as(
+                &t.id,
+                edit("槽内无判定器的修正正文，长度足够通过校验"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending", "无判定器取缺省分 0.5，不过 0.8");
+
+        *b.judge_slot().write().unwrap() = Some(Arc::new(Fixed(0.95)));
+        let t2 = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_edit_as(
+                &t2.id,
+                edit("槽内换判定器后的修正正文，长度足够通过校验"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.id, t2.id, "槽内判定器达标即自动应用");
+    }
+
+    /// deprecate 个人域自动应用（目标置 conflict）；他人库目标仍被
+    /// owner 门拒在提案之前；team 域留 pending；无策略零漂移。
+    #[tokio::test]
+    async fn direct_deprecate_auto_applies_and_gates_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = backend(&lt, 0.8);
+        let mine = active(&lt, "personal:hjx").await;
+        let theirs = active(&lt, "personal:bob").await;
+        let team = active(&lt, "team:eng").await;
+
+        let out = b
+            .propose_deprecate_as(&mine.id, "直连面弃用理由，长度足够通过校验", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.id.clone(), out.status.clone()),
+            (mine.id.clone(), "conflict".to_string())
+        );
+
+        let err = b
+            .propose_deprecate_as(&theirs.id, "越权弃用理由，长度足够通过校验", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside operator scope"), "{err}");
+
+        let out = b
+            .propose_deprecate_as(&team.id, "团队库弃用理由，长度足够通过校验", None)
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending");
+
+        let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "hjx", None);
+        let plain = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_deprecate_as(&plain.id, "无策略弃用理由，长度足够通过校验", None)
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending", "无策略恒 pending（零漂移）");
+    }
+}

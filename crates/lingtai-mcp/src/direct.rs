@@ -83,24 +83,58 @@ pub(crate) fn slot_take<T: Clone>(slot: &std::sync::RwLock<Option<T>>) -> Option
     slot.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// 提案自动审的判定句柄：运行时读共享判定槽（模型接入热刷新换新后，
+/// 后续提案自然用新值）；槽内无判定器答缺省分，判定失败连根因上抛
+/// （门面留提案 pending 并落 warn）。
+struct SlotJudge {
+    slot: JudgeSlot,
+}
+
+#[async_trait::async_trait]
+impl lingtai_memory::ProposalJudge for SlotJudge {
+    async fn judge(&self, input: &lingtai_memory::ProposalJudgeInput<'_>) -> anyhow::Result<f64> {
+        crate::judge::slot_judge(
+            &self.slot,
+            &crate::judge::JudgeInput {
+                type_: input.type_,
+                title: input.title,
+                body: input.body,
+            },
+        )
+        .await
+    }
+}
+
 impl DirectBackend {
-    /// 全参构造（生产接线形态——serve `run()` 的 /mcp 直连落点，
-    /// `dream_default_scope`/`dream_owner` 同键同源注入；`auto_review`
-    /// 从 `[governance]` auto_approve 配置构建，None = 关零漂移）。
+    /// 全参构造（serve 的 /mcp 直连落点：`default_scope` / `owner` 与
+    /// `[dream] default_user` 同键注入，`auto_review` 取 `[governance]`
+    /// 自动审策略，None = 关）。策略与判定槽同时装进门面的提案自动审
+    /// 闸——REST 提案路由与直连工具面共用这一份。
     pub fn new(
         lt: Arc<Lingtai>,
         default_scope: impl Into<String>,
         owner: impl Into<String>,
         auto_review: Option<lingtai_memory::AutoReviewPolicy>,
     ) -> Self {
-        Self {
+        let backend = Self {
             lt,
             default_scope: default_scope.into(),
             owner: owner.into(),
             auto_review,
             extractor: std::sync::Arc::new(std::sync::RwLock::new(None)),
             judge: std::sync::Arc::new(std::sync::RwLock::new(None)),
-        }
+        };
+        backend
+            .lt
+            .set_proposal_gate(backend.auto_review.clone().map(|policy| {
+                lingtai_memory::ProposalGate {
+                    policy,
+                    judge: Some(std::sync::Arc::new(SlotJudge {
+                        slot: std::sync::Arc::clone(&backend.judge),
+                    })),
+                }
+            }));
+        backend
     }
 
     /// builder：注入写入面置信度判定器（serve 组合根消费——缺省 None =
@@ -236,22 +270,19 @@ impl DirectBackend {
         Ok(dto)
     }
 
-    /// 写入面置信度归一——**客户端自报的 confidence 不采信**：判定器
-    /// 在场取判定分；判定失败 / 判定器缺席取缺省分。返回 `(置信度,
-    /// 可否自动批)`：判定失败恒 `false`（fail-closed——判不出可靠性就不
-    /// 自动批，留人审），缺席 `true`（无判定器时走既有缺省分过阈语义）。
+    /// 写入面置信度：判定器在场取模型分，缺席取缺省分；判定失败置
+    /// 已判位为假（调用方 fail-closed）。客户端自报的 confidence 不采信。
     async fn resolve_confidence(
         &self,
         type_: &str,
         title: Option<&str>,
         body: &str,
     ) -> (f64, bool) {
-        let Some(judge) = slot_take(&self.judge) else {
-            return (crate::judge::DEFAULT_ADD_CONFIDENCE, true);
-        };
-        match judge
-            .judge(&crate::judge::JudgeInput { type_, title, body })
-            .await
+        match crate::judge::slot_judge(
+            &self.judge,
+            &crate::judge::JudgeInput { type_, title, body },
+        )
+        .await
         {
             Ok(score) => (score, true),
             Err(e) => {
@@ -658,23 +689,16 @@ impl MemoryBackend for DirectBackend {
         Ok(to_dto(&m))
     }
 
-    /// edit 提案：先取目标行（缺失 → Invalid not found——
-    /// invalid_params，对 agent 是入参问题）→ owner 自查门 → 门面
-    /// [`Lingtai::propose_edit`] 单点落提案行（actor="agent"，reason 固定
-    /// ——提案动因由 MCP 工具语义自明）。目标行校验链（active / 非提案行
-    /// / 单开互斥）在 store 层单事务内。DRY 委托
-    /// [`Self::propose_edit_as`] 的 `None` 形态——配置 owner 现状语义
-    /// 单点收口在 `*_as` 覆写，两法不异化。
+    /// edit 提案：门面 reviewed 单点（本人库且自动审开启时同调用内应用
+    /// 并返回目标行，否则返回 pending 提案行）。DRY 委托
+    /// [`Self::propose_edit_as`] 的 `None` 形态（配置 owner 现状）。
     async fn propose_edit(&self, target_id: &str, patch: ProposalPatch) -> Result<MemoryDto> {
         self.propose_edit_as(target_id, patch, None).await
     }
 
-    /// 身份感知 edit 提案覆写：`operator = Some(会话
-    /// 身份)` 时 owner 门按会话身份判（effective_owner——非超管本人库
-    /// 提案可用，F-1 缺口闭合）；`None` = 配置 owner 现状。门序同提案自查门
-    /// （取目标 → not found → owner 门）→ 门面 [`Lingtai::propose_edit`]
-    /// （actor 恒 "agent"——身份联动递延，本线只动门判定不动
-    /// 审计链）。
+    /// 身份感知 edit 提案：取目标 → not found → owner 自查门（`operator`
+    /// 在场按会话身份判，缺省按配置 owner）→ 门面 reviewed 单点；actor
+    /// 记 operator 或 "agent"。
     async fn propose_edit_as(
         &self,
         target_id: &str,
@@ -686,10 +710,10 @@ impl MemoryBackend for DirectBackend {
             target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
         // actor 身份联动——operator 在场记会话用户名（提案审计可追），
-        // 缺省 "agent"（现状；该项递延收口）
+        // 缺省 "agent"
         let m = self
             .lt
-            .propose_edit(
+            .propose_edit_reviewed(
                 target_id,
                 &patch,
                 operator.unwrap_or("agent"),
@@ -699,16 +723,14 @@ impl MemoryBackend for DirectBackend {
         Ok(to_dto(&m))
     }
 
-    /// deprecate 提案：同 [`MemoryBackend::propose_edit`] 的门序
-    /// （取目标 → not found → owner 门）→ 门面
-    /// [`Lingtai::propose_deprecate`]——reason 兼提案 body。DRY
-    /// 委托 [`Self::propose_deprecate_as`] 的 `None` 形态（同 edit 收口）。
+    /// deprecate 提案：门序同 [`Self::propose_edit`]，reason 兼提案 body；
+    /// DRY 委托 [`Self::propose_deprecate_as`] 的 `None` 形态。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> Result<MemoryDto> {
         self.propose_deprecate_as(target_id, reason, None).await
     }
 
-    /// 身份感知 deprecate 提案覆写：operator 语义同
-    /// [`Self::propose_edit_as`]（effective_owner 门；actor 恒 "agent"）。
+    /// 身份感知 deprecate 提案：门序与 operator 语义同
+    /// [`Self::propose_edit_as`]（个人域自动审不看置信度）。
     async fn propose_deprecate_as(
         &self,
         target_id: &str,
@@ -721,7 +743,7 @@ impl MemoryBackend for DirectBackend {
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
         let m = self
             .lt
-            .propose_deprecate(target_id, reason, operator.unwrap_or("agent"))
+            .propose_deprecate_reviewed(target_id, reason, operator.unwrap_or("agent"))
             .await?;
         Ok(to_dto(&m))
     }

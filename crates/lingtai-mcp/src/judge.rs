@@ -64,6 +64,18 @@ impl ConfidenceJudge for LlmConfidenceJudge {
     }
 }
 
+/// 经共享判定槽求置信度：槽内无判定器 → 缺省分（与无判定器的新增写入
+/// 同语义）；判定器在场取其分，其失败连根因上抛（告警由调用方打）。
+pub(crate) async fn slot_judge(
+    slot: &crate::direct::JudgeSlot,
+    input: &JudgeInput<'_>,
+) -> anyhow::Result<f64> {
+    match crate::direct::slot_take(slot) {
+        Some(judge) => judge.judge(input).await,
+        None => Ok(DEFAULT_ADD_CONFIDENCE),
+    }
+}
+
 const JUDGE_SYSTEM_PROMPT: &str = "你是记忆库的置信度评估器。评估给定记忆内容的可靠程度，输出 0 到 1 之间的置信度（保留两位小数）。\
 评分只看文本本身：\n\
 - 0.90–1.00：明确的事实或结论，表述具体、自洽、可直接验证；\n\

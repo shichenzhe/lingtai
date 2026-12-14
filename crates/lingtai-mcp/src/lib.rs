@@ -388,18 +388,21 @@ pub trait MemoryBackend: Send + Sync {
     /// 底账读失败）折 kind=error entry 不炸聚合；403 越权仍硬 Err、404 仍
     /// missing（二分 doctrine 不动）。
     async fn source(&self, id: &str) -> anyhow::Result<Option<SourceViewResponse>>;
-    /// edit 提案：创建 pending 提案行（全内容快照），目标行不动
-    /// ——批准经 REST/UI set_status 门面分支单点生效。
+    /// edit 提案：提案行先落 pending；个人域 + 策略在场时同调用内应用
+    /// 并返回目标行（direct 形态决策在门面；rest 形态由 serve 端同一
+    /// 门面判定），否则返回 pending 提案行（批准经 REST/UI set_status）。
     async fn propose_edit(
         &self,
         target_id: &str,
         patch: ProposalPatch,
     ) -> anyhow::Result<MemoryDto>;
-    /// deprecate 提案：reason 兼提案 body；批准后目标置 conflict。
+    /// deprecate 提案：reason 兼提案 body；个人域 + 策略在场时同调用
+    /// 应用（目标置 conflict）并返回目标行，否则 pending 留人审。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Result<MemoryDto>;
     /// 身份感知 edit 提案：`operator = Some(会话用户名)`
     /// = 非超管会话身份（owner 自查门按会话身份判——本人库可用，
-    /// F-1 缺口闭合）；`None` = 配置 owner 现状。rest 形态显式委托
+    /// F-1 缺口闭合）；`None` = 配置 owner 现状。自动审语义同
+    /// [`Self::propose_edit`]；rest 形态显式委托
     /// [`MemoryBackend::propose_edit`]（rest 面治理由 serve 端
     /// reader/writer ACL 承担，本面无额外动作）；批 11 起 trait 方法零
     /// 缺省实现（spec §5.2——编译期强制两形态覆盖）。
@@ -1056,14 +1059,12 @@ impl MemServer {
         self.backend.add(req).await.map(Json).map_err(err_data)
     }
 
-    /// 提案编辑：产 pending 提案行，目标不动；人批后生效。
-    /// 非超管身份下目标行 scope 非本人库 → invalid_params
-    /// 「身份钳制」；其后配置 owner 自查门身份感知——非超管
-    /// 按会话身份判 owner 域，本人库目标行可用（default_user 未与账号
-    /// 对齐不再阻断；actor 恒 "agent"，身份联动递延）。
+    /// 提案编辑：个人库 + 自动审开启时，编辑后内容判定达阈值即同调用
+    /// 应用并返回目标行；其余返回 pending 提案行。入参校验与身份钳制
+    /// 先于提案（畸形输入零回表）。
     #[tool(
         name = "memory_edit",
-        description = "Propose an edit to an existing memory (gated: the memory is NOT modified until a human reviewer approves). Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Returns the created proposal (status=pending) linked to the target via an `lt:edit:` source pointer; trace with source_view. Do not propose on pending/archived/conflict memories or on other proposals."
+        description = "Propose an edit to an existing memory. Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Do not propose on pending/archived/conflict memories or on other proposals. Auto-review: when the target is in a personal library and auto-approve is on, an edit whose judged confidence reaches the threshold is applied in the same call and the updated target is returned (status=active); every other case returns the pending proposal, linked to the target via an `lt:edit:` source pointer. Team/project libraries and procedural memories always need a human reviewer. Trace either with source_view."
     )]
     async fn memory_edit(
         &self,
@@ -1082,8 +1083,8 @@ impl MemServer {
         self.ensure_identity_row(&identity, &p.id).await?;
         // 非超管身份 → operator=会话用户名（身份感知
         // operator 门——DirectBackend 覆写按会话身份判 owner 域，本人库
-        // 提案可用，F-1 缺口闭合）；超管/None → None（配置 owner 现状）。
-        // actor 仍恒 "agent"（身份联动递延）。
+        // 提案可用）；超管/None → None（配置 owner 现状）。actor 记
+        // operator 在场时的会话用户名，缺省 "agent"。
         let operator = identity
             .0
             .as_ref()
@@ -1105,12 +1106,11 @@ impl MemServer {
             .map_err(err_data)
     }
 
-    /// 提案废弃：产 pending 提案行；人批后目标置 conflict 软失效。
-    /// 目标行钳制同 memory_edit；operator 门身份感知同
-    /// memory_edit（非超管本人库可用）。
+    /// 提案废弃：个人库 + 自动审开启时同调用应用（目标置 conflict）并
+    /// 返回目标行；其余返回 pending 提案行。身份钳制同 memory_edit。
     #[tool(
         name = "memory_deprecate",
-        description = "Propose deprecating an existing memory as outdated/wrong (gated: takes effect only after human approval; the memory then becomes conflict — excluded from search but traceable). reason is required and becomes the proposal text a human reads. Returns the created proposal (status=pending) linked via an `lt:deprecate:` source pointer."
+        description = "Propose deprecating an existing memory as outdated/wrong. reason is required and becomes the proposal text a human reads. Auto-review: when the target is in a personal library and auto-approve is on, the memory becomes conflict in the same call and the target is returned (status=conflict — excluded from search but traceable). Every other case returns the pending proposal, linked via an `lt:deprecate:` source pointer. Team/project libraries and procedural memories always need a human reviewer."
     )]
     async fn memory_deprecate(
         &self,
@@ -1121,7 +1121,8 @@ impl MemServer {
         // 目标行身份钳制（同 memory_edit）。
         self.ensure_identity_row(&identity, &p.id).await?;
         // operator 接线同 memory_edit（非超管 → 会话用户名；
-        // 超管/None → None 配置 owner 现状；actor 恒 "agent"）。
+        // 超管/None → None 配置 owner 现状；actor 记 operator 在场时的
+        // 会话用户名，缺省 "agent"）。
         let operator = identity
             .0
             .as_ref()
