@@ -39,7 +39,7 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 | A | decay、quality 退役 | 纯删除，不依赖别的批 |
 | B | 反馈线退役，`session_capture` 摘除 | 动 MCP 工具名单与 `static/`，线协议变更一次做完 |
 | C | 记忆边图谱退役 | 改动面最大，等 A 把退役做法跑顺 |
-| D | Skill 通道取一，`lingtai local` 降可选 | 与未合入的 `fix-audit-batch2` 在 `skills_supply` 上重叠，排其后 |
+| D | Skill 通道取一，`lingtai local` 降可选 | 与未合入的 `fix-audit-batch2` 在 `skills_supply` 上重叠，排其后；读码后拆两段：Skill 一段先行，`lingtai local` 一段排在批 G 之后（批 D spec §六裁定 1） |
 | E | edit / deprecate 个人域自动审，到期提醒的窗口与送达 | 都要行为门 |
 | F | audit 改写入时校验 | 先量 encode 的编造率 |
 | G | MCP 面团队权限 | 批 H 的根因，必须先行 |
@@ -70,6 +70,8 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 
 批 B 的结论：反馈线与 `session_capture` 不是误删。三处修正记在批 B spec §一：总账原判「只做了采集」不准，读码后是采集 + 曝光日志 + 缺省关闭的隔离级 + 统计回流，整条线一起退；README 的「反馈信号回流排序」与代码不符，随批删除；`[governance] auto_invalidate` 的唯一消费者是反馈级，随之删除。用户 2026-12-13 令「本任务做完后，持续把所有待办做完。如有疑问，参照业界主流产品方案进行」——此后各批的对标复核由执行方按本节做法完成并记档，不再逐批呈报。
 
+批 D 的结论（读码与对标的全文在批 D spec §一之二、§六，产品事实均于 2026-12-14 读到官方原文）：通道 1（`generate skill-md` 落盘）不是误删——它与规则文件（`agents-md` / `claude-md` 的流程节，每条带全文）内容完全重合，且缺省只落 Claude Code 读的 `.claude/skills`；不补另外四家共同读取的 `.agents/skills` 落点，那等于把「第二份事实源」扩到四家，代价是流程多时规则文件比技能目录占上下文，记欠账候选。通道 2（`skill_list` / `skill_read`）不是误删——读全文与列目录两个作用已被 `memory_get` 与 hook 的 Skill 目录覆盖。通道 3（MCP Skills 扩展）缺省关——官方清单与客户端矩阵里只有 Claude Code（公测）与 OpenCode（实验开关）支持，Codex 标 planned、Cursor 与 Gemini CLI 未标支持，矩阵页原话「Extensions are always opt-in」，GitHub 官方服务器也自 v2.2.0 起 opt-in；与 hook 目录同时开还会让同一批技能在一次会话里列两遍，而每服务器 100 个的上限与加载分类器都不受本仓控制。Claude Code 之外四家失去「按需读全文」的原生技能形态，记为已知代价。`lingtai local` 降可选挪到批 G 之后另立一批：五个安装目标都原生支持远程 streamable HTTP MCP、凭证放置有公约，降可选成立，但多用户部署下普通用户经 MCP 触达 team / project 库今天只有网关这一条路，等批 G 补上团队权限后一次做完。
+
 ## 六、各批状态
 
 | 批 | spec | plan | 状态 |
@@ -78,4 +80,5 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 | J | `2026-12-13-occam-j-occurred-at.md` | `docs/superpowers/plans/2026-12-13-occam-j-occurred-at.md` | 一级已合入本地 main（68146600，未推送）；读数见 docs/testing.md §2.6，收口记档见批 J spec §八。二级（有效期与失效边）未开工，触发条件见批 J spec §七 |
 | B | `2026-12-13-occam-b-feedback-retire.md` | `docs/superpowers/plans/2026-12-13-occam-b-feedback-retire.md` | 已收口，停在合并确认点（分支 `occam-b-feedback-retire`，未合入 main；全量门 2337 / 100，行为门 G1 17 / 17、G3 5 / 5；收口记档见批 B spec §八） |
 | C | `2026-12-14-occam-c-memory-graph-retire.md` | `docs/superpowers/plans/2026-12-14-occam-c-memory-graph-retire.md` | 已收口，停在合并确认点（分支 `occam-c-memory-graph-retire` 自批 B 尖端 `2f093343` 线性叠放，未合入 main；全量门 2275 / 98，行为门 C1 24 / 24、C2 通过；收口记档见批 C spec §八） |
-| D–I | 待写 | 待写 | 未开工 |
+| D | `2026-12-14-occam-d-skill-channels.md` | `docs/superpowers/plans/2026-12-14-occam-d-skill-channels.md` | 实施中（分支 `occam-d-skill-local`，未合入 main） |
+| E–I | 待写 | 待写 | 未开工 |

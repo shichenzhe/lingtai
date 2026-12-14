@@ -132,7 +132,7 @@ Authority order: the docs/ section (code prevails) > this README; `docs/archive/
 |---|---|
 | README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
-| docs/api.md | Interface panorama: REST 79 route entries / MCP 12 tools + skills supply face / Web UI: the `/app` workbench (21 pages) / CLI 16 top-level subcommands + provenance pointers |
+| docs/api.md | Interface panorama: REST 79 route entries / MCP 10 tools + optional native skills face / Web UI: the `/app` workbench (21 pages) / CLI 16 top-level subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
 | docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration |
 | docs/integrations.md | Client access + ingestion matrix (13 registered names: 10 Agent session adapters + the docs channel + 2 stubs) + third-party import + Claude Code deep integration + offline cache |

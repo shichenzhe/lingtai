@@ -21,13 +21,16 @@
    变更；REST 路径/MCP wire/配置键/持久键逐字节不变）；CLI 命令名以批 13 落地的为准。
 4. **预告性 wire 更正**（仅描述文本——工具名与参数形状不动）：2026-12-10——
    `skill_list` / `skill_read` 描述指向真实 CLI 命令 `lingtai generate --target
-   skill-md`，替换豁免项 EX-4 保留的已退役词位 `lingtai gen`（architecture.zh-CN.md §10）。
+   skill-md`，替换豁免项 EX-4 保留的已退役词位 `lingtai gen`（architecture.zh-CN.md §10）——
+   两个工具与该目标已于 2026-12-14 退役（见第 8 条）。
 
 5. **预告性 additive 键与一处语义变更**（2026-12-13，`occurred_at` 批）：additive 键——`MemoryDto.occurred_at`（恒在）、`memory_add` / REST save / PATCH / upsert-by-source 的 `occurred_at`、版本快照第 13 键、镜像导出的 `occurred_at:`。形状不变的语义变更——`since` / `until` 改按业务发生时间（`occurred_at`，缺值行回落 `created_at`）过滤，此前是 `created_at`；`memory_search` / `memory_add` 的描述随改（仅文本）。
 
 6. **预告性的登录面 additive 应答**（2026-12-13，失败登录限流批）：账号或客户端地址维度在窗内到阈值后，`POST /api/auth/login` 答 429 + `Retry-After` + `{error, retry_after_secs}`（缺省 15 分钟内 10 / 30 次，配了 `[auth.ldap]` 即生效；`0` = 该维度关）——既有端点上的新状态码，此前只处理 401/403/404/503 的客户端须把 429 当作稍后重试；表单面仍答 303。additive 审计形态：`user.login_failed` 新增 `reason:"invalid_credentials"` 的 payload（`username`、`ip`、`face`、`blocked_by`）。
 
 7. **`GET /api/graph` 与 `/app/graph` 页摘除、三处配置与一个密钥位删除**（2026-12-14，奥卡姆批 C）：记忆边图谱（dream link pass、`memory_edges` 读写链、Apache AGE / Neo4j 查询投影）一步退役，同样不设弃用期、MCP wire 零变更——第 3 条的原则（wire 面只以预告性破坏变更、绝不静默漂移）并没有「摘除一条路由」的条款，故在此记为受认可的偏离，与下方批 B 的 MCP 破例同类。实体图谱路由不动：`GET /api/graph/entities` 路径不改（改名是纯涟漪），行为不变。同批删除三处配置——键 `storage.postgres.graph_backend`、`[storage.graph]`（含 `neo4j` 子表）与 `[dream.link]`——存量配置残留即启动失败并指名该键；**两份样例配置都带着 `graph_backend = "relational"` 与一段生效的 `[dream.link]`**。`/api/system/config` 的 `auth.secrets` 去掉 `neo4j_password` 位（照旧只回已配置布尔）。替代路径：记忆与记忆的邻接不再是产品面——实体图谱由 `GET /api/graph/entities`、`/app/entities` 与 `graph_hits` 块承载。`memory_edges` 表留在 schema 里停写不删；整表移除记欠账。记档：`docs/specs/2026-12-14-occam-c-memory-graph-retire.md`。
+
+8. **CLI 目标 `lingtai generate --target skill-md`、MCP 工具 `skill_list` 与 `skill_read` 退役，`[mcp] skills_supply` 缺省翻关**（2026-12-14，奥卡姆批 D）：procedural 记忆到 Agent 的通道收成「会话启动 hook 的 Skill 目录 + `memory_get` 读全文」一条，原生 MCP skills（`io.modelcontextprotocol/skills`）改为显式开启。MCP 工具十二件收到十件——调用 `skill_list` / `skill_read` 得到工具不存在；`--target skill-md` 被 clap 拒绝；缺省能力位不再广告 skills / resources / list_changed / subscribe，四个供给方法答 `method_not_found`，显式 `skills_supply = true` 即恢复。会话启动 hook 的两个目录块（Skill 目录、到期提醒）行首改为裸记忆 id，`lingtai skills` 与 `lingtai due` 的输出随之不再带 `lingtai-` 前缀。此前落盘的 `.claude/skills/lingtai-*` 目录不再有工具清理，已安装的 hook 副本在重跑 `lingtai install claude-code` 之前仍指向已删工具。替代路径与升级须知：`docs/integrations.md` §3.4、`docs/deployment.md` 的升级小节。记档：`docs/specs/2026-12-14-occam-d-skill-channels.md`。
 
 ## 凭价值存续的设计裁定（勿轻易推翻）
 

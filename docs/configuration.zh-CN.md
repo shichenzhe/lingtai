@@ -44,7 +44,7 @@
 | `[monitor]` | dream 产出遥测门（SPC 收窄版） | **缺省启用，600 秒** |
 | `[events_retention]` | events 底账分级保留 | **缺省启用，86400 秒** |
 | `[search]` / `[search.type_weights]` | 检索排序参数 | 校准缺省，无须 LLM |
-| `[mcp]` | MCP skills 供给面（SEP-2640） | 开（`skills_supply = true`） |
+| `[mcp]` | 原生 MCP skills 通道（SEP-2640） | **关**（`skills_supply = false`）；`skills_supply = true` 才是显式开启 |
 | `[client]`（+ 客户端文件内 `[llm.vision]`） | CLI 寻址、本地网关、离线缓存 | 内置默认 |
 
 > 可直接抄用的推荐搭配在 `docs/recipes/`：**llm-tiered-config.md**（分级姿态——主模型管生成、小模型管判别/抽取、VLM 管 docs 图片）与 **finetune-bge-m3.md**（嵌入微调数据配方，GAP-9 延续）。
@@ -252,7 +252,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 |---|---|---|
 | `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值。消费点只有一处：`POST /api/memories/upsert-by-source` 的**新 source 分支**（`lingtai memory import` 的服务端落点）——命中落 pending、未命中落 active；该路由的 update 分支、REST save 与 MCP `memory_add` 都不受本列表影响 |
 | `governance.judge_confidence` | `true` = 开 | 写入面置信度判定。REST save / MCP memory_add **不采信客户端自报的 `confidence`**：开关开且配了 `[llm.chat]` 时，写入当次由模型给分并落库（该分再参与 `auto_approve_min_confidence` 自动审）；开关关或没有主模型时取缺省 0.5。判定调用失败时取缺省分**并**不对该行自动批准（fail-closed——留在待审）。Web UI 不提供置信度输入 |
-| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若**系统判定**的置信度 `>= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（投影为 SKILL.md 直达 agent 执行面）。未设时：鉴权开启（`server.auth_token` 在场）= 关，行恒 pending；鉴权关闭则缺省注入 `min = 0.5` 的策略——系统判定置信度 ≥ 0.5 的非 procedural 行自动批 active（无判定器时缺省分 0.5 即达阈；判定失败留 pending；不注入矛盾预检 floor）；显式配置优先 |
+| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若**系统判定**的置信度 `>= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（直达 agent 执行面——经会话启动的 Skill 目录与规则文件的流程节；投影为 SKILL.md 是显式开启的原生 skills 通道，见 §14）。未设时：鉴权开启（`server.auth_token` 在场）= 关，行恒 pending；鉴权关闭则缺省注入 `min = 0.5` 的策略——系统判定置信度 ≥ 0.5 的非 procedural 行自动批 active（无判定器时缺省分 0.5 即达阈；判定失败留 pending；不注入矛盾预检 floor）；显式配置优先 |
 | `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-5（排除自命中、仅 active 行），任一命中分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量两键回流（`auto_approved` / `conflict_opened_after`） |
 | `governance.extract_on_add` | `false` = 关 | 写入面原子化抽取。`true` 时 REST save / MCP memory_add 的 body 达 `extract_min_chars` 字符即经一次 LLM chat 调用拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行**不**落库）；响应返回首条拆分行 + additive `extracted_ids`（全部 N 条 id，批量锚 `extract-on-add:<8hex>` 落每行 `sources`）。LLM 失败或 <2 条回退原文单条（fail-open，`trigger_dropped` 先例）。抽取真的触发时，请求里的 `trigger_at` / `expires_at` 不下传给拆分行——长正文提醒的触发时间会被丢掉。需 `[llm.chat]`——chat 缺席 = 能力关，仅启动单次 warn |
 | `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数，钳 ≥1）；低于此值原文直通，不调 LLM |
@@ -369,14 +369,14 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `mcp.skills_supply` | true | MCP skills 供给面（SEP-2640）：全部 active procedural 记忆（排除 TTL 过期）投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法供给（面语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）；供给面变化点亮 `notifications/resources/list_changed` / `notifications/resources/updated` 订阅通知。`false` = capability 广告整体撤下 skills / resources / list_changed / subscribe，四个供给方法直接请求也答 `method_not_found`（-32601）——客户端只见纯工具面形态（企业自审场景：供给侧内容管控）。两种取值下工具 wire 均不变 |
+| `mcp.skills_supply` | false | 原生 MCP skills 通道（`io.modelcontextprotocol/skills`，SEP-2640）——**缺省关**，设 `true` 即显式开启（缺省于 2026-12-14 奥卡姆批 D 翻转）：开启后全部 active procedural 记忆（排除 TTL 过期）投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法供给（面语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）；供给面变化点亮 `notifications/resources/list_changed` / `notifications/resources/updated` 订阅通知。`false` = capability 广告整体撤下 skills / resources / list_changed / subscribe，四个供给方法直接请求也答 `method_not_found`（-32601）——客户端只见纯工具面形态（企业自审场景：供给侧内容管控）。两种取值下工具 wire 均不变。客户端覆盖（2026-12-14 官方清单）：Claude Code（公测）与 OpenCode（实验开关）；Codex、Cursor、Gemini CLI 不支持——所以缺省关。`lingtai local` 网关不读此键——两面恒关 |
 
 姿态注记：
 
-- 供给面复用渲染器单源（`render_skill_md`）——每份 SKILL.md 与 `generate --target skill-md` 落盘及 `skill_read` 工具逐字节同源，无第二内容路径。
+- 供给面由 `render_skill_md` 单源渲染（`skill_render.rs`——hook 的 Skill 目录、到期目录也由同一模块渲染），无第二内容路径。
 - 限额是固定常量、非配置键：供给钳**最新 100** 条（客户端每 server 上限；`modified_at` 降序），渲染产物超 **100KB** 跳过供给——两者触发时均在日志 warn。
-- 身份钳制与工具面同款：非超管会话只见本人 `personal:<sub>` 的 skill（缺省 scope 回填、显式越界拒绝）；超管 / 无鉴权见全库（`skill_list` 语义）。
-- `config.example.toml` 以缺省值（`skills_supply = true`）携带此键。
+- 身份钳制：非超管会话只见本人 `personal:<sub>` 的 skill（`supply_scope` 单点——与 `lingtai skills` 目录同款的本人库钳制）；超管 / 无鉴权见全库。
+- `config.example.toml` 以缺省值（`skills_supply = false`）携带此键。
 
 ## 15. 客户端（~/.lingtai/config.toml，[client] + [llm.vision]）
 
@@ -435,7 +435,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `[transcripts]` 段缺席 | **缺省生效——保留开（30 天）**；`retention_days = 0` 才是显式关闭 |
 | `[prospective]` 段缺席 | **缺省生效——到期扫描开（60 秒）**；`scan_secs = 0` 才是显式关闭 |
 | `[monitor]` 段缺席 | **缺省生效——遥测门开（600 秒）**；`enabled = false` / `scan_secs = 0` 才是显式关闭 |
-| `[mcp]` 段缺席 | skills 供给面**开**（缺省 true——SEP-2640 capability 照广告）；`skills_supply = false` 才是显式关闭 |
+| `[mcp]` 段缺席 | 原生 skills 通道**关**（缺省 false）；`skills_supply = true` 才是显式开启 |
 
 **刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），定时采集任务这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
 
@@ -456,6 +456,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 - `[dream.link]`——整段（`top_n` / `sim_floor`），随 dream link pass 退役；报错指名 `link`。**两份样例配置同样带着整段生效行**——同一趟删掉（解析在第一个未知字段处就停）。
 
 由 `crates/lingtai-server/src/config/tests.rs` 的 `retired_memory_graph_keys_are_rejected` 锁定。
+
+缺省翻转（2026-12-14，奥卡姆批 D）——**两种情况都不影响启动，但缺省姿态变了**：`[mcp] skills_supply` 缺省改为 `false`（§14）。依赖旧缺省的配置升级后会失去原生 MCP skills 面——此前批准过 `lingtai:lingtai-<id>` 技能的 Claude Code 会发现技能清单消失；显式设 `skills_supply = true` 即恢复。已经显式写了该键的配置不受影响。同批退役了 `generate` 的 `skill-md` 目标与 `skill_list` / `skill_read` 两件工具——这几处锐边见 [deployment.zh-CN.md](deployment.zh-CN.md) §4.3。
 
 **未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段或子表（`[llm.chat]` 这类子表同样拒收未知键）。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
 
