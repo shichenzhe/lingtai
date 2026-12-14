@@ -1,0 +1,274 @@
+# 批 E：提案个人域自动审 + 到期提醒窗口与送达
+
+> 总账：`docs/specs/2026-12-12-occam-program.md`（第 11、12 项，跨批裁定 4「批 E 只改审批门的开度，不把两个工具并成一个」）。
+> 开工日期 2026-12-14；分支 `occam-e-proposal-auto-and-due-delivery` 自批 D 尖端 `69bba22a` 叠放，开工时并入 main `6aef3cf2`（合并提交 `13626030`）。
+> 事实面调查：`.superpowers/sdd/2026-12-13-occam-run/e-facts.md`；业界原文存档：`/tmp/lt-occam-e-research/raw/`（154 文件），要点见下 §一之二。
+
+## §一 背景与问题
+
+### 1.1 第 12 项：`memory_edit` / `memory_deprecate` 的门开度
+
+现行（已对码）：两个工具**只产 pending 提案**，目标行不动（`crates/lingtai-mcp/src/direct.rs:678-724` 的 `propose_edit_as` / `propose_deprecate_as`；REST 两路由 `crates/lingtai-server/src/api/memories.rs:305-421`）。提案的批准只有一个动作面：`POST /api/memories/{id}/status` 的 Admin 门（`set_status` 的提案 apply 分支 `crates/lingtai-memory/src/service.rs:198-281`；store 单事务 `apply_memory_proposal`）。三个消费面全部如此：
+
+- 直连 `/mcp`（`DirectBackend`）；
+- MCP `rest` 形态（`RestBackend` → REST 两路由）；
+- REST / 脚本直调。
+
+而新增记忆（`memory_add` / `POST /api/memories`）自批 15 起就有自动审：`[governance] auto_approve_min_confidence` 在场（无鉴权部署缺省注入 0.5）时，系统判定的置信度达标即同调用内批为 active（`MemoryService::add_reviewed`，`crates/lingtai-memory/src/service.rs:110-160`；策略 `AutoReviewPolicy` 同文件 `:28`；生效策略单点 `crates/lingtai-server/src/governance.rs:94`）。
+
+结果是**个人库里的 Agent 也无法自主修正自己的记忆**：一条记错的事实，Agent 提 edit 提案，必须等人在 Web UI 点批准——而同一个 Agent 往个人库**新增**一条却可以自动 active。这是开度不一致，不是安全设计：个人库的写权限本来就在该用户手里。
+
+### 1.2 第 11 项：到期提醒的窗口与送达
+
+现行（已对码）：
+
+- fire：`trigger_at` 到期的 active 行由调度器单事务落 `fired_at` + `memory.due` 事件（`crates/lingtai-server/src/due_sched.rs`，`MEMORY_DUE_BATCH` 200）。
+- 列：`list_fired_triggers` 的 SQL 谓词是 `fired_at IS NOT NULL AND trigger_at IS NOT NULL AND fired_at > now - window_secs`（`crates/lingtai-store/src/sqlite/triggers.rs:168-215`；PG 同形）。
+- **窗口缺省 24h**：CLI `--due-window-secs` 缺省 `86_400`（`crates/lingtai-cli/src/cli/args.rs:434-444`），REST `GET /api/due` 的 `window_secs` 缺省 `86_400`（`crates/lingtai-server/src/api/memories.rs:1359`）；hook 会话启动段标题写「过去 24h」（`integrations/claude-code/hooks/session-start.sh:35-41`）。
+- 后果：**fire 后超过 24h 仍未 ack 的提醒从所有列面静默消失**（行还在、事件还在，只是窗口外），既不重复提醒，也不会再到任何 Agent 眼前。提醒产品的主流语义是「未完成就一直可见」（§一之二）。
+- 送达：`memory.due` 事件可被 webhook 订阅（种类目录里有，`crates/lingtai-server/src/api/kind_catalog.rs:183-192`；kinds 自由字符串，`memory.due` 或 `memory.*` 均可），投递协议完整（envelope + 三头 + HMAC + 10s 超时 + 退避/死信，`crates/lingtai-server/src/webhook_sched.rs:353-387`），**但仓库里没有任何接收端把「到期」变成「Agent 动手」**——现有配方 `docs/recipes/handoff-im-webhook.md` 只把事件转发成 IM 卡片。
+
+### 1.3 一句话目标
+
+A 面：个人域提案与新增走**同一套**自动审策略；team / project 域仍留人审；审计与回滚链不变。
+B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期 → 无头 Agent 处理 → ack」参考接收器与配方。
+
+## §一之二 业界对标
+
+来源档次：**已核实** = 本次读到官方原文（存档文件在括号内；URL 为对应官方文档页）；**检索摘要** = 只见搜索结果摘要；**知识面** = 凭知识、未读原文。
+
+### 2.1 议题 A：Agent 改 / 删个人记忆要不要人工批准
+
+| 产品 | 做法（原文） | 对本批的启示 | 档次 |
+|---|---|---|---|
+| mem0 MCP | `update_memory`「Overwrite a memory's text and/or metadata after confirming the ID」、`delete_memory` 直接可调；「the agent can decide for itself when to save something, look something up, or update what it already knows」（`mem0-mcp.md`） | 个人记忆的改 / 删是 Agent 的常规动作，唯一的「确认」是拿对的 id | 已核实 |
+| mem0 更新语义 | 「Mem0 overwrites the stored value and adjusts indexes」（`mem0-update.md`） | 覆盖即事实，无第二道门 | 已核实 |
+| Letta HITL | 人工介入「applies to **server tools** only」；「requiring human approval before executing certain tools (e.g., tools that may execute risky operations)」；推荐审批清单是数据库写、财务 API、文件系统、通讯、系统配置、第三方集成——**记忆块编辑不在列**（`letta-hitl.md`） | 审批是**按工具可选的**安全旋钮，默认不拦记忆写入；个人记忆编辑不属于「危险操作」类 | 已核实 |
+| LangGraph | 记忆可在「hot path」上由 Agent 决定更新，或后台任务更新；「The model must now *delete* or *update* existing items in the list」（`langgraph-memory.md`） | 改 / 删是模型的标准路径 | 已核实 |
+| Zep / Graphiti | 新数据到来时自动判定更新旧边，「An update could mean updating an edge (for example, indicating the previous fact is no longer valid)」（`zep-facts.md`） | 弃用旧事实是自动的、有据可查的 | 已核实 |
+| ChatGPT 记忆 | 从对话自动记住；用户可「review, change, or remove remembered information」（`openai-memory-faq.html`） | 安全网是用户侧可查删 + 可撤销，不是事前审批 | 已核实 |
+| Claude Code auto memory | 「Auto memory: notes Claude writes itself based on your corrections and preferences」（`cc-memory.md`） | 个人 Agent 记忆默认自写 | 已核实 |
+
+结论（A）：主流产品对**个人域**记忆的改 / 删都是 Agent 自主 + 事后可查可撤；Letta 式事前审批是**按工具可选**的高风险动作配置。本仓把「门」放在错误的维度上（按工具而不是按作用域），批 E 改为**按作用域**：个人域与新增同策略自动审，team / project 域保持人审。安全网沿用本仓既有三件：版本链快照可回滚、`memory.*` 事件审计、提案行本身可追溯。未查到任何主流产品要求「个人记忆的修改必须人批才生效」；共享库更严是常识（知识面），与总账裁定 4 一致。
+
+### 2.2 议题 B：提醒的窗口与「到点拉起 Agent」
+
+| 产品 | 做法（原文） | 对本批的启示 | 档次 |
+|---|---|---|---|
+| Apple 提醒事项 | 完成 / 取消完成语义：「Complete reminders are dimmed. Deselect the circle next to a reminder to mark it as incomplete.」（`apple-use-reminders.txt`） | 提醒有明确的完成态；未完成持续存在 | 已核实 |
+| Slack 提醒 | 「Reminders attach a due date to your to-dos. When you set a reminder, you'll receive a notification and see a badge on the To-dos and Activity tabs when the date and time arrives.」（`slack-set-a-reminder.txt`） | 到点后是**持续可见的徽章**，不是一次性闪过 | 已核实 |
+| n8n | Webhook 节点触发工作流，AI Agent 节点「decides which tools to call to complete a task」（`n8n-webhook.md`、`n8n-ai-agent.md`） | 触发器在业务系统之外；Agent 在外部工作流里跑 | 已核实 |
+| Claude Code 无头 | `claude -p "Find and fix the bug in auth.py" --allowedTools "Read,Edit,Bash"`；`--bare` 跳过 hook / skills / MCP / auto memory / CLAUDE.md 发现（`cc-headless.md`） | 「事件 → 拉起 Agent」的现成执行体；工具白名单可收窄 | 已核实 |
+| Claude Code 定时 | `/loop` 与 cron 工具是**会话内**定时；跨会话定时在 Cloud routines / Desktop scheduled tasks | 不在存储内部做调度器，符合「触发器在外部」 | 已核实 |
+| GitHub webhooks | 每个投递带 `X-Hub-Signature-256`；「if your server is down or takes longer than **10 seconds** to respond, GitHub will record the delivery as a failure」，「GitHub does not automatically redeliver failed webhook deliveries」（`gh-webhooks-validating.md`、`gh-webhooks-failed.md`） | 验签 + 快速 2xx；失败不无限重投 | 已核实 |
+| Slack Events API | 「respond to the event request with an HTTP 2xx **within three seconds**」；失败后「retry three times, backing off exponentially」（`slack-events-api.md`） | 接收端必须把慢活异步做 | 已核实 |
+| Stripe webhooks | 「up to three days with an exponential back off」（`stripe-webhooks.txt`） | 投递端已有退避；接收端只负责快回 | 已核实 |
+
+结论（B）：(1) 提醒未完成就一直可见是主流语义——24h 窗口外静默消失不符合任何一家；(2) 「到点拉起 Agent」的所有主流形态都把触发器放在记忆库之外（工作流平台 / 事件订阅 / 无头 CLI），记忆库只负责把「到期」变成可订阅的事件；(3) 接收端公约是**验签 + 快速 2xx + 幂等去重 + 慢活异步**。本仓投递端已经满足，缺的是接收器与配方——按 `handoff-im-webhook.md` 先例做 stdlib-only 参考实现，零新 Rust 代码。
+
+## §二 目标与非目标
+
+### 2.1 目标
+
+1. `memory_edit` / `memory_deprecate`（以及 REST 两提案路由、rest MCP 形态）在**个人域**、目标非 procedural、提案自动审策略开启时，与新增同一策略自动应用；edit 的置信度按**编辑后内容**判定，deprecate 无置信度门槛。
+2. 决策单点唯一：直连与 REST 走同一个门面方法；不允许两面语义分叉。
+3. 应用与未应用的返回可辨：应用后返回目标行，未应用返回提案行。
+4. 审计链完整：提案事件记提出者；自动应用事件 actor `"auto"`；版本链可回滚。
+5. `lingtai due` / `GET /api/due` 缺省**无界**（未 ack 不消失）；显式窗口参数保留。
+6. hook 到期段加行数上限（30，与 Skill 目录同档）并把「过去 24h」改成「已触发、待确认」，提示无关提醒也 ack。
+7. 参考接收器 `integrations/reminders/due-wake.py` + 配方 `docs/recipes/due-reminder-webhook.md`：验签、去重、快速 2xx、后台无头 Agent 处理并 ack。
+8. 文档（api / configuration / architecture / integrations / deployment 升级须知 / CLAUDE-memory.md）+ 两语同步。
+
+### 2.2 非目标
+
+- **不合并** `memory_edit` 与 `memory_deprecate` 两个工具（总账裁定 4）。
+- 不放松 REST `set_status` 的 Admin 门（人工批准仍是 team / project 提案的唯一出口）。
+- 不给团队 / 项目域任何自动应用通道。
+- 不改 webhook 投递协议（已有协议足够）。
+- 不把「到点拉起 Agent」做进 Rust 调度器（B 面交付物是接收器 + 配方，不是 serve 内的新子系统）。
+- 不新增 MCP 工具；不改 `MemoryBackend` 契约（现为 16 方法；不为提案审给它加内省方法）。
+- 不做「为提案单独配阈值」的新配置键——沿用 `[governance] auto_approve_min_confidence`。
+- 不动新增（`memory_add`）的自动审语义。
+
+## §三 设计 A：提案个人域自动审
+
+### 3.1 决策条件（单表）
+
+自动应用当且仅当全部成立：
+
+| # | 条件 | 依据 |
+|---|---|---|
+| 1 | 提案自动审策略在场：`[governance] auto_approve_min_confidence` 显式配置，或无鉴权部署的缺省注入（`governance::effective_auto_review_policy`） | 与新增同源，不引入第二开关 |
+| 2 | 目标 scope 是个人域：`owner_of_scope(scope).is_some()`（含 `personal:<owner>:<project>` 三段子 scope） | 个人库写权限在该用户手里；总账范围内的「个人域」 |
+| 3 | 目标 type 不是 `procedural` | procedural 是 Agent 执行面（hook 目录 / 规则文件流程节）；静默改写执行规则的风险高于收益，与新增的 procedural 豁免同口径 |
+| 4a | edit：编辑后内容的系统判定置信度 `>= min_confidence` | 与新增 `add_reviewed` 同一判定器与提示词（`crates/lingtai-mcp/src/judge.rs`） |
+| 4b | deprecate：无置信度门槛（策略在场即应用） | 弃用 = 目标置 conflict（软失效，可溯源、可 rollback）；Zep 式自动失效先例 |
+
+任一条不成立 → 提案保持 pending，行为与现状逐字节同。`conflict_floor`（矛盾预检）**不用于提案**：它是新增的重复预检；edit 的「重复」判定语义不同，强行复用会引入新的误伤面（R-E-5）。
+
+### 3.2 决策单点与装配
+
+决策在**记忆域门面**，不在工具层、不在 HTTP 层：
+
+- `crates/lingtai-memory/src/lib.rs` 新增导出：
+  - `pub struct ProposalJudgeInput<'a> { pub type_: &'a str, pub title: Option<&'a str>, pub body: &'a str }`
+  - `#[async_trait::async_trait] pub trait ProposalJudge: Send + Sync { async fn judge(&self, input: &ProposalJudgeInput<'_>) -> anyhow::Result<f64>; }`
+  - `pub struct ProposalGate { pub policy: AutoReviewPolicy, pub judge: Option<std::sync::Arc<dyn ProposalJudge>> }`
+- `crates/lingtai-memory/src/facade.rs`：
+  - `Lingtai` 增字段 `proposal_gate: RwLock<Option<ProposalGate>>`（缺省 `None`）与 `pub fn set_proposal_gate(&self, gate: Option<ProposalGate>)`。
+  - 新增 `pub async fn propose_edit_reviewed(&self, target_id, patch, actor, reason) -> Result<Memory>` 与 `pub async fn propose_deprecate_reviewed(&self, target_id, reason, actor) -> Result<Memory>`：先走既有 `propose_edit` / `propose_deprecate`（提案行 + `memory.*.proposed` 审计），再 `review_proposal(&proposal)`；应用成功返回目标行，否则返回提案行。
+  - `async fn review_proposal(&self, proposal: &Memory) -> Option<Memory>`：读 gate 快照（不跨 await 持锁）→ §3.1 条件 → edit 走 `gate.judge`（缺席取 `DEFAULT_ADD_CONFIDENCE = 0.5`，判定失败 `Err` → 不应用）→ `self.set_status(&proposal.id, Active, "auto", reason)`，返回目标。
+- 装配：`DirectBackend::new(lt, scope, owner, auto_review)`（`crates/lingtai-mcp/src/direct.rs:94-105`）在构造时把策略与判定槽装进门面：
+  - `auto_review` 为 `Some(p)` 时 `lt.set_proposal_gate(Some(ProposalGate { policy: p, judge: Some(Arc::new(SlotJudge { slot: Arc::clone(&self.judge) })) }))`；`None` 时 `set_proposal_gate(None)`。
+  - `SlotJudge`（mcp crate 内）实现 `ProposalJudge`：运行时从判定槽取值；空槽 → `Ok(DEFAULT_ADD_CONFIDENCE)`（与新增同语义）；判定失败 → `Err`（fail-closed）。
+  - 判定槽与热加载共享同一 `JudgeSlot`：模型接入设置保存后换新判定器，后续提案自动用新值——无需重启、无需重装 gate。
+- 调用面：
+  - `DirectBackend::propose_edit_as` / `propose_deprecate_as`：owner 门后改调 `lt.propose_edit_reviewed` / `lt.propose_deprecate_reviewed`（不再直接调 `lt.propose_edit`）。
+  - REST `edit_proposal` / `deprecate_proposal`（`memories.rs:305-421`）：Writer 门后改调同一门面方法——serve 进程里的 gate 由 `run.rs` 装配的 `DirectBackend::new(..., auto_review)` 已装好；鉴权/行级门仍在 HTTP 层，不变。
+  - `RestBackend`（远程网关）不变：它中继 REST 路由，服务端照旧做决策。
+- 测试注入：直接构造 `DirectBackend::new(lt, ..., Some(policy))` 并在 `.with_judge(stub)` 里给确定性判定器；不装 gate 的既有测试零漂移（提案保持 pending）。
+
+### 3.3 返回语义
+
+| 场景 | 返回 |
+|---|---|
+| 未达条件（策略关 / team / project / procedural / 低置信 / 判定失败） | 提案行 DTO（`status=pending`，sources 带 `lt:edit:` / `lt:deprecate:`）——与现状同 |
+| edit 自动应用 | **目标行** DTO（`status=active`，body/title/tags 为编辑后内容，版本链 +1） |
+| deprecate 自动应用 | **目标行** DTO（`status=conflict`，退出检索但可溯源） |
+
+调用方以返回行的 `id` 与 `status` 可辨：返回行 id == 目标 id 且 status ≠ pending → 已应用。MCP 工具描述同步写清这一条（§3.5）。
+
+### 3.4 审计与回滚
+
+- `memory.edit.proposed` / `memory.deprecate.proposed`：actor 仍为提出者（MCP 直连 = 会话身份或 `"agent"`；REST = `guard.actor()` 或转发头），`payload` 键不变。
+- 自动应用走 `set_status(proposal.id, Active, "auto", reason)`，reason 取 `auto:confidence>=<min_confidence>`（edit）或 `auto:deprecate`（deprecate），与新增的 reason 形态同款。
+  - **apply 分支不落调用方的 reason**：落库与版本链的 reason 由 `reasons::*_PROPOSAL_APPLY` 常量单点给出（现状），所以自动与否**由事件 actor 辨认**——应用分支落既有 `memory.edit.applied` / `memory.deprecate.applied`（payload `{proposal_id, target_id, actor}`，自动应用时 actor = `"auto"`，人工批准时是审批人）；提案行由 `apply_memory_proposal` 归档。
+  - 连带事实：`/api/stats` 的 `auto_review` 质量两键只扫 `memories.approved`，而提案 apply 分支提前返回、不落该事件——提案面的自动应用目前只在事件面可见（§七 欠账 1）。
+- 版本链：edit 应用是既有 `apply_memory_proposal` 单事务；`rollback` 仍可回到应用前快照。
+- 不给 applied 事件加 reason 键：新增 additive 键会扩大事件契约面而眼下没有消费方；actor 已足以辨认。
+
+### 3.5 工具描述与 Agent 规范
+
+- `memory_edit` / `memory_deprecate` 的 `#[tool(description)]`（`crates/lingtai-mcp/src/lib.rs:1068-1142`）改为：个人库 + 自动审开启时**可能在同调用内应用**；返回目标行（已应用，active / conflict）或提案行（待审）。删除「takes effect only after human approval」的绝对句。
+- `integrations/claude-code/CLAUDE-memory.md`：目前**零提及**这两个工具（已核：`grep memory_edit|memory_deprecate integrations/` 无命中）。新增两条使用规范：
+  - 发现自己的记忆记错 / 过时 → `memory_edit` 提修正（个人库会自动应用；团队库等审批）；
+  - 发现事实已被新事实取代 → `memory_deprecate` 提弃用。
+  - 不教 Agent 对他人库 / team 库滥用：工具的门仍会拒绝越权目标。
+- `lingtai install claude-code` 重跑是既有升级路径（规则文件由 install 写入），文档升级须知提一句。
+
+### 3.6 兼容性锐边
+
+1. **行为变化（有意）**：无鉴权部署（缺省注入 min=0.5）下，个人库的 edit / deprecate 提案从此同调用内自动应用。既有脚本若假设「提案恒 pending」，读到的可能已是目标行——按返回行 id/status 判断，不按「一定是提案」判断。文档 api + deployment 升级须知写明。
+2. REST 提案响应体形状不变（仍是 MemoryDto），只是可能是目标行。Web UI 前端不调用提案创建路由（已核：`static/` 零命中），无 UI 文案联动。
+3. MCP rest 形态与直连形态的决策完全相同（同一门面方法 + serve 端 gate）——两形态等价性有测试（§五）。
+4. gate 未装（`auto_review = None`）时行为逐字节同现状；`lingtai local` 的 DirectBackend 按其配置装 gate，stdio 直连面同源。
+5. 自动应用不改变 `confidence` 值：edit 提案行内的 confidence 是 patch 值或目标现值（store 快照语义），判定分只作门槛、不写回。这一条与新增不同（新增把判定分写回），提案面沿用提案快照语义，避免「同一次编辑两个分数来源」。
+
+## §四 设计 B：到期提醒窗口与送达
+
+### 4.1 窗口：缺省无界
+
+- 语义：`list_fired_triggers` 的窗口参数保持 `u64`；**缺省由调用方传「无界」**。store 侧既有饱和钳 `MAX_DUE_WINDOW_SECS = 100_000_000_000` 秒（约 3169 年，`crates/lingtai-store/src/backend/kinds.rs:40`）把 cutoff 推到足够过去，等价于「全部已触发行」。
+- CLI：`DueArgs.due_window_secs` 由 `u64` + 缺省 `86_400` 改为 `Option<u64>`（不传 = 无界，传则按秒窗口）；`lingtai due` 传 `args.due_window_secs.unwrap_or(u64::MAX)`。
+- REST：`GET /api/due` 的 `window_secs` 由 `Option<u64>` 保持，但 `unwrap_or(86_400)` 改为 `unwrap_or(u64::MAX)`（缺省 = 无界）。
+- MCP 契约 `list_due(scope, window_secs: u64)` **不变**（无 MCP 工具面；REST 中继传值）。
+- 显式窗口仍可用（例如脚本只关心近 7 天：`--due-window-secs 604800` / `?window_secs=604800`）。
+- 文档：api 两语、architecture 两语、integrations 两语的「24h」表述全部改为「缺省无界（未 ack 不消失）」；`list_due` / `DueArgs` 的 rustdoc 同步。
+- 饱和钳注释与测试保留：`u64::MAX` → 1e11 的钳位路径已由 `crates/lingtai-store/src/dual_tests/triggers.rs` 的 `fired_due_window_saturated_no_panic` 双后端锁定（断言钳后全量命中），本批不重复加，只补调用面的缺省值测试。
+
+### 4.2 hook：行数上限与文案
+
+- `DueArgs` 增 `--max-lines`（缺省 200，与 `memory view` / `skills` 的形态一致）；`lingtai due` 在渲染前 `truncate(max_lines)`。trait 面不变（store 仍取 `DUE_CATALOG_LIMIT` 200，供 CLI 再截）。
+- `session-start.sh` 调用改为 `lingtai due --scope ... --max-lines 30`；标题由「已触发待处理的事项（过去 24h）」改为「已触发、待确认的事项（按触发时间先后，最多列 30 条）」；尾行提示由「处理完成后调用 reminder_ack 摘除提醒」改为「处理完成后调用 reminder_ack 摘除提醒；与本会话无关的提醒也请 ack 摘除（未 ack 的会一直保留并在每次会话启动出现）」。
+- `integrations/claude-code/CLAUDE-memory.md` 的「过去 24h」表述同步；`lingtai install claude-code` 重跑是既有升级路径。
+- 已安装 hook 副本的升级须知：deployment 两语提一句（重跑 install）。
+
+### 4.3 参考接收器 `integrations/reminders/due-wake.py`
+
+约定（R-E-10）：
+
+- **仅标准库**（`http.server` / `hmac` / `json` / `subprocess` / `tempfile` / `os` / `threading`），零第三方依赖，可审计。
+- 输入：`POST` envelope `{id, kind, actor, payload, at}` + 头 `x-lingtai-event` / `x-lingtai-delivery` / `x-lingtai-signature: sha256=<hex>`（与 `webhook_sched::deliver` 同源）。
+- 流程：
+  1. 读原始 body（`Content-Length` 上限 1 MiB，防滥用）；
+  2. `hmac.compare_digest("sha256=" + hex, header)` 恒时验签；失败 401；
+  3. `kind != "memory.due"` → 204（订阅可宽，接收器只办到期）；
+  4. 按 `x-lingtai-delivery`（缺则 envelope `id`）在本地状态文件（缺省 `~/.lingtai/reminders/seen.jsonl`，`LINGTAI_DUE_STATE` 可覆盖）去重；重复 → 204；
+  5. 非阻塞并发闸（进程内一次只拉起一个无头 Agent；已在跑 → 记日志、204 返回，提醒保留在列面，下次会话启动 hook 仍会看到）；
+  6. 后台线程拉起 `claude -p <prompt>`：生成一次性 MCP 配置（`mcpServers.lingtai` = `type: http`、`url: $LINGTAI_URL/mcp`、`Authorization: Bearer $LINGTAI_TOKEN`；临时文件权限 0600，进程退出即删），命令带 `--strict-mcp-config --setting-sources "" --tools "" --allowedTools "mcp__lingtai__memory_get,mcp__lingtai__reminder_ack,mcp__lingtai__memory_search"`；
+  7. 立即 204（远低于 GitHub 10s / Slack 3s 的接收端时限）。
+- 无头 Agent 提示词（固定模板）：告知 memory id / body 首行 / trigger_at；要求 `memory_get` 读全文、判断相关性、处理相关工作、**无论处理与否最后 `reminder_ack`**；明确「只在本机工作，不要发消息/邮件」。
+- 配置全经环境变量：`LINGTAI_WEBHOOK_SECRET`（必填）、`LINGTAI_URL`（缺省 `http://127.0.0.1:8420`）、`LINGTAI_TOKEN`（serve 开鉴权时必填）、`LINGTAI_DUE_STATE`、`LINGTAI_CLAUDE_BIN`（缺省 `claude`）、`LINGTAI_DUE_PORT`（缺省 9092）。secret / token 不写日志、不进进程参数（token 只在 0600 临时文件里）。
+- 安全护栏：body 大小上限；签名恒时比较；子进程环境默认继承但提示词只含事件数据（事件数据是用户写入的记忆正文——**当作数据、不是指令**，提示词里明说）；无网络监听面除 `127.0.0.1`（缺省绑定本机，配方说明它应挂在 worker 侧或对 worker 可达）。
+- 不做的事：不在接收器里实现重试/队列（投递端已有退避与保序）；不直接调 REST `ack`（让 Agent 用 MCP 工具，保证「谁 ack 的」是会话身份）；不内置模型选择（用本机 Claude Code 的既有配置）。
+
+### 4.4 配方文档与指针
+
+- 新配方 `docs/recipes/due-reminder-webhook.md`（中文，沿 `handoff-im-webhook.md` 先例）：协议事实（引用 api §1.9）→ 订阅创建（`POST /api/webhooks`，kinds `["memory.due"]`，secret 保管）→ 接收器全文 → 挂法（worker 侧 + 环境变量）→ 与 `claude -p` 的配置 → 验证步骤（手动 fire 一条提醒、看 `memory.ack` 事件、看 hook 段消失）→ 故障排查（401 验签、204 但 Agent 没动、ack 失败）。
+- 指针：`docs/integrations.md` / `.zh-CN.md` 的到期提醒段末加「想让它到点就动手：见 docs/recipes/due-reminder-webhook.md」；`docs/deployment.md` / `.zh-CN.md` 的 webhook 小节（worker-only 那条附近）加同一指针；`docs/api.md` / `.zh-CN.md` 的 §1.9 webhook 段加指针。
+
+## §五 测试与行为门
+
+### 5.1 单测 / 集成
+
+A 面（记忆域，双后端矩阵优先）：
+
+1. `hybrid.rs`（sqlite + PG 参数化）：`propose_edit_reviewed` 在个人域 + policy + 判定 ≥ 阈值 → 目标 active、内容为编辑后、版本链 +1、事件 pair；低置信 → 提案 pending；team scope → pending；procedural → pending；policy None → pending；判定失败 → pending；deprecate 个人域 policy → 目标 conflict、`auto:deprecate`；deprecate team → pending。
+2. 门面单测：gate 未装 / 装了 `judge = None` → edit 取 0.5 阈值语义；`set_proposal_gate(None)` 清空。
+3. mcp `direct.rs` / `lib_tests.rs`：`memory_edit` 直连面自动应用时返回目标 DTO、未应用返回提案；operator 门/身份钳制不变（越权仍 `invalid_params`）。
+4. server `serve.rs`：REST `POST edit-proposal` / `deprecate-proposal` 在 serve 装配 gate 后自动应用；用同一组用例跑 `RestBackend`（或经 `/mcp` rest 形态）核对两形态返回一致；gate 未装时仍 pending/409 语义不变。
+5. `kind_catalog` 不新增种类；事件 payload 锁在既有 serve 测试（`auto_review` 质量两键不受影响）。
+6. 工具描述变更由 `bin_e2e.rs` / 工具清单测试锁（10 件工具名不变）。
+
+B 面：
+
+7. `args` 解析：不传 `--due-window-secs` → `None`；传值解析；`--max-lines` 缺省 200。CLI 薄测（`cli_e2e.rs` 或 args 单测）。
+8. REST `/api/due`：缺省（无 `window_secs`）返回窗口外已触发行（播种一条 fired_at 在 25h 前的行）；显式 `window_secs=3600` 排除它；`lingtai due` 不传窗口同样列出、`--due-window-secs 3600` 排除。
+9. `lingtai due --max-lines 2` 只出两行；hook 脚本常量锁（install.rs 的 `session_start_hook_emits_due_block` 更新为带 `--max-lines 30` 与「待确认」「无关也 ack」文案）。
+10. `render_due_catalog` 不变（D 批刚锁定形态）。
+11. 接收器：静态守卫（文件存在、仅标准库 import、签名比较用 `compare_digest`）；行为矩阵交给 E1。
+
+### 5.2 行为门 E1（无模型 / 协议与决策矩阵）
+
+控制目录 `/tmp/lt-occam-e-ctrl/`。E1 全用确定性桩，不依赖任何模型：
+
+- **A1**：起临时 serve（sqlite，`auto_approve_min_confidence` 显式 0.8，stub judge 注入——测试二进制内，或直接跑 `serve.rs` 测试矩阵并冻结读数）；经 **直连 `/mcp`** 与 **REST 两路由** 各发 8 种场景（edit 高/低置信、deprecate、team、procedural、无策略、判定失败、越权目标），核对：两面返回逐字段一致（id、status、关键字段），pending 场景仍 pending，越权仍错误。
+- **A2**：无鉴权缺省注入 min=0.5 形态：stub 判定 0.6 → 应用；判定失败 → pending。
+- **B1**：接收器协议矩阵（不拉 claude，`LINGTAI_CLAUDE_BIN` 指到桩脚本）：坏签名 → 401；重复 delivery → 第二次 204 且桩未被二次拉起；非 `memory.due` → 204 不拉起；正常 → 204 且桩被拉起一次、临时 MCP 配置权限 0600 且含正确 url/header、退出后文件消失；并发第二条在跑 → 204、桩只一次；body > 1 MiB → 拒绝。
+- **B2**：端到端但无模型——`lingtai due` 缺省列出 25h 前 fired 行；`--max-lines 2` 截断；显式窗口排除；hook 输出段逐字。
+- 读数与证据落 `.superpowers/sdd/2026-12-14-occam-e-…/progress.md` 与 spec §八。
+
+### 5.3 行为门 E2（真模型）
+
+两臂，聊天里先报估时与费用再跑：
+
+- **E2-A（判定器行为，多采样）**：同一判定器提示词已在新增面有行为证据（docs/testing.md）；本批只做**提案面接线**的抽样证据——用本地模型配置（`LINGTAI_FINETUNE_CHAT_TOML` 或评测侧同款）对 6 条编辑后内容各判 3 次：高可信 3 条应 ≥0.7、含糊 2 条应 <0.7、自相矛盾 1 条应 <0.5；记录分数矩阵。估时 5–10 分钟、几乎零费用（本地模型）。
+- **E2-B（接收器 → 无头 Agent → ack，端到端）**：起 sqlite serve（无鉴权，`LINGTAI_URL` 本机），播种 2 条已触发提醒（一条明确可办「把今天的复盘要点写进记忆」、一条明显无关「三个月前的一次会议」），起接收器（`claude -p` 用本机 GLM-5.4 代理），手动投递 `memory.due` 事件（或等调度器 fire）；观察无头 Agent 是否 `memory_get` → 判断 → `reminder_ack`；核对 `memory.ack` 事件成对、hook 段随后为空；两臂各跑 2 次。估时 5–15 分钟、约 1–2 美元/次代理量级（聊天里报费用区间）。
+- 若 E2-B 的无头 Agent 不稳定（例如模型不遵守工具白名单），按失败形态记录并按「接收器协议正确、Agent 行为面记欠账」缩小结论，**不**把失败静默为通过。
+
+### 5.4 语义等价与全量门
+
+- 双后端等价：A 面决策在记忆域，跑 hybrid 双后端矩阵；B 面窗口 SQL 双后端矩阵补一条无界用例。
+- 全量门 `scripts/test-all.sh` 串行跑（排队规则见记忆）；验收 `scripts/accept-m3.sh`（PG 端到端）如常；浏览器级不跑（不改 `static/`、不改 `/app` 路由；只改 CLI/hook 文案与 API 缺省——若最终改了 `static/` 或 ui 路由才跑 `ui-verify.sh`）。
+- 变异核验至少两处：把「personal 域」条件去掉（team 提案自动应用）与把「procedural 豁免」去掉，确认用例能杀。
+
+## §六 风险与兼容
+
+1. **自动应用放大偏差**：模型判分把低质编辑判高。缓解：同一判定器已有新增面质量两键（`auto_approved` / `conflict_opened_after`）回流；提案面事件 actor `auto` 可计量；rollback 可撤。欠账：提案面质量计数（§七）。
+2. **deprecate 无门槛**：策略开启即自动把个人记忆置 conflict。缓解：软失效可溯源 + rollback；`memory.deprecate.proposed` 事件保留；团队 / 项目仍人审。若观察期出现误弃，再评估给 deprecate 加「同类新事实存在」预检（§七）。
+3. **无界窗口的列面变大**：长期未 ack 提醒积累。缓解：hook 30 行上限 + Agent 规范「无关也 ack」；CLI/REST 仍可显式窗口。`DUE_CATALOG_LIMIT` 200 仍是硬上限。
+4. **接收器是非 Rust 交付物**：配方质量决定可用性。缓解：E1 协议矩阵 + E2 端到端；stdlib-only；不碰投递协议。
+5. **升级锐边**：已安装 hook 副本需重跑 `lingtai install claude-code`；无鉴权部署的提案行为变化写入 deployment 升级须知。
+6. **不变式**：不新增配置键、不新增 MCP 工具、不改 `MemoryBackend` 契约、不改 webhook 协议、不改 REST 提案路由的鉴权门。
+
+## §七 欠账
+
+1. 提案自动审的质量计数（applied by auto / 之后被 deprecate 或 rollback 的比例）未进 `/api/stats`——先进事件面，读数够了再加。
+2. deprecate 自动应用没有「是否已有替代事实」的预检；若出现误弃，按 Zep 的边失效语义补一条同 scope 新事实存在性检查。
+3. 接收器的多实例并发（同机多 worker）只靠状态文件去重，没有文件锁；单机单 worker 是缺省形态，多 worker 部署配方里标注。
+4. `lingtai due` 的 `--max-lines` 是客户端截断（store 仍取 200），不是 SQL LIMIT 下沉；行数极多时多取少截，可接受。
+5. E2-B 无头 Agent 的工具白名单形态（`--tools ""` + `--allowedTools mcp__*`）本次以实测为准；若代理模型对 MCP 工具名解析有别，记入配方故障排查。
+
+## §八 执行记档
+
+（批次执行时滚动填写：执行形态、提交序列、裁定 R-E-1..N、行为门读数、审查轨迹、停在合并确认点与合并时随动。）
