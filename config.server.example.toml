@@ -108,7 +108,7 @@ keep = 24                  # 快照保留数（滚动清理只留最新 N）
 [dream]
 schedule_secs = 3600       # dream 调度间隔（秒；钳 ≥1）；0 = 关闭调度
 default_user = "default"    # owner=="default" 的 dream 落库映射用户
-                            #（personal:<default_user> 三处同源；具名 owner
+                            #（personal:<default_user> 两处同源；具名 owner
                             # 恒落 personal:<owner> 不受本键影响）
 upgrade_scan = 2000         # 升级级每轮扫描窗口条数（0 = 关闭，含批准对账）
 merge_scan = 1000           # 归并级每轮扫描窗口条数（0 = 关闭）

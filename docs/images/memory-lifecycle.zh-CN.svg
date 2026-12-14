@@ -15,7 +15,7 @@
     <rect x="60" y="140" width="190" height="76" rx="10" fill="#E8F0FE" stroke="#4285F4" stroke-width="1.5"/>
     <text x="155" y="166" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">pending</text>
     <text x="155" y="186" font-size="10.5" fill="#5F6368" text-anchor="middle">缺省落点 · 待审</text>
-    <text x="155" y="203" font-size="10.5" fill="#5F6368" text-anchor="middle">REST/MCP 写入恒落此</text>
+    <text x="155" y="203" font-size="10.5" fill="#5F6368" text-anchor="middle">REST/MCP 与 dream 留审行落此</text>
   </g>
 
   <!-- active -->

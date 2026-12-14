@@ -3,16 +3,21 @@
 //! 不变，写入时判一次即终判，不设事后抽查。
 //!
 //! 判决器原样沿自抽查 pass（[`CHECK_SYSTEM_PROMPT`]），四值 verdict；
-//! 处置在 encode 侧（[`crate::encode::encode_pass`]）：consistent /
-//! coexist / unverifiable 照写；contradictory 且给得出更正 → 正文换成
-//! 更正；contradictory 无更正 → 留 pending 人审（unverifiable 不拦：
-//! 这一判在测量里误拦多，不作拦阻依据）。
+//! 裁决与处置都在本模块（[`check_and_apply`]，encode 的入库循环逐条
+//! 调用）：consistent / coexist / unverifiable 照写；contradictory 且
+//! 给得出更正 → 正文换成更正；contradictory 无更正 → 留 pending 人审
+//! （unverifiable 不拦：这一判在测量里误拦多，不作拦阻依据）。更正与
+//! 留审两种处置带回判词（更正的另带原稿，见 [`Note`]），由 encode 随
+//! 事件落库——自动批准的每一行都查得到「改了什么、凭什么」。
 //!
 //! 增益件非正确性前置：调用失败（HTTP 4xx/5xx、连接不可达）与输出不可
-//! 解析一律归 [`Outcome::Failed`]（原因随行带回，由调用方带上下文记日
-//! 志），调用方放行——判定器失效时 encode 退回没有校验时的行为。判定
-//! 端点不可达时每次调用都要等满超时，调用方以 [`StreakBreaker`] 连续
-//! 失败熔断（一轮一个、跨 owner 共用——端点不可达是轮级属性）。
+//! 解析一律归 [`Outcome::Failed`]（原因随行带回），处置一律放行——
+//! 判定器失效时 encode 退回没有校验时的行为。判定端点不可达时每次
+//! 调用都要等满超时，[`StreakBreaker`] 按连续失败熔断（一轮一个、
+//! 跨 owner 共用——端点不可达是轮级属性），刚打开时告警一次。
+//!
+//! 熔断只兜「调用失败」，不兜「慢而不坏」：判别端迟迟不回时，一轮
+//! encode 最多被拖长「候选条数 × 单次调用超时」。
 //!
 //! 输入侧（title / body / 原文）由 encode 先行脱敏后传入；产出侧
 //! （reason、correction）在本模块过滤，命中数经出参累计。
@@ -21,6 +26,7 @@ use crate::common::{complete_metered, strip_code_fence};
 use crate::redact::redact_text;
 use anyhow::Context as _;
 use lingtai_llm::ChatClient;
+use lingtai_types::model::{MemoryStatus, NewMemory};
 
 /// 写入时校验的 system prompt：给一条从会话流水提炼出的记忆和该流水的
 /// 原文，判断记忆陈述是否与流水事实矛盾。四值 verdict + 可选 correction。
@@ -282,5 +288,102 @@ verdict 为 contradictory 时附 confidence 字段（0-1 小数，该矛盾判�
         assert!(!b.allows(), "连续达阈值熔断");
         assert!(!b.record(true), "已打开不再报打开");
         assert!(!b.allows(), "熔断后本轮内不自愈");
+    }
+}
+
+/// 需要留痕的处置：encode 入库后随事件落下判词（更正的另带原稿）——
+/// 自动批准的每一行都查得到「改了什么、凭什么」。
+#[derive(Debug)]
+pub(crate) enum Note {
+    /// 正文换成了更正：`reason` 是判词，`draft_body` 是被换掉的草稿正文
+    /// （已脱敏）。
+    Corrected { reason: String, draft_body: String },
+    /// 留 pending 等人审：`reason` 是判词（已脱敏）。
+    Held { reason: String },
+}
+
+/// 一条候选的裁决与处置（开关关闭或熔断已开则不裁决）。返回留痕与
+/// 报告四格里的这一格：`[checked, corrected, pending, errors]`——入账
+/// 由调用方在 add 成功后做。
+#[allow(clippy::too_many_arguments)] // 出参是报告的三个累加位；参数面沿 encode_owner 既有位置风格
+pub(crate) async fn check_and_apply(
+    chat: &ChatClient,
+    item: &mut NewMemory,
+    transcript_id: &str,
+    transcript: &str,
+    owner: &str,
+    audit_on_write: bool,
+    redact: bool,
+    breaker: &mut StreakBreaker,
+    redacted: &mut usize,
+    trigger_dropped: &mut usize,
+) -> (Option<Note>, [usize; 4]) {
+    if !audit_on_write {
+        return (None, [0; 4]);
+    }
+    if !breaker.allows() {
+        return (None, [0, 0, 0, 1]);
+    }
+    match write_check(
+        chat,
+        item.title.as_deref(),
+        &item.body,
+        transcript,
+        redact,
+        redacted,
+    )
+    .await
+    {
+        Outcome::Decided {
+            verdict,
+            reason,
+            correction,
+        } => {
+            warn_breaker_open(breaker.record(true), transcript_id, owner);
+            match verdict {
+                Verdict::Consistent | Verdict::Coexist => (None, [1, 0, 0, 0]),
+                Verdict::Unverifiable => {
+                    tracing::debug!(transcript_id, owner, reason = %reason,
+                        "dream encode: write check unverifiable; written as drafted");
+                    (None, [1, 0, 0, 0])
+                }
+                Verdict::Contradictory if !correction.trim().is_empty() => {
+                    // 标题不带：原题可能同错，更正自含事实。提醒时刻一并
+                    // 摘掉——更正是另一句陈述，草稿的提醒时刻对它未必成立
+                    let note = Note::Corrected {
+                        reason,
+                        draft_body: item.body.clone(),
+                    };
+                    item.body = correction.trim().to_string();
+                    item.title = None;
+                    if item.trigger_at.take().is_some() {
+                        *trigger_dropped += 1;
+                    }
+                    (Some(note), [1, 1, 0, 0])
+                }
+                Verdict::Contradictory => {
+                    item.status = MemoryStatus::Pending;
+                    (Some(Note::Held { reason }), [1, 0, 1, 0])
+                }
+            }
+        }
+        Outcome::Failed { error } => {
+            tracing::warn!(transcript_id, owner, error = %error,
+                "dream encode: write check failed; memory written as drafted");
+            let opened = breaker.record(false);
+            warn_breaker_open(opened, transcript_id, owner);
+            (None, [0, 0, 0, 1])
+        }
+    }
+}
+
+/// 熔断器刚打开时告警一次（之后本轮余下条目静默跳过）。
+fn warn_breaker_open(opened: bool, transcript_id: &str, owner: &str) {
+    if opened {
+        tracing::warn!(
+            transcript_id,
+            owner,
+            "dream encode: write check breaker open; the rest of this round is written without checking"
+        );
     }
 }

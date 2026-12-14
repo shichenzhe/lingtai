@@ -314,7 +314,7 @@ pub struct AuthSection {
 #[serde(default, deny_unknown_fields)]
 pub struct LlmCfg {
     pub chat: Option<ChatCfg>,
-    /// 判别/抽取小模型：缺省 None → 判别 pass 走主
+    /// 判别/抽取小模型：缺省 None → 判别类调用走主
     /// chat（零漂移）；dream_sched 建 fallback。
     #[serde(default)]
     pub chat_small: Option<ChatCfg>,

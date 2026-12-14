@@ -258,7 +258,11 @@ async fn consistent_memory_is_written_active_and_checked() {
     assert!(memories(&lt, MemoryStatus::Pending).await.is_empty());
     let approved = events_of(dir.path(), "memories.approved");
     assert_eq!(approved.len(), 1);
-    assert_eq!(approved[0].1["pipeline"], json!("encode"));
+    assert_eq!(
+        approved[0].1,
+        json!({"memory_id": active[0].id, "pipeline": "encode", "reason": "auto: encode"}),
+        "照写的条目：payload 不带留痕键"
+    );
     assert!(events_of(dir.path(), "memories.added").is_empty());
 
     assert_eq!(
@@ -268,8 +272,9 @@ async fn consistent_memory_is_written_active_and_checked() {
     );
 }
 
-/// 相反且给得出更正：正文换成更正（标题不带——原题可能同错），照写
-/// active 并落 approved。
+/// 相反且给得出更正：正文换成更正的首尾空白修整版（标题不带——原题
+/// 可能同错），照写 active 并落 approved；approved 事件带判词与被换掉
+/// 的草稿——更正行留痕。
 #[tokio::test]
 async fn contradiction_with_correction_replaces_body() {
     let dir = tempfile::tempdir().unwrap();
@@ -279,7 +284,7 @@ async fn contradiction_with_correction_replaces_body() {
     let (rep, _, _) = run(
         &lt,
         ONE_ITEM,
-        vec![ok(r#"{"verdict":"contradictory","reason":"流水定的是 npm","correction":"本仓库统一用 npm 管理依赖。"}"#)],
+        vec![ok(r#"{"verdict":"contradictory","reason":"流水定的是 npm","correction":"  本仓库统一用 npm 管理依赖。\n"}"#)],
         true,
     )
     .await;
@@ -295,9 +300,25 @@ async fn contradiction_with_correction_replaces_body() {
 
     let active = memories(&lt, MemoryStatus::Active).await;
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].body, "本仓库统一用 npm 管理依赖。");
+    assert_eq!(
+        active[0].body, "本仓库统一用 npm 管理依赖。",
+        "更正首尾空白不入库"
+    );
     assert_eq!(active[0].title, None, "标题不带");
-    assert_eq!(events_of(dir.path(), "memories.approved").len(), 1);
+    let approved = events_of(dir.path(), "memories.approved");
+    assert_eq!(approved.len(), 1);
+    assert_eq!(
+        approved[0].1,
+        json!({
+            "memory_id": active[0].id,
+            "pipeline": "encode",
+            "reason": "auto: encode",
+            "check": "corrected",
+            "check_reason": "流水定的是 npm",
+            "draft_body": "本仓库统一用 pnpm 管理依赖，不再引入 npm/yarn。",
+        }),
+        "更正行留痕：判词与被换掉的草稿随 approved 事件落库"
+    );
     assert!(events_of(dir.path(), "memories.added").is_empty());
 }
 
@@ -371,7 +392,13 @@ async fn contradiction_without_correction_stays_pending_and_unverifiable_passes(
     assert_eq!(added[0].0, "dream");
     assert_eq!(
         added[0].1,
-        json!({"memory_id": pending[0].id, "scope": "personal:default:lingtai"})
+        json!({
+            "memory_id": pending[0].id,
+            "scope": "personal:default:lingtai",
+            "check": "contradictory",
+            "check_reason": "流水相反，给不出更正",
+        }),
+        "留审行留痕：判词随 memories.added 落库"
     );
 
     // 判别端点：两条候选各校验一次，照写 active 的那条再对账一次——共 3 次
@@ -702,10 +729,12 @@ async fn correction_from_judge_is_redacted_before_it_is_stored() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     upsert(&lt, "s-1", CONTENT).await;
     let verdict = ok(&format!(
-        r#"{{"verdict":"contradictory","reason":"流水定的是 npm","correction":"本仓库用 npm，token {GITHUB_TOKEN} 已泄露"}}"#
+        r#"{{"verdict":"contradictory","reason":"流水定的是 npm，token {GITHUB_TOKEN} 写错了","correction":"本仓库用 npm，token {GITHUB_TOKEN} 已泄露"}}"#
     ));
+    // 草稿正文本身带凭据（编码模型回显）：产出侧脱敏先替换，再进校验
+    let draft = ONE_ITEM.replace("npm/yarn。", &format!("npm/yarn，token {GITHUB_TOKEN}。"));
 
-    let (rep, _, _) = run_redacting(&lt, ONE_ITEM, vec![verdict.clone()], true, true).await;
+    let (rep, _, _) = run_redacting(&lt, &draft, vec![verdict.clone()], true, true).await;
     assert_eq!(rep.check_corrected, 1, "{rep:?}");
     assert!(rep.redacted >= 1, "更正命中计入报告：{rep:?}");
     let active = memories(&lt, MemoryStatus::Active).await;
@@ -716,6 +745,15 @@ async fn correction_from_judge_is_redacted_before_it_is_stored() {
         active[0].body
     );
     assert!(!active[0].body.contains(GITHUB_TOKEN));
+    // 留痕随事件落库，同样不带明文凭据
+    let approved = events_of(dir.path(), "memories.approved");
+    assert_eq!(approved.len(), 1);
+    let trace = approved[0].1.to_string();
+    assert!(trace.contains("[REDACTED:github_token"), "{trace}");
+    assert!(
+        !trace.contains(GITHUB_TOKEN),
+        "判词与原稿不得带明文凭据：{trace}"
+    );
 
     // 关态直通
     let dir2 = tempfile::tempdir().unwrap();

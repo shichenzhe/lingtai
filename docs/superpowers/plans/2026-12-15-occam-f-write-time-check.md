@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 判决 prompt 逐字沿用：`CHECK_SYSTEM_PROMPT` 与抽查 pass 的 `AUDIT_SYSTEM_PROMPT` 是同一份字节（单测 `check_prompt_is_the_retired_audit_prompt` 钉死）；输出上限 4096。
+- 判决 prompt 逐字沿用：`CHECK_SYSTEM_PROMPT` 与抽查 pass 的 `AUDIT_SYSTEM_PROMPT` 是同一份字节（单测 `check_prompt_is_the_retired_audit_prompt` 比的是本计划给的同一份字面量；基线两份字面量的同一性由整分支终审用字节比对核过）；输出上限 4096。
 - `[dream] audit_on_write`（缺省 `true`）同管两道写入时检查；`[dream] audit_sample` 与 `[governance] audit_auto_confidence` 硬删——存量配置带键启动失败并报出键名，不设兼容期。
 - 有问题的记忆不丢弃：相反无更正留 pending，落 `memories.added`（actor `dream`）；不落 approved、不做横向对账。不可证不拦（预登记规则三：这一判在测量里误拦多），照写 active。
 - 判定失败放行并计 `check_errors`；连续 5 次失败后本轮余下条目不再校验。
@@ -76,7 +76,7 @@
 - [x] **Step 3: 跑新测试确认是红的**：`cargo test -p lingtai-dream --test write_check` → 编译错（`EncodeReport` 无 `check_*` 字段）。
 - [x] **Step 4: 实现模块与接线**
 
-入库循环的关键段（条目级判重之后、`lt.add` 之前）：
+入库循环的关键段（条目级判重之后、`lt.add` 之前；下面是审查前的形态，现行代码已把这一段抽成 `write_check::check_and_apply`，以 `encode.rs` 为准）：
 
 ```rust
 let mut held = None;
@@ -115,13 +115,13 @@ if audit_on_write {
 }
 ```
 
-`lt.add` 成功后，`held` 非空的条目落 `memories.added`（actor `dream`，payload `{memory_id, scope}`）、记 debug 日志后 `continue`；其余条目（含有据、不可证与换了更正的）照旧落 approved → 后台嵌入 → 横向对账。熔断器 `StreakBreaker::default()` 在 `encode_pass` 的 owner 循环之前建，一轮一个、各 owner 共用（修复回合从 `encode_owner` 里提上来）。
+`lt.add` 成功后，`held` 非空的条目落 `memories.added`（actor `dream`，payload `{memory_id, scope}`）、记 debug 日志后 `continue`；其余条目（含有据、不可证与换了更正的）照旧落 approved → 后台嵌入 → 横向对账。熔断器 `StreakBreaker::default()` 在 `encode_pass` 的 owner 循环之前建，一轮一个、各 owner 共用（修复回合从 `encode_owner` 里提上来）。整分支终审后这一段抽成了 `write_check::check_and_apply`，更正与留审的判词随事件落库（规格书 §3.1「留痕」与 R-F-16；提交号见规格书 §八）。
 
 - [x] **Step 5: 三条横向对账测试随调用序改**（提炼 → 校验 → 对账）：`audit_on_write_hook_supersedes_contradicting_old`（请求 3 次）、`audit_on_write_hook_llm_failure_skips_and_encodes`（500 落在对账调用上，`check_errors == 0`）、`encode_routes_audit_hook_to_chat_audit_client`（审计端点两次请求，system prompt 依次是 `CHECK_SYSTEM_PROMPT`、`CROSS_CHECK_SYSTEM_PROMPT`）。
 - [x] **Step 6: 验证**：`cargo test -p lingtai-dream`（单测与各集成测试文件全绿）；`cargo build --workspace --all-targets`。
 - [x] **Step 7: 提交**（提交 `a0c590f4`；实际落在规格书与本计划提交之前，见账本）。
 
-**审查后的修复回合**（评审 Important 1 / Minor 13，详见账本与 `task-1-report.md`）：接线测试补一条同 scope 的 active 近邻，让「留 pending 的条目不进横向对账」有会红的断言；`correction` / `reason` 的显式 `null` 容忍为空串；换了更正的条目再判一次重并摘掉触发时刻；四个计数挪到入库成功之后；熔断器提到轮级；失败告警带 transcript / owner、熔断打开时告警一次。接线测试 12 → 16 条，变异核验六处全杀。
+**审查后的修复回合**（提交 `c1e9c5c5`；评审 Important 1 / Minor 13，详见账本与 `task-1-report.md`）：接线测试补一条同 scope 的 active 近邻，让「留 pending 的条目不进横向对账」有会红的断言；`correction` / `reason` 的显式 `null` 容忍为空串；换了更正的条目再判一次重并摘掉触发时刻；四个计数挪到入库成功之后；熔断器提到轮级；失败告警带 transcript / owner、熔断打开时告警一次。接线测试 12 → 16 条，变异核验六处全杀。
 
 ### Task 2: audit pass 退役（dream、server、store 与其余 crate 一个提交，保证每个提交都能构建）
 
@@ -140,13 +140,15 @@ if audit_on_write {
 - [x] **Step 7: 验证**：`cargo fmt --all`；`cargo clippy --workspace --all-targets -- -D warnings` 零告警；`cargo test -p lingtai-dream`、`-p lingtai-store`、`-p lingtai-server --lib`、`--test dream_sched`、`--test serve stats`、`--test retired_feedback --test prospective` 全绿。
 - [x] **Step 8: 提交**（提交 `d2e55f9b`）。
 
+**扫尾与审查后的修复回合**：扫尾提交 `78edd7a2`；任务评审后的修复回合 `6a3ebe02`（评审意见与裁定见账本与 `task-2-report.md`）。
+
 ### Task 3: 文档两语随动
 
 **Files:** `docs/architecture{,-zh-CN}.md`、`docs/configuration{,-zh-CN}.md`、`docs/api{,-zh-CN}.md`、`docs/testing{,-zh-CN}.md`、`docs/frozen-contracts{,-zh-CN}.md`、`docs/recipes/llm-tiered-config.md`、`README.md`、`README.zh-CN.md`、`CLAUDE.md`、`docs/specs/README.md`、总账 `docs/specs/2026-12-12-occam-program.md` 状态行、`docs/milestones{,-zh-CN}.md`。
 
 - [ ] **Step 1: 架构板块**：pass 数七 → 六（概览表、分层段、目录树、流程图说明、调度序、模型路由表、参数表）；「audit」小节换成「写入时校验」小节（判决器、四种处置、失败放行与熔断、四计数）；冲突表与生效路径表里 audit 的提法改写；kill switches 去两键；统计六键说明补 audit 退役；已知边界里的相关句随动。流程图 `docs/images/dream-passes.svg` 若画了 audit 节点则重画。
 - [ ] **Step 2: 配置板块**：两键删除；`audit_on_write` 语义扩写；`chat_small` 路由表加写入时校验。
-- [ ] **Step 3: API 板块**：`/api/stats` 六键说明（audit 退役恒 null）；`dream.encode` payload 四键；事件种类目录里 `dream.audit` 标退役；`invalidation.by_audit` 标只读历史。
+- [x] **Step 3: API 板块**：`/api/stats` 六键说明（audit 退役恒 null）；事件种类目录里保留的退役条目一句；`invalidation.by_audit` 标只读历史。`dream.encode` payload 四键不逐键列在 API 板块（那里不列事件 payload），落在架构板块 §7.4 与 §8.1。
 - [ ] **Step 4: 测试板块**：全量标准句随合并点读数校准（Task 4 填）；行为门读数落 §2；容器与评测口径里 audit 的提法随动。
 - [ ] **Step 5: 冻结契约档案、recipes、README 两语、CLAUDE.md**：pass 数与 audit 提法随动。
 - [ ] **Step 6: 终扫**：`grep -rnE "audit_sample|audit_auto_confidence|audit pass|七 pass|seven pass|AUDIT_SYSTEM_PROMPT|random_active_episodic|audit_pass"` 在 src / tests / static / scripts / docs / integrations / config*.toml 零命中（保留的历史提法须带「已退役」字样，逐一列进 ledger）。

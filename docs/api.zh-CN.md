@@ -320,7 +320,7 @@
 | `/api/teams/{team}` | PUT/DELETE | 仅超管 | 编辑团队信息——body `{[name][, note][, visibility]}`（代码不可改；缺键保留旧值）；删除——成员行与档位行同删、记忆不动；仍被项目引用 → **409 `{projects}`** |
 | `/api/projects` | GET/POST | 仅超管 | 项目清单行 `{project, name?, note?, visibility, teams, modified_at?}` / 新建——body `{code, name[, note][, visibility][, teams]}`；`teams` 至多一个团队代码（项目**一对一**归属，或暂不归属）：多于一个 → 400，团队不在册 → 400，代码在册 → **409 带 `field: "code"`**；审计 `project.created` |
 | `/api/projects/{project}` | PUT/DELETE | 仅超管 | 编辑项目信息——body `{[name][, note][, visibility][, teams]}`（`teams: []` 解除归属、`["team:x"]` 改归属；改归属时相对新团队判档位天花板）；删除——范围下仍有记忆 → **409 `{memories}`** |
-| `/api/events/kinds` | GET | 已认证 | 事件类型目录 `{kinds: [{kind, domain, zh, en}], domains: [{id, zh, en}]}`——类型本地化标题的单源（审计页类型列与下拉、订阅的事件类型多选）；域 = kind 线值首段；审计白名单 66 项 + 采集 3 项 |
+| `/api/events/kinds` | GET | 已认证 | 事件类型目录 `{kinds: [{kind, domain, zh, en}], domains: [{id, zh, en}]}`——类型本地化标题的单源（审计页类型列与下拉、订阅的事件类型多选）；域 = kind 线值首段；审计白名单 66 项 + 采集 3 项（`dream.audit` 等已退役 pass 的条目保留，旧事件靠它取标题） |
 | `/api/teams/{team}/members` | GET | 仅超管 | 成员名册升序 |
 | `/api/teams/{team}/members/{user}` | PUT/DELETE | 仅超管 | 角色 UPSERT（首成员隐式建团）/ 幂等删除 |
 | `/api/scope-meta` | GET | 仅超管 | 档位行升序——`{scope, visibility, name, note}` |

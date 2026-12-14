@@ -2680,8 +2680,9 @@ async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
 /// M82 R-M82-3：audit_on_write 钩子打 chat_audit 端点、encode 总结主路
 /// 打主 chat 端点——两客户端分离的路由证据。种同 scope 近邻旧条（沿
 /// M43 用例搭法：2 维库 + 假 embeddings + NEAR 向量）保证 cross_check
-/// 必然发起 LLM 裁决；主/审计两 mock server 各 expect(1)，且以互异
-/// model 名 + system prompt 形态断言各自收到的是本路请求、互不串。
+/// 必然发起 LLM 裁决；主 mock server 一次（encode 总结）、判别端两次
+/// （写入时校验 + 对账钩子），且以互异 model 名 + system prompt 形态
+/// 断言各自收到的是本路请求、互不串。
 #[tokio::test]
 async fn encode_routes_audit_hook_to_chat_audit_client() {
     let dir = tempfile::tempdir().unwrap();
@@ -2768,8 +2769,8 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
     );
     assert!(main_sys.contains("今天是 "), "encode 主路带今日锚");
 
-    // 审计端点恰一次：裁决请求（audit model 名；非 encode 总结形态——
-    // 裁决 prompt 无今日锚，互不串的区分键）
+    // 判别端两次：写入时校验与对账钩子各一次（audit model 名；非
+    // encode 总结形态——裁决 prompt 无今日锚，互不串的区分键）
     let audit_reqs = audit.received_requests().await.expect("captured");
     assert_eq!(
         audit_reqs.len(),

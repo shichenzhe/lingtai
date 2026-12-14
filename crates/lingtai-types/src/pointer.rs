@@ -96,8 +96,8 @@ pub enum PointerResolution {
     /// [`content_hash16`] == 指针 hash16，原文逐字节在场）。
     Exact(TranscriptRecord),
     /// 新格式哈希不等（Growth/Rewrite 后最新行已非编码时原文）：如实
-    /// 返回当前行 + 指针哈希，调用方标注「已非编码时原文」——不拿当前
-    /// 行冒充原文做对照。
+    /// 返回当前行 + 指针哈希——展示面据此标注「已非编码时原文」，日期面
+    /// 的调用方（检索排期、横向对账）则与 [`Self::Exact`] 同权取 `at`。
     Changed {
         current: TranscriptRecord,
         pointer_hash: String,

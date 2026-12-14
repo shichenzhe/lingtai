@@ -1,6 +1,7 @@
 //! monitor 调度器集成测试（spec 2026-12-07-monitor-sched §五）：合成
 //! `dream.encode` 事件 → `monitor_round` → 断言 `monitor.alert` 落表 /
-//! 冷却去重 / 良性轮不告警 / EWMA 触发与最小样本；配置缺省与浮点校验。
+//! 冷却去重 / 良性轮不告警 / 三条规则的触发与最小样本；配置缺省与浮点
+//! 校验。
 
 use std::sync::Arc;
 
@@ -35,7 +36,8 @@ fn test_state(dir: &std::path::Path) -> AppState {
     }
 }
 
-/// 合成一条 dream.encode 事件（五个读数键即规则消费面全量）。
+/// 合成一条 dream.encode 事件（五个读数键 = 规则 A、B 的消费面；规则 C
+/// 读写入时校验的键，由 [`append_encode_checked`] 另带）。
 async fn append_encode(
     lt: &Lingtai,
     owner: &str,
@@ -53,6 +55,28 @@ async fn append_encode(
             "memories_created": created,
             "skipped_dup": dup,
             "skipped_llm_error": llm_err,
+        }),
+    })
+    .await
+    .unwrap();
+}
+
+/// 同 [`append_encode`]，另带写入时校验的四键（规则 C 的消费面）；
+/// 有产出、无编码调用错误，不触发规则 A、B。
+async fn append_encode_checked(lt: &Lingtai, owner: &str, checked: u64, errors: u64) {
+    lt.append_event(NewEvent {
+        kind: EVENT_DREAM_ENCODE.to_string(),
+        actor: "dream".to_string(),
+        payload: json!({
+            "owner": owner,
+            "transcripts_scanned": 2,
+            "memories_created": 1,
+            "skipped_dup": 0,
+            "skipped_llm_error": 0,
+            "check_checked": checked,
+            "check_corrected": 0,
+            "check_pending": 0,
+            "check_errors": errors,
         }),
     })
     .await
@@ -136,6 +160,66 @@ async fn llm_error_ewma_alert_and_min_sample() {
     assert_eq!(rows[0].payload["window"], 3);
     // 冷却复评零新增
     assert_eq!(monitor_round(&state, &cfg, &mut cd).await.unwrap(), 0);
+}
+
+/// Rule C：写入时校验失败率——存量事件（无四键）、校验关闭的轮（四键
+/// 全 0）与健康轮都不告警；判别端失效的轮连续出现后 EWMA 越限、告警
+/// 一条，冷却内不重复；样本不足不告警，够了才告警。
+#[tokio::test]
+async fn check_error_ewma_alert_and_quiet_rounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let lt = state.lt.clone();
+    let cfg = MonitorCfg::default();
+    // 写入时校验上线前的存量事件 ×3
+    for _ in 0..3 {
+        append_encode(&lt, "a", 2, 1, 0, 0).await;
+    }
+    // 校验关闭或本轮无候选的轮 ×3（四键全 0）
+    for _ in 0..3 {
+        append_encode_checked(&lt, "a", 0, 0).await;
+    }
+    // 健康的轮 ×3
+    for _ in 0..3 {
+        append_encode_checked(&lt, "a", 5, 0).await;
+    }
+    let mut cd = Cooldowns::default();
+    assert_eq!(monitor_round(&state, &cfg, &mut cd).await.unwrap(), 0);
+    assert!(alerts(&lt).await.is_empty());
+
+    // 判别端失效的轮 ×5（熔断打开后条条计 errors、无有效判决）：EWMA
+    // 从 0 起折叠五步越过 0.8
+    for _ in 0..5 {
+        append_encode_checked(&lt, "a", 0, 5).await;
+    }
+    assert_eq!(monitor_round(&state, &cfg, &mut cd).await.unwrap(), 1);
+    let rows = alerts(&lt).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].payload["rule"], "encode_check_error_ewma");
+    assert_eq!(
+        rows[0].payload["window"], 8,
+        "3 条健康 + 5 条失效进样本；存量与关闭的轮不进"
+    );
+    // 3 条 0.0 起折、随后 5 条 1.0：ewma = 1 − (1 − alpha)^5
+    let expected = 1.0 - (1.0 - cfg.ewma_alpha).powi(5);
+    let value = rows[0].payload["value"].as_f64().unwrap();
+    assert!(
+        (value - expected).abs() < 1e-9,
+        "EWMA 是跨轮折叠的：{value}"
+    );
+    // 冷却复评零新增
+    assert_eq!(monitor_round(&state, &cfg, &mut cd).await.unwrap(), 0);
+
+    // 两轮失效：EWMA 已是 1.0，样本不足不告警；第三轮起样本够了才告警
+    let dir2 = tempfile::tempdir().unwrap();
+    let state2 = test_state(dir2.path());
+    for _ in 0..2 {
+        append_encode_checked(&state2.lt, "b", 0, 5).await;
+    }
+    let mut cd2 = Cooldowns::default();
+    assert_eq!(monitor_round(&state2, &cfg, &mut cd2).await.unwrap(), 0);
+    append_encode_checked(&state2.lt, "b", 0, 5).await;
+    assert_eq!(monitor_round(&state2, &cfg, &mut cd2).await.unwrap(), 1);
 }
 
 /// 配置：整段缺省值锁 + 分段覆盖 + 浮点校验拒（NaN/越界）。

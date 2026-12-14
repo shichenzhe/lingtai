@@ -15,8 +15,8 @@ use lingtai_types::pointer::{
 ///   ——跨 owner 查无行即 Missing），**行内容 [`content_hash16`] ==
 ///   指针 hash16 → [`PointerResolution::Exact`]**（原文逐字节在场）；
 ///   不等（Growth/Rewrite 后）→ [`PointerResolution::Changed`]（如实
-///   返回当前行 + 指针哈希，展示面交代「已非编码时原文」）；查无行 →
-///   [`PointerResolution::Missing`]；
+///   返回当前行 + 指针哈希：展示面交代「已非编码时原文」，日期面的调用方
+///   照常取 `at`）；查无行 → [`PointerResolution::Missing`]；
 /// - **旧格式**（末段 26 位 ULID 行 id）：按 id 回表
 ///   （[`StoreBackend::get_transcript`]），有行 → Exact，无行 → Missing
 ///   （行 id 全局唯一，无需 owner）；

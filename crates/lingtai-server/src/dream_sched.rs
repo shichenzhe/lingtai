@@ -67,7 +67,7 @@ fn chats_now(slot: &DreamChatsSlot) -> DreamChats {
 
 impl DreamChats {
     // pub 面向集成测试装配（同上）。
-    /// small 缺省/无效 → `main.clone()`（零漂移：不配时判别 pass 打主
+    /// small 缺省/无效 → `main.clone()`（零漂移：不配时判别类调用打主
     /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = LLM
     /// 四级在分派处跳过，entity / promote 在 pass 内自跳过）。
     pub fn build(llm: &crate::LlmCfg) -> Self {
@@ -80,7 +80,7 @@ impl DreamChats {
                 }
             }
         });
-        // small：缺省/无效 → 主模型 clone（零漂移：不配时判别 pass
+        // small：缺省/无效 → 主模型 clone（零漂移：不配时判别类调用
         // 打主端点，与既有行为一致）
         let small = match (&main, llm.chat_small.as_ref()) {
             (Some(m), Some(c)) => match ChatClient::new(c) {
@@ -94,7 +94,7 @@ impl DreamChats {
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
-                        "chat_small 配置无效，判别 pass 回落主模型（单次提示）"
+                        "chat_small 配置无效，判别类调用回落主模型（单次提示）"
                     );
                     Some(Arc::clone(m))
                 }

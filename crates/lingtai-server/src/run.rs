@@ -724,7 +724,8 @@ async fn serve_loop(
         // spawn 内自短路；缺省 60 开——无到期行零事件零日志）
         due_sched::spawn_due_scheduler(state.clone(), &cfg.prospective);
         // dream 产出遥测门同块（spec 2026-12-07-monitor-sched：纯消费
-        // events 表 encode 事件，零产出签名 + llm 错误率 EWMA →
+        // events 表 encode 事件，零产出签名 + 编码调用错误率 EWMA +
+        // 写入时校验失败率 EWMA →
         // monitor.alert；enabled=false/scan_secs=0 在 spawn 内自短路）
         monitor_sched::spawn_monitor_scheduler(state.clone(), &cfg.monitor);
         // events 分级保留调度器同块（spec 2026-12-08-events-retention：

@@ -66,9 +66,7 @@ use lingtai_llm::ChatClient;
 use lingtai_memory::Lingtai;
 use lingtai_types::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, TranscriptRecord};
 
-use crate::write_check::{
-    Outcome as CheckOutcome, StreakBreaker, Verdict as CheckVerdict, write_check,
-};
+use crate::write_check::{Note as CheckNote, StreakBreaker, check_and_apply};
 use lingtai_memory::events::{EVENT_MEMORIES_ADDED, EVENT_MEMORIES_APPROVED};
 use lingtai_store::backend::normalize_trigger_at;
 
@@ -243,9 +241,9 @@ pub struct EncodeReport {
     /// 时恒 0（直通）。并入 on-write 横向对账的输入/产出侧命中
     /// （[`crate::cross_check::cross_check`] 经 `redacted` 出参累计）。
     pub redacted: usize,
-    /// prospective memory：item trigger_at 解析失败 fail-open
-    /// 丢弃数（字段丢弃、**行保留**——宁可漏提醒不可错日期；不静默计数
-    /// ——报告/dream.encode 事件 payload/调度日志三面可见）。
+    /// item 的 `trigger_at` 被摘掉的条数：解析失败 fail-open（字段
+    /// 丢弃、**行保留**——宁可漏提醒不可错日期），或正文被写入时校验
+    /// 的更正替换（草稿的提醒时刻对更正未必成立）；三面可见、不静默。
     pub trigger_dropped: usize,
     /// on-write 横向对账计数（additive；`audit_on_write=false` 时恒 0
     /// ——钩子整体短路零漂移）：裁决落定数（含 consistent/coexist/
@@ -511,17 +509,6 @@ fn warn_no_owners_once() {
 /// 不变式保持；不推进则本人新行会被高频 owner 的行墙挡在窗外——batch
 /// 窗被他人行占满时本人行永远不落窗内，语义性饿死）。纯游标推进：
 /// 不落事件、不计报告（稳态安静）。
-/// 写入时校验的熔断器刚打开时告警一次（之后本轮余下条目静默跳过）。
-fn warn_breaker_open(opened: bool, transcript_id: &str, owner: &str) {
-    if opened {
-        tracing::warn!(
-            transcript_id,
-            owner,
-            "dream encode: write check breaker open; the rest of this round is written without checking"
-        );
-    }
-}
-
 #[allow(clippy::too_many_arguments)] // 第 8–11 参（audit_on_write/chat_audit/system_prompt/check_breaker）——参数面沿既有位置风格
 async fn encode_owner(
     lt: &Arc<Lingtai>,
@@ -780,71 +767,22 @@ async fn encode_owner(
                     continue;
                 }
                 // 写入时校验（纵向）：入库前对照编码器刚看过的这一段原文
-                // 裁决一次（[`crate::write_check`]）。有据照写；相反且
-                // 给得出更正 → 正文换成更正；相反无更正 → 留 pending
-                // 人审；不可证不拦（测量里这一判的误拦率高，照写）。
-                // `audit_on_write=false` 整体短路；校验失败放行（增益件
-                // 非正确性前置），连续失败熔断后本轮余下条目不再校验。
-                // 四个计数在 add 成功后才入账——只记落库的记忆。
-                let mut held = None;
-                let mut tally = [0usize; 4];
-                if audit_on_write {
-                    if !check_breaker.allows() {
-                        tally[3] = 1;
-                    } else {
-                        match write_check(
-                            chat_audit,
-                            m.title.as_deref(),
-                            &m.body,
-                            &content,
-                            redact,
-                            &mut report.redacted,
-                        )
-                        .await
-                        {
-                            CheckOutcome::Decided {
-                                verdict,
-                                reason,
-                                correction,
-                            } => {
-                                warn_breaker_open(check_breaker.record(true), t.id.as_str(), owner);
-                                tally[0] = 1;
-                                match verdict {
-                                    CheckVerdict::Consistent | CheckVerdict::Coexist => {}
-                                    CheckVerdict::Unverifiable => {
-                                        tracing::debug!(transcript_id = %t.id, owner, reason = %reason,
-                                            "dream encode: write check unverifiable; written as drafted");
-                                    }
-                                    CheckVerdict::Contradictory
-                                        if !correction.trim().is_empty() =>
-                                    {
-                                        // 标题不带：原题可能同错，更正自含事实。
-                                        // 触发时刻一并摘掉——更正是另一句陈述，
-                                        // 草稿的提醒时刻对它未必成立
-                                        m.body = correction;
-                                        m.title = None;
-                                        if m.trigger_at.take().is_some() {
-                                            report.trigger_dropped += 1;
-                                        }
-                                        tally[1] = 1;
-                                    }
-                                    verdict => {
-                                        m.status = MemoryStatus::Pending;
-                                        held = Some((verdict, reason));
-                                        tally[2] = 1;
-                                    }
-                                }
-                            }
-                            CheckOutcome::Failed { error } => {
-                                tracing::warn!(transcript_id = %t.id, owner, error = %error,
-                                    "dream encode: write check failed; memory written as drafted");
-                                let opened = check_breaker.record(false);
-                                warn_breaker_open(opened, t.id.as_str(), owner);
-                                tally[3] = 1;
-                            }
-                        }
-                    }
-                }
+                // 裁决一次，处置与留痕都在 [`crate::write_check`]——更正与
+                // 留审带回判词，入库后随事件落库。四个计数在 add 成功后
+                // 才入账：只记落库的记忆。
+                let (note, tally) = check_and_apply(
+                    chat_audit,
+                    &mut m,
+                    t.id.as_str(),
+                    &content,
+                    owner,
+                    audit_on_write,
+                    redact,
+                    check_breaker,
+                    &mut report.redacted,
+                    &mut report.trigger_dropped,
+                )
+                .await;
                 // 换了更正的条目再判一次重：更正恰与同 source 已入库的某条
                 // 正文相同时（有损重扫轮，编码器把记对的事实写反、判别器
                 // 纠回原样）不重复入库
@@ -873,10 +811,11 @@ async fn encode_owner(
                 report.check_corrected += tally[1];
                 report.check_pending += tally[2];
                 report.check_errors += tally[3];
-                if let Some((verdict, reason)) = held {
+                if let Some(CheckNote::Held { reason }) = &note {
                     // 留 pending：落 memories.added（等人审信号），到此
-                    // 为止——不落 approved、不嵌入、不做横向对账。事件
-                    // 失败不阻断 encode 主链（warn 即可）
+                    // 为止——不落 approved、不嵌入、不做横向对账。payload
+                    // 带判词（additive）：评审队列里这一行为什么被留下，
+                    // 查得到。事件失败不阻断 encode 主链（warn 即可）
                     if let Err(e) = lt
                         .append_event(NewEvent {
                             kind: EVENT_MEMORIES_ADDED.to_string(),
@@ -884,6 +823,8 @@ async fn encode_owner(
                             payload: serde_json::json!({
                                 "memory_id": mem.id,
                                 "scope": mem.scope,
+                                "check": "contradictory",
+                                "check_reason": reason,
                             }),
                         })
                         .await
@@ -891,8 +832,7 @@ async fn encode_owner(
                         tracing::warn!(memory_id = %mem.id, error = %e,
                             "dream encode: append memories.added failed; encode continues");
                     }
-                    tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner,
-                        verdict = format!("{verdict:?}"), reason = %reason,
+                    tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner, reason = %reason,
                         "dream encode: memory held pending by write check");
                     continue;
                 }
@@ -901,15 +841,34 @@ async fn encode_owner(
                 // reason `auto:` 前缀，additive 区分人工批准）。事件失败
                 // 不阻断 encode 主链：warn 即可（沿 dream 容错惯例，与
                 // spawn 嵌入失败同款处置）
+                // 正文被更正的条目：payload 另带判词与被换掉的草稿（都已
+                // 脱敏）——自动批准的每一行都查得到「改了什么、凭什么」。
+                // 日志只记 id 与原稿长度，判词与原稿留在事件里
+                let payload = match &note {
+                    Some(CheckNote::Corrected { reason, draft_body }) => {
+                        tracing::info!(memory_id = %mem.id, transcript_id = %t.id, owner,
+                            draft_chars = draft_body.chars().count(),
+                            "dream encode: memory body corrected by write check");
+                        serde_json::json!({
+                            "memory_id": mem.id,
+                            "pipeline": "encode",
+                            "reason": "auto: encode",
+                            "check": "corrected",
+                            "check_reason": reason,
+                            "draft_body": draft_body,
+                        })
+                    }
+                    _ => serde_json::json!({
+                        "memory_id": mem.id,
+                        "pipeline": "encode",
+                        "reason": "auto: encode",
+                    }),
+                };
                 if let Err(e) = lt
                     .append_event(NewEvent {
                         kind: EVENT_MEMORIES_APPROVED.to_string(),
                         actor: "dream".to_string(),
-                        payload: serde_json::json!({
-                            "memory_id": mem.id,
-                            "pipeline": "encode",
-                            "reason": "auto: encode",
-                        }),
+                        payload,
                     })
                     .await
                 {

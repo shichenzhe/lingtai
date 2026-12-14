@@ -63,7 +63,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 ### 关键结构决策
 
-- **serve 是唯一写入点**；`lingtai local` 是每台机器的 MCP 网关——单进程双监听（stdio + 本地挂载的 streamable-http 端点 127.0.0.1:8421），两面都经 REST `/api/*` 调 serve。REST save / MCP memory_add 先落 pending：有鉴权且未配阈值时留人审；无鉴权部署未配 `[governance] auto_approve_min_confidence` 时缺省注入自动审 min=0.5（置信度达标的非 procedural 写入同调用内自动批 active）；dream 四管道自动批准直 active（安全网 = 版本链可回滚 + events 审计）。
+- **serve 是唯一写入点**；`lingtai local` 是每台机器的 MCP 网关——单进程双监听（stdio + 本地挂载的 streamable-http 端点 127.0.0.1:8421），两面都经 REST `/api/*` 调 serve。REST save / MCP memory_add 先落 pending：有鉴权且未配阈值时留人审；无鉴权部署未配 `[governance] auto_approve_min_confidence` 时缺省注入自动审 min=0.5（置信度达标的非 procedural 写入同调用内自动批 active）；dream 四管道自动批准直 active（安全网 = 版本链可回滚 + events 审计；encode 的写入时校验判相反且给不出更正的候选留 pending）。
 - **双后端等价铁则**：同一套行为语义在 SQLite 与 PG 上逐测试等价。PG 形态 BM25 缺省走 pg_search（内置），tantivy 是逃生舱。
 - **PG 单写者守卫**：session advisory lock 启动强制 + 守卫连接周期探活，失联/失锁 fail-closed 退出。
 - **transcripts 按 `(owner, machine, session_id)` upsert**，Rewrite 触发旧 source 记忆软失效联动（置 conflict 不删除）；owner 由 token 解析，租户不可客户端声明。
