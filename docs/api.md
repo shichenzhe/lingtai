@@ -141,7 +141,7 @@ Conventions that hold across the whole `/api` surface:
 
 | Parameter | Semantics |
 |---|---|
-| `q` (required) | query text; query-syntax errors → 400 |
+| `q` (required) | query text; keyword matching is case-insensitive for Latin letters on both backends (query tokens are lowercased to match the lowercased index terms); query-syntax errors → 400 |
 | `type` | memory-type enum, **comma-separated multi-value** (`type=episodic,semantic`) — within-field OR, cross-field AND; empty segment (incl. whitespace-only / whole-empty param) → 400; >64 segments → 400; any invalid segment → 400 |
 | `scope` | multi-value like `type`; `,` is the separator — a scope name containing a comma is split into separate segments on this face, so keep scope names comma-free; each segment is exact or trailing-star prefix (`scope=team:a,project:*`; pure star segment → 400); the reader gate judges **every** star-stripped base — any denied segment → **403**, no silent segment pruning |
 | `not_type` / `not_scope` | boolean NOT exclusion, fully symmetric with `type`/`scope` (same split rules: empty segment → 400, >64 → 400, trailing-star syntax kept); semantics `NOT (matches any excluded value)`, AND-combined with the positive filters across fields; REST-only — the MCP wire stays frozen |

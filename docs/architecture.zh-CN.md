@@ -323,8 +323,9 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 - **sqlx + pgvector（pg16, HNSW, `<=>` 余弦）**：团队规模 + SQL 下推过滤（scope / type / 时间全部推进 WHERE——行级 ACL 不下推，见 §6.1）。
 - **PG 形态 BM25 = pg_search（ParadeDB）**：memories 数据与全文索引同库——
   - `USING bm25` 索引 + pdb.jieba 分词，与 tantivy 侧 jieba-rs 同源词典；
+  - **两后端同一大小写折叠**：pdb.jieba 缺省小写化（过滤器链里的 tantivy `LowerCaser`）；tantivy 索引分词器与预分词查询数组经同一函数体 `jieba_folded_tokens` 对齐（jieba 切分 → 剔空白 token → 逐 token 小写），BM25 对拉丁字母在两后端都不分大小写（2026-12-14 之前 `macOS` 这类带大写的查询在 SQLite 命中、在 PG 零命中）。前提：bm25 索引是缺省配置的 `pdb.jieba`——小写化在索引侧，手工以 `lowercase=false` 建的索引对带大写的词永远不命中；
   - 查询走 Rust 预分词 token 数组 + `|||`（OR）规避空格 token 陷阱，TopK 下推 + Rust 侧 (score, id) tiebreak；
-  - tantivy 保留于 **sqlite 全链路**（行为零变化）与 **PG tantivy 逃生舱**（`bm25_backend="tantivy"`，无法 preload 的托管 PG）；"BM25 恒 tantivy"于 PG 形态退役（SQLite 形态保留）；
+  - tantivy 保留于 **sqlite 全链路**（引入 pg_search 形态时行为零变化）与 **PG tantivy 逃生舱**（`bm25_backend="tantivy"`，无法 preload 的托管 PG）；"BM25 恒 tantivy"于 PG 形态退役（SQLite 形态保留）；
   - 查询侧 tantivy 的**空格分块**语义照旧（规避 QueryParser 短语语义——整句自然语言会零命中）。
 - **axum + 静态工作台**：Web UI 是走 REST 的原生 JS 模块，无前端构建链（唯一 vendored 库 cytoscape）；Rust 不渲染工作台页面——动态文本在客户端逐处转义，权限门在 REST 面。绝对时间统一经共享的 `fmtAt` 按浏览器时区显示（服务端时间戳恒 UTC；无时区标记的裸串按 UTC 读）。
 - **图引擎适配层**：`GraphBackend` trait 三实现——
@@ -970,7 +971,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 
 - **BM25 分路（单一接线点）**：`StoreBackend` 增 `bm25_native() -> bool` 与 `bm25_search(query_tokens, filter, cap)`——
   - **None = 无内置通道，门面回落本地 tantivy**（sqlite 恒 false / PG 逃生舱）；**Some = 后端承担**（pg_search 形态）；**Err = 错误通道**，SQL 失败原样上抛 fail-closed，不吞错降级；
-  - 查询串先经 `Indexer::tokenize_query` 预分词（与索引侧 jieba-rs 同源）；
+  - 查询串先经 `Indexer::tokenize_query` 预分词（与 tantivy 索引分词器同一函数体 `jieba_folded_tokens`——折叠后的 token 与 pdb.jieba 的小写索引词项对得上）；数组元素按字面 term 匹配——pg_search 这条路没有自己的查询语法面（`title:x`、引号、通配都不解释；由 `lingtai-store/src/dual_tests/retrieval.rs` 的 `pgsearch_bm25_dsl_bearing_tokens_never_error` 锁定）；
   - pg_search 侧预融合过滤（status/scope 尾星/type/`COALESCE(occurred_at, created_at)`）推进 SQL WHERE——行级 ACL 不下推，三路皆然（tantivy / pg_search / PG KNN）：它是融合加权后、精排前的内存过滤，scope 读不出的行 fail-closed；空 token 数组 = 0 命中；
   - pg_search 形态下 tantivy 写入全部跳过，dream 相似检索改道 `Lingtai::bm25_search`。
 - **跨后端等价语义（集合级）**：同数据同查询命中 id 集合等价；BM25 分数与排序不要求逐位一致（RRF 只取 rank）。pg_search 形态无高亮，snippet 回落 `excerpt_plain`（正文前 100 字）。
@@ -1465,7 +1466,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；
   - paradedb 每表单 bm25 索引（加列须 DROP+CREATE）；extversion ≥ 0.25 代际门；
   - 首连引导（全新库上的 `CREATE EXTENSION` + 迁移）自 2026-12-11 起由库级 advisory lock 串行化——集群首启三个容器同时连全新库不再有输家退出，AGE 建图同锁（[deployment.zh-CN.md](deployment.zh-CN.md) §4.3 首连引导锁）；残余的是已到当前版本的库上自愈重建的并发窗口（DBA 手动 DROP 对象后多实例同时重启），fail-closed 可重试；
-  - 跨后端 BM25 分数/排序不逐位可比（集合级语义——tantivy title×2 boost / pdb.jieba 子词召回面 / snippet 无高亮三项差异，README「跨后端已知差异」节）。
+  - 跨后端 BM25 分数/排序不逐位可比（集合级语义——tantivy title×2 boost / pdb.jieba 子词召回面（search_mode 留子词）/ snippet 无高亮三项差异）。大小写不在差异之列：两侧同一折叠（§2.4；2026-12-14 改前/改后读数见 [testing.zh-CN.md](testing.zh-CN.md) §2.7）。
 - **记忆边图谱**（memory_edges 表 + 图引擎适配层面）：边 `weight` 缩放贡献当前无消费面（§6.1 不设图排序路——真实语料 A/B 实测为负）；类型化边（`kind` 列）递延；link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill）；检索融合路不做结果注入的边界保持（显式图查询走 `/api/graph` 独立面）。
 - **as-of 读**：last_accessed_at 排除出 as-of 语义（不入链——快照值是偶然值，如实返回）；时钟回拨可致链上 `at` 与 version_no 不同序（库内无守卫——as-of 以 `at` 为权威序）；system-time 单轴、非 business-time（Graphiti 语义对齐段见 §3.3）。
 - **失败登录限流**（§4.2）：
