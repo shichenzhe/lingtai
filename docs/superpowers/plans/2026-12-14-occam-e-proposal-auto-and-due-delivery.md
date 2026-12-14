@@ -19,7 +19,7 @@
 - 自动应用的 actor 恒 `"auto"`；reason 取 `auto:confidence>=<min_confidence>`（edit）或 `auto:deprecate`（deprecate）；提案事件（`memory.*.proposed`）的 actor 仍是提出者。
 - 返回语义：应用后返回目标行（edit → `active`、deprecate → `conflict`），否则返回提案行（`pending`）。
 - 到期窗口：CLI `--due-window-secs` 与 REST `window_secs` 缺省 = 不限（`lingtai_store::backend::DUE_WINDOW_UNBOUNDED = u64::MAX`，经既有饱和钳等价全量）；显式窗口保留。
-- hook 到期段：`lingtai due --scope … --max-lines 30`；`lingtai due --max-lines` 缺省 200（客户端截断）。
+- hook 到期段：`lingtai due --scope … --max-lines 30`；`lingtai due --max-lines` 缺省 200（客户端截断，截断时段尾一行报未列出的条数）。
 - 接收器：去重认信封事件 id（投递号只在信封缺 id 时回退）；无头 Agent 运行时限 `LINGTAI_DUE_TIMEOUT` 缺省 600 秒（`0` = 不限）；拉起失败也删含令牌的一次性配置。
 - 注释：新写或重写的 rustdoc ≤ 3 行；不写里程碑编号与流程词汇；技术术语与标识符保持原文；与用户可见文案有关的中英两语同步。
 - 测试测行为不测私有细节；断言的数字与文案只取自本计划或现行源码（落笔前对码，对不上按现实修正并在报告里写明）。
@@ -1594,14 +1594,12 @@ pub struct DueArgs {
 }
 ```
 
-- [ ] **Step 5: `crates/lingtai-cli/src/cli/commands/due.rs`**——模块文档改为下面 5 行（缺省不限窗、`--max-lines` 客户端截断），`execute` 改为：
+- [ ] **Step 5: `crates/lingtai-cli/src/cli/commands/due.rs`**——模块文档改为下面 3 行（缺省不限窗、`--max-lines` 截断保最老并出尾注），`execute` 与 `catalog` 如下（`use` 区按 `handoff.rs` 的写法补 `use crate::cli::i18n::ctf;`，位置以 `cargo fmt` 为准）：
 
 ```rust
-//! due 子命令：到期目录面——已触发未 ack 的提醒行
-//! （`<id>：<body 首行>（due <trigger_at>）` 行目录——hooks 会话注入用；
-//! 谓词/ack/升序在 serve 单点，`list_due` trait 面）。缺省不限时间窗
-//! （未 ack 不出局；`--due-window-secs` 传值才按窗口筛）；`--max-lines`
-//! 缺省 200，客户端截断。原文直出、空结果零输出（hook 契约零噪音）。
+//! due 子命令：到期目录面——已触发未 ack 的提醒行（`<id>：<body 首行>
+//! （due <trigger_at>）`；谓词与升序在 serve 单点、`list_due` trait 面）。
+//! 缺省不限时间窗、`--max-lines` 缺省 200：截断保最老，段尾出尾注报未列出的条数。
 ```
 
 ```rust
@@ -1613,7 +1611,7 @@ pub fn execute(args: DueArgs) -> Result<()> {
         config,
     } = args;
     let rt = tokio::runtime::Runtime::new()?;
-    let mut mems = rt.block_on(async {
+    let mems = rt.block_on(async {
         use lingtai_mcp::MemoryBackend as _;
         backend(config.as_deref())?
             .list_due(
@@ -1622,9 +1620,30 @@ pub fn execute(args: DueArgs) -> Result<()> {
             )
             .await
     })?;
-    mems.truncate(max_lines);
-    print!("{}", lingtai_mcp::render_due_catalog(&mems));
+    print!("{}", catalog(&mems, max_lines));
     Ok(())
+}
+
+/// 目录正文加截断尾注：超过 `max_lines` 时只列最老的那几条，段尾一行报
+/// 未列出的条数——取数已到目录上限时真实条数未知，写「至少」。空结果或
+/// `max_lines == 0` 返回空串（hook 的零噪音契约）。
+fn catalog(mems: &[lingtai_mcp::MemoryDto], max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let mut out = lingtai_mcp::render_due_catalog(&mems[..max_lines.min(mems.len())]);
+    let hidden = mems.len().saturating_sub(max_lines);
+    if hidden > 0 {
+        let cap = lingtai_store::backend::DUE_CATALOG_LIMIT as usize;
+        let line = if mems.len() >= cap {
+            ctf("due.more_unlisted_capped", &[("n", &hidden.to_string())])
+        } else {
+            ctf("due.more_unlisted", &[("n", &hidden.to_string())])
+        };
+        out.push('\n');
+        out.push_str(&line);
+    }
+    out
 }
 ```
 
@@ -1712,7 +1731,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺
 - Consumes: 现行 webhook 投递协议（envelope `{id, kind, actor, payload, at}`；头 `x-lingtai-event` / `x-lingtai-delivery` / `x-lingtai-signature: sha256=<hex>`）；`memory.due` 的 payload 是 `{memory_id, body, trigger_at, scope}`。
 - Produces: `python3 integrations/reminders/due-wake.py`（监听 `127.0.0.1:9092`，`GET /healthz` 回 `ok`）与 `--selftest`（退出 0 = 自检通过，约 7 秒）。
 
-- [ ] **Step 1: 写失败测试**——在 `crates/lingtai-cli/src/cli/commands/install.rs` 的 `tests` 模块末尾追加：
+- [ ] **Step 1: 写失败测试**——在 `crates/lingtai-cli/src/cli/commands/install.rs` 的 `tests` 模块末尾追加（收口时该模块已拆到 `install_tests.rs`，下面的代码块取自那里、缩进按模块内写；`python3` 调起失败不再一律跳过——只有 `NotFound` 才跳过，import 扫描先去首部空白）：
 
 ```rust
     /// 参考接收器自检：`python3 -I integrations/reminders/due-wake.py
@@ -1737,6 +1756,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺
             "urllib",
         ];
         for line in SRC.lines() {
+            let line = line.trim_start();
             let name = line.strip_prefix("import ").or_else(|| {
                 line.strip_prefix("from ")
                     .and_then(|rest| rest.split(" import").next())
@@ -1760,10 +1780,11 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺
             .output()
         {
             Ok(out) => out,
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("python3 缺席，跳过接收器自检");
                 return;
             }
+            Err(e) => panic!("调起 python3 失败：{e}"),
         };
         assert!(
             out.status.success(),
@@ -1814,6 +1835,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY_BYTES = 1024 * 1024
+# 子进程环境里要剔除的令牌类变量（令牌只经一次性配置传递）
+SCRUBBED_ENV = ("LINGTAI_WEBHOOK_SECRET", "LINGTAI_TOKEN")
 DEFAULT_ALLOWED_TOOLS = ",".join([
     "mcp__lingtai__memory_get",
     "mcp__lingtai__memory_search",
@@ -1902,15 +1925,21 @@ def mcp_config(url, token):
     return {"mcpServers": {"lingtai": server}}
 
 
-def agent_argv(binary, model, cfg_path, prompt, allowed_tools):
-    """无头 Agent 命令行：只用显式给的 MCP 服务器与工具白名单。"""
+def agent_argv(binary, model, cfg_path, allowed_tools):
+    """无头 Agent 命令行：只用显式给的 MCP 服务器与工具白名单；提示词走
+    stdin，不进 argv。"""
     argv = [
-        binary, "-p", prompt,
-        "--mcp-config", cfg_path,
+        binary,
+        "-p",
+        "--mcp-config",
+        cfg_path,
         "--strict-mcp-config",
-        "--setting-sources", "",
-        "--tools", "",
-        "--allowedTools", allowed_tools,
+        "--setting-sources",
+        "",
+        "--tools",
+        "",
+        "--allowedTools",
+        allowed_tools,
     ]
     if model:
         argv += ["--model", model]
@@ -1977,20 +2006,22 @@ class Launcher:
                 self.settings["binary"],
                 self.settings["model"],
                 cfg_path,
-                render_prompt(event),
                 self.settings["allowed_tools"],
             )
-            env = {k: v for k, v in os.environ.items() if k != "LINGTAI_WEBHOOK_SECRET"}
+            env = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV}
             log_handle = open(self.settings["log"], "a", encoding="utf-8")
             proc = subprocess.Popen(
                 argv,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 cwd=workdir,
                 env=env,
                 start_new_session=True,
             )
+            # 提示词走 stdin：提醒正文是用户的记忆，不该出现在进程参数里
+            proc.stdin.write(render_prompt(event).encode("utf-8"))
+            proc.stdin.close()
             threading.Thread(
                 target=self._reap, args=(proc, log_handle, workdir, cfg_path), daemon=True
             ).start()
@@ -2037,6 +2068,7 @@ class App:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "lingtai-due-wake/1.0"
+    timeout = 30  # 停滞的请求体不得长期占一个线程
 
     def _reply(self, code):
         self.send_response(code)
@@ -2044,7 +2076,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _drain(self, length, cap):
-        """拒收时把请求体读掉再回包——否则对端可能先撞上断连、看不到状态码。"""
+        """拒收时尽量把请求体读掉再回包（至多 4 MiB）——否则对端可能
+        先撞上断连、看不到状态码。"""
         remaining = min(length, cap)
         while remaining > 0:
             chunk = self.rfile.read(min(remaining, 65536))
@@ -2085,9 +2118,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         # 先回包再拉起：投递端的时限是 10 秒，慢活一律放到后台
         self._reply(204)
-        if self.headers.get("x-lingtai-event") != "memory.due":
+        # 种类取信封里的 kind（在签名覆盖范围内），不信未签名的请求头
+        if not isinstance(event, dict) or event.get("kind") != "memory.due":
             return
-        payload = event.get("payload") if isinstance(event, dict) else None
+        payload = event.get("payload")
         if not (isinstance(payload, dict) and payload.get("memory_id")):
             return
         # 去重认事件 id：投递端每次重试都新铸投递号，同一事件的重投只有
@@ -2132,7 +2166,8 @@ def unit_selftest():
     assert with_token["mcpServers"]["lingtai"]["url"] == "http://127.0.0.1:8420/mcp"
     assert with_token["mcpServers"]["lingtai"]["headers"] == {"Authorization": "Bearer tok"}
     assert "headers" not in mcp_config("http://127.0.0.1:8420", "")["mcpServers"]["lingtai"]
-    argv = agent_argv("claude", None, "/x/mcp.json", "提示", DEFAULT_ALLOWED_TOOLS)
+    argv = agent_argv("claude", None, "/x/mcp.json", DEFAULT_ALLOWED_TOOLS)
+    assert argv[2:4] == ["--mcp-config", "/x/mcp.json"], "提示词不进 argv"
     assert argv[:2] == ["claude", "-p"] and "--strict-mcp-config" in argv
     assert argv[argv.index("--setting-sources") + 1] == ""
     assert argv[argv.index("--tools") + 1] == ""
@@ -2146,17 +2181,22 @@ def protocol_selftest():
     with tempfile.TemporaryDirectory() as tmp:
         # 工作目录建进本用例的临时目录：收尾时能直接断言一次性配置删净
         tempfile.tempdir = tmp
+        # 子进程环境须剔除令牌类变量：先放一个进去，桩 Agent 把它写出来核对
+        os.environ["LINGTAI_TOKEN"] = "tok-env-selftest"
         runs = os.path.join(tmp, "runs.txt")
         capture = os.path.join(tmp, "capture.txt")
+        prompts = os.path.join(tmp, "prompts.txt")
+        env_capture = os.path.join(tmp, "env.txt")
         stub = os.path.join(tmp, "agent-stub.sh")
         with open(stub, "w", encoding="utf-8") as handle:
             handle.write(
                 "#!/bin/sh\n"
                 "echo run >> \"%s\"\n"
                 "printf '%%s\\n' \"$@\" > \"%s\"\n"
-                "ls -l \"$4\" >> \"%s\"\n"
-                "cat \"$4\" >> \"%s\"\n"
-                "sleep 2\n" % (runs, capture, capture, capture)
+                "ls -l \"$3\" >> \"%s\"\n"
+                "cat \"$3\" >> \"%s\"\n"
+                "cat >> \"%s\"\n"
+                "sleep 2\n" % (runs, capture, capture, capture, prompts)
             )
         os.chmod(stub, 0o755)
         launcher = Launcher({
@@ -2218,9 +2258,13 @@ def protocol_selftest():
         assert post({}, due) == 401, "缺签名 401"
         assert post({"x-lingtai-signature": flipped}, due) == 401, "坏签名 401"
         assert post(due_headers, b"x" * (MAX_BODY_BYTES + 1)) == 413, "超大请求体 413"
-        other_headers, other = signed({"id": "01EVTO", "kind": "memory.ack", "payload": {}})
-        assert post(other_headers, other) == 204
-        time.sleep(0.3)
+        other_headers, other = signed(
+            {"id": "01EVTO", "kind": "memory.ack", "payload": {"memory_id": "01MO"}}
+        )
+        # 头写成 memory.due 也不算：种类只认信封里签过名的 kind
+        assert post(dict(other_headers, **{"x-lingtai-event": "memory.due"}), other) == 204
+        # 等够一次冷启动的 exec：桩脚本首次拉起要几百毫秒，等短了这条直接锁点不着火
+        time.sleep(1.0)
         assert run_count() == 0, "非 memory.due 不拉起"
 
         assert post(first, due) == 204
@@ -2270,7 +2314,9 @@ def protocol_selftest():
                 "#!/bin/sh\n"
                 "echo $$ >> \"%s\"\n"
                 "echo run >> \"%s\"\n"
-                "sleep 60\n" % (pids, runs)
+                "printf '%%s' \"$LINGTAI_TOKEN\" > \"%s\"\n"
+                "cat >> \"%s\"\n"
+                "sleep 60\n" % (pids, runs, env_capture, prompts)
             )
         os.chmod(slow, 0o755)
         timed = Launcher(dict(launcher.settings, binary=slow, timeout=1))
@@ -2289,6 +2335,12 @@ def protocol_selftest():
         except OSError:
             alive = False
         assert not alive, "到点后无头 Agent 进程已结束"
+
+        with open(env_capture, encoding="utf-8") as handle:
+            assert handle.read() == "", "子进程环境不得带 LINGTAI_TOKEN"
+        with open(prompts, encoding="utf-8") as handle:
+            got = handle.read()
+        assert "01MDUE1" in got and "01MDUE4" in got, "提示词经 stdin 送达：%r" % got
 
         leftovers = [name for name in os.listdir(tmp) if name.startswith("lingtai-due-")]
         assert not leftovers, "一次性配置与工作目录不残留：%s" % leftovers
@@ -2363,6 +2415,8 @@ python3 integrations/reminders/due-wake.py   # 监听 127.0.0.1:9092
 ```
 
 **执行订正（任务审查后，修复回合 1 = `8217b6ae`）**：Step 3 的代码块、Step 1 的标准库清单与 Step 5 的小节要求已同步为终版。相对初版三处行为变化：(1) 去重键改认信封事件 id——投递端 `deliver()` 每次尝试都 `new_delivery_id()`（`crates/lingtai-server/src/webhook_sched.rs:370`），按 `x-lingtai-delivery` 去重等于不去重；(2) 拉起失败分支与正常收尾共用 `discard`，线程启动挪进 `try`、失败时先杀已拉起的子进程——初版在 `LINGTAI_CLAUDE_BIN` 配错时会把含令牌的 `mcp.json` 逐事件留在临时目录；(3) 无头 Agent 加运行时限 `LINGTAI_DUE_TIMEOUT`（缺省 600 秒，`0` = 不限）——行为门实测无头 Agent 可挂 47 分钟不产出，期间单飞闸被占。自检随之扩写（桩 Agent 睡 2 秒，用例约 7 秒）。
+
+**执行订正（整分支终审后，统一修复 = `b9fad283` + `2f1a2e09`）**：Step 3 的代码块与 Step 1 的用例已同步为终版。相对修复回合 1 四处加固（终审列为可选项，都做了）：(1) 事件种类取信封里签过名的 `kind`——请求头不在签名覆盖范围内；(2) 子进程环境也剔除 `LINGTAI_TOKEN`——令牌只经一次性 MCP 配置传递，无头 Agent 的子进程不该在环境里看到它；(3) 提示词走 stdin、不进 argv——提醒正文是用户的记忆，不该出现在 `ps` 可见的进程参数里；(4) 请求 socket 超时 30 秒——停滞的请求体不得长期占一个线程。自检随之：桩 Agent 改从 stdin 收提示词，并把子进程环境里的 `LINGTAI_TOKEN` 写出来核对；「非 due 不拉起」改成请求头伪造成 `memory.due`、信封是别的种类（等 1 秒再断言——桩脚本首次 exec 要几百毫秒，等 0.3 秒这条直接锁点不着火）。配方两处随动：§2 的 curl 补 `-H "content-type: application/json"`（处理器是 `Json` 提取器，缺了回 415；`handoff-im-webhook.md` 同款旧病一并修），§3 的验签条与后台无头 Agent 条跟上四项。简报的三处疏漏由实现者拦下（配置文档的中文锚点多一个句号；A3-5 的慢桩不读 stdin、断言却要它的提示词；A3-1 的伪造事件 payload 是空对象、按头判与按信封判都卡在缺 `memory_id`，自检锁是空锁——补成 due 的形状）。
 
 5. 「4. 无头 Agent 做什么」——提示词的三步（读全文 → 记忆库范围内能办的办 → 办成或已过时才 ack；需要用户本人动手的不 ack，留在到期清单等用户下次开会话时看到）；工具白名单缺省是记忆库六件、不带任何本机工具；怎样经 `LINGTAI_DUE_ALLOWED_TOOLS` 放宽，并提醒：提醒正文是用户写入的数据，放宽白名单等于让数据触发有副作用的动作。
 6. 「5. 验证」——`curl http://127.0.0.1:9092/healthz` 回 `ok`；一条提醒到期后看 `~/.lingtai/reminders/agent.log`、`GET /api/audit?kind=memory.ack` 出现对应事件（按 kind 查走审计接口；`/api/events` 是游标读、不按 kind 过滤）、`lingtai due` 不再列出。
@@ -2468,6 +2522,16 @@ Expected: 零命中（`fired_24h` 是 stats 键名，不在本批范围）。
 ```bash
 rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "docs: 批 E 文档联动——提案自动审与到期目录不限窗的两语表述、升级须知、webhook 配方指针、Agent 记忆规范补 memory_edit / memory_deprecate 用法" -- integrations/claude-code/CLAUDE-memory.md README.md README.zh-CN.md docs/api.md docs/api.zh-CN.md docs/configuration.md docs/configuration.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/integrations.md docs/integrations.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md
 ```
+
+---
+
+### 整分支终审后的统一修复与收口（2026-12-14，一次派发）
+
+终审（范围 `13626030..29bc6fc1`）判「修复后可合并」，其后的处理分三段；裁定、读数与评审轨迹见规格书 §八：
+
+- `78bb1c94`：`facade.rs` 与 `install.rs` 的行内测试模块拆到 `facade_tests.rs` / `install_tests.rs`（两文件整文件越过「生产文件 < 2000 行」的上限，内容原样搬运）——本计划里写在 `install.rs` 的 `tests` 模块中的用例现在都在 `install_tests.rs`。
+- 统一修复三笔：`cf872235`（任务 3 的 `due.rs` 截断时段尾出尾注，文案键 `due.more_unlisted` / `due.more_unlisted_capped`，`i18n.rs` 键数守卫 82 → 84）；`b9fad283`（任务 4 的接收器四项加固、`install_tests.rs` 守卫收紧、两份配方的 curl 补内容类型）；`ceb1ec39`（投递号不是去重键的三处注释与两处文档、架构文档三处总述句与 §7.3、提案的阈值限定、配置与升级须知的边界说明）。
+- 控制者两笔：`2f1a2e09`（自检的等待 0.3 → 1 秒）、`e021c2d2`（升级须知第 (2) 点与记忆规范到期段补截断尾注，`cli.yml` 的 due 键补段头）。
 
 ---
 

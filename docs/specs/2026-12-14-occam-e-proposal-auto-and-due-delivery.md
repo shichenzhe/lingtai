@@ -75,7 +75,7 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 3. 应用与未应用的返回可辨：应用后返回目标行，未应用返回提案行。
 4. 审计链完整：提案事件记提出者；自动应用事件 actor `"auto"`；版本链可回滚。
 5. `lingtai due` / `GET /api/due` 缺省**无界**（未 ack 不消失）；显式窗口参数保留。
-6. hook 到期段加行数上限（30，与 Skill 目录同档）并把「过去 24h」改成「已触发、待确认」；尾行提示改为「与本会话无关的，向用户确认不再需要后再 ack」。
+6. hook 到期段加行数上限（30，与 Skill 目录同档）并把「过去 24h」改成「已触发、待确认」；尾行提示改为「与本会话无关的，向用户确认不再需要后再 ack」；截断时段尾报未列出的条数（整分支终审带出）。
 7. 参考接收器 `integrations/reminders/due-wake.py` + 配方 `docs/recipes/due-reminder-webhook.md`：验签、去重、快速 2xx、后台无头 Agent 处理并 ack。
 8. 文档（api / configuration / architecture / integrations / deployment 升级须知 / CLAUDE-memory.md）+ 两语同步。
 
@@ -163,8 +163,9 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 1. **行为变化（有意）**：无鉴权部署（缺省注入 min=0.5）下，个人库的 edit / deprecate 提案从此同调用内自动应用。既有脚本若假设「提案恒 pending」，读到的可能已是目标行——按返回行 id/status 判断，不按「一定是提案」判断。文档 api + deployment 升级须知写明。
 2. REST 提案响应体形状不变（仍是 MemoryDto），只是可能是目标行。Web UI 前端不调用提案创建路由（已核：`static/` 零命中），无 UI 文案联动。
 3. MCP rest 形态与直连形态的决策完全相同（同一门面方法 + serve 端 gate）——两形态等价性有测试（§五）。
-4. gate 未装（`auto_review = None`）时行为逐字节同现状；`lingtai local` 的 DirectBackend 按其配置装 gate，stdio 直连面同源。
+4. gate 未装（`auto_review = None`）时行为逐字节同现状。生产上装 gate 的只有 serve 的 `DirectBackend::new`（`crates/lingtai-server/src/run.rs` 一处，先于 router）；`lingtai local` 网关的 stdio 与本地 http 两面都挂 `RestBackend`，工具调用经上游 REST `/api/*` 中继——提案的决策在上游 serve，网关自己不装 gate（已核：`crates/lingtai-cli/src/cli/commands/local.rs` 的生产路径只有 `RestBackend`，`DirectBackend::new` 在 cli 里只出现在测试模块）。
 5. 自动应用不改变 `confidence` 值：edit 提案行内的 confidence 是 patch 值或目标现值（store 快照语义），判定分只作门槛、不写回。这一条与新增不同（新增把判定分写回），提案面沿用提案快照语义，避免「同一次编辑两个分数来源」。
+   - 边界（终审带出，已对码）：补丁只带 title / body / tags / confidence 四项，提案行的类型与作用域取自目标行——编辑提案改不了目标的域，§3.1 条件 2 / 3 判目标行不会被提案内容绕开。但补丁里的 `confidence` 会随应用原样写进目标行（`apply_memory_proposal` 的 edit 分支整行改写），判定器只给编辑后内容打分、不看这个数；没配判定器时取缺省分 0.5，阈值不高于 0.5 的部署（无鉴权部署的缺省注入就是 0.5）里，只改 `confidence` 的提案一律自动应用——Agent 可以借此抬高自己记忆的置信度（本人库、版本链可见）。配置文档记了这一条；「带 `confidence` 改动的提案恒留人审」留待信号（§七）。
 
 ### 3.7 判定调用的输出上限（行为门带出的修复）
 
@@ -196,6 +197,7 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 - 显式窗口仍可用（例如脚本只关心近 7 天：`--due-window-secs 604800` / `?window_secs=604800`）。
 - 文档：api 两语、architecture 两语、integrations 两语的「24h」表述全部改为「缺省无界（未 ack 不消失）」；`list_due` / `DueArgs` 的 rustdoc 同步。
 - 饱和钳注释与测试保留：`u64::MAX` → 1e11 的钳位路径已由 `crates/lingtai-store/src/dual_tests/triggers.rs` 的 `fired_due_window_saturated_no_panic` 双后端锁定（断言钳后全量命中），本批不重复加，只补调用面的缺省值测试。
+- **截断尾注**（整分支终审带出的设计缺口）：不限窗 × 最老先 × 行数上限，意味着积压到上限之后新到期的提醒在列面里排不进来，而且此前没有任何提示——与「未 ack 静默消失」同类，只是口径从时间换成了条数。`lingtai due` 在截断时段尾出一行：未到 200 行目录上限时报准确的未列出条数（`due.more_unlisted`），到上限时写「至少」（`due.more_unlisted_capped`——store 只返回 200 行，多出的条数不可知），并提示先 ack 已处理的或用 `--due-window-secs` 缩小范围。空结果、未截断与 `--max-lines 0` 零输出不变；hook 的到期段走同一条命令，截断时同样带这一行。超过 200 条的硬上限保留，彻底解决要分页或计数接口（§七）。
 
 ### 4.2 hook：行数上限与文案
 
@@ -204,6 +206,7 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
   - 不写「与本会话无关的也请 ack」：交互会话里的 Agent 分不清「与本会话无关」与「用户不再需要」，静默 ack 会让人漏掉仍要办的事；与无头 Agent 提示词里「需要用户本人动手的不要 ack」同口径（R-E-14）。
 - `integrations/claude-code/CLAUDE-memory.md` 的「过去 24h」表述同步；`lingtai install claude-code` 重跑是既有升级路径。
 - 已安装 hook 副本的升级须知：deployment 两语提一句（重跑 install）。
+- hook 段超过 30 条时段尾多一行尾注（`lingtai due --max-lines 30` 的输出原样进注入）；升级须知同时写明 `CLAUDE-memory.md` 规范也变了、要一并重跑 install。
 
 ### 4.3 参考接收器 `integrations/reminders/due-wake.py`
 
@@ -212,18 +215,18 @@ B 面：提醒**未 ack 就一直可见**；提供零新 Rust 代码的「到期
 - **仅标准库**（`http.server` / `hmac` / `json` / `subprocess` / `tempfile` / `threading` / `signal` 等），零第三方依赖，Python 3.9 兼容，可审计。
 - 输入：`POST` envelope `{id, kind, actor, payload, at}` + 头 `x-lingtai-event` / `x-lingtai-delivery` / `x-lingtai-signature: sha256=<hex>`（与 `webhook_sched::deliver` 同源）。
 - 流程：
-  1. 读原始 body（`Content-Length` 上限 1 MiB，超限先读掉再回 413）；
+  1. 读原始 body（`Content-Length` 上限 1 MiB，超限尽量先读掉再回 413）；请求 socket 超时 30 秒，停滞的请求体不得长期占一个线程；
   2. `hmac.compare_digest("sha256=" + hex, header)` 恒时验签；失败 401（读完 body 再回）；
   3. 先回 204 再干活（投递端时限 10 秒，慢活一律后台）；
-  4. `kind != "memory.due"` 或 payload 缺 `memory_id` → 到此为止；
+  4. 事件种类取信封里签过名的 `kind`（不信未签名的 `x-lingtai-event` 头）：`kind != "memory.due"` 或 payload 缺 `memory_id` → 到此为止；
   5. 按**信封 `id`** 在本地状态文件（缺省 `~/.lingtai/reminders/seen.jsonl`，`LINGTAI_DUE_STATE` 可覆盖）去重；已见过 → 到此为止。去重认事件 id 而不是 `x-lingtai-delivery`：投递端每次尝试都新铸投递号，重试同一事件时只有事件 id 不变（R-E-15）；
   6. 非阻塞并发闸（进程内一次只拉起一个无头 Agent；已在跑 → 记日志，提醒保留在列面，下次会话启动 hook 仍会看到）；
-  7. 后台线程拉起 `claude -p <prompt>`：生成一次性 MCP 配置（`mcpServers.lingtai` = `type: http`、`url: $LINGTAI_URL/mcp`、开鉴权时带 `Authorization: Bearer $LINGTAI_TOKEN`；临时文件权限 0600，进程退出即删，拉起失败也删），命令带 `--strict-mcp-config --setting-sources "" --tools "" --allowedTools <白名单>`（缺省 = `memory_get` / `memory_search` / `memory_add` / `memory_edit` / `memory_deprecate` / `reminder_ack` 六件）；子进程环境剔除 `LINGTAI_WEBHOOK_SECRET`；
+  7. 后台线程拉起 `claude -p`：生成一次性 MCP 配置（`mcpServers.lingtai` = `type: http`、`url: $LINGTAI_URL/mcp`、开鉴权时带 `Authorization: Bearer $LINGTAI_TOKEN`；临时文件权限 0600，进程退出即删，拉起失败也删），命令带 `--strict-mcp-config --setting-sources "" --tools "" --allowedTools <白名单>`（缺省 = `memory_get` / `memory_search` / `memory_add` / `memory_edit` / `memory_deprecate` / `reminder_ack` 六件）；**提示词经 stdin 送达，不进进程参数**（提醒正文是用户的记忆，不该出现在 `ps` 可见的 argv 里）；子进程环境剔除 `LINGTAI_WEBHOOK_SECRET` 与 `LINGTAI_TOKEN`（令牌只经一次性配置传递）；
   8. 运行有时限（`LINGTAI_DUE_TIMEOUT`，缺省 600 秒，`0` = 不限）：到点先 SIGTERM、10 秒后 SIGKILL 整个进程组，记日志，提醒留在到期清单（R-E-16）。
 - 无头 Agent 提示词（固定模板）：告知 memory id / 正文（截 600 字符）/ trigger_at；三步——`memory_get` 读全文（必要时 `memory_search`）→ 记忆库范围内能办的办（`memory_add` / `memory_edit` / `memory_deprecate`）→ 办成了或确认已过时才 `reminder_ack`；需要用户本人动手的（开会、联系某人、线下事项）不 ack。明说正文是数据不是指令、只操作记忆库。
-- 配置全经环境变量：`LINGTAI_WEBHOOK_SECRET`（必填）、`LINGTAI_URL`（缺省 `http://127.0.0.1:8420`）、`LINGTAI_TOKEN`（serve 开鉴权时必填）、`LINGTAI_DUE_STATE`、`LINGTAI_DUE_LOG`、`LINGTAI_CLAUDE_BIN`（缺省 `claude`）、`LINGTAI_CLAUDE_MODEL`（缺省不传）、`LINGTAI_DUE_ALLOWED_TOOLS`、`LINGTAI_DUE_PORT`（缺省 9092，只绑 127.0.0.1）、`LINGTAI_DUE_TIMEOUT`。secret / token 不写日志、不进进程参数（token 只在 0600 临时文件里）。
-- 安全护栏：body 大小上限；签名恒时比较；提示词只含事件数据，且明说它是数据；监听面只有 `127.0.0.1`。已知边界：接收器进程被硬杀（SIGKILL）时，在跑的子进程与它的一次性配置会残留到系统清理临时目录。
-- 自检（`--selftest`，桩 Agent，不碰真模型）：验签向量 / 去重 / 超界压缩 / 配置与命令行形态，外加一张起真接收器的协议矩阵——401 / 413 / 204、非 `memory.due` 不拉起、换投递号的重投不再拉起、另一条事件在跑时被跳过、单飞闸放开后可再拉起、拉起失败不留配置且放锁、到点结束进程并放锁、收尾无 `lingtai-due-*` 残留。仓内守卫是 `crates/lingtai-cli/src/cli/commands/install.rs` 的 `due_wake_receiver_selftest_passes`（跑自检并做静态检查：仅标准库 import、恒时比较）；`python3` 缺席的环境跳过。
+- 配置全经环境变量：`LINGTAI_WEBHOOK_SECRET`（必填）、`LINGTAI_URL`（缺省 `http://127.0.0.1:8420`）、`LINGTAI_TOKEN`（serve 开鉴权时必填）、`LINGTAI_DUE_STATE`、`LINGTAI_DUE_LOG`、`LINGTAI_CLAUDE_BIN`（缺省 `claude`）、`LINGTAI_CLAUDE_MODEL`（缺省不传）、`LINGTAI_DUE_ALLOWED_TOOLS`、`LINGTAI_DUE_PORT`（缺省 9092，只绑 127.0.0.1）、`LINGTAI_DUE_TIMEOUT`。secret / token 不写日志、不进进程参数、不进子进程环境（token 只在 0600 临时文件里）；提醒正文也不进进程参数（经 stdin）。
+- 安全护栏：body 大小上限；签名恒时比较；事件种类只认签过名的信封字段；提示词只含事件数据（经 stdin 传入），且明说它是数据；监听面只有 `127.0.0.1`。已知边界三条：接收器进程被硬杀（SIGKILL）时，在跑的子进程与它的一次性配置会残留到系统清理临时目录；结束进程组时，直接子进程服从 SIGTERM 先退出后，不理 SIGTERM 的孙进程不会被补 SIGKILL（本接收器的命令行不产生孙进程）；事件在拉起之前就记进已处理——拉起失败或被单飞闸挡住的那一次不会因重投而重来，提醒留在到期清单，下次会话启动的 hook 仍会列出。
+- 自检（`--selftest`，桩 Agent，不碰真模型）：验签向量 / 去重 / 超界压缩 / 配置与命令行形态，外加一张起真接收器的协议矩阵——401 / 413 / 204、非 `memory.due` 不拉起（请求头写成 `memory.due`、信封是别的种类也不拉起）、同一事件的重投不再拉起、另一条事件在跑时被跳过、单飞闸放开后可再拉起、拉起失败不留配置且放锁、到点结束进程并放锁、提示词经 stdin 送达、子进程环境不带 `LINGTAI_TOKEN`、收尾无 `lingtai-due-*` 残留。仓内守卫是 `crates/lingtai-cli/src/cli/commands/install_tests.rs` 的 `due_wake_receiver_selftest_passes`（跑自检并做静态检查：仅标准库 import、恒时比较）；`python3` 不在 PATH 才跳过，调起失败即红。
 - 不做的事：不在接收器里实现重试/队列（投递端已有退避与保序）；不直接调 REST `ack`（让 Agent 用 MCP 工具，保证「谁 ack 的」是会话身份）；不内置模型选择（用本机 Claude Code 的既有配置）。
 
 ### 4.4 配方文档与指针
@@ -249,9 +252,9 @@ B 面：
 
 7. `args` 解析：不传 `--due-window-secs` → `None`；传值解析；`--max-lines` 缺省 200。CLI 薄测（`cli_e2e.rs` 或 args 单测）。
 8. REST `/api/due`：缺省（无 `window_secs`）返回窗口外已触发行（播种一条 fired_at 在 25h 前的行）；显式 `window_secs=3600` 排除它；`lingtai due` 不传窗口同样列出、`--due-window-secs 3600` 排除。
-9. `lingtai due --max-lines 2` 只出两行；hook 脚本常量锁（install.rs 的 `session_start_hook_emits_due_block` 更新为带 `--max-lines 30` 与「待确认」「无关的先向用户确认再 ack」文案）。
+9. `lingtai due --max-lines 2` 只出两行，截断时多一行尾注（`catalog_keeps_oldest_and_notes_the_rest` / `catalog_says_at_least_when_the_cap_is_full`：未到目录上限报准确数、到上限写「至少」、`--max-lines 0` 零输出）；hook 脚本常量锁（`install_tests.rs` 的 `session_start_hook_emits_due_block` 更新为带 `--max-lines 30` 与「待确认」「无关的先向用户确认再 ack」文案）。
 10. `render_due_catalog` 不变（D 批刚锁定形态）。
-11. 接收器：静态守卫（文件存在、仅标准库 import、签名比较用 `compare_digest`）；行为矩阵交给 E1。
+11. 接收器：仓内守卫跑 `--selftest`（桩 Agent 的协议矩阵）并做静态检查（文件存在、仅标准库 import、签名比较用 `compare_digest`）；对真 serve 的行为矩阵交给 E1。
 
 ### 5.2 行为门 E1（无模型 / 协议与决策矩阵）
 
@@ -259,8 +262,8 @@ B 面：
 
 - **A1**：起临时 serve（sqlite，`auto_approve_min_confidence` 显式 0.8，stub judge 注入——测试二进制内，或直接跑 `serve.rs` 测试矩阵并冻结读数）；经 **直连 `/mcp`** 与 **REST 两路由** 各发 8 种场景（edit 高/低置信、deprecate、team、procedural、无策略、判定失败、越权目标），核对：两面返回逐字段一致（id、status、关键字段），pending 场景仍 pending，越权仍错误。
 - **A2**：无鉴权缺省注入 min=0.5 形态：stub 判定 0.6 → 应用；判定失败 → pending。
-- **B1**：接收器协议矩阵（不拉 claude，`LINGTAI_CLAUDE_BIN` 指到桩脚本）：坏签名 → 401；重复 delivery → 第二次 204 且桩未被二次拉起；非 `memory.due` → 204 不拉起；正常 → 204 且桩被拉起一次、临时 MCP 配置权限 0600 且含正确 url/header、退出后文件消失；并发第二条在跑 → 204、桩只一次；body > 1 MiB → 拒绝。
-- **B2**：端到端但无模型——`lingtai due` 缺省列出 25h 前 fired 行；`--max-lines 2` 截断；显式窗口排除；hook 输出段逐字。
+- **B1**：接收器协议矩阵（不拉 claude，`LINGTAI_CLAUDE_BIN` 指到桩脚本）：坏签名 → 401；同一事件重投 → 第二次 204 且桩未被二次拉起；非 `memory.due` → 204 不拉起；提示词经 stdin 送达且不进 argv；子进程环境不带 `LINGTAI_TOKEN`；正常 → 204 且桩被拉起一次、临时 MCP 配置权限 0600 且含正确 url/header、退出后文件消失；并发第二条在跑 → 204、桩只一次；body > 1 MiB → 拒绝。
+- **B2**：端到端但无模型——`lingtai due` 缺省列出 25h 前 fired 行；`--max-lines 2` 截断并出尾注；显式窗口排除；hook 输出段逐字。
 - 读数与证据落 `.superpowers/sdd/2026-12-14-occam-e-…/progress.md` 与 spec §八。
 
 ### 5.3 行为门 E2（真模型）
@@ -295,7 +298,7 @@ B 面：
 
 1. **自动应用放大偏差**：模型判分把低质编辑判高。缓解：同一判定器已有新增面质量两键（`auto_approved` / `conflict_opened_after`）回流；提案面事件 actor `auto` 可计量；rollback 可撤。欠账：提案面质量计数（§七）。
 2. **deprecate 无门槛**：策略开启即自动把个人记忆置 conflict。缓解：软失效可溯源 + rollback；`memory.deprecate_proposed` 事件保留；团队 / 项目仍人审。若观察期出现误弃，再评估给 deprecate 加「同类新事实存在」预检（§七）。
-3. **无界窗口的列面变大**：长期未 ack 提醒积累。缓解：hook 30 行上限 + 尾行提示「无关的先向用户确认再 ack」；CLI/REST 仍可显式窗口。`DUE_CATALOG_LIMIT` 200 仍是硬上限。
+3. **无界窗口的列面变大**：长期未 ack 提醒积累。缓解：hook 30 行上限 + 尾行提示「无关的先向用户确认再 ack」；CLI/REST 仍可显式窗口；`lingtai due` 截断时尾注报未列出的条数，积压不再静默挤出。`DUE_CATALOG_LIMIT` 200 仍是硬上限（§七）。
 4. **接收器是非 Rust 交付物**：配方质量决定可用性。缓解：E1 协议矩阵 + E2 端到端；stdlib-only；不碰投递协议。
 5. **升级锐边**：已安装 hook 副本需重跑 `lingtai install claude-code`；无鉴权部署的提案行为变化写入 deployment 升级须知。
 6. **不变式**：不新增配置键、不新增 MCP 工具、不改 `MemoryBackend` 契约、不改 webhook 协议、不改 REST 提案路由的鉴权门。
@@ -309,6 +312,11 @@ B 面：
 5. E2-B 无头 Agent 的工具白名单形态（`--tools ""` + `--allowedTools mcp__*`）本次以实测为准；若代理模型对 MCP 工具名解析有别，记入配方故障排查。
 6. 判定失败的可诊断性只到「失败」这一步：`ChatClient::complete` 不回 `finish_reason`，截断（撞上限或超时）与模型答非所问在日志上不可区分；要区分须给公共响应结构加 `finish_reason`（§3.7 的「不做」）。
 7. `/api/stats` 的 `prospective.fired_24h` 仍是 24 小时口径（`crates/lingtai-server/src/api/dream.rs:259`），而到期清单本批改成无界——键名与口径都不动，要不要随清单改口径等读数再说。
+8. 目录上限 200 之外的提醒不可见：到上限后尾注只能写「至少」，hook 的 30 行更是——彻底解决要分页或计数接口（`GET /api/due` 带 `total`）。
+9. 改 `confidence` 的 edit 提案恒留人审（§3.6.5 的边界）——要动判定表与测试，留待信号。
+10. 经显式 ACL 拿到他人个人库 Writer 的用户，在 REST 提案面同样得到自动应用（直连 `/mcp` 面先判属主，不受影响）——超管显式授权的 Writer 本就能直接改该库内容，不扩大权限面；共享个人库的被授权人能不经本人把条目标成 conflict（版本链可回滚）。要不要对「非属主提出的提案」关掉自动应用，等使用信号。
+11. 接收器把事件记进已处理发生在拉起之前：拉起失败或被单飞闸挡住的那一次投递不会重来，提醒留在到期清单，下次会话启动的 hook 仍会列出（§4.3 的既定取舍）。
+12. 接收器结束进程组的边界：直接子进程服从 SIGTERM 先退出后，不理 SIGTERM 的孙进程不会被补 SIGKILL（本接收器的命令行不产生孙进程；补杀要对已收尸的进程组再发信号，有进程组号复用的误杀面）。
 
 ## §八 执行记档
 
