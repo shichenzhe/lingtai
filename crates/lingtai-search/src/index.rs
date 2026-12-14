@@ -17,6 +17,7 @@ use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{Index, IndexWriter, TantivyDocument, Term, doc};
 
+use crate::cache_directory::CacheDirectory;
 use lingtai_store::backend::{jieba_folded_tokens, jieba_query_tokens};
 #[cfg(test)]
 use lingtai_types::model::MemoryType;
@@ -99,16 +100,11 @@ pub struct Indexer {
 }
 
 impl Indexer {
-    /// 在 `dir`（不存在则创建）建立索引目录并打开 writer。
+    /// 在 `dir`（不存在则创建）打开记忆索引。目录经 [`CacheDirectory`]：不做磁盘
+    /// 同步——索引只是底账的缓存，每次启动全量重建（architecture §2.4）。
     pub fn create(dir: &Path) -> Result<Indexer> {
         std::fs::create_dir_all(dir).with_context(|| format!("create index dir {:?}", dir))?;
-
-        let index = match Index::create_in_dir(dir, Self::schema()) {
-            Ok(index) => index,
-            Err(tantivy::TantivyError::IndexAlreadyExists) => Index::open_in_dir(dir)?,
-            Err(e) => return Err(e.into()),
-        };
-        Self::from_index(index)
+        Self::from_index(CacheDirectory::open_or_create(dir, Self::schema())?)
     }
 
     /// 空的内存索引（门面 `open` 的降级模式）：检索永不报错、无命中，写入仅进内存。
@@ -459,19 +455,14 @@ pub struct TranscriptIndexer {
 }
 
 impl TranscriptIndexer {
-    /// 在 `dir`（不存在则创建）建立段索引目录并打开 writer
+    /// 在 `dir`（不存在则创建）打开段索引（同走 [`CacheDirectory`]，不做磁盘同步）
     /// （`data_dir/transcripts-index`，与 memories 的 `index/` 平级独立目录
     /// ——独立 tantivy 文件锁，互不占用）。
     pub fn create(dir: &Path) -> Result<TranscriptIndexer> {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("create transcript index dir {:?}", dir))?;
 
-        let index = match Index::create_in_dir(dir, Self::schema()) {
-            Ok(index) => index,
-            Err(tantivy::TantivyError::IndexAlreadyExists) => Index::open_in_dir(dir)?,
-            Err(e) => return Err(e.into()),
-        };
-        Self::from_index(index)
+        Self::from_index(CacheDirectory::open_or_create(dir, Self::schema())?)
     }
 
     /// 空的内存段索引（pg_search 形态占位——门面 `assemble` 的降级模式，
