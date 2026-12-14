@@ -880,7 +880,16 @@ mod tests {
         let g = guard(&st, Some(v4(10, 0, 0, 1)));
         fail(&g, "alice", t0);
         fail(&g, "alice", t0);
-        assert_eq!(denied_of(&g, "alice", t0 + secs(1)).refused, 1);
+        let d = denied_of(&g, "alice", t0 + secs(1));
+        assert_eq!(
+            d.blocked_by,
+            Reached {
+                account: true,
+                ip: false
+            },
+            "只有账号维度在拦"
+        );
+        assert_eq!(d.refused, 1);
         assert_eq!(denied_of(&g, "alice", t0 + secs(2)).refused, 2);
         assert_eq!(denied_of(&g, "alice", t0 + secs(3)).refused, 3);
         // 被拒不占名额：两次失败出窗后照常放行

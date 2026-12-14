@@ -80,14 +80,15 @@ async fn refused_attempts_leave_a_trace_in_the_log() {
     );
 
     let out = log.take();
+    let refused_of = |line: &str| {
+        line.split_whitespace()
+            .find_map(|field| field.strip_prefix("refused="))
+            .and_then(|n| n.parse().ok())
+    };
     let warned: Vec<u64> = out
         .lines()
         .filter(|line| line.contains("拒绝了一次登录"))
-        .filter_map(|line| {
-            line.split_whitespace()
-                .find_map(|field| field.strip_prefix("refused="))
-                .and_then(|n| n.parse().ok())
-        })
+        .filter_map(refused_of)
         .collect();
     assert_eq!(warned, [1, 10, 100], "第 1、10、100 次各告警一行：{out}");
     assert_eq!(
@@ -95,12 +96,15 @@ async fn refused_attempts_leave_a_trace_in_the_log() {
         3,
         "其余被拒不告警：{out}"
     );
+    let debugged: Vec<u64> = out
+        .lines()
+        .filter(|line| line.contains("这次不验凭证"))
+        .filter_map(refused_of)
+        .collect();
+    let quiet: Vec<u64> = (2..=100).filter(|n| *n != 10 && *n != 100).collect();
     assert_eq!(
-        out.lines()
-            .filter(|line| line.contains("这次不验凭证"))
-            .count(),
-        97,
-        "其余 97 次各一行 debug：{out}"
+        debugged, quiet,
+        "其余 97 次各一行 debug、各带自己的累计数：{out}"
     );
     let first = out
         .lines()
