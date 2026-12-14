@@ -886,7 +886,7 @@ fn nav_menu_entries_and_role_trim_markers() {
 
 /// 记忆图谱页退役后的全树缺席断言：`static/` 与 `locales/` 下任何文件
 /// 都不得再出现页面路径、侧栏键与详情页键前缀（`graph:` 是裸子串，
-/// 实体图的 `ent.graph.*` 等键合法含它——只许在 common.js 上单查）。
+/// 实体图谱的 `ent.graph.*` 等键合法含它——只许在 common.js 上单查）。
 #[test]
 fn retired_memory_graph_absent_from_static_tree_and_locales() {
     let mut files = tree_files("static");

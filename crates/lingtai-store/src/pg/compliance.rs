@@ -184,7 +184,7 @@ impl PgStore {
     ///   计入 counts——tombstone 十一键保持 spec 冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
-    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族与 owner 迁移前
+    ///   / `lk:o:<u>`（存量）/ `ent:o:<u>` 精确）；非 per-owner 族与 owner 迁移前
     ///   遗留键不清（步内注释全列）。
     pub(crate) async fn purge_user_data(
         &self,
