@@ -174,6 +174,27 @@ impl ProposalJudge for FailingJudge {
     }
 }
 
+/// 告警捕获缓冲（mcp / serve 测试同款 fmt writer）。
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
 fn review_policy(min: f64) -> lingtai_memory::AutoReviewPolicy {
     lingtai_memory::AutoReviewPolicy {
         min_confidence: min,
@@ -324,6 +345,14 @@ async fn reviewed_edit_stays_pending_when_judge_fails() {
     }));
     let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
 
+    // 告警捕获：线程局部默认 subscriber（直调在本线程 poll，warn 必经
+    // 捕获面；不装全局，免全套件并行串扰）
+    let buf = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(sub));
     let out = lt
         .propose_edit_reviewed(
             &t.id,
@@ -335,6 +364,11 @@ async fn reviewed_edit_stays_pending_when_judge_fails() {
         .unwrap();
 
     assert_pending(&lt, &out, &t, "lt:edit:").await;
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("proposal judge failed"),
+        "判定失败留 warn 痕迹（与低置信留审可区分）：{log}"
+    );
 }
 
 #[tokio::test]
@@ -427,8 +461,7 @@ async fn reviewed_edit_without_gate_or_without_judge() {
         .unwrap();
     assert_pending(&lt3, &out, &t3, "lt:edit:").await;
 
-    // 清空 gate 回到恒 pending（先装一个会自动应用的 gate 再清空）
-    lt3.set_proposal_gate(review_gate(0.5, 0.99));
+    // 清空 gate 回到恒 pending（lt3 此前装着不过阈值的 gate）
     lt3.set_proposal_gate(None);
     let t4 = active_of(&lt3, MemoryType::Semantic, "personal:hjx").await;
     let out = lt3

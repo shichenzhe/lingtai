@@ -325,26 +325,40 @@ impl Lingtai {
         let (kind, target_id) = proposal_kind_of(&proposal.sources)?;
         // 域门槛判目标行：deprecate 提案的 type 恒为 feedback，提案行
         // 自身不承载目标的 procedural 豁免。
-        let target = self
-            .store
-            .get_memory_quiet(&target_id)
-            .await
-            .ok()
-            .flatten()?;
+        let target = match self.store.get_memory_quiet(&target_id).await {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                tracing::debug!(proposal_id = %proposal.id, target_id = %target_id,
+                    "proposal target gone; proposal stays pending");
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!(proposal_id = %proposal.id, error = %e,
+                    "proposal target read failed; proposal stays pending");
+                return None;
+            }
+        };
         if !crate::proposal_review::in_auto_domain(&target) {
             return None;
         }
         let confidence = match (kind, &gate.judge) {
             (ProposalKind::Deprecate, _) => None,
             (ProposalKind::Edit, None) => Some(crate::DEFAULT_PROPOSAL_CONFIDENCE),
-            (ProposalKind::Edit, Some(judge)) => judge
+            (ProposalKind::Edit, Some(judge)) => match judge
                 .judge(&crate::ProposalJudgeInput {
                     type_: proposal.type_.as_str(),
                     title: proposal.title.as_deref(),
                     body: &proposal.body,
                 })
                 .await
-                .ok(),
+            {
+                Ok(score) => Some(score),
+                Err(e) => {
+                    tracing::warn!(proposal_id = %proposal.id, error = %e,
+                        "proposal judge failed; proposal stays pending (fail-closed)");
+                    None
+                }
+            },
         };
         let crate::ProposalReviewVerdict::Apply(reason) =
             crate::proposal_review::verdict(kind, &gate.policy, confidence)
