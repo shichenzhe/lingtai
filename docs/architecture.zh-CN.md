@@ -1175,7 +1175,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
 - 判决器：原抽查 pass 的 prompt 逐字沿用（`CHECK_SYSTEM_PROMPT`）；输出上限 4096；指标 `lingtai_dream_llm_tokens_total{pass="check"}`；路由走小客户端（`chat_small`）。
 - 四种处置：
   - **consistent / coexist / unverifiable** → 照草稿写 active（不可证不拦——测量里误拦多，不作拦阻依据）；
-  - **contradictory 且给得出更正** → 正文换成更正（脱敏后）、标题不带（原题可能同错，更正自含事实），照写 active；
+  - **contradictory 且给得出更正** → 正文换成更正（脱敏后）、标题不带（原题可能同错，更正自含事实），草稿的提醒时刻（`trigger_at`）一并摘掉（更正是另一句陈述，原时刻对它未必成立），换了正文的条目再过一次条目级判重，照写 active；
   - **contradictory 无更正** → 留 **pending**：落 `memories.added`（actor `dream`，payload `{memory_id, scope}`），不落 `memories.approved`、不做后台嵌入、不进横向对账；
   - **调用失败或输出不可解析** → 照写 active，计 `check_errors`。
 - 失败放行与熔断：校验是增益件非正确性前置——失败或不可解析一律放行；连续 5 次失败后本轮余下条目不再校验（每条仍计 `check_errors`），端点不可达时一轮最多白等几次超时。

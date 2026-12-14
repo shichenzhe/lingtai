@@ -1257,7 +1257,7 @@ Tunable parameters and defaults of the six passes (kill switches in §7.7):
 - The judge: the retired audit pass's prompt verbatim (`CHECK_SYSTEM_PROMPT`); output cap 4096; metric `lingtai_dream_llm_tokens_total{pass="check"}`; routed to the small client (`chat_small`).
 - Four dispositions:
   - **consistent / coexist / unverifiable** → written active as drafted (unverifiable does not block — it misfired too often in measurement to serve as a blocking basis);
-  - **contradictory with a correction** → the body is replaced by the correction (redacted), the title is dropped (the original title may be wrong the same way; the correction is self-contained), and the row lands active;
+  - **contradictory with a correction** → the body is replaced by the correction (redacted), the title is dropped (the original title may be wrong the same way; the correction is self-contained), the draft's reminder time (`trigger_at`) is dropped with it (the correction is a different statement — the draft's time may not hold for it), the corrected row passes the item-level dedup gate once more, and the row lands active;
   - **contradictory without a correction** → held **pending**: it lands `memories.added` (actor `dream`, payload `{memory_id, scope}`), no `memories.approved`, no background embed, no cross-check;
   - **failed call or unparseable output** → written active, counted `check_errors`.
 - Fail-open and the breaker: the check is a gain, not a correctness precondition — a failed or unparseable call always admits the row; after 5 consecutive failures the rest of the round skips checking (each such item still counted `check_errors`), so an unreachable endpoint costs at most a few timeouts per round.
