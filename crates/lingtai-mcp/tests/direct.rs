@@ -3776,7 +3776,7 @@ async fn list_due_window_scope_ack_semantics() {
         .await
         .unwrap();
 
-    // 24h 缺省窗口 + 本人库：恰 w1/w2（升序——最老先呈现）
+    // 显式 24h 窗口 + 本人库：恰 w1/w2（升序——最老先呈现）
     let got = b.list_due(Some("personal:default"), 86_400).await.unwrap();
     assert_eq!(
         got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),

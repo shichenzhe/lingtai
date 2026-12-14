@@ -2243,7 +2243,7 @@ async fn rest_backend_add_trigger_at_key_and_ack_relay() {
 #[tokio::test]
 async fn rest_backend_list_due_relay() {
     let server = MockServer::start().await;
-    // Some(scope) + 24h 缺省窗口：段与值都入 query
+    // Some(scope) + 显式 24h 窗口：段与值都入 query
     Mock::given(method("GET"))
         .and(path("/api/due"))
         .and(query_param("scope", "personal:default"))
