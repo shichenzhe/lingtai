@@ -2,12 +2,10 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-memory 的 Lingtai 门面；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-server 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把十二个固定工具（`memory_search`/`memory_get`/
-//!   `memory_add`/`source_view`——spec §A4-2；提案两件 `memory_edit`/
-//!   `memory_deprecate`；`reminder_ack`——到期提醒消费确认；交接单三件
-//!   `handoff_list`/`handoff_get`/`handoff_accept`——经
-//!   `MemServer::all_tools` 并入路由；技能两件 `skill_list`/`skill_read`
-//!   ——授权扩展面）暴露为 MCP 工具；
+//! - [`MemServer`] 用 rmcp 把十个固定工具（`memory_search`/`memory_get`/
+//!   `memory_add`/`source_view`；提案两件 `memory_edit`/`memory_deprecate`；
+//!   `reminder_ack`——到期提醒消费确认；交接单三件 `handoff_list`/`handoff_get`/
+//!   `handoff_accept`——经 `MemServer::all_tools` 并入路由）暴露为 MCP 工具；
 //!   工具名与参数名是跨任务契约，禁止变更。
 //! - 工具错误一律返回 `Err`（JSON-RPC error），不允许 panic；输入反序列化失败由
 //!   rmcp 层转 `invalid_params`。
@@ -108,7 +106,7 @@ pub struct MemoryDto {
     pub extracted_ids: Option<Vec<String>>,
 }
 
-// ---- skill 投影渲染：本体在 skill_render.rs（四消费通道逐字节同源的单点）----
+// ---- skill 投影渲染：本体在 skill_render.rs（原生 skills 供给面与 hook 目录的渲染单点）----
 
 pub use skill_render::{
     render_due_catalog, render_skill_catalog, render_skill_md, skill_description, skill_headline,
@@ -355,13 +353,9 @@ pub trait MemoryBackend: Send + Sync {
         until: Option<&str>,
     ) -> anyhow::Result<MemorySearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
-    /// skill 目录面：active procedural 记忆专属列表——skill_list
-    /// 工具的后端契约。语义固化（type=procedural + status=active + TTL
-    /// 过期行隐身〔读面口径〕+ offset=0），不做 generic list 防
-    /// 参数面扩散；limit 钳制在工具面。scope 段语法（含尾星前缀）由实现
-    /// 透传存储层。direct 面走 core `list_memories_ranged`（serve REST
-    /// 列表同口径），rest 面中继既有 `GET /api/memories?type=procedural
-    /// &status=active`（零新 REST 面）。
+    /// skill 目录面：active procedural 记忆专属列表——`lingtai skills` 目录与
+    /// 原生 skills 供给面的后端契约（type=procedural + status=active + TTL 过期行
+    /// 隐身，offset=0；limit 由调用方钳制，scope 段语法透传存储层）。
     async fn list_skills(&self, scope: Option<&str>, limit: u32) -> anyhow::Result<Vec<MemoryDto>>;
     /// （spec §六）到期目录面：已触发未 ack 的提醒行列表——
     /// `fired_at IS NOT NULL AND fired_at > now - window_secs AND
@@ -597,9 +591,9 @@ fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<()
     Ok(())
 }
 
-// ---- （spec 2026-11-30 §3.1-3.2）skills 供给面——SEP-2640 skills/list
-// + skills/get + resources 读承载 SKILL.md。与 gen 落盘 / skill_read
-// 工具构成**第三消费通道**，渲染单源 [`render_skill_md`] 逐字节同源。 ----
+// ---- skills 供给面——SEP-2640 skills/list + skills/get + resources 读
+// 承载 SKILL.md。原生 skills 通道（`[mcp] skills_supply` 开关），渲染单源
+// [`render_skill_md`]。 ----
 
 /// skills 供给面客户端上限（Claude Code 每 server 100 skills）。
 const SKILL_SUPPLY_MAX: usize = 100;
@@ -656,16 +650,9 @@ fn is_supply_relevant_kind(kind: &str) -> bool {
 }
 
 impl MemServer {
-    /// 供给查询：backend.list_skills 最新 200 窗口内全量（active
-    /// procedural，offset=0；实取 limit 200——配合后端 ORDER BY
-    /// modified_at DESC 语义正确）→ TTL 二次门（skill_row_expired，与
-    /// skill_read 同口径——rest 面中继不保证 exclude_expired）→
-    /// `modified_at` 降序（String RFC3339 统一 UTC 定长形态下字典序即
-    /// 时间序——core now_rfc3339 固定 9 位纳秒，同款注释在 sqlite.rs）→
-    /// 超 [`SKILL_SUPPLY_MAX`] 钳最新（warn）→ `render_skill_md` 产出
-    /// （与 gen 落盘/skill_read 逐字节同源）→ 超 [`SKILL_MD_MAX_BYTES`]
-    /// 跳过（warn）。scope 由调用方经 [`Self::supply_scope`] 钳制后传入
-    /// （None = 无过滤全库）。
+    /// 供给查询：最新 200 窗口内全量，过 `skill_row_expired` 二次门（rest 面中继不
+    /// 保证 exclude_expired）→ `modified_at` 降序（RFC3339 定长，字典序即时间序）→
+    /// 超 [`SKILL_SUPPLY_MAX`] 钳最新、超 [`SKILL_MD_MAX_BYTES`] 跳过；scope 经 [`Self::supply_scope`] 钳制后传入。
     async fn supply_skills(&self, scope: Option<&str>) -> anyhow::Result<Vec<(MemoryDto, String)>> {
         let mems = self.backend.list_skills(scope, 200).await?;
         let mut mems: Vec<_> = mems.into_iter().filter(|m| !skill_row_expired(m)).collect();
@@ -690,17 +677,9 @@ impl MemServer {
         Ok(out)
     }
 
-    /// 供给面 scope 钳制**单点**（T1 审查 Important-1 抽取——四
-    /// handler 方法原各持一份逐字重复的双径块，可见性钳制属安全敏感面，
-    /// verbatim 重复未来会静默分叉）：非超管 → [`resolve_scope`] 单点
-    /// （requested=None，缺省回填本人库）；超管/无身份 → `None` 透传
-    /// （无过滤全库——skill_list 工具自由路径同款语义，spec §3.2「可见性
-    /// 语义与 skill_list 工具一致」）。Err = resolve_scope 的显式越界
-    /// invalid_params（不静默改写防语义欺骗）。
-    ///
-    /// skill_list 工具内既有同款块**不拢入**：该面 wire 参数带显式
-    /// requested scope（Option 透传），形态与本面（无 requested）不同源；
-    /// 硬拢会把两语义拧成一处（审查裁定「不动则不扩 diff 面」）。
+    /// 供给面 scope 钳制单点（四个 handler 共用；可见性是安全敏感面，不各持一份）：
+    /// 非超管 → [`resolve_scope`]（requested=None，缺省回填本人库）；超管 / 无身份
+    /// → `None` 透传（不过滤全库）。Err 是 resolve_scope 的显式越界 invalid_params。
     fn supply_scope(&self, identity: &IdentityPart) -> Result<Option<String>, ErrorData> {
         if identity.0.as_ref().is_some_and(|m| !m.is_super) {
             Ok(Some(
@@ -727,12 +706,9 @@ impl MemServer {
     }
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十二个固定工具（含
-/// source_view；含提案两件 memory_edit/memory_deprecate；含 skill 投影
-/// 两件 skill_list/skill_read——授权扩展面；含 reminder_ack 到期提醒
-/// 消费确认；含交接单三件 handoff_list/handoff_get/handoff_accept——
-/// 经 `all_tools` 并入路由）。
-/// 默认 scope 由 `default_scope` 字段承担（memory_add 未传 scope 时在此回填）。
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十个固定工具（`memory_*` 五件、
+/// `source_view`、`reminder_ack`、交接单三件——经 `all_tools` 并入路由）。
+/// 默认 scope 由 `default_scope` 字段承担（`memory_add` 未传 scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
@@ -881,49 +857,6 @@ struct MemoryDeprecateParams {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct ReminderAckParams {
     id: String,
-}
-
-/// skill_list 入参：limit 缺省 50（工具面钳 [1,200]）；scope
-/// 可选过滤（非超管经 resolve_scope 钳制——memory_search 同款）。
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct SkillListParams {
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    scope: Option<String>,
-}
-
-/// skill_read 入参：`lingtai-<id>` 全名或裸 id（两形态不分裂）。
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct SkillReadParams {
-    name: String,
-}
-
-/// skill_list 目录条目：name+description 是 agentskills.io 路由
-/// 对（与 SKILL.md frontmatter 同源）；title/scope/modified_at 供展示
-/// 与新鲜度判断。
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-struct SkillBrief {
-    name: String,
-    description: String,
-    title: String,
-    scope: String,
-    modified_at: String,
-}
-
-/// skill_list 响应：包络键 `skills`（数组顶不可 additive——
-/// 教训同款先例）。
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-struct SkillListResponse {
-    skills: Vec<SkillBrief>,
-}
-
-/// skill_read 响应：content 与 gen 落盘逐字节同源。
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-struct SkillReadResponse {
-    name: String,
-    description: String,
-    content: String,
 }
 
 /// reminder_ack 响应（spec §六）：`{acked: n}`——归零行数；
@@ -1203,87 +1136,6 @@ impl MemServer {
             .map_err(err_data)
     }
 
-    /// skill 目录：active procedural 记忆的投影目录——与
-    /// `lingtai generate --target skill-md` 落盘产物同一内容源（库内改即
-    /// 生效，不落地文件）。scope 钳制同 memory_search（非超管强制本人库，
-    /// resolve_scope 17 臂同款）；limit 钳 [1,200]（gen LIST_LIMIT 契约
-    /// 对齐）。
-    #[tool(
-        name = "skill_list",
-        description = "List available skills projected from your active procedural memories — the same catalog `lingtai generate --target skill-md` writes to .claude/skills, read live from the store (edits take effect immediately, no re-run needed). Returns {skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}; name+description are the routing pair agents use to pick a skill. Optional limit (default 50, clamped to [1,200]) and scope filter (non-superuser sessions are clamped to their own personal scope). Drill into an entry with skill_read."
-    )]
-    async fn skill_list(
-        &self,
-        params: Parameters<SkillListParams>,
-        identity: IdentityPart,
-    ) -> Result<Json<SkillListResponse>, ErrorData> {
-        let p = params.0;
-        // 钳制（memory_search 同款双径）：非超管 → resolve_scope 单点
-        // （缺省回填本人库/显式越界 invalid_params）；超管/无身份 →
-        // Option 透传（None = 无过滤全库，自由路径零漂移）。
-        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            Some(
-                resolve_scope(p.scope, &self.default_scope, &identity)
-                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
-            )
-        } else {
-            p.scope
-        };
-        let limit = p.limit.unwrap_or(50).clamp(1, 200);
-        let mems = self
-            .backend
-            .list_skills(scope.as_deref(), limit as u32)
-            .await
-            .map_err(err_data)?;
-        Ok(Json(SkillListResponse {
-            skills: mems
-                .iter()
-                .map(|m| SkillBrief {
-                    name: format!("lingtai-{}", m.id),
-                    description: skill_description(m),
-                    title: skill_headline(m),
-                    scope: m.scope.clone(),
-                    modified_at: m.modified_at.clone(),
-                })
-                .collect(),
-        }))
-    }
-
-    /// skill 直读：单条 active procedural 记忆的 SKILL.md 全文，
-    /// 与 gen 落盘**逐字节同源**（render_skill_md 单点）。非 active
-    /// procedural / TTL 过期 / 不在场 → null（不泄漏在场性，沿 memory_get
-    /// 契约）；非超管跨库行 → invalid_params（ensure_row_scope B 分面
-    /// 同款）。
-    #[tool(
-        name = "skill_read",
-        description = "Read a skill's full SKILL.md — byte-identical to what `lingtai generate --target skill-md` writes, served live from the store. Input name accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id. Returns {name, description, content}; null when the id is not an active procedural memory (pending/archived/conflict rows, TTL-expired rows, or unknown ids — not distinguishable, no existence leak)."
-    )]
-    async fn skill_read(
-        &self,
-        params: Parameters<SkillReadParams>,
-        identity: IdentityPart,
-    ) -> Result<Json<Option<SkillReadResponse>>, ErrorData> {
-        let id = skill_name_to_id(&params.0.name)?;
-        let got = self.backend.get(&id).await.map_err(err_data)?;
-        // 行在场才钳制——not-found 契约不泄漏在场性。
-        if let Some(m) = &got {
-            ensure_row_scope(&identity, &id, &m.scope)?;
-        }
-        let m = match got {
-            Some(m)
-                if m.type_ == "procedural" && m.status == "active" && !skill_row_expired(&m) =>
-            {
-                m
-            }
-            _ => return Ok(Json(None)),
-        };
-        Ok(Json(Some(SkillReadResponse {
-            name: format!("lingtai-{}", m.id),
-            description: skill_description(&m),
-            content: render_skill_md(&m),
-        })))
-    }
-
     /// （spec §六）到期提醒消费确认：ack 归零（`trigger_at`/
     /// `fired_at` 双置 NULL，行保留普通记忆化可检索）+ `memory.ack` 事件
     /// （actor 记会话身份——联动同款，「谁 ack 的」审计
@@ -1402,18 +1254,13 @@ impl ServerHandler for MemServer {
     }
 
     // ---- skills 供给面四方法（rmcp ServerHandler SEP-2640 + resources
-    // 读承载）。scope 钳制走双径（skill_list 工具同款语义，spec §3.2
-    // 「可见性语义与 skill_list 工具一致」），单点在 [`Self::supply_scope`]
-    // ——非超管 → resolve_scope（缺省回填本人库）；超管/无身份 → None 透
-    // 传（无过滤全库）。brief 草案的无条件 resolve_scope(None) 在超管臂会
-    // 滤到 default_scope（与 skill_list 工具的「超管=无过滤全库」相悖，也
-    // 与本文件 wire 测试清单「admin Bearer 见全域」矛盾）——按 spec/测试
-    // 清单/先例三源对齐的双径形态落（差异已记 task 报告）。
+    // 读承载）。scope 钳制单点在 [`Self::supply_scope`]——超管臂不能走无条件
+    // resolve_scope(None)：那会滤到 default_scope，与 wire 测试「admin Bearer
+    // 见全域」矛盾。 ----
 
-    /// `skills/list`：active procedural 全量投影（supply_skills 单点
-    /// 钳制），每条一个 Skill 条目（frontmatter 与 skill_list 工具
-    /// name+description 同源；resources[0] = SKILL.md 字节 + sha256 digest
-    /// ——rmcp dispatch 层 validate_skills 逐条校验，from_bytes 天然满足）。
+    /// `skills/list`：active procedural 全量投影（supply_skills 单点钳制），每条
+    /// 一个 Skill 条目（frontmatter 与 SKILL.md 同源；resources[0] = SKILL.md 字节
+    /// + sha256 digest——rmcp dispatch 层 validate_skills 逐条校验，from_bytes 天然满足）。
     async fn list_skills(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -1508,9 +1355,8 @@ impl ServerHandler for MemServer {
         Ok(ListResourcesResult::with_all_items(items))
     }
 
-    /// `resources/read`：SKILL.md 字节直读（mime_type=text/markdown）
-    /// ——与 gen 落盘/skill_read 逐字节同源（render_skill_md 单源）。
-    /// 老代际 peer 的 resultType/cache 剥除由框架承担（已实证）。
+    /// `resources/read`：SKILL.md 字节直读（mime_type=text/markdown），由
+    /// [`render_skill_md`] 单源渲染。老代际 peer 的 resultType/cache 剥除由框架承担（已实证）。
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,

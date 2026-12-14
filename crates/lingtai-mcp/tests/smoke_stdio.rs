@@ -1,10 +1,8 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 12 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。交接单三件在列。
-//! M31 起：memory_get 附 sources_readable 键（§A4-3）+ source_view 五件套在列（§A4-2）。
-//! M51 起：memory_edit / memory_deprecate 提案两件在列。
-//! M92 起：skill_list/skill_read 在列；M96 起：reminder_ack 到期提醒消费确认
-//! 在列。M95 起：
-//! skills 供给面 stdio 网关往返（RestBackend 中继
+//! list_tools 10 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。交接单三件在列。
+//! memory_get 附 sources_readable 读键 + source_view 指针回溯在列；
+//! memory_edit / memory_deprecate 提案两件与 reminder_ack 到期提醒
+//! 消费确认在列。skills 供给面 stdio 网关往返（RestBackend 中继
 //! 既有 /api/memories——`lingtai local` 形态）。
 
 use std::sync::Arc;
@@ -49,13 +47,11 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let client = ().serve(client_transport).await?;
 
     // 工具名固定（跨任务契约）：source_view 追溯指针；memory_edit /
-    // memory_deprecate 提案面；skill_list / skill_read 库内直读 skill
-    // 投影面（授权扩展面记档 frozen-contracts 第 3 条）；reminder_ack
-    // 到期提醒消费确认
+    // memory_deprecate 提案面；reminder_ack 到期提醒消费确认
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 12, "十二件套总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 10, "十件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -68,8 +64,6 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
             "memory_get",
             "memory_search",
             "reminder_ack",
-            "skill_list",
-            "skill_read",
             "source_view"
         ]
     );

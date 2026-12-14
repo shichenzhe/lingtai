@@ -449,56 +449,6 @@ mod tests {
             .unwrap()
     }
 
-    /// 经 `/mcp` 跑一次 `tools/call skill_list`（只读工具；三步会话与
-    /// [`memory_search_via`] 同源），返回 tools/call 的（SSE）响应体。
-    async fn skill_list_via(gw: &str) -> String {
-        let client = lingtai_llm::http::lingtai_client().build().unwrap();
-        let init = client
-            .post(format!("{gw}/mcp"))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .body(
-                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
-            )
-            .send()
-            .await
-            .unwrap();
-        let sid = init
-            .headers()
-            .get("mcp-session-id")
-            .expect("initialize 应下发 mcp-session-id")
-            .to_str()
-            .unwrap()
-            .to_string();
-        client
-            .post(format!("{gw}/mcp"))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-session-id", &sid)
-            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
-            .send()
-            .await
-            .unwrap();
-        client
-            .post(format!("{gw}/mcp"))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-session-id", &sid)
-            .body(
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": { "name": "skill_list", "arguments": {} }
-                })
-                .to_string(),
-            )
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap()
-    }
-
     /// 无鉴权上游 + 无 token 网关：8421 经 memory_search 通（M10-TA3 行为
     /// 等价硬门槛——与旧反代同流的 initialize → tools/call 命中）。
     #[tokio::test]
@@ -557,10 +507,9 @@ mod tests {
     }
 
     /// 上游 serve 直连面（DirectBackend 所在）的只读冒烟：三步会话调
-    /// 只读 `skill_list`——播种行投影为 `lingtai-<id>` 目录条目
-    /// （无身份无参调用与 default_scope / owner 均无关）。
+    /// `memory_search`，播种行按词命中（无身份调用与 default_scope / owner 无关）。
     #[tokio::test]
-    async fn upstream_mcp_skill_list_reads_direct_face() {
+    async fn upstream_mcp_memory_search_reads_direct_face() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
         let skill = lt
@@ -612,14 +561,14 @@ mod tests {
         });
         let gw = format!("http://{addr}");
 
-        let body = skill_list_via(&gw).await;
+        let body = memory_search_via(&gw, "export 校验", Some("personal:accept")).await;
         assert!(
-            body.contains("\"skills\""),
-            "skill_list 应成功返回 skills 目录：{body}"
+            !body.contains("\"error\""),
+            "memory_search 应成功返回命中包络：{body}"
         );
         assert!(
-            body.contains(&format!("lingtai-{}", skill.id)),
-            "目录条目 = 播种的 active procedural 行（lingtai-<id>）：{body}"
+            body.contains(&skill.id),
+            "检索命中 = 播种的 active procedural 行：{body}"
         );
     }
 

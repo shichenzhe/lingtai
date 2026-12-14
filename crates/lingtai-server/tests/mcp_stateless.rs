@@ -775,7 +775,7 @@ async fn seed_row(
 }
 
 /// skills/list：active procedural 全量投影（frontmatter name/description
-/// 与 M92 skill_list 工具同源；episodic 与 TTL 过期行排除）。
+/// 与 SKILL.md 同源；episodic 与 TTL 过期行排除）。
 #[tokio::test]
 async fn skills_list_projects_active_procedural() {
     let fx = authed_fixture("default");
@@ -849,9 +849,8 @@ async fn skills_list_projects_active_procedural() {
     assert!(!names.contains(&format!("lingtai-{expired_id}").as_str()));
 }
 
-/// 身份钳制：bob 的 skills/list 只见 personal:bob（与 skill_list 工具同
-/// 语义——resolve_scope 单点）；admin（超管）见全域（双径自由路径 None
-/// 透传 = 无 scope 过滤）。
+/// 身份钳制：bob 的 skills/list 只见 personal:bob（resolve_scope 单点）；
+/// admin（超管）见全域（双径自由路径 None 透传 = 无 scope 过滤）。
 #[tokio::test]
 async fn skills_face_clamps_to_personal_bob() {
     let fx = authed_fixture("default");
@@ -1060,8 +1059,7 @@ async fn skills_supply_empty_face() {
     );
 }
 
-/// resources/read 与 render_skill_md 逐字节同源（gen 落盘 / skill_read 工具
-/// 之外的**第三消费通道**锚——同 MemoryDto 重算逐字节相等）。
+/// resources/read 与 render_skill_md 逐字节同源（同一 MemoryDto 重算逐字节相等）。
 #[tokio::test]
 async fn resources_read_returns_render_skill_md_bytes() {
     let fx = authed_fixture("default");
@@ -1101,7 +1099,7 @@ async fn resources_read_returns_render_skill_md_bytes() {
     assert_eq!(
         c["text"],
         serde_json::json!(render_skill_md(&dto)),
-        "resources/read 文本与 render_skill_md 逐字节相等（三通道同源）"
+        "resources/read 文本与 render_skill_md 逐字节相等（渲染单源）"
     );
 }
 

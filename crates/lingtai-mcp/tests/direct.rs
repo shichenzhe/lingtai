@@ -3094,7 +3094,7 @@ async fn list_skills_active_procedural_only() {
     );
 }
 
-/// M92 契约：limit 生效（钳制在工具面做，本层直传）；scope 段过滤生效。
+/// 契约：limit 生效（钳制在调用方做，本层直传）；scope 段过滤生效。
 #[tokio::test]
 async fn list_skills_limit_and_scope_filter() {
     let dir = tempfile::tempdir().unwrap();
@@ -3139,7 +3139,7 @@ async fn list_skills_limit_and_scope_filter() {
     );
 }
 
-// ---- M92：skill_list / skill_read 工具面（in-process duplex wire）----
+// ---- wire 调用助手：协议层 Err 与 is_error 两径归一的取文本面 ----
 
 async fn wire_text(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
@@ -3166,178 +3166,6 @@ async fn wire_text(
         .map(|t| t.text.as_str().to_string())
         .unwrap_or_default();
     (is_err, text)
-}
-
-/// 投影契约：目录 name=lingtai-<id> 且 semantic 不混入；skill_read 的
-/// content 与 gen 落盘**逐字节同源**（跨 crate 引用 render_skill_md 即
-/// 单源化锁——两处渲染漂移即红）。
-#[tokio::test]
-async fn skill_list_and_read_wire_projection() {
-    use lingtai_mcp::{render_skill_md, skill_description};
-    use rmcp::ServiceExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::with_defaults(lt.clone());
-
-    let proc = lt
-        .add(NewMemory {
-            type_: MemoryType::Procedural,
-            scope: "personal:default".into(),
-            title: Some("发布流程".into()),
-            body: "发布前跑 lingtai memory export 校验，通过后打 tag 并发版公告".into(),
-            confidence: 0.9,
-            status: MemoryStatus::Active,
-            tags: vec![],
-            sources: vec![],
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-            occurred_at: None,
-        })
-        .await
-        .unwrap();
-    let sem = lt
-        .add(NewMemory {
-            type_: MemoryType::Semantic,
-            scope: "personal:default".into(),
-            title: None,
-            body: "语义记忆不是 skill，不得被直读".into(),
-            confidence: 0.8,
-            status: MemoryStatus::Active,
-            tags: vec![],
-            sources: vec![],
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-            occurred_at: None,
-        })
-        .await
-        .unwrap();
-    let dto = b.get(&proc.id).await.unwrap().unwrap();
-
-    let ms = MemServer::new(Arc::new(b), "personal:default");
-    let (srv_tx, cli_tx) = tokio::io::duplex(8192);
-    let srv = tokio::spawn(async move {
-        ms.serve(srv_tx).await?.waiting().await?;
-        anyhow::Ok(())
-    });
-    let client = ().serve(cli_tx).await.unwrap();
-
-    // skill_list：包络 {skills:[…]}（数组顶不可 additive——R-M47-6 教训）
-    let (is_err, text) = wire_text(&client, "skill_list", serde_json::json!({"limit": 10})).await;
-    assert!(!is_err, "skill_list 不应报错: {text}");
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let skills = v["skills"].as_array().expect("包络键 skills");
-    assert_eq!(skills.len(), 1, "semantic 不得混入: {text}");
-    let e = &skills[0];
-    assert_eq!(e["name"], format!("lingtai-{}", proc.id));
-    assert_eq!(e["title"], "发布流程");
-    assert_eq!(e["scope"], "personal:default");
-    assert!(
-        e["description"].as_str().is_some_and(|d| !d.is_empty()),
-        "description 是路由触发键，不得空"
-    );
-    assert!(e["modified_at"].as_str().is_some_and(|m| !m.is_empty()));
-
-    // skill_read：全前缀名 → content 与 gen 逐字节同源
-    let (is_err, text) = wire_text(
-        &client,
-        "skill_read",
-        serde_json::json!({"name": format!("lingtai-{}", proc.id)}),
-    )
-    .await;
-    assert!(!is_err, "skill_read 不应报错: {text}");
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["name"], format!("lingtai-{}", proc.id));
-    assert_eq!(v["description"], skill_description(&dto));
-    assert_eq!(v["content"], render_skill_md(&dto), "与 gen 落盘逐字节同源");
-
-    // 裸 id 同效（两种引用形态不分裂）
-    let (is_err, text2) =
-        wire_text(&client, "skill_read", serde_json::json!({"name": proc.id})).await;
-    assert!(!is_err);
-    let v2: serde_json::Value = serde_json::from_str(&text2).unwrap();
-    assert_eq!(v2["content"], render_skill_md(&dto));
-
-    // null 路径：semantic → null（非 procedural 不是 skill）；未知 id → null
-    let (_, t_sem) = wire_text(&client, "skill_read", serde_json::json!({"name": sem.id})).await;
-    assert_eq!(t_sem.trim(), "null", "semantic 非 skill → null");
-    let (_, t_unk) = wire_text(
-        &client,
-        "skill_read",
-        serde_json::json!({"name": "01unknown"}),
-    )
-    .await;
-    assert_eq!(t_unk.trim(), "null", "不在场 → null");
-
-    // 非法 name（路径穿越/非法域）→ invalid_params 错误
-    let (is_err, _) = wire_text(
-        &client,
-        "skill_read",
-        serde_json::json!({"name": "../etc/passwd"}),
-    )
-    .await;
-    assert!(is_err, "路径穿越须拒");
-
-    client.cancel().await.unwrap();
-    srv.await.unwrap().unwrap();
-}
-
-/// 工具面 limit 钳制 [1,200]：0 → 钳到 1；200 上界用 201 行播种锁。
-#[tokio::test]
-async fn skill_list_limit_clamp() {
-    use rmcp::ServiceExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    for i in 0..201 {
-        lt.add(NewMemory {
-            type_: MemoryType::Procedural,
-            scope: "personal:default".into(),
-            title: None,
-            body: format!("流程编号{i:03}的十字符正文"),
-            confidence: 0.8,
-            status: MemoryStatus::Active,
-            tags: vec![],
-            sources: vec![],
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-            occurred_at: None,
-        })
-        .await
-        .unwrap();
-    }
-    let ms = MemServer::new(
-        Arc::new(DirectBackend::with_defaults(lt)),
-        "personal:default",
-    );
-    let (srv_tx, cli_tx) = tokio::io::duplex(8192);
-    let srv = tokio::spawn(async move {
-        ms.serve(srv_tx).await?.waiting().await?;
-        anyhow::Ok(())
-    });
-    let client = ().serve(cli_tx).await.unwrap();
-
-    let (_, text) = wire_text(&client, "skill_list", serde_json::json!({"limit": 0})).await;
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        v["skills"].as_array().unwrap().len(),
-        1,
-        "limit=0 钳到下界 1"
-    );
-
-    let (_, text) = wire_text(&client, "skill_list", serde_json::json!({"limit": 999})).await;
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        v["skills"].as_array().unwrap().len(),
-        200,
-        "limit>200 钳到上界 200（gen LIST_LIMIT 契约对齐）"
-    );
-
-    client.cancel().await.unwrap();
-    srv.await.unwrap().unwrap();
 }
 
 // ---- M91 T4（spec 2026-11-29 §1.2/§1.3）：memory_search 的 transcript_hits 块（direct 面）----
@@ -4007,8 +3835,7 @@ async fn tools_coverage_direct() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     // 播种（各工具最小入参可成功的行面）：edit 与 deprecate 各占一目标
     // 行（M51 单开互斥——同目标已有 pending 提案即 Invalid，两工具须
-    // 不同目标）；skill_read 需一条 active procedural；reminder_ack 用
-    // edit 目标行（无 trigger 行 → 幂等 acked 0）。
+    // 不同目标）；reminder_ack 用 edit 目标行（无 trigger 行 → 幂等 acked 0）。
     let seed = |type_: MemoryType, title: &str, body: &str| NewMemory {
         type_,
         scope: "personal:default".into(),
@@ -4039,19 +3866,7 @@ async fn tools_coverage_direct() {
         ))
         .await
         .unwrap();
-    let skill_row = lt
-        .add(seed(
-            MemoryType::Procedural,
-            "覆盖矩阵流程",
-            "覆盖矩阵流程的十字符以上正文档言。",
-        ))
-        .await
-        .unwrap();
-    let (edit_id, dep_id, skill_name) = (
-        edit_target.id.as_str(),
-        dep_target.id.as_str(),
-        format!("lingtai-{}", skill_row.id),
-    );
+    let (edit_id, dep_id) = (edit_target.id.as_str(), dep_target.id.as_str());
 
     // handoff_accept 最小入参可成功：收件人 = 信任态身份（恒 DEFAULT_OWNER）
     let handoff_id = lt
@@ -4087,12 +3902,12 @@ async fn tools_coverage_direct() {
     });
     let client = ().serve(cli_tx).await.unwrap();
 
-    // 1) 注册面：tools/list 全量（12 名 ASCII 升序硬锁——smoke_stdio 同款
+    // 1) 注册面：tools/list 全量（10 名 ASCII 升序硬锁——smoke_stdio 同款
     //    断言形态，经 DirectBackend 面
     let tools = client.list_tools(Default::default()).await.unwrap();
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 12, "十二件套总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 10, "十件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -4105,8 +3920,6 @@ async fn tools_coverage_direct() {
             "memory_get",
             "memory_search",
             "reminder_ack",
-            "skill_list",
-            "skill_read",
             "source_view"
         ]
     );
@@ -4139,11 +3952,9 @@ async fn tools_coverage_direct() {
             serde_json::json!({"id": dep_id, "reason": "覆盖矩阵废弃理由"}),
         ),
         ("source_view", serde_json::json!({"id": edit_id})),
-        ("skill_list", serde_json::json!({})),
-        ("skill_read", serde_json::json!({"name": skill_name})),
         ("reminder_ack", serde_json::json!({"id": edit_id})),
     ];
-    assert_eq!(cases.len(), 12, "矩阵与注册面同基数：{cases:?}");
+    assert_eq!(cases.len(), 10, "矩阵与注册面同基数：{cases:?}");
     for (tool, args) in &cases {
         let (is_err, text) = wire_text(&client, tool, args.clone()).await;
         assert!(

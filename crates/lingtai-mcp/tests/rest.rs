@@ -1889,9 +1889,8 @@ async fn rest_backend_list_skills_forwards_without_scope() {
 /// rest 面播种 active procedural（wiremock 中继既有 /api/memories；mock 体
 /// = direct 面真库行的 DTO 序列化——serve `to_dto` 产出同型 `MemoryDto`，
 /// wire 形状一致）→ `backend.list_skills` 返回经 wire 反序列化的 DTO →
-/// `render_skill_md` 产出与 direct 面（同库直取）逐字节一致。三消费通道
-/// （gen 落盘 / skill_read 工具 / M95 skills 面）渲染单源 `render_skill_md`
-/// 在此锚定 rest 形态分支：wire 序列化往返不改变渲染输入。
+/// `render_skill_md` 产出与 direct 面（同库直取）逐字节一致。渲染单源
+/// `render_skill_md` 在此锚定 rest 形态分支：wire 序列化往返不改变渲染输入。
 #[tokio::test]
 async fn rest_backend_skill_render_matches_direct_face() {
     // direct 面：真 core 播种 active procedural（id 服务端生成——mock 体由
@@ -2360,27 +2359,6 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
         .expect(1)
         .mount(&server)
         .await;
-    // skill_list → GET /api/memories?type=procedural&status=active&limit=50
-    // （工具面 limit 缺省 50——钳制在工具层）
-    Mock::given(method("GET"))
-        .and(path("/api/memories"))
-        .and(query_param("type", "procedural"))
-        .and(query_param("status", "active"))
-        .and(query_param("limit", "50"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!([skill_dto_json("01covskill")])),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    // skill_read → GET /api/memories/{id}（lingtai-<id> 反解裸 id）
-    Mock::given(method("GET"))
-        .and(path("/api/memories/01covskill"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(skill_dto_json("01covskill")))
-        .expect(1)
-        .mount(&server)
-        .await;
     // reminder_ack → POST /api/memories/{id}/ack
     Mock::given(method("POST"))
         .and(path("/api/memories/01covmem/ack"))
@@ -2435,12 +2413,12 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 注册面：tools/list 全量（12 名 ASCII 升序硬锁——与 direct 形态同款
+    // 注册面：tools/list 全量（10 名 ASCII 升序硬锁——与 direct 形态同款
     // 断言，矩阵两半边同构）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 12, "十二件套总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 10, "十件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -2453,8 +2431,6 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
             "memory_get",
             "memory_search",
             "reminder_ack",
-            "skill_list",
-            "skill_read",
             "source_view"
         ]
     );
@@ -2481,14 +2457,9 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
             serde_json::json!({"id": "01covdep", "reason": "rest 覆盖矩阵废弃理由"}),
         ),
         ("source_view", serde_json::json!({"id": "01covmem"})),
-        ("skill_list", serde_json::json!({})),
-        (
-            "skill_read",
-            serde_json::json!({"name": "lingtai-01covskill"}),
-        ),
         ("reminder_ack", serde_json::json!({"id": "01covmem"})),
     ];
-    assert_eq!(cases.len(), 12, "矩阵与注册面同基数：{cases:?}");
+    assert_eq!(cases.len(), 10, "矩阵与注册面同基数：{cases:?}");
     for (tool, args_v) in &cases {
         let got = client
             .call_tool(
