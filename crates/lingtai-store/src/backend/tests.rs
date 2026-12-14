@@ -167,6 +167,16 @@ fn tokenize_transcript_query_folds_case() {
     assert!(tokenize_transcript_query("  ").is_empty());
 }
 
+/// 折叠算法逐字符对齐 tantivy `LowerCaser`：与整串 `to_lowercase` 的唯一
+/// 分叉是词尾 sigma 的语境规则（PG 容器 `paradedb.tokenize` 实测同此）。
+#[test]
+fn fold_case_is_per_char_like_lower_caser() {
+    assert_eq!(fold_case("ΟΛΟΣ"), "ολοσ", "词尾 sigma 不取 ς");
+    assert_eq!(fold_case("İstanbul STRASSE ẞ"), "i̇stanbul strasse ß");
+    assert_eq!(fold_case("MACOS 中文"), "macos 中文");
+    assert_eq!(fold_case(""), "");
+}
+
 /// ensure_entity_input / ensure_scope_input 域：空白名（含纯空白——
 /// 折叠不动空白）与空白 scope 拒绝；合法（含 CJK/带空白名）放行。
 #[test]

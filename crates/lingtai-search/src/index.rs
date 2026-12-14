@@ -385,18 +385,9 @@ impl Indexer {
         }
     }
 
-    /// 查询预分词 helper（暴露给门面消费）：与索引侧 `JiebaTokenStream`
-    /// 同一实例（共享 Arc）同一函数体 [`jieba_folded_tokens`]。pg_search
-    /// 通道的 `|||` 查询数组由此构造：预分词数组形式天然规避 pg_search
-    /// jieba 把空格本身作为 token 的污染陷阱（查询串直传 `|||` 会使含
-    /// 空格 body 全命中）。空串/纯空白 → 空 token 数组（调用方短路为
-    /// 0 命中——与 tantivy 空查询语义对齐）。
-    ///
-    /// 本层**不做** token 清洗——pg_search 通道的
-    /// `|||` 数组元素经容器实证（15433）按**字面 term** 匹配（`连*`/
-    /// `title:连接`/`"连接"` 均不解释、不报错），无独立查询 DSL 解析面，
-    /// DSL 炸只存在于本地 tantivy 严格解析口（[`Self::search_lenient`]
-    /// 承接）。字面量语义由 pg.rs 的 DSL token 回归用例锁定。
+    /// 查询预分词 helper：与索引侧 `JiebaTokenStream` 同一实例、同一函数体
+    /// [`jieba_folded_tokens`]；空串/纯空白 → 空数组（调用方短路为 0 命中）。
+    /// pg_search `|||` 数组元素按字面 term 匹配、无 DSL 面（architecture §6.1）。
     pub fn tokenize_query(&self, q: &str) -> Vec<String> {
         jieba_query_tokens(&self.jieba, q)
     }
@@ -747,6 +738,25 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "折叠不放宽词项匹配"
+        );
+        // 带语法的查询只折叶节点 term，语法本身照旧由 QueryParser 解释
+        assert_eq!(
+            ids(&ix.search("title:MACOS", &MemFilter::default(), 10).unwrap()),
+            vec!["01"],
+            "字段前缀"
+        );
+        assert_eq!(
+            ids(&ix
+                .search("\"GITHUB actions\"", &MemFilter::default(), 10)
+                .unwrap()),
+            vec!["01"],
+            "引号短语"
+        );
+        assert!(
+            ix.search("title:前端", &MemFilter::default(), 10)
+                .unwrap()
+                .is_empty(),
+            "字段前缀仍然限定字段"
         );
     }
 
