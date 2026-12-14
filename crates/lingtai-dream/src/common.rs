@@ -69,7 +69,7 @@ pub(crate) fn is_unreachable(e: &anyhow::Error) -> bool {
 /// `(pass, direction)` 记 token counter（进程内总账在 llm 层
 /// complete_with_usage 内自动记账，无需本层重复）；返回 content——与
 /// `complete` 同形态，调用点下游零改动；usage 缺失端 0 计（容错内建）。
-/// `pass` 值 = `PASS_ORDER` 常量族（含 `cross_check`）。
+/// `pass` 值 = `PASS_ORDER` 常量族（含 `cross_check` 与写入时校验 `check`）。
 pub async fn complete_metered(
     chat: &lingtai_llm::ChatClient,
     pass: &'static str,

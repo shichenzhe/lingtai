@@ -443,6 +443,9 @@ pub async fn encode_pass(
     // 批处理不串行等嵌入；显式 Handle spawn 与本函数解耦）
     let rt = tokio::runtime::Handle::current();
 
+    // 写入时校验的连续失败熔断器：一轮一个、各 owner 共用——判别端点
+    // 不可达是轮级属性，不该让每个 owner 各付一遍超时
+    let mut check_breaker = StreakBreaker::default();
     let mut total = EncodeReport::default();
     for owner in &owners {
         let rep = encode_owner(
@@ -456,6 +459,7 @@ pub async fn encode_pass(
             audit_on_write,
             &system_prompt,
             &rt,
+            &mut check_breaker,
         )
         .await?;
         total.transcripts_scanned += rep.transcripts_scanned;
@@ -507,7 +511,18 @@ fn warn_no_owners_once() {
 /// 不变式保持；不推进则本人新行会被高频 owner 的行墙挡在窗外——batch
 /// 窗被他人行占满时本人行永远不落窗内，语义性饿死）。纯游标推进：
 /// 不落事件、不计报告（稳态安静）。
-#[allow(clippy::too_many_arguments)] // 第 8/9/10 参（audit_on_write/chat_audit/system_prompt）——参数面沿既有位置风格
+/// 写入时校验的熔断器刚打开时告警一次（之后本轮余下条目静默跳过）。
+fn warn_breaker_open(opened: bool, transcript_id: &str, owner: &str) {
+    if opened {
+        tracing::warn!(
+            transcript_id,
+            owner,
+            "dream encode: write check breaker open; the rest of this round is written without checking"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // 第 8–11 参（audit_on_write/chat_audit/system_prompt/check_breaker）——参数面沿既有位置风格
 async fn encode_owner(
     lt: &Arc<Lingtai>,
     chat: &ChatClient,
@@ -519,6 +534,7 @@ async fn encode_owner(
     audit_on_write: bool,
     system_prompt: &str,
     rt: &tokio::runtime::Handle,
+    check_breaker: &mut StreakBreaker,
 ) -> anyhow::Result<EncodeReport> {
     let mut report = EncodeReport::default();
     let wm_key = owner_watermark_key(owner);
@@ -549,8 +565,6 @@ async fn encode_owner(
     // 本人最后一条已处理 transcript 的 id（本轮结束写回水位；各失败分类
     // 均推进，唯独整轮不可达提前 bail 时不会走到写回）。
     let mut last_processed: Option<&str> = None;
-    // 写入时校验的连续失败熔断器：本轮（本 owner 这一窗）一个
-    let mut check_breaker = StreakBreaker::default();
 
     for t in own {
         let hash = content_hash16(&t.content);
@@ -771,10 +785,12 @@ async fn encode_owner(
                 // 人审；不可证不拦（测量里这一判的误拦率高，照写）。
                 // `audit_on_write=false` 整体短路；校验失败放行（增益件
                 // 非正确性前置），连续失败熔断后本轮余下条目不再校验。
+                // 四个计数在 add 成功后才入账——只记落库的记忆。
                 let mut held = None;
+                let mut tally = [0usize; 4];
                 if audit_on_write {
                     if !check_breaker.allows() {
-                        report.check_errors += 1;
+                        tally[3] = 1;
                     } else {
                         match write_check(
                             chat_audit,
@@ -791,8 +807,8 @@ async fn encode_owner(
                                 reason,
                                 correction,
                             } => {
-                                check_breaker.record(true);
-                                report.check_checked += 1;
+                                warn_breaker_open(check_breaker.record(true), t.id.as_str(), owner);
+                                tally[0] = 1;
                                 match verdict {
                                     CheckVerdict::Consistent | CheckVerdict::Coexist => {}
                                     CheckVerdict::Unverifiable => {
@@ -802,24 +818,44 @@ async fn encode_owner(
                                     CheckVerdict::Contradictory
                                         if !correction.trim().is_empty() =>
                                     {
-                                        // 标题不带：原题可能同错，更正自含事实
+                                        // 标题不带：原题可能同错，更正自含事实。
+                                        // 触发时刻一并摘掉——更正是另一句陈述，
+                                        // 草稿的提醒时刻对它未必成立
                                         m.body = correction;
                                         m.title = None;
-                                        report.check_corrected += 1;
+                                        if m.trigger_at.take().is_some() {
+                                            report.trigger_dropped += 1;
+                                        }
+                                        tally[1] = 1;
                                     }
                                     verdict => {
                                         m.status = MemoryStatus::Pending;
-                                        report.check_pending += 1;
                                         held = Some((verdict, reason));
+                                        tally[2] = 1;
                                     }
                                 }
                             }
-                            CheckOutcome::Failed => {
-                                check_breaker.record(false);
-                                report.check_errors += 1;
+                            CheckOutcome::Failed { error } => {
+                                tracing::warn!(transcript_id = %t.id, owner, error = %error,
+                                    "dream encode: write check failed; memory written as drafted");
+                                let opened = check_breaker.record(false);
+                                warn_breaker_open(opened, t.id.as_str(), owner);
+                                tally[3] = 1;
                             }
                         }
                     }
+                }
+                // 换了更正的条目再判一次重：更正恰与同 source 已入库的某条
+                // 正文相同时（有损重扫轮，编码器把记对的事实写反、判别器
+                // 纠回原样）不重复入库
+                if tally[1] == 1
+                    && existing.iter().any(|e| {
+                        e.body == m.body
+                            && (e.scope == scope || e.scope.starts_with(&subtree_prefix))
+                    })
+                {
+                    report.skipped_dup_item += 1;
+                    continue;
                 }
                 let mem = match lt.add(m).await {
                     Ok(mem) => mem,
@@ -833,6 +869,10 @@ async fn encode_owner(
                     }
                 };
                 created += 1;
+                report.check_checked += tally[0];
+                report.check_corrected += tally[1];
+                report.check_pending += tally[2];
+                report.check_errors += tally[3];
                 if let Some((verdict, reason)) = held {
                     // 留 pending：落 memories.added（等人审信号），到此
                     // 为止——不落 approved、不嵌入、不做横向对账。事件

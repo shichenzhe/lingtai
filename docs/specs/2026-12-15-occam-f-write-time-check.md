@@ -64,11 +64,11 @@ LLM 提炼 → parse_items → 逐条：
        active：memories.approved（pipeline = encode）→ 后台嵌入 → 横向对账（若开）
 ```
 
-- **判决器**：`AUDIT_SYSTEM_PROMPT` 逐字沿用（常量迁入新模块 `crates/lingtai-dream/src/write_check.rs`，改名 `CHECK_SYSTEM_PROMPT`），四值 verdict 与解析容错不变。测量里它判「相反」时八成成立、给的更正全部忠实，但只拦得住一部分无据的记忆——召回有限，这一点由 §3.4 与 §七 记账。输出 token 上限 1024 → 4096：测量里 glm-5.3-flash 在 1024 上限下有 14.23% 的调用拿不到有效判决（输出额度被推理用完、正文为空；批 E 的 `JUDGE_MAX_TOKENS` 同款处置）。
+- **判决器**：`AUDIT_SYSTEM_PROMPT` 逐字沿用（常量迁入新模块 `crates/lingtai-dream/src/write_check.rs`，改名 `CHECK_SYSTEM_PROMPT`），四值 verdict 与解析容错沿旧，另容忍 `reason` / `correction` 的显式 `null`（R-F-13）。测量里它判「相反」时八成成立、给的更正全部忠实，但只拦得住一部分无据的记忆——召回有限，这一点由 §3.4 与 §七 记账。输出 token 上限 1024 → 4096：测量里 glm-5.3-flash 在 1024 上限下有 14.23% 的调用拿不到有效判决（输出额度被推理用完、正文为空；批 E 的 `JUDGE_MAX_TOKENS` 同款处置）。
 - **输入**：记忆取产出侧脱敏之后的 title / body，原文取编码器看到的同一段（已脱敏、已截断）。更正正文再过一遍产出侧脱敏。
-- **不丢弃**：更正可得就以更正入库；拿不到更正的相反留 pending 人审——不进检索可见集，也不丢。audit 的「作废旧条」在写入前没有可作废的行；直接丢弃不可恢复。
+- **不丢弃**：更正可得就以更正入库；拿不到更正的相反留 pending 人审——不进检索可见集，也不丢。audit 的「作废旧条」在写入前没有可作废的行；直接丢弃不可恢复。换了更正的条目再过一次条目级判重，提醒型记忆的触发时刻随更正一并摘掉（R-F-14）。
 - **不可证不拦**：测量前定下的规则——「拦下的条目里实际有据的比例超过 20%」时，不可证不作为拦阻依据。盲核下来，强判决器拦下的 23 条里 6 条不成立，其中不可证 3 条里 2 条不成立（读数见 §二）；只有「相反」这一判留作拦阻依据。
-- **判定失败放行**：校验是增益件不是正确性前置，与横向对账同口径——任何失败（HTTP 4xx/5xx、连接不可达、解析失败）计数跳过，记忆照写 active，encode 主路不受扰。判定器长期失效时 encode 退回今天的行为，而不是全量进 pending。连续 5 次失败后本轮余下条目不再校验（每条计 `check_errors`）——判别端点不可达时每次调用都要等满超时，不设闸会让 encode 每轮为每条候选记忆白等一次。
+- **判定失败放行**：校验是增益件不是正确性前置，与横向对账同口径——任何失败（HTTP 4xx/5xx、连接不可达、解析失败）计数跳过，记忆照写 active，encode 主路不受扰。判定器长期失效时 encode 退回今天的行为，而不是全量进 pending。连续 5 次失败后本轮余下条目不再校验（每条计 `check_errors`）——判别端点不可达时每次调用都要等满超时，不设闸会让 encode 每轮为每条候选记忆白等一次。熔断器一轮一个、各 owner 共用；四个计数只记落库的记忆（R-F-15）。
 - **开关与路由**：沿用 `[dream] audit_on_write`（缺省 true）——它现在同时管两道写入时检查（本节的纵向校验与 §3.3 的横向对账）；模型走 `chat_small`（缺省回落主模型），沿 audit 与横向对账的既有分层。
 - **覆盖**：encode 的全部三种产物类型（episodic / user / feedback）都过校验。
 - **报告**：`EncodeReport` 加四个计数，`dream.encode` 事件 payload 同名追加四键——`check_checked`（拿到有效判决的条数）、`check_corrected`、`check_pending`（相反无更正留 pending 的条数）、`check_errors`（没拿到有效判决的条数）。指标 `lingtai_dream_llm_tokens_total{pass="check"}`。
@@ -90,6 +90,9 @@ LLM 提炼 → parse_items → 逐条：
 | R-F-10 | 退役面沿批 A 的先例 | 批 A R-A-2 / R-A-3 / R-A-5 已定：统计键恒 null、常量与目录项留作历史只读、存量数据不迁移 | 错了是存量部署升级后统计页或审计页少一类历史事件的标题 |
 | R-F-11 | 不可证不拦，只有「相反」作拦阻依据 | 预登记规则三：盲核里不可证 3 条有 2 条不成立，过了 20% 线（§二） | 错了是少数确实无据的记忆照常入库 active |
 | R-F-12 | 连续 5 次失败后本轮余下条目不再校验 | 判别端点不可达时每次调用等满超时；不设闸 encode 一轮白等「条数 × 超时」 | 错了是判别器偶发失败率高于约一成时，部分条目本轮没被校验（计在 `check_errors` 里，可见） |
+| R-F-13 | `reason` / `correction` 的显式 `null` 容忍为空串 | 模型常用 `null` 表示「给不出更正」；按解析失败放行会让该留 pending 的条目照写 active，还给熔断器记一步（任务 1 评审 Minor 1） | 错了是零——`null` 本就没有更正可用 |
+| R-F-14 | 换了更正的条目再判一次重，并摘掉草稿的触发时刻 | 更正可能恰与同 source 已入库的某条正文相同（有损重扫轮）；更正是另一句陈述，原提醒时刻对它未必成立（任务 1 评审 Minor 2、3） | 错了是极少数重复条目等 merge pass 收敛、少一条提醒 |
+| R-F-15 | 熔断器一轮一个、各 owner 共用；四个计数只记落库的记忆 | 端点不可达是轮级属性，不该每个 owner 各付一遍超时；add 失败的条目不在库里（任务 1 评审 Minor 4、8） | 错了是多 owner 部署里后处理的 owner 有条目本轮没被校验（计在 `check_errors` 里，可见） |
 
 ### 3.2 audit pass 退役
 
@@ -145,7 +148,7 @@ encode 里从此有两道写入时检查，共用开关与 `chat_audit`，先后
 **wiremock 测试**（随全量门）：
 
 - `write_check` 模块：四种判决的解析；围栏与闲聊包裹的容错；更正缺省为空串；未知 verdict 与坏 JSON 归解析失败；输入体形状（`memory.title` / `memory.body` / `transcript_content`）与 prompt 逐字；请求的 `max_tokens`。
-- encode 接线：有据照写 active 并落 approved；有更正时正文被换、标题不带；相反无更正留 pending、落 `memories.added`、不落 approved、不做横向对账；不可证照写 active；判定失败放行并计 `check_errors`；连续失败到阈值后本轮不再校验；`audit_on_write = false` 时零调用零漂移；三种产物类型都过校验；四个计数进报告与 `dream.encode` 事件 payload。
+- encode 接线：有据照写 active 并落 approved；有更正时正文被换、标题不带；相反无更正留 pending、落 `memories.added`、不落 approved、不做横向对账；不可证照写 active；判定失败放行并计 `check_errors`；连续失败到阈值后本轮不再校验；`audit_on_write = false` 时零调用零漂移；三种产物类型都过校验；四个计数进报告与 `dream.encode` 事件 payload；留 pending 的条目不进横向对账（库里有同 scope 的 active 近邻，照写的条目会走到对账的 LLM 裁决）；`correction: null` 按无更正处置；更正后判重与摘触发时刻；熔断器跨 owner 共用。
 - 既有横向对账的三条测试随新调用序改（校验调用先于对账调用）。
 - 退役面：`PASS_ORDER` 序锁；stats `audit` 键恒 null 且带存量 `dream.audit` 事件造数；键集守卫；`random_active_episodic` 的测试调用点删除。
 
@@ -183,7 +186,8 @@ encode 里从此有两道写入时检查，共用开关与 `chat_audit`，先后
 3. `audit_on_write` 不能单独关纵向校验或横向对账（R-F-5）。
 4. webhook 订阅的种类选择器里，`dream.audit` 目录项为旧事件的标题而保留，订阅它不会再触发——与批 A 留下的 `dream.decay` / `dream.quality` 同一个欠账（给目录项加退役标记、选择器置灰）。
 5. 评测算臂 `lingtai eval --encode-quality` 的 19 条金标偏少，F-B-2 的噪声尺子不窄；金标要经人工 PR 演进。
-6. 判决器的召回：校准认定的 5 条无据或相反的记忆，首轮只拦到 1 条；没拦到的多是「局部相反」——核心事实有据，某一个要素与源文相悖。提高召回要么改判决 prompt（R-F-1 的前提就不成立了，要另走行为验证），要么同一条多判几次取并集（代价按次数线性涨）。
+6. `crates/lingtai-dream/src/encode.rs` 离 2000 行上限只剩不到 30 行——入库循环里的「校验 → 处置 → 留 pending 分支」值得整体抽成一个函数，下次再往 `encode_owner` 里加东西之前先做。
+7. 判决器的召回：校准认定的 5 条无据或相反的记忆，首轮只拦到 1 条；没拦到的多是「局部相反」——核心事实有据，某一个要素与源文相悖。提高召回要么改判决 prompt（R-F-1 的前提就不成立了，要另走行为验证），要么同一条多判几次取并集（代价按次数线性涨）。
 
 **顺带发现（批前已有，不在本批范围）**
 

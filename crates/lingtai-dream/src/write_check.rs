@@ -9,9 +9,10 @@
 //! 这一判在测量里误拦多，不作拦阻依据）。
 //!
 //! 增益件非正确性前置：调用失败（HTTP 4xx/5xx、连接不可达）与输出不可
-//! 解析一律归 [`Outcome::Failed`]，调用方放行——判定器失效时 encode
-//! 退回没有校验时的行为。判定端点不可达时每次调用都要等满超时，调用方
-//! 以 [`StreakBreaker`] 连续失败熔断，一轮最多白等几次。
+//! 解析一律归 [`Outcome::Failed`]（原因随行带回，由调用方带上下文记日
+//! 志），调用方放行——判定器失效时 encode 退回没有校验时的行为。判定
+//! 端点不可达时每次调用都要等满超时，调用方以 [`StreakBreaker`] 连续
+//! 失败熔断（一轮一个、跨 owner 共用——端点不可达是轮级属性）。
 //!
 //! 输入侧（title / body / 原文）由 encode 先行脱敏后传入；产出侧
 //! （reason、correction）在本模块过滤，命中数经出参累计。
@@ -55,12 +56,13 @@ pub enum Outcome {
         reason: String,
         correction: String,
     },
-    /// 调用失败或输出不可解析。
-    Failed,
+    /// 调用失败或输出不可解析；`error` 是错误链全文（调用方记日志用）。
+    Failed { error: String },
 }
 
-/// 连续失败熔断器：一次 encode 轮内持有，连续 [`CHECK_FAIL_STREAK`] 次
-/// 失败后开启；开启后不再自愈（一轮一换，下轮重新判定端点状态）。
+/// 连续失败熔断器：一次 encode 轮内持有（各 owner 共用），连续
+/// [`CHECK_FAIL_STREAK`] 次失败后开启；开启后不再自愈（一轮一换，下轮
+/// 重新判定端点状态）。
 #[derive(Debug, Default)]
 pub struct StreakBreaker {
     consecutive_failures: usize,
@@ -72,15 +74,19 @@ impl StreakBreaker {
         !self.open
     }
 
-    pub fn record(&mut self, ok: bool) {
+    /// 记一步：成功清零、失败累加；返回熔断器是否**刚**打开（调用方据此
+    /// 告警一次）。
+    pub fn record(&mut self, ok: bool) -> bool {
         if ok {
             self.consecutive_failures = 0;
-            return;
+            return false;
         }
         self.consecutive_failures += 1;
-        if self.consecutive_failures >= CHECK_FAIL_STREAK {
+        if self.consecutive_failures >= CHECK_FAIL_STREAK && !self.open {
             self.open = true;
+            return true;
         }
+        false
     }
 }
 
@@ -111,21 +117,17 @@ pub async fn write_check(
     {
         Ok(raw) => raw,
         Err(e) => {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                "dream encode: write check call failed; memory written as drafted"
-            );
-            return Outcome::Failed;
+            return Outcome::Failed {
+                error: format!("{e:#}"),
+            };
         }
     };
     let (verdict, reason, correction) = match parse_verdict(&raw) {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                "dream encode: write check verdict not parseable; memory written as drafted"
-            );
-            return Outcome::Failed;
+            return Outcome::Failed {
+                error: format!("{e:#}"),
+            };
         }
     };
     let (reason, rn) = filter(reason, redact);
@@ -146,15 +148,16 @@ fn filter(text: String, redact: bool) -> (String, usize) {
     }
 }
 
-/// LLM 裁决输出的形状（reason / correction 缺省容忍为空串；confidence
-/// 字段不读——置信门槛随抽查 pass 的自动作废动作一并退役）。
+/// LLM 裁决输出的形状（reason / correction 缺失或显式 null 都容忍为空
+/// 串——模型常用 null 表示「给不出更正」，不当解析失败；confidence 字段
+/// 不读——置信门槛随抽查 pass 的自动作废动作一并退役）。
 #[derive(serde::Deserialize)]
 struct RawVerdict {
     verdict: String,
     #[serde(default)]
-    reason: String,
+    reason: Option<String>,
     #[serde(default)]
-    correction: String,
+    correction: Option<String>,
 }
 
 /// 解析裁决 JSON：先提取 JSON 载荷切片（容忍围栏与前后闲聊），再校验
@@ -169,7 +172,11 @@ fn parse_verdict(raw: &str) -> anyhow::Result<(Verdict, String, String)> {
         "unverifiable" => Verdict::Unverifiable,
         other => anyhow::bail!("unknown verdict: {other:?}"),
     };
-    Ok((verdict, v.reason, v.correction))
+    Ok((
+        verdict,
+        v.reason.unwrap_or_default(),
+        v.correction.unwrap_or_default(),
+    ))
 }
 
 #[cfg(test)]
@@ -193,6 +200,11 @@ verdict 为 contradictory 时附 confidence 字段（0-1 小数，该矛盾判�
     #[test]
     fn parse_verdict_accepts_bare_fenced_and_defaulted_reason() {
         // contradictory 无 correction：容忍缺省为空串（encode 据此留 pending）
+        // 显式 null 同样容忍——不当解析失败，否则该留 pending 的条目会照写 active
+        assert_eq!(
+            decided(r#"{"verdict":"contradictory","reason":null,"correction":null}"#),
+            (Verdict::Contradictory, String::new(), String::new())
+        );
         assert_eq!(
             decided(r#"{"verdict":"contradictory","reason":"流水显示用 npm"}"#),
             (
@@ -263,12 +275,12 @@ verdict 为 contradictory 时附 confidence 字段（0-1 小数，该矛盾判�
             assert!(b.allows(), "孤立失败不累计");
         }
         for _ in 1..CHECK_FAIL_STREAK {
-            b.record(false);
+            assert!(!b.record(false), "未达阈值：不计打开");
             assert!(b.allows(), "未达阈值不熔断");
         }
-        b.record(false);
+        assert!(b.record(false), "连续达阈值：刚打开时返回 true");
         assert!(!b.allows(), "连续达阈值熔断");
-        b.record(true);
+        assert!(!b.record(true), "已打开不再报打开");
         assert!(!b.allows(), "熔断后本轮内不自愈");
     }
 }

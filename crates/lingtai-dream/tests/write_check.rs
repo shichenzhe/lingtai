@@ -1,15 +1,16 @@
 //! encode 写入时校验的接线行为：每条候选记忆入库前对照编码器刚看过的
 //! 那一段原文裁决一次。覆盖请求形状、四种判决的处置（不可证不拦）、
-//! 失败放行、连续失败熔断、开关短路与计数进报告和事件。wiremock 假判别
-//! 端点 + tempdir 库。
+//! 失败放行、连续失败熔断（一轮一个、各 owner 共用）、开关短路与计数
+//! 进报告和事件。wiremock 假判别端点 + tempdir 库。
 
 use std::sync::Arc;
 
+use lingtai_dream::CROSS_CHECK_SYSTEM_PROMPT;
 use lingtai_dream::encode_pass;
-use lingtai_dream::write_check::{CHECK_MAX_TOKENS, CHECK_SYSTEM_PROMPT};
+use lingtai_dream::write_check::{CHECK_FAIL_STREAK, CHECK_MAX_TOKENS, CHECK_SYSTEM_PROMPT};
 use lingtai_llm::{ChatCfg, ChatClient};
 use lingtai_memory::Lingtai;
-use lingtai_types::model::{Memory, MemoryStatus, NewTranscript};
+use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory, NewTranscript};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -57,10 +58,14 @@ fn client(server: &MockServer) -> ChatClient {
 }
 
 async fn upsert(lt: &Lingtai, session: &str, content: &str) -> String {
+    upsert_owner(lt, "default", session, content).await
+}
+
+async fn upsert_owner(lt: &Lingtai, owner: &str, session: &str, content: &str) -> String {
     lt.store
         .upsert_transcript_tristate_timed(
             &NewTranscript {
-                owner: "default".into(),
+                owner: owner.into(),
                 machine: "mac-1".into(),
                 project: "lingtai".into(),
                 session_id: session.into(),
@@ -83,6 +88,32 @@ async fn memories(lt: &Lingtai, status: MemoryStatus) -> Vec<Memory> {
         .unwrap()
 }
 
+const Q: [f32; 2] = [0.95, 0.15];
+const NEAR: [f32; 2] = [0.99, 0.1];
+
+/// 一条预置 active 旧记忆（横向对账的近邻——同 scope）并种入近邻向量。
+async fn seed_neighbor(lt: &Lingtai, body: &str) -> Memory {
+    let old = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:default:lingtai".into(),
+            title: Some("旧条".into()),
+            body: body.into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:t:mac-1:s-old:0123456789abcdef".into()],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+        })
+        .await
+        .unwrap();
+    lt.store.upsert_vector(&old.id, 2, &NEAR).await.unwrap();
+    old
+}
+
 /// 直查 events 表：按 kind 取 (actor, payload)，id 升序
 fn events_of(dir: &std::path::Path, kind: &str) -> Vec<(String, Value)> {
     let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
@@ -100,7 +131,7 @@ fn events_of(dir: &std::path::Path, kind: &str) -> Vec<(String, Value)> {
     .collect()
 }
 
-async fn last_encode_payload(dir: &std::path::Path) -> Value {
+fn last_encode_payload(dir: &std::path::Path) -> Value {
     let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
     let payload: String = conn
         .query_row(
@@ -112,33 +143,18 @@ async fn last_encode_payload(dir: &std::path::Path) -> Value {
     serde_json::from_str(&payload).unwrap()
 }
 
+/// 跑一轮 encode：`main` 是编码模型的那一次应答，`verdicts` 是判别端点
+/// 按序的应答；返回（报告，编码端点，判别端点）。
 async fn run(
     lt: &Arc<Lingtai>,
     main: &str,
     verdicts: Vec<ResponseTemplate>,
     audit_on_write: bool,
 ) -> (lingtai_dream::EncodeReport, MockServer, MockServer) {
-    let main_server = seq_server(vec![ok(main)]).await;
-    let audit_server = seq_server(verdicts).await;
-    let chat = client(&main_server);
-    let chat_audit = client(&audit_server);
-    let rep = encode_pass(
-        Arc::clone(lt),
-        &chat,
-        &chat_audit,
-        "default",
-        20,
-        false,
-        audit_on_write,
-        None,
-    )
-    .await
-    .unwrap();
-    (rep, main_server, audit_server)
+    run_redacting(lt, main, verdicts, audit_on_write, false).await
 }
 
 /// 同 [`run`]，另指定 `redact`。
-#[allow(clippy::too_many_arguments)]
 async fn run_redacting(
     lt: &Arc<Lingtai>,
     main: &str,
@@ -146,7 +162,19 @@ async fn run_redacting(
     audit_on_write: bool,
     redact: bool,
 ) -> (lingtai_dream::EncodeReport, MockServer, MockServer) {
-    let main_server = seq_server(vec![ok(main)]).await;
+    run_many(lt, vec![ok(main)], verdicts, audit_on_write, redact).await
+}
+
+/// 同 [`run_redacting`]，编码端点的应答可以有多份（多段原文各一次）。
+#[allow(clippy::too_many_arguments)]
+async fn run_many(
+    lt: &Arc<Lingtai>,
+    main: Vec<ResponseTemplate>,
+    verdicts: Vec<ResponseTemplate>,
+    audit_on_write: bool,
+    redact: bool,
+) -> (lingtai_dream::EncodeReport, MockServer, MockServer) {
+    let main_server = seq_server(main).await;
     let audit_server = seq_server(verdicts).await;
     let chat = client(&main_server);
     let chat_audit = client(&audit_server);
@@ -163,6 +191,17 @@ async fn run_redacting(
     .await
     .unwrap();
     (rep, main_server, audit_server)
+}
+
+/// `dream.encode` 事件 payload 里的四个计数。
+fn payload_counts(dir: &std::path::Path) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let p = last_encode_payload(dir);
+    (
+        p["check_checked"].as_u64(),
+        p["check_corrected"].as_u64(),
+        p["check_pending"].as_u64(),
+        p["check_errors"].as_u64(),
+    )
 }
 
 fn counts(rep: &lingtai_dream::EncodeReport) -> (usize, usize, usize, usize) {
@@ -222,14 +261,8 @@ async fn consistent_memory_is_written_active_and_checked() {
     assert_eq!(approved[0].1["pipeline"], json!("encode"));
     assert!(events_of(dir.path(), "memories.added").is_empty());
 
-    let payload = last_encode_payload(dir.path()).await;
     assert_eq!(
-        (
-            payload["check_checked"].as_u64(),
-            payload["check_corrected"].as_u64(),
-            payload["check_pending"].as_u64(),
-            payload["check_errors"].as_u64(),
-        ),
+        payload_counts(dir.path()),
         (Some(1), Some(0), Some(0), Some(0)),
         "四个计数进事件 payload"
     );
@@ -255,6 +288,10 @@ async fn contradiction_with_correction_replaces_body() {
         (1, 1, 1)
     );
     assert_eq!(counts(&rep), (1, 1, 0, 0));
+    assert_eq!(
+        payload_counts(dir.path()),
+        (Some(1), Some(1), Some(0), Some(0))
+    );
 
     let active = memories(&lt, MemoryStatus::Active).await;
     assert_eq!(active.len(), 1);
@@ -266,7 +303,9 @@ async fn contradiction_with_correction_replaces_body() {
 
 /// 相反无更正：留 pending——落 memories.added（等人审信号），不落
 /// approved、不做横向对账；产出的记忆条数照计。不可证：不拦，照写
-/// active 并落 approved。
+/// active 并落 approved，入库后照常进横向对账。库里预置一条同 scope 的
+/// active 近邻，照写的条目会走到对账的 LLM 裁决——「留 pending 的条目
+/// 不进对账」靠判别端点的请求次数与第 3 次请求的对象作证。
 #[tokio::test]
 async fn contradiction_without_correction_stays_pending_and_unverifiable_passes() {
     let dir = tempfile::tempdir().unwrap();
@@ -275,7 +314,7 @@ async fn contradiction_without_correction_stays_pending_and_unverifiable_passes(
     Mock::given(method("POST"))
         .and(path("/embeddings"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": [{"index": 0, "embedding": [1.0, 0.0]}]
+            "data": [{"index": 0, "embedding": Q}]
         })))
         .mount(&embed_server)
         .await;
@@ -289,6 +328,7 @@ async fn contradiction_without_correction_stays_pending_and_unverifiable_passes(
         })
         .unwrap(),
     ));
+    seed_neighbor(&lt, "旧条正文。").await;
     upsert(&lt, "s-1", CONTENT).await;
 
     let two_items = r#"[
@@ -301,22 +341,31 @@ async fn contradiction_without_correction_stays_pending_and_unverifiable_passes(
         vec![
             ok(r#"{"verdict":"contradictory","reason":"流水相反，给不出更正"}"#),
             ok(r#"{"verdict":"unverifiable","reason":"流水里找不到"}"#),
+            ok(r#"{"verdict":"coexist","reason":"与旧条不矛盾"}"#),
         ],
         true,
     )
     .await;
     assert_eq!(rep.memories_created, 2, "pending 也是落库的记忆");
     assert_eq!(counts(&rep), (2, 0, 1, 0));
+    assert_eq!(
+        payload_counts(dir.path()),
+        (Some(2), Some(0), Some(1), Some(0))
+    );
 
     let pending = memories(&lt, MemoryStatus::Pending).await;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].title.as_deref(), Some("无更正"));
     let active = memories(&lt, MemoryStatus::Active).await;
-    assert_eq!(active.len(), 1, "不可证不拦");
-    assert_eq!(active[0].title.as_deref(), Some("不可证"));
+    assert_eq!(active.len(), 2, "预置的近邻 + 不可证那条");
+    let passed: Vec<&Memory> = active
+        .iter()
+        .filter(|m| m.title.as_deref() == Some("不可证"))
+        .collect();
+    assert_eq!(passed.len(), 1, "不可证不拦");
     let approved = events_of(dir.path(), "memories.approved");
     assert_eq!(approved.len(), 1, "只有照写 active 的那条落 approved");
-    assert_eq!(approved[0].1["memory_id"], json!(active[0].id));
+    assert_eq!(approved[0].1["memory_id"], json!(passed[0].id));
     let added = events_of(dir.path(), "memories.added");
     assert_eq!(added.len(), 1, "每条 pending 落一条 memories.added");
     assert_eq!(added[0].0, "dream");
@@ -324,9 +373,158 @@ async fn contradiction_without_correction_stays_pending_and_unverifiable_passes(
         added[0].1,
         json!({"memory_id": pending[0].id, "scope": "personal:default:lingtai"})
     );
-    assert!(
-        audit.received_requests().await.unwrap().len() == 2,
-        "留 pending 的条目不进入横向对账；照写的那条无近邻，对账不判"
+
+    // 判别端点：两条候选各校验一次，照写 active 的那条再对账一次——共 3 次
+    let reqs = audit.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 3, "留 pending 的条目不进入横向对账");
+    let cross: Value = reqs[2].body_json().unwrap();
+    assert_eq!(
+        cross["messages"][0]["content"],
+        json!(CROSS_CHECK_SYSTEM_PROMPT)
+    );
+    let user = cross["messages"][1]["content"].as_str().unwrap();
+    let user: Value = serde_json::from_str(user).unwrap();
+    assert_eq!(
+        user["new_memory"]["title"],
+        json!("不可证"),
+        "对账对象是照写的那条"
+    );
+    assert!(!user.to_string().contains("第一条记忆正文。"));
+    assert_eq!(rep.on_write_checked, 1);
+}
+
+/// 判别模型用显式 null 表示「给不出更正」：按相反无更正处置（留
+/// pending），不当解析失败——否则该留 pending的那类条目会照写 active。
+#[tokio::test]
+async fn explicit_null_correction_is_treated_as_no_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(&lt, "s-1", CONTENT).await;
+
+    let (rep, _, _) = run(
+        &lt,
+        ONE_ITEM,
+        vec![ok(
+            r#"{"verdict":"contradictory","reason":null,"correction":null}"#,
+        )],
+        true,
+    )
+    .await;
+    assert_eq!(counts(&rep), (1, 0, 1, 0), "拿到的是有效判决，不计 errors");
+    assert_eq!(
+        payload_counts(dir.path()),
+        (Some(1), Some(0), Some(1), Some(0))
+    );
+    assert_eq!(memories(&lt, MemoryStatus::Pending).await.len(), 1);
+    assert!(events_of(dir.path(), "memories.approved").is_empty());
+}
+
+/// 换了更正的提醒型记忆：草稿的触发时刻一并摘掉——更正是另一句陈述，
+/// 原提醒时刻对它未必成立（宁可漏提醒不可错日期）。
+#[tokio::test]
+async fn corrected_memory_loses_its_draft_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(&lt, "s-1", CONTENT).await;
+    let item = r#"[{"title":"周五复盘","body":"周五和小王复盘。","type":"episodic",
+        "trigger_at":"2099-01-15T09:00:00Z"}]"#;
+
+    let (rep, _, _) = run(
+        &lt,
+        item,
+        vec![ok(r#"{"verdict":"contradictory","reason":"流水写的是周四","correction":"周四和小王复盘。"}"#)],
+        true,
+    )
+    .await;
+    assert_eq!(counts(&rep), (1, 1, 0, 0));
+    assert_eq!(rep.trigger_dropped, 1, "更正条目的触发时刻计入丢弃");
+    let active = memories(&lt, MemoryStatus::Active).await;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].body, "周四和小王复盘。");
+    assert_eq!(active[0].trigger_at, None, "草稿的触发时刻不随更正保留");
+}
+
+/// 更正恰与同 source 已入库的某条正文相同（有损重扫轮）：不重复入库、
+/// 计 skipped_dup_item；校验计数只记落库的记忆。
+#[tokio::test]
+async fn corrected_body_duplicating_an_existing_memory_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let row = upsert(&lt, "s-1", CONTENT).await;
+    let correction = "本仓库统一用 npm 管理依赖。";
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:default:lingtai".into(),
+        title: Some("上轮落成的好条".into()),
+        body: correction.into(),
+        confidence: 0.5,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![format!(
+            "lt:t:mac-1:s-1:{}",
+            lingtai_types::pointer::content_hash16(CONTENT)
+        )],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+    })
+    .await
+    .unwrap();
+    // 行级 fail 计数在场 = 上轮有损：整段走主链重试（否则整段判重跳过）
+    lt.store
+        .set_dream_state(&format!("enc:fail:default:{row}"), "1")
+        .await
+        .unwrap();
+
+    let (rep, _, audit) = run(
+        &lt,
+        ONE_ITEM,
+        vec![ok(r#"{"verdict":"contradictory","reason":"流水定的是 npm","correction":"本仓库统一用 npm 管理依赖。"}"#)],
+        true,
+    )
+    .await;
+    assert_eq!(
+        audit.received_requests().await.unwrap().len(),
+        1,
+        "换正文之前照常校验一次"
+    );
+    assert_eq!((rep.memories_created, rep.skipped_dup_item), (0, 1));
+    assert_eq!(counts(&rep), (0, 0, 0, 0), "校验计数只记落库的记忆");
+    assert_eq!(memories(&lt, MemoryStatus::Active).await.len(), 1);
+}
+
+/// 熔断器一轮一个、各 owner 共用：判别端点连续失败到阈值后，同一轮里
+/// 后续 owner 的条目也不再校验（端点不可达是轮级属性，不该每个 owner
+/// 各付一遍超时）。
+#[tokio::test]
+async fn breaker_is_shared_across_owners_within_a_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let six_items = (0..6)
+        .map(|i| {
+            format!(r#"{{"title":"条目 {i}","body":"第 {i} 条记忆正文。","type":"episodic"}}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let six_items = format!("[{six_items}]");
+    upsert(&lt, "s-1", CONTENT).await;
+    upsert_owner(&lt, "bob", "s-b", CONTENT).await;
+
+    let (rep, _, audit) = run_many(
+        &lt,
+        vec![ok(&six_items), ok(&six_items)],
+        vec![ResponseTemplate::new(500); CHECK_FAIL_STREAK * 2],
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(rep.memories_created, 12, "两个 owner 各 6 条都照写");
+    assert_eq!(counts(&rep), (0, 0, 0, 12));
+    assert_eq!(
+        audit.received_requests().await.unwrap().len(),
+        CHECK_FAIL_STREAK,
+        "整轮的判别调用止于阈值"
     );
 }
 
@@ -345,8 +543,7 @@ async fn assert_fail_open(
     assert_eq!(active.len(), n, "判定失败放行");
     assert_eq!(events_of(dir, "memories.approved").len(), n);
     assert!(events_of(dir, "memories.added").is_empty());
-    let payload = last_encode_payload(dir).await;
-    assert_eq!(payload["check_errors"], json!(n));
+    assert_eq!(last_encode_payload(dir)["check_errors"], json!(n));
 }
 
 /// 判别调用失败（HTTP 5xx）：放行——encode 主路与水位不受扰。
@@ -581,13 +778,9 @@ async fn audit_on_write_false_skips_the_check_entirely() {
     assert_eq!(counts(&rep), (0, 0, 0, 0));
     assert!(audit.received_requests().await.unwrap().is_empty());
     assert_eq!(memories(&lt, MemoryStatus::Active).await.len(), 1);
-    let payload = last_encode_payload(dir.path()).await;
     assert_eq!(
-        (
-            payload["check_checked"].as_u64(),
-            payload["check_errors"].as_u64()
-        ),
-        (Some(0), Some(0)),
+        payload_counts(dir.path()),
+        (Some(0), Some(0), Some(0), Some(0)),
         "关态四键恒 0"
     );
 }

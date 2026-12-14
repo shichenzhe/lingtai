@@ -59,8 +59,8 @@
 - Produces:
   - `pub const CHECK_SYSTEM_PROMPT: &str`、`pub const CHECK_MAX_TOKENS: u32 = 4096`、`pub const CHECK_FAIL_STREAK: usize = 5`
   - `pub enum Verdict { Consistent, Coexist, Contradictory, Unverifiable }`
-  - `pub enum Outcome { Decided { verdict: Verdict, reason: String, correction: String }, Failed }`
-  - `pub struct StreakBreaker`：`allows(&self) -> bool`、`record(&mut self, ok: bool)`
+  - `pub enum Outcome { Decided { verdict: Verdict, reason: String, correction: String }, Failed { error: String } }`（修复回合：失败原因带回调用点记日志）
+  - `pub struct StreakBreaker`：`allows(&self) -> bool`、`record(&mut self, ok: bool) -> bool`（刚打开时返回 true）
   - `pub async fn write_check(chat: &ChatClient, title: Option<&str>, body: &str, transcript: &str, redact: bool, redacted: &mut usize) -> Outcome`
   - `EncodeReport` 四键：`check_checked`、`check_corrected`、`check_pending`、`check_errors`（`dream.encode` 事件 payload 同名四键；指标 `lingtai_dream_llm_tokens_total{pass="check"}`）。
 
@@ -115,11 +115,13 @@ if audit_on_write {
 }
 ```
 
-`lt.add` 成功后，`held` 非空的条目落 `memories.added`（actor `dream`，payload `{memory_id, scope}`）、记 debug 日志后 `continue`；其余条目（含有据、不可证与换了更正的）照旧落 approved → 后台嵌入 → 横向对账。熔断器 `StreakBreaker::default()` 在 `encode_owner` 的转录循环之前建，一轮一个。
+`lt.add` 成功后，`held` 非空的条目落 `memories.added`（actor `dream`，payload `{memory_id, scope}`）、记 debug 日志后 `continue`；其余条目（含有据、不可证与换了更正的）照旧落 approved → 后台嵌入 → 横向对账。熔断器 `StreakBreaker::default()` 在 `encode_pass` 的 owner 循环之前建，一轮一个、各 owner 共用（修复回合从 `encode_owner` 里提上来）。
 
 - [x] **Step 5: 三条横向对账测试随调用序改**（提炼 → 校验 → 对账）：`audit_on_write_hook_supersedes_contradicting_old`（请求 3 次）、`audit_on_write_hook_llm_failure_skips_and_encodes`（500 落在对账调用上，`check_errors == 0`）、`encode_routes_audit_hook_to_chat_audit_client`（审计端点两次请求，system prompt 依次是 `CHECK_SYSTEM_PROMPT`、`CROSS_CHECK_SYSTEM_PROMPT`）。
 - [x] **Step 6: 验证**：`cargo test -p lingtai-dream`（单测与各集成测试文件全绿）；`cargo build --workspace --all-targets`。
 - [x] **Step 7: 提交**（提交 `a0c590f4`；实际落在规格书与本计划提交之前，见账本）。
+
+**审查后的修复回合**（评审 Important 1 / Minor 13，详见账本与 `task-1-report.md`）：接线测试补一条同 scope 的 active 近邻，让「留 pending 的条目不进横向对账」有会红的断言；`correction` / `reason` 的显式 `null` 容忍为空串；换了更正的条目再判一次重并摘掉触发时刻；四个计数挪到入库成功之后；熔断器提到轮级；失败告警带 transcript / owner、熔断打开时告警一次。接线测试 12 → 16 条，变异核验六处全杀。
 
 ### Task 2: audit pass 退役（dream、server、store 与其余 crate 一个提交，保证每个提交都能构建）
 

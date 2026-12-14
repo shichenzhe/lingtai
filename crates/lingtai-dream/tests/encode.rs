@@ -2511,7 +2511,7 @@ async fn audit_on_write_false_short_circuits_hook_zero_drift() {
     assert_eq!(payloads[0]["pipeline"], json!("encode"));
 }
 
-/// M43 钩子接线（audit_on_write=true）：encode 每条新记忆入库前先过写入时
+/// 钩子接线（audit_on_write=true）：encode 每条新记忆入库前先过写入时
 /// 校验、入库后同轮横向对账——请求序 = encode 提炼（数组）→ 写入时
 /// 校验（verdict）→ 对账裁决（verdict）；
 /// supersede 生效：旧条 archived（落款带新条 id）+ memories.approved
