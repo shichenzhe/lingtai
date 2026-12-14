@@ -2233,7 +2233,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(integrations): 到期
 **Files**（两语成对的文件每对都要改；行号是开工时的位置，落笔前对码）:
 - `integrations/claude-code/CLAUDE-memory.md`
 - `README.md:24`、`README.zh-CN.md:24`
-- `docs/api.md` / `docs/api.zh-CN.md`：`:51`（`/api/due` 行）、`:100-105`（到期目录段）、`:167`（纠正记忆）、`:422-423`（webhook 接收方契约句尾）、`:511-512` / `:596-598`（工具表两行）、`:527-529`（工具说明）、`:658-659`（CLI `due` 行）
+- `docs/api.md` / `docs/api.zh-CN.md`（行号已对码，英文 / 中文）：`/api/due` 行 `:51` / `:51`；到期目录段 `:100-105` / `:100-105`；纠正记忆 `:167` / `:167`；配方指针句（句尾是 `handoff-im-webhook.md` 的那条）`:422` / `:423`；工具表 `memory_edit` / `memory_deprecate` 两行 `:511-512` / `:512-513` 与 `:596-597` / `:597-598`；工具说明两条 `:527-528` / `:528-529`；CLI `due` 行 `:658` / `:659`
 - `docs/configuration.md` / `.zh-CN.md`：`:254-255`（`judge_confidence` / `auto_approve_min_confidence` 两行）、`:423`（`server.auth_token` 行）
 - `docs/architecture.md` / `.zh-CN.md`：英文 `:981`（入口表的提案行）、`:1373` / 中文 `:1294`（消费面的 24h 窗）；提案行的中文对应行按「`memory_edit` / `memory_deprecate` + REST」在入口路径表里找
 - `docs/integrations.md:74` / `docs/integrations.zh-CN.md:70`（hook 段的到期提醒部分）
@@ -2258,7 +2258,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(integrations): 到期
 中文：
 `- **人工把关**：agent 的编辑与弃用在个人库按与新增写入相同的自动审策略生效（同调用内应用，版本链可回滚）；团队 / 项目库仍待人审；提炼产出自动生效但版本链可回滚`
 
-- [ ] **Step 3: `docs/api*.md`**——逐处：
+- [ ] **Step 3: `docs/api*.md`**——逐处（表里的位置写的是英文行号；中文文档的对应行见 Files 的对照，**中文整体晚一行**——配方指针句 `:423`、工具表 `:512-513` / `:597-598`、工具说明 `:528-529`、CLI `due` `:659`；`reminder_ack` 的行不动）：
 
 | 位置 | 现文要点 | 改后要点 |
 |---|---|---|
