@@ -1560,7 +1560,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(server): REST 提案�
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p lingtai-server --test prospective rest_due_list` / `cargo test -p lingtai-cli --lib due_flags_parse` / `cargo test -p lingtai-cli --lib session_start_hook_emits_due_block`
+Run: `cargo test -p lingtai-server --test prospective rest_due_list` / `cargo test -p lingtai-cli --bin lingtai due_flags_parse` / `cargo test -p lingtai-cli --bin lingtai session_start_hook_emits_due_block`
 Expected: 第一条红在 `old` 不在缺省结果里；后两条编译失败（`due_window_secs` 类型、`max_lines` 字段未定义）。
 
 - [ ] **Step 3: `crates/lingtai-store/src/backend/kinds.rs`**——在 `MAX_DUE_WINDOW_SECS` 之后追加：
@@ -1685,7 +1685,7 @@ fi
 
 - [ ] **Step 10: 跑测试确认通过**
 
-Run: `cargo test -p lingtai-cli --lib` / `cargo test -p lingtai-server --test prospective`
+Run: `cargo test -p lingtai-cli --bin lingtai` / `cargo test -p lingtai-server --test prospective`
 Expected: 全绿。
 
 - [ ] **Step 11: 格式与 lint**
@@ -1764,7 +1764,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p lingtai-cli --lib due_wake_receiver_selftest_passes`
+Run: `cargo test -p lingtai-cli --bin lingtai due_wake_receiver_selftest_passes`
 Expected: 编译失败（`include_str!` 找不到文件）。
 
 - [ ] **Step 3: 新建 `integrations/reminders/due-wake.py`**
@@ -2222,7 +2222,7 @@ if __name__ == "__main__":
 
 - [ ] **Step 4: 跑自检测试**
 
-Run: `cargo test -p lingtai-cli --lib due_wake_receiver_selftest_passes` 与 `/usr/bin/python3 -I integrations/reminders/due-wake.py --selftest`
+Run: `cargo test -p lingtai-cli --bin lingtai due_wake_receiver_selftest_passes` 与 `/usr/bin/python3 -I integrations/reminders/due-wake.py --selftest`
 Expected: 两条都过，后者打印 `selftest ok`。
 
 - [ ] **Step 5: 新建 `docs/recipes/due-reminder-webhook.md`**（中文，沿 `docs/recipes/handoff-im-webhook.md` 的体例；接收器源码不内嵌，指向源文件）。必含小节：
