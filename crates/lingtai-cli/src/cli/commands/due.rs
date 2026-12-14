@@ -91,6 +91,7 @@ mod tests {
 
         execute(args(None)).unwrap();
         execute(args(Some(3600))).unwrap();
+        setup.block_on(server.verify());
     }
 
     /// 到期行 DTO（字段清单同 `lingtai-mcp` 目录渲染用例的夹具）。

@@ -80,7 +80,7 @@ LINGTAI_IM=feishu LINGTAI_IM_URL=https://open.feishu.cn/open-apis/bot/v2/hook/<t
 python3 lingtai-im-relay.py   # 监听 127.0.0.1:9091
 # 订阅（super admin token；secret 显式给出须 ≥16 字符，省略则由服务端
 # 生成并在 201 响应里返回这一次）：
-curl -X POST http://<host>:8420/api/webhooks -H "Authorization: Bearer <token>" \
+curl -X POST http://<host>:8420/api/webhooks -H "Authorization: Bearer <token>" -H "content-type: application/json" \
   -d '{"url":"http://127.0.0.1:9091/hook","secret":"<secret>","kinds":["memories.approved","memories.invalidated"]}'
 ```
 

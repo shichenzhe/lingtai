@@ -29,6 +29,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY_BYTES = 1024 * 1024
+# 子进程环境里要剔除的令牌类变量（令牌只经一次性配置传递）
+SCRUBBED_ENV = ("LINGTAI_WEBHOOK_SECRET", "LINGTAI_TOKEN")
 DEFAULT_ALLOWED_TOOLS = ",".join([
     "mcp__lingtai__memory_get",
     "mcp__lingtai__memory_search",
@@ -117,15 +119,21 @@ def mcp_config(url, token):
     return {"mcpServers": {"lingtai": server}}
 
 
-def agent_argv(binary, model, cfg_path, prompt, allowed_tools):
-    """无头 Agent 命令行：只用显式给的 MCP 服务器与工具白名单。"""
+def agent_argv(binary, model, cfg_path, allowed_tools):
+    """无头 Agent 命令行：只用显式给的 MCP 服务器与工具白名单；提示词走
+    stdin，不进 argv。"""
     argv = [
-        binary, "-p", prompt,
-        "--mcp-config", cfg_path,
+        binary,
+        "-p",
+        "--mcp-config",
+        cfg_path,
         "--strict-mcp-config",
-        "--setting-sources", "",
-        "--tools", "",
-        "--allowedTools", allowed_tools,
+        "--setting-sources",
+        "",
+        "--tools",
+        "",
+        "--allowedTools",
+        allowed_tools,
     ]
     if model:
         argv += ["--model", model]
@@ -192,20 +200,22 @@ class Launcher:
                 self.settings["binary"],
                 self.settings["model"],
                 cfg_path,
-                render_prompt(event),
                 self.settings["allowed_tools"],
             )
-            env = {k: v for k, v in os.environ.items() if k != "LINGTAI_WEBHOOK_SECRET"}
+            env = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV}
             log_handle = open(self.settings["log"], "a", encoding="utf-8")
             proc = subprocess.Popen(
                 argv,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 cwd=workdir,
                 env=env,
                 start_new_session=True,
             )
+            # 提示词走 stdin：提醒正文是用户的记忆，不该出现在进程参数里
+            proc.stdin.write(render_prompt(event).encode("utf-8"))
+            proc.stdin.close()
             threading.Thread(
                 target=self._reap, args=(proc, log_handle, workdir, cfg_path), daemon=True
             ).start()
@@ -252,6 +262,7 @@ class App:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "lingtai-due-wake/1.0"
+    timeout = 30  # 停滞的请求体不得长期占一个线程
 
     def _reply(self, code):
         self.send_response(code)
@@ -259,7 +270,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _drain(self, length, cap):
-        """拒收时把请求体读掉再回包——否则对端可能先撞上断连、看不到状态码。"""
+        """拒收时尽量把请求体读掉再回包（至多 4 MiB）——否则对端可能
+        先撞上断连、看不到状态码。"""
         remaining = min(length, cap)
         while remaining > 0:
             chunk = self.rfile.read(min(remaining, 65536))
@@ -300,9 +312,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         # 先回包再拉起：投递端的时限是 10 秒，慢活一律放到后台
         self._reply(204)
-        if self.headers.get("x-lingtai-event") != "memory.due":
+        # 种类取信封里的 kind（在签名覆盖范围内），不信未签名的请求头
+        if not isinstance(event, dict) or event.get("kind") != "memory.due":
             return
-        payload = event.get("payload") if isinstance(event, dict) else None
+        payload = event.get("payload")
         if not (isinstance(payload, dict) and payload.get("memory_id")):
             return
         # 去重认事件 id：投递端每次重试都新铸投递号，同一事件的重投只有
@@ -347,7 +360,8 @@ def unit_selftest():
     assert with_token["mcpServers"]["lingtai"]["url"] == "http://127.0.0.1:8420/mcp"
     assert with_token["mcpServers"]["lingtai"]["headers"] == {"Authorization": "Bearer tok"}
     assert "headers" not in mcp_config("http://127.0.0.1:8420", "")["mcpServers"]["lingtai"]
-    argv = agent_argv("claude", None, "/x/mcp.json", "提示", DEFAULT_ALLOWED_TOOLS)
+    argv = agent_argv("claude", None, "/x/mcp.json", DEFAULT_ALLOWED_TOOLS)
+    assert argv[2:4] == ["--mcp-config", "/x/mcp.json"], "提示词不进 argv"
     assert argv[:2] == ["claude", "-p"] and "--strict-mcp-config" in argv
     assert argv[argv.index("--setting-sources") + 1] == ""
     assert argv[argv.index("--tools") + 1] == ""
@@ -361,17 +375,22 @@ def protocol_selftest():
     with tempfile.TemporaryDirectory() as tmp:
         # 工作目录建进本用例的临时目录：收尾时能直接断言一次性配置删净
         tempfile.tempdir = tmp
+        # 子进程环境须剔除令牌类变量：先放一个进去，桩 Agent 把它写出来核对
+        os.environ["LINGTAI_TOKEN"] = "tok-env-selftest"
         runs = os.path.join(tmp, "runs.txt")
         capture = os.path.join(tmp, "capture.txt")
+        prompts = os.path.join(tmp, "prompts.txt")
+        env_capture = os.path.join(tmp, "env.txt")
         stub = os.path.join(tmp, "agent-stub.sh")
         with open(stub, "w", encoding="utf-8") as handle:
             handle.write(
                 "#!/bin/sh\n"
                 "echo run >> \"%s\"\n"
                 "printf '%%s\\n' \"$@\" > \"%s\"\n"
-                "ls -l \"$4\" >> \"%s\"\n"
-                "cat \"$4\" >> \"%s\"\n"
-                "sleep 2\n" % (runs, capture, capture, capture)
+                "ls -l \"$3\" >> \"%s\"\n"
+                "cat \"$3\" >> \"%s\"\n"
+                "cat >> \"%s\"\n"
+                "sleep 2\n" % (runs, capture, capture, capture, prompts)
             )
         os.chmod(stub, 0o755)
         launcher = Launcher({
@@ -433,8 +452,11 @@ def protocol_selftest():
         assert post({}, due) == 401, "缺签名 401"
         assert post({"x-lingtai-signature": flipped}, due) == 401, "坏签名 401"
         assert post(due_headers, b"x" * (MAX_BODY_BYTES + 1)) == 413, "超大请求体 413"
-        other_headers, other = signed({"id": "01EVTO", "kind": "memory.ack", "payload": {}})
-        assert post(other_headers, other) == 204
+        other_headers, other = signed(
+            {"id": "01EVTO", "kind": "memory.ack", "payload": {"memory_id": "01MO"}}
+        )
+        # 头写成 memory.due 也不算：种类只认信封里签过名的 kind
+        assert post(dict(other_headers, **{"x-lingtai-event": "memory.due"}), other) == 204
         time.sleep(0.3)
         assert run_count() == 0, "非 memory.due 不拉起"
 
@@ -485,7 +507,9 @@ def protocol_selftest():
                 "#!/bin/sh\n"
                 "echo $$ >> \"%s\"\n"
                 "echo run >> \"%s\"\n"
-                "sleep 60\n" % (pids, runs)
+                "printf '%%s' \"$LINGTAI_TOKEN\" > \"%s\"\n"
+                "cat >> \"%s\"\n"
+                "sleep 60\n" % (pids, runs, env_capture, prompts)
             )
         os.chmod(slow, 0o755)
         timed = Launcher(dict(launcher.settings, binary=slow, timeout=1))
@@ -504,6 +528,12 @@ def protocol_selftest():
         except OSError:
             alive = False
         assert not alive, "到点后无头 Agent 进程已结束"
+
+        with open(env_capture, encoding="utf-8") as handle:
+            assert handle.read() == "", "子进程环境不得带 LINGTAI_TOKEN"
+        with open(prompts, encoding="utf-8") as handle:
+            got = handle.read()
+        assert "01MDUE1" in got and "01MDUE4" in got, "提示词经 stdin 送达：%r" % got
 
         leftovers = [name for name in os.listdir(tmp) if name.startswith("lingtai-due-")]
         assert not leftovers, "一次性配置与工作目录不残留：%s" % leftovers

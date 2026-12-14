@@ -25,6 +25,7 @@
 ```bash
 curl -X POST http://127.0.0.1:8420/api/webhooks \
   -H "Authorization: Bearer <超管 token>" \
+  -H "content-type: application/json" \
   -d '{"url":"http://127.0.0.1:9092/","kinds":["memory.due"]}'
 # 201 响应里的 secret 全量仅此一次可见——当场保存，它就是接收器的
 # LINGTAI_WEBHOOK_SECRET
@@ -40,7 +41,7 @@ serve 侧的回环，不是接收器所在的机器。
 （仅 Python 标准库的单文件；`python3 integrations/reminders/due-wake.py
 --selftest` 可跑内建协议自检）。职责：
 
-- **验签**：`x-lingtai-signature` 恒时比较，缺失/异形/篡改一律 401；
+- **验签**：`x-lingtai-signature` 恒时比较，缺失/异形/篡改一律 401；事件种类取信封里签过名的 `kind`，不信未签名的请求头；
 - **去重**：按信封里的**事件 id** 幂等——投递端重试同一事件时会换新的
   投递号，不变的只有事件 id（状态文件一行一个事件 id，超界自动压缩；
   要让同一事件重跑，删掉状态文件里对应那一行）；
@@ -49,7 +50,8 @@ serve 侧的回环，不是接收器所在的机器。
   跳过（提醒留在到期清单，下次会话启动的 hook 仍会列出）；
 - **后台无头 Agent**：一次性 MCP 配置写临时目录（0600，进程退出即删，
   拉起失败也删；访问令牌只在配置头里），子进程环境剔除
-  `LINGTAI_WEBHOOK_SECRET`；超过 `LINGTAI_DUE_TIMEOUT` 结束它的整个
+  `LINGTAI_WEBHOOK_SECRET` 与 `LINGTAI_TOKEN`，提示词经 stdin 传入、不进
+  进程参数；超过 `LINGTAI_DUE_TIMEOUT` 结束它的整个
   进程组（提醒留在到期清单）。接收器进程被硬杀（SIGKILL）时，在跑的
   子进程与它的一次性配置会残留到系统清理临时目录。
 

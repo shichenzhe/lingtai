@@ -1184,6 +1184,7 @@ fn due_wake_receiver_selftest_passes() {
         "urllib",
     ];
     for line in SRC.lines() {
+        let line = line.trim_start();
         let name = line.strip_prefix("import ").or_else(|| {
             line.strip_prefix("from ")
                 .and_then(|rest| rest.split(" import").next())
@@ -1207,10 +1208,11 @@ fn due_wake_receiver_selftest_passes() {
         .output()
     {
         Ok(out) => out,
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("python3 缺席，跳过接收器自检");
             return;
         }
+        Err(e) => panic!("调起 python3 失败：{e}"),
     };
     assert!(
         out.status.success(),
