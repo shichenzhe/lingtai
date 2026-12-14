@@ -58,8 +58,10 @@ pub(crate) fn login_guard(
     headers: &HeaderMap,
     face: &'static str,
 ) -> LoginGuard {
-    let forwarded_for = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    st.auth_fail.login.context(peer, forwarded_for, face)
+    let forwarded_for = crate::rate_limit::forwarded_for(headers);
+    st.auth_fail
+        .login
+        .context(peer, forwarded_for.as_deref(), face)
 }
 
 /// REST 壳（薄）：`Result<Json, JsonRejection>` 把 serde 拒收收成值而非

@@ -42,7 +42,9 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use lingtai_identity::login_throttle::{LoginGuard, LoginThrottlePolicy, LoginThrottleState};
+use lingtai_identity::login_throttle::{
+    LoginGuard, LoginThrottlePolicy, LoginThrottleState, limiter_address,
+};
 use lingtai_identity::middleware::API_LOGIN_PATH;
 
 /// 固定窗长（60s 窗，`rate_limit_per_min` 即窗内配额）。
@@ -323,34 +325,41 @@ fn v6_halves(a: Ipv6Addr) -> (u64, u64) {
     (fold(&seg[..4]), fold(&seg[4..]))
 }
 
-/// 客户端地址（anon 限流键）：对端不在受信网段 → 对端地址，转发头一律
-/// 不读（直连时头可随意伪造）；在受信网段 → `X-Forwarded-For` 自右向左
-/// 第一个非受信地址（多级代理 CDN → nginx → 本服务同样成立；左侧由
-/// 客户端自填的条目不采信）；头缺失、含无法解析的条目或整链皆受信
-/// → 对端地址。IPv4 映射的 IPv6 地址（双栈监听形态）归一为 IPv4。
+/// 客户端地址：对端不受信 → 对端（不读转发头）；受信 → `X-Forwarded-For`
+/// 自右向左第一个非受信地址，读到即停（其左侧是客户端自填的）。头缺失、
+/// 读不到或整链皆受信 → 对端。规则全文见 configuration.md `trusted_proxies`。
 pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>, trusted: &[Cidr]) -> IpAddr {
     let peer = peer.to_canonical();
     if !trusted.iter().any(|c| c.contains(peer)) {
         return peer;
     }
-    let Some(raw) = forwarded_for else {
-        return peer;
-    };
-    let parsed: Result<Vec<IpAddr>, _> = raw
-        .split(',')
-        .map(|s| s.trim().parse::<IpAddr>().map(|ip| ip.to_canonical()))
-        .collect();
-    let Ok(hops) = parsed else {
-        return peer;
-    };
-    if hops.is_empty() {
-        return peer;
+    if let Some(raw) = forwarded_for {
+        for entry in raw.rsplit(',') {
+            // 真实客户端的右侧（代理追加的一侧）出现读不出的条目：再往左
+            // 都不可信，整个头作废
+            let Ok(ip) = entry.trim().parse::<IpAddr>() else {
+                break;
+            };
+            let ip = ip.to_canonical();
+            if !trusted.iter().any(|c| c.contains(ip)) {
+                return ip;
+            }
+        }
     }
-    hops.iter()
-        .rev()
-        .find(|ip| !trusted.iter().any(|c| c.contains(**ip)))
-        .copied()
-        .unwrap_or(peer)
+    peer
+}
+
+/// `X-Forwarded-For` 全部头行并成一行（RFC 9110 §5.3：同名字段多行等价
+/// 于逗号并起的一行；代理另起一行追加地址时，只读第一行 = 采信客户端
+/// 自填的那行）。头缺失或有行读不成文本 → `None`。
+pub(crate) fn forwarded_for(headers: &axum::http::HeaderMap) -> Option<String> {
+    let mut lines = headers.get_all("x-forwarded-for").iter();
+    let mut joined = String::from(lines.next()?.to_str().ok()?);
+    for line in lines {
+        joined.push_str(", ");
+        joined.push_str(line.to_str().ok()?);
+    }
+    Some(joined)
 }
 
 /// 对端 IP 提取（匿名限流的键与登录限流的取址共用）：ConnectInfo extension
@@ -433,16 +442,11 @@ pub(crate) async fn anon_limit_mw(
     let Some(peer) = peer_ip(req.extensions()) else {
         return next.run(req).await;
     };
-    // 反代后按真实客户端计：对端在受信代理网段内才读 X-Forwarded-For
+    // 反代后按真实客户端计：对端在受信代理网段内才读 X-Forwarded-For；
+    // IPv6 按 /64 计（与登录限流的地址维度同一把尺子）
     let trusted = &stack.as_ref().expect("anon 在场则栈在场").trusted_proxies;
-    let ip = client_ip(
-        peer,
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok()),
-        trusted,
-    )
-    .to_string();
+    let client = client_ip(peer, forwarded_for(req.headers()).as_deref(), trusted);
+    let ip = limiter_address(client).to_string();
     match anon.check(&ip) {
         Decision::Denied { retry_after_secs } => {
             stack
@@ -810,8 +814,9 @@ mod tests {
     }
 
     /// 客户端地址判定：对端不受信 → 头一律不读；对端受信 → 自右向左
-    /// 第一个非受信地址（左侧客户端自填条目不采信；多级代理同样成立）；
-    /// 头缺失 / 含坏条目 / 整链皆受信 → 对端地址。
+    /// 第一个非受信地址（读到即停——左侧客户端自填的条目不读；多级代理
+    /// 同样成立）；头缺失 / 真实客户端右侧出现坏条目 / 整链皆受信 →
+    /// 对端地址。
     #[test]
     fn client_ip_trusts_forwarded_for_only_from_trusted_proxy() {
         let trusted = [cidr("127.0.0.1"), cidr("10.0.0.0/8")];
@@ -838,12 +843,37 @@ mod tests {
             client_ip(proxy, Some("10.0.0.5, 10.0.0.6"), &trusted),
             proxy
         );
-        // 含无法解析的条目 → 整个头不采信
+        // 真实客户端的右侧（代理追加的一侧）出现无法解析的条目 → 再往左
+        // 都不可信，整个头不采信
         assert_eq!(
             client_ip(proxy, Some("198.51.100.7, unknown"), &trusted),
             proxy
         );
+        assert_eq!(
+            client_ip(proxy, Some("198.51.100.7, unknown, 10.0.0.5"), &trusted),
+            proxy
+        );
         assert_eq!(client_ip(proxy, Some("garbage"), &trusted), proxy);
+        // 读到真实客户端即停：它左侧的条目是客户端自填的，既不采信也不
+        // 作废整个头（作废的话，带垃圾头的客户端就落到代理的地址上计，
+        // 同一代理后的其他人被拖累）
+        assert_eq!(
+            client_ip(proxy, Some("garbage, 198.51.100.7"), &trusted),
+            client
+        );
+        assert_eq!(
+            client_ip(
+                proxy,
+                Some("unknown, 1.2.3.4, 198.51.100.7, 10.0.0.5"),
+                &trusted
+            ),
+            client
+        );
+        assert_eq!(
+            client_ip(proxy, Some(", 198.51.100.7"), &trusted),
+            client,
+            "空的左侧条目同样不读"
+        );
 
         // 对端不受信：伪造的头一律不读
         let direct = v4(203, 0, 113, 50);
@@ -851,6 +881,57 @@ mod tests {
         assert_eq!(client_ip(direct, None, &trusted), direct);
         // 未配受信网段 = 缺省形态：任何对端的头都不读
         assert_eq!(client_ip(proxy, Some("198.51.100.7"), &[]), proxy);
+    }
+
+    /// 多条 `X-Forwarded-For` 头行等价于逗号并起的一行（RFC 9110 §5.3）：
+    /// 代理把追加的地址写成另一条头行时，只读第一行等于采信客户端自填的
+    /// 那行。头缺失或有行不是可见 ASCII → `None`（调用侧退回对端地址）。
+    #[test]
+    fn forwarded_for_joins_every_header_line() {
+        let trusted = [cidr("127.0.0.1")];
+        let proxy = v4(127, 0, 0, 1);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("1.2.3.4"),
+        );
+        headers.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("198.51.100.7"),
+        );
+        let joined = forwarded_for(&headers).unwrap();
+        assert_eq!(joined, "1.2.3.4, 198.51.100.7");
+        assert_eq!(
+            client_ip(proxy, Some(&joined), &trusted),
+            v4(198, 51, 100, 7),
+            "落在代理追加的那行，不是客户端自填的第一行"
+        );
+
+        let mut single = axum::http::HeaderMap::new();
+        single.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static(" 198.51.100.7 "),
+        );
+        assert_eq!(
+            forwarded_for(&single).as_deref(),
+            Some(" 198.51.100.7 "),
+            "单行原样交给 client_ip 裁空白"
+        );
+        assert_eq!(forwarded_for(&axum::http::HeaderMap::new()), None);
+        let mut binary = axum::http::HeaderMap::new();
+        binary.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("198.51.100.7"),
+        );
+        binary.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        assert_eq!(
+            forwarded_for(&binary),
+            None,
+            "有一行读不成文本 → 整个头不读"
+        );
     }
 
     // ---- peer_ip：无 ConnectInfo extension fail-open（None） ----
