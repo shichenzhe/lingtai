@@ -503,26 +503,40 @@ pub use service::{AutoReviewPolicy, MemoryService};
         let (kind, target_id) = proposal_kind_of(&proposal.sources)?;
         // 域门槛判目标行：deprecate 提案的 type 恒为 feedback，提案行
         // 自身不承载目标的 procedural 豁免。
-        let target = self
-            .store
-            .get_memory_quiet(&target_id)
-            .await
-            .ok()
-            .flatten()?;
+        let target = match self.store.get_memory_quiet(&target_id).await {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                tracing::debug!(proposal_id = %proposal.id, target_id = %target_id,
+                    "proposal target gone; proposal stays pending");
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!(proposal_id = %proposal.id, error = %e,
+                    "proposal target read failed; proposal stays pending");
+                return None;
+            }
+        };
         if !crate::proposal_review::in_auto_domain(&target) {
             return None;
         }
         let confidence = match (kind, &gate.judge) {
             (ProposalKind::Deprecate, _) => None,
             (ProposalKind::Edit, None) => Some(crate::DEFAULT_PROPOSAL_CONFIDENCE),
-            (ProposalKind::Edit, Some(judge)) => judge
+            (ProposalKind::Edit, Some(judge)) => match judge
                 .judge(&crate::ProposalJudgeInput {
                     type_: proposal.type_.as_str(),
                     title: proposal.title.as_deref(),
                     body: &proposal.body,
                 })
                 .await
-                .ok(),
+            {
+                Ok(score) => Some(score),
+                Err(e) => {
+                    tracing::warn!(proposal_id = %proposal.id, error = %e,
+                        "proposal judge failed; proposal stays pending (fail-closed)");
+                    None
+                }
+            },
         };
         let crate::ProposalReviewVerdict::Apply(reason) =
             crate::proposal_review::verdict(kind, &gate.policy, confidence)
@@ -545,7 +559,14 @@ pub use service::{AutoReviewPolicy, MemoryService};
 
 5d. `facade.rs` 顶部 `use lingtai_types::model::{…}` 补入 `ProposalKind` 与 `proposal_kind_of`（`Memory` / `MemoryStatus` / `ProposalPatch` 已在导入表里）。
 
-执行记档（实现者按现实修正、控制者已对码）：域门槛判**目标行**而不是提案行——deprecate 提案行的 `type_` 在 `crates/lingtai-store/src/sqlite/memories.rs:622` 与 `pg/memories.rs:627` 都硬编码为 `MemoryType::Feedback`，判提案行会让 deprecate 打穿 procedural 豁免。Step 1 测试块的最终形态见提交 `4a7e87ad`：事件 kind 是下划线形（`crates/lingtai-memory/src/events.rs:25-31` 单源），`reviewed_edit_without_gate_or_without_judge` 的各场景拆成独立实例（同实例的达标场景会落 `memory.edit_applied`，污染后续「无 applied 事件」断言）。
+5e. `crates/lingtai-memory/Cargo.toml` 的 `[dev-dependencies]` 末尾追加（告警痕迹的测试捕获要用；`Cargo.lock` 随动一并入提交）：
+
+```toml
+# tests/proposals.rs 的告警痕迹捕获（mcp / serve 测试同款 fmt writer）
+tracing-subscriber.workspace = true
+```
+
+执行记档（实现者按现实修正、控制者已对码）：域门槛判**目标行**而不是提案行——deprecate 提案行的 `type_` 在 `crates/lingtai-store/src/sqlite/memories.rs:622` 与 `pg/memories.rs:627` 都硬编码为 `MemoryType::Feedback`，判提案行会让 deprecate 打穿 procedural 豁免。Step 1 测试块的最终形态见提交 `4a7e87ad`：事件 kind 是下划线形（`crates/lingtai-memory/src/events.rs:25-31` 单源），`reviewed_edit_without_gate_or_without_judge` 的各场景拆成独立实例（同实例的达标场景会落 `memory.edit_applied`，污染后续「无 applied 事件」断言）。首审后修复回合 1 再追加：判定失败与目标行读失败留 `warn` / `debug` 痕迹（Step 5c 已同步成最终版；测试用 `LogBuf` 线程局部 subscriber 捕获 `proposal judge failed`，mcp / serve 测试同款写法），`reviewed_edit_without_gate_or_without_judge` 末段删去一行只做覆盖写的代码。Step 1 测试块的最终形态见提交 `4a7e87ad` 与 `e7c5732b`。
 
 - [ ] **Step 6: 跑测试确认通过**
 
