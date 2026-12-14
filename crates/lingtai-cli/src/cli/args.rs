@@ -435,9 +435,13 @@ pub struct DueArgs {
     /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
     #[arg(long)]
     pub scope: Option<String>,
-    /// 到期窗口秒数（缺省 86400 = 24h——窗口外已触发行出局）
-    #[arg(long, default_value_t = 86_400)]
-    pub due_window_secs: u64,
+    /// 到期窗口秒数（缺省不传 = 不限——已触发未 ack 的提醒全部列出；
+    /// 传值则只列窗口内触发的，如 604800 = 近 7 天）
+    #[arg(long)]
+    pub due_window_secs: Option<u64>,
+    /// 最多输出行数（缺省 200；会话启动 hook 传 30）
+    #[arg(long, default_value_t = 200)]
+    pub max_lines: usize,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -1120,21 +1124,23 @@ mod tests {
                 scope,
                 ..
             }) => {
-                assert_eq!(due_window_secs, 3600, "--due-window-secs 须解析为值");
+                assert_eq!(due_window_secs, Some(3600), "--due-window-secs 须解析为值");
                 assert_eq!(scope.as_deref(), Some("personal:hjx"));
             }
             other => panic!("应解析为 Due，实际 {other:?}"),
         }
-        // 缺省零漂移：窗口 86400（24h）
+        // 缺省：不限窗（未 ack 不出局）+ 至多 200 行
         let cli = Cli::try_parse_from(["lingtai", "due"]).unwrap();
         match cli.command {
             Command::Due(DueArgs {
                 due_window_secs,
                 scope,
+                max_lines,
                 ..
             }) => {
-                assert_eq!(due_window_secs, 86_400, "缺省窗口 24h");
+                assert_eq!(due_window_secs, None, "缺省不限窗");
                 assert_eq!(scope, None);
+                assert_eq!(max_lines, 200);
             }
             other => panic!("应解析为 Due，实际 {other:?}"),
         }

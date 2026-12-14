@@ -360,7 +360,8 @@ pub trait MemoryBackend: Send + Sync {
     /// （spec §六）到期目录面：已触发未 ack 的提醒行列表——
     /// `fired_at IS NOT NULL AND fired_at > now - window_secs AND
     /// trigger_at IS NOT NULL`（ack 双置 NULL 天然出局；缺省窗口语义由
-    /// 调用方承担——CLI `--due-window-secs` 缺省 86400）。**消费面 =
+    /// 调用方承担——CLI `--due-window-secs` 与 `GET /api/due` 的
+    /// `window_secs` 缺省不限（未 ack 不出局））。**消费面 =
     /// CLI `lingtai due`**（hooks session-start 第三段注入的
     /// 数据源，[`render_due_catalog`] 单源渲染）——`lingtai skills` 的
     /// `list_skills` 同范式（scope 段语法透传存储层，None = 无过滤全库

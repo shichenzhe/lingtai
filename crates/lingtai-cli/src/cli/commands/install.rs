@@ -1364,8 +1364,8 @@ mod tests {
     }
 
     /// session-start 第三段（到期提醒）的行为：桩 `lingtai` 对 `due` 回目录
-    /// 文本时，脚本须输出【LingTai 到期提醒】段并把 scope 透传给 CLI；
-    /// 从标题行到输出结尾整段逐字相等（尾行提示句点名 memory_get 与 reminder_ack）。
+    /// 文本时，脚本须输出【LingTai 到期提醒】段并把 scope 与 `--max-lines 30`
+    /// 透传给 CLI；从标题行到输出结尾整段逐字相等（尾行提示句点名 memory_get 与 reminder_ack，并说明未 ack 会一直保留）。
     #[cfg(unix)]
     #[test]
     fn session_start_hook_emits_due_block() {
@@ -1395,8 +1395,9 @@ mod tests {
         };
         assert!(out.status.success(), "hook 恒退出 0");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        const DUE_HEADER: &str = "【LingTai 到期提醒】以下是已触发待处理的事项（过去 24h）：";
-        const DUE_HINT: &str = "读详情调用 MCP 工具 memory_get（id 即每行冒号前的标识）；处理完成后调用 reminder_ack 摘除提醒。";
+        const DUE_HEADER: &str =
+            "【LingTai 到期提醒】以下是已触发、待确认的事项（按触发时间先后，最多列 30 条）：";
+        const DUE_HINT: &str = "读详情调用 MCP 工具 memory_get（id 即每行冒号前的标识）；处理完成后调用 reminder_ack 摘除提醒；与本会话无关的，向用户确认不再需要后再 ack——未 ack 的提醒会一直保留，每次会话启动都会出现。";
         let block = stdout
             .split_once(DUE_HEADER)
             .map(|(_, tail)| format!("{DUE_HEADER}{tail}"))
@@ -1404,10 +1405,10 @@ mod tests {
         assert_eq!(
             block,
             format!(
-                "{DUE_HEADER}\nstub-due:due --scope personal:u7\n\
+                "{DUE_HEADER}\nstub-due:due --scope personal:u7 --max-lines 30\n\
                  01b：桩提醒（裸 id 目录行）（due 2026-12-14T00:00:00Z）\n{DUE_HINT}\n"
             ),
-            "到期段定形：标题、目录文本、尾行提示依次四行"
+            "到期段定形：标题、目录文本、尾行提示依次四行，且 CLI 调用带 --max-lines 30"
         );
     }
 

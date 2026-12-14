@@ -207,7 +207,7 @@ pub trait StoreBackend: Send + Sync {
     /// list_due_triggers`] 的扫描面相对）：已触发未 ack 的行——
     /// `fired_at IS NOT NULL AND trigger_at IS NOT NULL`（ack 双置 NULL
     /// 天然出局）× 窗口内（`fired_at > now - window_secs`，调用方承担
-    /// 缺省语义——mcp `list_due`/CLI `--due-window-secs` 缺省 86400）。
+    /// 缺省语义——调用面缺省传 DUE_WINDOW_UNBOUNDED，即不限）。
     /// `ORDER BY fired_at ASC, id ASC`（最老先呈现——待办队列语义，
     /// 扫描侧「最老先触发」同构；ULID 作并列次序键），至多 `limit` 条
     /// （调用方恒传 [`DUE_CATALOG_LIMIT`]）。**无状态门**（fired 行由

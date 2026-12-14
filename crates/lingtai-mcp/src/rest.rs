@@ -709,7 +709,7 @@ impl MemoryBackend for RestBackend {
     }
 
     /// 到期目录中继：GET `/api/due?scope=&window_secs=`（serve
-    /// T7 路由——due 谓词/reader 门/升序在服务端单点；窗口缺省 86400 在
+    /// T7 路由——due 谓词/reader 门/升序在服务端单点；窗口缺省不限在
     /// 两端同值——本面恒传显式值，serve 端缺省仅为裸 REST 调用者保留）。
     /// 响应 `Vec<MemoryDto>` 与 `/api/memories` 同 schema（含
     /// trigger_at/fired_at 读键——`render_due_catalog` 消费 trigger_at）。

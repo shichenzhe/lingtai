@@ -39,6 +39,10 @@ pub const DUE_CATALOG_LIMIT: u32 = 200;
 /// 保障。
 pub const MAX_DUE_WINDOW_SECS: i64 = 100_000_000_000;
 
+/// 调用面「不限时间窗」的取值：经 [`MAX_DUE_WINDOW_SECS`] 饱和钳后等价
+/// 于全部已触发行——已触发未 ack 的提醒不因时间出局。
+pub const DUE_WINDOW_UNBOUNDED: u64 = u64::MAX;
+
 /// 版本链行：`(version_no, actor, reason, at, snapshot)`（reason 可空；
 /// snapshot = 旧态全文 JSON——M111/R7-G 版本 diff 面 additive 扩形，
 /// 历史四元组消费点编译期强制随动）。

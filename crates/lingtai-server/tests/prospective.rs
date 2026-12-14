@@ -793,7 +793,8 @@ async fn patch_trigger_at_resets_fired_at_and_preserves_when_absent() {
 }
 
 /// ⑧（T7，spec §六）：GET /api/due——到期目录路由（CLI `lingtai due` 经
-/// RestBackend 中继的数据源）。数据语义：窗口谓词（超窗出局）/ ack 出局
+/// RestBackend 中继的数据源）。数据语义：窗口谓词（缺省不限——未 ack
+/// 不出局；显式窗口超窗出局）/ ack 出局
 /// / scope 段过滤 / 无鉴权态自由路径全库 / `window_secs` 覆盖 / 空串
 /// scope 400（R-FU-2 严格式）/ 升序（fired_at ASC——最老先呈现）。
 /// 无鉴权态（state_with）锁数据面；scope reader 门沿 list_memories 同源
@@ -867,13 +868,13 @@ async fn rest_due_list_route_semantics() {
             .collect()
     };
 
-    // scope 过滤 + 24h 缺省窗口：恰 w1/w2（升序——最老先呈现）
+    // scope 过滤 + 缺省不限窗：25h 前触发的行也在列（未 ack 不出局），升序
     let (s, v) = req(&app, "GET", "/api/due?scope=personal%3Ahjx", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         ids(&v),
-        vec![w1.id.clone(), w2.id.clone()],
-        "窗口内本人库行升序：{v}"
+        vec![old.id.clone(), w1.id.clone(), w2.id.clone()],
+        "缺省不限窗的本人库行升序：{v}"
     );
     // DTO 读键在场（trigger_at 归一 + fired_at 落账——render 消费面）
     assert_eq!(
@@ -884,6 +885,21 @@ async fn rest_due_list_route_semantics() {
     assert!(
         v[0]["fired_at"].as_str().is_some(),
         "fired_at 读键在场：{v}"
+    );
+
+    // 显式 24h 窗口：25h 前触发的 old 出局
+    let (s, v) = req(
+        &app,
+        "GET",
+        "/api/due?scope=personal%3Ahjx&window_secs=86400",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        ids(&v),
+        vec![w1.id.clone(), w2.id.clone()],
+        "24h 窗口内升序：{v}"
     );
 
     // window_secs 覆盖（1h）：w1（2h 前触发）出局
@@ -897,13 +913,18 @@ async fn rest_due_list_route_semantics() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(ids(&v), vec![w2.id.clone()], "窗口收窄后超窗行出局：{v}");
 
-    // 无 scope（无鉴权态自由路径全库）：他人库行入列（ack/超窗仍出局）
+    // 无 scope（无鉴权态自由路径全库）：他人库行入列（ack 出局；不限窗）
     let (s, v) = req(&app, "GET", "/api/due", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         ids(&v),
-        vec![w1.id.clone(), w2.id.clone(), other.id.clone()],
-        "无 scope = 全库（升序）：{v}"
+        vec![
+            old.id.clone(),
+            w1.id.clone(),
+            w2.id.clone(),
+            other.id.clone()
+        ],
+        "无 scope = 全库（升序，不限窗）：{v}"
     );
 
     // 空串 scope → 400（R-FU-2 严格式——过滤参数只有省略一种免过滤形态）

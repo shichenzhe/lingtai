@@ -1295,15 +1295,15 @@ pub(super) async fn index_view(
 // ---- （spec §六）GET /api/due 到期目录（消费闭环的注入数据面）----
 
 /// GET /api/due 入参：`scope`（可选——尾星语法与 `/api/memories` 同
-/// 口径）；`window_secs`（可选，缺省 86400 = 24h——spec §六缺省窗口，
-/// CLI `--due-window-secs` 缺省同值）。
+/// 口径）；`window_secs`（可选，缺省不限——未 ack 不出局；传值则按秒
+/// 窗口，如 86400 = 24h。CLI `--due-window-secs` 缺省同义）。
 #[derive(Deserialize)]
 pub(super) struct DueQuery {
     scope: Option<String>,
     window_secs: Option<u64>,
 }
 
-/// GET /api/due（spec §六）：到期目录——已触发未 ack 行
+/// GET /api/due（spec §六）：到期目录——已触发未 ack 行（缺省不限时间窗）
 /// （[`StoreBackend::list_fired_triggers`]：`fired_at IS NOT NULL AND
 /// fired_at > now-window AND trigger_at IS NOT NULL`——ack 双置 NULL 天然
 /// 出局）的 `MemoryDto` 列表，fired_at 升序（最老先呈现）。消费面 =
@@ -1356,7 +1356,9 @@ pub(super) async fn due_list(
     if let Some(d) = require_scope_reader(&guard, &scope_bases) {
         return d.rest();
     }
-    let window = p.window_secs.unwrap_or(86_400);
+    let window = p
+        .window_secs
+        .unwrap_or(lingtai_store::backend::DUE_WINDOW_UNBOUNDED);
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let view = guard.scope_view();
     let lt = Arc::clone(&st.lt);
