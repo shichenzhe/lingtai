@@ -373,7 +373,7 @@ impl Default for GenCfg {
 /// episodic 窗口条数，0 = 关闭升级级含批准对账）；归并级接
 /// `merge_scan`（每轮同轮扫描的最近 active 记忆窗口条数，0 = 关闭
 /// 归并级）；接 `redact`（LLM 管道敏感信息双重过滤，输入侧
-/// +产出 body；纯规则级不接；false = 直通）。接 `profile`
+/// +产出 body；false = 直通）。接 `profile`
 /// （画像级开关，缺省开——逐 owner：各 owner 聚合
 /// `scope_of_owner(owner)` 库的 user/feedback 型 active 记忆归纳画像，
 /// 见 lingtai-dream profile 模块）。接

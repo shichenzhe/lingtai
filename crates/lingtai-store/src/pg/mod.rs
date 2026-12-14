@@ -190,7 +190,7 @@ const BOOT_ADVISORY_CLASS: i64 = 0x4C49_4E47;
 
 /// 首启引导锁：池外专用连接持 session 级 advisory lock，drop 关闭
 /// 连接即释放（不占业务池配额；不显式 UNLOCK）。消费方 =
-/// [`PgStore`] 的首连引导与 AGE 建图。
+/// [`PgStore`] 的首连引导。
 pub struct BootLock {
     /// 持锁连接：只为随句柄 drop 关闭（= 释放锁）而持有，不执行查询。
     _conn: sqlx::PgConnection,
@@ -851,9 +851,7 @@ pub(crate) fn strip_dsn_password(dsn: &str) -> String {
 
 /// 错误/日志用 DSN 脱敏：保留 scheme/user/host/port/dbname 定位信息，密码
 /// 置换 `***`（keyword 形自 `password=` 起截断——保证含空格的引号值也不
-/// 留残片）。
-/// pub 是重构期跨 crate 复用所需（lingtai-graph 侧 AGE 连接面同源脱敏）。
-/// 过渡面——core graph.rs AGE 连接面同源脱敏（批 12+ 收敛）。
+/// 留残片）。调用方只在 crate 内：本模块首连引导两处与 dual_tests 用例。
 #[doc(hidden)]
 pub fn redact_dsn(dsn: &str) -> String {
     if let Some((head, _, tail)) = url_credentials(dsn) {
@@ -891,16 +889,8 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 生产禁用——跨 crate cfg(test) 可见性所需的过渡面（批 12+ 收敛）。
+/// PG 测试串行锁（单测试库实例）：触达同一 PG 实例的测试（dual_tests
+/// 与经 test_support 夹具的跨 crate 用例）先取锁再 TRUNCATE，杜绝并行
+/// 互踩。生产禁用——消费者只在 cfg(test) 与 `test-util` 门控的模块里。
 #[doc(hidden)]
 pub static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// PG 测试串行锁（单测试库实例）：触达同一 PG 实例的全部测试
-/// （dual_tests / lingtai-graph 与 memory 门面用例）先取锁再 TRUNCATE，
-/// 杜绝并行互踩。可见性经 `test-util` feature 门控（本 crate cfg(test)
-/// 与跨 crate dev-dep 测试两形态可编译；release 构建恒关）。生产禁用。
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub fn tests_pg_guard() -> &'static tokio::sync::Mutex<()> {
-    &PG_GUARD
-}

@@ -5,7 +5,10 @@
 //! 一轮流程（逐 owner 同构，沿既有逐 owner 水位模式；
 //! 本 pass 输入是**记忆**不是 transcripts，owners 集 = memories
 //! 中 `personal:` 前缀持有者经 [`crate::common::owner_of_scope_str`]
-//! 逆映射，[`DEFAULT_OWNER`] 恒等锚；
+//! 逆映射，[`DEFAULT_OWNER`] 恒等锚——不并 `transcript_owners()`：只有
+//! 手工记忆/画像件而无 transcripts 的持有者同样要抽；签名不带
+//! `default_user`，锚取常量，scope `personal:<X>` ↔ owner `X` 恒等双射，
+//! 任意 default_user 配置下逐 scope 隔离不串水位；
 //! `ent:` 键族是本 pass 私有命名空间，无跨 pass 耦合、无旧键迁移）：
 //!
 //! 1. **扫描集** = 本人 scope、status=**active**、`created_at > 水位`的

@@ -191,10 +191,9 @@ fn v11_self_heal_recreates_dropped_edges_table() {
     assert_eq!(edges_touching(&s2, &x.id), 1);
 }
 
-/// 迁移自愈：`user_version=14` 已记账但实体两表被 DROP →
-/// 重开单事务补建（两表 + idx_entity_relations_dst 同批）；版本不
-/// 重拨；补建后 DAO 可写（空表重建，既有实体/关系不恢复——教义同
-/// memory_edges：表是结构，抽取产物可重扫重建）。
+/// 迁移自愈：`user_version=14` 已记账但实体两表被 DROP → 重开单事务补建
+/// （两表 + idx_entity_relations_dst 同批）、版本不重拨；补建后 DAO 可写——空表重建，
+/// 既有实体/关系不恢复（`ent:o:` 水位不丢，`entity` pass 只抽水位之后的新记忆）。
 #[test]
 fn v14_self_heal_recreates_dropped_entity_tables() {
     let f = tempfile::NamedTempFile::new().unwrap();

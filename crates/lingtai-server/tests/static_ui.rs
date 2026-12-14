@@ -22,6 +22,26 @@ async fn body_string(resp: axum::http::Response<Body>) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
+/// 递归收集 `root` 下全部文件（测试进程 CWD = crate 根，相对路径）。
+fn tree_files(root: &str) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![std::path::PathBuf::from(root)];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{dir:?} 不可读: {e}"))
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 #[tokio::test]
 async fn static_assets_routes_content_type_and_traversal_guard() {
     let dir = DataDir::new();
@@ -864,6 +884,25 @@ fn nav_menu_entries_and_role_trim_markers() {
     }
 }
 
+/// 记忆图谱页退役后的全树缺席断言：`static/` 与 `locales/` 下任何文件
+/// 都不得再出现页面路径、侧栏键与详情页键前缀（`graph:` 是裸子串，
+/// 实体图的 `ent.graph.*` 等键合法含它——只许在 common.js 上单查）。
+#[test]
+fn retired_memory_graph_absent_from_static_tree_and_locales() {
+    let mut files = tree_files("static");
+    files.extend(tree_files("locales"));
+    assert!(files.len() >= 40, "静态资产数异常：{}", files.len());
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?} 不可读: {e}"));
+        for needle in ["/app/graph", "nav.graph", "mem.graph.link", "\"gph."] {
+            assert!(
+                !text.contains(needle),
+                "{path:?} 残留已退役的记忆图谱标记 {needle:?}"
+            );
+        }
+    }
+}
+
 /// 导出页的静态移植面：壳页引自己的模块，模块消费导出数据面端点，文案键
 /// 双语在场。
 #[test]
@@ -885,7 +924,8 @@ fn export_page_wired() {
 }
 
 /// cytoscape 前端库的唯一消费方是实体页：壳页引 vendored 文件、模块在
-/// 关系非空时渲染图区。
+/// 关系非空时渲染图区；全树其余壳页与模块不得再引它（多引即多发一份
+/// 最大的静态资产）。
 #[test]
 fn entity_page_owns_vendored_cytoscape() {
     let html =
@@ -898,6 +938,33 @@ fn entity_page_owns_vendored_cytoscape() {
     assert!(
         js.contains("ent-graph"),
         "entities.js 应有图区容器 ent-graph"
+    );
+    // 唯一消费方：壳页引库、模块调库各只许实体页（vendor/ 自身除外）
+    let entity_page = [
+        std::path::Path::new("static/html/entities.html"),
+        std::path::Path::new("static/js/entities.js"),
+    ];
+    let mut others = Vec::new();
+    for path in tree_files("static") {
+        let (Some(ext), false) = (
+            path.extension().and_then(|e| e.to_str()),
+            path.components().any(|c| c.as_os_str() == "vendor"),
+        ) else {
+            continue;
+        };
+        let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?} 不可读: {e}"));
+        let uses = match ext {
+            "html" => src.contains("vendor/cytoscape.min.js"),
+            "js" => src.contains("window.cytoscape") || src.contains("cytoscape("),
+            _ => false,
+        };
+        if uses && !entity_page.contains(&path.as_path()) {
+            others.push(path.display().to_string());
+        }
+    }
+    assert!(
+        others.is_empty(),
+        "cytoscape 的消费方应只有实体页：{others:?}"
     );
 }
 

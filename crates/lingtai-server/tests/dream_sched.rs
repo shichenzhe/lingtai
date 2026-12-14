@@ -94,7 +94,7 @@ fn dream_config_defaults_and_parse() {
     let cfg: ServeConfig = toml::from_str("[dream]\nmerge_scan = 7\n").unwrap();
     assert_eq!(cfg.dream.merge_scan, 7);
 
-    // 画像级开关（M12-TB）：profile = false 关第六级
+    // 画像级开关（M12-TB）：profile = false 关画像级
     let cfg: ServeConfig = toml::from_str("[dream]\nprofile = false\n").unwrap();
     assert!(!cfg.dream.profile);
 

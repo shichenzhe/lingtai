@@ -483,7 +483,7 @@ pub trait StoreBackend: Send + Sync {
     ///   计入 counts——tombstone 十一键保持冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
-    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（历史遗留的
+    ///   / `lk:o:<u>`（存量）/ `ent:o:<u>` 精确）；非 per-owner 族（历史遗留的
     ///   feedback_cursor / decay_cursor 全局键、记忆 id 键族）与
     ///   owner 迁移前遗留键不清。
     async fn purge_user_data(

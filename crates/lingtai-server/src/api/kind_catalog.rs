@@ -305,6 +305,7 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "画像归纳",
         en: "Profile synthesis",
     },
+    // pass 已退役：目录项保留，旧事件靠它取标题
     EventKindInfo {
         kind: lingtai_dream::EVENT_DREAM_LINK,
         zh: "记忆关联",

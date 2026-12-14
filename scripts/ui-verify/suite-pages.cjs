@@ -46,9 +46,18 @@ module.exports = async (ctx) => {
     "GET /login 分流目标 = /app/login?notice=token",
     r0.headers.get("location") === "/app/login?notice=token",
   );
-  for (const p of ["/api/graph", "/api/graph?seed=01AAAAAAAAAAAAAAAAAAAAAAAA", "/graph", "/graph/entities", "/ui/export", "/ui/export/download", "/review", "/memories/01AAAA"]) {
+  for (const p of ["/graph", "/graph/entities", "/ui/export", "/ui/export/download", "/review", "/memories/01AAAA"]) {
     const r = await api(p);
     check(`退役路由 ${p} → 404`, r.status === 404, `status=${r.status}`);
+  }
+  // 记忆图谱数据面须是路由层 404（响应体为空）——处理器若还在，答的是带 JSON 的 404
+  for (const p of ["/api/graph", "/api/graph?seed=01AAAAAAAAAAAAAAAAAAAAAAAA"]) {
+    const r = await api(p);
+    check(
+      `退役路由 ${p} → 404 空体`,
+      r.status === 404 && r.text === "",
+      `status=${r.status} body=${JSON.stringify(r.text).slice(0, 80)}`,
+    );
   }
   {
     const r = await fetch(base + "/app/graph");
@@ -273,6 +282,7 @@ module.exports = async (ctx) => {
       ),
       hrefs.join(" "),
     );
+    check("普通用户：工作台组保留检索与实体入口", hrefs.includes("/app/search") && hrefs.includes("/app/entities"), hrefs.join(" "));
     check("普通用户：工作台组无记忆图谱入口", !hrefs.includes("/app/graph"), hrefs.join(" "));
     await page.goto(base + "/app/export");
     await page.waitForSelector("#export-form");

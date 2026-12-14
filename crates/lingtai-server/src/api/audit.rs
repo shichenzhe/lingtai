@@ -78,8 +78,11 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     lingtai_dream::EVENT_DREAM_MERGE,
     // pass 已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_dream::EVENT_DREAM_DECAY,
+    // 在役（退役标记只管其下一条；数组顺序原样进 /api/audit 响应的 kinds）
     lingtai_dream::EVENT_DREAM_PROFILE,
+    // pass 已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_dream::EVENT_DREAM_LINK,
+    // 在役
     lingtai_dream::EVENT_DREAM_ENTITY,
     // pass 已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_dream::EVENT_DREAM_FEEDBACK,

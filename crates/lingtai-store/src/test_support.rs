@@ -3,7 +3,7 @@
 //! 双后端等价用例的公共宿主与夹具（Harness/PgCase/setup 族/构造器）——
 //! crate 内 cfg(test)（dual_tests）与跨 crate dev-dep（memory
 //! tests/pg_facade 等）两形态共用；可见性经 `test-util` feature 门控
-//! （release 构建恒关），与 pg::truncate_for_test/tests_pg_guard 同门。
+//! （release 构建恒关），与 pg::truncate_for_test/PG_GUARD 同门。
 
 use crate::backend::StoreBackend;
 use crate::pg::{Bm25Backend, PG_GUARD, PgStore};

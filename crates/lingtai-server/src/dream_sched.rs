@@ -25,9 +25,9 @@
 //! `promote_scan = 0`）与 skip 态不出 info 日志。
 //!
 //! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 五级（encode/audit/
-//! upgrade/merge/profile）跳过；**循环照常启动、不设门**——规则级各
-//! 走各的降级，且模型接入设置的热加载以循环为消费者（设置页保存后
-//! 下一轮自动生效）。实体级与晋升级在 `enabled = false`（缺省）或 chat 缺席时
+//! upgrade/merge/profile）跳过；**循环照常启动、不设门**——模型接入设
+//! 置的热加载以循环为消费者（设置页保存后下一轮自动生效）。实体级与
+//! 晋升级在 `enabled = false`（缺省）或 chat 缺席时
 //! pass 内部自 skip（`skipped_reason = "disabled"` / `"no chat"`，
 //! 不出 info 日志），接线在 `if let Some(chat)` 门外，开关自持。
 //! 轮失败（ChatClient 整轮不可达）→ warn，encode 水位不动，下一
@@ -139,8 +139,8 @@ struct DreamLoop {
 /// tick 立即触发（interval 语义），之后每 `schedule_secs` 一轮
 /// （encode → audit → upgrade → merge → profile →
 /// entity → promote 同轮）。
-/// 无 `llm.chat` 时 LLM 五级单次 warn 后跳过、循环照常运行（规则级各
-/// 走各的降级；热加载需要循环在场）。
+/// 无 `llm.chat` 时 LLM 五级单次 warn 后跳过、循环照常运行（entity /
+/// promote 在 pass 内自跳过；热加载需要循环在场）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     let slot: DreamChatsSlot =
         std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(&cfg.llm)));
@@ -836,9 +836,9 @@ mod dispatch_lock_tests {
 
     /// R-B7-F1 互锁：serve 分派面序 == `lingtai_dream::PASS_ORDER`——
     /// dream_tick 表驱动循环七臂记录序逐位恒等（空库 + 无 chat 的
-    /// 安静轮：LLM 五级臂门内静默跳过、纯规则级零素材安静，七臂全
-    /// 入臂即记录完整）。回退硬编码序（无记录）/ 臂缺失（名缺席）
-    /// 即红；dream 侧改序本测试随 PASS_ORDER 动态跟随。
+    /// 安静轮：LLM 五级臂门内静默跳过、entity / promote 臂开关全关安静
+    /// 返回，七臂全入臂即记录完整）。回退硬编码序（无记录）/ 臂缺失
+    /// （名缺席）即红；dream 侧改序本测试随 PASS_ORDER 动态跟随。
     #[tokio::test]
     async fn dream_dispatch_sequence_locked_to_pass_order() {
         let dir = tempfile::tempdir().unwrap();

@@ -553,11 +553,14 @@ async fn eval_body_sow(
     // 只有管线臂等（dream.encode 累计扫描数到目标）；记忆臂没有可等的
     // 对象——给了预算就明说一句，不静默忽略
     if warmup_secs > 0 {
-        if let SowMode::Pipeline = sow {
-            let target = pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0);
-            warmup_encode_converge(backend, warmup_secs, target).await?
-        } else {
-            eprintln!("{}", warmup_memory_note(warmup_secs));
+        match sow {
+            SowMode::Pipeline => {
+                let target = pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0);
+                warmup_encode_converge(backend, warmup_secs, target).await?
+            }
+            SowMode::Memory => {
+                eprintln!("{}", warmup_memory_note(warmup_secs));
+            }
         }
     }
 

@@ -14,10 +14,10 @@ use super::{error_response, stats_view};
 
 // ---- dream runs 只读观测端点（spec 2026-11-28）----
 
-/// 每 run 聚合的事件预算（列表路由取回窗口 = limit × 本值）：一轮 ≤
-/// 九个 dream.* kind 各一（多 owner 轮 encode 逐 owner 分事件），16
-/// 覆盖常规轮；超预算的深 run 在窗口内截尾（按 run_id 聚合不分裂，
-/// 尾段 pass 缺席——低频形态，记 T5 报告）。
+/// 每 run 聚合的事件预算（列表路由取回窗口 = limit × 本值）：一轮里
+/// 每个 dream.* kind 至多每 owner 一条（encode / profile / entity 逐
+/// owner 分事件），16 覆盖常规轮；超预算的深 run 在窗口内截尾（按
+/// run_id 聚合不分裂，尾段 pass 缺席——低频形态，记 T5 报告）。
 const DREAM_RUN_EVENT_BUDGET: u32 = 16;
 
 /// 明细路由的单 run 取回上限（run 事件数为个位数量级，防御性上限）。
