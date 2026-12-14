@@ -1464,6 +1464,21 @@ async fn transcript_search_case_insensitive_across_backends() {
                 "[{name}] 查询 {q:?}"
             );
         }
+        // 阴性对照：不在段里的词不命中；别的 owner 看不到
+        assert!(
+            lt.transcript_search("GitLab", "o1", 5, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] 不在段里的词不命中"
+        );
+        assert!(
+            lt.transcript_search("K8s", "o2", 5, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] owner 隔离"
+        );
     }
     // pg_search 主路径（skip-if-missing；harness 持锁窗口内 unguarded 副本）
     let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
@@ -1501,6 +1516,13 @@ async fn transcript_search_case_insensitive_across_backends() {
             "pg_search 主路径 native BM25 查询 {q:?}"
         );
     }
+    assert!(
+        lt.transcript_search("GitLab", "o1", 5, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "pg_search 主路径：不在段里的词不命中"
+    );
 }
 
 /// 已知向量集（近/远/正交/零，dim=2）+ 查询向量 [0.95, 0.15]：
@@ -1752,6 +1774,9 @@ async fn pgsearch_bm25_or_hit_set_matches_sqlite_tantivy() {
 /// 命中。语料词项两侧 jieba 均独立成词（避开 pg_search 子词召回差），
 /// 查询取原样 / 小写 / 全大写三种形态：两后端命中集逐形态相等，且都
 /// 是预期行（集合级口径同 [`pgsearch_bm25_or_hit_set_matches_sqlite_tantivy`]）。
+/// 非 ASCII 一行（带音符、`ß`）同在：PG 索引侧对它们也小写化（容器实测
+/// `École` → `é` + `cole`），折叠算法逐字符对齐——改语料时新词也须两侧
+/// 独立成词。
 #[tokio::test]
 async fn pgsearch_bm25_case_insensitive_matches_sqlite_tantivy() {
     type Id2Scope = std::collections::HashMap<String, String>;
@@ -1760,6 +1785,7 @@ async fn pgsearch_bm25_case_insensitive_matches_sqlite_tantivy() {
             ("team:case-a", "在 macOS 上用 GitHub Actions 构建 K8s 镜像"),
             ("team:case-b", "GitHub 仓库里放着 PostgreSQL 的配置样例"),
             ("team:case-c", "前端样式主题风格指南"),
+            ("team:case-d", "Café 旁边是 École 和 Straße"),
         ] {
             lt.add(m16m(
                 body,
@@ -1812,6 +1838,11 @@ async fn pgsearch_bm25_case_insensitive_matches_sqlite_tantivy() {
         ("K8S", vec!["team:case-a"]),
         ("POSTGRESQL 配置", vec!["team:case-b"]),
         ("GitLab", vec![]),
+        ("CAFÉ", vec!["team:case-d"]),
+        ("école", vec!["team:case-d"]),
+        ("Straße", vec!["team:case-d"]),
+        // 阴性：`ß` 折叠后还是 `ß`，不等于 `ss`
+        ("STRASSE", vec![]),
     ] {
         let want: Vec<String> = want.into_iter().map(str::to_string).collect();
         let sqlite = hit_scopes(&lt_sqlite, &sqlite_by_id, q).await;

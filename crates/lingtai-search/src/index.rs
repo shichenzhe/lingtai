@@ -1163,8 +1163,10 @@ mod tests {
 
     /// 大小写折叠：索引侧分词与查询预分词两侧都折成小写，且与
     /// pg_search `pdb.jieba` 缺省的 LowerCaser 逐 token 一致（样本取自
-    /// 容器 `paradedb.tokenize` 实测）。两侧只折一侧即失配——只折查询
-    /// 侧 tantivy 零命中，只折索引侧 PG 零命中。偏移仍指原文（高亮用）。
+    /// 容器 `paradedb.tokenize` 实测）。只折索引侧时 PG 通道的查询数组
+    /// 仍带大写、零命中；只折查询预分词时 tantivy 不受影响（它的查询侧
+    /// 走 QueryParser 加字段分词器，不消费预分词），仍大小写敏感。
+    /// 偏移与位置仍按原文（高亮用）。
     #[test]
     fn jieba_tokens_fold_case_on_both_sides() {
         let dir = tempfile::tempdir().unwrap();
@@ -1179,6 +1181,7 @@ mod tests {
         ] {
             let mut stream = JiebaTokenizer::default().token_stream(q);
             let mut indexed = Vec::new();
+            let mut positions = Vec::new();
             while stream.advance() {
                 let t = stream.token();
                 assert_eq!(
@@ -1186,9 +1189,15 @@ mod tests {
                     q[t.offset_from..t.offset_to].to_lowercase(),
                     "索引侧：token 是原文区间的小写形：{q:?}"
                 );
+                positions.push(t.position);
                 indexed.push(t.text.to_string());
             }
             assert_eq!(indexed, want, "索引侧分词折叠：{q:?}");
+            assert_eq!(
+                positions,
+                (0..want.len()).collect::<Vec<_>>(),
+                "位置连续：被剔除的空白 token 不占位：{q:?}"
+            );
             assert_eq!(ix.tokenize_query(q), want, "查询预分词折叠：{q:?}");
         }
     }
