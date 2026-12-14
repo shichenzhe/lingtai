@@ -25,6 +25,8 @@
 
 5. **预告性 additive 键与一处语义变更**（2026-12-13，`occurred_at` 批）：additive 键——`MemoryDto.occurred_at`（恒在）、`memory_add` / REST save / PATCH / upsert-by-source 的 `occurred_at`、版本快照第 13 键、镜像导出的 `occurred_at:`。形状不变的语义变更——`since` / `until` 改按业务发生时间（`occurred_at`，缺值行回落 `created_at`）过滤，此前是 `created_at`；`memory_search` / `memory_add` 的描述随改（仅文本）。
 
+6. **`GET /api/graph` 与 `/app/graph` 页摘除、三处配置与一个密钥位删除**（2026-12-14，奥卡姆批 C）：记忆边图谱（dream link pass、`memory_edges` 读写链、Apache AGE / Neo4j 查询投影）一步退役，同样不设弃用期、MCP wire 零变更——第 3 条的原则（wire 面只以预告性破坏变更、绝不静默漂移）并没有「摘除一条路由」的条款，故在此记为受认可的偏离，与下方批 B 的 MCP 破例同类。实体图谱路由不动：`GET /api/graph/entities` 路径不改（改名是纯涟漪），行为不变。同批删除三处配置——键 `storage.postgres.graph_backend`、`[storage.graph]`（含 `neo4j` 子表）与 `[dream.link]`——存量配置残留即启动失败并指名该键；**两份样例配置都带着 `graph_backend = "relational"`**。`/api/system/config` 的 `auth.secrets` 去掉 `neo4j_password` 位（照旧只回已配置布尔）。替代路径：记忆与记忆的邻接不再是产品面——实体图谱由 `GET /api/graph/entities`、`/app/entities` 与 `graph_hits` 块承载。`memory_edges` 表留在 schema 里停写不删；整表移除记欠账。记档：`docs/specs/2026-12-14-occam-c-memory-graph-retire.md`。
+
 ## 凭价值存续的设计裁定（勿轻易推翻）
 
 1. **不设第三路检索**（真实语料 A/B，v4 devlog 冻结库：1342 记忆、8565 link
@@ -38,8 +40,7 @@
 
    两臂同伤、与权重无关——第三路 RRF 本身污染排序。据此，`[search]` 的
    `graph_weight` / `edge_weight_floor` 键、explain 的 `graph_rank` 键与
-   `rrf_add_road` 均不存在。边层保留为共享设施（`memory_edges` 表、dream
-   link pass、`GET /api/graph`、AGE/Neo4j 投影、实体图谱）。
+   `rrf_add_road` 均不存在。记忆边层已于 2026-12-14 退役（`memory_edges` 表停写不删）；实体图谱是唯一的图面。
    `graph_hits` 刻意在**排序之外**消费图。
 2. **`/api/stats` dream 段恒六键**（encode / audit / upgrade / merge / decay / quality——保留为稳定消费面；原 accept-m7 五键锁自此承接，2026-12-08 additive 扩入 `quality` 键）。奥卡姆批 A（2026-12）起 `decay` 与 `quality` 已退役：两键保留在段内、恒为 `null`（不再从 events 回放）。
 3. **基线语义**（原 accept-m1）：save 返回 ULID（stdout 末行）；REST save /

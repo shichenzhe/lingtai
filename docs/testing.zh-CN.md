@@ -104,7 +104,7 @@ QA 面复用同一批旗标与注入（§1.3）。
 ### 1.5 执行效率规则
 
 - `--data-dir <PATH>`——预热库跨臂复用。目录含 `eval-seed-map.json` 语料指纹，双守卫明确报错。**铁律：多臂每臂 `cp -r` 副本**——检索命中触发 `touch_accessed` 回写，共享路径会互相污染 recency 记录。
-- `--warmup-secs <N>`——memory 播种臂：图边集收敛等待，8 样本轮询 `/api/graph`，连续两间隔三读数持平即收敛；配 `[llm.chat]` 让 link pass 产边后才有意义。`--sow pipeline` 臂换 encode 目标制：轮询 `GET /api/dream/runs` 全量累计 `dream.encode` 的 `transcripts_scanned` 至播种段数——确定性目标而非间隔持平（stats 的逐轮读数在 LLM 轮在飞期间恒持平会伪收敛；§2.1 消融实测发现）。
+- `--warmup-secs <N>`——播种/复用完成后、首查询前，**管线播种**臂等 encode 目标：轮询 `GET /api/dream/runs` 全量累计 `dream.encode` 的 `transcripts_scanned` 至播种段数——确定性目标而非间隔持平（stats 的逐轮读数在 LLM 轮在飞期间恒持平会伪收敛；§2.1 消融实测发现）。记忆播种臂没有预热等待：它原有的图边集轮询已随记忆边图谱于 2026-12-14 退役，带了这个旗标只在 stderr 打一行提示。
 - 播种/异质化并发 8，**打分保持串行**——recency 回写时序是跨臂可比性前提。
 - LLM 臂提速另见 `[llm.chat] enable_thinking`。
 
@@ -653,7 +653,7 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 
 当初支撑归档的 cargo 覆盖：
 
-- dream 专测 10 文件（八个 pass；文件为各 pass 套件加 cross_check / redact）；
+- dream 专测 9 文件（七个 pass；文件为各 pass 套件加 cross_check / redact）；
 - MCP 测试 5 文件（wire 三件 direct/rest/smoke_stdio + 置信度判定集成 `judge` + 交接单工具双形态 wire 件 `handoffs`）；
 - `tests/{handoffs,project_team}.rs`；
 - cli real-serve e2e——auth_tests/doctor/embed/pull/local/list-active 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；仅在 `LINGTAI_TEST_PGSEARCH_DSN` 未设时 skip-warn 跳过——已设时（经 `test-all.sh` 恒如此）容器未起是响亮红。会话结束 hook 的待发队列另有 `session_flush_e2e.rs`（真二进制：登记即唤起脱离的后台投递、待发封顶、空队列不起投递进程、hook 脚本行为、真 hook 脚本 + 真 serve 的端到端、`--drain --config` 读到 `[llm.vision]` 时的图片描述接线（最小 HTTP 应答器当视觉端点与 serve）；同文件用例串行——新构建二进制的首次执行检查会拖慢进程创建）。
@@ -676,13 +676,13 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 ```
 
 - **两种交付形态，缺省都跑**：*源码树形态*——二进制从源码树读 `static/`；*发布形态替身*——同一二进制套 `sandbox-exec`，把源码树 `static/` 设为不可读，于是每个页面与资产只能来自构建期内嵌的副本。脚本先证明沙箱屏蔽生效（否则「发布形态」会静默退化成源码树形态）。替身依赖 macOS；其他平台只跑源码树形态。改过 `static/` 后要带 `--build`——替身验证的是内嵌副本，二进制过期会在字节比对上失败并给出提示。
-- **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、记忆图谱页（跳数成环、标签截断、按跳数强调、边悬停浮层、换种子、旧响应竞态、空态与 404 态）、导出页（附件、403 横幅、页内校验）、既有页面渲染回归、bootstrap 超管的个人设置页（无档案形态：停在原页、说明替代表单、令牌空表、英文——不设 4xx 白名单）、鉴权关闭形态（服务重启为不写 `auth_token`：侧栏摘掉「个人设置」入口，直开 `/app/profile` 停在原页显示说明——`/api/me/profile` 按契约仍答 401，仅在这一段放行；同事姓名表的消费页〔会话、交接单，列表与详情〕同样停在原页——`/api/me/peers` 按契约仍答 401，工作台不得经 `api()` 去取），工作台时间显示（绝对时间按浏览器时区：浏览器钉在 UTC+8、喂固定的接口载荷，读数不依赖本机时区——共享 `fmtAt` 对 8 种输入形态的输出，加用户清单 / 交接单 / 会话底账三处的渲染）。
+- **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、退役页 `/app/graph` 答 404、实体页图区（cytoscape，两节点一关系）、记忆详情页无图谱入口、导出页（附件、403 横幅、页内校验）、既有页面渲染回归、bootstrap 超管的个人设置页（无档案形态：停在原页、说明替代表单、令牌空表、英文——不设 4xx 白名单）、鉴权关闭形态（服务重启为不写 `auth_token`：侧栏摘掉「个人设置」入口，直开 `/app/profile` 停在原页显示说明——`/api/me/profile` 按契约仍答 401，仅在这一段放行；同事姓名表的消费页〔会话、交接单，列表与详情〕同样停在原页——`/api/me/peers` 按契约仍答 401，工作台不得经 `api()` 去取），工作台时间显示（绝对时间按浏览器时区：浏览器钉在 UTC+8、喂固定的接口载荷，读数不依赖本机时区——共享 `fmtAt` 对 8 种输入形态的输出，加用户清单 / 交接单 / 会话底账三处的渲染）。
 - **OAuth 套件**（`scripts/ui-verify/suite-oauth.cjs`）：授权流端到端——`/oauth/authorize` 的 303、同意页展示信息端点的拒绝面、带注入载荷的 client 名只以文本渲染、同意 → 回调 `code` → 换令牌、拒绝 → `access_denied`、普通用户无超管警示、失效或缺失参数（出错不出表单）、英文、无 JS 提示、bootstrap 两条配方（同样不设 4xx 白名单：有效凭据的 `/api/me/profile` 必须答 200）。
 - **管理控制台套件**（`scripts/ui-verify/suite-console.cjs`，`--suite console`）——对真 `serve` 验管理控制台：表单弹框走标准壳（宽 520 px——在用户表单与交接单新建弹框上断言——标题左上无图标、关闭按钮右上、底栏「关闭 / 保存」、行内校验一次标出**全部**未过字段），确认框另有一组断言（图标 + 标题、底栏「取消 + 具体动词」；其 416 px 宽度未断言；点过确定后重开按 Esc 不得误确认），各处范围标签友好显示（`personal:default` → 用户姓名、`team:x` → 团队名称），会话底账的所有者列与交接单的收发人显示姓名而非用户名（用户名进悬停提示；姓名只取调用者本来读得到的来源——本人档案、超管的在册用户清单、同队同事姓名表 `/api/me/peers`（非超管也看得到同队同事的姓名）与可见范围名——不新增暴露），会话底账的清单行一律可点：超管点他人的行能读到原文，读门三态（超管读他人行 200、本人读本人行 200、第三方读他人行 404），记忆详情页的溯源指针链接带范围所有者并能打开会话详情（本人范围与他人的个人范围各一条），记忆写入面（无置信度输入；落库置信度由系统判定），团队与项目（`team:` / `project:` 前缀定死、名称必填且唯一，重名行内报错 + 服务端 409 `field`、成员批量添加 / 移除、编辑信息时代码不可改、项目一对一归属与未归属入口、删除守卫点名阻塞项），团队页回归段（单一面板无残留骨架无重复 id、未归属视图只有一个可用的「新建项目」入口、项目表操作列在 1280 / 1024 宽下钉住可见〔长名称与长备注〕、900 / 600 / 390 宽无横向溢出、相对时间、可见性天花板报错按界面语言显示并点名阻塞项目〔客户端预检 + 服务端 409 兜底〕、勾选与搜索不丢焦点、网址记团队与页签且切换与刷新后保持、切团队清掉陈旧横幅、有记忆的项目直接拒绝不出确认框、首次使用空态、非超管空态、加载失败可重试、快速连点丢弃先发后到的成员响应），事件订阅（事件类型为 `/api/events/kinds` 上的可搜索多选），审计浏览（类型中文标题、分类 + 类型两级筛选、条件不中英混排），导出的范围勾选，模型接入设置页（`/app/settings`：槽位页签——五页签带来源标签、一次只显示当前页、当前页签记在网址里且直达 / 刷新 / 改锚点都落到对应页、切走再切回不丢未保存的输入；密钥脱敏、留空即沿用、对不可达端点的测试连接、清除覆盖回配置文件；重排槽的接口形态下拉——TEI 下不出模型名、Cohere 形态带模型名与密钥打通假端点、形态随保存入库并在刷新后回填、切回 TEI 后表单与请求都不带模型名），以及交接单新建弹框。
 - **证据欠账——置信度判定提示词**：写入面判定器（`[governance] judge_confidence`）目前只有接线测试覆盖（判定器在场 / 缺席 / 失败 → 缺省分与不自动批准）。**提示词与给分语义未经真模型验证**——依赖自动批准之前，须在目标模型上跑多采样矩阵并回填于此（CLAUDE.md 的行为门）。
 - **开跑前先做脚本语法门**（`scripts/ui-verify/syntax-check.cjs`）：`static/js` 与套件脚本逐个 `node --check`，有语法错误直接退出码 2 并点名文件与出错行，不进构建。带 `import` 的 `.js` 是复制成 `.mjs` 再查的——`node --check` 对这类文件不报错（恒回 0），直接查等于没查。
 - **何时跑**：动过 `static/` 下任何文件、`ui.rs` / `auth.rs` 的 `/app`、`/static`、`/login` 路由，或 OAuth 授权流之后。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
-- **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插图谱边）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
+- **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插实体图数据）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
 
 ## 5. 测试容器矩阵与环境陷阱
 
@@ -690,12 +690,10 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 
 colima dev profile 上：
 
-- **PG17 三合一实例** `lingtai-pg17-all` @127.0.0.1:15436（age 1.7.0-rc0 + pg_search 0.27.0 + vector 0.8.7；compose 定义 `environments/pg17-all/`）以 database 隔离承载三路 PG 测试矩阵：
+- **PG17 三合一实例** `lingtai-pg17-all` @127.0.0.1:15436（age 1.7.0-rc0 + pg_search 0.27.0 + vector 0.8.7；compose 定义 `environments/pg17-all/`）以 database 隔离承载两路 PG 测试矩阵：
   - `lingtai_test`——pg_search 主路径
   - `lingtai_tantivy`——逃生舱夹具
-  - `lingtai_age`——AGE 图
 - 实例级引导（`lingtai_ro` 仅 CONNECT 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做。
-- **Neo4j 容器** @17687（独立容器，承载三图实现等价矩阵；**2026-12-02 起不属常驻矩阵**——其 URI 不再内置缺省，未 export `LINGTAI_TEST_NEO4J_URI` 时 Neo4j 用例 skip-warn，仅真跑图矩阵时才起容器）。
 - **openLDAP 测试容器** `lingtai-openldap-test` @127.0.0.1:1389（镜像 `osixia/openldap:2.6.15`，明文、无卷——`down` 即完整重置；定义与起停步骤见 `environments/ldap/`）。**非常驻**：跑真库前起、跑完 down。
 - `LINGTAI_ACCEPT_PG_DSN`（验收，指向 15436）。
 - PATH 前置 `/opt/homebrew/opt/libpq/bin`；机器级步骤见项目记忆 lingtai-pg-test-env。
@@ -704,23 +702,21 @@ colima dev profile 上：
 
 - `LINGTAI_TEST_PG_DSN` → `/lingtai_tantivy`（tantivy 逃生舱路径）
 - `LINGTAI_TEST_PGSEARCH_DSN` → `/lingtai_test`（pg_search 主路径）
-- `LINGTAI_TEST_AGE_DSN` → `/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）
 - `LINGTAI_TEST_LDAP_URL` → `ldap://127.0.0.1:1389`（openLDAP 测试容器，见 §5.1）
-- `LINGTAI_TEST_NEO4J_URI` @17687——**2026-12-02 起不再内置缺省**：未设即 skip-warn 跳过 Neo4j 用例；要跑真图矩阵须显式 export（并起容器）。
 - `LINGTAI_TEST_RERANK_URL`——同样不内置：设了才跑 lingtai-llm 的 reranker 真端点 round-trip，可选 `LINGTAI_TEST_RERANK_FORMAT`（`tei`，缺省，或 `cohere`）、`LINGTAI_TEST_RERANK_API_KEY` 与 `LINGTAI_TEST_RERANK_MODEL`；未设该用例 skip-warn。
 
 ### 5.3 陷阱（改动与排查前先核对）
 
-- 静默降级只发生在环境变量未设时——即裸 `cargo test`：PG/AGE/LDAP 用例 skip-warn（只跑 sqlite，测试数不变），全绿 ≠ 双后端真跑了。经 `scripts/test-all.sh` 跑时三路 DSN 与 LDAP URL 恒被注入并 export，容器未起是**响亮红**——真红而非降级（PG/AGE 报「已设但连接失败」panic；LDAP 用例因连不上服务器而断言失败）。Neo4j 是例外：其 URI 缺省不注入，这类用例两种跑法下都是 skip-warn（见 §5.2）。跑前 `docker --context colima-dev ps` 确认容器活着。
-- **从日志识别降级**：`grep -c 'skip-warn:' target/test-all.log`——段 1、段 2 带 `--show-output` 跑，就是为了让通过用例的 skip-warn 行落进日志。经 `test-all.sh` 跑时，点名 `LINGTAI_TEST_PG_DSN` / `LINGTAI_TEST_PGSEARCH_DSN` / `LINGTAI_TEST_AGE_DSN` / `LINGTAI_TEST_LDAP_URL` 的 skip-warn 不应出现；剩下的应当只有设计内的门控（未注入 URI 的 Neo4j、未设的 rerank URL、缺 pg_dump/pg_restore 客户端等）。
+- 静默降级只发生在环境变量未设时——即裸 `cargo test`：PG/LDAP 用例 skip-warn（只跑 sqlite，测试数不变），全绿 ≠ 双后端真跑了。经 `scripts/test-all.sh` 跑时两路 DSN 与 LDAP URL 恒被注入并 export，容器未起是**响亮红**——真红而非降级（PG 报「已设但连接失败」panic；LDAP 用例因连不上服务器而断言失败）。跑前 `docker --context colima-dev ps` 确认容器活着。
+- **从日志识别降级**：`grep -c 'skip-warn:' target/test-all.log`——段 1、段 2 带 `--show-output` 跑，就是为了让通过用例的 skip-warn 行落进日志。经 `test-all.sh` 跑时，点名 `LINGTAI_TEST_PG_DSN` / `LINGTAI_TEST_PGSEARCH_DSN` / `LINGTAI_TEST_LDAP_URL` 的 skip-warn 不应出现；剩下的应当只有设计内的门控（未设的 rerank URL、缺 pg_dump/pg_restore 客户端等）。
 - openLDAP 容器**非常驻**，而门控只看环境变量：`test-all.sh` 恒 export `LINGTAI_TEST_LDAP_URL`，所以跑前 LDAP 容器必须先起，否则依赖容器的 LDAP 用例（`ldap_real` 四例中的三例——死端口那例不需要容器——加 `ldap_login_container_e2e`）响亮红。起：`docker --context colima-dev compose -f environments/ldap/docker-compose.yml up -d`（等 `healthy`）；跑完 `… down`（完整重置）。
 - 全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——**全量应排队执行，勿并行**。
-- **全量红但失败用例单跑绿 → 环境态假红，按序查两个根因**：① **并行线 schema 撞库**（最常见）——共享测试库被并行开发线的更新 schema 升级，报错形态为 connect 即拒 + 「库由更新版本的 LingTai 创建（schema_migrations 最大版本=N），当前程序仅支持 schema v<N」；对策 = **建专用副本库 + DSN env 覆盖跑**（AGE 副本须 `CREATE EXTENSION age` + `create_graph`），勿降级共享库——并行线在用。② 守卫锁滞留窗（40+ 分钟）——清 `lingtai%` 库 idle 后端（`pg_terminate_backend`）后等窗或重跑。
+- **全量红但失败用例单跑绿 → 环境态假红，按序查两个根因**：① **并行线 schema 撞库**（最常见）——共享测试库被并行开发线的更新 schema 升级，报错形态为 connect 即拒 + 「库由更新版本的 LingTai 创建（schema_migrations 最大版本=N），当前程序仅支持 schema v<N」；对策 = **建专用副本库 + DSN env 覆盖跑**，勿降级共享库——并行线在用。② 守卫锁滞留窗（40+ 分钟）——清 `lingtai%` 库 idle 后端（`pg_terminate_backend`）后等窗或重跑。
 - 本机 8420 已有 serve 在跑时，doctor / auth 类 serve e2e 用例假红（401 形态）——跑全量前先停本机 serve。
 - 中断重跑前先清 `lingtai%` 库的 idle 客户端后端（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。
 - PG 测试夹具的字段序是有意为之：`Harness` / `PgCase` 必须 store 在前、guard 在后（`crates/lingtai-store/src/test_support.rs`）。struct 字段按声明序 drop，池（守卫会话的持有者）先于 `PG_GUARD` 释放，半开连接的滞后窗口被推出互斥区外；解构出来的局部变量则逆序 drop——原先的 tuple 返回形态因此换成了 `PgCase` struct。勿改回 tuple 解构。
 - eval `wire_e2e` 的临时 serve 端口按设计有竞态（`serve_infra.rs` 的 `free_port`：bind `:0` 取号、释放、再绑）——宿主高负载会放大窗口，那里红了而单跑绿即瞬态，非代码红。
-- 首连引导锁的三条真库用例（lingtai-store `dual_tests/pg_connect.rs`、lingtai-graph 的 AGE 并发建图）各建**独立临时库**（`lingtai_test_boot_*` / `lingtai_test_ageboot_*`，带进程号，跑完 `DROP DATABASE … WITH (FORCE)`），不碰共享测试库；并发用例清一色走不持守卫锁的连接形态（守卫键是固定常量，取锁会与同库并行用例互斥）。引导锁等锁窗口在用例里显式传参，不要用 `LINGTAI_TEST_BOOT_LOCK_WAIT_MS` 全局改——它会连带缩小并行用例的窗口。
+- 首连引导锁的两条真库用例（lingtai-store `dual_tests/pg_connect.rs`）不写共享测试库：并发首连那一条每轮建**独立临时库**（`lingtai_test_boot_<轮次>_<进程号>`，跑完 `DROP DATABASE … WITH (FORCE)`），等锁超时那一条只在指向 DSN 库的普通连接上持有咨询锁；并发用例清一色走不持守卫锁的连接形态（守卫键是固定常量，取锁会与同库并行用例互斥）。引导锁等锁窗口在用例里显式传参，不要用 `LINGTAI_TEST_BOOT_LOCK_WAIT_MS` 全局改——它会连带缩小并行用例的窗口。
 - 集群双进程 e2e（`bin_e2e.rs` 的 `cluster_roles_two_process_e2e`）同样不碰共享测试库：自建自清固定库名 `lingtai_test_m49e` 的独立库（两头都 `DROP … WITH (FORCE)`，上轮失败残留下次运行开头清场）。
 - PG 单写者守卫锁按 **database** 互斥（advisory lock 的键空间是库级的——PG17 实测：同实例的另一个库仍能取得同一 key），所以与 test-all 相斥的是连到**同一批测试库**的 lingtai serve / 评测。即便如此，全量跑期间也不要在同一 15436 实例上并行跑 PG 多臂评测——实证相撞，确切机理未定位（评测走 sqlite 副本不冲突）。
 - plain `cargo test --workspace` 不执行 example 单测（只编译）——全量标准必须 `--all-targets`。

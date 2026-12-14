@@ -14,7 +14,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 ## Conventions
 
 - **`config.example.toml` is the single example source** (local single-machine form); for the team PG deployment template see `config.server.example.toml`.
-- **`config.example.toml` is a real reference config**: every effective key appears with its default value — copying the file as `config.toml` yields the default behavior unchanged; capability keys whose default is *absent* (the `[llm.*]` / `[auth.ldap]` / `[auth.oauth]` / graph-authority keys) stay as commented examples — uncommenting enables them. The documented key set and the defaults-equal-code invariants are locked by the `example_config_effective_keys_frozen` test in `crates/lingtai-server/src/config/tests.rs` (the test name is historical — the freeze itself has since been lifted).
+- **`config.example.toml` is a real reference config**: every effective key appears with its default value — copying the file as `config.toml` yields the default behavior unchanged; capability keys whose default is *absent* (the `[llm.*]` / `[auth.ldap]` / `[auth.oauth]`) stay as commented examples — uncommenting enables them. The documented key set and the defaults-equal-code invariants are locked by the `example_config_effective_keys_frozen` test in `crates/lingtai-server/src/config/tests.rs` (the test name is historical — the freeze itself has since been lifted).
 - Deriving a working config: copy the example, rewrite the values you want changed (e.g. bind / data_dir), and uncomment what you need, e.g.
 
   ```bash
@@ -31,10 +31,10 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `[server]` | listen address, bootstrap token, cluster role, cookie Secure flag, per-user and anonymous rate limits, trusted reverse proxies | zero-config single node |
 | `[auth]` → `[auth.ldap]` / `[auth.oauth]` | identity sources: LDAP login, OAuth authorization server | both sub-sections absent = both off |
 | `[security]` | master key for secrets stored in the database (the model access settings) | unset = key file auto-created under the data directory at startup |
-| `[storage]` / `[storage.postgres]` / `[storage.graph]` | storage backend, BM25 channel, graph engine, guard probe | sqlite + local `./data` |
+| `[storage]` / `[storage.postgres]` | storage backend, BM25 channel, guard probe | sqlite + local `./data` |
 | `[backup]` | rolling snapshots | on (300s interval, keep 24) |
 | `[llm.chat]` / `[llm.chat_small]` / `[llm.embedding]` / `[llm.reranker]` / `[llm.vision]` | LLM capabilities | each section absent = that capability off |
-| `[dream]` / `[dream.link]` / `[dream.entity_graph]` | offline consolidation passes | passes on by default; entity graph **off** |
+| `[dream]` / `[dream.entity_graph]` | offline consolidation passes | passes on by default; entity graph **off** |
 | `[governance]` | write-approval scope gate | empty list = pass-through |
 | `[gen]` | L0 summary endpoint | on |
 | `[ingest]` / `[ingest.roots]` | incremental session/document ingestion | empty agents = no scheduler |
@@ -164,7 +164,7 @@ token_ttl_secs = 3600                   # optional (this is the default)
 |---|---|---|
 | `security.secrets_key` | unset = `<data_dir>/secrets.key` | Master key that encrypts secrets stored **in the database** — today the model access settings saved from the Web UI (`/app/settings`, see [docs/api.md](api.md) §1.8). Value: 64 hex chars, or base64 of exactly 32 bytes. Unset = a key file is auto-created under the data directory (0600) at startup. **Back the key file up together with the database** — without the same key the stored settings cannot be decrypted (the service falls back to the config file and flags the document unreadable until it is re-saved). On multi-node deployments set the same explicit key on every node: the key file is per host, the database is shared. An invalid value (not 64 hex chars / 32-byte base64) does not block startup: it logs one error, the stored settings stay unreadable (the file's `[llm.*]` stays in effect) and the settings face turns read-only (saves answer 503) until the key is fixed and the service restarted — the same when the key file cannot be created or read |
 
-## 3. Storage ([storage] / [storage.postgres] / [storage.graph])
+## 3. Storage ([storage] / [storage.postgres])
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -173,10 +173,7 @@ token_ttl_secs = 3600                   # optional (this is the default)
 | `storage.postgres.dsn` | none | PG connection DSN — **required** when `backend = "postgres"`; missing or unreachable fails startup, **no fallback** to sqlite |
 | `storage.postgres.max_pool` | 8 | Connection pool cap (clamped ≥2; the single-writer guard connection permanently occupies one slot — business availability = max_pool − 1) |
 | `storage.postgres.bm25_backend` | `pg_search` | BM25 channel: `pg_search` (built into PG, requires ≥ 0.25 + `shared_preload_libraries` preload) / `tantivy` (escape hatch for environments that cannot install pg_search — local tantivy index, no extension probing); unknown values fail startup |
-| `storage.postgres.graph_backend` | `relational` | Graph query-surface engine (**fallback key** — the authoritative key is `[storage.graph] graph_backend`): `relational` (recursive CTE) / `age` (PG-only, requires `CREATE EXTENSION age`; absent extension fails startup, no silent fallback) / `neo4j` (parameters in `[storage.graph.neo4j]`); unknown values fail startup. SQLite deployments select the graph backend via the `[storage.graph]` key — this key is not consumed |
 | `storage.postgres.guard_probe_secs` | 30 | Guard-connection split-brain probe interval in seconds; lost connection / lost lock / timeout → fail-closed exit (better to stop than double-write); **0 = off** (the split-brain risk is then the deployment's to manage). The `api` role holds no guard connection, so this key has no effect there. See [docs/deployment.md](deployment.md) |
-| `storage.graph.graph_backend` | none (falls back to the postgres key) | **Authoritative key** (when both keys are set this one wins): `relational` / `age` / `neo4j`. The graph face is orthogonal to the storage backend (sqlite/PG + Neo4j is legal; sqlite + age is rejected at startup — age requires the same PG database and transaction) |
-| `storage.graph.neo4j.uri/user/password` | none | All three keys are required when `graph_backend = "neo4j"` (any missing one fails startup with the key named). uri form `neo4j://host:port` (bolt port defaults 7687; credentials in the uri userinfo are not parsed — auth goes through the user/password keys) |
 
 ## 4. Backup ([backup])
 
@@ -204,7 +201,7 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 
 **Runtime override from the Web UI** — the five slots can also be filled in on the `/app/settings` page instead of the config file: the values are stored in the database (encrypted with the `[security] secrets_key` master key, §2.3) and **override the file section per slot as a whole**; the file stays the baseline, and clearing a slot's override returns to it. Saves **take effect immediately** on the serving process and reach every other process (the other api replicas, the worker) within about 30 seconds — each process re-reads the stored document on a 30 s tick and rebuilds its clients only when it changed; no restart; the embedding `dims` is locked to the store's vector dimension. Saves are validated before anything is written: every slot needs an http(s) `base_url`, the chat-shaped slots and embedding need a non-empty `model`, and a supplied embedding `dims` must equal the store's dimension — one failing slot rejects the whole save (400 naming the field). Each slot has a "test connection" probe that sends one minimal real request without saving. The page is one tab per slot (the active tab lives in the URL as `#<slot>`, so links go straight to it); the reranker slot picks its request shape (TEI / Cohere) on the page and asks for no model in the TEI shape. A key left blank on save is inherited — from the previous stored override, else the config file — so editing only the endpoint of a slot that already has a key in the config file never drops the key.
 
-**chat_small routing** (see [docs/architecture.md](architecture.md) §7): the **small** model serves audit / cross_check (the on-write hook inside encode) / entity / link / merge / promote; the **main** model serves encode summarization / upgrade / profile. The `dream scheduler started` log line carries an additive `chat_small` field showing which form is active.
+**chat_small routing** (see [docs/architecture.md](architecture.md) §7): the **small** model serves audit / cross_check (the on-write hook inside encode) / entity / merge / promote; the **main** model serves encode summarization / upgrade / profile. The `dream scheduler started` log line carries an additive `chat_small` field showing which form is active.
 
 **vision detail**:
 
@@ -214,7 +211,7 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 - Thinking models need `enable_thinking = false` — otherwise the reply text stays in `reasoning_content` and the call counts as failed (fail-open keeps the original line).
 - Cache: keyed by the **original** image's sha256 under `<data_dir>/imgcache/` — the client-side face is in §15.
 
-## 6. dream offline consolidation ([dream] / [dream.link] / [dream.entity_graph])
+## 6. dream offline consolidation ([dream] / [dream.entity_graph])
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -236,10 +233,6 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `dream.promote_dedup_sim` | 0.6 | Pre-write dedup similarity floor against the target store (shared by L1/L2 — top-1 similarity ≥ this skips the write) |
 | `dream.entity_graph.enabled` | **false** | Entity-graph master switch (cost gate — extraction is one LLM call per memory and there is no ACL-style eligibility gate to lean on). false = skip entirely without consuming the watermark (re-enabling resumes scanning from the watermark); enabled but no `[llm.chat]` = the pass self-skips with a single warn. The switch also gates the search-side `graph_hits` context block (§13): while off the key never appears; when on, it still anchors on an exact `personal:` scope only (prefix-star or no scope → empty) |
 | `dream.entity_graph.hops` | 1 | Entity adjacency traversal hop cap (query-surface parameter; clamped to 1..=2 to prevent deep-chain explosion) |
-| `dream.link.top_n` | 8 | Link-tier knn candidate neighbor count; 0 = that tier off |
-| `dream.link.sim_floor` | 0.35 | Link-tier candidate cosine floor (pure rule threshold — candidates are cheap and deterministic) |
-
-Link-tier degradation: no `[llm.chat]` → candidates degrade to rule edges (weight 0.5, reason `rule:knn`); no `[llm.embedding]` → the whole tier skips with a single warn, zero writes, zero errors.
 
 ## 7. Write gate ([governance])
 
@@ -410,7 +403,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 
 | Unconfigured | Behavior |
 |---|---|
-| `[llm.chat]` | the LLM-level dream stages skip every tick (one startup warn) while the scheduler loop keeps running — link needs an embedder (rule edges without chat); retrieval unaffected |
+| `[llm.chat]` | the LLM-level dream stages skip every tick (one startup warn) while the scheduler loop keeps running; retrieval unaffected |
 | `[llm.chat_small]` | discriminative passes ride the main `[llm.chat]` client (same Arc instance) |
 | `[llm.embedding]` | retrieval degrades to pure BM25 (no vector road) |
 | `[llm.reranker]` | no re-ranking stage |
@@ -442,6 +435,14 @@ Retired with the retrieval feedback line on 2026-12-13 — **a config that still
 - `governance.auto_invalidate` — its only consumer was the feedback-quarantine pass, retired with it; the error names `auto_invalidate`.
 
 Locked by `retired_feedback_keys_are_rejected` in `crates/lingtai-server/src/config/tests.rs`.
+
+Retired with the memory-edge graph on 2026-12-14 (Occam batch C) — **a config that still carries one of them fails at startup**: the TOML parse is rejected with ``unknown field `<key>` `` naming the key. Delete these lines before upgrading:
+
+- `storage.postgres.graph_backend` — retired with the graph-engine axis; the error names `graph_backend`. **Both sample configs carried `graph_backend = "relational"`**, so a deployment set up from either sample hits this on upgrade.
+- `[storage.graph]` — the whole section (including its `neo4j` sub-table); the error names `graph`.
+- `[dream.link]` — the whole section (`top_n` / `sim_floor`), retired with the dream link pass; the error names `link`.
+
+Locked by `retired_memory_graph_keys_are_rejected` in `crates/lingtai-server/src/config/tests.rs`.
 
 **Unknown keys**: every config struct on the server and the client rejects unrecognized keys (`deny_unknown_fields`) — a misspelled or obsolete key in any section fails the TOML parse and the error names the key; no section or sub-table accepts a key silently while the default stays in effect (sub-tables such as `[llm.chat]` reject unknown keys too). The LLM settings face (Web UI and `PUT /api/system/settings/llm`) likewise accepts only the defined fields of each slot.
 

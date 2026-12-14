@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 80 route 项 / 100 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
+| REST | `http://<host>:8420/api/...` | 79 route 项 / 99 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、实体图谱与 entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 12 个工具 + skills 供给面 | 工具 wire 冻结：agent 面检索/读取/写入/提案/到期提醒确认/交接单列读接手；另有 SEP-2640 skills/resources 供给面 |
-| Web UI | `http://<host>:8420/` | `/app` 工作台（22 页）+ `/login` | `/app` 静态工作台（原生 JS 模块走 REST，无构建链）：search / memories / entities / graph / transcripts / review 批量+veto / handoffs / stats / profile 自助 / OAuth 授权同意 + 超管组（acl / users / teams / webhooks / audit / system / export / settings） |
+| Web UI | `http://<host>:8420/` | `/app` 工作台（21 页）+ `/login` | `/app` 静态工作台（原生 JS 模块走 REST，无构建链）：search / memories / entities / transcripts / review 批量+veto / handoffs / stats / profile 自助 / OAuth 授权同意 + 超管组（acl / users / teams / webhooks / audit / system / export / settings） |
 | CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session`/`handoff` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
 
-## 1. REST（80 route 项 / 100 个 method handler）
+## 1. REST（79 route 项 / 99 个 method handler）
 
-计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 68 项 / 83 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助三路由（tokens / peers / profile）、账号状态两路由 `/api/users/{username}/disable` 与 `/enable`、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/export` 导出下载；团队 / 项目实体写路由；`/api/events/kinds`）+ `llm_settings.rs` 2 / 4 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：上一版数字（66 / 81）漏计了 `api/mod.rs` 里 `/api/users/{username}/disable` 与 `/enable` 两条账号状态路由——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
+计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 67 项 / 82 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助三路由（tokens / peers / profile）、账号状态两路由 `/api/users/{username}/disable` 与 `/enable`、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/export` 导出下载；团队 / 项目实体写路由；`/api/events/kinds`）+ `llm_settings.rs` 2 / 4 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：上一版数字（66 / 81）漏计了 `api/mod.rs` 里 `/api/users/{username}/disable` 与 `/enable` 两条账号状态路由——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
 
 整个 `/api` 面通用的约定：
 
@@ -273,11 +273,10 @@
 - 详情响应携带 additive `declined` 键；每个成功的动作答 200 + 全量 DTO（幂等的重复 cancel 是 204 例外）；redirect 改写 `to_user` 并清空 `to_machine` / `to_agent`；每次状态变更落一条 `handoff.*` 审计事件——`created` / `accepted` / `done` / `cancelled` / `redirected` / `declined`（payload 只含标识，不含快照内容）；状态机、自包含 bundle 设计与 transcripts 窄放行见 §2。
 - **Agent 消费面**：session-start hook 注入 `lingtai handoff inbox`（发给我的活跃单，至多 5 张，其余以指路行带过），并声明单据内容是其他用户写下的数据；MCP 面为 `handoff_list`（同一瘦身列表）→ `handoff_get`（单据全文）→ `handoff_accept`（仅受赠人，幂等）。接手留给用户的明确决定，办结（`done`）仍是人的动作——见 §3。
 
-### 1.7 graph、实体图谱、实体管理与观测
+### 1.7 实体图谱、实体管理与观测
 
 | 路由 | 方法 | 权限 | 概要 |
 |---|---|---|---|
-| `/api/graph` | GET | reader（+ 行级 fail-closed） | 记忆图谱邻域查询 |
 | `/api/graph/entities` | GET | reader（+ 行级 fail-closed） | 实体图谱邻域查询 |
 | `/api/entities` | GET | reader+ | 实体管理清单：逐 scope 行含别名聚合 + 无向度数 + `q` 子串过滤 |
 | `/api/entities/{id}` | GET | reader+ | 实体详情：溯源别名 + 有向关系 + 源记忆摘要 |
@@ -288,7 +287,7 @@
 | `/api/l0` | GET | 已认证 | L0 会话摘要（`[gen] l0=false` → 404） |
 | `/metrics` | GET | 已认证（401 形态，无 UI 302） | Prometheus 文本暴露：`text/plain; version=0.0.4`；门 = `[server] metrics_enabled`（缺省 true；路由恒挂载——关闭时由 handler 自身答 404） |
 
-- `GET /api/graph?seed=&hops=1|2&scope=`——记忆图谱邻域：ACL 同索引视图**再加**行级 fail-closed 谓词（两道门）；seed 悬空 → 404（存在性检查走普通 `get`，命中会刷新 seed 的 `last_accessed_at`）；hops 越界或非数字 → 400。TTL 隐身：边所连端点记忆的 `expires_at` 已过期（含 ≤ now 边界）即从图查询隐身——任一端过期该边不返回、过期端点不成节点，全部邻边过期时答 200 空态而非 404（seed 存在性走 get 直取，TTL = 检索不可见而非不存在）；`expires_at` 解析失败 fail-open 不过滤；底账行保留不删。REST-only、additive。
+- `GET /api/graph`（记忆图谱邻域）已于 2026-12-14 退役（奥卡姆批 C），带凭证请求答路由层 404（空响应体）——由 `tests/retired_memory_graph.rs` 锁定；`GET /api/graph/entities` 路径不变、行为不变。
 - `GET /api/graph/entities?seed=<名>&hops=1|2&scope=`——实体图谱邻域：seed 是实体名，归一化后先精确匹配 canonical 名、再查别名表，两处都未命中 → 404。TTL 隐身：边的源记忆 `expires_at` 已过期（含 ≤ now 边界）即从图查询隐身——源记忆过期的三元组不返回，全部邻边均隐身时 seed 以 degree=0 单节点形态 200 返回（与「无关系的 hit」同形态）；`expires_at` 解析失败 fail-open 不过滤；底账行保留不删。
   - 节点携带**子图内**无向 `degree`；边保持有向三元组并携带溯源 `source_memory_id`（底账语义，不按状态过滤）；
   - 命中但无关系时返回 200 单节点、degree=0；hops 越界 → 400；
@@ -326,7 +325,7 @@
 | `/api/scope-meta` | GET | 仅超管 | 档位行升序——`{scope, visibility, name, note}` |
 | `/api/scope-meta/{scope}` | PUT/DELETE | 仅超管 | 档位 UPSERT（天花板校验）——body `{visibility, name?, note?}` → `{scope, visibility, name, note}` / 回退 internal |
 | `/api/audit` | GET | 仅超管 | 审计事件浏览——全量 payload 行 `{events, total, kinds}`；过滤 kind×N（逗号分段，闭集白名单，未知 / 空段 / 超 64 段 400）/ actor / since-until（RFC3339） |
-| `/api/system/config` | GET | 仅超管 | 配置白名单包络，六组 `capability` / `auth` / `runtime` / `governance` / `backup` / `ingest`；六类敏感值（api_key / service_password / postgres DSN / neo4j password / oauth signing_key / auth_token）零输出，只回已配置布尔；模型能力位 `llm_*` 与密钥位 `llm_*_api_key` 读**运行态**（随设置面的保存即时变化），其余为启动快照 |
+| `/api/system/config` | GET | 仅超管 | 配置白名单包络，六组 `capability` / `auth` / `runtime` / `governance` / `backup` / `ingest`；五类敏感值（api_key / service_password / postgres DSN / oauth signing_key / auth_token）零输出，只回已配置布尔；模型能力位 `llm_*` 与密钥位 `llm_*_api_key` 读**运行态**（随设置面的保存即时变化），其余为启动快照 |
 | `/api/system/settings/llm` | GET/PUT/DELETE | 仅超管 | 模型接入设置（存库，AES-256-GCM 加密落库；按槽覆盖配置文件 `[llm.*]` 基线——chat / chat_small / embedding / reranker / vision）。`GET` → `{saved, running, vector_dims, secrets_ready, key_source, key_path, unreadable}`，密钥一律脱敏为 `api_key_set` + 尾 4 位 `api_key_hint`（仅密钥 ≥8 字符时出现）；`PUT` body 按槽三态（键不在 = 不动、`null` = 清除覆盖、对象 = 整槽替换——`api_key` 留空沿用〔上一份库内覆盖，没有则取配置文件基线〕、`""` 清空；重排槽的 `format` / `model` 键不在同样沿用，不带这两个键不会把它们重置成缺省值），200 `{saved, slots, cleared}`，任一槽校验失败 → 400 带 `field` 且整次不写；`DELETE` 清空整份覆盖（幂等，200 `{}`）；主密钥不可用时 `PUT` / `DELETE` 答 503 `{error, code:"unavailable"}`；审计 `settings.updated`（payload 只含槽位名——密钥与地址都不进事件） |
 | `/api/system/settings/llm/test` | POST | 仅超管 | 用表单里未保存的值探测一个槽——body `{slot, config}`（不带的 `api_key` / `format` / `model` 沿用已存配置：库内覆盖，没有则取配置文件基线——探测与保存后的真实请求同一形状）；恒 200 `{ok, latency_ms, detail[, dims]}`（端点故障 / 鉴权失败 / 维度不符都是「结果」不是错误；探测超时 15s）；请求形态不合法——未知槽位、配置非法——答 400 带 `field`；不落库 |
 | `/api/system/backup` | GET | 仅超管 | 备份快照清单 `{snapshots: [{name, size_bytes, modified(RFC3339 Z)}], keep, latest_success}`；文件名含 UTC 时间戳，字典序倒序即新→旧；`.tmp` 中间产物不进；目录缺席/读失败 = 空清单 + null（观测面降级不 500） |
@@ -619,13 +618,13 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 全局交互面：命令面板 Cmd/Ctrl+K（路由模糊匹配 + 直达记忆的 `/api/search?q=&limit=5`，300ms 防抖；↑ / ↓ / Enter / Esc）；页头主题与语言按钮后的三态主题切换（跟随系统 / 浅 / 深，记在 localStorage）；侧栏审核角标 = pending + 冲突未决合计（30s 轮询、仅页面可见时轮询、失败静默——开限流时每个可见标签页每分钟 2 次 `/api/stats`）。记忆库、检索、底账三页「URL 即状态」：筛选、关键词、页码进 query string（replaceState——刷新与分享保留视图，页内变更不增历史条目）。记忆库页另带「新建记忆」表单（`POST /api/memories`）。
 
-页面（22 页）：
+页面（21 页）：
 
-- **工作台组**——search、memories、记忆详情（编辑 / 状态 / 版本 / 词级 diff / 回滚）、entities（实体清单 + 邻域，含手工补链/拆链表单——恒渲染；服务端补链门为 writer、拆链门为 admin）、graph（记忆图谱：种子居中、跳数成环、边粗细深浅映射 weight、点击节点换种子；入口在记忆详情页，或直接输入记忆 id）、transcripts（所有者列显示姓名；行一律可点——超管能读他人的原文）、会话详情（分段对话视图；按行编号或记忆详情页的 `lt:t:` 溯源指针进入，指针径自带 owner）、review（待审段 checkbox 批量批准/归档走 `status-batch`，冲突段批准签 `veto:review`，键盘流）、handoffs、交接单详情（收发人显示姓名）、stats（自动失效质量段、dream runs）、profile（本人令牌元数据 + 档案自助，走 `/api/me/*`）。
+- **工作台组**——search、memories、记忆详情（编辑 / 状态 / 版本 / 词级 diff / 回滚）、entities（实体清单 + 邻域，含手工补链/拆链表单——恒渲染；服务端补链门为 writer、拆链门为 admin）、transcripts（所有者列显示姓名；行一律可点——超管能读他人的原文）、会话详情（分段对话视图；按行编号或记忆详情页的 `lt:t:` 溯源指针进入，指针径自带 owner）、review（待审段 checkbox 批量批准/归档走 `status-batch`，冲突段批准签 `veto:review`，键盘流）、handoffs、交接单详情（收发人显示姓名）、stats（自动失效质量段、dream runs）、profile（本人令牌元数据 + 档案自助，走 `/api/me/*`）。
 - **流程页**——OAuth 授权同意（`/app/oauth/consent`，已登录时由 `GET /oauth/authorize` 303 进入：展示 client 名、请求访问的 resource、授权范围与超管警示，同意/拒绝经表单回传；client 名来自开放注册面，只以纯文本渲染；页面依赖 JS——无 JS 时壳页只给双语提示、不出表单）。
 - **管理组（仅超管）**——acl、users、用户详情、teams（团队与项目实体：新建 / 编辑 / 删除、批量添加与移除成员、项目归属）、webhooks（事件类型为目录上的可搜索多选）、audit（类型中文标题、分类 + 类型两级筛选）、system、settings（模型接入设置——逐槽测试 / 保存 / 清除）、export（库级 Markdown 下载，数据面 `GET /api/export`，范围走勾选）。侧栏按 profile 的 `is_super` 在客户端裁掉本组（auth off / 请求失败 = 信任态全显——降级铁则）；权限门本体在 REST 面。
 
-`/` 跳转 `/app/search`。已退役的 Rust 渲染路由（`/review`、`/stats`、`/acl`、`/users`、`/teams`、`/memories/{id}`、`/graph`、`/graph/entities`、`/ui/*` 等）一律 404，由 `tests/retired_ui.rs` 锁为退役态。
+`/` 跳转 `/app/search`。已退役的 Rust 渲染路由（`/review`、`/stats`、`/acl`、`/users`、`/teams`、`/memories/{id}`、`/graph`、`/graph/entities`、`/ui/*` 等）一律 404，由 `tests/retired_ui.rs` 锁为退役态。`GET /api/graph` 与 `/app/graph` 由 `tests/retired_memory_graph.rs` 锁为退役态（2026-12-14，奥卡姆批 C）。
 
 `/login` 仅在开启鉴权时进入路由：
 

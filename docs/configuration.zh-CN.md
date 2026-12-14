@@ -14,7 +14,7 @@
 ## 约定
 
 - **`config.example.toml` 是唯一示例源**（本地单机形态）；团队 PG 部署模板另见 `config.server.example.toml`。
-- **`config.example.toml` 是真实参考配置**：每个生效键都以缺省值在场——复制本文件为 config.toml 即得缺省行为零改；缺省=不写的能力段键（`[llm.*]` / `[auth.ldap]` / `[auth.oauth]` / 图谱权威键）以注释示例文档化——解除注释即启用。文档化键集与「缺省值与代码缺省一致」由 `crates/lingtai-server/src/config/tests.rs` 的 `example_config_effective_keys_frozen` 测试锁定（测试名承史实存——冻结本身已解除）。
+- **`config.example.toml` 是真实参考配置**：每个生效键都以缺省值在场——复制本文件为 config.toml 即得缺省行为零改；缺省=不写的能力段键（`[llm.*]` / `[auth.ldap]` / `[auth.oauth]`）以注释示例文档化——解除注释即启用。文档化键集与「缺省值与代码缺省一致」由 `crates/lingtai-server/src/config/tests.rs` 的 `example_config_effective_keys_frozen` 测试锁定（测试名承史实存——冻结本身已解除）。
 - 派生可用配置：复制示例文件、改写需要的取值（如 bind / data_dir）、按需解注释，例如：
 
   ```bash
@@ -31,10 +31,10 @@
 | `[server]` | 监听地址、bootstrap token、集群角色、cookie Secure、per-user 与匿名限流、受信反代网段 | 零配置单机 |
 | `[auth]` → `[auth.ldap]` / `[auth.oauth]` | 身份源：LDAP 登录、OAuth 授权服务器 | 两子段皆缺 = 两者皆关 |
 | `[security]` | 存库机密（模型接入设置）的主密钥 | 未设 = 启动时在数据目录自动生成密钥文件 |
-| `[storage]` / `[storage.postgres]` / `[storage.graph]` | 存储后端、BM25 通道、图引擎、守卫探活 | sqlite + 本地 `./data` |
+| `[storage]` / `[storage.postgres]` | 存储后端、BM25 通道、守卫探活 | sqlite + 本地 `./data` |
 | `[backup]` | 快照滚动 | 开（300s 间隔、留 24） |
 | `[llm.chat]` / `[llm.chat_small]` / `[llm.embedding]` / `[llm.reranker]` / `[llm.vision]` | LLM 能力 | 各段缺席 = 该能力关 |
-| `[dream]` / `[dream.link]` / `[dream.entity_graph]` | 离线固化各 pass | pass 缺省开；实体图谱**关** |
+| `[dream]` / `[dream.entity_graph]` | 离线固化各 pass | pass 缺省开；实体图谱**关** |
 | `[governance]` | 写入审批门禁 | 空列表 = 直通 |
 | `[gen]` | L0 摘要端点 | 开 |
 | `[ingest]` / `[ingest.roots]` | 增量会话/文档采集 | agents 空 = 不起调度 |
@@ -164,7 +164,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 |---|---|---|
 | `security.secrets_key` | 未设 = `<data_dir>/secrets.key` | 加密**存库机密**的主密钥——目前是 Web UI（`/app/settings`，见 [docs/api.zh-CN.md](api.zh-CN.md) §1.8）保存的模型接入设置。取值为 64 位 hex，或 base64 的 32 字节。未设 = 启动时在数据目录自动生成密钥文件（0600）。**密钥文件须随数据库一起备份**——换了密钥，库内设置无法解密（服务回退配置文件基线并提示文档不可读，重新保存即可覆盖恢复）。多节点部署须在每个节点显式配置同一把密钥：密钥文件按主机各管各的，数据库是共享的。取值非法（不是 64 位 hex / 32 字节 base64）不阻断启动：打一条 error 日志，库内设置不可读（沿用配置文件的 `[llm.*]`），设置面转为只读（保存回 503），修正密钥并重启后才恢复——密钥文件建不出或读不出时同样如此 |
 
-## 3. 存储（[storage] / [storage.postgres] / [storage.graph]）
+## 3. 存储（[storage] / [storage.postgres]）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -173,10 +173,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `storage.postgres.dsn` | 无 | PG 连接 DSN——`backend = "postgres"` 时**必填**；缺失或连不上启动报错、**不回退** sqlite |
 | `storage.postgres.max_pool` | 8 | 连接池上限（钳 ≥2；单写者守卫连接恒占池中 1 条——业务可用连接 = max_pool − 1） |
 | `storage.postgres.bm25_backend` | `pg_search` | BM25 通道：`pg_search`（BM25 内置于 PG，需 ≥ 0.25 + `shared_preload_libraries` 预加载）/ `tantivy`（装不了 pg_search 的环境的逃生舱——本地 tantivy 索引，不探测扩展、不建索引）；未知值启动报错 |
-| `storage.postgres.graph_backend` | `relational` | 图谱查询面引擎（**回退键**——权威键是 `[storage.graph] graph_backend`）：`relational`（递归 CTE）/ `age`（PG 专用，需 `CREATE EXTENSION age`；扩展缺席启动报错、不静默回退）/ `neo4j`（参数在 `[storage.graph.neo4j]`）；未知值启动报错。SQLite 部署经 `[storage.graph]` 键选图后端——本键不被消费 |
 | `storage.postgres.guard_probe_secs` | 30 | 守卫连接 split-brain 探活周期秒；失联/失锁/超时 → fail-closed 退出（宁可停服不可双写）；**0 = 关**（split-brain 风险由部署侧自行承担）。`api` 角色不持守卫连接，本键对其不生效。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) |
-| `storage.graph.graph_backend` | 无（回退 postgres 键） | **权威键**（两键同设时以本键为准）：`relational` / `age` / `neo4j`。图谱面与存储后端正交（sqlite/PG + Neo4j 合法；sqlite + age 启动拒绝——age 需同库同事务前提） |
-| `storage.graph.neo4j.uri/user/password` | 无 | `graph_backend = "neo4j"` 时三键必填（缺任一启动时指名报错）。uri 形态 `neo4j://host:port`（bolt 端口缺省 7687；uri userinfo 里的凭据不被解析——认证走 user/password 两键） |
 
 ## 4. 备份（[backup]）
 
@@ -204,7 +201,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 **在界面上覆盖**——五个槽位也可以不写配置文件，改在 `/app/settings` 页填写：取值存库（用 `[security] secrets_key` 主密钥加密，见 §2.3），**按槽整份覆盖**配置文件的对应段；配置文件仍是基线，清除某槽的覆盖即回到基线。保存后**即时生效**（在处理请求的进程上原地热刷新；其余进程——别的 api 副本、worker——约 30 秒内收敛，各自每 30 秒从库里重读一次、变了才重建客户端；无须重启）；嵌入模型的 `dims` 锁定为库内向量维度。保存前先校验、校验不过不落库：每个槽位的 `base_url` 须为 http(s)，chat 形态各槽与嵌入槽的 `model` 须非空，嵌入槽若带 `dims` 则须等于库内维度——任一槽不过整次保存被拒（400 并指名字段）。每个槽位带「测试连接」——发一次最小真实请求，不落库。设置页按槽位分页签（网址带 `#槽位`，可直达）；重排槽在页面上选「接口形态」（TEI / Cohere），TEI 形态不收模型名。保存时留空的密钥沿用——先看上一份库内覆盖，没有则取配置文件里的密钥（所以配置文件里已有密钥的槽位，在页面上只改地址不会把密钥弄丢）。
 
-**chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 audit / cross_check（encode 内挂的 on-write 钩子）/ entity / link / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
+**chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 audit / cross_check（encode 内挂的 on-write 钩子）/ entity / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
 
 **vision 详解**：
 
@@ -214,7 +211,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 - 思考模型须配 `enable_thinking = false`——否则正文留在 `reasoning_content`、该次调用按失败计（fail-open 保留原行）。
 - 缓存：以**原图** sha256 为键落 `<data_dir>/imgcache/`——客户端面见 §15。
 
-## 6. dream 离线固化（[dream] / [dream.link] / [dream.entity_graph]）
+## 6. dream 离线固化（[dream] / [dream.entity_graph]）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -236,10 +233,6 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.promote_dedup_sim` | 0.6 | 目标库前置查重下限（L1/L2 共用——top-1 相似度 ≥ 此值即跳过重写） |
 | `dream.entity_graph.enabled` | **false** | 实体图谱总开关（成本闸门——抽取逐记忆一次 LLM 调用，且无 ACL 式资格门兜底）。false = 整体 skip 且不消费水位（重新启用后从水位续扫）；开启而无 `[llm.chat]` = pass 内部自 skip、单次 warn。本开关同时门控检索侧的 `graph_hits` 上下文块（§13）：关着时该键恒不出现；开着时也只在精确 `personal:` scope 上锚定（尾星前缀或无 scope → 恒空） |
 | `dream.entity_graph.hops` | 1 | 实体邻接遍历跳数上限（查询面参数；钳 1..=2 防深链爆炸） |
-| `dream.link.top_n` | 8 | 链接级 knn 候选邻居数；0 = 该级关 |
-| `dream.link.sim_floor` | 0.35 | 链接级候选余弦下限（纯规则分阈——候选便宜且确定） |
-
-链接级降级：无 `[llm.chat]` → 候选降级为规则边（weight 恒 0.5、reason `rule:knn`）；无 `[llm.embedding]` → 链接级整体 skip（单次 warn、零写入零报错）。
 
 ## 7. 写入门禁（[governance]）
 
@@ -410,7 +403,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 未配置 | 行为 |
 |---|---|
-| `[llm.chat]` | dream 的 LLM 级每轮跳过（启动单次 warn），调度循环照常运行——link 需要嵌入器（无 chat 时降级为规则边）；检索不受影响 |
+| `[llm.chat]` | dream 的 LLM 级每轮跳过（启动单次 warn），调度循环照常运行；检索不受影响 |
 | `[llm.chat_small]` | 判别 pass 走主 `[llm.chat]` 客户端（同一 Arc 实例） |
 | `[llm.embedding]` | 检索退化纯 BM25（无向量路） |
 | `[llm.reranker]` | 无精排段 |
@@ -442,6 +435,14 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 - `governance.auto_invalidate`——唯一消费者是反馈隔离级，随其退役；报错指名 `auto_invalidate`。
 
 由 `crates/lingtai-server/src/config/tests.rs` 的 `retired_feedback_keys_are_rejected` 锁定。
+
+自 2026-12-14（奥卡姆批 C）起随记忆边图谱退役的三处配置——**存量配置残留即启动失败**：TOML 解析被拒并报 ``unknown field `<键名>` ``。升级前先删掉这些行：
+
+- `storage.postgres.graph_backend`——随图引擎这条轴一并退役；报错指名 `graph_backend`。**两份样例配置都带着 `graph_backend = "relational"`**——照任一份样例配出来的部署升级时都会撞上。
+- `[storage.graph]`——整段（含 `neo4j` 子表）；报错指名 `graph`。
+- `[dream.link]`——整段（`top_n` / `sim_floor`），随 dream link pass 退役；报错指名 `link`。
+
+由 `crates/lingtai-server/src/config/tests.rs` 的 `retired_memory_graph_keys_are_rejected` 锁定。
 
 **未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段或子表（`[llm.chat]` 这类子表同样拒收未知键）。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
 

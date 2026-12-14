@@ -2,7 +2,7 @@
 
 中文 | [English](deployment.md)
 
-> **本文档是什么**：把 LingTai 作为服务搭建并运维的参考——四种部署形态（单机/团队/集群/远程托管 MCP）、两套存储后端（SQLite 零配置与 PostgreSQL 三件套），以及运维面：备份与灾备、schema 迁移、单写者守卫、图引擎轴、凭证与日志卫生、transcripts 保留、per-user 导出/抹除。**给谁看**：安装并运行服务端的人。成员机接入（会话底账自动同步、Claude Code hooks、`lingtai local` 网关）见 [integrations.md](integrations.zh-CN.md)；配置键全参考见 [configuration.md](configuration.zh-CN.md)；测试容器环境见 [testing.md](testing.zh-CN.md)。
+> **本文档是什么**：把 LingTai 作为服务搭建并运维的参考——四种部署形态（单机/团队/集群/远程托管 MCP）、两套存储后端（SQLite 零配置与 PostgreSQL 三件套），以及运维面：备份与灾备、schema 迁移、单写者守卫、凭证与日志卫生、transcripts 保留、per-user 导出/抹除。**给谁看**：安装并运行服务端的人。成员机接入（会话底账自动同步、Claude Code hooks、`lingtai local` 网关）见 [integrations.md](integrations.zh-CN.md)；配置键全参考见 [configuration.md](configuration.zh-CN.md)；测试容器环境见 [testing.md](testing.zh-CN.md)。
 
 ## 0. 分发与安装
 
@@ -30,7 +30,7 @@ install.sh 本地测试法：`python3 -m http.server` 起目录服务模拟 rele
 
 已知边界：musl 静态产物未做（后备路径）；Windows 兼容性靠 CI 冒烟兜底（SQLite 本地形态为支持面）；GitHub API 匿名限流影响 latest 解析时报错指路 `--version` 绕行；**首个 `v*` tag 尚未推送**（2026-12-12 核对：仓库无 Release），一键安装脚本当前无产物可下、`ghcr.io/shichenzhe/lingtai:<tag>` / `:latest` 在首个版本发布前拉不到——这段时间请从源码构建（`cargo build --release`，或按仓库根 `Dockerfile` `docker build`）。
 
-Docker / compose：仓库根 `Dockerfile` 构建单二进制镜像（多阶段；debian-slim 运行时含 CA 证书与自带的 PG17 `pg_dump`、非 root uid 1000——单二进制哲学保留，docker 是补充交付物）；团队 PostgreSQL 一键样例在 [deploy/compose/](../deploy/compose/)——`db` 服务 = `lingtai-pg17-all` 镜像（PostgreSQL 17 + pg_search + pgvector + Apache AGE 同库，与开发机测试容器、集群参考栈是同一个库；它是本地构建的镜像，`build/` 产物不入库——部署前先按 `environments/cluster/README.md` 的「前置 1」构建，或在已构建的机器上 `docker save` / `docker load` 搬运；数据卷挂 `/var/lib/postgresql/data`），图引擎缺省走关系 CTE，需要 AGE 时设 `[storage.postgres] graph_backend = "age"` 即可用库内自带的 AGE（或独立 Neo4j，见 §3.4）。把样例拉起共四步：(1) 两个镜像先备在本机——`db` 用 `docker compose -f environments/pg17-all/docker-compose.yml build` 构建；应用镜像在仓库根按 `lingtai` 服务引用的名字构建，`docker build -t ghcr.io/shichenzhe/lingtai:latest .`（该镜像尚未发布，见上文已知边界）；(2) 在 `deploy/compose/` 里 `cp .env.example .env` 并填 `LINGTAI_PG_PASSWORD`——必填，缺了 compose 拒绝启动；(3) 按仓库根 `config.server.example.toml` 写本目录 `config.toml`（已 git-ignore，只读挂载到 `/etc/lingtai/config.toml`），`[storage.postgres] dsn` 指向 `db` 服务——`postgres://lingtai:<密码>@db:5432/lingtai`；(4) `docker compose up -d`。随仓镜像自带 `pg_dump` / `pg_restore` 17（构建时从官方 `postgres:17-bookworm` 镜像拷入——运行层只多几 MB，arm64 实测 7 MB），PG 形态开箱即有快照；pg_dump 拒转储比它新的服务端，服务端高于 17 时把 `PG_DUMP_BIN` 指到不低于服务端大版本的二进制。样例原先用 ParadeDB 官方镜像：2026-12-10 用当日的 `latest`（PostgreSQL 19 + pg_search 0.28）实机拉起过整份样例，迁移、写入、置 active、BM25 检索全部通过；但 `latest` 是浮动 tag，PG 大版本随上游换代、数据目录位置也跟着变，故 2026-12-11 起换成本仓自己钉版本的 `lingtai-pg17-all`（换镜像后的首启冒烟见 §7.1）。本地验证：`docker build -t lingtai . && docker run --rm lingtai --version`。
+Docker / compose：仓库根 `Dockerfile` 构建单二进制镜像（多阶段；debian-slim 运行时含 CA 证书与自带的 PG17 `pg_dump`、非 root uid 1000——单二进制哲学保留，docker 是补充交付物）；团队 PostgreSQL 一键样例在 [deploy/compose/](../deploy/compose/)——`db` 服务 = `lingtai-pg17-all` 镜像（PostgreSQL 17 + pg_search + pgvector + Apache AGE 同库，与开发机测试容器、集群参考栈是同一个库；它是本地构建的镜像，`build/` 产物不入库——部署前先按 `environments/cluster/README.md` 的「前置 1」构建，或在已构建的机器上 `docker save` / `docker load` 搬运；数据卷挂 `/var/lib/postgresql/data`）。把样例拉起共四步：(1) 两个镜像先备在本机——`db` 用 `docker compose -f environments/pg17-all/docker-compose.yml build` 构建；应用镜像在仓库根按 `lingtai` 服务引用的名字构建，`docker build -t ghcr.io/shichenzhe/lingtai:latest .`（该镜像尚未发布，见上文已知边界）；(2) 在 `deploy/compose/` 里 `cp .env.example .env` 并填 `LINGTAI_PG_PASSWORD`——必填，缺了 compose 拒绝启动；(3) 按仓库根 `config.server.example.toml` 写本目录 `config.toml`（已 git-ignore，只读挂载到 `/etc/lingtai/config.toml`），`[storage.postgres] dsn` 指向 `db` 服务——`postgres://lingtai:<密码>@db:5432/lingtai`；(4) `docker compose up -d`。随仓镜像自带 `pg_dump` / `pg_restore` 17（构建时从官方 `postgres:17-bookworm` 镜像拷入——运行层只多几 MB，arm64 实测 7 MB），PG 形态开箱即有快照；pg_dump 拒转储比它新的服务端，服务端高于 17 时把 `PG_DUMP_BIN` 指到不低于服务端大版本的二进制。样例原先用 ParadeDB 官方镜像：2026-12-10 用当日的 `latest`（PostgreSQL 19 + pg_search 0.28）实机拉起过整份样例，迁移、写入、置 active、BM25 检索全部通过；但 `latest` 是浮动 tag，PG 大版本随上游换代、数据目录位置也跟着变，故 2026-12-11 起换成本仓自己钉版本的 `lingtai-pg17-all`（换镜像后的首启冒烟见 §7.1）。本地验证：`docker build -t lingtai . && docker run --rm lingtai --version`。
 
 ## 1. 形态速览
 
@@ -92,19 +92,9 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 用 `lingtai doctor` 经服务器地址验证（§5.6）。
 
-### 3.4 可选：图引擎（与存储正交的一条轴）
+### 3.4 实体图（无图数据库）
 
-图查询面是 `GraphBackend` trait（`graph_neighborhood` / `sync_edges` / `rebuild_graph` 三法），三实现：
-
-| 实现 | 一致性 | 注记 |
-|---|---|---|
-| **RelationalGraph**（缺省） | 强——`memory_edges` 上递归 CTE | 双存储后端通用，零漂移 |
-| **AgeGraph**（Apache AGE，openCypher） | 强——PG 同库同事务镜像 | openCypher 无参数绑定——字符串值经 `cypher_escape` 转义拼接，seed id 走白名单 |
-| **Neo4jGraph**（neo4rs bolt） | 最终——经 `EdgeMirrorHook` 跨服务镜像 | 原生 `$param` 绑定（注入结构性闭死）；镜像写失败 warn + 计数不回滚；启动 rebuild 全量收敛；hops 钳 1..=2、白名单两条字面语句分派 |
-
-配置：权威键是 `[storage.graph] graph_backend`（未设时回落 `[storage.postgres] graph_backend`）。`"neo4j"` 与存储正交——sqlite/PG + Neo4j 均合法；sqlite + age 启动拒绝（同库同事务前提）；`[storage.graph.neo4j]` 的 `{uri,user,password}` 三键必填。连接面：`graph_backend = "age"` 时每个 serve 进程另开一个上限 2 条的 AGE 专用查询连接池，与 `max_pool` 分开计量（预算见 §7.1）。
-
-**`memory_edges` 表恒为事实源**：图引擎只作查询面镜像，节点元数据实时自 `memories` 表装配，检索融合路径零触碰。三实现同数据同查询集合一致由真容器用例锁定（容器矩阵见 [testing.md](testing.zh-CN.md)）。
+实体图（`entities` / `entity_relations`，由 dream `entity` pass 产出）直接在关系表上做邻接遍历，经 `GET /api/graph/entities`、`/api/entities*`、`/app/entities` 页与 `graph_hits` 上下文块暴露——没有图引擎这条轴，也没有图引擎配置键。此前此处的记忆边图谱（`memory_edges` 写入、dream link pass、`/api/graph`、Apache AGE / Neo4j 查询投影）已于 2026-12-14 退役（奥卡姆批 C）：`memory_edges` 表留在 schema 里停写不删，`lingtai-pg17-all` 镜像仍带 AGE 扩展——没有任何代码再加载它。
 
 ### 3.5 成员机
 
@@ -145,10 +135,11 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 - **SQLite** 经 `PRAGMA user_version` 记版本；**PG** 经 `schema_migrations` 表（单行，记当前版本）。当前 schema 版本 = **SQLite 28 / PG 29**。
 - 迁移内建于 connect/启动，且**历史链已截断**（项目从未发过版本）：新库一步建到当前全形；停在中间版本的库被**拒绝——须重建**（不再提供升级路径）；处于当前版本的库走结构自愈。**升级 lingtai = 换二进制 + 重启**——没有手工迁移步骤（迁移账见 [architecture.zh-CN.md](architecture.zh-CN.md) §3.2）。
+- **升级须知——2026-12-14 起删除的配置键**（记忆边图谱退役，奥卡姆批 C）：配置里仍带 `[storage.postgres]` 段的 `graph_backend`、`[storage.graph]` 段（含 `neo4j` 子表）或 `[dream.link]` 段的，**启动失败**——TOML 解析被拒，错误指名该键（``unknown field `graph_backend` `` / ``unknown field `graph` `` / ``unknown field `link` ``）。**两份样例配置都带着 `graph_backend = "relational"`**，照任一份样例配出来的部署升级时都会撞上：升级前先删掉这一行。同批摘除了 `GET /api/graph` 与 `/app/graph` 页（实体图谱路由不动），`/api/system/config` 去掉 `neo4j_password` 密钥位；完整的已删键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。
 - **升级须知——2026-12-13 起删除的配置键**（检索反馈线退役，奥卡姆批 B）：配置里仍带 `[dream.feedback]` 段、`search.exposure_log` 或 `governance.auto_invalidate` 的，**启动失败**——TOML 解析被拒、错误指名键名（残留段报 ``unknown field `feedback` ``）。升级前先删掉这些行；完整的已移除键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。同批另摘除两个 MCP 工具（`session_capture` 与 `memory_feedback`）——缓存了旧工具清单的 MCP 客户端须重连才刷新（已记录的破例见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
 - **降级守卫**：由更新版本 LingTai 创建的库（记账版本高于本二进制）在 connect 即拒绝、明确报错，版本号绝不向下回写——勿把旧二进制指向新库。
 - **客户端 / serve 版本偏差**：wire 上的加键是单向的——旧 serve 会静默丢弃新客户端发来的 `occurred_at` 键，新客户端读旧 serve 则拿到空的 `occurred_at`（而非承诺的 RFC3339 UTC 值）。schema 守卫已禁止同库混版本，这里说的只是客户端对远端 serve 的偏差。先升 serve，再升客户端（`lingtai local`、MCP direct）。
-- **首连引导锁（PG）**：全新库或待引导库上多个实例同时启动时，建扩展 + 迁移在库级 advisory lock 内串行执行（键按库 OID 派生，同实例上它库的首启互不阻塞，与单写者守卫锁是两把锁）。已到当前版本且扩展齐的库不取锁，启动路径不变。等锁窗口缺省 120 秒，耗尽即明确报错并点名持锁会话（`首启引导锁等待超时`）——另一实例正在初始化时稍后重启即可，持锁连接滞留时清掉该会话再重启。`graph_backend = "age"` 的建图取同一把锁。残余边界：已到当前版本的库上，DBA 手动 DROP 对象后多实例同时重启触发的自愈重建仍可能撞唯一约束——失败方 fail-closed 退出，重启即收敛。
+- **首连引导锁（PG）**：全新库或待引导库上多个实例同时启动时，建扩展 + 迁移在库级 advisory lock 内串行执行（键按库 OID 派生，同实例上它库的首启互不阻塞，与单写者守卫锁是两把锁）。已到当前版本且扩展齐的库不取锁，启动路径不变。等锁窗口缺省 120 秒，耗尽即明确报错并点名持锁会话（`首启引导锁等待超时`）——另一实例正在初始化时稍后重启即可，持锁连接滞留时清掉该会话再重启。残余边界：已到当前版本的库上，DBA 手动 DROP 对象后多实例同时重启触发的自愈重建仍可能撞唯一约束——失败方 fail-closed 退出，重启即收敛。
 - **没有 sqlite → PostgreSQL 的迁移工具**（裁定不做）：上述机制只升级同一后端内的 schema 版本——从形态 A 迁到 B 须重新导入内容（先导出，再 `lingtai memory import`，见 [integrations.md](integrations.zh-CN.md) §7），或直接起一个全新 PG 库。
 
 ## 5. 凭证、日志与传输安全
@@ -211,7 +202,7 @@ per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POS
 2. **后 purge**：`memories` 档 = `personal:<u>` 子树（记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱）；`full` 档加 transcripts（owner=u）+ handoffs（from/to）。共享 project/team 资产按设计不删；events 审计流只做匿名化（把 `actor` 与白名单 payload 的 `username` 键改写为 `human:purged:<sha8>`）、purge 不删任何事件行——唯一会删 events 的是独立的 `[events_retention]` 白名单（§8，缺省对已退役的 `memory.exposed` 开 30 天——检索不再写该事件，缺省项只为排空存量）。幂等——重跑答全 0 计数 + 再落一条 tombstone。
 3. **离职终态** = purge **再** 既有 `DELETE /api/users/{u}`（DELETE 级联 user_tokens/scope_acl；只 purge 不删号 = 账号行保留的「重置」语义）。
 4. **tombstone 查证**：每次 purge 在同事务落一条 `user.purged` 事件行（actor = 操作超管；payload = scope + 十一键 counts + `username_purged` = `human:purged:<sha8>`）——合规用的处理记录；双后端查 events 表即得，如 `sqlite3 data/lingtai.db "select at, actor, payload from events where kind='user.purged'"`（PG：events 表同谓词）。
-5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。AGE/Neo4j 图引擎形态下另有一条：purge 对 `memory_edges`/entities 的原生 DELETE 不经过边镜像写钩子，镜像侧行可能残留。REST 面自愈（节点元数据从 memories/entities 表实时装配，端点剔除源行已缺席的行）；DB 级镜像残留须重建——现成补偿口是 `rebuild_graph`，AGE 与 Neo4j 均在 serve 启动时全量执行，重启即收敛。
+5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。
 
 ## 7. 扩容与外露形态
 
@@ -236,13 +227,13 @@ nginx（:8420 对外；轮询 upstream 两 api 服务，无粘性——token 无
                                                                   worker，api 零快照竞争）+ 多 Agent 采集源路径按需
                                                                   挂载（ingest adapters 读会话文件，源须进 worker）
 db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + vector，
-   由 environments/pg17-all/ 本地构建）+ neo4j（可选服务，--profile graph）
+   由 environments/pg17-all/ 本地构建）
 ```
 
 部署裁定：
 
 - **worker 恒 1 副本**：双 worker 会 fail-fast 重启循环（重启风暴）——不是 HA 手段。worker 可用性 = `restart: always` + api 面独立存活（worker 挂掉调度停但 api 副本继续服务读/在线写，dream 产物等 worker 拉起；起停 / doctor / 冒烟三步与滚动升级命令见 `environments/cluster/README.md`）。
-- **PG 连接预算**：N × api `max_pool` + worker `max_pool` ≤ PG `max_connections`——守卫连接是 worker `max_pool` 里的一条，不额外占；`graph_backend = "age"` 时每进程另加至多 2 条 AGE 专用连接（§3.4）；按副本数在 server.toml 调整。
+- **PG 连接预算**：N × api `max_pool` + worker `max_pool` ≤ PG `max_connections`——守卫连接是 worker `max_pool` 里的一条，不额外占；按副本数在 server.toml 调整。
 - **滚动升级顺序**：先 api 逐个，worker 最后（dream 轮中断可接受——水位键下次续跑）。
 - **限流按进程计**：`rate_limit_per_min` / `rate_limit_anon_per_min`（§7.2）背后的固定窗计数是进程内状态——每个 api 副本各计各的窗，有效配额约为配置值的 N 倍；分布式限流为递延项（全局上限交给反向代理）。
 - **匿名限流在反代之后**：per-IP 窗的键取连接到达的地址——经 nginx 时所有客户端看到的都是 nginx 容器那一个地址。随栈的 `environments/cluster/nginx.conf` 追加 `X-Forwarded-For`；把 nginx 连到 api 副本的那个网段写进 `[server] trusted_proxies`，各客户端才有各自的窗（`docker network inspect <project>_default -f '{{(index .IPAM.Config 0).Subnet}}'`；compose 项目名缺省取目录名 `cluster`）。只写这一个网段——放宽成全部内网段时，内网客户端会落进受信集合，它自填的转发条目就会被采信。nginx 前面还有别的代理层时，每层的地址也要列入：漏列的那一层会成为键，经它来的客户端共用一个窗。键参考见 [configuration.md](configuration.zh-CN.md) §1。
@@ -251,7 +242,7 @@ db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + v
 - nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`；随仓 `environments/cluster/nginx.conf` 另带 access log 配方（query string 不落日志——见 §5.1）。
 - **实机冒烟（2026-12-10——该栈首次真实启动）**：classic builder `docker build`，空库上 `docker compose up -d`。经 nginx 入口 `lingtai doctor` 通过（REST + MCP 握手，存储后端 `postgres`）；两个 api 容器日志零调度行；守卫 advisory lock 只由 worker 持有（`pg_locks` 恰一名持有者，地址即 worker）；对同库再起一个 worker 被守卫报错明确 fail-fast；停掉一台 api 期间 40/40 请求成功、最慢 2.0s（随仓 `proxy_connect_timeout 2s`——修复前，停掉容器的 IP 被回收致 connect 黑洞，10 次探测请求有 2 次在客户端超时）。这次启动共修四处，各有守卫测试锁定（`crates/lingtai-server/src/config/tests.rs`）：镜像没有 `CMD`（compose 不写 `command`，容器起的是裸 CLI，打印 help 后进重启循环）；Dockerfile 用了 BuildKit 专用语法（`RUN --mount`），参考机的 docker CLI 没有 buildx 组件、构不出来；db 服务的 `paradedb/paradedb:latest` 已漂到 PostgreSQL 19 镜像，其入口脚本拒收挂在 `/var/lib/postgresql/data` 的卷；nginx 没有连接超时。
 - **首启竞态根治后的冒烟（2026-12-11）**：生产样例 `deploy/compose` 的库（`lingtai-pg17-all`，全新——无扩展、无版本账）+ 宿主上的 serve 进程，api ×3 + worker ×1 同时首连。四个实例全部存活（`/api/index` 均 200），日志无「扩展不可用」与唯一约束冲突；版本账恰一行，`pg_search` 与 `vector` 在场；守卫键 `0x4c494e4754410014` 恰一名持有者（worker），引导键零行、不残留；稳态后再起一个 api 正常起来。**巡检注记**：`pg_locks` 里的 advisory 行不止 lingtai 的——pg_search 的后台 worker 自己持一把 `0x7064627377656570`（ASCII `pdbsweep`），按键过滤后再数持有者，别数 advisory 总行数。同日整栈容器形态也重跑了一遍（`environments/cluster/`，全新卷起栈）：api ×2 + worker 同时面对全新库，三容器零重启、日志无竞态报错（修复前该场景输家报「扩展不可用」退出一次）；api 日志零调度行，守卫锁恰一行且持有者是 worker；对同库再起一个 worker 被单写者守卫明确拒绝（报错指名持锁会话 pid 与地址）；经 nginx 入口 `lingtai doctor` 通过；停掉一台 api 后 10/10 请求仍 200。
-- **该栈的已知行为**：(1) 全新库上三个 lingtai 容器并发建 `vector` / `pg_search` 扩展、输家报「扩展不可用」退出一次——**2026-12-11 已根治**：首连引导（建扩展 / 迁移 / 自愈）在待引导库上由库级 advisory lock 串行化（§4.3 首连引导锁），AGE 建图同锁；回归用例 `pg_concurrent_first_connects_on_fresh_database_all_succeed`（修复前 8 方并发 7 方失败，实为 `pg_namespace_nspname_index` 唯一约束冲突）与 `age_attach_concurrent_on_fresh_database_creates_graph_once`（修复前 6 方 5 败）。(2) 开源 nginx 在启动时解析 upstream 主机名：nginx 重启时若某台 api 容器不在，会报 `host not found in upstream` 进重启循环，直到该 api 回来——compose 现已让 nginx 等两台 api 健康检查通过再启动，但守护进程层面的重启顺序（宿主重启）仍可能撞上，会自愈。
+- **该栈的已知行为**：(1) 全新库上三个 lingtai 容器并发建 `vector` / `pg_search` 扩展、输家报「扩展不可用」退出一次——**2026-12-11 已根治**：首连引导（建扩展 / 迁移 / 自愈）在待引导库上由库级 advisory lock 串行化（§4.3 首连引导锁）。回归用例 `pg_concurrent_first_connects_on_fresh_database_all_succeed`（修复前 8 方并发 7 方失败，实为 `pg_namespace_nspname_index` 唯一约束冲突）。(2) 开源 nginx 在启动时解析 upstream 主机名：nginx 重启时若某台 api 容器不在，会报 `host not found in upstream` 进重启循环，直到该 api 回来——compose 现已让 nginx 等两台 api 健康检查通过再启动，但守护进程层面的重启顺序（宿主重启）仍可能撞上，会自愈。
 
 ### 7.2 形态 D——远程托管 MCP（OAuth 授权层）
 
@@ -289,10 +280,9 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 - 多机会话底账采集（session-end hook 与 serve `[ingest]` 调度器在真实多机环境下同步跑通一次）；
 - Claude Code 全链路（SessionEnd→transcripts→dream→review→generate + PreCompact 三项）；
 - 真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；
-- 集群 compose 实机冒烟——**2026-12-10 已完成**（结论与两个已知行为见 §7.1）。真栈上尚未演练的：`--profile graph` 的 Neo4j 路径，以及跨镜像版本的滚动升级；
+- 集群 compose 实机冒烟——**2026-12-10 已完成**（结论与两个已知行为见 §7.1）。真栈上尚未演练的：跨镜像版本的滚动升级；
 - 多用户三角色走查；
 - 真企业 LDAP/AD 接入：三面真跑通一次登录——REST `POST /api/auth/login`、`/login` 网页表单、CLI `lingtai login`（容器矩阵只覆盖 osixia/openldap——明文、不常驻的测试夹具，不是生产参考；组映射/SCIM/OIDC 为已记档非目标）；
 - 内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——tei/cohere 双形态在管，其余形状仍不进管线）；
-- 图引擎部署实探（AGE 扩展安装 + `graph_backend="age"`，或独立 Neo4j 实例 + `[storage.graph] graph_backend="neo4j"`——三实现同查询面）；
 - LOCOMO/LongMemEval 真基线实跑（转换命令链见 [testing.md](testing.zh-CN.md) eval 外部基准节）；
 - 多 Agent 采集实机矩阵（已具 fixture 的 adapter 待真机验证——见 [integrations.md](integrations.zh-CN.md)）。

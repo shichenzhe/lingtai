@@ -32,6 +32,8 @@ English | [简体中文](frozen-contracts.zh-CN.md)
 
 5. **Announced additive keys and one semantic change** (2026-12-13, the `occurred_at` batch): additive keys — `MemoryDto.occurred_at` (always present), `occurred_at` on `memory_add` / REST save / PATCH / upsert-by-source, the 13th version-snapshot key, `occurred_at:` in the mirror export. Semantic change with an unchanged shape — `since` / `until` filter on the business event time (`occurred_at`; rows without one fall back to `created_at`) instead of `created_at`; the `memory_search` / `memory_add` descriptions changed accordingly (text only).
 
+6. **`GET /api/graph` and the `/app/graph` page withdrawn; three config entries and one secret flag removed** (2026-12-14, Occam batch C): the memory-edge graph (the dream link pass, the `memory_edges` read/write chain, and the Apache AGE / Neo4j query projections) was retired in one step, with no deprecation window and no MCP wire change — item 3's principle (wire faces change only as announced breaking changes, never by silent drift) has no provision for withdrawing a route, so the withdrawal is recorded here as a sanctioned deviation of the same kind as batch B's MCP exception below. The entity-graph routes are untouched: `GET /api/graph/entities` keeps its path (renaming would be pure ripple) and answers as before. In the same batch the config entries `storage.postgres.graph_backend`, `[storage.graph]` (with its `neo4j` sub-table), and `[dream.link]` were deleted — a stock config that still carries one fails at startup naming the key; **both sample configs carried `graph_backend = "relational"`**. `/api/system/config` lost the `neo4j_password` flag from `auth.secrets` (configured booleans only, as before). Replacement path: memory-to-memory adjacency is no longer a product surface — `GET /api/graph/entities`, `/app/entities`, and the `graph_hits` block carry the entity graph. The `memory_edges` table stays in the schema, unwritten; dropping it is a recorded debt. Record: `docs/specs/2026-12-14-occam-c-memory-graph-retire.md`.
+
 ## Design rulings that survive on merit (do not undo casually)
 
 1. **No third retrieval road** (real-corpus A/B, frozen v4 devlog library:
@@ -46,8 +48,7 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    Both arms hurt equally, weight-independently — the third RRF road itself
    pollutes ranking. The `[search]` `graph_weight` / `edge_weight_floor` keys,
    the `graph_rank` explain key, and `rrf_add_road` therefore do not exist.
-   The edge layer stays shared infrastructure (`memory_edges` table, dream link
-   pass, `GET /api/graph`, AGE/Neo4j projections, entity graph).
+   The memory-edge layer was retired on 2026-12-14 (`memory_edges` stays in the schema, unwritten); the entity graph is the only graph surface.
    `graph_hits` deliberately consumes the graph **outside** ranking.
 2. **`/api/stats` dream segment carries exactly six keys** (encode / audit / upgrade / merge / decay / quality — kept as a stable consumer surface; the former accept-m7 five-key lock lives here, extended by the additive `quality` key on 2026-12-08). Since the Occam batch A (2026-12) `decay` and `quality` are retired: both keys stay in the segment and are always `null` (no longer replayed from events).
 3. **Baseline semantics** (former accept-m1): save returns a ULID (last stdout
