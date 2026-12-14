@@ -1,5 +1,5 @@
 //! 缓存目录：给「可由底账重建的派生索引」用的 tantivy `Directory`——
-//! 读、删、锁、监听原样交给 `MmapDirectory`，唯独不做磁盘同步。
+//! 读、删、锁、监听原样交给 `MmapDirectory`，写保持它的语义，唯独不做磁盘同步。
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -36,8 +36,9 @@ impl TerminatingWrite for CacheWrite {
     }
 }
 
-/// 可重建索引的目录：行为与 [`MmapDirectory`] 相同，只是不做磁盘同步。
-/// 断电后目录可能不完整——持有方须在启动时按底账重建（architecture §2.4）。
+/// 可重建索引的目录：读、删、锁、监听委托给 [`MmapDirectory`]，写保持它的
+/// 语义（WORM、临时文件 + rename、属主读写权限），只是不做磁盘同步。断电后
+/// 目录可能不完整——持有方须在启动时按底账重建（docs/architecture.md §2.4）。
 #[derive(Debug, Clone)]
 pub struct CacheDirectory {
     inner: MmapDirectory,
@@ -97,6 +98,8 @@ impl Directory for CacheDirectory {
         self.inner.atomic_read(path)
     }
 
+    /// 临时文件 + rename；不刷盘。临时文件名带进程号与计数器，撞名只可能来自
+    /// 上一轮崩溃留下的残件（容器里进程号恒为 1）——换下一个计数器，不删它。
     fn atomic_write(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
         let full = self.root.join(path);
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "path without a parent");
@@ -105,26 +108,34 @@ impl Directory for CacheDirectory {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(invalid)?;
-        let tmp = parent.join(format!(
-            ".{name}.{}-{counter}.tmp",
-            std::process::id(),
-            counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = (|| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?
-                .write_all(data)?;
-            std::fs::rename(&tmp, &full)
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        loop {
+            let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".{name}.{}-{counter}.tmp", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            // 与上游经 tempfile 写出的权限一致：只给属主读写
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = match options.open(&tmp) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let written = file
+                .write_all(data)
+                .and_then(|()| std::fs::rename(&tmp, &full));
+            if written.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return written;
         }
-        written
     }
 
-    /// 派生索引的目录项不必持久：启动时整目录按底账重建。
+    /// 派生索引的目录项不必持久：断电残缺的目录在下次启动时自愈——索引文档
+    /// 按底账全量重建，打不开就清目录重建。
     fn sync_directory(&self) -> std::io::Result<()> {
         Ok(())
     }
@@ -227,6 +238,66 @@ mod tests {
         assert_eq!(names(tmp.path()), ["meta.json"]);
     }
 
+    /// 撞名只可能来自上一轮崩溃留下的残件（容器里进程号恒为 1）：换下一个
+    /// 计数器继续写，残件不动。
+    #[test]
+    fn atomic_write_steps_over_stale_temp_files_and_leaves_them_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CacheDirectory::open(tmp.path()).unwrap();
+        // 把接下来一大段计数器位置全占上「上一轮崩溃留下的残件」
+        let first = TMP_COUNTER.load(Ordering::Relaxed);
+        let stale: Vec<String> = (first..first + 1000)
+            .map(|c| format!(".meta.json.{}-{c}.tmp", std::process::id()))
+            .collect();
+        for name in &stale {
+            std::fs::write(tmp.path().join(name), b"stale").unwrap();
+        }
+
+        let before_call = TMP_COUNTER.load(Ordering::Relaxed);
+        dir.atomic_write(Path::new("meta.json"), b"fresh").unwrap();
+
+        // 用例前提：这一轮确实撞上了残件（撞一次至少多走一格）。临时文件的命名
+        // 格式一改，下面摆的残件就撞不上了——这条断言让它响亮地红，而不是空转。
+        let advanced = TMP_COUNTER.load(Ordering::Relaxed) - before_call;
+        assert!(advanced >= 2, "计数器只前进 {advanced}：残件没撞上");
+        assert_eq!(dir.atomic_read(Path::new("meta.json")).unwrap(), b"fresh");
+        for name in &stale {
+            assert_eq!(
+                std::fs::read(tmp.path().join(name)).unwrap(),
+                b"stale",
+                "{name} 不该被这一轮删掉或覆盖"
+            );
+        }
+    }
+
+    /// 建不了文件（目录不存在等）按原样包成 IO 错误，不冒充「已存在」。
+    #[test]
+    fn open_write_wraps_other_io_errors_without_calling_them_already_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CacheDirectory::open(tmp.path()).unwrap();
+        assert!(matches!(
+            dir.open_write(Path::new("no-such-dir/seg.term")),
+            Err(OpenWriteError::IoError { .. })
+        ));
+    }
+
+    /// 原子替换出来的文件只给属主读写——与上游经临时文件写出的权限一致。
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_the_owner_only_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CacheDirectory::open(tmp.path()).unwrap();
+        dir.atomic_write(Path::new("meta.json"), b"one").unwrap();
+        dir.atomic_write(Path::new("meta.json"), b"two").unwrap();
+        let mode = std::fs::metadata(tmp.path().join("meta.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     #[test]
     fn delete_removes_the_file_and_exists_follows() {
         let tmp = tempfile::tempdir().unwrap();
@@ -257,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn open_or_create_reopens_the_same_index_and_rebuild_leaves_no_orphan() {
+    fn open_or_create_reopens_the_existing_index_and_a_rebuild_retires_the_old_segments() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("index");
         std::fs::create_dir_all(&root).unwrap();
@@ -279,7 +350,7 @@ mod tests {
         reader.reload().unwrap();
         assert_eq!(reader.searcher().num_docs(), 3);
 
-        // 「清空再重建」这条启动路径在本目录上成立：旧段整体让位，不留孤儿
+        // 「清空再重建」这条启动路径在本目录上成立：旧段整体让位并被回收
         let body = reopened.schema().get_field("body").unwrap();
         let mut w = reopened.writer(50_000_000).unwrap();
         w.delete_all_documents().unwrap();

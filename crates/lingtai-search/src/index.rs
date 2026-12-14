@@ -101,7 +101,7 @@ pub struct Indexer {
 
 impl Indexer {
     /// 在 `dir`（不存在则创建）打开记忆索引。目录经 [`CacheDirectory`]：不做磁盘
-    /// 同步——索引只是底账的缓存，每次启动全量重建（architecture §2.4）。
+    /// 同步——索引只是底账的缓存，每次启动全量重建（docs/architecture.md §2.4）。
     pub fn create(dir: &Path) -> Result<Indexer> {
         std::fs::create_dir_all(dir).with_context(|| format!("create index dir {:?}", dir))?;
         Self::from_index(CacheDirectory::open_or_create(dir, Self::schema())?)
@@ -640,6 +640,25 @@ fn scope_prefix_pattern(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 接线锁：两个落盘索引都开在 [`crate::cache_directory::CacheDirectory`] 上
+    /// （不做磁盘同步）。功能用例分辨不出接回 `MmapDirectory`——那只会变慢，
+    /// 不会出错——所以按目录类型钉。
+    #[test]
+    fn on_disk_indexes_are_opened_on_the_cache_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = Indexer::create(&tmp.path().join("index")).unwrap();
+        let seg = TranscriptIndexer::create(&tmp.path().join("transcripts-index")).unwrap();
+        for (what, dir) in [
+            ("记忆索引", format!("{:?}", mem.index.directory())),
+            ("段索引", format!("{:?}", seg.index.directory())),
+        ] {
+            assert!(
+                dir.contains("CacheDirectory"),
+                "{what}的目录类型不对：{dir}"
+            );
+        }
+    }
 
     fn m(id: &str, body: &str, type_: MemoryType, status: MemoryStatus) -> Memory {
         Memory {
