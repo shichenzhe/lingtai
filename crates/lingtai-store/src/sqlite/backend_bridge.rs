@@ -413,11 +413,6 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.purge_user_data(&username, scope, &operator)).await
     }
 
-    async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        let store = self.clone();
-        on_blocking_pool(move || store.random_active_episodic(n)).await
-    }
-
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
         on_blocking_pool(move || store.recent_active_episodic(limit)).await

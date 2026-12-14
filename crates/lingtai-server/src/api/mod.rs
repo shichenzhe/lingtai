@@ -490,9 +490,10 @@ const DREAM_EVENT_KINDS: [&str; 6] = [
     lingtai_dream::EVENT_DREAM_QUALITY,
 ];
 
-/// 六键里 pass 已退役的两类：键保留、恒 null，**不回放**——回放会让存量
+/// 六键里 pass 已退役的三类：键保留、恒 null，**不回放**——回放会让存量
 /// 部署永远显示退役前的最后一份报告。
-const DREAM_RETIRED_KINDS: [&str; 2] = [
+const DREAM_RETIRED_KINDS: [&str; 3] = [
+    lingtai_dream::EVENT_DREAM_AUDIT,
     lingtai_dream::EVENT_DREAM_DECAY,
     lingtai_dream::EVENT_DREAM_QUALITY,
 ];
@@ -521,12 +522,12 @@ pub(crate) struct DailyCounts {
 /// daily 窗宽（R7-J）：30 天零日补齐，days 轴 = 今日往前含今日。
 const DAILY_DAYS: u32 = 30;
 
-/// 一次组装统计视图：`stats_counts` 单查询聚合 + dream 段在役四类最新
-/// payload 回放（退役两类恒 null）+ 最近 20 条事件 + 三组按日计数
+/// 一次组装统计视图：`stats_counts` 单查询聚合 + dream 段在役三类最新
+/// payload 回放（退役三类恒 null）+ 最近 20 条事件 + 三组按日计数
 /// （30 天零日补齐）。
 pub(crate) async fn stats_view(lt: &Lingtai) -> anyhow::Result<StatsView> {
     let counts = lt.store.stats_counts().await?;
-    // 只回放在役的四类；退役两类不进查询，落段时取不到即 null
+    // 只回放在役的三类；退役三类不进查询，落段时取不到即 null
     let replayed: Vec<&str> = DREAM_EVENT_KINDS
         .iter()
         .copied()

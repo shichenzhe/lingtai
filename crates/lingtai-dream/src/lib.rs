@@ -1,11 +1,11 @@
-//! lingtai-dream：L2 离线提炼七 pass。周期调度在 lingtai-server 的
-//! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（cross_check 与
-//! write_check 为 encode 内挂的两道写入时检查，不占独立序位）。
+//! lingtai-dream：L2 离线提炼六 pass。周期调度在 lingtai-server 的
+//! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（encode 内挂两道
+//! 写入时检查——纵向校验 [`write_check`] 与横向对账 cross_check，不占
+//! 独立序位）。
 //!
 //! | pass | 函数 | 一行职责 | 水位键/幂等 | 模型路由 |
 //! |------|------|----------|-------------|----------|
-//! | encode | [`encode_pass`] | transcripts → active episodic 记忆（逐 owner，自动批准） | `enc:o:` 水位 + 内容寻址判重 | main（内挂两道写入时检查走 small） |
-//! | audit | [`fn@audit_pass`] | 随机抽查 active episodic 对照底账三分支仲裁 | 无水位（每轮独立抽样） | small |
+//! | encode | [`encode_pass`] | transcripts → active episodic 记忆（逐 owner，入库前逐条写入时校验，自动批准） | `enc:o:` 水位 + 内容寻址判重 | main（内挂两道写入时检查走 small） |
 //! | upgrade | [`upgrade_pass`] | episodic → semantic 升格提炼 | `lt:e:` 指针 + `ug:` memo | main |
 //! | merge | [`merge_pass`] | 语义等价对自动归并（早入者归档、后入者保留） | `nm:`/`mj:` memo（含代际水位） | small |
 //! | profile | [`profile_pass`] | 逐 owner（∪ team）画像归纳 | `pf:o:` 水位 | main |
@@ -14,15 +14,15 @@
 //!
 //! 降级铁则、稳态安静与全量调参见 docs/architecture.md §7。
 
-/// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；cross_check 为 encode 内挂不在序）
-pub const PASS_ORDER: &[&str] = &[
-    "encode", "audit", "upgrade", "merge", "profile", "entity", "promote",
-];
+/// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；两道写入时
+/// 检查为 encode 内挂不在序）
+pub const PASS_ORDER: &[&str] = &["encode", "upgrade", "merge", "profile", "entity", "promote"];
 
 /// dream pass 的落库事件 kind（值 = events 表 wire 契约，落库与消费面一律
-/// 引常量勿手抄字面量；常量序 = 定义序非执行序）。DECAY / FEEDBACK / LINK /
-/// QUALITY 四个 pass 已退役，常量留给存量事件与只读目录。
+/// 引常量勿手抄字面量；常量序 = 定义序非执行序）。AUDIT / DECAY / FEEDBACK /
+/// LINK / QUALITY 五个 pass 已退役，常量留给存量事件与只读目录。
 pub const EVENT_DREAM_ENCODE: &str = "dream.encode";
+// pass 已退役：常量留给存量事件与只读目录
 pub const EVENT_DREAM_AUDIT: &str = "dream.audit";
 pub const EVENT_DREAM_UPGRADE: &str = "dream.upgrade";
 pub const EVENT_DREAM_MERGE: &str = "dream.merge";
@@ -70,7 +70,6 @@ mod event_kind_locks {
     }
 }
 
-pub mod audit_pass;
 pub mod common;
 pub mod cross_check;
 pub mod encode;
@@ -82,7 +81,6 @@ pub mod redact;
 pub mod upgrade;
 pub mod write_check;
 
-pub use audit_pass::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 pub use encode::{ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use entity::{ENTITY_SYSTEM_PROMPT, EntityReport, entity_pass};
@@ -101,9 +99,7 @@ mod pass_order_tests {
     fn pass_order_matches_sched_sequence() {
         assert_eq!(
             crate::PASS_ORDER,
-            &[
-                "encode", "audit", "upgrade", "merge", "profile", "entity", "promote"
-            ]
+            &["encode", "upgrade", "merge", "profile", "entity", "promote"]
         );
     }
 }

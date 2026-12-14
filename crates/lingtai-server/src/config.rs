@@ -359,8 +359,6 @@ impl Default for GenCfg {
 /// `schedule_secs`（逐 owner：owners = transcripts DISTINCT owner，
 /// 各自 `enc:o:<owner>` 水位，落库 scope 经 `scope_of_owner(owner,
 /// default_user)` 映射）；
-/// 纠错级接 `audit_sample`
-/// （每轮 encode 后同轮随机抽查的 active episodic 条数，0 = 关闭）；
 /// 升级级接 `upgrade_scan`（每轮同轮扫描的最近 active
 /// episodic 窗口条数，0 = 关闭升级级含批准对账）；归并级接
 /// `merge_scan`（每轮同轮扫描的最近 active 记忆窗口条数，0 = 关闭
@@ -371,8 +369,8 @@ impl Default for GenCfg {
 /// 见 lingtai-dream profile 模块）。接
 /// `invalidate_on_rewrite`（会话回退软失效联动开关，缺省开——false =
 /// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。接 `audit_on_write`
-///（on-write 横向对账开关，缺省开——encode
-/// 每条新记忆入库后的同 scope 矛盾裁决，见 lingtai-dream cross_check）。
+///（encode 写入时检查的开关，缺省开——入库前逐条纵向校验、入库后的
+/// 同 scope 横向对账，见 lingtai-dream write_check / cross_check）。
 /// 接晋升级五键（spec §2.2：`promote`/`promote_scan`/
 /// `promote_confidence_floor`/`generalize_confidence_floor`/
 /// `promote_dedup_sim`——晋升级的总开关/扫描窗/L1、L2 人审阈与
@@ -387,21 +385,19 @@ pub struct DreamCfg {
     pub schedule_secs: u64,
     /// owner=="default" 的 dream 落库映射用户（`scope_of_owner`）：
     /// 未鉴权/单 token 部署的 transcripts 恒落 owner "default"，其编码落点、
-    /// audit 指针反解（`owner_of_scope` 为本映射之逆）、画像级聚合库三处
+    /// scope 反解（`owner_of_scope` 为本映射之逆）、画像级聚合库三处
     /// 同源消费本键——映射为 `personal:<default_user>`（**改前行为保持**，
     /// 配置过非 "default" 值的存量部署落点零漂移）；具名 owner
     /// 恒落 `personal:<owner>` 不受此键影响。水位键恒按原始 owner 命名
     /// 空间（`enc:o:<owner>` / `pf:o:<owner>`），映射只作用于落库 scope
     /// 与反解。缺省 "default"。
     pub default_user: String,
-    /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
-    pub audit_sample: usize,
     /// 升级级每轮扫描的最近 active episodic 窗口条数（无水位；0 = 关闭
     /// 升级级，含批准对账）。
     pub upgrade_scan: usize,
     /// 归并级每轮扫描的最近 active 记忆窗口条数（无水位；0 = 关闭归并级）。
     pub merge_scan: usize,
-    /// LLM 五级管道敏感信息脱敏：true = 送 LLM 的
+    /// LLM 管道敏感信息脱敏：true = 送 LLM 的
     /// transcript/记忆文本与产出的 memory body 双重过滤（命中计报告
     /// `redacted`）；false = 直通。**缺省 true**（安全默认）。
     pub redact: bool,
@@ -418,13 +414,13 @@ pub struct DreamCfg {
     /// 在案——spec §12.10-4 铁则例外裁定；既有测试与七脚本不覆盖
     /// Rewrite 重报场景，零漂移照绿为证）。
     pub invalidate_on_rewrite: bool,
-    /// on-write 横向对账开关（spec 薄弱点②）：true = encode 每条
-    /// 新记忆入库后同轮横向对账（同 scope 近邻检索 → 智能门 → LLM 矛盾
-    /// 裁决——supersede 旧条归档 + `memories.approved`
+    /// encode 写入时检查开关：true = 每条候选记忆入库前对照源段原文做
+    /// 纵向校验（有据与不可证照写；相反且给得出更正则换正文；相反无
+    /// 更正留 pending），入库后同轮横向对账（同 scope 近邻检索 → 智能门 →
+    /// LLM 矛盾裁决——supersede 旧条归档 + `memories.approved`
     /// pipeline=audit_on_write 事件 / new_suspect 新条 conflict 进
-    /// /review 安全阀，见 lingtai-dream cross_check 模块）；false = 钩子
-    /// 整体短路（encode 路径逐字节零漂移）。**缺省 true**（有意
-    /// 行为变更，用户授权链：薄弱点②推进——台账记翻案锚与成本 caveat）。
+    /// /review 安全阀，见 lingtai-dream cross_check 模块）；false = 两道
+    /// 检查整体短路。**缺省 true**。
     pub audit_on_write: bool,
     /// 晋升级总开关（spec §2.2）：true = entity 之后同轮跑
     /// [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 + L2
@@ -1023,7 +1019,6 @@ impl Default for DreamCfg {
         Self {
             schedule_secs: 3600,
             default_user: "default".into(),
-            audit_sample: 20,
             upgrade_scan: 2000,
             merge_scan: 1000,
             redact: true,

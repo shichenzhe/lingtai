@@ -279,6 +279,7 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "会话编码",
         en: "Transcript encoding",
     },
+    // pass 已退役：目录项保留，旧事件靠它取标题
     EventKindInfo {
         kind: lingtai_dream::EVENT_DREAM_AUDIT,
         zh: "质量抽查",

@@ -15,7 +15,7 @@
 #   DEVLOG_LLM_URL    omlx 根，缺省 http://127.0.0.1:8002/v1
 #   DEVLOG_LLM_KEY    omlx Bearer 密钥（**必填**——真实密钥不再内置缺省，
 #                     M35 终审 F-4；缺失在探活前 FAIL 指路 export）
-#   DEVLOG_CHAT_MODEL 编码/审计/升格/归并/画像 chat 模型，缺省
+#   DEVLOG_CHAT_MODEL 编码/判别/升格/归并/画像 chat 模型，缺省
 #                     qwen3.8-27b-4bit（非 thinking，无 enable_thinking 键
 #                     ——模板不发送该键；模型名含 Qwen3.6/Thinking 时自动
 #                     追加 enable_thinking = false）
@@ -136,7 +136,6 @@ dims = 1024
 
 [dream]
 schedule_secs = 5
-audit_sample = ${DEVLOG_AUDIT_SAMPLE:-2}
 upgrade_scan = ${DEVLOG_UPGRADE_SCAN:-10}
 merge_scan = ${DEVLOG_MERGE_SCAN:-10}
 profile = true

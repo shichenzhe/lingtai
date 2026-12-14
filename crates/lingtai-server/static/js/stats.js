@@ -21,7 +21,7 @@ const STATUS_TAG = {
   active: ["green", t("stat.status.active")], pending: ["gold", t("stat.status.pending")],
   conflict: ["red", t("stat.status.conflict")], archived: ["default", t("stat.status.archived")],
 };
-const PASS_NAME = { encode: t("stat.pass.encode"), audit: t("stat.pass.audit"),
+const PASS_NAME = { encode: t("stat.pass.encode"),
   upgrade: t("stat.pass.upgrade"), merge: t("stat.pass.merge") };
 
 // M113/R7-J 三组时序柱图（纯 SVG 零依赖）：30 天日粒度柱、hover
@@ -69,15 +69,15 @@ async function reload() {
 
 // 错误事件判定（实核 lingtai-dream 落库面）：无独立 error kind、payload
 // 无 error 字段——错误以计数键散布在 dream.* 报告事件 payload（encode 六键
-// encode.rs:858-877、audit errors audit_pass.rs:451、entity skipped_invalid
+// encode.rs、写入时校验 check_errors、entity skipped_invalid
 // entity.rs:460、merge/upgrade/profile 族 skipped_llm_error 等）：错误计数键
 // 顶层 + promote l1/l2 嵌套子对象。任一键值 > 0 即计为
 // 错误事件；errorCount = 该 filter 的 length。
 const ERR_PAYLOAD_KEYS = [
   "errors", "skipped_llm_error", "skipped_parse_fail", "on_write_errors",
-  "skipped_bad_item", "add_failed", "fail_capped", "skipped_invalid",
+  "check_errors", "skipped_bad_item", "add_failed", "fail_capped", "skipped_invalid",
 ];
-// 错误事件判定：顶层计数键（encode/audit/entity 族）+ 嵌套子对象
+// 错误事件判定：顶层计数键（encode/entity 族）+ 嵌套子对象
 // （promote l1/l2——嵌套键同清单扫描）
 const payloadErrCount = (p) => {
   if (!p || typeof p !== "object") return 0;
@@ -325,8 +325,8 @@ ${obsHtml}
 
 function dreamSummary(pass, p) {
   const keys = {
-    encode: ["transcripts_scanned", "memories_created", "skipped_dup", "redacted"],
-    audit: ["checked", "flagged"],
+    encode: ["transcripts_scanned", "memories_created", "skipped_dup", "redacted",
+      "check_pending", "check_errors"],
     upgrade: ["promoted"],
     merge: ["merged"],
   }[pass] ?? [];

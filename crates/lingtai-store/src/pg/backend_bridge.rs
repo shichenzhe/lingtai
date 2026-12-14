@@ -263,10 +263,6 @@ impl StoreBackend for PgStore {
         self.purge_user_data(username, scope, operator).await
     }
 
-    async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        self.random_active_episodic(n).await
-    }
-
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         self.recent_active_episodic(limit).await
     }

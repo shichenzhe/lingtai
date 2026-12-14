@@ -36,11 +36,6 @@ pub struct GovernanceCfg {
     /// 同 scope top-1 分数 ≥ x → 留人审；None = 预检关。BM25 分数未归一，
     /// 经验校准靠 stats 自动批质量两键回流。
     pub auto_approve_conflict_floor: Option<f64>,
-    /// audit contradictory 自动失效置信门槛（M101 A5-2，缺省 None =
-    /// 现行为零漂移：contradictory 全自动 Archived 如旧）。Some(θ) 时
-    /// LLM 裁决 confidence < θ 的 contradictory 降级 unverifiable 进人审
-    ///（M86 阈值模式镜像）。
-    pub audit_auto_confidence: Option<f64>,
     /// 写入面原子化抽取主开关（M102 R4-D1，缺省 false 零漂移）：true 且
     /// `[llm.chat]` 在场时 DirectBackend 注入 [`lingtai_mcp::AddExtractor`]
     /// ——memory_add 长文本 LLM 拆 N 条原子事实（拆分非覆盖，全走

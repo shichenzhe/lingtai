@@ -839,9 +839,9 @@ fn config_dream_invalidate_on_rewrite_two_states() {
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
     assert!(cfg.dream.invalidate_on_rewrite, "段缺失 → 缺省开");
     // 部分键：本键缺失 → 缺省；其余 dream 键不受扰
-    let cfg = parse_cfg("[dream]\naudit_sample = 5\n");
+    let cfg = parse_cfg("[dream]\nupgrade_scan = 5\n");
     assert!(cfg.dream.invalidate_on_rewrite);
-    assert_eq!(cfg.dream.audit_sample, 5);
+    assert_eq!(cfg.dream.upgrade_scan, 5);
     // 显式关
     let cfg = parse_cfg("[dream]\ninvalidate_on_rewrite = false\n");
     assert!(
@@ -865,9 +865,9 @@ fn config_dream_audit_on_write_two_states() {
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
     assert!(cfg.dream.audit_on_write, "段缺失 → 缺省开");
     // 部分键：本键缺失 → 缺省；其余 dream 键不受扰
-    let cfg = parse_cfg("[dream]\naudit_sample = 5\n");
+    let cfg = parse_cfg("[dream]\nupgrade_scan = 5\n");
     assert!(cfg.dream.audit_on_write);
-    assert_eq!(cfg.dream.audit_sample, 5);
+    assert_eq!(cfg.dream.upgrade_scan, 5);
     // 显式关
     let cfg = parse_cfg("[dream]\naudit_on_write = false\n");
     assert!(
@@ -977,9 +977,20 @@ fn config_dream_entity_graph_defaults_override_and_clamp() {
     assert!(toml::from_str::<ServeConfig>("[dream.entity_graph]\nhops = -1\n").is_err());
     assert!(toml::from_str::<ServeConfig>("[dream.entity_graph]\nhops = 1.5\n").is_err());
     // 与 [dream] 平级键互不扰（部分段缺省）
-    let cfg = parse_cfg("[dream]\naudit_sample = 5\n[dream.entity_graph]\nenabled = true\n");
+    let cfg = parse_cfg("[dream]\nupgrade_scan = 5\n[dream.entity_graph]\nenabled = true\n");
     assert!(cfg.dream.entity_graph.enabled);
-    assert_eq!(cfg.dream.audit_sample, 5);
+    assert_eq!(cfg.dream.upgrade_scan, 5);
+}
+
+/// 已退役的两个键不再可解析：存量配置带着它们启动会失败，错误里报出
+/// 键名（不设兼容期）。
+#[test]
+fn retired_audit_keys_are_rejected_with_key_name() {
+    let e = toml::from_str::<ServeConfig>("[dream]\naudit_sample = 5\n").unwrap_err();
+    assert!(e.to_string().contains("audit_sample"), "{e}");
+    let e =
+        toml::from_str::<ServeConfig>("[governance]\naudit_auto_confidence = 0.7\n").unwrap_err();
+    assert!(e.to_string().contains("audit_auto_confidence"), "{e}");
 }
 
 // ---- 参考配置件：config.example.toml / config.server.example.toml ----
@@ -1037,7 +1048,6 @@ fn reference_config_effective_keys() -> Vec<String> {
         // [dream]
         "dream.schedule_secs",
         "dream.default_user",
-        "dream.audit_sample",
         "dream.upgrade_scan",
         "dream.merge_scan",
         "dream.redact",

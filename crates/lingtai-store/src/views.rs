@@ -301,10 +301,6 @@ impl MemoriesRef<'_> {
         self.inner.memory_ids_after(after_id, limit).await
     }
 
-    pub async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        self.inner.random_active_episodic(n).await
-    }
-
     pub async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         self.inner.recent_active_episodic(limit).await
     }

@@ -3213,6 +3213,13 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         ))
         .await
         .unwrap();
+    lt.store
+        .append_event(&dream_ev(
+            lingtai_dream::EVENT_DREAM_AUDIT,
+            serde_json::json!({"checked": 20, "superseded": 1, "coexist": 0, "unverifiable": 0}),
+        ))
+        .await
+        .unwrap();
 
     // 自动批质量两键语料（additive auto_review 段）：reason 前缀
     // `auto:confidence` 才计入（dream 管道的 `auto: encode` 等不混入）；
@@ -3352,7 +3359,12 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         v["dream"]["decay"]
     );
     assert!(v["dream"]["quality"].is_null());
-    assert!(v["dream"]["audit"].is_null());
+    // audit 已退役：存量事件仍在表里，同样不再回放
+    assert!(
+        v["dream"]["audit"].is_null(),
+        "退役键不得回放存量事件：{}",
+        v["dream"]["audit"]
+    );
     assert!(v["dream"]["upgrade"].is_null());
     assert!(v["dream"]["merge"].is_null());
     // events_tail：截 20、最新在前、每项只 kind/actor/at 三键
@@ -3394,9 +3406,8 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
     );
 }
 /// （M21 冻结面）`dream.link` 事件进事件流但不进 stats 聚合：/api/stats
-/// 的 dream 段恒六键（encode/audit/upgrade/merge/decay/quality——quality
-/// 为 2026-12-08 分层质量审计 additive 键；decay / quality 已退役、恒
-/// null）——link 报告经 events_tail/事件查询面可见，stats 面零触碰
+/// 的 dream 段恒六键（encode/audit/upgrade/merge/decay/quality——
+/// audit / decay / quality 已退役、恒 null）——link 报告经 events_tail/事件查询面可见，stats 面零触碰
 /// （R-M21-4 冻结铁则）。
 #[tokio::test]
 async fn stats_dream_section_stays_six_keys_with_link_events() {

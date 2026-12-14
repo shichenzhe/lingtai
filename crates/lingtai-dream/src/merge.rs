@@ -60,7 +60,7 @@
 //! 失败分类沿编码级（encode.rs）：单对失败（HTTP 4xx/5xx、JSON 解析
 //! 失败）→ 计数跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`
 //! （无水位，下轮重扫最近窗口）；`scan=0` → 全零报告（归并级整体
-//! 关闭，与 `audit_sample=0` 同语义）。
+//! 关闭）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -390,7 +390,7 @@ pub async fn merge_pass(
 ///   失败（T2 fix Important-1 同模式）。
 ///
 /// 非查询类 store 读失败（`knn`/`get_all_vectors`）仍按"底账读写失败 →
-/// 整轮 Err"上抛，与 encode/audit 同口径。
+/// 整轮 Err"上抛，与 encode 同口径。
 async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(Memory, Memory)>> {
     // 分组：(type_str, scope) 键 → 组序按窗口首见、组内按窗口序（确定）
     let mut groups: Vec<((String, String), Vec<&Memory>)> = Vec::new();

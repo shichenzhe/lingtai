@@ -391,14 +391,14 @@ async fn near_miss_records_pair_in_event_without_touching() {
 
 #[tokio::test]
 async fn conflict_and_archived_members_do_not_participate() {
-    // conflict/audit 已置位（非 active）的记忆不参与窗口：即使向量最近也
+    // conflict 已置位（非 active）的记忆不参与窗口：即使向量最近也
     // 不进对——knn 的 KnnFilter（statuses=[active]，R-M4-1）与窗口状态
     // 过滤双保险
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     let (m1, m2) = seed_near_pair(&lt).await;
 
-    // 冲突成员（audit 置位口径）与归档成员，向量都比 m1/m2 更近
+    // 冲突成员与归档成员，向量都比 m1/m2 更近
     let conflict = add_active(
         &lt,
         MemoryType::Episodic,
@@ -424,14 +424,9 @@ async fn conflict_and_archived_members_do_not_participate() {
         .upsert_vector(&archived.id, 2, &[0.994, 0.1])
         .await
         .unwrap();
-    lt.set_status(
-        &conflict.id,
-        MemoryStatus::Conflict,
-        "tester",
-        "audit: 测试置冲突",
-    )
-    .await
-    .unwrap();
+    lt.set_status(&conflict.id, MemoryStatus::Conflict, "tester", "测试置冲突")
+        .await
+        .unwrap();
     lt.set_status(
         &archived.id,
         MemoryStatus::Archived,

@@ -11,7 +11,7 @@
 //!
 //! owners 集：`transcript_owners()` ∪ memories 中
 //! personal 前缀持有者经 [`crate::common::owner_of_scope_str`] 逆映射的
-//! owner 集（与 T3 audit 逆映射同源）——只有 transcripts 的 owner、只有
+//! owner 集——只有 transcripts 的 owner、只有
 //! 手工记忆的 personal 库持有者都各自归纳；画像件本身也是 personal 持有
 //! 者，owner 不会因 transcripts 清空而丢轮。（spec §A2）再并 **team
 //! scope 持有者**（[`team_of_scope_str`]：`team:` 前缀库取前两段

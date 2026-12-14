@@ -2413,8 +2413,7 @@ fn embedder_for(base: &str) -> lingtai_search::vector::Embedder {
     .unwrap()
 }
 
-/// 直查 memory_versions 的 reason（M43 落款断言用，沿 audit 测试同款
-/// 只读连接）。
+/// 直查 memory_versions 的 reason（M43 落款断言用，只读连接）。
 fn version_reasons(data_dir: &std::path::Path, memory_id: &str) -> Vec<String> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
     let mut stmt = conn
@@ -2619,7 +2618,7 @@ async fn audit_on_write_hook_supersedes_contradicting_old() {
 
 /// M43 失败语义（encode 主路优先）：对账调用 HTTP 5xx → on_write_errors
 /// 计数跳过——encode 产出保留、水位照推、旧条不动、无 audit_on_write
-/// 事件（与 audit 整轮 Err 的差异锚：钩子失败不阻断 encode 主路）。
+/// 事件（钩子失败不阻断 encode 主路）。
 #[tokio::test]
 async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
     let dir = tempfile::tempdir().unwrap();

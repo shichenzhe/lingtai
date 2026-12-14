@@ -1495,12 +1495,6 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         )
         .await
     }
-    async fn random_active_episodic(
-        &self,
-        n: u32,
-    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
-        lingtai_store::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
-    }
     async fn recent_active_episodic(
         &self,
         limit: u32,
@@ -3972,7 +3966,7 @@ async fn tools_coverage_direct() {
 use lingtai_llm::{ChatCfg, ChatClient};
 use lingtai_mcp::{AddExtractor, ExtractCfg};
 
-/// 假 chat：对 `/chat/completions` 恒回 `content`（audit_pass 先例同款）。
+/// 假 chat：对 `/chat/completions` 恒回 `content`（encode 测试同款）。
 async fn chat_returning(content: &str) -> (MockServer, AddExtractor) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

@@ -770,22 +770,6 @@ impl PgStore {
         Ok(final_target)
     }
 
-    /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
-    pub(crate) async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        let rows = sqlx::query(&format!(
-            "SELECT {MEMORY_COLS} FROM memories
-             WHERE type = $1 AND status = $2
-             ORDER BY RANDOM() LIMIT $3"
-        ))
-        .bind(MemoryType::Episodic.as_str())
-        .bind(MemoryStatus::Active.as_str())
-        .bind(n as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("random active episodic")?;
-        rows.iter().map(row_to_memory).collect()
-    }
-
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 SQLite 版同口径）。升级级扫描窗口。
     pub(crate) async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {

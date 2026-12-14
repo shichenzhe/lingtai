@@ -249,8 +249,7 @@ pub struct EncodeReport {
     pub trigger_dropped: usize,
     /// on-write 横向对账计数（additive；`audit_on_write=false` 时恒 0
     /// ——钩子整体短路零漂移）：裁决落定数（含 consistent/coexist/
-    /// unverifiable/supersede/new_suspect——「对账过」口径与 audit 的
-    /// checked 同族）。
+    /// unverifiable/supersede/new_suspect——「对账过」口径）。
     pub on_write_checked: usize,
     /// supersede——旧条被新代旧归档数。
     pub on_write_superseded: usize,
@@ -896,8 +895,8 @@ async fn encode_owner(
                 // LLM 裁决 + supersede/new_suspect 动作，见
                 // [`crate::cross_check`]）。`audit_on_write=false` 整体短路
                 // （encode 路径逐字节零漂移）；钩子失败一律计数跳过不阻断
-                // encode 主路（增益件非正确性前置——与 audit 整轮 Err 的
-                // 语义差异见 cross_check 模块文档）
+                // encode 主路（增益件非正确性前置，语义见 cross_check
+                // 模块文档）
                 if audit_on_write {
                     match crate::cross_check::cross_check(
                         lt,

@@ -2,7 +2,8 @@
 //!
 //! - **输入侧**：送 LLM 的 user 内容（transcript content / 记忆 title+body）
 //!   含凭据时替换为 `[REDACTED:<类>]`，凭据原文不进请求体；
-//! - **产出侧**：encode/upgrade 产出的 memory body 入库前再过一遍；
+//! - **产出侧**：encode/upgrade 产出的 memory body 入库前再过一遍（encode
+//!   写入时校验的输入侧与更正产出侧在 tests/write_check.rs）；
 //! - **关态**（`redact = false`）：直通——LLM 请求体与产出的 body 原样；
 //! - **报告**：`redacted` 计数 = 输入侧 + 产出侧命中总和；事件 payload 同步。
 
@@ -172,82 +173,6 @@ async fn encode_redact_off_passes_through() {
         mems[0].body.contains("AKIAIOSFODNN7EXAMPLE"),
         "关态产出直通"
     );
-}
-
-/// audit：memory title/body 与 transcript content 送 LLM 前脱敏。
-#[tokio::test]
-async fn audit_redacts_memory_and_transcript_input() {
-    let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    // 造一条 active episodic（sources 指向 transcript）
-    let m = lingtai_types::model::NewMemory {
-        type_: MemoryType::Episodic,
-        scope: "personal:hjx".into(),
-        title: Some("连接串记录".into()),
-        body: format!("部署用 {SECRET_CONTENT} 完成。"),
-        confidence: 0.8,
-        status: MemoryStatus::Active,
-        tags: vec![],
-        sources: vec![],
-        expires_at: None,
-        trigger_at: None,
-        fired_at: None,
-        occurred_at: None,
-    };
-    let mem = lt.add(m).await.unwrap();
-    let t = NewTranscript {
-        owner: "default".into(),
-        machine: "mac1".into(),
-        project: "p".into(),
-        session_id: "s1".into(),
-        agent: "claude-code".into(),
-        content: format!(
-            "日志：token ghp_16C7e42F292c6912E7710c838347Ae178B4a 泄露。{SECRET_CONTENT}"
-        ),
-        untrusted: false,
-    };
-    let tr = lt
-        .store
-        .upsert_transcript_tristate_timed(&t, None)
-        .await
-        .unwrap()
-        .record;
-    // sources 换成 transcript 指针
-    let updated = lingtai_types::model::NewMemory {
-        type_: MemoryType::Episodic,
-        scope: "personal:hjx".into(),
-        title: Some("连接串记录".into()),
-        body: format!("部署用 {SECRET_CONTENT} 完成。"),
-        confidence: 0.8,
-        status: MemoryStatus::Active,
-        tags: vec![],
-        sources: vec![format!("lt:t:mac1:2026-11-18:{}", tr.id)],
-        expires_at: None,
-        trigger_at: None,
-        fired_at: None,
-        occurred_at: None,
-    };
-    lt.update(&mem.id, &updated, "test", "wire sources")
-        .await
-        .unwrap();
-
-    let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"流水支持"}"#).await;
-    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true, None)
-        .await
-        .unwrap();
-    assert_eq!(rep.checked, 1);
-    assert!(rep.redacted > 0, "开态必须计到：{rep:?}");
-    let body = last_chat_user(&server).await;
-    assert!(
-        !body.contains("ghp_16C7e42F292c6912E7710c838347Ae178B4a"),
-        "transcript 凭据不得进请求"
-    );
-    assert!(
-        !body.contains("sk-abcdefghijklmnop1234"),
-        "memory body 凭据不得进请求"
-    );
-    assert!(body.contains("[REDACTED:github_token"));
-    assert!(body.contains("[REDACTED:conn_string"));
 }
 
 /// upgrade：簇成员 title/body 送 LLM 前脱敏；提议 body 产出侧脱敏。
@@ -485,72 +410,6 @@ async fn upgrade_redacts_proposal_title() {
         "提议 title 须脱敏：{title}"
     );
     assert!(!title.contains("xoxb-1234567890abcdefABCDEF"));
-}
-
-/// B②：audit 的 correction 过滤（M30 三分支仲裁后 LLM 产物的落库面）——
-/// LLM 修正表述回显凭据时，新代旧新条 body 替换为标记、报告计数包含
-/// correction 命中；关态直通对照。
-#[tokio::test]
-async fn audit_redacts_correction_in_new_entry_body() {
-    let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let t = NewTranscript {
-        owner: "default".into(),
-        machine: "mac1".into(),
-        project: "p".into(),
-        session_id: "s1".into(),
-        agent: "claude-code".into(),
-        content: "流水内容：部署完成，配置无误。".into(),
-        untrusted: false,
-    };
-    let tr = lt
-        .store
-        .upsert_transcript_tristate_timed(&t, None)
-        .await
-        .unwrap()
-        .record;
-    let m = lingtai_types::model::NewMemory {
-        type_: MemoryType::Episodic,
-        scope: "personal:hjx".into(),
-        title: Some("部署结论".into()),
-        body: "部署采用蓝绿方式完成，结论与流水一致，正文足够长。".into(),
-        confidence: 0.8,
-        status: MemoryStatus::Active,
-        tags: vec![],
-        sources: vec![format!("lt:t:mac1:2026-11-18:{}", tr.id)],
-        expires_at: None,
-        trigger_at: None,
-        fired_at: None,
-        occurred_at: None,
-    };
-    let mem = lt.add(m).await.unwrap();
-    let (_server, chat) = chat_returning(
-        r#"{"verdict":"contradictory","reason":"部署方式有误","correction":"部署用 gh=piece 完成，token ghp_16C7e42F292c6912E7710c838347Ae178B4a 已泄露"}"#,
-    )
-    .await;
-
-    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true, None)
-        .await
-        .unwrap();
-    assert_eq!(rep.superseded, 1, "{rep:?}");
-    assert!(rep.redacted >= 1, "correction 命中计入报告：{rep:?}");
-    // M30 分支①：旧条归档（superseded by 落款），新条是唯一 active
-    assert_eq!(
-        lt.store.get_memory(&mem.id).await.unwrap().unwrap().status,
-        MemoryStatus::Archived
-    );
-    let active = lt
-        .store
-        .list_memories(None, Some(&MemoryStatus::Active), None, None, None, 10, 0)
-        .await
-        .unwrap();
-    assert_eq!(active.len(), 1, "新代旧：新条是唯一 active");
-    let new_body = &active[0].body;
-    assert!(
-        new_body.contains("[REDACTED:github_token"),
-        "新条 body 须脱敏：{new_body}"
-    );
-    assert!(!new_body.contains("ghp_16C7e42F292c6912E7710c838347Ae178B4a"));
 }
 
 /// B②：merge 的 near_miss reason 过滤——LLM 依据回显凭据时，dream.merge

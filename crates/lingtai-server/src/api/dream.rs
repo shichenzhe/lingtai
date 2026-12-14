@@ -181,8 +181,8 @@ const INVALIDATION_SCAN: u32 = 2000;
 /// 失效摘要段（`/api/stats` additive `invalidation` 段，M101 A5-4/C4
 /// 「审 100 条没人干，看一条异常率摘要有人干」）：扫 dream 自动失效的
 /// 质量观测面——分列计数 = `memories.invalidated` 且 actor=="dream" 按
-/// reason 落款前缀归类（audit 前缀与版本链抑制判定同源单点；decay /
-/// feedback 前缀已无生产者，分列只计历史事件——字面量按规格保留）；
+/// reason 落款前缀归类（decay / feedback / audit 前缀都已无生产者，分列
+/// 只计历史事件——字面量按规格保留）；
 /// `vetoed` = `memories.approved` reason `veto:` 前缀（人工否决恢复可
 /// 观测——异常率的分母校正项）。
 async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
@@ -201,8 +201,8 @@ async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value>
         let Some(r) = ev.payload.get("reason").and_then(|v| v.as_str()) else {
             continue;
         };
-        // decay / feedback 前缀已无生产者（pass 先后退役），分列只计
-        // 历史事件，字面量按规格保留；audit 前缀是现役生产路径
+        // decay / feedback / audit 前缀都已无生产者（pass 先后退役），
+        // 分列只计历史事件，字面量按规格保留
         if r.starts_with("decay candidate: ") {
             by_decay += 1;
         } else if r.starts_with("feedback quarantine: ") {

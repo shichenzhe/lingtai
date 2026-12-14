@@ -1,10 +1,9 @@
-//! on-write 横向对账（spec 薄弱点②）：encode 每条新记忆入库后的
-//! 矛盾发现触发式治理——补「新旧记忆矛盾」的治理空缺（现有覆盖面：
-//! audit=纵向 vs 来源 transcript、merge=语义等价、upgrade=升格归并；
-//! 横向矛盾面零覆盖，矛盾发现此前靠 audit 采样运气）。
+//! on-write 横向对账：encode 每条新记忆入库后的矛盾发现触发式治理
+//! ——补「新旧记忆矛盾」的治理空缺（纵向校验 [`crate::write_check`]
+//! 只管记忆 vs 其来源原文，merge=语义等价、upgrade=升格归并）。
 //!
-//! 形状复用三分支仲裁语义（[`fn@crate::audit_pass`] 的同族先例），对照
-//! 对象不同：audit 纵向（记忆 vs 其来源原文），本模块横向（新记忆 vs
+//! 形状复用三分支仲裁语义（与纵向校验同族），对照对象不同：
+//! write_check 纵向（记忆 vs 其来源原文），本模块横向（新记忆 vs
 //! 同 scope 既有记忆）。单条流程（[`cross_check`]）：
 //!
 //! 1. **近邻检索**（T1 fix1：纯向量 knn——原 hybrid_search 路把新条
@@ -28,7 +27,7 @@
 //!    安静不计数）；
 //! 3. **LLM 对账**（[`CROSS_CHECK_SYSTEM_PROMPT`]）：新记忆 vs 近邻逐对，
 //!    输出 JSON verdict + 一句依据 + 矛盾对象序号（[`parse_verdict`]，
-//!    沿 audit 的裁决解析容错——围栏/闲聊包裹均可提取）；
+//!    裁决解析容错——围栏/闲聊包裹均可提取）；
 //! 4. **动作**（安全语义——**不拒新**，capture 事实不被 LLM
 //!    单方面否决）：
 //!    - **supersede**（新代旧）：旧条 `set_status(Archived, "dream",
@@ -42,20 +41,18 @@
 //!    - **new_suspect**（新疑）：新条照常在场但置 conflict 进 `/review`
 //!      （安全阀保持人工可见；落款指向矛盾旧条——/review 的矛盾原因行）；
 //!    - **consistent / coexist / unverifiable**：不动作（unverifiable 是
-//!      横向对账的诚实不裁，conflict 状态保留给 new_suspect 与 audit 的
-//!      unverifiable 兜底——与 audit 的 unverifiable→conflict 分工不同：
-//!      纵向对账查无原文属证据链断裂，横向两造俱在只是裁不动，不动更安全）。
+//!      横向对账的诚实不裁——conflict 状态只留给 new_suspect：横向两造
+//!      俱在只是裁不动，不动更安全）。
 //!
-//! 失败语义（与 audit 整轮 `Err` 的**有意差异**）：钩子挂在
-//! encode 主路内（每条 add 成功后），整轮 `Err` 会丢 encode 产出——
-//! 横向对账是增益件非正确性前置，故任何失败（LLM 4xx/5xx/**连接不可达**、
-//! 解析失败、动作落库失败、检索失败）一律计数跳过
-//! （`EncodeReport::on_write_errors`），encode 主路照常推进水位。audit
-//! 的「不可达 → 整轮 Err」在本模块退化为单条 skip：不可达若发生在轮首，
-//! encode 自身的 LLM 调用会先失败并保持水位（既有语义不受扰）。
+//! 失败语义：钩子挂在 encode 主路内（每条 add 成功后），整轮 `Err`
+//! 会丢 encode 产出——横向对账是增益件非正确性前置，故任何失败（LLM
+//! 4xx/5xx/**连接不可达**、解析失败、动作落库失败、检索失败）一律计数
+//! 跳过（`EncodeReport::on_write_errors`），encode 主路照常推进水位。
+//! 不可达若发生在轮首，encode 自身的 LLM 调用会先失败并保持水位
+//! （既有语义不受扰）。
 //!
-//! `audit_on_write = false`（DreamCfg 键，缺省 true——有意行为
-//! 变更）时钩子在 encode 侧整体短路，encode 路径逐字节零漂移。
+//! `audit_on_write = false`（DreamCfg 键，缺省 true；同键也管入库前的
+//! 纵向校验）时钩子在 encode 侧整体短路。
 //!
 //! 脱敏面：输入侧（新条与近邻的 title/body）+ 产出侧
 //! （reason 只进调试日志）同过滤，命中经 `redacted` 出参计入 encode
@@ -67,7 +64,7 @@
 //! （payload conflict_id/left/right/kind additive）——既有置 Conflict 行为
 //! 不变；行/事件失败 warn 跳过（Outcome 不改分类，沿事件容错惯例）。
 //! LLM 指不出矛盾对象（old None）时退单侧形态 left=新条、right=NULL
-//! （right NULL = 裁决对象即 left，与 audit unverifiable 单侧同构）。
+//! （right NULL = 裁决对象即 left）。
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
@@ -82,7 +79,7 @@ use lingtai_memory::events::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
 
 use crate::common::strip_code_fence;
 
-/// 横向对账 system prompt（沿 [`crate::audit_pass::AUDIT_SYSTEM_PROMPT`] 的
+/// 横向对账 system prompt（沿 [`crate::write_check::CHECK_SYSTEM_PROMPT`] 的
 /// 形状改造：对象 = 新记忆 vs 同库近邻逐对，输出 JSON verdict + 理由 +
 /// 矛盾对象序号）。
 pub const CROSS_CHECK_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆对账员。一条新记忆刚入库，给你这条新记忆和从同库检出的若干条既有记忆，判断新旧之间是否存在事实矛盾（同一主题上陈述相反或互斥，而非等价重复或视角差异）。
@@ -100,8 +97,7 @@ pub const CROSS_CHECK_NEIGHBORS: usize = 5;
 /// 多花一次 LLM 调用，门紧才会漏检；后续按真实流量标定微调。
 const SCORE_GATE: f32 = 0.35;
 
-/// 单次对账裁决的 max_tokens（一个 verdict 对象 + 一句依据，与 audit
-/// 同额）。
+/// 单次对账裁决的 max_tokens（一个 verdict 对象 + 一句依据）。
 const CROSS_CHECK_MAX_TOKENS: u32 = 1024;
 
 /// 状态翻转落款（[`Lingtai::set_status`] 含索引同步）的 reason 前缀
@@ -348,8 +344,7 @@ pub async fn cross_check(
     {
         Ok(raw) => raw,
         Err(e) => {
-            // 含连接不可达：单条 skip 不 Err（encode 主路优先——与 audit
-            // 整轮 Err 的差异锚，见模块文档）
+            // 含连接不可达：单条 skip 不 Err（encode 主路优先，见模块文档）
             tracing::warn!(memory_id = %new.id, error = %e,
                 "dream audit_write: chat call failed; skip cross-check (encode continues)");
             return Outcome::LlmError;
@@ -635,7 +630,7 @@ fn parse_verdict(raw: &str, neighbors: &[Memory]) -> anyhow::Result<ParsedVerdic
     })
 }
 
-/// 输入侧脱敏的可选标题形态（None 序列化为 null，与 audit 请求体一致）。
+/// 输入侧脱敏的可选标题形态（None 序列化为 null，与纵向校验请求体一致）。
 fn redact_opt(s: &Option<String>, redact: bool, n: &mut usize) -> Option<String> {
     match (redact, s) {
         (true, Some(t)) => {
@@ -686,7 +681,7 @@ mod tests {
 
     #[test]
     fn system_prompt_constant_locked() {
-        // 常量在位（沿 audit prompt 形状改造）；关键措辞抽样锁定
+        // 常量在位；关键措辞抽样锁定
         assert!(CROSS_CHECK_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的记忆对账员"));
         assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("consistent（既有记忆与新记忆不冲突）"));
         assert!(

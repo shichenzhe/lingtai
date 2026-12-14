@@ -160,7 +160,8 @@ keep = 24                   # 快照保留数（滚动清理只留最新 N）
 #                          # 关思考模式提速）；缺省不发送该键，未配键的
 #                          # 既有部署请求形状不变
 
-# [llm.chat_small]         # 判别/抽取小模型：audit/entity/merge/promote
+# [llm.chat_small]         # 判别/抽取小模型：写入时校验/横向对账/
+                            # entity/merge/promote
 # base_url = "http://127.0.0.1:11434/v1"  # 等判别类 pass 走此端点；encode
 # model = "qwen2.5:7b"     # 总结/upgrade/profile 仍走主 [llm.chat]；缺省
 # api_key = "sk-..."      # 不写 = 全部走主模型（现状零漂移）
@@ -201,12 +202,10 @@ schedule_secs = 3600       # dream 调度间隔（秒；钳 ≥1）；0 = 关闭
                             # 循环，启动单次 info）
 default_user = "default"    # owner=="default"（未鉴权/单 token 部署的恒定
                             # owner）的 dream 落库映射用户：encode 落点 /
-                            # audit 指针反解 / profile 聚合库三处同源映射
+                            # scope 反解 / profile 聚合库三处同源映射
                             # personal:<default_user>；具名 owner 恒落
                             # personal:<owner> 不受本键影响；serve 缺省写点
                             #（无 scope 的 memory_add/REST 回填）同源消费
-audit_sample = 20           # 纠错级每轮随机抽查的 active episodic 条数（无
-                            # 水位，每轮独立抽样；0 = 关闭纠错级）
 upgrade_scan = 2000         # 升级级每轮扫描的最近 active episodic 窗口条数
                             #（无水位；0 = 关闭升级级，含批准对账）
 merge_scan = 1000           # 归并级每轮扫描的最近 active 记忆窗口条数（等价
@@ -222,13 +221,16 @@ invalidate_on_rewrite = true  # 会话回退软失效联动：Rewrite 重捕获�
                             # 分叉/改写）后旧 source 记忆批量置 conflict
                             #（软失效不删除，版本链留快照可回滚）；false =
                             # 三态判定仍返回但不联动
-audit_on_write = true      # on-write 横向对账：encode 每条新记忆入库后同
-                            # scope 矛盾裁决（近邻检索 + 智能门 + LLM）：
-                            # supersede = 旧条归档 + memories.approved 审计，
-                            # new_suspect = 新条置 conflict 进人审（不拒
-                            # 新）；失败计数跳过不阻断 encode 主路；false =
-                            # 钩子整体短路。开启成本 caveat：每条新记忆
-                            # +1 次检索、门过后 +1 次 LLM 调用
+audit_on_write = true      # encode 写入时检查（两道，共用本开关）：
+                            # ① 纵向校验——每条候选记忆入库前对照源段原文
+                            # 裁决一次（每条 +1 次判别调用）：有据照写；
+                            # 相反且给得出更正 → 换正文；相反无更正 → 留
+                            # pending 人审（不可证不拦）；② 横向对账——入库后
+                            # 同 scope
+                            # 矛盾裁决（近邻检索 + 智能门 + LLM）：supersede
+                            # = 旧条归档 + memories.approved 审计，new_suspect
+                            # = 新条置 conflict 进人审。检查失败放行、计数
+                            # 跳过，不阻断 encode 主路；false = 两道一并短路
 promote = true              # 晋升级总开关（L1 personal→project 晋升 + L2
                             # project→team 泛化，entity 之后同轮）；false =
                             # 整体短路；缺省开的零动作由 ACL 资格门保证
@@ -292,10 +294,6 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（配套旋钮）：同 scope BM25
 #                          # top-5 任一分数 ≥ 此值 → 留人审（分数未归一，校准走
 #                          # /api/stats auto_review 质量两键回流）
-# audit pass contradictory 置信门槛（M101，缺省不写 = 裁决按面值采信）：
-# LLM 裁决 contradictory 但 confidence 缺失或 < θ → 降级 unverifiable
-# 进人审（安全阀优先于自动归档；需 [llm.*] 在场）
-# audit_auto_confidence = 0.6
 # 写入面原子化抽取（M102，缺省 false = 零漂移）：true 且 [llm.chat]
 # 在场时 memory_add 长文本经 LLM 拆 N 条原子事实（拆分非覆盖，产物全走
 # pending/auto-approve 门；解析失败/事实 <2 条回退原文单条 fail-open；
