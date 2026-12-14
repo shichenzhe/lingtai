@@ -1861,7 +1861,7 @@ fn reject_removed_auth_section_message_guides_migration() {
     );
 }
 
-// ---- M50 Task 2：[auth.ldap] 配置段解析 + 启动校验（Task 4 扩至六条） ----
+// ---- M50 Task 2：[auth.ldap] 配置段解析 + 启动校验（Task 4 扩至六条，现七条） ----
 
 /// 直解 `[auth.ldap]` 段取 [`LdapCfg`]（测试三共用）。
 fn ldap_of(toml: &str) -> LdapCfg {
@@ -2135,7 +2135,7 @@ fn config_auth_ldap_unknown_key_rejected() {
 
 /// 启动装配面接线（[`effective_auth_identities`]，挂
 /// `effective_auth_token` 先例旁）：`[auth.ldap]` 非法 → 启动明确报错
-/// （六条文案透传）；合法但鉴权关闭 → 同样报错（登录态以身份表为
+/// （七条文案透传）；合法但鉴权关闭 → 同样报错（登录态以身份表为
 /// 前提，无 bootstrap token 即无身份表）；合法 + `auth_token` → 装配放行。
 #[tokio::test]
 async fn effective_auth_identities_validates_ldap_section_at_startup() {

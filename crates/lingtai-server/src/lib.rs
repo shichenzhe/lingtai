@@ -59,6 +59,7 @@ pub use config::{
     WebhookCfg, ingest_cfg_roots, role_name, validate_monitor_floats,
 };
 pub use lingtai_identity::ldap::{self, LdapCfg};
+pub use lingtai_identity::login_throttle;
 pub use run::{log_llm_capabilities, run};
 pub use storage::{StorageKind, log_storage_capabilities, open_lingtai};
 
@@ -85,9 +86,10 @@ pub struct AppState {
     /// `/mcp` 两面都不挂限流层（零头零行为，零漂移铁则）。见
     /// [`rate_limit`]。
     pub rate_limiter: Option<Arc<rate_limit::RateLimitStack>>,
-    /// 认证失败节流器（M101 C5）：进程内恒有实例（构造零成本）；
-    /// 审计中间件仅在鉴权开启时挂载（`auth_fail_audit_mw`，auth_mw
-    /// 外层）。stats `auth.invalid_token_5m` 直读面。
+    /// 认证失败节流器：进程内恒有实例；审计中间件仅在
+    /// 鉴权开启时挂载（`auth_fail_audit_mw`，auth_mw 外层）。stats
+    /// `auth.invalid_token_5m` 直读面。登录失败限流的运行态也挂在它
+    /// 下面（`run()` 装配，配了 `[auth.ldap]` 才有）。
     pub auth_fail: Arc<rate_limit::AuthFailThrottle>,
     /// OAuth 运行态：`[auth.oauth]` 在场时 `run()` 装配
     /// （配置快照 + 身份表共享 + 授权码内存态，见 [`oauth::OAuthState`]）；

@@ -37,7 +37,7 @@ English | [简体中文](README.zh-CN.md)
 - **Multi-source ingestion**: sessions from 10 agent products + local document (md/pdf) ingestion
 - **Third-party import**: Cursor, Windsurf, `CLAUDE.md`, and more — a bidirectional loop with five distribution targets
 - **One-line wiring**: `lingtai install` connects five major clients; any MCP client works
-- **Enterprise auth**: LDAP/AD login, one token per machine; remote MCP over OAuth
+- **Enterprise auth**: LDAP/AD login (with failed-login throttling and audit), one token per machine; remote MCP over OAuth
 
 ### Advanced
 

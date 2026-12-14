@@ -27,7 +27,10 @@
 //!   ConnectInfo extension——无 extension fail-open）；
 //! - [`AuthFailThrottle`] + [`auth_fail_audit_mw`]：带凭据 401 的
 //!   `user.login_failed` 节流事件（同指纹 5 分钟窗最多 1 条——防爆破
-//!   事件洪水，Auth0 聚合审计口径）。
+//!   事件洪水，Auth0 聚合审计口径）；
+//! - [`LoginThrottle`]（挂在同一个节流器上）：口令猜测这一面的限流——
+//!   判定即占位，在登录管道里（lingtai-identity `login_core`），这里只放
+//!   装配态（策略 + 运行态）与取址。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -36,9 +39,11 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use lingtai_identity::login_throttle::{LoginGuard, LoginThrottlePolicy, LoginThrottleState};
+use lingtai_identity::middleware::API_LOGIN_PATH;
 
 /// 固定窗长（60s 窗，`rate_limit_per_min` 即窗内配额）。
 const WINDOW: Duration = Duration::from_secs(60);
@@ -348,11 +353,11 @@ pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>, trusted: &[Cidr]) ->
         .unwrap_or(peer)
 }
 
-/// 对端 IP 提取（anon 键数据源）：ConnectInfo extension
+/// 对端 IP 提取（匿名限流的键与登录限流的取址共用）：ConnectInfo extension
 ///（`into_make_service_with_connect_info` 注入）→ IP；无 extension
 ///（oneshot 测试形态）→ None（调用侧 fail-open 放行）。
-fn peer_ip(req: &Request) -> Option<IpAddr> {
-    req.extensions()
+pub(crate) fn peer_ip(extensions: &axum::http::Extensions) -> Option<IpAddr> {
+    extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.ip())
 }
@@ -425,7 +430,7 @@ pub(crate) async fn anon_limit_mw(
     if !in_scope {
         return next.run(req).await;
     }
-    let Some(peer) = peer_ip(&req) else {
+    let Some(peer) = peer_ip(req.extensions()) else {
         return next.run(req).await;
     };
     // 反代后按真实客户端计：对端在受信代理网段内才读 X-Forwarded-For
@@ -468,6 +473,9 @@ const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(300);
 /// [`RateLimiter`] 算法，复用 `Cell`（窗起点 + 计数）。
 pub struct AuthFailThrottle {
     cells: RwLock<HashMap<String, Cell>>,
+    /// 登录失败限流的装配态（认证失败的另一面——口令猜测）；`run()` 按
+    /// 配置填策略与受信代理网段，缺省构造吃缺省策略。
+    pub(crate) login: LoginThrottle,
 }
 
 impl Default for AuthFailThrottle {
@@ -480,7 +488,21 @@ impl AuthFailThrottle {
     pub fn new() -> Self {
         Self {
             cells: RwLock::new(HashMap::new()),
+            login: LoginThrottle::default(),
         }
+    }
+
+    /// 带登录失败限流的策略与受信代理网段（`run()` 装配消费）。
+    pub fn with_login_throttle(
+        mut self,
+        policy: LoginThrottlePolicy,
+        trusted_proxies: Vec<Cidr>,
+    ) -> Self {
+        self.login = LoginThrottle {
+            state: LoginThrottleState::new(policy),
+            trusted_proxies: Arc::from(trusted_proxies),
+        };
+        self
     }
 
     /// 判定 + 计数（写锁内原子）：窗内首见（或出窗翻转）→ `Some(count)`
@@ -519,10 +541,29 @@ impl AuthFailThrottle {
     }
 }
 
-/// `user.login_failed` 事件 kind（沿 `user.*` 族字面量风格；payload 无
-/// username——无效 token 无身份可解析，不进 PURGE_PAYLOAD_KINDS 抹除
-/// 联动白名单合理）。
-const EVENT_USER_LOGIN_FAILED: &str = "user.login_failed";
+/// 登录失败限流的装配态：计数件（进程内常驻，重启清零）+ 策略
+/// （`[auth.ldap]` 的三个 `login_*` 键）+ 受信代理网段（取址规则与匿名
+/// 限流同源，[`client_ip`]）。深语义在 docs/architecture.md §10。
+#[derive(Default)]
+pub(crate) struct LoginThrottle {
+    state: LoginThrottleState,
+    trusted_proxies: Arc<[Cidr]>,
+}
+
+impl LoginThrottle {
+    /// 一次登录调用的上下文：`peer` = 连接对端（没有 ConnectInfo 时
+    /// `None`——地址维度不参与），`forwarded_for` = `X-Forwarded-For`，
+    /// `face` = 入口面标签（审计 payload 的 `face`）。
+    pub(crate) fn context(
+        &self,
+        peer: Option<IpAddr>,
+        forwarded_for: Option<&str>,
+        face: &'static str,
+    ) -> LoginGuard {
+        let ip = peer.map(|peer| client_ip(peer, forwarded_for, &self.trusted_proxies));
+        self.state.guard(ip, face)
+    }
+}
 
 /// 认证失败审计中间件（M101 C5）：挂在 auth_mw **外层**（后 layer =
 /// 先进本层）——请求带凭据且响应 401 时经节流器落 `user.login_failed`
@@ -533,13 +574,18 @@ pub(crate) async fn auth_fail_audit_mw(
     req: Request,
     next: Next,
 ) -> Response {
+    // 登录端点的 401 只来自登录管道（口令错，token 没被判定）——失败事件
+    // 由管道自己落（错口令形态），这里不再按「带了 token」记一条无效 token
+    if req.method() == Method::POST && req.uri().path() == API_LOGIN_PATH {
+        return next.run(req).await;
+    }
     let token = extract_token(req.headers());
     let resp = next.run(req).await;
     if resp.status() == StatusCode::UNAUTHORIZED && !token.is_empty() {
         let key = rate_limit_key(&token);
         if let Some(count) = throttle.should_emit(&key) {
             let ev = lingtai_types::model::NewEvent {
-                kind: EVENT_USER_LOGIN_FAILED.to_string(),
+                kind: lingtai_identity::login::USER_EVENT_LOGIN_FAILED.to_string(),
                 actor: "anonymous".to_string(),
                 payload: serde_json::json!({
                     "reason": "invalid_token",

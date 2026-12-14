@@ -15,7 +15,7 @@ pub struct ServeConfig {
     pub server: ServerCfg,
     /// `[auth]` 段（由 `[auth.ldap]` 复活，窄结构）：
     /// `None` = 段缺失（现状兼容）；`Some` 且 ldap 子段缺失（空段）→
-    /// 既有启动报错路径；`Some(ldap)` → [`validate_ldap`] 六条校验。
+    /// 既有启动报错路径；`Some(ldap)` → [`validate_ldap`] 七条校验。
     pub auth: Option<AuthSection>,
     pub storage: StorageCfg,
     pub backup: BackupCfg,

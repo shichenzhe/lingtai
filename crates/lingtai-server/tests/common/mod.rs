@@ -128,6 +128,27 @@ pub(crate) fn ldap_verifier_test_app_with(
     verifier: std::sync::Arc<dyn lingtai_server::ldap::LdapVerifier>,
     cookie_secure: bool,
 ) -> (axum::Router, Arc<Lingtai>) {
+    ldap_test_app_with_throttle(
+        dir,
+        bootstrap_token,
+        ldap,
+        verifier,
+        cookie_secure,
+        lingtai_server::rate_limit::AuthFailThrottle::new(),
+    )
+}
+
+/// [`ldap_verifier_test_app_with`] 的认证失败节流器变体：登录限流用例
+/// 注入策略与受信代理网段（`with_login_throttle`），其余装配一字不差。
+#[allow(dead_code)]
+pub(crate) fn ldap_test_app_with_throttle(
+    dir: &Path,
+    bootstrap_token: &str,
+    ldap: lingtai_server::LdapCfg,
+    verifier: std::sync::Arc<dyn lingtai_server::ldap::LdapVerifier>,
+    cookie_secure: bool,
+    auth_fail: lingtai_server::rate_limit::AuthFailThrottle,
+) -> (axum::Router, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let state = AppState {
@@ -142,7 +163,7 @@ pub(crate) fn ldap_verifier_test_app_with(
         ldap: Some(ldap),
         ldap_verifier: Some(verifier),
         rate_limiter: None,
-        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        auth_fail: Arc::new(auth_fail),
         oauth: None,
         metrics: None,
         system_config: lingtai_server::api::system::SystemConfigView::from_cfg(
