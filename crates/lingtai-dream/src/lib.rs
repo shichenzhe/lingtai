@@ -1,10 +1,10 @@
 //! lingtai-dream：L2 离线提炼七 pass。周期调度在 lingtai-server 的
-//! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（cross_check 为
-//! encode 内挂的 on-write 对账钩子，不占独立序位）。
+//! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（cross_check 与
+//! write_check 为 encode 内挂的两道写入时检查，不占独立序位）。
 //!
 //! | pass | 函数 | 一行职责 | 水位键/幂等 | 模型路由 |
 //! |------|------|----------|-------------|----------|
-//! | encode | [`encode_pass`] | transcripts → active episodic 记忆（逐 owner，自动批准） | `enc:o:` 水位 + 内容寻址判重 | main（内挂钩子 cross_check 走 small） |
+//! | encode | [`encode_pass`] | transcripts → active episodic 记忆（逐 owner，自动批准） | `enc:o:` 水位 + 内容寻址判重 | main（内挂两道写入时检查走 small） |
 //! | audit | [`fn@audit_pass`] | 随机抽查 active episodic 对照底账三分支仲裁 | 无水位（每轮独立抽样） | small |
 //! | upgrade | [`upgrade_pass`] | episodic → semantic 升格提炼 | `lt:e:` 指针 + `ug:` memo | main |
 //! | merge | [`merge_pass`] | 语义等价对自动归并（早入者归档、后入者保留） | `nm:`/`mj:` memo（含代际水位） | small |
@@ -80,6 +80,7 @@ pub mod profile;
 pub mod promote;
 pub mod redact;
 pub mod upgrade;
+pub mod write_check;
 
 pub use audit_pass::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
@@ -91,6 +92,7 @@ pub use promote::{
     GENERALIZE_SYSTEM_PROMPT, L1Rep, L2Rep, PROMOTE_SYSTEM_PROMPT, PromoteReport, promote_pass,
 };
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};
+pub use write_check::{CHECK_SYSTEM_PROMPT, write_check};
 
 #[cfg(test)]
 mod pass_order_tests {

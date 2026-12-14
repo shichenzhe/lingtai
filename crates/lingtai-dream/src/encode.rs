@@ -43,10 +43,12 @@
 //! 的 `dir_project` 第三档）再落 base——空/非法列零漂移。
 //! 每条新建记忆后台 `tokio::spawn` 嵌入
 //! （不串行等嵌入；失败仅 warn，缺行由 `lingtai embed`
-//! backfill 补齐）。（spec 薄弱点②）起每条 add 成功后挂 on-write
-//! 横向对账钩子（[`crate::cross_check::cross_check`]，DreamCfg
-//! `audit_on_write` 缺省开——有意行为变更；false 时整体短路
-//! 零漂移，钩子失败计数跳过不阻断主路）。
+//! backfill 补齐）。每条候选记忆入库前过写入时校验
+//! （[`crate::write_check`]：对照编码器刚看过的那一段原文裁决一次——
+//! 有据照写，相反且给得出更正则换正文，相反无更正留 pending 人审），
+//! 入库后挂横向对账钩子（[`crate::cross_check::cross_check`]）。
+//! 两道检查共用 DreamCfg `audit_on_write`（缺省开），关时整体短路；
+//! 检查失败放行，不阻断主路。
 //!
 //! prospective memory（主动性内生）起 system prompt 恒拼接
 //! 增补段 [`ENCODE_PROSPECTIVE_ADDENDUM`] 与动态今日锚（[`today_anchor`]
@@ -64,7 +66,10 @@ use lingtai_llm::ChatClient;
 use lingtai_memory::Lingtai;
 use lingtai_types::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, TranscriptRecord};
 
-use lingtai_memory::events::EVENT_MEMORIES_APPROVED;
+use crate::write_check::{
+    Outcome as CheckOutcome, StreakBreaker, Verdict as CheckVerdict, write_check,
+};
+use lingtai_memory::events::{EVENT_MEMORIES_ADDED, EVENT_MEMORIES_APPROVED};
 use lingtai_store::backend::normalize_trigger_at;
 
 use crate::common::{is_unreachable, scope_of_owner, strip_code_fence};
@@ -254,6 +259,16 @@ pub struct EncodeReport {
     /// 对账失败跳过数（LLM 4xx/5xx/不可达、解析失败、动作落库失败、
     /// 检索失败——钩子失败一律计数跳过不阻断 encode 主路）。
     pub on_write_errors: usize,
+    /// 写入时校验计数（`audit_on_write=false` 时恒 0——校验整体短路）：
+    /// 拿到有效判决的条数。
+    pub check_checked: usize,
+    /// 判相反且给得出更正——正文换成更正后入库数。
+    pub check_corrected: usize,
+    /// 判相反无更正——留 pending 人审数。
+    pub check_pending: usize,
+    /// 没拿到有效判决的条数（调用失败、输出不可解析、熔断期间未校验）
+    /// ——这些条目照写 active。
+    pub check_errors: usize,
     /// 输出数组中个别坏条（缺 body/字段类型错）跳过数——逐条容错
     /// （批 15b B2 洞②）：坏条不拖垮整批，好条照入库；有坏条 = 有损
     /// 轮 → fail 计数 +1 不推水位，下轮重扫重试。
@@ -368,11 +383,12 @@ fn normalize_or_drop_trigger_at(m: &mut NewMemory) -> bool {
 /// `redact`：true = LLM 输入侧（content，**先脱敏后截断**
 /// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory title/body）
 /// 双重过滤，命中计入报告；false = 直通。
-/// `audit_on_write`：true = 每条新记忆入库后同轮横向
-/// 对账（[`crate::cross_check::cross_check`]——同 scope 近邻矛盾发现）；
-/// false = 钩子整体短路，encode 路径逐字节零漂移。
-/// `chat_audit`：audit_on_write 钩子的独立 LLM 客户端位
-/// （小模型路由）——cross_check 裁决打此客户端；`chat` 仍只管总结主路。
+/// `audit_on_write`：true = 每条候选记忆入库前过写入时校验
+/// （[`crate::write_check`]——对照源段原文），入库后同轮横向对账
+/// （[`crate::cross_check::cross_check`]——同 scope 近邻矛盾发现）；
+/// false = 两道检查整体短路。
+/// `chat_audit`：两道写入时检查的独立 LLM 客户端位（小模型路由）
+/// ——write_check 与 cross_check 的裁决打此客户端；`chat` 仍只管总结主路。
 /// `encode_prompt`（选择点配套）：encode 级 system prompt 覆盖——
 /// **None / 空白串 = 现行生产常量 [`ENCODE_SYSTEM_PROMPT`] 逐字零漂移**
 /// （缺省铁则）；配置值 trim 后生效。消费动机是消融跑数 D/H 臂的域适配
@@ -455,6 +471,10 @@ pub async fn encode_pass(
         total.on_write_superseded += rep.on_write_superseded;
         total.on_write_flagged += rep.on_write_flagged;
         total.on_write_errors += rep.on_write_errors;
+        total.check_checked += rep.check_checked;
+        total.check_corrected += rep.check_corrected;
+        total.check_pending += rep.check_pending;
+        total.check_errors += rep.check_errors;
         total.skipped_bad_item += rep.skipped_bad_item;
         total.add_failed += rep.add_failed;
         total.fail_capped += rep.fail_capped;
@@ -530,6 +550,8 @@ async fn encode_owner(
     // 本人最后一条已处理 transcript 的 id（本轮结束写回水位；各失败分类
     // 均推进，唯独整轮不可达提前 bail 时不会走到写回）。
     let mut last_processed: Option<&str> = None;
+    // 写入时校验的连续失败熔断器：本轮（本 owner 这一窗）一个
+    let mut check_breaker = StreakBreaker::default();
 
     for t in own {
         let hash = content_hash16(&t.content);
@@ -744,6 +766,62 @@ async fn encode_owner(
                     report.skipped_dup_item += 1;
                     continue;
                 }
+                // 写入时校验（纵向）：入库前对照编码器刚看过的这一段原文
+                // 裁决一次（[`crate::write_check`]）。有据照写；相反且
+                // 给得出更正 → 正文换成更正；相反无更正 → 留 pending
+                // 人审；不可证不拦（测量里这一判的误拦率高，照写）。
+                // `audit_on_write=false` 整体短路；校验失败放行（增益件
+                // 非正确性前置），连续失败熔断后本轮余下条目不再校验。
+                let mut held = None;
+                if audit_on_write {
+                    if !check_breaker.allows() {
+                        report.check_errors += 1;
+                    } else {
+                        match write_check(
+                            chat_audit,
+                            m.title.as_deref(),
+                            &m.body,
+                            &content,
+                            redact,
+                            &mut report.redacted,
+                        )
+                        .await
+                        {
+                            CheckOutcome::Decided {
+                                verdict,
+                                reason,
+                                correction,
+                            } => {
+                                check_breaker.record(true);
+                                report.check_checked += 1;
+                                match verdict {
+                                    CheckVerdict::Consistent | CheckVerdict::Coexist => {}
+                                    CheckVerdict::Unverifiable => {
+                                        tracing::debug!(transcript_id = %t.id, owner, reason = %reason,
+                                            "dream encode: write check unverifiable; written as drafted");
+                                    }
+                                    CheckVerdict::Contradictory
+                                        if !correction.trim().is_empty() =>
+                                    {
+                                        // 标题不带：原题可能同错，更正自含事实
+                                        m.body = correction;
+                                        m.title = None;
+                                        report.check_corrected += 1;
+                                    }
+                                    verdict => {
+                                        m.status = MemoryStatus::Pending;
+                                        report.check_pending += 1;
+                                        held = Some((verdict, reason));
+                                    }
+                                }
+                            }
+                            CheckOutcome::Failed => {
+                                check_breaker.record(false);
+                                report.check_errors += 1;
+                            }
+                        }
+                    }
+                }
                 let mem = match lt.add(m).await {
                     Ok(mem) => mem,
                     Err(e) => {
@@ -756,6 +834,29 @@ async fn encode_owner(
                     }
                 };
                 created += 1;
+                if let Some((verdict, reason)) = held {
+                    // 留 pending：落 memories.added（等人审信号），到此
+                    // 为止——不落 approved、不嵌入、不做横向对账。事件
+                    // 失败不阻断 encode 主链（warn 即可）
+                    if let Err(e) = lt
+                        .append_event(NewEvent {
+                            kind: EVENT_MEMORIES_ADDED.to_string(),
+                            actor: "dream".to_string(),
+                            payload: serde_json::json!({
+                                "memory_id": mem.id,
+                                "scope": mem.scope,
+                            }),
+                        })
+                        .await
+                    {
+                        tracing::warn!(memory_id = %mem.id, error = %e,
+                            "dream encode: append memories.added failed; encode continues");
+                    }
+                    tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner,
+                        verdict = format!("{verdict:?}"), reason = %reason,
+                        "dream encode: memory held pending by write check");
+                    continue;
+                }
                 // 自动批准审计事件（spec §B1）——每条新记忆逐条照落
                 // memories.approved（actor=dream，payload 带 pipeline/
                 // reason `auto:` 前缀，additive 区分人工批准）。事件失败
@@ -880,6 +981,11 @@ async fn encode_owner(
             "on_write_superseded": report.on_write_superseded,
             "on_write_flagged": report.on_write_flagged,
             "on_write_errors": report.on_write_errors,
+            // 写入时校验计数（additive；关态恒 0）
+            "check_checked": report.check_checked,
+            "check_corrected": report.check_corrected,
+            "check_pending": report.check_pending,
+            "check_errors": report.check_errors,
             // 行级 fail 计数三键（批 15b B2，additive）
             "skipped_bad_item": report.skipped_bad_item,
             "add_failed": report.add_failed,
