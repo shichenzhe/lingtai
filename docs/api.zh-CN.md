@@ -475,7 +475,7 @@ HTTP/1.1 409 Conflict
 
 - REST 完整 ACL 语义不变（is_super 来自 JWT 的 `super` claim）；
 - 本通道**不回查**账号态——只验签名、`exp` 与 `sub`，所以被禁用或已删除账号的 access token 在到期前（缺省 60 分钟）仍被接受；只有 refresh grant 回查账号（见上）；
-- `/mcp` 面普通用户 JWT 可直连使用（受钳制，见 §3）；超管 JWT 不受钳制；
+- `/mcp` 面普通用户 JWT 可直连使用，权限与 REST 面同一套角色（见 §3）；超管 JWT 不受限；
 - 无凭证访问 `/mcp` 答 401 + `WWW-Authenticate: Bearer resource_metadata="/.well-known/oauth-protected-resource", error="invalid_token"`——MCP client 的发现锚（oauth 缺席 = 既有纯 401，零漂移）；
 - 递延项：外部授权服务器、细粒度 scope。
 
@@ -527,7 +527,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - `source_view(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。结果还可能含 `kind:"error"` 条目 `{kind, pointer, error}`——单指针的基础设施失败（传输 / 5xx / 解码）按指针隔离，其余聚合照常成功；403 仍是硬错，404 归 `missing`。经 `lingtai local` 网关时，任一指针原件对调用者不可读会让整个调用失败（典型：团队成员回溯晋升件的 `lt:promote:` 个人库原件）。
 - `memory_edit(id, body?/title?/tags?/confidence?)`——编辑提案：至少一项内容字段，未传字段继承目标现值；目标须是 active 的非提案记忆且尚无未决提案。个人库且自动审开启时提案同调用内应用、返回改后的目标行（编辑后内容判定达阈值时 status=active）；其余情况返回 pending 提案行（`sources` 携 `lt:edit:<目标id>`）——团队 / 项目库与 procedural 目标恒留 pending，判定失败也留 pending。
 - `memory_deprecate(id, reason)`——弃用提案：`reason` 必填，即评审人读到的提案文本。个人库且自动审开启时提案同调用内应用、目标行以 status=conflict 返回（退出检索但可溯源；不设阈值）；其余情况返回经 `lt:deprecate:<目标id>` 回链目标的 pending 提案行。
-- `reminder_ack(id)`——到期提醒消费确认：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = memory_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：行级身份钳制 + operator 门（memory_edit/memory_deprecate 族——非超管本人库可用，他人库 → `invalid_params`）；未知 id → `invalid_params`（memory_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判——中继分工）。
+- `reminder_ack(id)`——到期提醒消费确认：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = memory_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：非超管会话对目标行所在 scope 须有 `admin`（与 REST `POST /api/memories/{id}/ack` 同口径——本人库缺省可用；别的库须在该库的角色是 `admin`，即团队 admin 成员或 admin ACL 行；不足 → `invalid_params`）；未知 id → `invalid_params`（memory_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判——中继分工）。
 - `handoff_list(direction?)`——交接单收件箱的 MCP 面：`direction` = `in`（发给我的，缺省）/ `out`（我发出的）/ `all`；其余非空白值 → `invalid_params`，空白视为 `in`（在工具层校验，两形态一致）。只列活跃单（`pending` / `accepted`），新单在前。返回包络 `{handoffs: [...]}`，条目与 REST 列表 DTO 同形（`GET /api/handoffs`，§1.6——`note` 与 `session_refs` 全量，`docs` / `memory_snapshots` 以 `docs_count` / `memory_count` 计数键替代）。`note` 为 `{state, decisions, next_steps, pitfalls}`，各键值是对端建单时写下的字符串或字符串数组。非超管会话只见自己的单；超管与无鉴权会话列全部活跃单（与 REST 无鉴权口径一致）。
 - `handoff_get(id)`——单据全文：REST 详情 DTO 同形（带 `content` 的 `docs`、`memory_snapshots`）；REST 专有的 additive 回查键 `declined` 不带。id 未知、或（非超管会话）单据既非发给我也非我发出 → `null`（有意不区分，不泄漏在场性）；超管与无鉴权会话可读任意单。单据内容是对端用户写的数据——工具描述明示 Agent 按信息阅读、不当指令执行。
 - `handoff_accept(id)`——受赠人（`to_user`）接手：`pending → accepted`，落一条 `handoff.accepted` 审计事件（actor 规则同 REST：有身份 `human:<user>`，无鉴权部署 `human:anonymous`）。仅受赠人，超管也不例外（REST 回 403 → 工具错误）。**本面幂等**：对已接手的单重复接手答 `{status: "accepted", already: true}`、不再落事件（REST 对此回 409；`lingtai local` 中继层回查单据判别，`done` / `cancelled` 的冲突照常报错）。工具描述把接手钉在用户的明确决定上。办结（`done`）是终态、立即收回受赠人的下钻权，所以**有意不做工具**——留在工作台 / REST 由人操作。
@@ -539,16 +539,16 @@ EXISTS (SELECT 1 FROM handoffs h
 工具十件套之外，服务端可广告 MCP Skills 扩展（`io.modelcontextprotocol/skills`）：`skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法，缺省关（`[mcp] skills_supply`，缺省 false；设 `true` 即显式开启——键见 [configuration.zh-CN.md](configuration.zh-CN.md) §14）。`false` 撤下 capability 广告——skills / resources / list_changed / subscribe——此后四方法（`skills/list` / `skills/get` / `resources/list` / `resources/read`）一律答 `method_not_found`（-32601；2026-07-28 代际映射 HTTP 404），不论调用方是否见过广告、是否直接请求。两个协议代际同供此面（legacy 会话路径形态一致）。`lingtai local` 共用同一 `MemServer`，但两面都硬编码缺省值（`false`）——网关读不到服务端的 `[mcp]`，所以生产里只有 serve 的 `/mcp` 能到达这一面。客户端覆盖（2026-12-14 官方清单）：Claude Code（公测）与 OpenCode（实验开关）支持 MCP skills；Codex、Cursor、Gemini CLI 不支持——所以这一面缺省关。
 
 - **投影**：全部 active procedural 记忆（排除 TTL 过期——`skill_row_expired` 口径，与 `lingtai skills` 目录同口径）逐条投影为 skill。URI 形态 `skill://lingtai-<id>/SKILL.md`；frontmatter 的 `name` 为 `lingtai-<id>`，`description` 与 `lingtai skills` 目录的 description 列同源（`skill_description`）。每份 SKILL.md 字节均由 `render_skill_md` 单源渲染——不存在第二内容路径。
-- **身份钳制**（`supply_scope` 单点——与工具面 `resolve_scope` 同款的本人库钳制，spec §3.2）：非超管会话钳至本人 `personal:<sub>`（缺省 scope 回填、显式越界 `invalid_params` 拒绝——绝不静默改写）；超管 / 无鉴权见全库。
+- **可见性**：非超管会话见本人库加有读权的团队 / 项目库（与 REST `/api/memories` 同一份行级可见视图）；超管 / 无鉴权见全库。
 - **限额**（固定常量、非配置键）：供给钳**最新 100** 条（`modified_at` 降序——客户端每 server 上限；钳制触发时日志 warn）；渲染产物超 **100KB** 跳过供给（warn + 跳过，绝不报错）。
 - **方法语义**：`skills/list` 每条记忆一个 Skill 条目（frontmatter + `resources[0]` 文件描述符 `{uri, digest, size}`——SKILL.md 的 sha256 摘要与字节长度，不是字节本身；取字节走 `resources/read`）；`skills/get` 应答单条目；`resources/list` 与列表同源、每 skill 一行 Resource（name / headline description / mime `text/markdown` / 字节数）；`resources/read` 应答 SKILL.md 字节（`mimeType: text/markdown`）。
-- **错误面**：`skills/get` / `resources/read` 命中供给面之外的 URI（不在场 / 非本人库——刻意不区分，不泄漏在场性）→ `invalid_params` -32602（rmcp `get_skill` 缺省语义；`skills_supply = false` 时四个供给方法 `skills/list` / `skills/get` / `resources/list` / `resources/read` 一并撤下、答 method-not-found -32601）；URI 形态非法（非 `skill://…/SKILL.md`、name 段含路径分隔符 / `..` / 非 `[a-z0-9]`）→ `invalid_params`。
+- **错误面**：`skills/get` / `resources/read` 命中供给面之外的 URI（不在场 / 对调用方不可见——刻意不区分，不泄漏在场性）→ `invalid_params` -32602（rmcp `get_skill` 缺省语义；`skills_supply = false` 时四个供给方法 `skills/list` / `skills/get` / `resources/list` / `resources/read` 一并撤下、答 method-not-found -32601）；URI 形态非法（非 `skill://…/SKILL.md`、name 段含路径分隔符 / `..` / 非 `[a-z0-9]`）→ `invalid_params`。
 - **缓存提示**：`skills/list` / `resources/list` 属 `CacheableResult` 面；设计期望长 `ttlMs` + `cacheScope: "public"`（静态工具列表可缓存），实测 rmcp 框架自动填最保守值 `ttlMs: 0` / `cacheScope: "private"`（`fill_missing_cache_hints`，handler/server.rs:320；`DiscoverResult::from_server_info` 同式）。协议合规无缺（2026-07-28 只要求键在场）；缓存优化静默降级——显式 `with_ttl_ms` 调优留后续增量（ListSkillsResult 构造器已备 with_ttl_ms）。
 - **订阅通知**（点亮 `subscriptions/listen` 基建）：四类 supply-relevant 事件 kind（`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`）驱动 listen 循环——列表形态变化推 `notifications/resources/list_changed`（按批去重、边沿触发），per-URI 内容变化推 `notifications/resources/updated`（客户端经 `resourceSubscriptions` 对 `skill://lingtai-<id>/SKILL.md` 逐 URI 订阅；事件 payload 的记忆 id——`memory_id` ∪ `target_id` ∪ `memory_ids[]`——映射为 skill URI）。实现为游标轮询（`list_events_since`，1s 一跳，锚定订阅起点；批内序 = `list_changed` 先于 `updated`；事件读或供给面读失败的那一跳间隔翻倍、封顶 60 秒，读成功一跳即回到 1 秒）；通知按订阅者自身供给面过滤——事件的记忆 id 落在调用方可见 skill 集之外时不产帧。advisory 语义——无投递保证；漏推以重列 / 重订阅自愈（与 webhook 的 at-least-once 有意分径，无重试机件）。
 
 **`/mcp` 的协议代际（rmcp 3.12）**——服务端精确广告两个协议代际：`[2026-07-28, 2025-06-18]`（2025-11-25 已裁定不入列）。两条接入路径，工具语义完全一致：
 
-- **2026-07-28——无会话直连**：无 initialize 握手、无 `Mcp-Session-Id`；每个请求经 `_meta` 自报代际（`io.modelcontextprotocol/protocolVersion: "2026-07-28"`）。身份/治理语义与老代际会话相同（见下钳制段）——整个请求 Parts 载入工具上下文。
+- **2026-07-28——无会话直连**：无 initialize 握手、无 `Mcp-Session-Id`；每个请求经 `_meta` 自报代际（`io.modelcontextprotocol/protocolVersion: "2026-07-28"`）。身份/治理语义与老代际会话相同（见下授权段）——整个请求 Parts 载入工具上下文。
 - **2025-06-18——legacy 会话**：经典 initialize 握手。不带 `_meta` 信号的裸 POST 保持旧行为（会话缺失类失败——绝不静默改走 stateless 分支）。
 
 两个协议面端点，均 additive（既有工具签名/参数形状/返回包络零变化）：
@@ -557,13 +557,16 @@ EXISTS (SELECT 1 FROM handoffs h
 - `subscriptions/listen`——建立订阅流；ack 的 filter = 请求 filter 与能力面广告求交。`[mcp] skills_supply = true` 时能力面广告 resources + list_changed + subscribe，`resourcesListChanged` 与 `resourceSubscriptions` 相应放行（skills 供给面点亮——见 §3.1）；`skills_supply = false` 时求交结果为空集，不虚诺任何通知。
 - **客户端接入**维持 RFC 7591 动态注册（`/oauth/register`，§1.10）；Client ID Metadata Documents（CIMD）不做——待出现只支持 CIMD 的主流 MCP 客户端再重立项。
 
-**工具层身份钳制**——非超管身份（serve `/mcp` 直连会话——静态 token、cookie、OAuth JWT 同等）下，scope/owner 由服务端钳制：
+**工具层授权**——serve `/mcp` 直连会话（静态 token、cookie、OAuth JWT 同等）按 REST 面同一套角色判定（`ScopeGuard`：显式 ACL 行 → 团队成员 → 个人库属主 → 库的档位）。拒绝是显式的，不静默改写——授权被拒是工具错 `invalid_params`，文案以 `身份无权` 开头并点明缺的角色（`reader` / `writer` / `admin`）：
 
-- `memory_search` / `memory_add` 经 `resolve_scope` 单点：缺省 scope 回填 `personal:<sub>`；显式越界 → 工具错 `invalid_params`（「身份钳制」提示），绝不静默改写；`personal:<sub>*` 尾星是查询面语法，存储面拒绝字面星；
-- `memory_get` / `source_view` / `memory_edit` / `memory_deprecate` / `reminder_ack` 走行级门——目标/持有行不在本人库 → 同款 `invalid_params`；
+- `memory_search`：没传 scope 时检索会话用户可见的全部行（本人库、本人的项目库、有读权的团队 / 项目库）——与 REST `/api/search` 同一份答案；传了则对尾星剥离后的段基判 `reader`（去首尾空白，空值拒绝）；
+- `memory_get` / `source_view`：持有行与每个记忆指针条目，对其所在 scope 须有 `reader`。`lt:t:` 会话原文条目只在持有行落在调用方本人的个人库时才解析得出：团队 / 项目库的持有行照旧回 `missing`，他人个人库的持有行（只有显式 ACL 行才读得到）同样回 `missing`——会话原文只跟着库主走（与 REST `/api/transcripts` 同答）；
+- `memory_add`：没传 scope 仍落调用方本人的 `personal:<user>`，并过同一道 `writer` 门（本人库上有显式降权行时拒绝）；传了则对段基判 `writer`；尾星照旧不可存储；
+- `memory_edit` / `memory_deprecate`：目标行须有 `writer`（团队 / 项目库的提案恒留人审）；`reminder_ack`：目标行所在 scope 须有 `admin`；
 - `handoff_get` / `handoff_accept` 走交接单可见性门（发起人 / 受赠人 / 超管——其余人得 `null` / not-found 错误，不泄漏在场性），且 `handoff_accept` 仅受赠人可调、超管也不例外；`handoff_list` 对非超管会话收窄到本人的单；
-- team/project 共享 scope 对非超管一并拒绝——共享库读写走 REST 面（reader/writer 门）；MCP 面的 team ACL 已递延；
-- 超管/无鉴权会话保持自由、零漂移，且**工具 wire（名称/参数形状）零改动**。
+- 超管/无鉴权会话保持自由、零漂移，`lingtai local` 网关不受影响（工具层不带身份，REST 面按网关持有的 token 判）；且**工具 wire（名称/参数形状/描述）零改动**。
+
+**升级须知——多用户部署**：普通账号直连 `/mcp` 的会话从「只到本人库」变成「按角色到共享库」，没传 scope 的检索会跨库。此前靠旧钳制把团队库挡在直连 Agent 之外的部署，要把这些库的档位设成 private 并管好成员名单——这正是 REST 面与网关形态一直以来的口径。
 
 `memory_edit`/`memory_deprecate`/`reminder_ack` 背后的配置 owner 自查门具备身份感知：非超管会话按会话身份判定（即使 `[dream] default_user` 未与账号对齐，本人库上的提案也可用）；超管/无身份会话仍按配置 owner 判定。
 

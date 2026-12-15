@@ -12,7 +12,7 @@
 
 - 首次接触、要建立系统心智模型的读者：按序读 §1–§3，再跳到关心的问题——§4 身份与访问、§5 写入路径、§6 检索、§7 dream 提炼、§8 治理。
 - 要改动行为的贡献者：把 §2（总体形态）、§3（数据模型）、§5（写入面）当作承重地图；断言「缺东西」之前先查 §10——很多缺口是刻意划定的边界而非遗漏。
-- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（79 REST 路由项 / 12 MCP 工具 / 16 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
+- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（79 REST 路由项 / 10 MCP 工具 / 16 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
 
 ---
 
@@ -173,7 +173,7 @@ lingtai/
 │   │                    #   六件测试文件）；五形态叠加关系是 crate doc
 │   │                    #   的一图（§4.1 引述）——
 │   │   ├── context.rs      #   AuthContext（serve 内部消费身份）+
-│   │   │                #   MemIdentity（MCP 工具层钳制锚——此定义、
+│   │   │                #   MemIdentity（MCP 工具层身份——此定义、
 │   │   │                #   lingtai-mcp re-export；中间件双插两者）
 │   │   ├── credentials.rs  #   凭证原语：32 字节随机 token 生成 /
 │   │   │                #   sha256 hex 存储 / 恒时比较
@@ -233,9 +233,9 @@ lingtai/
 │   │                    #   + reminder_ack（到期提醒消费确认——trigger_at/fired_at 归零、行保留、幂等）+ handoff_list/handoff_get/handoff_accept（交接单——列目录 / 读全文 / 受赠人幂等接手）+ 可选 skills 供给面（SEP-2640
 │   │                    #   skills/list / skills/get / resources list+read
 │   │                    #   直供 DB 内 SKILL.md——[mcp] skills_supply 把门，
-│   │                    #   缺省关；资源订阅通知）+ 工具层身份钳制（MemIdentity——
-│   │                    #   lingtai-identity 定义、此处 re-export /
-│   │                    #   resolve_scope/行级门）；extract.rs（写入面原子
+│   │                    #   缺省关；资源订阅通知）+ 工具层授权（MemIdentity——
+│   │                    #   lingtai-identity 定义、此处 re-export / access.rs
+│   │                    #   经 ScopeGuard 按角色判定）；extract.rs（写入面原子
 │   │                    #   抽取）、judge.rs（写入面置信判定器）、source_view.rs
 │   │                    #   （source_view 指针族——解析/截断/聚合响应，direct
 │   │                    #   与 rest 共用单源）、skill_render.rs（skill 投影
@@ -707,7 +707,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 ## 4. 身份与访问（怎么进·门）
 
-访问控制两半：**你是谁**（认证——五种逐级形态，§4.1–§4.5）与**你能看什么**（scope 命名空间、行级过滤谓词、ACL/档位管理面——§4.6–§4.8）。四种登录形态逐级叠加；OAuth 授权层骑在其上、签发第五凭证通道。每一步升级都是可选的——前一世界的行为逐字节保持。下图承载门链：请求进来到凭证通道、再到 `/mcp` 工具层钳制：
+访问控制两半：**你是谁**（认证——五种逐级形态，§4.1–§4.5）与**你能看什么**（scope 命名空间、行级过滤谓词、ACL/档位管理面——§4.6–§4.8）。四种登录形态逐级叠加；OAuth 授权层骑在其上、签发第五凭证通道。每一步升级都是可选的——前一世界的行为逐字节保持。下图承载门链：请求进来到凭证通道、再到 `/mcp` 工具层授权：
 
 ![认证与身份门链](images/identity-gate.zh-CN.svg)
 
@@ -770,17 +770,17 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - 最后超管行 disable/delete 单语句条件拒绝（409，enable 例外恒放行；PATCH 把含自己在内的最后超管降级 → 409，同款单语句锁）。
 - 十二类 `user.*` 审计事件——created/token_reset/disabled/enabled/deleted/role_changed/token_revoked 携目标 username（role_changed 附 is_admin、token_revoked 附行 id）；登录对 ldap_login/token_issued 携 username + 机器 label（绝不含密码），token_issued 在登录带 TTL 时另携 `expires_in_secs`（钳后生效值；永久 token 不带该键）。另加三类：`user.profile_updated`（自助 `/api/me` PATCH 与超管面共用同 kind——`actor` 字段区分操作方；payload 镜像请求）、`user.login_failed`（两种 payload 形态——节流的无效 token 审计，与每次真做了校验的错口令登录各一条，姿态见上）与 `user.purged`（按人抹除的墓碑事件，§8.3）。
 
-### 4.4 /mcp 直连与工具层身份钳制
+### 4.4 /mcp 直连与工具层授权
 
-历史上的超管专用直连门已退役，改由两道机制守住边界：工具层身份贯穿（auth_mw 注入 MemIdentity、经 rmcp extensions 提取到工具）+ **scope/owner/行级三级钳制**：
+历史上的超管专用直连门已退役，改由两道机制守住边界：工具层身份贯穿（auth_mw 注入 MemIdentity、经 rmcp extensions 提取到工具）+ **工具层按角色授权**（REST 面同一个 `ScopeGuard`：ACL 行 → 团队成员 → 个人库属主 → 档位）：
 
-- 非超管 scope 恒 `personal:<sub>`（显式越界工具错 invalid_params「身份钳制」——不静默改写）、按 id 直取类工具行级门封跨库直取。
-- 普通用户凭证（JWT/静态 token/cookie）直连**被钳制可用**——旧「以超管身份绕过 ACL」的洞改由工具层封堵；超管直连自由；无鉴权全开（零漂移）。
-- 普通用户 Agent 仍可走 local 网关（8421，持该用户 token 的 REST 身份——team/project 共享库读写的完整形态）或 REST。
+- 非超管的每个工具都按 REST 面同级端点所需的角色判定：scope 入口（尾星剥离后的段基）与按 id 取的工具的目标行，各对该工具所需的角色——拒绝是工具错 invalid_params，以 `身份无权` 开头并点明缺的角色，不静默改写。没传 scope 时 `memory_search` 覆盖会话可见的全部行，`memory_add` 落调用方本人的 `personal:<sub>`（角色表见 [api.zh-CN.md](api.zh-CN.md) §3）。
+- 普通用户凭证（JWT/静态 token/cookie）直连**可用，权限 = 该账号的角色**——团队 / 项目库按 ACL 行、团队成员与库的档位读写，与 REST 面完全一致；超管直连自由；无鉴权全开（零漂移）。
+- 普通用户 Agent 也可走 local 网关（8421，每机 stdio 网关——持该用户 token 的 REST 身份）或 REST；直连不再是只到本人库的形态。
 - 身份感知的自查门：`memory_edit`/`memory_deprecate`/`reminder_ack` 身后的配置 owner 自查门，对非超管按会话身份判定——本人库的提案可用，`[dream] default_user`（缺省 "default"）与账号不一致时不再阻断；超管/无身份会话仍按配置 owner（现状）。配置 owner（`DirectBackend.owner`）现存两处读取点：`memory_edit` / `memory_deprecate` / `reminder_ack` 共用的身份自查门，以及 `search_as` 交给 transcripts 段通道的 owner 锚。
 - 事件 actor 联动：非超管直连会话的提案/确认（ack）事件 actor = **裸会话用户名**（`operator.unwrap_or("agent")`——REST 面才写 `human:<user>`）；无身份/网关会话保持 "agent" 现状。
 - 交接单三件工具（handoff_list / handoff_get / handoff_accept）走自己的门：可见性 = 发起人 / 受赠人 / 超管；handoff_accept 仅受赠人（超管也不例外）；非超管的列表按会话身份收窄；无身份 = 信任态，「我」取常量 DEFAULT_OWNER（"default"——与 REST 无鉴权分支同值，与配置 owner 无关），列表同超管全量。
-- 递延：MCP 面 team/project 精细 ACL。
+- 已落地（2026-12-15）：MCP 面对 team/project 库与 REST 面同一套授权（ACL 行、团队成员、档位），local 网关不再是触达它们的唯一途径（记档见 `docs/specs/2026-12-15-occam-g-mcp-team-access.md`）。
 
 ### 4.5 OAuth 授权层
 
@@ -788,9 +788,9 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 
 - `[auth.oauth]` 在场启用内置轻量 AS：授权码 + **PKCE S256**（plain 拒）、public client 动态注册（dream_state kv `oauth:client:{id}` 持久——无新表）、同意页在静态工作台（`/app/oauth/consent`：已登录时 `GET /oauth/authorize` 303 过去、查询串原样带过去，页面从须登录的 `GET /api/oauth/consent` 取展示信息——重跑校验链，再以表单回传同意/拒绝；identity crate 只出 JSON 与重定向，不出 HTML）。LDAP 表单形态是浏览器流的完整支持面；bootstrap-token-only 形态无表单，OAuth 浏览器流断链为已知递延边界。
 - `POST /oauth/token` 签发 **JWT HS256、缺省 60min**（`token_ttl_secs`；<60 启动报错），`super` claim 跟随授权者身份级别。`Bearer <JWT>` 是**第五凭证通道**，注入 AuthContext（is_super 来自 super claim，REST 完整 ACL）。refresh token 是 token 端点的第二 grant 分支（见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)）。refresh 记录以 token 的 SHA-256 为键落库——库转储或备份里没有可用的长期凭证——轮换是**原子**的：取走旧记录是一条「返回即删除」的语句，同一枚 refresh 被并发呈递时恰有一个请求换发成功，其余落 `invalid_grant`。刷新是这一层的**撤销点**：先回查授权者账号现态——账号已禁用或已删除 → 400 `invalid_grant` 并焚毁该 refresh token（重新启用也不复活），续签 access token 的 `super` claim 跟随账号**当前** `is_admin` 而非授权时的级别；bootstrap 超管 `default`（配置身份，无 users 行）照旧可刷新。已知边界：已签发的 access JWT 自包含，到自身过期为止仍有效（至多 `token_ttl_secs`——JWT 通道只按 claims 解析，不逐请求回查；`verify_jwt` 只验签名、`alg` 白名单（HS256）与 `exp`，`iss` / `aud` 写入但不校验）；`reset-token` 只轮换 users 表 token，不触碰 OAuth refresh 记录——要切断 OAuth 客户端请禁用账号。
-- 直连语义：普通用户 JWT 直连被钳制可用（见 §4.4），超管 JWT 直连自由（「消除 MCP 客户端长期 token 分发面」的收益保持）。
+- 直连语义：普通用户 JWT 可直连，权限 = 该账号的角色（见 §4.4），超管 JWT 直连自由（「消除 MCP 客户端长期 token 分发面」的收益保持）。
 - 启用前提：`[server] auth_token` 在场（鉴权关闭 + 该段在场启动报错）；整段缺席 = 全部 OAuth 面 404 / JWT 通道不激活（零漂移）；`issuer` 从 Host 头推导（反代须透传 Host）。
-- 无凭证 /mcp 401 带 `WWW-Authenticate` resource_metadata 发现锚。scope 细粒度钳制仍递延。
+- 无凭证 /mcp 401 带 `WWW-Authenticate` resource_metadata 发现锚。工具层授权跟随账号的角色（§4.4）。
 - 更多边界：refresh 轮换是 kv 取 → 删 → 签发的序列（非原子）；CIMD（Client ID Metadata Documents）不实现——保留动态注册，待出现只支持 CIMD 的主流 MCP 客户端再议。
 
 线上流程一句话（由上方门链图承载）：无凭证 `GET /mcp` 答 401 附 resource_metadata 锚 → `/.well-known/oauth-protected-resource` 指向本服务 AS → `/.well-known/oauth-authorization-server` 发布元数据 → `POST /oauth/register`（首次）持久 client_id → 浏览器 `GET /oauth/authorize` 往返（登录 + 同意页）换 code → `POST /oauth/token`（code+verifier）签发 JWT → `GET /mcp` 带上 `Bearer <JWT>` 建立 MCP 会话。
@@ -1067,7 +1067,7 @@ CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供
 
 ### 6.7 Skill 向 Agent 的分发（hook 目录 + `memory_get`；可选的 MCP skills 供给面）
 
-procedural 记忆到 Agent 的通道收成两条。缺省的一条是**会话启动 hook 的 Skill 目录 + `memory_get` 读全文**：`lingtai skills` 把 active procedural 记忆从库内实时渲染成目录——每条一行 `<id>：<description>`，行首就是 `memory_get` 能用的裸记忆 id；Claude Code 的会话启动 hook 注入它（截 30 行），Agent 用 `memory_get` 读选中技能的全文（找更多走 `memory_search` 的 `type=procedural`）；没有 hook 的客户端靠 `generate` 规则文件的流程节（§6.5）与检索到达流程类记忆。另一条是**经 MCP Skills 扩展（`io.modelcontextprotocol/skills`，SEP-2640）的 DB 直供**——显式开启的可选通道：全部 active procedural 记忆实时投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 供给，不落任何目录（方法语义见 [docs/api.zh-CN.md](api.zh-CN.md) §3.1；门键 `[mcp] skills_supply`，缺省关——客户端覆盖只有 Claude Code 公测与 OpenCode 实验开关，所以不做缺省）。供给语义：身份钳制走 `supply_scope` 单点（api.md §3.1），钳最新 100 条、超 100KB 的 SKILL.md 跳过——皆为固定常量，api.md §3.1。`skill_render.rs` 是两者的渲染单点——供给面的 SKILL.md（`render_skill_md`）与 hook 的 Skill 目录、到期目录。文件形态的 `generate --target skill-md` 与两件工具 `skill_list` / `skill_read` 已于 2026-12-14 退役，记档在 `docs/specs/2026-12-14-occam-d-skill-channels.md`。
+procedural 记忆到 Agent 的通道收成两条。缺省的一条是**会话启动 hook 的 Skill 目录 + `memory_get` 读全文**：`lingtai skills` 把 active procedural 记忆从库内实时渲染成目录——每条一行 `<id>：<description>`，行首就是 `memory_get` 能用的裸记忆 id；Claude Code 的会话启动 hook 注入它（截 30 行），Agent 用 `memory_get` 读选中技能的全文（找更多走 `memory_search` 的 `type=procedural`）；没有 hook 的客户端靠 `generate` 规则文件的流程节（§6.5）与检索到达流程类记忆。另一条是**经 MCP Skills 扩展（`io.modelcontextprotocol/skills`，SEP-2640）的 DB 直供**——显式开启的可选通道：全部 active procedural 记忆实时投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 供给，不落任何目录（方法语义见 [docs/api.zh-CN.md](api.zh-CN.md) §3.1；门键 `[mcp] skills_supply`，缺省关——客户端覆盖只有 Claude Code 公测与 OpenCode 实验开关，所以不做缺省）。供给语义：可见性跟随调用方的行级可见集——与 REST 面同一套角色（api.md §3.1）；供给钳最新 100 条、超 100KB 的 SKILL.md 跳过——皆为固定常量，api.md §3.1。`skill_render.rs` 是两者的渲染单点——供给面的 SKILL.md（`render_skill_md`）与 hook 的 Skill 目录、到期目录。文件形态的 `generate --target skill-md` 与两件工具 `skill_list` / `skill_read` 已于 2026-12-14 退役，记档在 `docs/specs/2026-12-14-occam-d-skill-channels.md`。
 
 - **为什么 DB 直供而非 rmcp 的 SkillCatalog**（spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3.1，三条理由）：目录树形态做不到 per-owner 过滤（MemIdentity——所有客户端将共享一份全局快照）；落盘即第二事实源（违背 serve 唯一写入点的架构声明）；目录快照 + 显式 reload 存在 staleness 窗口——DB 直供恒实时（编辑在下一次列表即生效，无 reload 步骤）。
 - **事件订阅通道**（建于 `subscriptions/listen` 基建之上）：listen 循环（`subscription.rs`）游标轮询 `list_events_since`（1s 一跳——webhook 外发面与 `GET /api/events` 消费的同一原语；游标读或供给面读失败的那一跳按 1→2→4…→60 秒退避，读成功一跳即回到 1 秒），把四类 supply-relevant 事件 kind——`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`（dream 管道、rewrite 联动与提案 apply）——映射为通知：列表形态变化推 `notifications/resources/list_changed`（按批去重、边沿触发），对某 skill URI 订阅的客户端（`resourceSubscriptions` opt-in）推 per-URI `notifications/resources/updated`（事件 payload 的记忆 id——`memory_id` ∪ `target_id` ∪ `memory_ids[]`——映射回 `skill://lingtai-<id>/SKILL.md`）。通知加订阅者自身供给面可见性门（listen 起手走 supply-scope 身份链、提取面限四 kind、事件提取 id 须与订阅者 `supply_skills` 面相交才出帧；accepted 既无承诺位又无 per-URI 订阅时短路只等取消）。advisory 语义——无投递保证；漏推以重列 / 重订阅自愈（与 webhook 面的重试机件有意分径）。游标轮询实现即 O-4 裁定的记档。

@@ -258,7 +258,7 @@ db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + v
 
 MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.zh-CN.md) §4.5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页是 `/app` 静态工作台的一页，浏览器须启用 JavaScript）→ token → `Bearer <JWT>` 连 /mcp。
 
-**超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.zh-CN.md) §4.4）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。
+**超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，其 /mcp 直连则按该账号的角色授权（[architecture.md](architecture.zh-CN.md) §4.4）——没有 ACL 行也不是团队成员时，它只能写自己的 `personal:<账号>`，但档位不是 private 的 team/project 库它仍然读得到；要把某个库挡在外面，就把该库设成 private 并管好成员名单（JWT 过 REST 完整 ACL 不受影响）。
 
 **refresh token**：token 端点第二 grant 分支 `refresh_token`（RFC 6749 §6；AS 元数据 `grant_types` 同时宣告 `authorization_code` 与 `refresh_token`）。授权码响应附带 `refresh_token`（服务端持久化，固定 30 天 TTL）；刷新 rotate-on-use——发新时原子取走旧记录，防重放，同一枚 refresh 被并发使用时恰有一个成功；记录以 token 的 SHA-256 为键，库转储里没有可用凭证。改键之前签发的记录照常可用：首次刷新时按旧版明文键找到并取走，新记录落在哈希键下，不需要重新授权——并做 client 绑定校验。60 分钟 access token 到期后，MCP client 可用 refresh token 续期，不必重走浏览器授权流。账号撤销也在刷新处落到 OAuth 客户端：账号被禁用或删除后刷新被拒（400 `invalid_grant`，token 焚毁），续签 token 的 `super` 跟随账号当前角色；已签发的 access token 到自身过期为止仍有效，`reset-token` 不触碰 OAuth refresh 记录（要切断客户端请禁用账号）。
 

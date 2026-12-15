@@ -373,7 +373,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 - 供给面由 `render_skill_md` 单源渲染（`skill_render.rs`——hook 的 Skill 目录、到期目录也由同一模块渲染），无第二内容路径。
 - 限额是固定常量、非配置键：供给钳**最新 100** 条（客户端每 server 上限；`modified_at` 降序），渲染产物超 **100KB** 跳过供给——两者触发时均在日志 warn。
-- 身份钳制：非超管会话只见本人 `personal:<sub>` 的 skill（`supply_scope` 单点——MCP 工具面 `resolve_scope` 那道本人库钳制）；超管 / 无鉴权见全库。
+- 可见性：非超管会话见本人 `personal:<sub>` 的 skill 加有读权的团队 / 项目库 skill（与 REST `/api/memories` 同一份行级可见视图）；超管 / 无鉴权见全库。
 - `config.example.toml` 以缺省值（`skills_supply = false`）携带此键。
 
 ## 15. 客户端（~/.lingtai/config.toml，[client] + [llm.vision]）
