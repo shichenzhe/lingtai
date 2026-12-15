@@ -21,6 +21,7 @@
 | `2026-12-15-occam-f-measurement.md` | 批 F 测量记录：encode 产物的无据率（预登记的读数定义与三条规则、两判决器四份快照、拦下条目的盲核、人工校准、R\* 与 FFR 读数、判定与局限） | 已收口（读数定稿；方法与读数入库，原始数据是会话的本机产物、不入库） |
 | `2026-12-15-occam-g-mcp-team-access.md` | 批 G：MCP 面团队权限（serve 的 `/mcp` 直连面改用 REST 面同一套角色判定：普通用户按 ACL、成员名单、档位里的角色读写团队 / 项目库，没传 scope 的检索跨库；契约加 `scope_guard`，`search_as` / `list_skills` 带行级可见视图；超管、无鉴权部署与网关形态不变） | 已收口，停在合并确认点（分支 `occam-g-mcp-team-access` 尖端 `dff5b365` + 收口记档一笔，未合入 main；全量门 2349 / 101 / 0、验收 ALL PASS；G1 63 项 / G2 18 项 / 零漂移 4 项零未过、G3 正负例各 3 / 3；整分支终审判「可以合并」；执行细节与审查轨迹见 spec §八） |
 | `2026-12-15-occam-dp-local-optional.md` | 批 D′：`lingtai install` 缺省直连（五家客户端缺省写直连 serve `/mcp` 的远程条目、凭证按各家语法写 `LINGTAI_TOKEN` 环境变量引用不写值、Gemini 裸 `httpUrl` + OAuth 提示；`--gateway` 旗保 stdio 网关条目逐字节同现状；`lingtai local` 命令与 uninstall 不动，文档把网关形态降为可选） | 已收口，停在合并确认点（分支 `occam-dp-local-optional` 尖端 `23037c46` + 收口记档一笔，未合入 main；全量门 2361 / 101 / 0、验收 ALL PASS、D′-B1 探针 4/4 + 负例 401/401/200；执行细节与审查轨迹见 spec §八） |
+| `2026-12-15-occam-h-promote-generate-pull-l0.md` | 批 H：promote 缺省翻 false（能力与事件/指针面全保留）、generate 收缩到 agents-md / claude-md 两 target（删 cursor-rules 与 finetune-data）、`lingtai pull` 与 L0 会话摘要面退役即删（`[gen]` 段三键、`gen_cache` 停用不删、`shared_cache_dir` 键删）、MCP `memory_add` 的 type 改可选缺省 episodic（schema 与读面不动） | 进行中（规格已落，分支 `occam-h-promote-generate-pull-l0` 自批 D′ 尖端 `4d805d3c` 线性叠放；实施与验证未动） |
 | `2026-12-13-session-end-hook-design.md` | 会话结束 hook 整文件上送的根治：现行脚本的实测、方案取舍、业界对标、八处裁定点与开工前须实测的行为门 | 方案 C 已落地并合入本地 main（0f9027db；没跑真模型，落地记档在审计账本 §十二） |
 
 ## 约定
