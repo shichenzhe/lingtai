@@ -375,8 +375,8 @@ impl Default for GenCfg {
 /// 接晋升级五键（spec §2.2：`promote`/`promote_scan`/
 /// `promote_confidence_floor`/`generalize_confidence_floor`/
 /// `promote_dedup_sim`——晋升级的总开关/扫描窗/L1、L2 人审阈与
-/// 前置查重下限，见字段注；缺省开的零漂移由 ACL 资格门保证——无
-/// project ACL 行的部署晋升级全程零动作，spec §2.1）。接
+/// 前置查重下限，见字段注；**缺省关**显式开，开启后的零漂移由 ACL
+/// 资格门保证——无 project ACL 行的部署晋升级全程零动作，spec §2.1）。接
 /// `entity_graph`（实体图谱段 [`EntityGraphCfg`]——profile 之后同轮的
 /// 三元组抽取 pass；**缺省关**：逐记忆 LLM 调用的成本闸门须显式开启）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -422,8 +422,9 @@ pub struct DreamCfg {
     /// 晋升级总开关（spec §2.2）：true = entity 之后同轮跑
     /// [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 + L2
     /// project→team 泛化，收尾 pass）；false = 整体短路零漂移。
-    /// **缺省 true**——缺省零漂移由 ACL 资格门保证：无 project ACL 行的
-    /// 单用户/无鉴权部署 promote 全程零动作（spec §2.1 论证）。
+    /// **缺省 false**——个人/缺省团队部署每轮 chat 调用纯成本而收益
+    /// 兑现不了，显式开才跑；开启后零漂移由 ACL 资格门保证：无
+    /// project ACL 行的单用户/无鉴权部署 promote 全程零动作（spec §2.1）。
     pub promote: bool,
     /// 晋升级每轮候选上限（spec §2.2；沿 `upgrade_scan` 先例——
     /// 无水位、每轮取最近 active 记忆窗口）。**缺省 500**；0 = 关闭
@@ -462,7 +463,7 @@ pub struct DreamCfg {
     /// 实体图谱参数（spec 2026-11-24）：`[dream.entity_graph]` 两键
     /// （[`EntityGraphCfg`]）——profile 之后同轮的三元组抽取 pass。
     /// **缺省关**（enabled=false）：实体抽取逐记忆一次 LLM 调用，
-    /// 成本闸门须显式开启（对照：promote 缺省开靠 ACL 门零漂移——
+    /// 成本闸门须显式开启（对照：promote 开启后靠 ACL 门零漂移——
     /// 本 pass 无等价资格门，缺省开即对全部水位后新 active 记忆收费）。
     pub entity_graph: EntityGraphCfg,
 }
@@ -1022,8 +1023,8 @@ impl Default for DreamCfg {
             profile: true,
             invalidate_on_rewrite: true,
             audit_on_write: true,
-            // 晋升级缺省开 + 500/0.7/0.8/0.6
-            promote: true,
+            // 晋升级缺省关（个人/缺省团队部署零收益纯成本，显式开）+ 500/0.7/0.8/0.6
+            promote: false,
             promote_scan: 500,
             promote_confidence_floor: 0.7,
             generalize_confidence_floor: 0.8,

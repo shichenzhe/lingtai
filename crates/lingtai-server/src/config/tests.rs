@@ -878,8 +878,9 @@ fn config_dream_audit_on_write_two_states() {
 
 // ---- M44（spec §2.2）：[dream] 晋升级五键 ----
 
-/// M44（spec §2.2/§3.2）晋升级配置面：`promote`（缺省 true，false
-/// 整体短路零漂移）/ `promote_scan`（缺省 500，0=关——沿
+/// M44（spec §2.2/§3.2）晋升级配置面：`promote`（缺省 false——总开关
+/// 缺省锁另见 [`dream_promote_defaults_off`]；false 整体短路零漂移）/
+/// `promote_scan`（缺省 500，0=关——沿
 /// `upgrade_scan` 先例）/ `promote_confidence_floor`（L1 低置信
 /// 人审阈，缺省 0.7）/ `generalize_confidence_floor`（L2 人审阈，
 /// 缺省 0.8——team 广播面更宽故更严）/ `promote_dedup_sim`（目标库
@@ -892,11 +893,12 @@ fn config_dream_audit_on_write_two_states() {
 /// `rrf_k` 先例）。
 #[test]
 fn config_dream_promote_five_keys_defaults_override_clamp_and_nan() {
-    // 缺省形态锁：true/500/0.7/0.8/0.6（spec §2.2 表 + §3.2 的 0.8）
+    // 缺省形态锁：false/500/0.7/0.8/0.6（promote 总开关缺省锁另见
+    // dream_promote_defaults_off；余五键 spec §2.2 表 + §3.2 的 0.8）
     let d = ServeConfig::default().dream;
     assert!(
-        d.promote,
-        "缺省开（无 project ACL 行的部署全程零动作——缺省零漂移由 ACL 门保证，spec §2.1）"
+        !d.promote,
+        "缺省关（显式开才跑）——无 project ACL 行的部署开启后亦全程零动作，spec §2.1"
     );
     assert_eq!(d.promote_scan, 500);
     assert_eq!(d.promote_confidence_floor, 0.7);
@@ -944,6 +946,20 @@ fn config_dream_promote_five_keys_defaults_override_clamp_and_nan() {
     // promote_scan 负值/非整数：usize 解析直接拒（配置错误明确报错）
     assert!(toml::from_str::<ServeConfig>("[dream]\npromote_scan = -5\n").is_err());
     assert!(toml::from_str::<ServeConfig>("[dream]\npromote_scan = 1.5\n").is_err());
+}
+
+/// promote 缺省关（显式开才跑）：个人/缺省团队部署每轮 chat 调用
+/// 纯成本而收益兑现不了；其余五键缺省不动（零漂移）。
+#[test]
+fn dream_promote_defaults_off() {
+    let d = DreamCfg::default();
+    assert!(!d.promote, "promote 缺省关（显式开才跑）");
+    // 其余五键缺省不动
+    assert_eq!(d.promote_scan, 500);
+    assert!((d.promote_confidence_floor - 0.7).abs() < f64::EPSILON);
+    assert!((d.generalize_confidence_floor - 0.8).abs() < f64::EPSILON);
+    assert!(d.generalize_require_approval);
+    assert!((d.promote_dedup_sim - 0.6).abs() < f64::EPSILON);
 }
 
 // ---- M46（spec 2026-11-24）：[dream.entity_graph] 两键 ----

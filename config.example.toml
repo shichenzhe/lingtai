@@ -232,7 +232,7 @@ audit_on_write = true      # encode 写入时检查（两道，共用本开关�
                             # new_suspect = 新条置 conflict 进人审。检查失败
                             # 放行、计数跳过，不阻断 encode 主路；false = 两道
                             # 一并短路
-promote = true              # 晋升级总开关（L1 personal→project 晋升 + L2
+promote = false             # 晋升级总开关（L1 personal→project 晋升 + L2
                             # project→team 泛化，entity 之后同轮）；false =
                             # 整体短路；缺省开的零动作由 ACL 资格门保证
                             #（无 project ACL 行的部署晋升级全程零动作）
