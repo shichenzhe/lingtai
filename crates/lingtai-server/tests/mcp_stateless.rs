@@ -7,8 +7,8 @@
 //! 三臂：
 //! 1. stateless 直连（无 initialize、无 Mcp-Session-Id，`_meta` 携
 //!    2026-07-28 代际信号，tower 据此走 stateless 路径、整个
-//!    http::request::Parts 入 request extensions）→ 工具层身份钳制与
-//!    legacy session 同语义（普通用户恒 personal:<sub>）；
+//!    http::request::Parts 入 request extensions）→ 工具层按角色访问与
+//!    legacy session 同语义（普通用户的可见行即本人库）；
 //! 2. server/discover（MUST，框架由 supported_protocol_versions+get_info
 //!    构成）→ supportedVersions 精确双代际 [2026-07-28, 2025-06-18]
 //!    （2025-11-25 不入列——已裁定）；
@@ -535,13 +535,13 @@ fn find_subscription_id(v: &serde_json::Value) -> Option<serde_json::Value> {
     }
 }
 
-// ---- 1. stateless 身份链贯穿：钳制与 legacy session 同语义 ----
+// ---- 1. stateless 身份链贯穿：按角色访问与 legacy session 同语义 ----
 
 /// stateless 请求身位贯穿：普通用户（bob）JWT 直发 tools/call memory_search，
-/// 钳制语义与 legacy session 一致（IdentityPart 从 stateless Parts 读得，
-/// 恒钳 personal:bob——播种即 bob 本人，非超管 owner 强制）。
+/// 授权语义与 legacy session 一致（IdentityPart 从 stateless Parts 读得，
+/// 只回本人可见行——播种即 bob 本人，非超管落本人库）。
 #[tokio::test]
-async fn stateless_identity_flows_and_clamps() {
+async fn stateless_identity_reads_visible_rows() {
     let fx = authed_fixture("default");
     let bob_token = create_user(&fx.app, ADMIN_TOKEN, "bob").await;
     let jwt = user_jwt(&fx.app, &bob_token).await;
@@ -553,7 +553,7 @@ async fn stateless_identity_flows_and_clamps() {
         "memory_add",
         serde_json::json!({
             "type": "episodic",
-            "body": format!("{SEED_KW} stateless 钳制播种样本正文")
+            "body": format!("{SEED_KW} stateless 授权播种样本正文")
         }),
     )
     .await;
@@ -603,7 +603,7 @@ async fn stateless_identity_flows_and_clamps() {
         assert_eq!(
             h["scope"],
             serde_json::json!("personal:bob"),
-            "stateless 路径 scope 钳制须与 legacy session 同语义（恒 personal:bob）"
+            "stateless 路径授权语义须与 legacy session 一致（命中恒 personal:bob）"
         );
     }
 }
@@ -849,10 +849,10 @@ async fn skills_list_projects_active_procedural() {
     assert!(!names.contains(&format!("lingtai-{expired_id}").as_str()));
 }
 
-/// 身份钳制：bob 的 skills/list 只见 personal:bob（resolve_scope 单点）；
-/// admin（超管）见全域（双径自由路径 None 透传 = 无 scope 过滤）。
+/// 按角色访问：bob 的 skills/list 只列本人可见行（personal:bob；default 库
+/// 是他人库，不在可见视图内）；admin（超管）见全域（无视图 = 无行级过滤）。
 #[tokio::test]
-async fn skills_face_clamps_to_personal_bob() {
+async fn skills_face_lists_visible_rows_only() {
     let fx = authed_fixture("default");
     let bob_token = create_user(&fx.app, ADMIN_TOKEN, "bob").await;
     let jwt = user_jwt(&fx.app, &bob_token).await;
@@ -888,7 +888,7 @@ async fn skills_face_clamps_to_personal_bob() {
     assert_eq!(
         skills.len(),
         1,
-        "bob 供给面恰见本人一条（default 库行被钳制排除）：{skills:?}"
+        "bob 供给面恰见本人一条（default 库是他人库，不可见）：{skills:?}"
     );
     assert_eq!(
         skills[0]["frontmatter"]["name"],
@@ -1754,7 +1754,7 @@ async fn subscription_per_uri_receives_resource_updated_on_invalidated_batch() {
 
 /// （M95 终审 F-2）listen 身份链闭合 + 供给面可见性门：bob JWT 订阅
 /// （resourcesListChanged 承诺）→ admin 播种 personal:default 的 approved
-/// 事件（对 bob 不可见——supply_scope 钳 personal:bob）→ 流上无
+/// 事件（对 bob 不可见——行级可见性视图不含他人库）→ 流上无
 /// list_changed 帧；再播种 bob 的 personal:bob approved 事件 → 收到帧。
 /// 锁的是「订阅者的通知面 = 本人供给面」——无身份链时 listen 对全域
 /// 四 kind 事件照发（跨租户可见性泄露面）。

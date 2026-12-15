@@ -1,5 +1,5 @@
-//! M76 Task 3 集成测试：serve 直连 `/mcp` 的身份贯穿钳制矩阵（R-M76-4
-//! e2e 面——T1/T2 的工具层钳制在此经真实 HTTP 塔层验证：auth_mw 双插
+//! serve 直连 `/mcp` 的身份贯穿与按角色访问集成测试（工具层授权判定
+//! 在此经真实 HTTP 塔层验证：auth_mw 双插
 //! `MemIdentity` 进 request extensions → rmcp StreamableHttpService 会话
 //! → `IdentityPart` 提取器读得 Some）。oneshot 驱动真实 router；sqlite
 //! 临时库；身份形态 = bootstrap 超管 + users 表 DB 源 + MCP OAuth（JWT
@@ -7,10 +7,10 @@
 //! 惯例，不 import 其它测试文件）。
 //!
 //! 七臂矩阵：
-//! 1. 普通用户 JWT → memory_search 缺省钳制本人库（身份贯穿主证据——
-//!    无身份则自由全量，双命中对照见臂内断言）；
-//! 2. 旧通道非超管静态 token → 同钳制（M9-T4 门退役后的新行为——
-//!    从 403 变可用被钳制）；
+//! 1. 普通用户 JWT → memory_search 缺省 = 本人可见行（行级可见性——bob
+//!    没有团队授权，恰是本人库；无身份则自由全量，双命中对照见臂内断言）；
+//! 2. 旧通道非超管静态 token → 同口径（M9-T4 门退役后的新行为——从
+//!    403 变可用、按角色访问）；
 //! 3. 超管 token → 跨 scope 搜索自由（现状对照）；
 //! 4. 无鉴权 router → 全工具自由（零漂移锚）；
 //! 5. 无身份 /mcp 会话的写面属主回落配置 owner（`[dream] default_user`
@@ -49,7 +49,7 @@ const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 /// 注册用回调（MCP 本地回环形态：http + 127.0.0.1 + 任意端口）。
 const REDIRECT_URI: &str = "http://127.0.0.1:8931/callback";
-/// 播种检索共用关键字（两库正文同含——查询双命中，钳制臂只回本人；
+/// 播种检索共用关键字（两库正文同含——查询双命中，授权臂只回本人可见行；
 /// ASCII 词嵌中文正文，jieba 分词与 oauth_flow 的 m76clamp 同形态）。
 const SEED_KW: &str = "m76idnt";
 
@@ -378,7 +378,7 @@ async fn seed_via_mcp(app: &axum::Router, scope: &str) {
     let scope_got = tool_payload(&msg)["scope"].clone();
     assert_eq!(scope_got, serde_json::json!(scope), "播种落点如实");
     // R-B15-1：memory_add 恒 pending 默认不可检索——种子批转 active
-    // （经 REST status 面，超管 token；用例断言身份钳制非可见性）
+    // （经 REST status 面，超管 token；用例断言的是授权门，不是 pending 可见性）
     let mid = tool_payload(&msg)["id"]
         .as_str()
         .expect("播种响应含 id")
@@ -421,9 +421,9 @@ async fn search_hits(
 // ---- 1. 普通用户 JWT：身份贯穿主证据 ----
 
 /// 普通用户 JWT 直连 /mcp：initialize 200（M9-T4 门退役）+ memory_search
-/// scope 缺省 → 恒命中 personal:bob 库（双用户播种对照——本人+他人各
-/// 一行同命中查询，钳制只回本人）。本测即 T1/T2 递延的「在场臂真
-/// 分发」验证：身份若未贯穿（MemIdentity 缺席=自由），同查询会双命中
+/// scope 缺省 → 只命中 personal:bob 库（双用户播种对照——本人+他人各
+/// 一行同命中查询，行级可见性只留本人可见行）。本测即「在场臂真分发」
+/// 的验证：身份若未贯穿（MemIdentity 缺席=自由），同查询会双命中
 /// ——单命中且 scope=personal:bob 是 auth_mw → 塔层 → IdentityPart 全链
 /// 读得 Some 的行为级证据。
 #[tokio::test]
@@ -434,23 +434,23 @@ async fn normal_jwt_identity_flows_to_tools() {
     seed_via_mcp(&fxt.app, "personal:bob").await;
     seed_via_mcp(&fxt.app, "personal:carol").await;
 
-    // 门退役 + 身份贯穿：缺省查询只回本人库一行
+    // 门退役 + 身份贯穿：缺省查询只回本人可见行
     let hits = search_hits(&fxt.app, Some(&format!("Bearer {jwt}")), None).await;
     assert_eq!(
         hits.len(),
         1,
-        "缺省 scope 钳制 personal:bob——他人库不得命中"
+        "缺省 scope = 本人可见行（bob 没有团队授权，恰是本人库）——他人库不得命中"
     );
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:bob"));
 }
 
-// ---- 2. 旧通道非超管静态 token：同钳制（新行为）----
+// ---- 2. 旧通道非超管静态 token：同口径（新行为）----
 
 /// 旧通道（Bearer 静态 token）非超管直连 /mcp：M9-T4 门退役后从 403
-/// 变可用被钳制——memory_search 缺省只回本人库；scope=team:x → JSON-RPC
-/// error invalid_params 文案含「身份钳制」。
+/// 变可用、按角色访问——memory_search 缺省只回本人可见行；scope 指向
+/// 没有读权的他人库 → JSON-RPC error invalid_params 文案含「身份无权」。
 #[tokio::test]
-async fn old_channel_normal_token_clamped() {
+async fn old_channel_normal_token_gated_by_role() {
     let fxt = authed_fixture("default");
     let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
     seed_via_mcp(&fxt.app, "personal:bob").await;
@@ -458,28 +458,28 @@ async fn old_channel_normal_token_clamped() {
     let auth = format!("Bearer {bob_token}");
 
     let hits = search_hits(&fxt.app, Some(&auth), None).await;
-    assert_eq!(hits.len(), 1, "旧通道缺省 scope 同钳制 personal:bob");
+    assert_eq!(hits.len(), 1, "旧通道缺省 scope 同口径：本人可见行");
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:bob"));
 
     let body = mcp_tools_call(
         &fxt.app,
         Some(&auth),
         "memory_search",
-        serde_json::json!({ "query": SEED_KW, "scope": "team:x" }),
+        serde_json::json!({ "query": SEED_KW, "scope": "personal:carol" }),
     )
     .await;
     let msg = sse_rpc_json(&body);
     assert_eq!(
         msg["error"]["code"],
         serde_json::json!(-32602),
-        "越界 scope 须 invalid_params：{msg}"
+        "无读权的 scope 须 invalid_params：{msg}"
     );
     assert!(
         msg["error"]["message"]
             .as_str()
             .expect("error 应有 message")
-            .contains("身份钳制"),
-        "钳制文案锚：{msg}"
+            .contains("身份无权"),
+        "拒绝文案锚：{msg}"
     );
 }
 
@@ -500,7 +500,7 @@ async fn super_token_free() {
     assert_eq!(hits.len(), 1, "超管跨 scope 搜索自由");
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:carol"));
 
-    // 缺省透传 None → 无过滤：双库全量（与钳制臂的 1 命中成对照）
+    // 缺省透传 None → 无过滤：双库全量（与授权臂的 1 命中成对照）
     let hits = search_hits(&fxt.app, Some(&auth), None).await;
     assert_eq!(hits.len(), 2, "超管缺省无过滤全量（现状）");
 }

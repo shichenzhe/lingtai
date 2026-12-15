@@ -1850,7 +1850,10 @@ async fn rest_backend_list_skills_forwards_with_scope() {
 
         timeout: None,
     };
-    let got = b.list_skills(Some("personal:default"), 2).await.unwrap();
+    let got = b
+        .list_skills(Some("personal:default"), 2, None)
+        .await
+        .unwrap();
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].type_, "procedural");
     assert_eq!(got[0].status, "active");
@@ -1878,7 +1881,7 @@ async fn rest_backend_list_skills_forwards_without_scope() {
 
         timeout: None,
     };
-    let got = b.list_skills(None, 50).await.unwrap();
+    let got = b.list_skills(None, 50, None).await.unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].id, "01C");
 }
@@ -1914,7 +1917,7 @@ async fn rest_backend_skill_render_matches_direct_face() {
     })
     .await
     .unwrap();
-    let direct_dtos = direct.list_skills(None, 200).await.unwrap();
+    let direct_dtos = direct.list_skills(None, 200, None).await.unwrap();
     assert_eq!(direct_dtos.len(), 1, "direct 面恰一条 active procedural");
 
     // rest 面：中继既有 /api/memories（过滤语义在服务端，DTO 透传不重判）
@@ -1936,7 +1939,7 @@ async fn rest_backend_skill_render_matches_direct_face() {
 
         timeout: None,
     };
-    let rest_dtos = b.list_skills(None, 200).await.unwrap();
+    let rest_dtos = b.list_skills(None, 200, None).await.unwrap();
 
     // 同源锚：rest 面 wire 反序列化 DTO 渲染 == direct 面同库行渲染（逐字节）
     assert_eq!(rest_dtos.len(), 1);
@@ -2532,13 +2535,14 @@ async fn rest_backend_search_as_since_until_passthrough() {
             None,
             Some("2026-01-01T00:00:00Z"),
             Some("2026-02-01T00:00:00Z"),
+            None,
         )
         .await
         .unwrap();
     assert_eq!(out.hits.len(), 1);
     // None 形态两键缺席
     let out = b
-        .search_as("x", None, None, None, None, None)
+        .search_as("x", None, None, None, None, None, None)
         .await
         .unwrap();
     assert!(out.hits.is_empty());

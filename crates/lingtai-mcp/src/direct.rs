@@ -19,9 +19,10 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use lingtai_identity::{AuthContext, ScopeGuard};
 use lingtai_memory::Lingtai;
 use lingtai_search::index::MemFilter;
-use lingtai_store::backend::{Event, MemoryOrder};
+use lingtai_store::backend::{Event, MemoryOrder, ScopeView};
 use lingtai_store::tpointer_store::resolve_pointer;
 use lingtai_types::model::{
     CoreError, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -31,7 +32,7 @@ use lingtai_types::pointer::PointerResolution;
 use lingtai_types::query::TimeRange;
 
 use crate::{
-    GraphHitDto, HANDOFF_ACTIVE, HandoffAcceptOutcome, HandoffBrief, HandoffDetail,
+    GraphHitDto, HANDOFF_ACTIVE, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemIdentity,
     MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
     NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry, SourceViewResponse,
     handoff_visible, memory_pointer_id, non_personal_note, owner_of_scope,
@@ -438,7 +439,8 @@ impl MemoryBackend for DirectBackend {
         // 现状语义单点收口在 search_as 覆写，两法不异化——
         // propose_edit → propose_edit_as 同款先例；时间键 M99
         // 仅 memory_search 工具面，search 面 None 不过滤零漂移）
-        self.search_as(query, type_, scope, None, None, None).await
+        self.search_as(query, type_, scope, None, None, None, None)
+            .await
     }
 
     /// direct 面覆写：双通道检索——memories（hybrid）+
@@ -453,6 +455,7 @@ impl MemoryBackend for DirectBackend {
     /// `since`/`until`（M99）：raw 串经 [`TimeRange::parse_opt`] 归一
     /// 进 MemFilter.time——非法/空串 → invalid_params（与 REST 同名
     /// 参数 400 语义同源；MCP wire 冻结就此解冻）。
+    #[allow(clippy::too_many_arguments)]
     async fn search_as(
         &self,
         query: &str,
@@ -461,6 +464,7 @@ impl MemoryBackend for DirectBackend {
         owner: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        view: Option<&ScopeView>,
     ) -> Result<MemorySearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
         let time = TimeRange::parse_opt(since, until).map_err(|e| {
@@ -492,11 +496,11 @@ impl MemoryBackend for DirectBackend {
         // memory_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
         // embedder 时等价 BM25）。门面内部的同步短调用按 brief 约定内联。
         // 取数口换 [`Lingtai::hybrid_search_outcome`]——同管线
-        // 同行为（view=None / explain=false），仅多带出改写产物供双通道
-        // 共享。
+        // 同行为（view = 工具层授权门给出的行级视图 / explain=false），仅多带出
+        // 改写产物供双通道共享。
         let outcome = self
             .lt
-            .hybrid_search_outcome(query, &filter, None, 20)
+            .hybrid_search_outcome(query, &filter, view, 20)
             .await?;
         let hits = outcome.hits;
         // 命中后逐 id 经 get 回填 Dto（顺带刷新 last_accessed_at）
@@ -583,10 +587,15 @@ impl MemoryBackend for DirectBackend {
     }
 
     /// 与 serve REST 列表端点同口径（`list_memories_ranged` 全参
-    /// 形态，view/range 恒 None——direct 面可见性由工具层钳制承担，
-    /// 与 memory_search 自由路径一致）；exclude_expired=true：skill 语义 =
-    /// 可用能力，TTL 过期即不可用（与目录面缺省隐身互为镜像）。
-    async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
+    /// 形态，`view` = 工具层授权门给出的行级视图，range 恒 None）；
+    /// exclude_expired=true：skill 语义 = 可用能力，TTL 过期即不可用
+    /// （与目录面缺省隐身互为镜像）。
+    async fn list_skills(
+        &self,
+        scope: Option<&str>,
+        limit: u32,
+        view: Option<&ScopeView>,
+    ) -> Result<Vec<MemoryDto>> {
         let scope_list: Option<Vec<String>> = scope.map(|s| vec![s.to_string()]);
         let mems = self
             .lt
@@ -598,7 +607,7 @@ impl MemoryBackend for DirectBackend {
                 None,
                 None,
                 None,
-                None,
+                view,
                 None,
                 true,
                 MemoryOrder::ModifiedAtDesc,
@@ -627,6 +636,17 @@ impl MemoryBackend for DirectBackend {
             )
             .await?;
         Ok(mems.iter().map(to_dto).collect())
+    }
+
+    async fn scope_guard(&self, identity: Option<&MemIdentity>) -> Result<ScopeGuard> {
+        let auth = identity.map(|m| AuthContext {
+            user: m.user.clone(),
+            is_super: m.is_super,
+        });
+        Ok(
+            ScopeGuard::for_identity(lingtai_store::Store::from_arc(self.lt.store.clone()), auth)
+                .await?,
+        )
     }
 
     async fn add(&self, req: MemoryAddRequest) -> Result<MemoryDto> {

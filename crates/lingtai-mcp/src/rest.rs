@@ -26,16 +26,17 @@
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
+use lingtai_identity::ScopeGuard;
 use lingtai_types::model::{HandoffStatus, ProposalPatch};
 
 use crate::{
-    GraphHitDto, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemoryAddRequest,
+    GraphHitDto, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemIdentity, MemoryAddRequest,
     MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse, NOTE_ENDPOINT_404,
     NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, SourceViewResponse, TranscriptHitDto,
     memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
-use lingtai_store::backend::Event;
+use lingtai_store::backend::{Event, ScopeView};
 
 /// REST 后端：`base` 指向 lingtai-server 根（如 `http://127.0.0.1:8420`）。
 pub struct RestBackend {
@@ -621,6 +622,11 @@ impl RestBackend {
 
 #[async_trait::async_trait]
 impl MemoryBackend for RestBackend {
+    /// 工具层没有身份，恒回信任态——授权在 serve 的 REST 面按网关令牌判。
+    async fn scope_guard(&self, _identity: Option<&MemIdentity>) -> Result<ScopeGuard> {
+        Ok(ScopeGuard::trusted())
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -651,6 +657,7 @@ impl MemoryBackend for RestBackend {
     /// 到 `/api/search` query——校验/归一在 serve 端（非法 400 →
     /// `SearchError::Http` → 工具层 err_data）。批 11 起 trait 零缺省
     /// 实现（spec §5.2——语义与原缺省体逐字节同）。
+    #[allow(clippy::too_many_arguments)]
     async fn search_as(
         &self,
         query: &str,
@@ -659,6 +666,7 @@ impl MemoryBackend for RestBackend {
         _owner: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        _view: Option<&ScopeView>,
     ) -> Result<MemorySearchResponse> {
         let resp = self
             .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), since, until, 20)
@@ -680,8 +688,14 @@ impl MemoryBackend for RestBackend {
 
     /// 中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/
     /// status/exclude_expired 由端点缺省承担），本面纯转发。scope 仅
-    /// Some 时入 query（None = 自由路径全库，不带段）。
-    async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
+    /// Some 时入 query（None = 自由路径全库，不带段）。`view` 不消费：
+    /// 可见性由 serve 端按呈递的令牌叠加。
+    async fn list_skills(
+        &self,
+        scope: Option<&str>,
+        limit: u32,
+        _view: Option<&ScopeView>,
+    ) -> Result<Vec<MemoryDto>> {
         let mut url = self
             .base
             .join("/api/memories")

@@ -3076,7 +3076,7 @@ async fn list_skills_active_procedural_only() {
         .await
         .unwrap();
 
-    let got = b.list_skills(None, 50).await.unwrap();
+    let got = b.list_skills(None, 50, None).await.unwrap();
     let ids: Vec<&str> = got.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(got.len(), 2, "目录恰两行 active procedural: {ids:?}");
     assert!(ids.contains(&proc_a.id.as_str()) && ids.contains(&proc_b.id.as_str()));
@@ -3118,14 +3118,17 @@ async fn list_skills_limit_and_scope_filter() {
         lt.add(mk(scope, body)).await.unwrap();
     }
 
-    let got = b.list_skills(Some("personal:default"), 2).await.unwrap();
+    let got = b
+        .list_skills(Some("personal:default"), 2, None)
+        .await
+        .unwrap();
     assert_eq!(got.len(), 2, "limit=2 且 scope 过滤后恰两行");
     assert!(
         got.iter().all(|m| m.scope == "personal:default"),
         "他人库行不得混入"
     );
 
-    let all = b.list_skills(None, 50).await.unwrap();
+    let all = b.list_skills(None, 50, None).await.unwrap();
     assert_eq!(
         all.len(),
         4,
@@ -3323,7 +3326,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 
     // 会话身份 alice：只命中 alice 段
     let out = b
-        .search_as("蓝绿发布", None, None, Some("alice"), None, None)
+        .search_as("蓝绿发布", None, None, Some("alice"), None, None, None)
         .await
         .unwrap();
     let th = out.transcript_hits.as_ref().expect("alice 段应命中");
@@ -3332,7 +3335,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 
     // 他人段域（bob）：零命中键缺席（owner 等值隔离）
     let out = b
-        .search_as("蓝绿发布", None, None, Some("bob"), None, None)
+        .search_as("蓝绿发布", None, None, Some("bob"), None, None, None)
         .await
         .unwrap();
     assert!(
@@ -3342,7 +3345,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 
     // 缺省 None：回落配置 trusted-operator（default）
     let out = b
-        .search_as("蓝绿发布", None, None, None, None, None)
+        .search_as("蓝绿发布", None, None, None, None, None, None)
         .await
         .unwrap();
     let th = out.transcript_hits.as_ref().expect("配置 owner 段应命中");

@@ -19,7 +19,7 @@ pub fn execute(args: SkillsArgs) -> Result<()> {
     let mems = rt.block_on(async {
         use lingtai_mcp::MemoryBackend as _;
         backend(config.as_deref())?
-            .list_skills(scope.as_deref(), max_lines.clamp(1, 200) as u32)
+            .list_skills(scope.as_deref(), max_lines.clamp(1, 200) as u32, None)
             .await
     })?;
     print!("{}", lingtai_mcp::render_skill_catalog(&mems));

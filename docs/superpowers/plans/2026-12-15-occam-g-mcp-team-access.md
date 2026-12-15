@@ -495,7 +495,7 @@ mod access_tests;
 - [ ] **Step 2: 确认新用例是红的**
 
 Run: `cargo test -p lingtai-mcp --lib access_tests`
-Expected: 4 个用例都按行为失败（旧钳制下 `team:eng` 的检索是 invalid_params、缺省检索只回本人库、Writer 写不进团队库等）。此时测试文件本身能编译——它只用既有的类型。
+Expected: 4 个用例里 3 个按行为失败（旧钳制下 `team:eng` 的检索是 invalid_params、缺省检索只回本人库、Writer 写不进团队库等）；零漂移锚 `super_and_no_identity_pass_scopes_through_unchanged` 通过（它在改前改后都该绿）。此时测试文件本身能编译——它只用既有的类型。（实测订正：2026-12-15 首次落笔写成「4 个都失败」，与改前实跑 `1 passed; 3 failed` 不符。）
 
 - [ ] **Step 3: 新建 `crates/lingtai-mcp/src/access.rs`**
 
@@ -629,6 +629,8 @@ use lingtai_store::backend::{Event, Role, ScopeView};
 ```
 
 调用点（Files 一节列出的十三处）各在末位加 `None`。
+
+`search_as` 加到 8 个参数后超过 clippy 的 7 参上限：契约方法与两形态实现的 `async fn search_as` 上方各加 `#[allow(clippy::too_many_arguments)]`（仓库契约的既有口径，见 `crates/lingtai-store/src/backend/trait_def.rs`）——漏了这一条时 `cargo clippy --workspace --all-targets -- -D warnings` 报 `too_many_arguments (8/7)`。
 
 - [ ] **Step 6: 工具层换判定（`lib.rs`）**
 

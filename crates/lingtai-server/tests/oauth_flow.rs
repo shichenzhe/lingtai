@@ -5,9 +5,9 @@
 //! 测试文件）。
 //!
 //! 语义锚（M76 R-M76-4 起）：
-//! - /mcp 门退役：普通用户 JWT 直连可用且被工具层钳制（scope 恒
-//!   `personal:<sub>`、显式越界 → invalid_params「身份钳制」）；超管
-//!   JWT 自由（既有断言不动）；
+//! - /mcp 门退役：普通用户 JWT 直连可用、按角色访问（不传 scope = 跨库
+//!   检索只留本人可见行；显式指向没有读权的 scope → invalid_params
+//!   「身份无权」）；超管 JWT 自由（既有断言不动）；
 //! - REST ACL 完整可用：普通用户 JWT 走 `/api/*` 非 403/401；
 //! - 零漂移锚：oauth None 态 JWT 通道不激活（三段 Bearer 照旧 401）+
 //!   `/mcp` 无凭证 401 无 resource_metadata 发现锚头。
@@ -596,22 +596,22 @@ async fn deny_authorization_response_carries_iss() {
     );
 }
 
-// ---- 2. 普通用户全链：/mcp 可用且被钳制 + REST 200 ----
+// ---- 2. 普通用户全链：/mcp 可用且按角色访问 + REST 200 ----
 
-/// 检索播种共用关键字（两库各一正文同含——查询双命中，钳制只回本人；
-/// ASCII 词嵌中文正文，jieba 分词与既有 clampstar 测试同形态）。
+/// 检索播种共用关键字（两库各一正文同含——查询双命中，授权臂只回本人
+/// 可见行；ASCII 词嵌中文正文，jieba 分词与既有 clampstar 测试同形态）。
 const CLAMP_KW: &str = "m76clamp";
 
 /// users 表建普通用户（超管 POST /api/users——生产同一条链路）→ 用户
 /// token 设 cookie authorize → JWT super=false → 该 JWT 直连 `/mcp`
-/// （R-M76-4：M9-T4 门退役——普通用户从 403 变可用被工具层钳制）：
+/// （R-M76-4：M9-T4 门退役——普通用户从 403 变可用、按角色访问）：
 /// initialize 非 403（MCP 协议响应）；同 JWT `memory_search`（JSON-RPC
-/// tools/call）scope 缺省 → 命中恒 personal:bob 库（预播种本人+他人
-/// 记忆，断言只回本人）；scope=team:x → JSON-RPC error invalid_params
-/// 文案含「身份钳制」；同 JWT GET /api/memories 200（REST ACL 完整
-/// 可用）。
+/// tools/call）scope 缺省 → 只命中 personal:bob 库（预播种本人+他人
+/// 记忆，行级可见性只留本人可见行）；scope 指向没有读权的他人库 →
+/// JSON-RPC error invalid_params 文案含「身份无权」；同 JWT GET
+/// /api/memories 200（REST ACL 完整可用）。
 #[tokio::test]
-async fn full_flow_normal_user_mcp_clamped() {
+async fn full_flow_normal_user_mcp_gated_by_role() {
     let fxt = oauth_fixture();
     let resp = req(
         &fxt.app,
@@ -663,7 +663,7 @@ async fn full_flow_normal_user_mcp_clamped() {
     );
 
     // 预播种：超管静态 token 经 MCP memory_add 落 bob 本人库 + carol 他人库
-    // 各一（两正文同含 CLAMP_KW——查询双命中，钳制只回本人）
+    // 各一（两正文同含 CLAMP_KW——查询双命中，授权臂只回本人可见行）
     for scope in ["personal:bob", "personal:carol"] {
         let body = mcp_tools_call_auth(
             &fxt.app,
@@ -678,7 +678,7 @@ async fn full_flow_normal_user_mcp_clamped() {
         let msg = sse_rpc_json(&body);
         assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
         // R-B15-1：wire 播种恒 pending 默认不可检索——超管批转 active
-        // （钳制断言与可见性解耦）
+        // （授权断言与可见性解耦）
         let sid = tool_payload(&msg)["id"].as_str().expect("id").to_string();
         let resp = fxt
             .app
@@ -707,7 +707,7 @@ async fn full_flow_normal_user_mcp_clamped() {
         "普通用户 JWT 应得 MCP 协议响应（M9-T4 门退役，非 403）"
     );
 
-    // 同 JWT memory_search scope 缺省 → 钳制回填 personal:bob：双命中查询
+    // 同 JWT memory_search scope 缺省 → 跨库检索只留本人可见行：双命中查询
     // 只回本人库一行
     let body = mcp_tools_call_auth(
         &fxt.app,
@@ -723,31 +723,31 @@ async fn full_flow_normal_user_mcp_clamped() {
     assert_eq!(
         hits.len(),
         1,
-        "缺省 scope 钳制 personal:bob——他人库不得命中"
+        "缺省 scope = 本人可见行（bob 没有团队授权，恰是本人库）——他人库不得命中"
     );
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:bob"));
 
-    // 同 JWT memory_search scope=team:x → invalid_params「身份钳制」（显式
-    // 越界不静默改写——R-M76-3 文案锚）
+    // 同 JWT memory_search scope 指向没有读权的他人库 → invalid_params
+    // 「身份无权」（显式被拒不静默改写——R-M76-3 文案锚）
     let body = mcp_tools_call_auth(
         &fxt.app,
         &format!("Bearer {jwt}"),
         "memory_search",
-        serde_json::json!({ "query": CLAMP_KW, "scope": "team:x" }),
+        serde_json::json!({ "query": CLAMP_KW, "scope": "personal:carol" }),
     )
     .await;
     let msg = sse_rpc_json(&body);
     assert_eq!(
         msg["error"]["code"],
         serde_json::json!(-32602),
-        "越界 scope 须 invalid_params：{msg}"
+        "无读权的 scope 须 invalid_params：{msg}"
     );
     assert!(
         msg["error"]["message"]
             .as_str()
             .expect("error 应有 message")
-            .contains("身份钳制"),
-        "钳制文案锚：{msg}"
+            .contains("身份无权"),
+        "拒绝文案锚：{msg}"
     );
 
     // REST ACL 完整可用：同 JWT 走 /api/*（列表 200——非 403/401）
