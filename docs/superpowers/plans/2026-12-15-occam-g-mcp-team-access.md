@@ -713,6 +713,12 @@ use lingtai_store::backend::{Event, Role, ScopeView};
 
   `supply_skills(scope.as_deref())` 改为 `supply_skills(view.as_ref())`；文件头注释里「起手读请求身位走 `MemServer::supply_scope` 钳制单点」一条改为「可见性门每批按订阅者身份取授权门（与 skills/list 四方法同口径）」。
 
+修复回合订正（任务审查带出，对应规格 R-G-9 / R-G-10）——Step 6 的两处逐字片段以此为准：
+
+- `source_view`：`backend.source` 之后、记忆指针族循环之前，对非特权调用者加一段——持有行的 scope 反解出属主且不等于会话用户名时，把 `kind == "transcript"` 的条目全部换成 `SourceEntry::missing(&pointer, NOTE_ENDPOINT_404)`（先克隆 `pointer` 再覆盖整条）。
+- `memory_add`：`None` 臂改为 `authorize_scope(guard.personal_default().as_deref(), &guard, Role::Writer)?.unwrap_or_else(|| self.default_scope.clone())`。
+- `access_tests.rs` 另加四条用例：`shared_personal_library_does_not_expose_transcripts`、`demoted_own_library_blocks_implicit_add`、`tail_star_prefix_stops_at_invisible_rows`、`team_members_act_by_member_role_across_subtree`。
+
 - [ ] **Step 7: 跑新单测**
 
 Run: `cargo test -p lingtai-mcp --lib access_tests`

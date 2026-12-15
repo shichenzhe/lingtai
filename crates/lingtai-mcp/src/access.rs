@@ -6,9 +6,9 @@ use lingtai_identity::ScopeGuard;
 use lingtai_store::backend::{Role, ScopeSel};
 use rmcp::ErrorData;
 
-/// scope 入口。超管与无身份原样透传；普通用户没传 → `None`（跨库检索，
-/// 可见性由数据面的行级谓词收口）；传了 → 去首尾空白、校验段语法，再对
-/// 尾星剥离后的段基判所需角色。返回交给后端的 scope。
+/// scope 入口。超管与无身份原样透传；普通用户没传 → `None`（缺省由调用方
+/// 定：检索即跨库、可见性由行级谓词收口，新增落本人库）；传了 → 去首尾空白、
+/// 校验段语法，再对尾星剥离后的段基判所需角色。返回交给后端的 scope。
 pub(crate) fn authorize_scope(
     requested: Option<&str>,
     guard: &ScopeGuard,

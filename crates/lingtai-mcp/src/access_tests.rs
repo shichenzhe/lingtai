@@ -5,7 +5,8 @@ use super::*;
 use crate::direct::DirectBackend;
 use lingtai_memory::Lingtai;
 use lingtai_store::backend::{Role, Visibility};
-use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory, NewTranscript};
+use lingtai_types::pointer::content_hash16;
 use rmcp::model::ErrorCode;
 use std::sync::Arc;
 
@@ -442,4 +443,164 @@ async fn super_and_no_identity_pass_scopes_through_unchanged() {
             "缺省回填服务端 default_scope"
         );
     }
+}
+
+/// 他人个人库上的读权不延伸到会话原文：持有行可读，`lt:t:` 条目折 missing
+/// 且不出原文（与 REST 面「指针 owner 必须是请求者」同答）；库主本人照常回溯。
+#[tokio::test]
+async fn shared_personal_library_does_not_expose_transcripts() {
+    let (srv, lt, _dir) = server().await;
+    lt.store
+        .set_acl("personal:alice", "bob", Role::Reader)
+        .await
+        .unwrap();
+    let content = "alice 的会话原文：密钥轮换定在周四。";
+    lt.capture_transcript(&NewTranscript {
+        owner: "alice".into(),
+        machine: "mac-a".into(),
+        project: "lingtai".into(),
+        session_id: "s-a".into(),
+        agent: "claude-code".into(),
+        content: content.into(),
+        untrusted: false,
+    })
+    .await
+    .unwrap();
+    let pointer = format!("lt:t:mac-a:s-a:{}", content_hash16(content));
+    let alice_mem = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:alice".into(),
+            title: None,
+            body: "alice 的记忆正文。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![pointer.clone()],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+        })
+        .await
+        .unwrap();
+    let view = || {
+        Parameters(SourceViewParams {
+            id: alice_mem.id.clone(),
+        })
+    };
+
+    let r = srv
+        .source_view(view(), id("bob", false))
+        .await
+        .unwrap()
+        .0
+        .expect("持有行可读");
+
+    assert_eq!(r.sources.len(), 1);
+    assert_eq!(r.sources[0].kind, "transcript");
+    assert_eq!(r.sources[0].status, "missing", "他人的原文折 missing");
+    assert!(r.sources[0].content.is_none(), "不出原文");
+    assert_eq!(r.sources[0].note.as_deref(), Some(NOTE_ENDPOINT_404));
+
+    let r = srv
+        .source_view(view(), id("alice", false))
+        .await
+        .unwrap()
+        .0
+        .expect("库主本人可读");
+    assert_eq!(r.sources[0].status, "exact", "库主本人照常回溯");
+    assert_eq!(r.sources[0].content.as_deref(), Some(content));
+}
+
+/// 本人库上有显式降权行时，`memory_add` 没传 scope 也被拒：回填的本人库
+/// 同样过写权门（与 REST 面对生效 scope 判 Writer 一致）。
+#[tokio::test]
+async fn demoted_own_library_blocks_implicit_add() {
+    let (srv, lt, _dir) = server().await;
+    lt.store
+        .set_acl("personal:bob", "bob", Role::Reader)
+        .await
+        .unwrap();
+    assert_denied(
+        srv.memory_add(add(None, "降权样本"), id("bob", false))
+            .await,
+        "本人库降权后的缺省写入",
+        "writer",
+    );
+    // 读面不受影响：本人库照常可检索
+    seed(&lt, "personal:bob", "demote rolematrix 本人库样本").await;
+    assert_eq!(
+        hit_scopes(&srv, id("bob", false), Some("personal:bob")).await,
+        ["personal:bob"]
+    );
+}
+
+/// 尾星前缀扫描只回行级可见的行：`personal:bob*` 带不回近名他人库的行。
+#[tokio::test]
+async fn tail_star_prefix_stops_at_invisible_rows() {
+    let (srv, lt, _dir) = server().await;
+    seed(&lt, "personal:bob", "nearmiss rolematrix 本人库样本").await;
+    seed(
+        &lt,
+        "personal:bob:proj",
+        "nearmiss rolematrix 本人项目库样本",
+    )
+    .await;
+    seed(&lt, "personal:bob2", "nearmiss rolematrix 近名他人库样本").await;
+    assert_eq!(
+        hit_scopes(&srv, id("bob", false), Some("personal:bob*")).await,
+        ["personal:bob", "personal:bob:proj"]
+    );
+}
+
+/// 成员按成员角色、团队子树继承：writer 成员能写团队库与子 scope，reader
+/// 成员只读，admin 成员可确认团队库的提醒。
+#[tokio::test]
+async fn team_members_act_by_member_role_across_subtree() {
+    let (srv, lt, _dir) = server().await;
+    for (user, role) in [
+        ("wanda", Role::Writer),
+        ("rita", Role::Reader),
+        ("omar", Role::Admin),
+    ] {
+        lt.store
+            .upsert_team_member("team:eng", user, role)
+            .await
+            .unwrap();
+    }
+    // writer 成员：团队库与子 scope 都能写
+    for scope in ["team:eng", "team:eng:sub"] {
+        let dto = srv
+            .memory_add(add(Some(scope), "成员写入样本"), id("wanda", false))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(dto.scope, scope);
+    }
+    // reader 成员：能检索团队库与子 scope（新写入的行是 pending、不可检索，
+    // 另播两条 active 行作检索样本），写不进（含子 scope）
+    seed(&lt, "team:eng", "成员检索样本 rolematrix 团队库").await;
+    seed(&lt, "team:eng:sub", "成员检索样本 rolematrix 子 scope").await;
+    assert_eq!(
+        hit_scopes(&srv, id("rita", false), Some("team:eng*")).await,
+        ["team:eng", "team:eng:sub"],
+        "成员角色可读团队库与子 scope"
+    );
+    assert_denied(
+        srv.memory_add(add(Some("team:eng:sub"), "只读成员写入"), id("rita", false))
+            .await,
+        "reader 成员写团队子 scope",
+        "writer",
+    );
+    // admin 成员：确认团队库的已触发提醒
+    let due = seed_due_fired(&lt, "team:eng:sub", "成员角色的到期事项正文。").await;
+    assert_eq!(
+        srv.reminder_ack(ack(&due.id), id("omar", false))
+            .await
+            .unwrap()
+            .0
+            .acked,
+        1
+    );
 }

@@ -362,8 +362,8 @@ pub trait MemoryBackend: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     /// skill 目录面：active procedural 记忆专属列表——`lingtai skills` 目录与
     /// 原生 skills 供给面的后端契约（type=procedural + status=active + TTL 过期行
-    /// 隐身，offset=0；limit 由调用方钳制，scope 段语法透传存储层）。
-    /// `view` 是行级可见谓词（见 [`Self::search_as`]）。
+    /// 隐身，offset=0；limit 由调用方钳制，scope 段语法透传存储层；`view` 是
+    /// 行级可见谓词，见 [`Self::search_as`]）。
     async fn list_skills(
         &self,
         scope: Option<&str>,
@@ -897,18 +897,29 @@ impl MemServer {
         let guard = self.access(&identity).await?;
         self.ensure_identity_row(&guard, &params.0.id, Role::Reader)
             .await?;
-        let resp = self
+        let mut resp = self
             .backend
             .source(&params.0.id)
             .await
             .map(Json)
             .map_err(err_data)?;
-        // 记忆指针族聚合条目按 id 回表逐条判读权（防 sources 手工植入
-        // 他人指针后经聚合下钻泄漏；rest 面由 serve reader ACL 承担）。
-        // 超管与无身份零额外回表。
+        // 聚合条目按请求者收口（rest 面由 serve 承担）；超管与无身份零额外判定。
         if !guard.is_privileged()
-            && let Some(r) = resp.0.as_ref()
+            && let Some(r) = resp.0.as_mut()
         {
+            // 会话原文只对行主开放（与 REST 面「指针 owner 必须是请求者」同答）：
+            // 持有行在他人个人库里时，按行 scope 反解的属主是库主而不是请求者，
+            // transcript 条目一律折 missing——不留在场性、不出原文。
+            if matches!(owner_of_scope(&r.memory.scope), Some(o) if Some(o) != guard.user()) {
+                for e in &mut r.sources {
+                    if e.kind == "transcript" {
+                        let pointer = e.pointer.clone();
+                        *e = SourceEntry::missing(&pointer, NOTE_ENDPOINT_404);
+                    }
+                }
+            }
+            // 记忆指针族条目按 id 回表逐条判读权（防 sources 手工植入他人指针后
+            // 经聚合下钻泄漏）。
             for e in &r.sources {
                 if e.kind != "memory" {
                     continue;
@@ -938,13 +949,14 @@ impl MemServer {
     ) -> Result<Json<MemoryDto>, ErrorData> {
         let p = params.0;
         // scope 回填：普通用户没传 scope 落本人库（不看服务端 default_scope），
-        // 传了按尾星剥离后的段基判 writer；超管与无身份沿用 requested.unwrap_or(default)。
+        // 回填值同样过写权门；传了按尾星剥离后的段基判 writer；超管与无身份
+        // 沿用 requested.unwrap_or(default)。
         let guard = self.access(&identity).await?;
         let scope = match authorize_scope(p.scope.as_deref(), &guard, Role::Writer)? {
             Some(s) => s,
             None if guard.is_privileged() => self.default_scope.clone(),
-            None => guard
-                .personal_default()
+            // 本人库上有显式降权行时照拒（与 REST 面对生效 scope 判 Writer 一致）
+            None => authorize_scope(guard.personal_default().as_deref(), &guard, Role::Writer)?
                 .unwrap_or_else(|| self.default_scope.clone()),
         };
         // 存储值不接受尾星（尾星是查询面的前缀语法）：普通用户的 scope 含 `*`
@@ -1175,7 +1187,7 @@ impl ServerHandler for MemServer {
     // 读承载）。可见性取本次调用的行级视图（`Self::access` → `scope_view`）
     // ——超管与无身份视图为 None，即全库。 ----
 
-    /// `skills/list`：active procedural 全量投影（supply_skills 单点钳制），每条
+    /// `skills/list`：active procedural 全量投影（supply_skills 按可见行投影），每条
     /// 一个 Skill 条目（frontmatter 与 SKILL.md 同源；resources[0] = SKILL.md 字节
     /// + sha256 digest——rmcp dispatch 层 validate_skills 逐条校验，from_bytes 天然满足）。
     async fn list_skills(
@@ -1205,7 +1217,7 @@ impl ServerHandler for MemServer {
     /// `skills/get`：单条 skill 条目。uri 形态
     /// `skill://lingtai-<id>/SKILL.md` → skill_name_to_id 复用（防御
     /// 反解：空/路径分隔符/../非 [a-z0-9] → invalid_params）；不在供给面
-    /// （不在场 / 非本人库——不区分不泄漏在场性）→ invalid_params（rmcp
+    /// （不在场 / 不可见——不区分不泄漏在场性）→ invalid_params（rmcp
     /// get_skill 缺省即 -32602 语义）。
     async fn get_skill(
         &self,
@@ -1237,7 +1249,7 @@ impl ServerHandler for MemServer {
         )))
     }
 
-    /// `resources/list`：与 list_skills 同源同钳制（supply_skills 单
+    /// `resources/list`：与 list_skills 同源（supply_skills 单
     /// 点）——每 skill 一行 SKILL.md Resource（description = headline 同源；
     /// rmcp Resource #[non_exhaustive] 禁 struct 字面量 → new+builder，
     /// brief 草案的列举形态按 3.12 实际定义适配）。

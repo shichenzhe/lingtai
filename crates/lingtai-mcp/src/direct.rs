@@ -449,7 +449,7 @@ impl MemoryBackend for DirectBackend {
     /// [`Lingtai::hybrid_search_outcome`] 带外产出改写产物，喂
     /// transcript 通道的 `pre_rewrite`——同一次 memory_search 不出现第二次
     /// rewrite LLM 调用。`owner` = transcript 通道检索锚（`Some(会话
-    /// 用户名)` 工具层身份钳制产物 / `None` 配置 trusted-operator）；
+    /// 用户名)` 工具层会话身份 / `None` 配置 trusted-operator）；
     /// top_k 取门面独立槽（`transcript_top_k`，不与 memories 的 20 共享
     /// ——spec §1.2）；disabled 门在门面内收口（恒空 → 键缺席）。
     /// `since`/`until`（M99）：raw 串经 [`TimeRange::parse_opt`] 归一
@@ -539,8 +539,8 @@ impl MemoryBackend for DirectBackend {
         };
         // （spec 2026-11-29 §1.2）transcript_hits additive 块——
         // transcripts 段检索独立上下文块（原文证据层，不融合不重排
-        // ）。改写产物双消费（上取 outcome）；owner = 会话身份
-        // 钳制产物回落配置 trusted-operator；渲染走 timeannot 单点
+        // ）。改写产物双消费（上取 outcome）；owner = 会话身份，
+        // 无身份时回落配置 trusted-operator；渲染走 timeannot 单点
         // （`transcript_hit_dtos`——与 REST 面同源；按
         // `transcript_render` 配置槽分派 full/plain）。存储错 fail-open
         // 丢块（独立块的抖动不拖垮主检索，warn 单点
@@ -586,10 +586,9 @@ impl MemoryBackend for DirectBackend {
         Ok(m.as_ref().map(to_dto))
     }
 
-    /// 与 serve REST 列表端点同口径（`list_memories_ranged` 全参
-    /// 形态，`view` = 工具层授权门给出的行级视图，range 恒 None）；
-    /// exclude_expired=true：skill 语义 = 可用能力，TTL 过期即不可用
-    /// （与目录面缺省隐身互为镜像）。
+    /// 与 serve REST 列表端点同口径（`list_memories_ranged` 全参形态，`view` =
+    /// 工具层授权门给出的行级视图，range 恒 None）；exclude_expired=true：
+    /// skill 语义 = 可用能力，TTL 过期即不可用（与目录面缺省隐身互为镜像）。
     async fn list_skills(
         &self,
         scope: Option<&str>,

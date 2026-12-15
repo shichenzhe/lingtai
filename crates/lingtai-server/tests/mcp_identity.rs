@@ -9,8 +9,8 @@
 //! 七臂矩阵：
 //! 1. 普通用户 JWT → memory_search 缺省 = 本人可见行（行级可见性——bob
 //!    没有团队授权，恰是本人库；无身份则自由全量，双命中对照见臂内断言）；
-//! 2. 旧通道非超管静态 token → 同口径（M9-T4 门退役后的新行为——从
-//!    403 变可用、按角色访问）；
+//! 2. 旧通道非超管静态 token → 同口径（「非超管一律 403」的旧门已退役
+//!    ——从 403 变可用、按角色访问）；
 //! 3. 超管 token → 跨 scope 搜索自由（现状对照）；
 //! 4. 无鉴权 router → 全工具自由（零漂移锚）；
 //! 5. 无身份 /mcp 会话的写面属主回落配置 owner（`[dream] default_user`
@@ -420,7 +420,8 @@ async fn search_hits(
 
 // ---- 1. 普通用户 JWT：身份贯穿主证据 ----
 
-/// 普通用户 JWT 直连 /mcp：initialize 200（M9-T4 门退役）+ memory_search
+/// 普通用户 JWT 直连 /mcp：initialize 200（「非超管一律 403」的旧门已退役）
+/// + memory_search
 /// scope 缺省 → 只命中 personal:bob 库（双用户播种对照——本人+他人各
 /// 一行同命中查询，行级可见性只留本人可见行）。本测即「在场臂真分发」
 /// 的验证：身份若未贯穿（MemIdentity 缺席=自由），同查询会双命中
@@ -446,8 +447,8 @@ async fn normal_jwt_identity_flows_to_tools() {
 
 // ---- 2. 旧通道非超管静态 token：同口径（新行为）----
 
-/// 旧通道（Bearer 静态 token）非超管直连 /mcp：M9-T4 门退役后从 403
-/// 变可用、按角色访问——memory_search 缺省只回本人可见行；scope 指向
+/// 旧通道（Bearer 静态 token）非超管直连 /mcp：「非超管一律 403」的旧门
+/// 已退役——从 403 变可用、按角色访问——memory_search 缺省只回本人可见行；scope 指向
 /// 没有读权的他人库 → JSON-RPC error invalid_params 文案含「身份无权」。
 #[tokio::test]
 async fn old_channel_normal_token_gated_by_role() {

@@ -604,7 +604,7 @@ const CLAMP_KW: &str = "m76clamp";
 
 /// users 表建普通用户（超管 POST /api/users——生产同一条链路）→ 用户
 /// token 设 cookie authorize → JWT super=false → 该 JWT 直连 `/mcp`
-/// （R-M76-4：M9-T4 门退役——普通用户从 403 变可用、按角色访问）：
+/// （「非超管一律 403」的旧门已退役——普通用户可用、按角色访问）：
 /// initialize 非 403（MCP 协议响应）；同 JWT `memory_search`（JSON-RPC
 /// tools/call）scope 缺省 → 只命中 personal:bob 库（预播种本人+他人
 /// 记忆，行级可见性只留本人可见行）；scope 指向没有读权的他人库 →
@@ -728,7 +728,7 @@ async fn full_flow_normal_user_mcp_gated_by_role() {
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:bob"));
 
     // 同 JWT memory_search scope 指向没有读权的他人库 → invalid_params
-    // 「身份无权」（显式被拒不静默改写——R-M76-3 文案锚）
+    // 「身份无权」（显式被拒不静默改写）
     let body = mcp_tools_call_auth(
         &fxt.app,
         &format!("Bearer {jwt}"),

@@ -686,10 +686,9 @@ impl MemoryBackend for RestBackend {
         self.get_graded(id).await.map_err(Into::into)
     }
 
-    /// 中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/
-    /// status/exclude_expired 由端点缺省承担），本面纯转发。scope 仅
-    /// Some 时入 query（None = 自由路径全库，不带段）。`view` 不消费：
-    /// 可见性由 serve 端按呈递的令牌叠加。
+    /// 中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/status/
+    /// exclude_expired 由端点缺省承担），本面纯转发；scope 仅 Some 时入 query
+    /// （None = 自由路径全库，不带段）。`view` 不消费：可见性由 serve 端按令牌叠加。
     async fn list_skills(
         &self,
         scope: Option<&str>,

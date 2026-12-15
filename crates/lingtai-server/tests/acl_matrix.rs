@@ -1404,13 +1404,13 @@ async fn missing_memory_keeps_404_and_empty_versions() {
     assert_eq!(body_string(resp).await, "[]");
 }
 
-// ---- M9-T4 门退役（M76 R-M76-4）：直挂 /mcp 普通用户可用、按角色访问 ----
+// ---- 直挂 /mcp 普通用户可用、按角色访问 ----
 
 /// streamable-http initialize 的协议形状请求体（与 accept-m8/auth.rs 同形）。
 const MCP_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
 
 /// 多用户模式：直挂 `/mcp` 普通用户 initialize 照常 200 建会话（M76
-/// R-M76-4——M9-T4 的「非超管一律 403」门退役：工具层按角色授权
+/// 「非超管一律 403」的旧门已退役：工具层按角色授权
 /// 〔lingtai-mcp 的 scope 入口与目标行判定，角色与 REST 面同一套〕
 /// 护持下直连不再需要超管身份；原门的存在理由——rmcp 会话层不逐请求
 /// 携带身份、scope 客户端声明可越权——已被 M76 身份贯穿根除）；
@@ -1429,7 +1429,7 @@ async fn mcp_direct_mount_allows_non_super_in_multi_user_mode() {
         ]
     };
 
-    // bob（普通 token）initialize → 200（M9-T4 门退役——按角色访问的可用）
+    // bob（普通 token）initialize → 200（旧门已退役——按角色访问的可用）
     let resp = req(&app, "POST", "/mcp", &mcp_headers(&ids.bob), MCP_INIT).await;
     assert_eq!(
         resp.status(),
