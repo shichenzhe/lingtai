@@ -775,7 +775,7 @@ git commit -m "feat(mcp): 直连面按角色访问团队库——与 REST 面同
 
 mod common;
 
-use common::{DataDir, create_user_via_api};
+use common::{DataDir, create_user_via_api, rpc_message, stateless_rpc, text_body, tool_payload};
 
 use std::sync::Arc;
 
@@ -961,61 +961,14 @@ async fn req(
         .unwrap()
 }
 
-async fn text(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
-}
-
-/// 无会话（2026-07-28 代际）的 `/mcp` 请求 → JSON-RPC 消息（SSE 体与
-/// 直接 JSON 体都收，取首个含 result 或 error 的）。
+/// 无会话（2026-07-28 代际）的 `/mcp` 请求 → JSON-RPC 消息。
 async fn mcp_rpc(
     app: &axum::Router,
     auth: Option<&str>,
     method: &str,
     params: serde_json::Value,
 ) -> serde_json::Value {
-    let mut params = params;
-    let mut meta = params
-        .get("_meta")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    meta["io.modelcontextprotocol/protocolVersion"] = serde_json::json!("2026-07-28");
-    meta["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({ "tools": {} });
-    params["_meta"] = meta;
-    let mut b = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("mcp-protocol-version", "2026-07-28")
-        .header("mcp-method", method);
-    if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
-        b = b.header("mcp-name", name);
-    } else if let Some(uri) = params.get("uri").and_then(|n| n.as_str()) {
-        b = b.header("mcp-name", uri);
-    }
-    if let Some(a) = auth {
-        b = b.header(header::AUTHORIZATION, a);
-    }
-    let body = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": method, "params": params
-    });
-    let resp = app
-        .clone()
-        .oneshot(b.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let text = text(resp).await;
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-        return v;
-    }
-    text.lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
-        .unwrap_or_else(|| panic!("响应应含 JSON-RPC 消息：{text}"))
+    rpc_message(stateless_rpc(app, auth, method, params).await).await
 }
 
 async fn tool_as(
@@ -1055,19 +1008,6 @@ fn refused(msg: &serde_json::Value) -> String {
         .to_string()
 }
 
-/// tools/call 成功结果的工具产物。
-fn payload(msg: &serde_json::Value) -> serde_json::Value {
-    assert!(msg.get("error").is_none(), "调用应成功：{msg}");
-    let result = &msg["result"];
-    if let Some(sc) = result.get("structuredContent") {
-        return sc.clone();
-    }
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("应有 text content");
-    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
-}
-
 /// 检索结果的命中 id 集合（升序，便于比较）。
 fn hit_ids(payload: &serde_json::Value) -> Vec<String> {
     let mut ids: Vec<String> = payload["hits"]
@@ -1104,7 +1044,7 @@ async fn mcp_search_ids(
     if msg.get("error").is_some() {
         return Err(refused(&msg));
     }
-    Ok(hit_ids(&payload(&msg)))
+    Ok(hit_ids(&tool_payload(&msg)))
 }
 
 /// REST `/api/search`（查询恒为 KW）的命中 id 集合；非 200 时返回状态码。
@@ -1122,7 +1062,7 @@ async fn rest_search_ids(
     if resp.status() != StatusCode::OK {
         return Err(resp.status());
     }
-    let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text_body(resp).await).unwrap();
     Ok(hit_ids(&v))
 }
 
@@ -1134,8 +1074,9 @@ async fn assert_same_as_rest(app: &axum::Router, auth: &str, scope: Option<&str>
         mcp_search_ids(app, auth, scope).await,
     ) {
         (Ok(rest), Ok(mcp)) => assert_eq!(mcp, rest, "{ctx}：两面命中应相同"),
-        (Err(status), Err(_)) => {
-            assert_eq!(status, StatusCode::FORBIDDEN, "{ctx}：REST 侧应是 403")
+        (Err(status), Err(mcp)) => {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{ctx}：REST 侧应是 403");
+            assert!(mcp.contains("身份无权"), "{ctx}：工具层应是身份无权：{mcp}");
         }
         (rest, mcp) => panic!("{ctx}：两面判定不一致——REST {rest:?}，工具层 {mcp:?}"),
     }
@@ -1160,7 +1101,6 @@ async fn skill_names(app: &axum::Router, auth: Option<&str>) -> Vec<String> {
     names
 }
 ```
-
 
 - [ ] **Step 2: 写用例（接在同一文件里）**
 
@@ -1237,6 +1177,18 @@ async fn search_matches_rest_for_every_grant() {
         "他人个人库：工具层拒绝"
     );
     assert_eq!(
+        mcp_search_ids(&fx.app, &bearer(&rita), Some("team:eng*"))
+            .await
+            .unwrap(),
+        sorted([&eng_a, &eng_b]),
+        "reader 的尾星前缀 = 团队库两条"
+    );
+    assert_eq!(
+        mcp_search_ids(&fx.app, &bearer(&omar), None).await.unwrap(),
+        sorted([&eng_a, &eng_b]),
+        "admin 缺省检索 = 团队库两条"
+    );
+    assert_eq!(
         rest_search_ids(&fx.app, &bearer(&xu), Some("personal:rita"))
             .await
             .unwrap_err(),
@@ -1290,9 +1242,14 @@ async fn acl_rows_decide_what_team_members_can_do() {
         }
     }
     assert_eq!(row_count(&fx.lt).await, before, "被拒的写入不落任何行");
+    assert_eq!(
+        fx.lt.get(&eng).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "被拒的调用不改目标行状态"
+    );
 
     // 读得到
-    let got = payload(
+    let got = tool_payload(
         &tool(
             &fx.app,
             &bearer(&rita),
@@ -1305,7 +1262,7 @@ async fn acl_rows_decide_what_team_members_can_do() {
 
     // writer：新增与提案都落 pending，目标行不被改动，确认提醒仍拒
     let wanda = bearer(&wanda);
-    let added = payload(
+    let added = tool_payload(
         &tool(
             &fx.app,
             &wanda,
@@ -1318,7 +1275,7 @@ async fn acl_rows_decide_what_team_members_can_do() {
     );
     assert_eq!(added["scope"], serde_json::json!("team:eng"));
     assert_eq!(added["status"], serde_json::json!("pending"));
-    let proposal = payload(
+    let proposal = tool_payload(
         &tool(
             &fx.app,
             &wanda,
@@ -1337,23 +1294,39 @@ async fn acl_rows_decide_what_team_members_can_do() {
         format!("{KW} 团队库样本"),
         "目标行正文不被提案改动"
     );
+    // 尾星是查询面语法：过了写权门之后存储值仍不接受
     assert!(
         refused(
             &tool(
                 &fx.app,
                 &wanda,
-                "reminder_ack",
-                serde_json::json!({ "id": eng })
+                "memory_add",
+                serde_json::json!({
+                    "type": "semantic", "scope": "team:eng*", "body": "带尾星的写入样本正文"
+                }),
             )
             .await
         )
-        .contains("admin"),
-        "writer 确认提醒须拒"
+        .contains("不能以通配值存储"),
+        "尾星存储须拒"
+    );
+    let msg = refused(
+        &tool(
+            &fx.app,
+            &wanda,
+            "reminder_ack",
+            serde_json::json!({ "id": eng }),
+        )
+        .await,
+    );
+    assert!(
+        msg.contains("身份无权") && msg.contains("admin"),
+        "writer 确认提醒须拒：{msg}"
     );
 
     // admin：确认提醒成功
     let fired = seed_due_fired(&fx.lt, "team:eng").await;
-    let acked = payload(
+    let acked = tool_payload(
         &tool(
             &fx.app,
             &bearer(&omar),
@@ -1391,10 +1364,10 @@ async fn private_team_is_closed_to_non_members() {
         .await,
     );
     assert!(msg.contains("身份无权") && msg.contains("reader"), "{msg}");
+    let msg = refused(&tool(&fx.app, &xu, "memory_get", serde_json::json!({ "id": sec })).await);
     assert!(
-        refused(&tool(&fx.app, &xu, "memory_get", serde_json::json!({ "id": sec })).await)
-            .contains("reader"),
-        "非成员读 private 团队的行须拒"
+        msg.contains("身份无权") && msg.contains("reader"),
+        "非成员读 private 团队的行须拒：{msg}"
     );
 
     let beck = bearer(&create_user_via_api(&fx.app, BOOTSTRAP, "beck", false).await);
@@ -1414,7 +1387,10 @@ async fn private_team_is_closed_to_non_members() {
         )
         .await,
     );
-    assert!(msg.contains("writer"), "{msg}");
+    assert!(
+        msg.contains("身份无权") && msg.contains("writer"),
+        "成员写不进 private 团队：{msg}"
+    );
 }
 
 /// 技能供给面跟随可见性：内部档位的团队库人人可见，他人个人库与
@@ -1533,11 +1509,11 @@ async fn privileged_calls(app: &axum::Router, auth: Option<&str>, sec: &str, rit
     )
     .await;
     assert_eq!(
-        hit_ids(&payload(&search)),
+        hit_ids(&tool_payload(&search)),
         vec![sec.to_string()],
         "private 团队照常可读"
     );
-    let got = payload(
+    let got = tool_payload(
         &tool_as(
             app,
             auth,
@@ -1551,7 +1527,7 @@ async fn privileged_calls(app: &axum::Router, auth: Option<&str>, sec: &str, rit
         serde_json::json!("personal:rita"),
         "他人个人库照常可读"
     );
-    let added = payload(
+    let added = tool_payload(
         &tool_as(
             app,
             auth,
@@ -1611,7 +1587,7 @@ async fn shared_personal_library_hides_transcripts() {
         .unwrap();
 
     async fn entry(fx: &Fixture, auth: &str, id: &str) -> serde_json::Value {
-        let got = payload(
+        let got = tool_payload(
             &tool(
                 &fx.app,
                 auth,
@@ -1634,22 +1610,18 @@ async fn shared_personal_library_hides_transcripts() {
 }
 ```
 
-
-- 代码块已按提交 `44664ebe` 的实际文件回写（格式化后的形态；Step 1 原来的两个代码块并成一个）。原稿照抄编译不过：一处多余的右花括号、七处多行调用漏了借用、两处样本正文不到记忆正文的最小长度（10 个字符）；逐字誊写的实现者修了这些，断言、用例名、常量与拒绝文案没有动。
+- 代码块已按提交 `423e7603` 的实际文件回写（格式化后的形态）。两次回写的来历：原稿照抄编译不过——一处多余的右花括号、七处多行调用漏了借用、两处样本正文不到记忆正文的最小长度（10 个字符），逐字誊写的实现者修了这些（提交 `44664ebe`；断言、用例名、常量与拒绝文案没有动）；任务审查后的修复回合把请求与解析辅助提进 `tests/common/mod.rs`（`mcp_rpc` 改为薄包装，`text` / `payload` 改用公共的 `text_body` / `tool_payload`）并加强了六处断言（提交 `423e7603`）。两个代码块拼起来与测试文件逐行相同，块与块相接处对应文件里的一个空行。
 
 - [ ] **Step 3: 跑新用例**
 
-先 `cargo fmt --all`（上面的代码块按 100 列排版后会重排几处长行），再
+先 `cargo fmt --all`（代码块已是格式化后的形态，这一步应无改动），再
 
 Run: `cargo test -p lingtai-server --test mcp_team_access`
 Expected: 6 个用例 PASS。
 
 - [ ] **Step 4: 提交**
 
-```bash
-git add -A
-git commit -m "test(server): MCP 直连面的团队权限集成测试——角色矩阵、private 档位、两面一致、特权形态不变"
-```
+提交 `44664ebe`（测试文件）与修复回合 `423e7603`（见上面的回写说明）。
 
 ---
 
@@ -1659,8 +1631,8 @@ git commit -m "test(server): MCP 直连面的团队权限集成测试——角�
 
 **Files（Modify）:** 实际落地 14 个文件 64 处（提交 `af87abdf`；下面的行号是改前的位置）。设计普查漏掉的落点在实施期补上：
 
-- `docs/api.md`：`:477`（OAuth 直连一句）、`:529`（`reminder_ack` 的门）、`:541`（技能供给面的身份钳制一条）、`:544`（错误面的「非本人库」）、`:550`（无会话直连一句）、`:559-565`（工具层一节整体改写，并加升级须知）
-- `docs/api.zh-CN.md`：`:478`、`:530`、`:542`、`:545`、`:551`、`:560-566`（与英文逐条对应）
+- `docs/api.md`：`:477`（OAuth 直连一句）、`:529`（`reminder_ack` 的门）、`:541`（技能供给面的身份钳制一条）、`:544`（错误面的「非本人库」）、`:550`（无会话直连一句）、`:559-566`（工具层一节整体改写）与 `:568`（升级须知）
+- `docs/api.zh-CN.md`：`:478`、`:530`、`:542`、`:545`、`:551`、`:560-567` 与 `:569`（与英文逐条对应）
 - `docs/architecture.md`：`:15`（`12 MCP tools` → `10 MCP tools`）、`:198` 与 `:271-273`（目录树注释）、`:785`（§4 的门链路引导句）、§4.4 的标题、引言（`:852`）与三条要点（`:854`、`:855`、`:856`）、递延一条（`:860`）、§4.5 的两句（`:868`、`:870`）、`:1150`（§6.7 的供给语义）
 - `docs/architecture.zh-CN.md`：`:15`、`:176`、`:236-238`、`:710`、`:773`、`:775`、`:777-779`、`:783`、`:791`、`:793`、`:1070`
 - `docs/images/identity-gate.svg` 与 `docs/images/identity-gate.zh-CN.svg`：各五处文字标签（含一处注释）
@@ -1679,22 +1651,22 @@ git commit -m "test(server): MCP 直连面的团队权限集成测试——角�
 `docs/api.md` 的工具层一节（`docs/api.zh-CN.md` 逐条对应）：
 
 ```markdown
-**Tool-layer authorization** — a serve `/mcp` direct-connection session (static token, cookie, or OAuth JWT alike) is authorized by the same role model as the REST face (`ScopeGuard`: explicit ACL rows → team membership → personal ownership → the scope's tier). Nothing is silently rewritten — an authorization denial is a tool error `invalid_params` whose message starts with `身份无权` and names the missing role (`reader` / `writer` / `admin`):
+**Tool-layer authorization** — a serve `/mcp` direct-connection session (static token, cookie, or OAuth JWT alike) is authorized by the same role model as the REST face (`ScopeGuard`: explicit ACL rows → team membership → personal ownership → the scope's tier). Nothing is silently rewritten — a denial by role is a tool error `invalid_params` whose message starts with `身份无权` and names the missing role (`reader` / `writer` / `admin`):
 
-- `memory_search`: an absent scope searches every row the session user can see (own library, own project libraries, team/project libraries it can read) — the same answer as REST `/api/search`; an explicit scope is judged on its star-stripped base with the `reader` role (leading/trailing whitespace is trimmed, an empty value is rejected);
-- `memory_get` / `source_view`: the holding row — and each memory-pointer entry — needs `reader` on its scope. A `lt:t:` transcript entry resolves only when the holding row sits in the caller's own personal library: a team/project holding row returns it as `missing` (as before), and so does a row in another user's personal library — readable only through an explicit ACL row — so session text stays with its owner (the same answer as REST `/api/transcripts`);
+- `memory_search`: an absent scope searches every row the session user can see (own library and its project sub-scopes, team/project libraries it can read, another user's personal library opened by an ACL row) — the same answer as REST `/api/search`; an explicit scope is judged on its star-stripped base with the `reader` role (leading/trailing whitespace is trimmed, an empty value is rejected);
+- `memory_get` / `source_view`: the holding row — and each memory-pointer entry — needs `reader` on its scope. A `lt:t:` transcript entry resolves only when the holding row sits in the caller's own personal library: a team/project holding row returns it as `missing` (as before), and so does a row in another user's personal library — readable only through an explicit ACL row — so session text stays with its owner (the same owner rule as REST `/api/transcripts`, minus its handoff-note allowance);
 - `memory_add`: an absent scope still lands in the caller's own `personal:<user>` and passes the same `writer` gate (an explicit demotion row on the own library denies it); an explicit scope needs `writer` on its base; a trailing star is still not storable;
-- `memory_edit` / `memory_deprecate`: the target row needs `writer` (team/project proposals always stay pending for a human reviewer); `reminder_ack`: the target row needs `admin` on its scope;
+- `memory_edit` / `memory_deprecate`: the target row needs `writer` (team/project proposals always stay pending for a human reviewer); `reminder_ack`: the target row needs `admin` on its scope. On a personal library the write face additionally passes the owner self-check — an ACL row on another user's personal library does not make its rows editable here (REST does allow it);
 - `handoff_get` / `handoff_accept` sit behind the handoff visibility gate (sender / recipient / super admin — anyone else gets `null` / a not-found error, no existence leak), and `handoff_accept` is recipient-only even for a super admin; `handoff_list` narrows to the session user's own notes for non-super-admins;
 - super admin / no-auth sessions stay free — zero drift — and the `lingtai local` gateway is unaffected (it carries no tool-layer identity; the REST face judges by the gateway token); the **tool wire (names/parameter shapes/descriptions) is unchanged**.
 
-**Upgrade note — multi-user deployments**: a normal account's direct `/mcp` session used to reach only its own library; it now reaches the team/project libraries by its roles, and a search without a scope crosses libraries. A deployment that relied on the old clamp to keep team libraries away from directly connected Agents must set those libraries to `private` and manage their member lists — the posture the REST face and the gateway have always had.
+**Upgrade note — multi-user deployments**: a normal account's direct `/mcp` session used to reach only its own library; it now reaches the team/project libraries by its roles, and a search without a scope crosses libraries. A deployment that relied on the old clamp to keep team libraries away from directly connected Agents must set those libraries to `private` and manage their member lists (ACL rows for project libraries) — the posture the REST face and the gateway have always had.
 ```
 
 其余各处的新句：
 
 - `api.md:477`：`**usable under clamping**` → `is authorized by the same role model as REST`。
-- `api.md:529`：`Gate: row-level identity clamp + operator gate (…)` → 非超管会话对目标行所在 scope 须有 `admin`（与 REST `POST /api/memories/{id}/ack` 同口径）。
+- `api.md:529`：`Gate: row-level identity clamp + operator gate (…)` → 非超管会话对目标行所在 scope 须有 `admin`（与 REST `POST /api/memories/{id}/ack` 同口径）；他人个人库上光有 ACL 行不够，见下面「任务审查后的修复」。
 - `api.md:541` 与 `configuration.md:376`：标题 Identity clamping → Visibility；内容改为「见本人库加有读权的团队 / 项目库（与 REST `/api/memories` 同一份行级可见视图）」，不再提 `supply_scope` 与 `resolve_scope`。
 - `api.md:544`：`not in the caller's library` → `not visible to the caller`。
 - `api.md:550`：`(clamping below)` → `(the role-based authorization below)`。
@@ -1706,19 +1678,29 @@ git commit -m "test(server): MCP 直连面的团队权限集成测试——角�
 计划原稿的两处订正（落笔时没有对码，照抄会写进错的句子）：
 
 - 部署文档的新句原写「没有 ACL 行也不是团队成员时，权限恰好限于它自己的个人库」。读 `lingtai-identity/src/guard.rs` 的 `role_for` 后订正：非 personal 域的共享 scope 对已认证用户缺省是 Reader，这种账号读得到档位不是 private 的团队 / 项目库。
-- 工具层一节原写「a denied call … starts with `身份无权`」。空 scope、非法段与尾星存储是参数校验，文案不是这一句；改为「an authorization denial」，并补上团队 / 项目库持有行的 `lt:t:` 条目照旧 missing（`DirectBackend::source` 对非 personal 域恒回 missing）。
+- 工具层一节原写「a denied call … starts with `身份无权`」。空 scope、非法段与尾星存储是参数校验，文案不是这一句；改为「a denial by role」（任务审查后从「an authorization denial」收窄），并补上团队 / 项目库持有行的 `lt:t:` 条目照旧 missing（`DirectBackend::source` 对非 personal 域恒回 missing）。
+
+任务审查后的修复（提交 `6b19cee5`；第二批替换表 33 条，另改 `lingtai-identity` 两处注释）：
+
+- `api.md:529` / `:564` 与中文对应处：他人个人库上光有 ACL 行不够——工具层判过角色之后，个人库上的写面（提案、确认提醒）另过直连后端的 owner 自查门（`DirectBackend::ensure_operator_scope`，文案 `outside operator scope`，与 REST 面不同）。`api.md:559` 的「an authorization denial」收成「a denial by role」。
+- `api.md:561`：没传 scope 的检索范围补上「经 ACL 行开放的他人个人库」，「本人的项目库」改用现行叫法「项目子 scope」；`api.md:562`：「与 REST `/api/transcripts` 同答」收成「同一条属主规则，但没有它的交接单窄放行」。
+- `architecture.md:1153`（中文 `:1073`）：订阅通道里「listen 起手走 supply-scope 身份链」点名了已删除的符号（连字符写法，终扫没抓到），改为「每批按订阅者身份重取授权门」；`:1152` 的 `per-owner filtering` 改为 `per-caller visibility filtering`；路线图里「Per-tool identity at the MCP session layer」标为已落地；§4.4 的「role table」改为「per-tool roles」，`invalid_params` 补反引号；目录树里 `access.rs` 改成与同括号内其他文件一致的「文件名（说明）」形态。
+- `deployment.md:138`（中文 `:138`）：升级须知系列补批 G 一条；`:262` 与 `api.md:568` 的「管好成员名单」补括注——private 的项目库只能靠 ACL 行开放。
+- 规格：§3.4「访问他人个人库」一行订正（写面另过 owner 自查门，以代码与 R-G-3 为准）；没传 scope 的检索范围与升级须知两处括注同步；§七 追加第 13、14 条（`oauth_flow.rs` / `serve.rs` 各留一份本地 SSE 解析、门链路图里早于本批的旧标签）。
+- `crates/lingtai-identity/src/context.rs` 与 `middleware.rs` 的两处注释：「scope/owner 钳制的锚」改述为「MCP 工具层按角色授权时的身份」（`middleware.rs` 那段说明压到 3 行）。
 
 - [x] **Step 2: 终扫**
 
-Run: `grep -rn -i -E "identity clamp|Identity clamping|身份钳制|工具层钳制|钳制锚|三级钳制|被钳制|受钳制|resolve_scope|supply_scope|usable under clamping|clamping below|clamping anchor|three-level clamp|tool-layer clamp|MCP surface clamp|scope clamping|细粒度钳制|Fine-grained scope|MCP 面钳制"`，范围是现行板块两语、README 两语与 `docs/images/*.svg`；另扫 `resolve_scope|supply_scope` 在 `docs/*.md`、`README*.md`、`integrations`、`crates` 的命中。
+Run: `grep -rn -i -E "identity clamp|Identity clamping|身份钳制|工具层钳制|钳制锚|三级钳制|被钳制|受钳制|resolve_scope|supply_scope|usable under clamping|clamping below|clamping anchor|three-level clamp|tool-layer clamp|MCP surface clamp|scope clamping|细粒度钳制|Fine-grained scope|MCP 面钳制|supply-scope|per-owner|钳制锚|钳制的锚|surface clamp"`，范围是现行板块两语、README 两语、`docs/images/*.svg` 与 `crates/lingtai-identity/src`、`crates/lingtai-mcp/src` 的注释；另扫 `resolve_scope|supply_scope` 在 `docs/*.md`、`README*.md`、`integrations`、`crates` 的命中。
 
 Expected（实测）：只剩两处——`docs/milestones.md:88` 的里程碑行（历史记档），与 `docs/api.md:479` 的 OAuth「fine-grained scopes」（外部授权服务器的 OAuth scope，与本批无关）；已删除的符号在现行板块零残留。`docs/specs/`、`docs/archive/`、`docs/superpowers/` 是过程记录，不在终扫范围。两份 SVG 经 `xmllint --noout` 良构。transcripts 段通道注释里的「身份钳制底线」与 `memory_add` 的尾星存储拒绝文案按规格不动。
 
 - [x] **Step 3: 提交**
 
-提交 `af87abdf`（父 `a1168bf9`，只含上述 14 个文件）。
+提交 `af87abdf`（父 `a1168bf9`，只含上述 14 个文件）；任务审查后的修复见提交 `6b19cee5`。
 
 ---
+
 ### Task 4: 行为门、全量门与收口（控制者执行）
 
 **Interfaces:**
