@@ -69,10 +69,6 @@ pub struct ClientSettings {
     /// 兼容）；生效优先级 `LINGTAI_TOKEN` env > 本键（见 [`resolve_client`]）
     #[serde(default)]
     pub auth_token: String,
-    /// `lingtai pull` 的共享缓存根目录（空 = 未显式配置——pull 落缺省
-    /// ~/.lingtai/shared-cache）
-    #[serde(default)]
-    pub shared_cache_dir: String,
 }
 
 impl Default for ClientSettings {
@@ -82,7 +78,6 @@ impl Default for ClientSettings {
             gateway_bind: default_gateway_bind(),
             default_user: default_default_user(),
             auth_token: String::new(),
-            shared_cache_dir: String::new(),
         }
     }
 }
@@ -202,9 +197,8 @@ impl Settings {
             ("client", "gateway_bind") => self.client.gateway_bind = value.to_string(),
             ("client", "default_user") => self.client.default_user = value.to_string(),
             ("client", "auth_token") => self.client.auth_token = value.to_string(),
-            ("client", "shared_cache_dir") => self.client.shared_cache_dir = value.to_string(),
             _ => anyhow::bail!(
-                "未知配置项: {}.{}, 可选: server_url, gateway_bind, default_user, auth_token, shared_cache_dir",
+                "未知配置项: {}.{}, 可选: server_url, gateway_bind, default_user, auth_token",
                 section,
                 key
             ),
@@ -217,7 +211,7 @@ impl Settings {
     pub fn display(&self, section: &str) -> String {
         match section {
             "client" => format!(
-                "[client]\n  server_url = {}\n  gateway_bind = {}\n  default_user = {}\n  auth_token = {}\n  shared_cache_dir = {}",
+                "[client]\n  server_url = {}\n  gateway_bind = {}\n  default_user = {}\n  auth_token = {}",
                 self.client.server_url,
                 self.client.gateway_bind,
                 self.client.default_user,
@@ -225,11 +219,6 @@ impl Settings {
                     "(未设置)".to_string()
                 } else {
                     mask_secret(&self.client.auth_token)
-                },
-                if self.client.shared_cache_dir.is_empty() {
-                    "(未设置)"
-                } else {
-                    &self.client.shared_cache_dir
                 },
             ),
             _ => format!("[{}]\n  (未知 section)", section),
@@ -356,6 +345,31 @@ mod tests {
         let mut s = Settings::skeleton();
         assert!(s.set("client", "memory_dir", "/tmp/x").is_err());
         assert!(s.set("client", "watch_scope", "personal:x").is_err());
+    }
+
+    /// 已随 `pull` 一并移除的客户端键 `shared_cache_dir`：残留行解析即拒并
+    /// 指名键（用户按提示删掉即可）；`config set` 落入未知键 bail，报文列
+    /// 剩余四键；`config show` 不再展示该键。
+    #[test]
+    fn removed_shared_cache_dir_key_is_rejected() {
+        let err =
+            toml::from_str::<Settings>("[client]\nshared_cache_dir = \"/tmp/sc\"\n").unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `shared_cache_dir`"),
+            "应被拒并指名：{err}"
+        );
+        let mut s = Settings::skeleton();
+        let msg = format!(
+            "{:#}",
+            s.set("client", "shared_cache_dir", "/tmp/sc").unwrap_err()
+        );
+        assert!(msg.contains("shared_cache_dir"), "报文应指名键：{msg}");
+        assert!(
+            msg.contains("server_url, gateway_bind, default_user, auth_token"),
+            "报文应列剩余四键：{msg}"
+        );
+        let out = Settings::skeleton().display("client");
+        assert!(!out.contains("shared_cache_dir"), "{out}");
     }
 
     #[test]

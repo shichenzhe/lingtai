@@ -1,38 +1,31 @@
 //! generate 子命令：从 serve 的 active 记忆渲染 Agent 规则文件
-//! （`AGENTS.md` / Cursor rules）。generate 是 CLI 远程消费方——**只走 REST**
+//! （`AGENTS.md` / `CLAUDE.md`）。generate 是 CLI 远程消费方——**只走 REST**
 //! （T6 的列表端点 `GET /api/memories`），绝不直连 Store。
 //!
 //! - 数据获取：semantic 与 procedural 各一次请求（端点单 type），均
 //!   `status=active`、`limit=200`；`--scope` 省略时**整个 query 参数不传**
 //!   （端点对空串参数报 400——绝不传空串；CLI 侧把空白 scope 归一为省略）。
 //! - agents-md：单文件，`## 规则（semantic）` / `## 流程（procedural）`
-//!   两分节，空节写「（无）」；0 条仍写文件。头部另含
-//!   `## 最近会话摘要（L0·未经审核）` 段——`GET /api/l0` 成功才包含
-//!   （404/503/请求失败 → 降级省段不阻塞其余段，stderr 一行提示；
-//!   零 transcripts 的空摘要同样无该段——缺省空库输出逐字节
-//!   一致）。**cursor-rules 目标不拉 L0、不加该段**（spec §12.9-2）。
-//!   semantic 清单按 scope 第三段（project）分组（spec §A1-3）：
-//!   带 project 段的条目落 `## 项目：<project>` 小节（字典序），无段条目
-//!   留规则节原位——全部条目无 project 段时输出逐字节不变（零漂移）。
-//!   agents-md 另含项目共享两节（spec Part D-1）
+//!   两分节，空节写「（无）」；0 条仍写文件。semantic 清单按 scope 第三段
+//!   （project）分组（spec §A1-3）：带 project 段的条目落 `## 项目：<project>`
+//!   小节（字典序），无段条目留规则节原位——全部条目无 project 段时输出
+//!   逐字节不变（零漂移）。agents-md 另含项目共享两节（spec Part D-1）
 //!   `## 项目共享规则：<slug>（semantic）` / `## 项目共享流程：<slug>`
 //!   `（procedural）`——slug 取 `--project`（缺省 basename $PWD，与 hooks
 //!   session-end 的 project 列同口径），按 `scope=project:<slug>` 各拉
-//!   一类清单，追加在既有节之后；双空列表或拉取失败（warn 省段不阻塞，
-//!   L0 同款降级）→ 不追加任何字节（零漂移）。**cursor-rules 目标不做
-//!   项目拉取、不加该两节**。
-//!   agents-md 再追加 `## 发给我的活跃交接单` 段（spec §5）——
-//!   `GET /api/handoffs?direction=in&status=pending,accepted` 拉收件箱
-//!   活跃单，按 `--machine`/`--agent` 路由过滤（`(to_machine IS NULL OR
-//!   == --machine) AND (to_agent IS NULL OR == --agent)`，单侧 NULL =
+//!   一类清单，追加在既有节之后；双空列表或拉取失败（warn 省段不阻塞）
+//!   → 不追加任何字节（零漂移）。agents-md 再追加 `## 发给我的活跃交接单`
+//!   段（spec §5）——`GET /api/handoffs?direction=in&status=pending,accepted`
+//!   拉收件箱活跃单，按 `--machine`/`--agent` 路由过滤（`(to_machine IS NULL
+//!   OR == --machine) AND (to_agent IS NULL OR == --agent)`，单侧 NULL =
 //!   该维不限定恒匹配；参数缺省 None=不限定路由，无隐式 hostname 探测
 //!   ——避免 hostname 漂移破坏路由可复现性），docs 名单经详情端点逐单
-//!   补拉；空集或拉取失败（warn 省段不阻塞，L0 同款降级）→ 不追加任何
-//!   字节（零漂移）。无鉴权信任态服务端列表全量（direction 不参与）→
-//!   客户端按 trust 身份（身份链 default）收窄 to_user。
-//!   **cursor-rules 目标不拉交接单、不加该段**。
-//! - cursor-rules：每条一文件 `<out>/lingtai-<id>.md`（frontmatter 仅
-//!   `description` 一键，无 paths 无 triggers）；0 条不建目录。
+//!   补拉；空集或拉取失败（warn 省段不阻塞）→ 不追加任何字节（零漂移）。
+//!   无鉴权信任态服务端列表全量（direction 不参与）→客户端按 trust 身份
+//!   （身份链 default）收窄 to_user。
+//! - claude-md：与 agents-md 同构（仅缺省输出文件名不同）；落盘走
+//!   marker 段合并（见 [`write_claude_md`]）——CLAUDE.md 生态位是人机
+//!   共写文件，段外用户手写内容原样保留。
 //! - 服务端定位与 doctor 同链：`resolve_client`（`LINGTAI_URL` env >
 //!   `~/.lingtai/config.toml` > 默认）+ 全部请求共享一个超时 Client。
 
@@ -95,8 +88,6 @@ fn write_claude_md(path: &Path, rendered: &str) -> Result<()> {
     ));
     std::fs::write(path, new_md).with_context(|| format!("写 {} 失败", path.display()))
 }
-/// cursor-rules 缺省输出目录（cwd 下）。
-pub const DEFAULT_CURSOR_RULES_DIR: &str = ".cursor/rules";
 /// 列表拉取上限（对外契约：与端点缺省 100 不同，generate 固定 200）。
 const LIST_LIMIT: usize = 200;
 /// 两次列表请求共用的整体超时（doctor 同款共享超时 Client 模式；
@@ -117,9 +108,6 @@ pub fn execute(args: GenerateArgs) -> Result<()> {
         project,
         machine,
         agent,
-        per_memory,
-        negatives,
-        limit,
         config,
     } = args;
     let client = resolve_client(config.as_deref())?;
@@ -136,21 +124,7 @@ pub fn execute(args: GenerateArgs) -> Result<()> {
         agent.as_deref(),
         &base,
         auth.as_deref(),
-        &FinetuneOpts {
-            per_memory: per_memory.unwrap_or(2),
-            negatives: negatives.unwrap_or(7),
-            limit,
-        },
     ))
-}
-
-/// finetune-data 生成参数（CLI 旗标在 execute 层归一默认值；
-/// 尾参 additive——测试面块尾一行即可）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FinetuneOpts {
-    pub per_memory: usize,
-    pub negatives: usize,
-    pub limit: Option<usize>,
 }
 
 /// 语义/流程两类列表是否命中 LIST_LIMIT 上限 → 截断警告
@@ -174,12 +148,10 @@ fn truncation_warning(semantic_len: usize, procedural_len: usize) -> Option<Stri
     ))
 }
 
-/// 拉取 + 渲染 + 落盘 + stdout 汇总（execute 与测试共用；`base` 指向 serve 根；
-/// `auth` 为可选鉴权 token——经 default_headers 注入全部请求；
+/// 拉取 + 渲染 + 落盘 + stdout 汇总（execute 与测试共用；`base` 指向 serve
+/// 根；`auth` 为可选鉴权 token——经 default_headers 注入全部请求；
 /// `machine`/`agent` 为交接单注入路由键（spec §5，缺省 None=不限定
-/// 路由——空白值归一为缺省，无隐式 hostname 探测）。8 参形态的
-/// additive 尾扩（路由键与 scope/project 同层的扁平 CLI 旗标直传；聚合
-/// 成 struct 只挪动 13 处测试调用点，无行为收益——allow 就地记因）。
+/// 路由——空白值归一为缺省，无隐式 hostname 探测）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     target: GenerateTarget,
@@ -190,25 +162,12 @@ pub(crate) async fn run(
     agent: Option<&str>,
     base: &reqwest::Url,
     auth: Option<&str>,
-    finetune: &FinetuneOpts,
 ) -> Result<()> {
     // 空白 scope 视为省略（跨全部 scope）——绝不把空串发给端点（400 语义）
     let scope = scope.map(str::trim).filter(|s| !s.is_empty());
     // 路由键空白同 scope 口径归一（显式空串 = 不限定）
     let machine = machine.map(str::trim).filter(|s| !s.is_empty());
     let agent = agent.map(str::trim).filter(|s| !s.is_empty());
-    // env 前置读取（Minor-7 校验次序——配置问题先报）
-    let chat_toml = if matches!(target, GenerateTarget::FinetuneData) {
-        Some(std::env::var("LINGTAI_FINETUNE_CHAT_TOML").map_err(|_| {
-            anyhow::anyhow!(
-                "需设 LINGTAI_FINETUNE_CHAT_TOML（[llm.chat] 段或平底 TOML，\
-                 例：base_url/model/api_key/enable_thinking）——\
-                 客户端配置无 LLM 段，查询生成须显式给 chat 端点"
-            )
-        })?)
-    } else {
-        None
-    };
     let http = lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
@@ -222,324 +181,73 @@ pub(crate) async fn run(
         eprintln!("{w}");
     }
 
+    // claude-md 与 agents-md 同构合并臂——项目共享/交接单两
+    // best-effort 段与渲染完全复用（用户裁定「与 AGENTS.md 同构」），
+    // 仅缺省输出文件名与落盘语义不同。项目共享段（spec Part D-1）
+    // ——`scope=project:<slug>` 两类清单 best-effort 拉取（失败省段
+    // 不阻塞其余段）
+    let project = match fetch_project_shared(&http, base, project).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                ctf("gen.project_unavailable", &[("e", &format!("{e:#}"))])
+            );
+            None
+        }
+    };
+    // 交接单段（spec §5）——best-effort 拉取（项目段同款降级：失败 warn
+    // 省段不阻塞其余段）；无鉴权信任态服务端列表全量（direction 不参与），
+    // 客户端按 trust 身份收窄 to_user
+    let trust_me = auth.is_none().then_some(TRUST_MODE_ME);
+    let (handoffs, _) =
+        match fetch_handoff_digests(&http, base, machine, agent, trust_me, None).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    ctf("gen.handoff_unavailable", &[("e", &format!("{e:#}"))])
+                );
+                (Vec::new(), 0)
+            }
+        };
+    let path = out.unwrap_or_else(|| PathBuf::from(default_single_file_out(&target)));
+    let rendered = render_agents_md(
+        &semantic,
+        &procedural,
+        scope,
+        project.as_ref().map(|p| {
+            (
+                p.slug.as_str(),
+                p.semantic.as_slice(),
+                p.procedural.as_slice(),
+            )
+        }),
+        &handoffs,
+    );
+    // 两 target 落盘语义分派——agents-md 是纯产物
+    // 文件（往返设计背书，整文件覆写零漂移）；claude-md 走
+    // marker 段合并（CLAUDE.md 生态位是人机共写文件，段外用户
+    // 内容原样保留——install 记忆规范段同款收敛算法）。
     match target {
-        // claude-md 与 agents-md 同构合并臂——L0/项目
-        // 共享/交接单三 best-effort 段与渲染完全复用（用户裁定「与
-        // AGENTS.md 同构」），仅缺省输出文件名不同。
-        GenerateTarget::AgentsMd | GenerateTarget::ClaudeMd => {
-            // L0 段：best-effort 拉取——失败（含 404 开关关 /
-            // 503 LLM 失败 / 网络错）降级省段，绝不阻塞其余段（spec
-            // §12.9-2 降级路径；端点语义见 serve l0 模块）
-            let l0 = match fetch_l0(&http, base).await {
-                Ok(l) => Some(l),
-                Err(e) => {
-                    eprintln!("{}", ctf("gen.l0_unavailable", &[("e", &format!("{e:#}"))]));
-                    None
-                }
-            };
-            // 项目共享段（spec Part D-1）——`scope=project:<slug>` 两类
-            // 清单 best-effort 拉取（L0 同款降级：失败省段不阻塞其余段）
-            let project = match fetch_project_shared(&http, base, project).await {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        ctf("gen.project_unavailable", &[("e", &format!("{e:#}"))])
-                    );
-                    None
-                }
-            };
-            // 交接单段（spec §5）——best-effort 拉取（L0/项目段同款
-            // 降级：失败 warn 省段不阻塞其余段）；无鉴权信任态服务端列表
-            // 全量（direction 不参与），客户端按 trust 身份收窄 to_user
-            let trust_me = auth.is_none().then_some(TRUST_MODE_ME);
-            let (handoffs, _) =
-                match fetch_handoff_digests(&http, base, machine, agent, trust_me, None).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!(
-                            "{}",
-                            ctf("gen.handoff_unavailable", &[("e", &format!("{e:#}"))])
-                        );
-                        (Vec::new(), 0)
-                    }
-                };
-            let path = out.unwrap_or_else(|| PathBuf::from(default_single_file_out(&target)));
-            let rendered = render_agents_md(
-                &semantic,
-                &procedural,
-                scope,
-                l0.as_ref(),
-                project.as_ref().map(|p| {
-                    (
-                        p.slug.as_str(),
-                        p.semantic.as_slice(),
-                        p.procedural.as_slice(),
-                    )
-                }),
-                &handoffs,
-            );
-            // 两 target 落盘语义分派——agents-md 是纯产物
-            // 文件（往返设计背书，整文件覆写零漂移）；claude-md 走
-            // marker 段合并（CLAUDE.md 生态位是人机共写文件，段外用户
-            // 内容原样保留——install 记忆规范段同款收敛算法）。
-            match target {
-                GenerateTarget::ClaudeMd => write_claude_md(&path, &rendered)?,
-                _ => std::fs::write(&path, rendered)
-                    .with_context(|| format!("写 {} 失败", path.display()))?,
-            }
-            println!(
-                "{}",
-                ctf(
-                    "gen.generated",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("n", &total.to_string())
-                    ]
-                )
-            );
-        }
-        GenerateTarget::CursorRules => {
-            // cursor rules 不加 L0（spec §12.9-2）——连请求都不发
-            let dir = out.unwrap_or_else(|| PathBuf::from(DEFAULT_CURSOR_RULES_DIR));
-            let paths = write_cursor_rules(&semantic, &procedural, &dir)?;
-            for p in &paths {
-                println!("{}", p.display());
-            }
-            println!(
-                "{}",
-                ctf(
-                    "gen.cursor_done",
-                    &[
-                        ("n", &paths.len().to_string()),
-                        ("scope", scope.unwrap_or("all scopes"))
-                    ]
-                )
-            );
-        }
-        GenerateTarget::FinetuneData => {
-            // LLM 配置经 LINGTAI_FINETUNE_CHAT_TOML 注入（客户端
-            // 配置无 LLM 面；LINGTAI_EVAL_EXTRA_TOML 同款先例）。校验前移
-            // 到 fetch_active 之前（快审 Minor-7：serve 不可达 + env 未设时
-            // 先见配置指路而非连接错误）——env 在 run 头部已读。
-            let chat_cfg = finetune_chat_cfg(
-                chat_toml
-                    .as_deref()
-                    .expect("FinetuneData 臂内 env 必已被读"),
-            )?;
-            let chat = lingtai_llm::ChatClient::new(&chat_cfg)?;
-            let mut memories = semantic;
-            memories.extend(procedural);
-            let path = out.unwrap_or_else(|| PathBuf::from("finetune-data.jsonl"));
-            let n = gen_finetune_data(&http, base, &chat, &memories, finetune, &path).await?;
-            let used = memories.len().min(finetune.limit.unwrap_or(usize::MAX));
-            println!(
-                "{}",
-                ctf(
-                    "gen.finetune_done",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("pairs", &n.to_string()),
-                        ("n", &used.to_string()),
-                        (
-                            "note",
-                            &if finetune.limit.is_some() {
-                                ctf(
-                                    "gen.finetune_limit_note",
-                                    &[("n", &memories.len().to_string())],
-                                )
-                            } else {
-                                String::new()
-                            }
-                        ),
-                    ],
-                )
-            );
-        }
+        GenerateTarget::ClaudeMd => write_claude_md(&path, &rendered)?,
+        GenerateTarget::AgentsMd => std::fs::write(&path, rendered)
+            .with_context(|| format!("写 {} 失败", path.display()))?,
     }
+    println!(
+        "{}",
+        ctf(
+            "gen.generated",
+            &[
+                ("path", &path.display().to_string()),
+                ("n", &total.to_string())
+            ]
+        )
+    );
     Ok(())
 }
 
-/// `LINGTAI_FINETUNE_CHAT_TOML` → ChatCfg（
-/// eval `qa_chat_cfg` 同款包装解析——`[llm.chat]` 段形态（文档口径）与
-/// 平底根形态（base_url/model 直接在根层）双兼容；两者都无 base_url
-/// 时报错指路）。
-pub(crate) fn finetune_chat_cfg(toml_str: &str) -> Result<lingtai_llm::ChatCfg> {
-    #[derive(serde::Deserialize, Default)]
-    struct Wrapper {
-        #[serde(default)]
-        llm: LlmSec,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct LlmSec {
-        #[serde(default)]
-        chat: Option<lingtai_llm::ChatCfg>,
-    }
-    // 段形态优先
-    let w: Wrapper = toml::from_str(toml_str)
-        .with_context(|| "LINGTAI_FINETUNE_CHAT_TOML 解析失败（[llm.chat] 段或平底 TOML）")?;
-    if let Some(cfg) = w.llm.chat {
-        return Ok(cfg);
-    }
-    // 平底回退（根层直给 base_url/model）
-    toml::from_str(toml_str)
-        .with_context(|| "LINGTAI_FINETUNE_CHAT_TOML 无 [llm.chat] 段且根层缺 base_url/model")
-}
-
-/// finetune-data 生成本体：逐记忆 LLM 生成 N 查询 → 每查询
-/// 检索取 hard negatives（去 gold 前 K）→ FlagEmbedding JSONL 落盘。
-/// 返回写入行数。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn gen_finetune_data(
-    http: &reqwest::Client,
-    base: &reqwest::Url,
-    chat: &lingtai_llm::ChatClient,
-    memories: &[MemoryDto],
-    opts: &FinetuneOpts,
-    out: &Path,
-) -> Result<usize> {
-    let take = opts.limit.unwrap_or(usize::MAX);
-    let mut lines = Vec::new();
-    let mut skipped_llm = 0usize;
-    let mut skipped_search = 0usize;
-    let total = memories.len().min(take);
-    for (idx, m) in memories.iter().take(take).enumerate() {
-        let passage = passage_of(m);
-        let system = "你是检索查询生成器：为给定的记忆正文生成真实用户视角的中文检索查询。\
-            只输出一个 JSON 字符串数组（不要任何解释文字），每个元素是一条查询。";
-        let user = format!(
-            "为以下记忆生成 {} 条不同的检索查询：\n\n{}",
-            opts.per_memory, passage
-        );
-        let resp = match chat.complete(system, &user, 512).await {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    ctf(
-                        "gen.ft_mem_fail",
-                        &[("id", &m.id), ("e", &format!("{e:#}"))]
-                    )
-                );
-                skipped_llm += 1;
-                continue;
-            }
-        };
-        // 快审 Minor-8：剥 ```json 围栏（Qwen 系常见），剥后再解析
-        let trimmed = resp
-            .trim()
-            .trim_start_matches("```json")
-            .trim_start_matches("```")
-            .trim_end_matches("```")
-            .trim();
-        let queries: Vec<String> = match serde_json::from_str(trimmed) {
-            Ok(q) => q,
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    ctf(
-                        "gen.ft_parse_fail",
-                        &[("id", &m.id), ("e", &format!("{e}"))]
-                    )
-                );
-                skipped_llm += 1;
-                continue;
-            }
-        };
-        for q in queries.into_iter().take(opts.per_memory) {
-            let hits = match search_hits(http, base, &q, opts.negatives).await {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        ctf(
-                            "gen.ft_search_fail",
-                            &[("q", &format!("{q:?}")), ("e", &format!("{e:#}"))]
-                        )
-                    );
-                    skipped_search += 1;
-                    continue;
-                }
-            };
-            let negatives: Vec<String> = hits
-                .iter()
-                .filter(|h| h.id != m.id)
-                .take(opts.negatives)
-                .map(passage_of)
-                .collect();
-            // FlagEmbedding 官方 AbsDataset 契约（终审 Critical 勘误：早前
-            // positive/negatives 键名是 sentence-transformers 俗称，官方加载
-            // 器断言 pos: List[str] 直取 neg——照官方契约出数）
-            lines.push(
-                serde_json::json!({
-                    "query": q,
-                    "pos": [passage],
-                    "neg": negatives,
-                })
-                .to_string(),
-            );
-        }
-        eprintln!(
-            "{}",
-            ctf(
-                "gen.ft_progress",
-                &[("i", &(idx + 1).to_string()), ("n", &total.to_string())]
-            )
-        );
-    }
-    let body = lines.join("\n");
-    std::fs::write(out, &body).with_context(|| format!("写 {} 失败", out.display()))?;
-    if skipped_llm + skipped_search > 0 {
-        eprintln!(
-            "{}",
-            ctf(
-                "gen.ft_skip_summary",
-                &[
-                    ("a", &skipped_llm.to_string()),
-                    ("b", &skipped_search.to_string())
-                ],
-            )
-        );
-    }
-    Ok(lines.len())
-}
-
-/// 记忆 → passage（title 与 body 换行拼接；positive 与 negatives 同口径）。
-fn passage_of(m: &MemoryDto) -> String {
-    match &m.title {
-        Some(t) => format!("{t}\n{}", m.body),
-        None => m.body.clone(),
-    }
-}
-
-/// `GET /api/search?q=` → 命中 Dto 列表（负例挖掘的检索面）。
-async fn search_hits(
-    http: &reqwest::Client,
-    base: &reqwest::Url,
-    q: &str,
-    want_negatives: usize,
-) -> Result<Vec<MemoryDto>> {
-    let mut url = base.join("/api/search").context("join /api/search")?;
-    url.query_pairs_mut().append_pair("q", q);
-    // 快审 Minor-4：serve 缺省 limit=20 封顶——显式放宽到 negatives+gold+5
-    // 荞余（K=7 时 13，高 K 不再静默截断）。
-    url.query_pairs_mut()
-        .append_pair("limit", &(want_negatives + 6).to_string());
-    let resp = http.get(url).send().await.context("GET /api/search")?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("GET /api/search failed: {status}: {body}");
-    }
-    #[derive(serde::Deserialize)]
-    struct SearchBody {
-        hits: Vec<MemoryDto>,
-    }
-    let b: SearchBody = resp.json().await.context("decode /api/search response")?;
-    Ok(b.hits)
-}
-
-/// `GET /api/memories?type=<t>&status=active[&scope=<s>]&limit=200` → Dto 列表。
+/// 项目共享段数据（spec Part D-1）：slug + `project:<slug>` scope 的
 /// scope 为 None 时整个参数不传（空串参数是端点的 400 语义）。
 async fn fetch_active(
     http: &reqwest::Client,
@@ -572,28 +280,6 @@ async fn fetch_active(
         .with_context(|| format!("decode /api/memories response (type={type_})"))
 }
 
-/// L0 会话摘要（`GET /api/l0` 的消费面——`generated_at`/`cached` 键
-/// 忽略，只取正文）。
-#[derive(serde::Deserialize, Debug)]
-pub(crate) struct L0Summary {
-    pub(crate) summary: String,
-}
-
-/// `GET /api/l0` → L0 摘要。失败即 `Err`（网络错 / 非 2xx /
-/// 解码失败）——调用方降级省段，不阻塞生成。
-async fn fetch_l0(http: &reqwest::Client, base: &reqwest::Url) -> Result<L0Summary> {
-    let url = base.join("/api/l0").context("join /api/l0")?;
-    let resp = http.get(url).send().await.context("GET /api/l0")?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("GET /api/l0 failed: {status}: {body}");
-    }
-    resp.json::<L0Summary>()
-        .await
-        .context("decode /api/l0 response")
-}
-
 /// 项目共享段数据（spec Part D-1）：slug + `project:<slug>` scope 的
 /// semantic/procedural 两列表（渲染层裁定去留：双空零追加——零漂移铁则）。
 struct ProjectShared {
@@ -607,7 +293,7 @@ struct ProjectShared {
 /// session-end 的 project 列同口径；随后按 `scope=project:<slug>` 各拉
 /// semantic/procedural 一类。cwd 不可得或无文件名段 → Ok(None)（省段；
 /// 在文件系统根目录跑 generate 属病态用法，静默降级不添噪）。任一请求失败
-/// → Err（调用方 L0 同款降级：warn 省段不阻塞）。
+/// → Err（调用方降级：warn 省段不阻塞）。
 async fn fetch_project_shared(
     http: &reqwest::Client,
     base: &reqwest::Url,
@@ -706,9 +392,8 @@ async fn fetch_handoff_list(
 }
 
 /// `GET /api/handoffs/{id}` → 随单文档 name 名单（列表瘦身 DTO 无
-/// docs 数组——名单必须逐单下钻一跳详情）。id 形态防御同
-/// write_cursor_rules（ULID 不得含路径段——服务端异常数据不得越出
-/// /api/handoffs 前缀）。
+/// docs 数组——名单必须逐单下钻一跳详情）。id 形态防御：ULID 不得含
+/// 路径段——服务端异常数据不得越出 /api/handoffs 前缀。
 async fn fetch_handoff_docs(
     http: &reqwest::Client,
     base: &reqwest::Url,
@@ -867,10 +552,9 @@ pub(crate) async fn fetch_handoff_digests(
     Ok((digests, total))
 }
 
-/// agents-md 全文：头部 + 元信息行 + L0 段（可选）+ 规则/流程
+/// agents-md 全文：头部 + 元信息行 + 规则/流程
 /// 两分节（空节写「（无）」）+ 项目共享两节（可选，spec Part D-1）。
-/// `l0` 为 None 或空摘要时**不追加任何字节**——逐字节
-/// 一致（零 transcripts 的零漂移铁则）。semantic
+/// semantic
 /// 清单经 [`semantic_sections`] 按 project 分组（无 project 条目时同样
 /// 逐字节不变）。`project` 为 None 或双空列表时同样不追加任何
 /// 字节（缺省零漂移）；非空时在既有节之后追加
@@ -888,7 +572,6 @@ pub(crate) fn render_agents_md(
     semantic: &[MemoryDto],
     procedural: &[MemoryDto],
     scope: Option<&str>,
-    l0: Option<&L0Summary>,
     project: Option<(&str, &[MemoryDto], &[MemoryDto])>,
     handoffs: &[HandoffDigest],
 ) -> String {
@@ -899,9 +582,6 @@ pub(crate) fn render_agents_md(
         scope.unwrap_or("all scopes"),
         semantic.len() + procedural.len()
     ));
-    if let Some(summary) = l0.map(|l| l.summary.trim()).filter(|s| !s.is_empty()) {
-        md.push_str(&format!("\n## 最近会话摘要（L0·未经审核）\n\n{summary}\n"));
-    }
     md.push_str(&semantic_sections(semantic));
     md.push_str(&section("## 流程（procedural）", procedural));
     // None 或双空列表零追加（缺省零漂移铁则）
@@ -1030,64 +710,6 @@ fn section_of(heading: &str, mems: &[&MemoryDto]) -> String {
     s
 }
 
-/// 每条一文件 `<dir>/lingtai-<id>.md`，返回生成路径（顺序同入参）。
-/// 0 条时不创建目录（--out 目录仅在有条目时创建）。
-///
-/// 生成前先清理**本工具命名空间**的旧产物（`lingtai-*.md`）：
-/// 上轮生成、本轮已不在服务端的规则文件必须清掉——重生成不得留"幽灵规则"。
-/// 只清 `lingtai-` 前缀的 `.md`：--out 目录属用户，其他文件一律不动。
-pub(crate) fn write_cursor_rules(
-    semantic: &[MemoryDto],
-    procedural: &[MemoryDto],
-    dir: &Path,
-) -> Result<Vec<PathBuf>> {
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(dir)
-            .with_context(|| format!("扫描规则目录 {} 失败", dir.display()))?
-        {
-            let path = entry?.path();
-            let stale = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("lingtai-") && n.ends_with(".md"));
-            if stale {
-                std::fs::remove_file(&path)
-                    .with_context(|| format!("清理旧规则文件 {} 失败", path.display()))?;
-            }
-        }
-    }
-    let mems: Vec<&MemoryDto> = semantic.iter().chain(procedural.iter()).collect();
-    if mems.is_empty() {
-        return Ok(Vec::new());
-    }
-    std::fs::create_dir_all(dir).with_context(|| format!("创建规则目录 {} 失败", dir.display()))?;
-    let mut paths = Vec::with_capacity(mems.len());
-    for m in mems {
-        // id 是 ULID（Crockford base32），文件名安全；此处仅防御性拒绝
-        // 路径分隔符与相对段（generate 消费 REST，服务端异常数据不得越出 --out 目录）
-        if m.id.is_empty() || m.id.contains(['/', '\\']) || m.id.contains("..") {
-            bail!("非法记忆 id（不能作文件名）: {:?}", m.id);
-        }
-        let path = dir.join(format!("lingtai-{}.md", m.id));
-        std::fs::write(&path, render_cursor_rule(m))
-            .with_context(|| format!("写 {} 失败", path.display()))?;
-        paths.push(path);
-    }
-    Ok(paths)
-}
-
-/// 单条 cursor rule 文件：frontmatter（仅 `description` 一键）+ 空行 +
-/// 标题行 + 正文。description 用 JSON 双引号串（YAML 兼容），title 里的
-/// 冒号/引号/换行不会裂出第二个键。
-pub(crate) fn render_cursor_rule(m: &MemoryDto) -> String {
-    let title = display_title(m);
-    let description = serde_json::to_string(&title).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        "---\ndescription: {description}\n---\n\n# {title}\n\n{}\n",
-        m.body.trim()
-    )
-}
-
 /// 展示标题：非空 title 优先，否则 body 前 30 字（超长加省略号，
 /// 与 search 表格的 title_or_body 同口径）。
 /// 换行/连续空白一律归一为单空格：标题要进 `### `/`# `
@@ -1135,15 +757,11 @@ fn handoff_field(v: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_llm::{ChatCfg, ChatClient};
     use lingtai_mcp::{DirectBackend, MemServer};
     use lingtai_memory::Lingtai;
-    use lingtai_server::session_summary::GenState;
     use lingtai_server::{AppState, build_router};
     use lingtai_types::model::Memory;
-    use lingtai_types::model::{
-        HandoffRecord, MemoryStatus, MemoryType, NewHandoff, NewMemory, NewTranscript,
-    };
+    use lingtai_types::model::{HandoffRecord, MemoryStatus, MemoryType, NewHandoff, NewMemory};
     use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1177,21 +795,11 @@ mod tests {
     /// （同 doctor 测试的先例：走真实 HTTP 的一律起真 listener）。记忆播种经
     /// 共享的 `Lingtai` 门面（ui_state 同款），active/pending 精确可控。
     async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
-        spawn_serve_with_gen(lt, lingtai_server::session_summary::GenState::default()).await
-    }
-
-    /// 同 [`spawn_serve`]，但显式注入 `/api/l0` 运行态（会话摘要段
-    /// 测试用——chat 指向 wiremock / 关开关等）。
-    async fn spawn_serve_with_gen(
-        lt: Arc<Lingtai>,
-        session_summary: lingtai_server::session_summary::GenState,
-    ) -> reqwest::Url {
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
             system_config: Default::default(),
             lt,
             governance: lingtai_server::governance::GovernanceGate::default(),
-            session_summary,
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -1287,11 +895,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -1357,11 +960,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -1375,11 +973,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -1421,11 +1014,6 @@ mod tests {
                 None,
                 &base,
                 None,
-                &FinetuneOpts {
-                    per_memory: 2,
-                    negatives: 7,
-                    limit: None,
-                },
             )
             .await
             .unwrap();
@@ -1507,66 +1095,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cursor_rules_writes_one_file_per_active_memory() {
-        let data = tempfile::tempdir().unwrap();
-        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        let (s_team, s_personal, p_team, _s_pending, p_pending) = seed(&lt).await;
-        let base = spawn_serve(lt).await;
-
-        let rules = data.path().join(".cursor/rules");
-        run(
-            GenerateTarget::CursorRules,
-            Some(rules.clone()),
-            None,
-            None,
-            None,
-            None,
-            &base,
-            None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
-        )
-        .await
-        .unwrap();
-
-        // 3 条 active 各一文件，文件名 lingtai-<id>.md
-        let mut files = 0;
-        for m in [&s_team, &s_personal, &p_team] {
-            let f = rules.join(format!("lingtai-{}.md", m.id));
-            let content = std::fs::read_to_string(&f).unwrap();
-            assert!(
-                content.starts_with("---\n"),
-                "应以 frontmatter 开头：{content}"
-            );
-            assert!(
-                content.contains("description:"),
-                "frontmatter 缺 description：{content}"
-            );
-            assert!(
-                !content.contains("paths"),
-                "frontmatter 不得含 paths：{content}"
-            );
-            assert!(
-                !content.contains("triggers"),
-                "frontmatter 不得含 triggers：{content}"
-            );
-            assert!(
-                content.contains(m.title.as_ref().unwrap().as_str()),
-                "缺标题：{content}"
-            );
-            assert!(content.contains(m.body.trim()), "缺正文：{content}");
-            files += 1;
-        }
-        assert_eq!(files, 3);
-        // pending 不产文件；目录内恰 3 个文件
-        assert!(!rules.join(format!("lingtai-{}.md", p_pending.id)).exists());
-        assert_eq!(std::fs::read_dir(&rules).unwrap().count(), 3);
-    }
-
-    #[tokio::test]
     async fn scope_filter_limits_to_team_scope_only() {
         let data = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
@@ -1583,11 +1111,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -1608,7 +1131,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_store_agents_md_placeholders_and_no_cursor_dir() {
+    async fn empty_store_agents_md_placeholders() {
         let data = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
         let base = spawn_serve(lt).await;
@@ -1624,11 +1147,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -1641,27 +1159,6 @@ mod tests {
             "两空节各写一处（无）：{md}"
         );
         assert!(!md.contains("### "), "0 条不得有条目标题：{md}");
-
-        // cursor-rules：0 条不建目录
-        let rules = data.path().join("rules");
-        run(
-            GenerateTarget::CursorRules,
-            Some(rules.clone()),
-            None,
-            None,
-            None,
-            None,
-            &base,
-            None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(!rules.exists(), "0 条时不得创建 --out 目录");
     }
 
     // ---- 纯渲染单测（不经 HTTP） ----
@@ -1688,142 +1185,6 @@ mod tests {
         }
     }
 
-    /// M77 快审 Important-2：env→ChatCfg 缝三测（段形态/平底/非法）。
-    #[test]
-    fn finetune_chat_cfg_parses_section_and_flat_forms() {
-        let sec =
-            finetune_chat_cfg("[llm.chat]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n").unwrap();
-        assert_eq!(sec.base_url, "http://x/v1");
-        let flat = finetune_chat_cfg("base_url = \"http://y/v1\"\nmodel = \"m2\"\n").unwrap();
-        assert_eq!(flat.base_url, "http://y/v1");
-        assert!(
-            finetune_chat_cfg("not toml at all {{{").is_err(),
-            "非法 TOML 报错"
-        );
-        assert!(
-            finetune_chat_cfg("[other]\nx = 1\n").is_err(),
-            "两形态均无 base_url → 报错指路"
-        );
-    }
-
-    /// M77：finetune-data 全链（LLM 生成 + 检索取负例 + gold 剔除 + JSONL）。
-    #[tokio::test]
-    async fn finetune_data_generates_jsonl_with_hard_negatives() {
-        use wiremock::matchers::{method, path, query_param};
-        use wiremock::{Mock, ResponseTemplate};
-
-        let m1 = dto("01AAAAAAAAAAAAAAAAAAAAAAAA", Some("语义甲"), "甲正文");
-        let m2 = dto("01BBBBBBBBBBBBBBBBBBBBBBBB", None, "流程乙正文");
-        let m3 = dto("01CCCCCCCCCCCCCCCCCCCCCCCC", Some("干扰丙"), "丙干扰正文");
-
-        let server = wiremock::MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/memories"))
-            .and(query_param("type", "semantic"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([&m1])))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/memories"))
-            .and(query_param("type", "procedural"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([&m2])))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/search"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"hits": [&m1, &m3, &m2]})),
-            )
-            .mount(&server)
-            .await;
-        let base = reqwest::Url::parse(&server.uri()).unwrap();
-
-        let llm = wiremock::MockServer::start().await;
-        use wiremock::matchers::body_string_contains;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .and(body_string_contains("甲正文"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"choices": [{"message": {"content": "[\"甲的查询一\", \"甲的查询二\"]"}}]}),
-            ))
-            .mount(&llm)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .and(body_string_contains("流程乙正文"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"choices": [{"message": {"content": "[\"乙的查询一\", \"乙的查询二\"]"}}]}),
-            ))
-            .mount(&llm)
-            .await;
-        let chat = lingtai_llm::ChatClient::new(&lingtai_llm::ChatCfg {
-            base_url: llm.uri(),
-            model: "mock".into(),
-            ..Default::default()
-        })
-        .unwrap();
-
-        let out = tempfile::tempdir().unwrap();
-        let path = out.path().join("train.jsonl");
-        let http = lingtai_llm::http::lingtai_client().build().unwrap();
-        let n = gen_finetune_data(
-            &http,
-            &base,
-            &chat,
-            &[m1.clone(), m2.clone()],
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
-            &path,
-        )
-        .await
-        .unwrap();
-        assert_eq!(n, 4, "2 记忆 × 2 查询 = 4 行");
-
-        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 4);
-        // 每行：自己的 gold 不在 negatives（行按查询主体区分），丙干扰在
-        let gold_free: Vec<(&str, &str)> = vec![
-            ("甲", "甲正文"), // m1 的行：m1 剔除，m2 合法可入
-            ("乙", "乙正文"), // m2 的行：m2 剔除，m1 合法可入
-        ];
-        for v in &lines {
-            let q = v["query"].as_str().unwrap();
-            let negs: Vec<&str> = v["neg"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|x| x.as_str().unwrap())
-                .collect();
-            let (_, gold_body) = gold_free
-                .iter()
-                .find(|(k, _)| q.contains(k))
-                .expect("查询主体可判");
-            assert!(
-                !negs.iter().any(|n| n.contains(gold_body)),
-                "gold（{gold_body}）不在 negatives：{q}"
-            );
-            assert!(
-                negs.iter().any(|n| n.contains("丙干扰正文")),
-                "干扰项作 hard negative：{q}"
-            );
-        }
-        // FlagEmbedding 官方 AbsDataset 契约（终审 Critical 勘误）：pos 是
-        // List[str]（单 passage 单元素数组），neg 同
-        let pos0 = lines[0]["pos"].as_array().unwrap();
-        assert_eq!(pos0.len(), 1);
-        assert!(pos0[0].as_str().unwrap().contains("语义甲"));
-        assert!(pos0[0].as_str().unwrap().contains("甲正文"));
-    }
-
     /// scope 可控的 dto 变体（M32 项目分组测试用——其余字段同 [`dto`]）。
     fn dto_scope(scope: &str, id: &str, title: Option<&str>, body: &str) -> MemoryDto {
         MemoryDto {
@@ -1839,41 +1200,10 @@ mod tests {
             None,
             "没有标题的长正文，前 30 字作为展示标题使用。",
         );
-        let md = render_agents_md(&[m], &[], None, None, None, &[]);
+        let md = render_agents_md(&[m], &[], None, None, &[]);
         assert!(
             md.contains("### 没有标题的长正文，前 30 字作为展示标题使用。"),
             "{md}"
-        );
-    }
-
-    #[test]
-    fn cursor_rule_frontmatter_escapes_yaml_specials() {
-        // title 含冒号/引号：description 必须是带引号的标量（冒号裸写会产生第二个 YAML 键）
-        let m = dto(
-            "01BBBBBBBBBBBBBBBBBBBBBBBB",
-            Some("标题: 带\"引号\"与#井号"),
-            "正文内容超过十个字符。",
-        );
-        let rule = render_cursor_rule(&m);
-        assert!(
-            rule.starts_with("---\ndescription: \""),
-            "description 应为双引号标量：{rule}"
-        );
-        assert!(
-            rule.contains("---\n\n# "),
-            "frontmatter 后应有空行 + 标题行：{rule}"
-        );
-        assert!(!rule.contains("paths"), "{rule}");
-        assert!(!rule.contains("triggers"), "{rule}");
-    }
-
-    #[test]
-    fn write_cursor_rules_rejects_unsafe_ids() {
-        let bad = dto("../etc/passwd", Some("t"), "正文内容超过十个字符。");
-        let dir = tempfile::tempdir().unwrap();
-        assert!(
-            write_cursor_rules(&[bad], &[], dir.path()).is_err(),
-            "含路径段的 id 必须被拒（防越出 --out 目录）"
         );
     }
 
@@ -1910,7 +1240,7 @@ mod tests {
                 "lingtai 项目的语义记忆正文二。",
             ),
         ];
-        let md = render_agents_md(&sem, &[], None, None, None, &[]);
+        let md = render_agents_md(&sem, &[], None, None, &[]);
         // M32: 项目分组小节出现（标题形态沿既有 `## ` 节标题风格）
         assert!(
             md.contains("## 项目：lingtai"),
@@ -1939,7 +1269,7 @@ mod tests {
             Some("两段条目"),
             "两段 scope 的语义记忆正文。",
         );
-        let md2 = render_agents_md(std::slice::from_ref(&two_seg), &[], None, None, None, &[]);
+        let md2 = render_agents_md(std::slice::from_ref(&two_seg), &[], None, None, &[]);
         assert!(md2.contains("### 两段条目"), "{md2}");
         assert!(
             !md2.contains("## 项目："),
@@ -1954,7 +1284,7 @@ mod tests {
             Some("畸形段"),
             "scope 第三段含换行的语义记忆正文。",
         );
-        let md3 = render_agents_md(std::slice::from_ref(&evil), &[], None, None, None, &[]);
+        let md3 = render_agents_md(std::slice::from_ref(&evil), &[], None, None, &[]);
         assert!(md3.contains("## 项目：bad ## 伪造节"), "{md3}");
         assert!(
             !md3.contains("## 项目：bad\n"),
@@ -1977,7 +1307,7 @@ mod tests {
             Some("流程乙"),
             "不带项目段的流程记忆正文乙。",
         );
-        let md = render_agents_md(&[s], &[p], Some("personal:hjx"), None, None, &[]);
+        let md = render_agents_md(&[s], &[p], Some("personal:hjx"), None, &[]);
         // M32: 无 project 段输出逐字节不变
         assert_eq!(
             md,
@@ -2021,7 +1351,6 @@ mod tests {
         let md = render_agents_md(
             &[s],
             &[p],
-            None,
             None,
             Some((
                 "lingtai",
@@ -2077,7 +1406,6 @@ mod tests {
                 std::slice::from_ref(&p),
                 Some("personal:hjx"),
                 None,
-                None,
                 &[]
             ),
             golden,
@@ -2088,7 +1416,6 @@ mod tests {
                 std::slice::from_ref(&s),
                 std::slice::from_ref(&p),
                 Some("personal:hjx"),
-                None,
                 Some(("lingtai", &[], &[])),
                 &[]
             ),
@@ -2134,11 +1461,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -2153,12 +1475,12 @@ mod tests {
         assert!(md.contains("### 包管理器统一用 pnpm"), "个人清单照常：{md}");
     }
 
-    /// 降级路径（L0 同款）：项目段拉取失败（5xx）→ 省段不阻塞，其余段
+    /// 降级路径：项目段拉取失败（5xx）→ 省段不阻塞，其余段
     /// 照常生成、run() 返回 Ok（输出与无项目记忆时逐字节一致）。
     #[tokio::test]
     async fn agents_md_project_shared_degrades_on_fetch_error() {
         let server = MockServer::start().await;
-        // 项目 scope 请求 → 500；主清单（无 scope 参数）→ 空 200；/api/l0 → 404
+        // 项目 scope 请求 → 500；主清单（无 scope 参数）→ 空 200
         Mock::given(method("GET"))
             .and(path("/api/memories"))
             .and(query_param("scope", "project:lingtai"))
@@ -2169,11 +1491,6 @@ mod tests {
             .and(path("/api/memories"))
             .and(query_param_is_missing("scope"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/l0"))
-            .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
         let base = reqwest::Url::parse(&server.uri()).unwrap();
@@ -2189,11 +1506,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -2236,25 +1548,16 @@ mod tests {
 
     #[test]
     fn titles_with_newlines_normalized_to_single_spaces() {
-        // title 含换行：脱离 `### `/`# ` 层级注入（伪造标题行/正文行）必须被
-        // 归一为空格——agents-md 与 cursor-rules 两条渲染路径同口径
+        // title 含换行：脱离 `### ` 层级注入（伪造标题行/正文行）必须被
+        // 归一为空格
         let m = dto(
             "01CCCCCCCCCCCCCCCCCCCCCCCC",
             Some("标题第一行\n标题第二行\r\n标题第三行"),
             "正文内容超过十个字符。",
         );
-        let md = render_agents_md(std::slice::from_ref(&m), &[], None, None, None, &[]);
+        let md = render_agents_md(std::slice::from_ref(&m), &[], None, None, &[]);
         assert!(md.contains("### 标题第一行 标题第二行 标题第三行"), "{md}");
         assert!(!md.contains("标题第一行\n"), "标题行内不得残留换行：{md}");
-
-        let rule = render_cursor_rule(&m);
-        assert!(
-            rule.contains("# 标题第一行 标题第二行 标题第三行"),
-            "{rule}"
-        );
-        // frontmatter description 是 JSON 串（换行转义），标题行本体不得带换行
-        let title_line = rule.lines().find(|l| l.starts_with("# ")).unwrap();
-        assert_eq!(title_line, "# 标题第一行 标题第二行 标题第三行");
 
         // fallback 分支（无 title，body 前 30 字）同样归一——截断窗口内的
         // 换行/连续空白也不得进标题行
@@ -2263,7 +1566,7 @@ mod tests {
             None,
             "首行标题\n\n次行内容也算进前三十个字符里了呀",
         );
-        let md2 = render_agents_md(&[m2], &[], None, None, None, &[]);
+        let md2 = render_agents_md(&[m2], &[], None, None, &[]);
         assert!(
             md2.contains("### 首行标题 次行内容也算进前三十个字符里了呀"),
             "{md2}"
@@ -2271,283 +1574,8 @@ mod tests {
         assert!(!md2.contains("### 首行标题\n"), "{md2}");
     }
 
-    // ---- T-B6b：cursor-rules 生成前清理本工具命名空间旧文件 ----
-
-    #[test]
-    fn cursor_rules_cleans_stale_lingtai_files_but_keeps_others() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path()).unwrap();
-        // 上一轮生成的旧规则（id 已不在服务端）+ 用户自置文件
-        std::fs::write(
-            dir.path().join("lingtai-01OLDDDDDDDDDDDDDDDDDDDDDD.md"),
-            "旧规则",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("lingtai-01EXPIREDDDDDDDDDDDDDDDDD.md"),
-            "另一条旧规则",
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("user-rule.md"), "用户自己的规则文件").unwrap();
-        std::fs::write(dir.path().join("lingtai-notes.txt"), "非 .md 的同前缀文件").unwrap();
-
-        let m = dto(
-            "01EEEEEEEEEEEEEEEEEEEEEEEE",
-            Some("现行规则"),
-            "现行规则的正文内容。",
-        );
-        let paths = write_cursor_rules(&[m], &[], dir.path()).unwrap();
-
-        // 旧 lingtai-*.md 已清；用户文件与非 .md 同前缀文件不动
-        assert!(
-            !dir.path()
-                .join("lingtai-01OLDDDDDDDDDDDDDDDDDDDDDD.md")
-                .exists(),
-            "旧规则文件必须清理"
-        );
-        assert!(
-            !dir.path()
-                .join("lingtai-01EXPIREDDDDDDDDDDDDDDDDD.md")
-                .exists(),
-            "旧规则文件必须清理"
-        );
-        assert!(
-            dir.path().join("user-rule.md").exists(),
-            "非本工具命名空间文件不得动"
-        );
-        assert!(
-            dir.path().join("lingtai-notes.txt").exists(),
-            "非 .md 的同前缀文件不得动"
-        );
-        assert_eq!(paths.len(), 1);
-        assert!(paths[0].ends_with("lingtai-01EEEEEEEEEEEEEEEEEEEEEEEE.md"));
-    }
-
-    #[test]
-    fn cursor_rules_cleans_stale_files_even_when_zero_memories() {
-        // 0 条 active 重生成：旧 lingtai-*.md 也必须清掉（不得留幽灵规则）；
-        // 不新建目录、不动用户文件
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path()).unwrap();
-        std::fs::write(
-            dir.path().join("lingtai-01GONEGONEGONEGONEGONEGON.md"),
-            "幽灵规则",
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("keep.md"), "用户文件").unwrap();
-
-        let paths = write_cursor_rules(&[], &[], dir.path()).unwrap();
-        assert!(paths.is_empty());
-        assert!(
-            !dir.path()
-                .join("lingtai-01GONEGONEGONEGONEGONEGON.md")
-                .exists(),
-            "0 条重生成也必须清幽灵规则"
-        );
-        assert!(dir.path().join("keep.md").exists());
-    }
-
-    // ---- M13-TB：L0 段（AGENTS_MD 头部；cursor rules 不加） ----
-
-    async fn seed_transcript(lt: &Lingtai, session: &str, content: &str) {
-        lt.store
-            .upsert_transcript_tristate_timed(
-                &NewTranscript {
-                    owner: "default".into(),
-                    machine: "mac-1".into(),
-                    project: "lingtai".into(),
-                    session_id: session.into(),
-                    agent: "claude-code".into(),
-                    content: content.into(),
-                    untrusted: false,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-    }
-
-    /// 假 chat：`/chat/completions` 恒回 `content`（200），返回接好线的
-    /// GenState（chat 在位）。
-    async fn gen_with_chat(content: &str) -> GenState {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"role": "assistant", "content": content}}]
-            })))
-            .mount(&server)
-            .await;
-        GenState {
-            chat: GenState::chat_slot(Some(std::sync::Arc::new(
-                ChatClient::new(&ChatCfg {
-                    base_url: server.uri(),
-                    model: "test-chat-model".into(),
-                    api_key: None,
-                    enable_thinking: None,
-                })
-                .unwrap(),
-            ))),
-            ..GenState::default()
-        }
-    }
-
-    /// L0 段在头部：`## 最近会话摘要（L0·未经审核）` 位于规则分节之前、
-    /// 正文为端点返回的摘要；cursor rules 目标不加该段。
-    #[tokio::test]
-    async fn agents_md_includes_l0_head_section_when_endpoint_succeeds() {
-        let data = tempfile::tempdir().unwrap();
-        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        seed(&lt).await;
-        seed_transcript(&lt, "s-1", "会话内容：讨论了迁移方案。").await;
-        let base = spawn_serve_with_gen(
-            Arc::clone(&lt),
-            gen_with_chat("会话要点一：迁移方案敲定。\n会话要点二：回滚脚本就绪。").await,
-        )
-        .await;
-
-        let out = data.path().join("AGENTS.md");
-        run(
-            GenerateTarget::AgentsMd,
-            Some(out.clone()),
-            None,
-            None,
-            None,
-            None,
-            &base,
-            None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
-        )
-        .await
-        .unwrap();
-        let md = std::fs::read_to_string(&out).unwrap();
-        let l0_at = md.find("## 最近会话摘要（L0·未经审核）").expect(&md);
-        let rules_at = md.find("## 规则（semantic）").expect(&md);
-        assert!(l0_at < rules_at, "L0 段在规则分节之前：{md}");
-        assert!(md.contains("会话要点一：迁移方案敲定。"), "{md}");
-        assert!(md.contains("会话要点二：回滚脚本就绪。"), "{md}");
-        assert!(
-            md.contains("### 包管理器统一用 pnpm"),
-            "其余段不受影响：{md}"
-        );
-
-        // cursor rules 不加 L0（spec §12.9-2）：文件正文不得含该段
-        let rules = data.path().join("rules");
-        run(
-            GenerateTarget::CursorRules,
-            Some(rules.clone()),
-            None,
-            None,
-            None,
-            None,
-            &base,
-            None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
-        )
-        .await
-        .unwrap();
-        for entry in std::fs::read_dir(&rules).unwrap() {
-            let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-            assert!(
-                !content.contains("L0·未经审核"),
-                "cursor rules 不加 L0：{content}"
-            );
-        }
-    }
-
-    /// 降级路径：503（LLM 失败）与 404（`[gen] l0 = false`）→ 无该段、
-    /// 其余段照常生成、run() 返回 Ok（不阻塞）。
-    #[tokio::test]
-    async fn agents_md_l0_degrades_on_503_and_404_without_blocking() {
-        let data = tempfile::tempdir().unwrap();
-        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        seed(&lt).await;
-        seed_transcript(&lt, "s-1", "有 transcripts 才会真的打到 LLM。").await;
-
-        // 503：chat 在位但上游 5xx
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("upstream down"))
-            .mount(&server)
-            .await;
-        let gen_503 = GenState {
-            chat: GenState::chat_slot(Some(Arc::new(
-                ChatClient::new(&ChatCfg {
-                    base_url: server.uri(),
-                    model: "test-chat-model".into(),
-                    api_key: None,
-                    enable_thinking: None,
-                })
-                .unwrap(),
-            ))),
-            ..GenState::default()
-        };
-        let base = spawn_serve_with_gen(Arc::clone(&lt), gen_503).await;
-        let out = data.path().join("a-503.md");
-        run(
-            GenerateTarget::AgentsMd,
-            Some(out.clone()),
-            None,
-            None,
-            None,
-            None,
-            &base,
-            None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
-        )
-        .await
-        .unwrap();
-        let md = std::fs::read_to_string(&out).unwrap();
-        assert!(!md.contains("L0·未经审核"), "503 → 降级省段：{md}");
-        assert!(
-            md.contains("### 包管理器统一用 pnpm"),
-            "其余段不受阻塞：{md}"
-        );
-
-        // 404：`[gen] l0 = false`（配置性关停）
-        let gen_off = GenState {
-            enabled: false,
-            ..GenState::default()
-        };
-        let base_off = spawn_serve_with_gen(Arc::clone(&lt), gen_off).await;
-        let out = data.path().join("a-404.md");
-        run(
-            GenerateTarget::AgentsMd,
-            Some(out.clone()),
-            None,
-            None,
-            None,
-            None,
-            &base_off,
-            None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
-        )
-        .await
-        .unwrap();
-        let md = std::fs::read_to_string(&out).unwrap();
-        assert!(!md.contains("L0·未经审核"), "404 → 降级省段：{md}");
-        assert!(md.contains("## 流程（procedural）"), "其余段不受阻塞：{md}");
-    }
-
-    /// 零 transcripts 零漂移：缺省配置（l0 开、无 chat、空库）的 AGENTS_MD
-    /// 与 M13 前逐字节一致（空摘要形态不追加任何字节）。
+    /// 零漂移锚点：空库的 AGENTS.md 与基线逐字节一致（无项目共享/
+    /// 交接单等 best-effort 段追加任何字节）。
     #[tokio::test]
     async fn empty_store_agents_md_byte_identical_to_pre_m13() {
         let data = tempfile::tempdir().unwrap();
@@ -2564,11 +1592,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -2576,32 +1599,8 @@ mod tests {
             std::fs::read_to_string(&out).unwrap(),
             "# LingTai Agent Memories\n> scope: all scopes ｜ 共 0 条\n\
              \n## 规则（semantic）\n\n（无）\n\n## 流程（procedural）\n\n（无）\n",
-            "零 transcripts 的 AGENTS_MD 与 M13 前逐字节一致"
+            "空库的 AGENTS_MD 与基线逐字节一致"
         );
-    }
-
-    /// 纯渲染：Some(非空) → 段在头；Some(空白摘要) / None → 无段。
-    #[test]
-    fn render_l0_section_presence_rules() {
-        let m = dto(
-            "01AAAAAAAAAAAAAAAAAAAAAAAA",
-            Some("标题"),
-            "正文内容超过十个字符。",
-        );
-        let l0 = L0Summary {
-            summary: "  摘要正文。\n".into(),
-        };
-        let md = render_agents_md(std::slice::from_ref(&m), &[], None, Some(&l0), None, &[]);
-        assert!(
-            md.contains("## 最近会话摘要（L0·未经审核）\n\n摘要正文。\n"),
-            "{md}"
-        );
-        // 空白摘要 → 无段（零 transcripts 空形态同路径）
-        let blank = L0Summary {
-            summary: "   ".into(),
-        };
-        let md = render_agents_md(&[m], &[], None, Some(&blank), None, &[]);
-        assert!(!md.contains("L0"), "空白摘要不得出段：{md}");
     }
 
     // ---- M46（spec §5）：agents-md 交接单注入段 ----
@@ -2653,7 +1652,6 @@ mod tests {
                 std::slice::from_ref(&p),
                 Some("personal:hjx"),
                 None,
-                None,
                 &[],
             ),
             golden,
@@ -2682,7 +1680,6 @@ mod tests {
         let md = render_agents_md(
             &[],
             &[],
-            None,
             None,
             Some(("lingtai", std::slice::from_ref(&ps), &[])),
             std::slice::from_ref(&d),
@@ -2723,7 +1720,7 @@ mod tests {
             docs: vec!["doc\nname".into()],
             sessions: 0,
         };
-        let md = render_agents_md(&[], &[], None, None, None, std::slice::from_ref(&evil));
+        let md = render_agents_md(&[], &[], None, None, std::slice::from_ref(&evil));
         // 标题行内换行归一：不产生伪造节标题行
         assert!(md.contains("### alice ## 伪造节"), "{md}");
         assert!(!md.contains("### alice\n"), "标题行内不得残留换行：{md}");
@@ -2794,14 +1791,7 @@ mod tests {
         assert_eq!(string_form.state, "现状。");
 
         // 渲染面：数组条目归一成单行，不携带换行
-        let md = render_agents_md(
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            std::slice::from_ref(&array_form),
-        );
+        let md = render_agents_md(&[], &[], None, None, std::slice::from_ref(&array_form));
         assert!(md.contains("- state: 现状一。 现状二。"), "{md}");
         assert!(md.contains("- decisions: （无）"), "{md}");
     }
@@ -2828,7 +1818,7 @@ mod tests {
              - next_steps: 下一步明确。\n- pitfalls: 别动旧表。\n\
              - 随单文档: a.md\n- 可下钻会话: 1 个\n"
         );
-        let md = render_agents_md(&[], &[], None, None, None, std::slice::from_ref(&d));
+        let md = render_agents_md(&[], &[], None, None, std::slice::from_ref(&d));
         assert!(
             md.ends_with(&format!("\n## 发给我的活跃交接单\n{entries}")),
             "agents-md 的交接单段须为标题 + 条目：{md}"
@@ -2986,11 +1976,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -3024,11 +2009,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -3051,11 +2031,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -3079,11 +2054,6 @@ mod tests {
             Some("codex"),
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -3106,11 +2076,6 @@ mod tests {
             Some("codex"),
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();
@@ -3123,7 +2088,7 @@ mod tests {
         }
     }
 
-    /// 降级路径（L0/项目段同款）：交接单列表拉取失败（5xx）→ 省段不阻塞
+    /// 降级路径（项目段同款）：交接单列表拉取失败（5xx）→ 省段不阻塞
     /// 其余段，run() 返回 Ok（输出与无活跃单时逐字节一致）。
     #[tokio::test]
     async fn agents_md_handoffs_degrade_on_fetch_error() {
@@ -3138,11 +2103,6 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
             .mount(&server)
             .await;
-        Mock::given(method("GET"))
-            .and(path("/api/l0"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
         let base = reqwest::Url::parse(&server.uri()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("AGENTS.md");
@@ -3155,11 +2115,6 @@ mod tests {
             None,
             &base,
             None,
-            &FinetuneOpts {
-                per_memory: 2,
-                negatives: 7,
-                limit: None,
-            },
         )
         .await
         .unwrap();

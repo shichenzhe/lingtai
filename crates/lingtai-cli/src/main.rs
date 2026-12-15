@@ -110,7 +110,6 @@ fn main() -> anyhow::Result<()> {
         Command::Handoff {
             command: HandoffCommand::Inbox(args),
         } => cli::commands::handoff::execute(args)?,
-        Command::Pull(args) => cli::commands::pull::execute(args)?,
         Command::Generate(args) => cli::commands::generate::execute(args)?,
         Command::Eval(args) => cli::commands::eval::execute(args)?,
     }

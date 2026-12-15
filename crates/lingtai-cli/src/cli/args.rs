@@ -64,11 +64,7 @@ pub enum Command {
         #[command(subcommand)]
         command: HandoffCommand,
     },
-    /// 共享记忆 OKF 文件树拉取（离线检索兜底；--out 缺省 [client]
-    ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
-    Pull(PullArgs),
-    /// 从 active 记忆生成 Agent 规则/产物文件（AGENTS.md / CLAUDE.md /
-    /// Cursor rules / 微调 JSONL；REST 拉取）
+    /// 从 active 记忆生成 Agent 规则文件（AGENTS.md / CLAUDE.md；REST 拉取）
     Generate(GenerateArgs),
     /// 检索质量评测（自起临时 serve，seeded 数据集，recall@k / MRR；
     ///   --dataset-file 外部数据集，公开基准对齐）
@@ -130,8 +126,7 @@ pub enum ConfigCommands {
     Init,
     /// 查看当前配置
     Show,
-    /// 设置配置项（server_url | gateway_bind | default_user | auth_token |
-    ///   shared_cache_dir）
+    /// 设置配置项（server_url | gateway_bind | default_user | auth_token）
     Set { key: String, value: String },
 }
 
@@ -377,12 +372,10 @@ pub struct IngestArgs {
 /// generate 子命令 payload。
 #[derive(Debug, Args)]
 pub struct GenerateArgs {
-    /// 生成目标：agents-md | claude-md | cursor-rules | finetune-data
+    /// 生成目标：agents-md | claude-md
     #[arg(long, value_enum)]
     pub target: GenerateTarget,
-    /// 输出路径（agents-md / claude-md 是文件，缺省 ./AGENTS.md 与
-    /// ./CLAUDE.md；cursor-rules 是目录，缺省 ./.cursor/rules；
-    /// finetune-data 缺省 ./finetune-data.jsonl）
+    /// 输出路径（两 target 均是文件，缺省 ./AGENTS.md 与 ./CLAUDE.md）
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// scope 过滤（缺省跨全部 scope）
@@ -404,15 +397,6 @@ pub struct GenerateArgs {
     /// to_agent
     #[arg(long)]
     pub agent: Option<String>,
-    /// 每条记忆生成的查询数（仅 finetune-data 生效，缺省 2）
-    #[arg(long)]
-    pub per_memory: Option<usize>,
-    /// 每查询 hard negative 数上限（仅 finetune-data 生效，缺省 7）
-    #[arg(long)]
-    pub negatives: Option<usize>,
-    /// 记忆条数上限（仅 finetune-data 生效，缺省不限）
-    #[arg(long)]
-    pub limit: Option<usize>,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -486,17 +470,6 @@ pub struct EmbedArgs {
     /// --force 从指定游标续跑（上次中断时提示的游标，如 m:01… / t:01…）
     #[arg(long, requires = "force")]
     pub cursor: Option<String>,
-    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-}
-
-/// pull 子命令 payload。
-#[derive(Debug, Args)]
-pub struct PullArgs {
-    /// 输出根目录
-    #[arg(long)]
-    pub out: Option<PathBuf>,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -727,13 +700,6 @@ pub enum GenerateTarget {
     /// 装载；仅缺省输出文件名不同）
     #[value(name = "claude-md")]
     ClaudeMd,
-    /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
-    #[value(name = "cursor-rules")]
-    CursorRules,
-    /// 微调数据集 JSONL（每条 active 记忆 LLM 生成 N 查询 + 检索取 hard
-    /// negatives，FlagEmbedding 格式）
-    #[value(name = "finetune-data")]
-    FinetuneData,
 }
 
 /// install/uninstall 的目标客户端（flag 值是对外契约）。
@@ -1022,9 +988,9 @@ mod tests {
             "lingtai",
             "generate",
             "--target",
-            "cursor-rules",
+            "agents-md",
             "--out",
-            "/tmp/rules",
+            "/tmp/AGENTS.md",
             "--scope",
             "team:eng",
             "--project",
@@ -1043,13 +1009,10 @@ mod tests {
                 project,
                 machine,
                 agent,
-                per_memory: _,
-                negatives: _,
-                limit: _,
                 ..
             }) => {
-                assert!(matches!(target, GenerateTarget::CursorRules));
-                assert_eq!(out, Some(PathBuf::from("/tmp/rules")));
+                assert!(matches!(target, GenerateTarget::AgentsMd));
+                assert_eq!(out, Some(PathBuf::from("/tmp/AGENTS.md")));
                 assert_eq!(scope.as_deref(), Some("team:eng"));
                 // --project 显式 slug 绑定（缺省 basename $PWD 同口径）
                 assert_eq!(project.as_deref(), Some("lingtai"));
@@ -1200,6 +1163,34 @@ mod tests {
     fn generate_target_skill_md_is_rejected() {
         // skill-md 目标已退役：flag 值不再是合法值域（与不存在的值同样被拒）
         assert!(Cli::try_parse_from(["lingtai", "generate", "--target", "skill-md"]).is_err());
+    }
+
+    /// `pull` 子命令与 generate 的 cursor-rules / finetune-data 两 target
+    /// 已退役（奥卡姆批 H）：旧脚本当场失败，不静默落到别的行为（与
+    /// skill-md 拒绝测同款）；finetune 三旗标随目标一并退役。
+    #[test]
+    fn removed_pull_and_generate_targets_are_rejected() {
+        let err = Cli::try_parse_from(["lingtai", "pull"]).unwrap_err();
+        assert!(
+            err.to_string().contains("unrecognized subcommand"),
+            "应报未知子命令：{err}"
+        );
+        assert!(
+            Cli::try_parse_from(["lingtai", "generate", "--target", "cursor-rules"]).is_err(),
+            "cursor-rules 目标已退役"
+        );
+        assert!(
+            Cli::try_parse_from(["lingtai", "generate", "--target", "finetune-data"]).is_err(),
+            "finetune-data 目标已退役"
+        );
+        // finetune 专属旗标（--per-memory / --negatives / --limit）随目标退役
+        for flag in ["--per-memory", "--negatives", "--limit"] {
+            assert!(
+                Cli::try_parse_from(["lingtai", "generate", "--target", "agents-md", flag, "2"])
+                    .is_err(),
+                "{flag} 已随 finetune-data 退役，应被拒绝"
+            );
+        }
     }
 
     #[test]

@@ -1,19 +1,15 @@
-//! 客户端侧「拉全量 active 记忆」公共件：`lingtai pull` 与
-//! `lingtai memory import` 共用——只走 REST（`GET /api/memories`，
+//! 客户端侧「拉全量 active 记忆」公共件：`lingtai memory import` 的
+//! upsert-by-source 对账用——只走 REST（`GET /api/memories`，
 //! `limit=200&offset=` 逐页拉到短页），绝不直连 Store。
-
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use lingtai_mcp::MemoryDto;
 
-/// 单请求整体超时。
-pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// 列表单页上限（与 generate 的 LIST_LIMIT 同口径）。
 pub(crate) const LIST_LIMIT: usize = 200;
 /// 翻页轮数上限：对忽略 offset 的旧/异常服务端封顶 32 轮即停 + warn
 /// ——同页重复更早拦截（见 [`list_all_active`]）。
-pub(crate) const MAX_PULL_PAGES: usize = 32;
+pub(crate) const MAX_PAGES: usize = 32;
 
 async fn list_active(
     client: &reqwest::Client,
@@ -51,7 +47,7 @@ async fn list_active(
 /// 双保险防无限翻页（对忽略 offset 的旧/异常服务端）：① 同页重复——
 /// 服务端原样吐回同一页时，本页首条 id 与上页相同即 warn 停止（不
 /// extend 重复项）；② 轮数封顶——每页互异且恒满页时判重不触发，拉满
-/// [`MAX_PULL_PAGES`] 轮即 warn 停止。两态均 warn 留痕后**停止翻页**
+/// [`MAX_PAGES`] 轮即 warn 停止。两态均 warn 留痕后**停止翻页**
 /// （不重试、不补拉——服务端分页行为异常须人工排查）。
 pub(crate) async fn list_all_active(
     client: &reqwest::Client,
@@ -61,7 +57,7 @@ pub(crate) async fn list_all_active(
     let mut entries = Vec::new();
     let mut offset = 0usize;
     let mut prev_first: Option<String> = None;
-    for _round in 0..MAX_PULL_PAGES {
+    for _round in 0..MAX_PAGES {
         let page = list_active(client, base, scope, offset).await?;
         if let Some(first) = page.first() {
             if prev_first.as_deref() == Some(first.id.as_str()) {
@@ -79,9 +75,9 @@ pub(crate) async fn list_all_active(
         }
     }
     tracing::warn!(
-        rounds = MAX_PULL_PAGES,
+        rounds = MAX_PAGES,
         offset,
-        "list: 翻页轮数达上限 {MAX_PULL_PAGES} 即停（服务端数据量异常或忽略 offset）"
+        "list: 翻页轮数达上限 {MAX_PAGES} 即停（服务端数据量异常或忽略 offset）"
     );
     Ok(entries)
 }
@@ -94,6 +90,10 @@ mod tests {
     use lingtai_server::{AppState, build_router};
     use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
     use std::sync::Arc;
+    use std::time::Duration;
+
+    /// 单请求整体超时（测试 HTTP 客户端用）。
+    const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// 测试目录守卫：serve 任务持有 `Arc<Lingtai>` 常驻，TempDir 的一次性
     /// remove_dir_all 撞上在途读就静默失败（实测 macOS ENOTEMPTY，整目录
@@ -149,7 +149,6 @@ mod tests {
             system_config: Default::default(),
             lt,
             governance: lingtai_server::governance::GovernanceGate::default(),
-            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),

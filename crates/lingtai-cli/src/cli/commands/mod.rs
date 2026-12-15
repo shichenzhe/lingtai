@@ -10,7 +10,6 @@ pub mod list_active;
 pub mod local;
 pub mod login;
 pub mod memories;
-pub mod pull;
 pub mod serve;
 pub mod session;
 pub mod skills;

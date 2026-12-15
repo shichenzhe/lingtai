@@ -77,11 +77,6 @@ config.set_done:
   zh: '已设置 client.%{key} = %{value}'
   en: 'Set client.%{key} = %{value}'
 
-# ---- pull ----
-pull.done:
-  zh: 'pull：%{n} 条共享记忆 → %{path}'
-  en: 'pull: %{n} shared memories → %{path}'
-
 # ---- embed ----
 embed.done:
   zh: '嵌入回填完成：记忆 %{n} 条、会话段 %{s} 条，失败 %{m} 条'
@@ -214,9 +209,6 @@ gen.truncation:
 gen.truncation_joiner:
   zh: ' 与 '
   en: ' and '
-gen.l0_unavailable:
-  zh: '提示：L0 会话摘要不可用（%{e}），本次生成不含该段'
-  en: 'note: L0 session digest unavailable (%{e}); this run omits that section'
 gen.project_unavailable:
   zh: '提示：项目共享段不可用（%{e}），本次生成不含该段'
   en: 'note: project shared section unavailable (%{e}); this run omits that section'
@@ -226,30 +218,6 @@ gen.handoff_unavailable:
 gen.generated:
   zh: '已生成 %{path}（%{n} 条 active 记忆）'
   en: 'Generated %{path} (%{n} active memories)'
-gen.cursor_done:
-  zh: '共生成 %{n} 个规则文件（scope: %{scope}）'
-  en: 'Generated %{n} rule files (scope: %{scope})'
-gen.finetune_done:
-  zh: '已生成 %{path}（%{pairs} 行训练对，%{n} 条 active 记忆%{note}）'
-  en: 'Generated %{path} (%{pairs} training pairs, %{n} active memories%{note})'
-gen.finetune_limit_note:
-  zh: '（--limit 截断，库内共 %{n} 条）'
-  en: ' (--limit truncated; %{n} in store)'
-gen.ft_mem_fail:
-  zh: '提示：记忆 %{id} 查询生成失败（%{e}），跳过'
-  en: 'note: query generation failed for memory %{id} (%{e}); skipped'
-gen.ft_parse_fail:
-  zh: '提示：记忆 %{id} 生成结果非 JSON 数组（%{e}），跳过'
-  en: 'note: result for memory %{id} is not a JSON array (%{e}); skipped'
-gen.ft_search_fail:
-  zh: '提示：查询 %{q} 检索失败（%{e}），跳过'
-  en: 'note: search failed for query %{q} (%{e}); skipped'
-gen.ft_progress:
-  zh: 'finetune-data：%{i}/%{n} 记忆已处理'
-  en: 'finetune-data: %{i}/%{n} memories processed'
-gen.ft_skip_summary:
-  zh: '提示：跳过 LLM 失败 %{a} 条 / 检索失败 %{b} 条'
-  en: 'note: skipped %{a} LLM failures / %{b} search failures'
 gen.handoff_detail_fail:
   zh: '提示：交接单 %{id} 详情不可用（%{e}），本单省略'
   en: 'note: handoff %{id} details unavailable (%{e}); omitted'

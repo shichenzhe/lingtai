@@ -198,7 +198,6 @@ mod tests {
             system_config: Default::default(),
             lt: Arc::clone(&lt),
             governance: lingtai_server::governance::GovernanceGate::default(),
-            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 // 对齐 run() 无鉴权装配（R-B15-2：缺省注入 auto-approve）
                 backend: Arc::new(DirectBackend::new(
@@ -267,7 +266,6 @@ mod tests {
             system_config: Default::default(),
             lt,
             governance: lingtai_server::governance::GovernanceGate::default(),
-            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -593,7 +591,6 @@ mod tests {
             system_config: Default::default(),
             lt: Arc::clone(&lt),
             governance: lingtai_server::governance::GovernanceGate::default(),
-            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:accept".into(),
@@ -705,7 +702,6 @@ mod tests {
                 system_config: Default::default(),
                 lt: Arc::clone(&lt),
                 governance: lingtai_server::governance::GovernanceGate::default(),
-                session_summary: lingtai_server::session_summary::GenState::default(),
                 mcp: MemServer {
                     backend: Arc::new(DirectBackend::with_defaults(lt)),
                     default_scope: "personal:default".into(),

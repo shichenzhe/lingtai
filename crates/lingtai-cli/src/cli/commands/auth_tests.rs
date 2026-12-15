@@ -45,7 +45,6 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> (String, Arc
                 system_config: Default::default(),
                 lt,
                 governance: lingtai_server::governance::GovernanceGate::default(),
-                session_summary: lingtai_server::session_summary::GenState::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),
@@ -147,9 +146,6 @@ fn all_client_commands_pass_with_token_config() {
         project: None,
         machine: None,
         agent: None,
-        per_memory: None,
-        negatives: None,
-        limit: None,
         config: Some(with_tok.clone()),
     })
     .unwrap();
@@ -229,9 +225,6 @@ fn all_client_commands_rejected_401_without_token() {
         project: None,
         machine: None,
         agent: None,
-        per_memory: None,
-        negatives: None,
-        limit: None,
         config: Some(no_tok.clone()),
     })
     .unwrap_err();

@@ -892,7 +892,7 @@ created: 2026-11-27T00:00:00Z\nmodified: 2026-11-27T01:00:00Z\n---\n\n\
 
     #[test]
     fn cursor_rules_globs_array_and_split_forms() {
-        // 数组形（generate render_cursor_rule 往返 + 官方 .mdc 形）
+        // 数组形（generate 曾产出的往返形 + 官方 .mdc 形——导入侧照读）
         let array_form = "---\ndescription: \"Rust 规则\"\n\
 globs: [\"**/*.rs\", \"Cargo.toml\"]\n---\n\n# Rust 约定\n\n正文\n";
         let es = parse_cursor_rules(Path::new(".cursor/rules/rust.mdc"), array_form).unwrap();
