@@ -12,7 +12,7 @@
 - **消费面**（批 C 后五件全存）：graph_hits 检索 additive 块（REST + MCP 两面，三道门 = enabled + **精确 personal scope** + token 互含 ≥2 chars）、`GET /api/graph/entities` 邻域、`/api/entities*` 四路由、`/app/entities` 页、三表 DAO。**team/project 库恒空图**（只扫 personal 基 scope）。测试 51 例。
 - **唯一既有读数**（`testing.md` §2.5）：devqa 218 queries，Control 0.5275 vs Graph 0.5596 = **+3.2pp（相对 +6.1%）**、覆盖 96.3%；诚实注记 n=218、+7 题 ≈ **0.94σ 非强显著**、生成与判分同模型。**仓库自己的噪声带阈值就是 3.2pp**（`--bisect` 的 `noise: true` 线，`testing.md:162`）——头条增益恰在噪声带上。
 - **M47 自设验收门只有一轮弱读数**：门定义在 archive spec（`2026-11-24-lingtai-m47-entity-graph-design.md:44-45`）——①人审实体准确率 ≥80% ②B 类 ≥2 条 top-k 全 miss 经 graph_hits 找回 gold ③成本实测。收口时在 devlog 库回填上取过一轮（`2026-11-15-agent-memory-hub-design.md:618`）：人审 85% 但 **n=20 点估计**（archive 自记 95%CI [64%,95%] 勉强盖过门线）、B 类找回 2/2、成本 ≈2.9 秒/条——记档止步 archive spec，**从未进 testing.md**，样本强度撑不起去留裁定。做实 = 更大分层样本（≥60 vs n=20）+ 仓内可复现臂。
-- **eval 资产**：QA 上下文臂只拼 title+body（`qa.rs:193-202`），**无 graph_hits 臂**——§2.5 的 graph 臂不是现行仓内臂跑出的；`LINGTAI_EVAL_EXTRA_TOML` 原样注入 eval serve 配置（`serve_infra.rs:44-45`），`[dream.entity_graph]` 零代码可开。devqa 语料生成器在仓内；LoCoMo / LongMemEval 直读；`--qa-per-query` / `--qa-context-sweep` / `--seed` 臂形态在。
+- **eval 资产**：QA 上下文臂只拼 title+body（`qa.rs:193-202`），**无 graph_hits 臂**——§2.5 的 graph 臂不是现行仓内臂跑出的；`LINGTAI_EVAL_EXTRA_TOML` 原样注入 eval serve 配置（`serve_infra.rs:44-45`）。**语料可行性（2026-12-16 冒烟实测）**：synth 套件不产 answer（`--qa-judge` 守卫拒）且短句语料关系密度不可用（39 条记忆只出 7 条关系——图块近乎恒空，臂差为零是构造使然）；§2.5 的 devqa 语料母库（devlog）与 seed 文件已被清理不可复原。可行路径 = **LoCoMo locomo10**（业界主流记忆基准，批 J 同款仪器）：transcripts 蒸馏出真实密度的记忆与实体图，1973 题带 answer，`convert_bench` 转换器在仓内（实测 5882 段 / 1973 题 / 跳 13）。
 
 ## 一之二、业界对标（来源档次如实标注）
 
@@ -42,20 +42,20 @@
 
 ### 3.1 I-A 人审
 
-- 语料：devqa 生成器产出并播种（与 §2.5 同源可对账），显式 `[dream.entity_graph] enabled = true` 跑 dream 至水位收敛。
+- 语料：**LoCoMo locomo10 母库**（10 会话 / 5882 轮 → `--sow pipeline` 播种 transcripts → dream〔chat + `[dream.entity_graph] enabled`〕跑至 encode 与实体双收敛），冻结后作全批唯一母库。
 - 抽样：实体层与关系层分层抽样各 ≥60 条（canonical 实体按度数分层；关系按 predicate 长尾分层），盲序呈现（不含抽取置信信息），审计口径 = 对照 source_memory_id 的记忆原文判「实体名规范 / 类型恰当」「三元组关系被原文支持」，二元判（对/错）+ 错误类型标注（幻觉 / 过泛 / 类型错 / 关系曲解）。
 - 通过线（M47 门）：实体准确率 ≥80% 且关系准确率 ≥80%。人审者是控制者（Claude）——读数记「模型人审」并保留抽样清单与逐条判定供复核；基线 = archive 那轮 n=20 点估计 85%（本批 ≥60 分层样本是对它的统计强度升级）。
 
 ### 3.2 I-B 双臂增益
 
-- **eval 加 graph 臂**（评测代码）：`--qa-context-graph` 旗——开时 QA 上下文在 title+body 块之后追加 graph_hits 块（每命中记忆的图邻三元组文本，形态同 §2.5 的描述：`实体 -谓词-> 实体（源记忆标题）`）；eval 客户端读检索响应的 additive `graph_hits` 键。臂间唯一差异 = 该块之有无。
-- 跑法：devqa 全集（218 题）× 两臂 × **种子 ≥3**（检索与判分的采样种子），`--qa-per-query` 落逐题明细；判分模型 ≠ 生成模型（代理模型清单里选两台，跑前报型号；不可用则同模并记仪器局限）。
-- **通过线（预登记）**：两臂逐种子 accuracy 差全同号且均值 ≥ +3.2pp（仓库噪声带）；或 B 类找回 ≥2 条全 miss 题（M47 门）——两条过其一记「增益成立」，都不过记「增益不成立」。
-- 语料库与臂隔离：每臂新库（recency 回写与库状态污染的既有教训）；同二进制两遍噪声当尺子（跑前行为探针）。
+- **eval 加 graph 臂**（评测代码，已落）：`--qa-context-graph` 旗——QA 上下文在 title+body 块之后追加 graph_hits 三元组文本（`实体 -谓词-> 实体`，逐 personal scope 锚定取数：synth 槽 + `personal:default`〔蒸馏库落点〕）；臂间唯一差异 = 该块之有无。判分端点分离：`LINGTAI_EVAL_JUDGE_TOML` 独立判分客户端（生成与判分异模型异家族）。
+- 跑法：母库副本 × 两臂 × **重跑 ≥3**（重跑种子 = 生成/判分采样噪声；母库单一 = 语料生成方差不测，记局限）；题集 = `convert_bench locomo` 1973 题的确定性子采样 **n=800**（分类保比例、固定 RNG 种子）；`--qa-per-query` 落逐题明细。检索两臂同形态（纯 BM25——代理无 embedding 路由，仪器差异记档）。
+- **通过线（预登记）**：两臂逐重跑 accuracy 差全同号且均值 ≥ +3.2pp（仓库噪声带）；或 B 类找回 ≥2 条全 miss 题（M47 门；B 类 = adversarial / hop 类题——跨记忆链式查询）——两条过其一记「增益成立」，都不过记「增益不成立」。
+- 库隔离：每臂每次重跑用母库的**新副本**（recency 回写互污的既有教训；pipeline 臂 transcripts 重播幂等）。
 
 ### 3.3 I-C 成本
 
-- 语料构建期与稳态期分开记：首扫 tokens、逐记忆抽取调用数（= active 记忆数 ± 判同）、判同调用数与级②命中占比；换算每千条记忆的成本。
+- 母库构建期与稳态期分开记：首扫 tokens（metrics `pass="entity"`，encode 另账 `pass="encode"`）、逐记忆抽取调用数、判同调用数与级②命中占比；换算每千条记忆的成本。母库单进程跑（计数器进程内——中途重启即脏，冒烟已验证此坑）。
 
 ### 3.4 读数落档
 
@@ -70,7 +70,7 @@
 
 ## 五、验证
 
-- 真模型读数跑前在对话里报估时与费用（语料构建 ≈ 千次抽取调用、双臂 6 臂次 × 218 题、判分 218×6——预计 < 1.5 小时、费用 < 1 美元量级，跑前按实际代理模型报）。
+- 真模型读数跑前在对话里报估时与费用（母库构建 = transcripts 播种 + encode 蒸馏〔数百次调用〕+ entity 首扫〔~1.3k 次抽取〕；臂 = 6 臂次 × 800 题 × 生成/判分两调用；跑前按冒烟校准报实际数字）。
 - 评测代码面：`cargo test -p lingtai-cli --bin lingtai eval` 全绿 + clippy + fmt；graph 臂不加时 eval 既有读数零漂移（同种子对比）。
 - 全量门与验收按常规（本批产品代码零改动，门主要是防意外）；浏览器级不触发。
 - 读数脚本化：三面读数全部由脚本从产物解析产出（防返工规约：进文档的读数做成脚本并真实干跑）。
