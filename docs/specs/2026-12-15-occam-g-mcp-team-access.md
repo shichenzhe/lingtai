@@ -94,14 +94,14 @@
 
 | 调用 | 改前 | 改后 |
 |---|---|---|
-| `memory_search`，没传 scope | 只搜本人库 `personal:<user>`（不含本人的项目库） | 本人可见的全部行（本人库、本人的项目库、有读权的团队 / 项目库），与 REST `/api/search` 和网关形态相同 |
+| `memory_search`，没传 scope | 只搜本人库 `personal:<user>`（不含本人的项目库） | 本人可见的全部行（本人库及其项目子 scope、有读权的团队 / 项目库、经 ACL 行开放的他人个人库），与 REST `/api/search` 和网关形态相同 |
 | `memory_search scope=team:eng` | `invalid_params`（身份钳制） | 命中 `team:eng` 下的可见行；对 `team:eng` 没有读权仍是 `invalid_params`（身份无权） |
 | `memory_get` / `source_view`，团队库的行 | `invalid_params` | 可读则返回；`lt:t:` 指针照旧回 missing |
 | `memory_add scope=team:eng` | `invalid_params` | Writer 及以上：落 pending 行（自动审口径不变）；Reader：`invalid_params` |
 | `memory_edit` / `memory_deprecate`，团队库的行 | `invalid_params` | Writer 及以上：落 pending 提案（团队库恒留人审）；其余 `invalid_params` |
 | `reminder_ack`，团队库的行 | `invalid_params` | 团队的 Admin 可确认；其余 `invalid_params` |
 | 技能供给面与 `subscriptions/listen` | 只见本人库 | 只见可见行 |
-| 访问他人个人库 | `invalid_params` | 没有 ACL 行照旧 `invalid_params`（文案改为身份无权）；有 ACL 行按行上的角色（与 REST 面一致） |
+| 访问他人个人库 | `invalid_params` | 没有 ACL 行照旧 `invalid_params`（文案改为身份无权）；有 ACL 行时读按行上的角色（与 REST 面一致），写面（提案、确认提醒）另被直连后端的 owner 自查门拦下（R-G-3，与 REST 面不同，文案是 `outside operator scope`） |
 
 ### 3.5 零漂移面
 
@@ -116,7 +116,7 @@
 
 ### 3.7 升级须知
 
-- **多用户部署的行为变化**：普通账号直连 `/mcp` 的会话从「只到本人库」变成「按角色到共享库」，没传 scope 的检索会跨库。此前靠这道钳制把团队库挡在直连 Agent 之外的部署，要把库的档位设成 private 并管好成员名单——这正是 REST 面与网关形态一直以来的口径。
+- **多用户部署的行为变化**：普通账号直连 `/mcp` 的会话从「只到本人库」变成「按角色到共享库」，没传 scope 的检索会跨库。此前靠这道钳制把团队库挡在直连 Agent 之外的部署，要把库的档位设成 private 并管好成员名单（项目库则管好 ACL 行）——这正是 REST 面与网关形态一直以来的口径。
 - 单 token 与无鉴权部署没有变化。
 - 配置键、工具名、参数、事件 kind 都没有增删。
 
@@ -174,6 +174,8 @@
 10. 判定与后端方法各取一次行，中间行的 scope 被改的窗口没有二次校验（REST 提案端点同款），需要并发的属主变更才会触发。
 11. `subscriptions/listen` 每批重取授权门（R-G-8）没有专门用例；进程内构造不了带身份的订阅请求。
 12. 按角色访问的用例与既有单测模块各有一份夹具与拒绝断言辅助（测试脚手架，各模块私有）；要收可提成一个测试专用的公共模块。
+13. MCP 集成测试的请求 / 解析辅助已提进 `crates/lingtai-server/tests/common/mod.rs`，但 `tests/oauth_flow.rs` 与 `tests/serve.rs` 各留一份本地的 SSE 解析（`sse_rpc_json`）：公共版多一个「整体是 JSON 就直接返回」的前置分支，这两份服务的是 legacy 会话的 SSE 体，并入会把「本应 SSE 却回了 JSON 错误体」的 panic 放宽成通过。
+14. 文档门链路图（`docs/images/identity-gate*.svg`）里「Row-level filter: owner match / scope prefix match」的标签早于本批就与行级可见谓词不符；本批只随动了 MCP 面的五个标签，这一处没有动。
 
 ## 八、收口记档
 

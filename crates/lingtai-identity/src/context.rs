@@ -18,7 +18,7 @@ pub struct AuthContext {
 /// 类型；lingtai-mcp re-export 本类型保引用面零改）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemIdentity {
-    /// 用户名（scope/owner 钳制的锚）。
+    /// 用户名（MCP 工具层按角色授权时的身份）。
     pub user: String,
     /// 超管标志（true=现状自由语义）。
     pub is_super: bool,
