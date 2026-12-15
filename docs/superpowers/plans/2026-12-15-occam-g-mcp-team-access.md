@@ -1169,6 +1169,13 @@ async fn search_matches_rest_for_every_grant() {
         sorted([&eng_a, &eng_b]),
         "没有任何授权的用户读得到内部档位的团队库"
     );
+    assert_eq!(
+        mcp_search_ids(&fx.app, &bearer(&wanda), None)
+            .await
+            .unwrap(),
+        sorted([&eng_a, &eng_b]),
+        "writer 缺省检索 = 团队库两条"
+    );
     assert!(
         mcp_search_ids(&fx.app, &bearer(&xu), Some("personal:rita"))
             .await
@@ -1610,7 +1617,7 @@ async fn shared_personal_library_hides_transcripts() {
 }
 ```
 
-- 代码块已按提交 `423e7603` 的实际文件回写（格式化后的形态）。两次回写的来历：原稿照抄编译不过——一处多余的右花括号、七处多行调用漏了借用、两处样本正文不到记忆正文的最小长度（10 个字符），逐字誊写的实现者修了这些（提交 `44664ebe`；断言、用例名、常量与拒绝文案没有动）；任务审查后的修复回合把请求与解析辅助提进 `tests/common/mod.rs`（`mcp_rpc` 改为薄包装，`text` / `payload` 改用公共的 `text_body` / `tool_payload`）并加强了六处断言（提交 `423e7603`）。两个代码块拼起来与测试文件逐行相同，块与块相接处对应文件里的一个空行。
+- 代码块已按终审修复提交 `6e994d46` 的实际文件回写（第三稿）。来历：原稿照抄编译不过（多余的右花括号、七处漏借用、两处短正文），提交 `44664ebe` 落地；修复回合把请求与解析辅助提进 `tests/common/mod.rs` 并加强六处断言，提交 `423e7603`；整分支终审后补 writer 缺省检索的钉子，提交 `6e994d46`。（格式化后的形态）。两次回写的来历：原稿照抄编译不过——一处多余的右花括号、七处多行调用漏了借用、两处样本正文不到记忆正文的最小长度（10 个字符），逐字誊写的实现者修了这些（提交 `44664ebe`；断言、用例名、常量与拒绝文案没有动）；任务审查后的修复回合把请求与解析辅助提进 `tests/common/mod.rs`（`mcp_rpc` 改为薄包装，`text` / `payload` 改用公共的 `text_body` / `tool_payload`）并加强了六处断言（提交 `423e7603`）。两个代码块拼起来与测试文件逐行相同，块与块相接处对应文件里的一个空行。
 
 - [ ] **Step 3: 跑新用例**
 
@@ -1656,7 +1663,7 @@ Expected: 6 个用例 PASS。
 - `memory_search`: an absent scope searches every row the session user can see (own library and its project sub-scopes, team/project libraries it can read, another user's personal library opened by an ACL row) — the same answer as REST `/api/search`; an explicit scope is judged on its star-stripped base with the `reader` role (leading/trailing whitespace is trimmed, an empty value is rejected);
 - `memory_get` / `source_view`: the holding row — and each memory-pointer entry — needs `reader` on its scope. A `lt:t:` transcript entry resolves only when the holding row sits in the caller's own personal library: a team/project holding row returns it as `missing` (as before), and so does a row in another user's personal library — readable only through an explicit ACL row — so session text stays with its owner (the same owner rule as REST `/api/transcripts`, minus its handoff-note allowance);
 - `memory_add`: an absent scope still lands in the caller's own `personal:<user>` and passes the same `writer` gate (an explicit demotion row on the own library denies it); an explicit scope needs `writer` on its base; a trailing star is still not storable;
-- `memory_edit` / `memory_deprecate`: the target row needs `writer` (team/project proposals always stay pending for a human reviewer); `reminder_ack`: the target row needs `admin` on its scope. On a personal library the write face additionally passes the owner self-check — an ACL row on another user's personal library does not make its rows editable here (REST does allow it);
+- `memory_edit` / `memory_deprecate`: the target row needs `writer` (team/project proposals always stay pending for a human reviewer); `reminder_ack`: the target row needs `admin` on its scope. On a personal library, `memory_edit` / `memory_deprecate` / `reminder_ack` additionally pass the owner self-check — an ACL row on another user's personal library does not make its rows editable here (REST does allow it; `memory_add` has no such gate);
 - `handoff_get` / `handoff_accept` sit behind the handoff visibility gate (sender / recipient / super admin — anyone else gets `null` / a not-found error, no existence leak), and `handoff_accept` is recipient-only even for a super admin; `handoff_list` narrows to the session user's own notes for non-super-admins;
 - super admin / no-auth sessions stay free — zero drift — and the `lingtai local` gateway is unaffected (it carries no tool-layer identity; the REST face judges by the gateway token); the **tool wire (names/parameter shapes/descriptions) is unchanged**.
 
