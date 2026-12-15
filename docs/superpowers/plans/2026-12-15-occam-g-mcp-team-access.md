@@ -1657,28 +1657,32 @@ git commit -m "test(server): MCP 直连面的团队权限集成测试——角�
 
 规格 §四「文档两语」一节的落点。事实以规格 §3 为准；每处先读原句再改，不顺手改别的段落。
 
-**Files（Modify）:**
-- `docs/api.md`：`:477`（OAuth 直连一句）、`:541`（技能供给面的身份钳制一条）、`:550`（无会话直连一句里的 `clamping below`）、`:559-566`（工具层一节整体改写）
-- `docs/api.zh-CN.md`：`:478`、`:542`、`:551`、`:560-565`（与英文逐条对应）
-- `docs/architecture.md`：`:15`（`12 MCP tools` → `10 MCP tools`）、`:198` 与 `:271-273`（目录树注释里的 `clamping anchor` / `identity clamping … resolve_scope / row-level gate`）、§4.4 标题与 `:854-855`、`:860`（递延一条改为已落地）、`:868`、`:870`
-- `docs/architecture.zh-CN.md`：`:15`、`:236-238`、`:773-783`、`:793` 及 §4.5 里的直连一句
-- `docs/configuration.md:376` 与 `docs/configuration.zh-CN.md:376`（技能供给面的身份钳制一条）
+**Files（Modify）:** 实际落地 14 个文件 64 处（提交 `af87abdf`；下面的行号是改前的位置）。设计普查漏掉的落点在实施期补上：
+
+- `docs/api.md`：`:477`（OAuth 直连一句）、`:529`（`reminder_ack` 的门）、`:541`（技能供给面的身份钳制一条）、`:544`（错误面的「非本人库」）、`:550`（无会话直连一句）、`:559-565`（工具层一节整体改写，并加升级须知）
+- `docs/api.zh-CN.md`：`:478`、`:530`、`:542`、`:545`、`:551`、`:560-566`（与英文逐条对应）
+- `docs/architecture.md`：`:15`（`12 MCP tools` → `10 MCP tools`）、`:198` 与 `:271-273`（目录树注释）、`:785`（§4 的门链路引导句）、§4.4 的标题、引言（`:852`）与三条要点（`:854`、`:855`、`:856`）、递延一条（`:860`）、§4.5 的两句（`:868`、`:870`）、`:1150`（§6.7 的供给语义）
+- `docs/architecture.zh-CN.md`：`:15`、`:176`、`:236-238`、`:710`、`:773`、`:775`、`:777-779`、`:783`、`:791`、`:793`、`:1070`
+- `docs/images/identity-gate.svg` 与 `docs/images/identity-gate.zh-CN.svg`：各五处文字标签（含一处注释）
+- `docs/configuration.md:376` 与 `docs/configuration.zh-CN.md:376`（技能供给面一条）
 - `docs/integrations.md:31` 与 `docs/integrations.zh-CN.md:31`（http 形态一条）
-- `docs/deployment.md` §7.2 里「Authorizing as a super admin …」一段 与 `docs/deployment.zh-CN.md:261`
-- `docs/testing.md:694` 与 `docs/testing.zh-CN.md` 的对应行（测试族描述）
+- `docs/deployment.md:262` 与 `docs/deployment.zh-CN.md:261`（专用普通账号的直连）
+- `docs/testing.md:694` 与 `docs/testing.zh-CN.md:691`（stateless 族两处），并在其后登记新增的测试族
 
 **Interfaces:**
 - Consumes: 规格 §3（角色表、两句拒绝文案、行为变化表、零漂移面）与 §3.7（升级须知）。
 
-- [ ] **Step 1: `docs/api.md` 的工具层一节改写（英文；中文逐条对应）**
+- [x] **Step 1: 落地（控制者执行）**
 
-新文本：
+逐字替换表 64 条（两语），由仓库外的脚本校验后落地：每条旧串在依次应用前面各条之后的文本里必须恰有一处，否则中止。
+
+`docs/api.md` 的工具层一节（`docs/api.zh-CN.md` 逐条对应）：
 
 ```markdown
-**Tool-layer authorization** — a serve `/mcp` direct-connection session (static token, cookie, or OAuth JWT alike) is authorized by the same role model as the REST face (`ScopeGuard`: explicit ACL rows → team membership → personal ownership → private scope meta). Nothing is silently rewritten — a denied call is a tool error `invalid_params` whose message starts with `身份无权` and names the missing role (`reader` / `writer` / `admin`):
+**Tool-layer authorization** — a serve `/mcp` direct-connection session (static token, cookie, or OAuth JWT alike) is authorized by the same role model as the REST face (`ScopeGuard`: explicit ACL rows → team membership → personal ownership → the scope's tier). Nothing is silently rewritten — an authorization denial is a tool error `invalid_params` whose message starts with `身份无权` and names the missing role (`reader` / `writer` / `admin`):
 
-- `memory_search`: an absent scope searches every row the session user can see (own library, own project libraries, team/project libraries with read access) — the same answer as REST `/api/search`; an explicit scope is judged on its star-stripped base with the `reader` role (leading/trailing whitespace is trimmed, an empty value is rejected);
-- `memory_get` / `source_view`: the holding row — and each memory-pointer entry — needs `reader` on its scope; another user's personal library stays denied unless an explicit ACL row grants it — and even then `source_view` returns transcript entries as `missing`, so session text stays with its owner (the same answer as REST `/api/transcripts`);
+- `memory_search`: an absent scope searches every row the session user can see (own library, own project libraries, team/project libraries it can read) — the same answer as REST `/api/search`; an explicit scope is judged on its star-stripped base with the `reader` role (leading/trailing whitespace is trimmed, an empty value is rejected);
+- `memory_get` / `source_view`: the holding row — and each memory-pointer entry — needs `reader` on its scope. A `lt:t:` transcript entry resolves only when the holding row sits in the caller's own personal library: a team/project holding row returns it as `missing` (as before), and so does a row in another user's personal library — readable only through an explicit ACL row — so session text stays with its owner (the same answer as REST `/api/transcripts`);
 - `memory_add`: an absent scope still lands in the caller's own `personal:<user>` and passes the same `writer` gate (an explicit demotion row on the own library denies it); an explicit scope needs `writer` on its base; a trailing star is still not storable;
 - `memory_edit` / `memory_deprecate`: the target row needs `writer` (team/project proposals always stay pending for a human reviewer); `reminder_ack`: the target row needs `admin` on its scope;
 - `handoff_get` / `handoff_accept` sit behind the handoff visibility gate (sender / recipient / super admin — anyone else gets `null` / a not-found error, no existence leak), and `handoff_accept` is recipient-only even for a super admin; `handoff_list` narrows to the session user's own notes for non-super-admins;
@@ -1687,32 +1691,34 @@ git commit -m "test(server): MCP 直连面的团队权限集成测试——角�
 **Upgrade note — multi-user deployments**: a normal account's direct `/mcp` session used to reach only its own library; it now reaches the team/project libraries by its roles, and a search without a scope crosses libraries. A deployment that relied on the old clamp to keep team libraries away from directly connected Agents must set those libraries to `private` and manage their member lists — the posture the REST face and the gateway have always had.
 ```
 
-其余各处的新句要点：
+其余各处的新句：
 
-- `api.md:477`：`a normal-user JWT connects directly **usable under clamping**` → `connects directly and is authorized by the same role model as REST`。
-- `api.md:541`：标题 **Identity clamping** 改 **Visibility**；内容改为「非超管会话见本人库加有读权的团队 / 项目库（与 REST `/api/memories` 同一份行级可见视图）；超管 / 无鉴权见全库」，不再提 `supply_scope` 与 `resolve_scope`。
+- `api.md:477`：`**usable under clamping**` → `is authorized by the same role model as REST`。
+- `api.md:529`：`Gate: row-level identity clamp + operator gate (…)` → 非超管会话对目标行所在 scope 须有 `admin`（与 REST `POST /api/memories/{id}/ack` 同口径）。
+- `api.md:541` 与 `configuration.md:376`：标题 Identity clamping → Visibility；内容改为「见本人库加有读权的团队 / 项目库（与 REST `/api/memories` 同一份行级可见视图）」，不再提 `supply_scope` 与 `resolve_scope`。
+- `api.md:544`：`not in the caller's library` → `not visible to the caller`。
 - `api.md:550`：`(clamping below)` → `(the role-based authorization below)`。
-- `architecture.md:198`：`the MCP tool-layer clamping anchor` → `the MCP tool-layer identity`；`:271-273`：`tool-layer identity clamping (MemIdentity — defined in lingtai-identity, re-exported here / resolve_scope / row-level gate)` → `tool-layer authorization (MemIdentity — defined in lingtai-identity, re-exported here / access.rs judges by role through ScopeGuard)`。
-- `architecture.md` §4.4：标题改为 `/mcp Direct Connection and Tool-Layer Authorization`；第一条改为「非超管按 REST 面同一套角色判定：scope 入口对尾星剥离后的段基判所需角色，按 id 取的工具对行判所需角色；拒绝是工具错 `invalid_params`、文案以 `身份无权` 开头，不静默改写」；第二条里的 `usable under clamping` 改为「直连可用，权限 = 该账号的角色」；「递延：MCP 面 team / project 精细 ACL」一条改为「已落地（2026-12-15）：MCP 面与 REST 面同一套授权；`lingtai local` 网关因此不再是触达团队库的唯一途径」；`:868` 与 `:870` 的 `usable under clamping` 与 `Fine-grained scope clamping stays deferred.` 同步。
-- `configuration.md:376`：改为「可见性：非超管会话的供给面只见本人库加有读权的团队 / 项目库（与 REST `/api/memories` 同一份行级可见视图）；超管 / 无鉴权见全库」。
-- `integrations.md:31`：把「直连在工具层身份钳制下可用——scope 锁 `personal:<sub>`、行级门；团队 / 项目库要走完整形态（网关）」改为「直连按角色授权，与 REST 面同一套 ACL / 成员 / 档位，团队 / 项目库可直接读写；`lingtai local` 网关形态能力等价」。
-- `deployment.md` §7.2：把「专用普通账号的直连在身份钳制下可用（scope 锁 `personal:<account>`…）」改为「专用普通账号的直连按该账号的角色授权——没有 ACL 行也不是团队成员时，权限恰好限于它自己的个人库；要给团队库访问权就给该账号加 ACL 行或成员名单」。
-- `testing.md:694` 与中文对应行：`with tool-layer clamping` → `with tool-layer role-based authorization`；并在这一条之后加一条「**MCP team-access family** (`tests/mcp_team_access.rs`, 6 cases) — role matrix over a real router: reader / writer / admin on a team library, a private team closed to non-members, search agreeing with REST `/api/search` for every grant, the skills supply face following visibility, transcript entries of another user's library returned as missing, privileged deployments unchanged」。
+- `architecture.md`：`:198` 的 `clamping anchor` → `identity`；`:271-273` 目录树注释改为 `tool-layer authorization (MemIdentity … / access.rs judges by role through ScopeGuard)`；`:785` 的 `tool-layer clamp` → `tool-layer authorization`；§4.4 标题改为 `/mcp Direct Connection and Tool-Layer Authorization`，引言的「three-level clamp」改为「role-based tool-layer authorization」，三条要点改写（按 REST 同级端点所需的角色判定 / 直连可用、权限 = 该账号的角色 / 网关不再是团队库的唯一途径），递延一条改为已落地；§4.5 的两句同步；`:1150` 的供给语义改为「可见性跟随调用方的行级可见集」。
+- `integrations.md:31`：直连按角色授权，团队 / 项目库可直接读写；网关留给需要 stdio 的客户端。
+- `deployment.md:262`：专用普通账号的直连按该账号的角色授权——没有 ACL 行也不是团队成员时只能写本人库，但档位不是 private 的团队 / 项目库仍然读得到；要把某个库挡在外面就设成 private 并管好成员名单。
+- `testing.md:694`：`with tool-layer clamping` → `with tool-layer role-based authorization`；`the non-super-admin clamp to personal:<sub>` → `the non-super-admin seeing only rows visible to it`；其后登记「**MCP team-access family** (`tests/mcp_team_access.rs`, 6 cases)」，并带一句单元级矩阵 `crates/lingtai-mcp/src/access_tests.rs`（8 cases）。
 
-- [ ] **Step 2: 终扫**
+计划原稿的两处订正（落笔时没有对码，照抄会写进错的句子）：
 
-Run: `grep -rn "identity clamp\|Identity clamping\|身份钳制\|resolve_scope\|supply_scope\|usable under clamping" docs README.md README.zh-CN.md`
-Expected: 只剩历史记档（`docs/milestones.md`、`docs/archive/`、`docs/specs/` 里的历史批次）与 transcripts 段通道注释里的「身份钳制底线」；现行板块零命中。
+- 部署文档的新句原写「没有 ACL 行也不是团队成员时，权限恰好限于它自己的个人库」。读 `lingtai-identity/src/guard.rs` 的 `role_for` 后订正：非 personal 域的共享 scope 对已认证用户缺省是 Reader，这种账号读得到档位不是 private 的团队 / 项目库。
+- 工具层一节原写「a denied call … starts with `身份无权`」。空 scope、非法段与尾星存储是参数校验，文案不是这一句；改为「an authorization denial」，并补上团队 / 项目库持有行的 `lt:t:` 条目照旧 missing（`DirectBackend::source` 对非 personal 域恒回 missing）。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 2: 终扫**
 
-```bash
-git add -A
-git commit -m "docs: MCP 直连面按角色授权的板块联动（api / architecture / configuration / integrations / deployment / testing 两语）"
-```
+Run: `grep -rn -i -E "identity clamp|Identity clamping|身份钳制|工具层钳制|钳制锚|三级钳制|被钳制|受钳制|resolve_scope|supply_scope|usable under clamping|clamping below|clamping anchor|three-level clamp|tool-layer clamp|MCP surface clamp|scope clamping|细粒度钳制|Fine-grained scope|MCP 面钳制"`，范围是现行板块两语、README 两语与 `docs/images/*.svg`；另扫 `resolve_scope|supply_scope` 在 `docs/*.md`、`README*.md`、`integrations`、`crates` 的命中。
+
+Expected（实测）：只剩两处——`docs/milestones.md:88` 的里程碑行（历史记档），与 `docs/api.md:479` 的 OAuth「fine-grained scopes」（外部授权服务器的 OAuth scope，与本批无关）；已删除的符号在现行板块零残留。`docs/specs/`、`docs/archive/`、`docs/superpowers/` 是过程记录，不在终扫范围。两份 SVG 经 `xmllint --noout` 良构。transcripts 段通道注释里的「身份钳制底线」与 `memory_add` 的尾星存储拒绝文案按规格不动。
+
+- [x] **Step 3: 提交**
+
+提交 `af87abdf`（父 `a1168bf9`，只含上述 14 个文件）。
 
 ---
-
 ### Task 4: 行为门、全量门与收口（控制者执行）
 
 **Interfaces:**
