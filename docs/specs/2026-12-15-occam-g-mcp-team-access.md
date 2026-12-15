@@ -1,7 +1,7 @@
 # 奥卡姆批 G：MCP 面团队权限
 
 > 开工日期 2026-12-15；分支 `occam-g-mcp-team-access` 自批 F 尖端 `4a6edb52` 叠放（批 B–F 都停在合并确认点，未合入 main）。
-> 状态：规格已落，实施与验证未动。
+> 状态：进行中（2026-12-15：规格与实施计划已落；实现与验证未动）。
 
 总账 `docs/specs/2026-12-12-occam-program.md` 第 9 项与拆批表：「G：MCP 面团队权限——批 H 的根因，必须先行」。批 D 规格 §六裁定 1 把 `lingtai local` 降可选排在本批之后，理由是多用户部署下普通用户经 MCP 触达 team / project 库只有网关这一条路。
 
@@ -126,7 +126,7 @@
   - 改判（断言变）：`crates/lingtai-mcp/src/lib_tests.rs` 的 `resolve_scope_matrix`、`resolve_scope_tail_star_arm`（被测函数删除，换成新判定函数的用例）、`memory_search_clamp_and_tail_star_wiring`（缺省命中数从 1 变 2）；`crates/lingtai-server/tests/mcp_identity.rs` 的 `old_channel_normal_token_clamped` 与 `tests/oauth_flow.rs` 的 `full_flow_normal_user_mcp_clamped`（两处用 `scope=team:x` 锚「越界拒绝」，改后普通用户对内部档位的团队库有读权，锚改到他人个人库上）。
   - 只改拒绝文案与注释措辞（断言不变）：`lib_tests.rs` 的 `memory_add_identity_clamps_scope`、`memory_get_and_source_view_cross_owner_denied`、`propose_target_clamps`、`operator_gate_identity_aware`、`reminder_ack_clamps_owner_and_links_actor`；`crates/lingtai-server/tests/mcp_stateless.rs` 的 `stateless_identity_flows_and_clamps`、`skills_face_clamps_to_personal_bob`、`listen_supplies_visible_events_only`；`crates/lingtai-server/tests/acl_matrix.rs:1410` 起的用例注释（断言不变）。
 - **新增测试**：`crates/lingtai-mcp/src/access_tests.rs`（角色矩阵，直调工具方法）；`crates/lingtai-server/tests/mcp_team_access.rs`（经真 router 的角色矩阵与两面一致）。
-- **文档两语**：`docs/api.md` §3 的工具层钳制一节与技能供给面的身份钳制一条（`:541`、`:559-564`，以及 `:477`）、`docs/architecture.md` §4.4 与 §4.5 里「递延：MCP 面 team / project 精细 ACL」一句（`:850-868`）、`docs/deployment.md` §7.2 拓扑 D 末句、`docs/configuration.md` §14 技能供给面的身份钳制一条、`docs/integrations.md` http 形态一条、`docs/frozen-contracts.md` 门槛清单；对应的 `*.zh-CN.md`。
+- **文档两语**：`docs/api.md` 的 OAuth 直连一句（`:477`）、技能供给面的身份钳制一条（`:541`）、无会话直连一句（`:550`）与工具层钳制一节（`:559-566`）；`docs/architecture.md:15` 与目录树注释（`:198`、`:271-273`）、§4.4 全节（`:850-860`）与 §4.5 的两句（`:868`、`:870`）；`docs/configuration.md:376`（技能供给面的身份钳制一条）；`docs/integrations.md:31`（http 形态一条）；`docs/deployment.md` §7.2 里「Authorizing as a super admin …」一段；`docs/testing.md:694`（测试族描述，并登记新增的测试文件）；对应的 `*.zh-CN.md`。`docs/frozen-contracts.md` 不动：工具名、参数、描述都没变，不构成线上例外。
 - **顺手订正**：`docs/architecture.md:15` 写「12 MCP tools」，现行是 10 件（批 B、批 D 退役工具后没有随动）。
 - 「身份钳制」这句拒绝文案只被测试与注释引用，接入物与前端不消费；transcripts 段通道注释里的「身份钳制底线」说的是 owner 锚，与本批无关，不动。
 
