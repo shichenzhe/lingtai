@@ -19,7 +19,7 @@
 
 mod common;
 
-use common::DataDir;
+use common::{DataDir, text_body, tool_payload};
 
 use std::sync::Arc;
 
@@ -356,14 +356,6 @@ async fn mcp_tools_call_auth(
     last
 }
 
-/// 响应体文本（SSE 面断言用）。
-async fn text_body(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
-}
-
 /// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
 /// `result` 或 `error` 键的首个——通知行无响应负载不匹配；工具层
 /// `Err(ErrorData)` 在 rmcp 分发层折 JSON-RPC error 对象，两形态都收）。
@@ -373,21 +365,6 @@ fn sse_rpc_json(body: &str) -> serde_json::Value {
         .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
         .find(|v| v.get("result").is_some() || v.get("error").is_some())
         .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
-}
-
-/// tools/call 成功结果 → 工具产物 JSON（`structuredContent` 在场取之，
-/// 否则 `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
-fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
-    let result = msg
-        .get("result")
-        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
-    if let Some(sc) = result.get("structuredContent") {
-        return sc.clone();
-    }
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("应有 text content");
-    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
 }
 
 /// 手工 base64url 解码（测试断言面——crate 内 b64url_decode 是

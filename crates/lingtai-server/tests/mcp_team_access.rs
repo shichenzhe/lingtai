@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{DataDir, create_user_via_api};
+use common::{DataDir, create_user_via_api, rpc_message, stateless_rpc, text_body, tool_payload};
 
 use std::sync::Arc;
 
@@ -190,61 +190,14 @@ async fn req(
         .unwrap()
 }
 
-async fn text(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
-}
-
-/// 无会话（2026-07-28 代际）的 `/mcp` 请求 → JSON-RPC 消息（SSE 体与
-/// 直接 JSON 体都收，取首个含 result 或 error 的）。
+/// 无会话（2026-07-28 代际）的 `/mcp` 请求 → JSON-RPC 消息。
 async fn mcp_rpc(
     app: &axum::Router,
     auth: Option<&str>,
     method: &str,
     params: serde_json::Value,
 ) -> serde_json::Value {
-    let mut params = params;
-    let mut meta = params
-        .get("_meta")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    meta["io.modelcontextprotocol/protocolVersion"] = serde_json::json!("2026-07-28");
-    meta["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({ "tools": {} });
-    params["_meta"] = meta;
-    let mut b = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("mcp-protocol-version", "2026-07-28")
-        .header("mcp-method", method);
-    if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
-        b = b.header("mcp-name", name);
-    } else if let Some(uri) = params.get("uri").and_then(|n| n.as_str()) {
-        b = b.header("mcp-name", uri);
-    }
-    if let Some(a) = auth {
-        b = b.header(header::AUTHORIZATION, a);
-    }
-    let body = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": method, "params": params
-    });
-    let resp = app
-        .clone()
-        .oneshot(b.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let text = text(resp).await;
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-        return v;
-    }
-    text.lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
-        .unwrap_or_else(|| panic!("响应应含 JSON-RPC 消息：{text}"))
+    rpc_message(stateless_rpc(app, auth, method, params).await).await
 }
 
 async fn tool_as(
@@ -284,19 +237,6 @@ fn refused(msg: &serde_json::Value) -> String {
         .to_string()
 }
 
-/// tools/call 成功结果的工具产物。
-fn payload(msg: &serde_json::Value) -> serde_json::Value {
-    assert!(msg.get("error").is_none(), "调用应成功：{msg}");
-    let result = &msg["result"];
-    if let Some(sc) = result.get("structuredContent") {
-        return sc.clone();
-    }
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("应有 text content");
-    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
-}
-
 /// 检索结果的命中 id 集合（升序，便于比较）。
 fn hit_ids(payload: &serde_json::Value) -> Vec<String> {
     let mut ids: Vec<String> = payload["hits"]
@@ -333,7 +273,7 @@ async fn mcp_search_ids(
     if msg.get("error").is_some() {
         return Err(refused(&msg));
     }
-    Ok(hit_ids(&payload(&msg)))
+    Ok(hit_ids(&tool_payload(&msg)))
 }
 
 /// REST `/api/search`（查询恒为 KW）的命中 id 集合；非 200 时返回状态码。
@@ -351,7 +291,7 @@ async fn rest_search_ids(
     if resp.status() != StatusCode::OK {
         return Err(resp.status());
     }
-    let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text_body(resp).await).unwrap();
     Ok(hit_ids(&v))
 }
 
@@ -363,8 +303,9 @@ async fn assert_same_as_rest(app: &axum::Router, auth: &str, scope: Option<&str>
         mcp_search_ids(app, auth, scope).await,
     ) {
         (Ok(rest), Ok(mcp)) => assert_eq!(mcp, rest, "{ctx}：两面命中应相同"),
-        (Err(status), Err(_)) => {
-            assert_eq!(status, StatusCode::FORBIDDEN, "{ctx}：REST 侧应是 403")
+        (Err(status), Err(mcp)) => {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{ctx}：REST 侧应是 403");
+            assert!(mcp.contains("身份无权"), "{ctx}：工具层应是身份无权：{mcp}");
         }
         (rest, mcp) => panic!("{ctx}：两面判定不一致——REST {rest:?}，工具层 {mcp:?}"),
     }
@@ -461,6 +402,18 @@ async fn search_matches_rest_for_every_grant() {
         "他人个人库：工具层拒绝"
     );
     assert_eq!(
+        mcp_search_ids(&fx.app, &bearer(&rita), Some("team:eng*"))
+            .await
+            .unwrap(),
+        sorted([&eng_a, &eng_b]),
+        "reader 的尾星前缀 = 团队库两条"
+    );
+    assert_eq!(
+        mcp_search_ids(&fx.app, &bearer(&omar), None).await.unwrap(),
+        sorted([&eng_a, &eng_b]),
+        "admin 缺省检索 = 团队库两条"
+    );
+    assert_eq!(
         rest_search_ids(&fx.app, &bearer(&xu), Some("personal:rita"))
             .await
             .unwrap_err(),
@@ -514,9 +467,14 @@ async fn acl_rows_decide_what_team_members_can_do() {
         }
     }
     assert_eq!(row_count(&fx.lt).await, before, "被拒的写入不落任何行");
+    assert_eq!(
+        fx.lt.get(&eng).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "被拒的调用不改目标行状态"
+    );
 
     // 读得到
-    let got = payload(
+    let got = tool_payload(
         &tool(
             &fx.app,
             &bearer(&rita),
@@ -529,7 +487,7 @@ async fn acl_rows_decide_what_team_members_can_do() {
 
     // writer：新增与提案都落 pending，目标行不被改动，确认提醒仍拒
     let wanda = bearer(&wanda);
-    let added = payload(
+    let added = tool_payload(
         &tool(
             &fx.app,
             &wanda,
@@ -542,7 +500,7 @@ async fn acl_rows_decide_what_team_members_can_do() {
     );
     assert_eq!(added["scope"], serde_json::json!("team:eng"));
     assert_eq!(added["status"], serde_json::json!("pending"));
-    let proposal = payload(
+    let proposal = tool_payload(
         &tool(
             &fx.app,
             &wanda,
@@ -561,23 +519,39 @@ async fn acl_rows_decide_what_team_members_can_do() {
         format!("{KW} 团队库样本"),
         "目标行正文不被提案改动"
     );
+    // 尾星是查询面语法：过了写权门之后存储值仍不接受
     assert!(
         refused(
             &tool(
                 &fx.app,
                 &wanda,
-                "reminder_ack",
-                serde_json::json!({ "id": eng })
+                "memory_add",
+                serde_json::json!({
+                    "type": "semantic", "scope": "team:eng*", "body": "带尾星的写入样本正文"
+                }),
             )
             .await
         )
-        .contains("admin"),
-        "writer 确认提醒须拒"
+        .contains("不能以通配值存储"),
+        "尾星存储须拒"
+    );
+    let msg = refused(
+        &tool(
+            &fx.app,
+            &wanda,
+            "reminder_ack",
+            serde_json::json!({ "id": eng }),
+        )
+        .await,
+    );
+    assert!(
+        msg.contains("身份无权") && msg.contains("admin"),
+        "writer 确认提醒须拒：{msg}"
     );
 
     // admin：确认提醒成功
     let fired = seed_due_fired(&fx.lt, "team:eng").await;
-    let acked = payload(
+    let acked = tool_payload(
         &tool(
             &fx.app,
             &bearer(&omar),
@@ -615,10 +589,10 @@ async fn private_team_is_closed_to_non_members() {
         .await,
     );
     assert!(msg.contains("身份无权") && msg.contains("reader"), "{msg}");
+    let msg = refused(&tool(&fx.app, &xu, "memory_get", serde_json::json!({ "id": sec })).await);
     assert!(
-        refused(&tool(&fx.app, &xu, "memory_get", serde_json::json!({ "id": sec })).await)
-            .contains("reader"),
-        "非成员读 private 团队的行须拒"
+        msg.contains("身份无权") && msg.contains("reader"),
+        "非成员读 private 团队的行须拒：{msg}"
     );
 
     let beck = bearer(&create_user_via_api(&fx.app, BOOTSTRAP, "beck", false).await);
@@ -638,7 +612,10 @@ async fn private_team_is_closed_to_non_members() {
         )
         .await,
     );
-    assert!(msg.contains("writer"), "{msg}");
+    assert!(
+        msg.contains("身份无权") && msg.contains("writer"),
+        "成员写不进 private 团队：{msg}"
+    );
 }
 
 /// 技能供给面跟随可见性：内部档位的团队库人人可见，他人个人库与
@@ -757,11 +734,11 @@ async fn privileged_calls(app: &axum::Router, auth: Option<&str>, sec: &str, rit
     )
     .await;
     assert_eq!(
-        hit_ids(&payload(&search)),
+        hit_ids(&tool_payload(&search)),
         vec![sec.to_string()],
         "private 团队照常可读"
     );
-    let got = payload(
+    let got = tool_payload(
         &tool_as(
             app,
             auth,
@@ -775,7 +752,7 @@ async fn privileged_calls(app: &axum::Router, auth: Option<&str>, sec: &str, rit
         serde_json::json!("personal:rita"),
         "他人个人库照常可读"
     );
-    let added = payload(
+    let added = tool_payload(
         &tool_as(
             app,
             auth,
@@ -835,7 +812,7 @@ async fn shared_personal_library_hides_transcripts() {
         .unwrap();
 
     async fn entry(fx: &Fixture, auth: &str, id: &str) -> serde_json::Value {
-        let got = payload(
+        let got = tool_payload(
             &tool(
                 &fx.app,
                 auth,

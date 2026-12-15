@@ -17,7 +17,9 @@
 
 mod common;
 
-use common::{DataDir, create_user};
+use common::{
+    DataDir, create_user, rpc_message, rpc_message_body, stateless_rpc, text_body, tool_payload,
+};
 
 use std::sync::Arc;
 
@@ -157,14 +159,6 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
-}
-
-/// 响应体文本（SSE 面断言用）。
-async fn text_body(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
 }
 
 /// 完整授权链拿普通用户 JWT（register → approve〔cookie = 用户静态
@@ -336,104 +330,6 @@ async fn mcp_tools_call(
     last
 }
 
-/// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
-/// `result` 或 `error` 键的首个；工具层 `Err(ErrorData)` 在 rmcp 分发层
-/// 折 JSON-RPC error 对象，两形态都收）。
-fn sse_rpc_json(body: &str) -> serde_json::Value {
-    body.lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
-        .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
-}
-
-/// tools/call 成功结果 → 工具产物 JSON（`structuredContent` 在场取之，
-/// 否则 `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
-fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
-    let result = msg
-        .get("result")
-        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
-    if let Some(sc) = result.get("structuredContent") {
-        return sc.clone();
-    }
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("应有 text content");
-    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
-}
-
-/// stateless 直连请求辅助：无 initialize、无 Mcp-Session-Id，
-/// `_meta` 携 2026-07-28 代际信号（tower 据此走 stateless 路径，
-/// 整个 http::request::Parts 入 request extensions）。
-///
-/// 头面为 rmcp 3.12 对 2026-07-28 代际请求的成对闸（缺任一 → 400）：
-/// - `MCP-Protocol-Version` 与 `_meta.protocolVersion` 必须同值成对；
-/// - 声明版本 >= STANDARD_HEADERS（2026-07-28）还要求 SEP-2243
-///   `Mcp-Method` 路由头（tools/call 另要求 `Mcp-Name` = params.name）。
-async fn stateless_rpc(
-    app: &axum::Router,
-    auth: Option<&str>,
-    method: &str,
-    params: serde_json::Value,
-) -> axum::http::Response<Body> {
-    let mut params = params;
-    let meta = params
-        .get("_meta")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    params["_meta"] = {
-        let mut m = meta;
-        m["io.modelcontextprotocol/protocolVersion"] = serde_json::json!("2026-07-28");
-        m["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({ "tools": {} });
-        m
-    };
-    let body = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": method, "params": params
-    })
-    .to_string();
-    let mut headers = vec![
-        ("content-type".to_string(), "application/json".to_string()),
-        (
-            "accept".to_string(),
-            "application/json, text/event-stream".to_string(),
-        ),
-        ("mcp-protocol-version".to_string(), "2026-07-28".to_string()),
-        ("mcp-method".to_string(), method.to_string()),
-    ];
-    // SEP-2243 Mcp-Name：params.name（tools/call、prompts/get）或
-    // params.uri（resources/read 族——M95 resources/read 需带 URI 本身）
-    // 承载请求名（rmcp mcp_headers.rs NAME_FROM_NAME/NAME_FROM_URI 实证；
-    // 缺值方法如 skills/list、skills/get 不要求该头）。
-    if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
-        headers.push(("mcp-name".to_string(), name.to_string()));
-    } else if let Some(uri) = params.get("uri").and_then(|n| n.as_str()) {
-        headers.push(("mcp-name".to_string(), uri.to_string()));
-    }
-    if let Some(a) = auth {
-        headers.push(("authorization".to_string(), a.to_string()));
-    }
-    req(app, "POST", "/mcp", &headers, &body).await
-}
-
-/// 响应 → JSON-RPC 消息（stateless 简单请求在 json_response=false 缺省下
-/// 走 SSE 体；兼容直接 JSON 体——两种都收，取首个含 result/error 的）。
-///
-/// R-M94-T2-3 加固：原 `find_map(可解析).filter(含 result/error)` 形态在
-/// notification 前置的 SSE 流上会误 panic——首个 data 行是通知（无
-/// result/error）则整个 Option 为 None。改 `mcp_identity.rs::sse_rpc_json`
-/// 同款形态：`.map(解析).find(含 result/error)` 逐行跳过非响应行。
-async fn rpc_message(resp: axum::http::Response<Body>) -> serde_json::Value {
-    let text = text_body(resp).await;
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-        return v;
-    }
-    text.lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
-        .unwrap_or_else(|| panic!("响应应含 JSON-RPC 消息：{text}"))
-}
-
 /// 读 SSE 流直到谓词命中或帧数耗尽（订阅流长开，不可读到底）。
 ///
 /// 帧读逐帧加 10s 超时——谓词永不命中且服务端不发不关时测试不得悬挂
@@ -558,11 +454,11 @@ async fn stateless_identity_reads_visible_rows() {
     )
     .await;
     assert!(
-        sse_rpc_json(&seed_body).get("error").is_none(),
+        rpc_message_body(&seed_body).get("error").is_none(),
         "bob 播种应成功：{seed_body}"
     );
     // R-B15-1：wire 播种恒 pending 默认不可检索——本人批转 active
-    let seed_id = tool_payload(&sse_rpc_json(&seed_body))["id"]
+    let seed_id = tool_payload(&rpc_message_body(&seed_body))["id"]
         .as_str()
         .expect("播种响应含 id")
         .to_string();

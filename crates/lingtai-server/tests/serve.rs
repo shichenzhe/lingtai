@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{DataDir, SharedBuf, authed_test_app, create_user_via_api};
+use common::{DataDir, SharedBuf, authed_test_app, create_user_via_api, tool_payload};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -4875,21 +4875,6 @@ fn sse_rpc_json(body: &str) -> serde_json::Value {
         .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
         .find(|v| v.get("result").is_some() || v.get("error").is_some())
         .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
-}
-
-/// tools/call 成功结果 → 工具产物 JSON（structuredContent 在场取之，否则
-/// `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
-fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
-    let result = msg
-        .get("result")
-        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
-    if let Some(sc) = result.get("structuredContent") {
-        return sc.clone();
-    }
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("应有 text content");
-    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
 }
 
 /// 经真起服面播种一条 active episodic（/mcp memory_add 显式 scope → REST

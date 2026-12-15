@@ -23,7 +23,7 @@
 
 mod common;
 
-use common::{DataDir, create_user};
+use common::{DataDir, create_user, rpc_message_body, text_body, tool_payload};
 
 use std::sync::Arc;
 
@@ -156,14 +156,6 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
-}
-
-/// 响应体文本（SSE 面断言用）。
-async fn text_body(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
 }
 
 /// 完整授权链拿普通用户 JWT（register → approve〔cookie = 用户静态
@@ -335,32 +327,6 @@ async fn mcp_tools_call(
     last
 }
 
-/// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
-/// `result` 或 `error` 键的首个；工具层 `Err(ErrorData)` 在 rmcp 分发层
-/// 折 JSON-RPC error 对象，两形态都收）。
-fn sse_rpc_json(body: &str) -> serde_json::Value {
-    body.lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
-        .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
-}
-
-/// tools/call 成功结果 → 工具产物 JSON（`structuredContent` 在场取之，
-/// 否则 `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
-fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
-    let result = msg
-        .get("result")
-        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
-    if let Some(sc) = result.get("structuredContent") {
-        return sc.clone();
-    }
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("应有 text content");
-    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
-}
-
 /// 超管经 MCP memory_add 播种一行（scope 显式——自由臂放行原值）。
 async fn seed_via_mcp(app: &axum::Router, scope: &str) {
     let body = mcp_tools_call(
@@ -373,7 +339,7 @@ async fn seed_via_mcp(app: &axum::Router, scope: &str) {
         }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
     let scope_got = tool_payload(&msg)["scope"].clone();
     assert_eq!(scope_got, serde_json::json!(scope), "播种落点如实");
@@ -412,7 +378,7 @@ async fn search_hits(
         args["scope"] = serde_json::json!(s);
     }
     let body = mcp_tools_call(app, auth, "memory_search", args).await;
-    tool_payload(&sse_rpc_json(&body))["hits"]
+    tool_payload(&rpc_message_body(&body))["hits"]
         .as_array()
         .cloned()
         .expect("memory_search 应有 hits")
@@ -469,7 +435,7 @@ async fn old_channel_normal_token_gated_by_role() {
         serde_json::json!({ "query": SEED_KW, "scope": "personal:carol" }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert_eq!(
         msg["error"]["code"],
         serde_json::json!(-32602),
@@ -526,7 +492,7 @@ async fn no_auth_router_free() {
         }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(
         msg.get("error").is_none(),
         "无鉴权 memory_add 应自由：{msg}"
@@ -603,7 +569,7 @@ async fn no_identity_memory_edit_falls_back_to_configured_owner() {
         serde_json::json!({ "id": alice_row.id, "body": "配置域内修正正文。" }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(
         msg.get("error").is_none(),
         "配置域内目标行应放行（属主回落配置 owner=alice）：{msg}"
@@ -624,7 +590,7 @@ async fn no_identity_memory_edit_falls_back_to_configured_owner() {
         serde_json::json!({ "id": bob_row.id, "body": "配置域外修正正文。" }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert_eq!(
         msg["error"]["code"],
         serde_json::json!(-32602),
@@ -664,7 +630,7 @@ async fn normal_user_memory_edit_own_row_proposes() {
         }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
     let target_id = tool_payload(&msg)["id"]
         .as_str()
@@ -699,7 +665,7 @@ async fn normal_user_memory_edit_own_row_proposes() {
         serde_json::json!({ "id": target_id, "body": "M78 身份感知提案正文。" }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(
         msg.get("error").is_none(),
         "非超管本人库 memory_edit 应可用：{msg}"
@@ -727,7 +693,7 @@ async fn handoff_tools_wire_identity_and_trust_mode_me() {
         name: &str,
         arguments: serde_json::Value,
     ) -> serde_json::Value {
-        sse_rpc_json(&mcp_tools_call(app, auth, name, arguments).await)
+        rpc_message_body(&mcp_tools_call(app, auth, name, arguments).await)
     }
 
     fn error_message(msg: &serde_json::Value) -> &str {
