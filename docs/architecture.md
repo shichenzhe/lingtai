@@ -12,7 +12,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 - A first-time reader building a mental model: read §1–§3 in order, then jump to the question you care about — §4 identity and access, §5 write paths, §6 retrieval, §7 dream distillation, §8 governance.
 - A contributor changing behavior: treat §2 (overall shape), §3 (data model), and §5 (write surfaces) as the load-bearing map, and check §10 before assuming something is missing rather than deliberately bounded.
-- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (79 REST route entries / 10 MCP tools / 16 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
+- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (78 REST route entries / 10 MCP tools / 15 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
 
 ---
 
@@ -33,10 +33,10 @@ The architecture rests on four principles (established at kickoff, derived from 
 |---|---|
 | Crates | 12 (`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`) + 1 integration directory |
 | Core tables | 19 (migrations v1..v28, PG chain v1..v29 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
-| REST | 79 route entries (99 method handlers) |
+| REST | 78 route entries (98 method handlers) |
 | Web UI | the `/app` static workbench (21 pages; JS modules over REST, no build chain) |
 | MCP | 10 tools (wire frozen) + optional native skills face (off by default) |
-| CLI | 16 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
+| CLI | 15 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
 | Dream pipeline | six passes (6 pass functions; encode carries two write-time checks — the write-time check and the cross_check hook — neither is a pass slot) |
 | Graph | `entities` / `entity_relations` tables, adjacency walk, `graph_hits` pipeline (the memory-edge graph is retired) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
@@ -294,9 +294,7 @@ lingtai/
 │   │                    #   /api/system/settings/llm + /test; the kv document
 │   │                    #   settings:llm sealed with AES-256-GCM under
 │   │                    #   [security] secrets_key; hot reload; event settings.updated)
-│   │                    #   + the /metrics route + governance
-│   │                    #   + session_summary (the L0 face — the route /api/l0
-│   │                    #   and the config keys keep their l0 names);
+│   │                    #   + the /metrics route + governance;
 │   │                    #   src/api/ split per
 │   │                    #   domain (mod.rs = router + cross-domain helpers; the
 │   │                    #   seventeen domain files
@@ -316,7 +314,7 @@ lingtai/
 │   │                    #   worker holding the scheduler (guard demotion: one scheduler
 │   │                    #   holder per database; api holds no lock and coexists with a
 │   │                    #   lock-holding worker)
-│   └── lingtai-cli      # the lingtai binary (16 top-level subcommands + 3 config
+│   └── lingtai-cli      # the lingtai binary (15 top-level subcommands + 3 config
 │                        #   subcommands)
 ├── integrations/claude-code/   # hooks: session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
@@ -353,8 +351,9 @@ lingtai/
 > (YAGNI).
 > - The serve crate's three startup log lines carry the **lingtai-server** name (changed
 > with the crate's rename — announced breakage; REST paths, MCP wire, config keys, and
-> persisted keys are byte-identical), and the L0 module is `session_summary.rs` while the
-> route `/api/l0`, the `[gen] l0*` keys, and the `l0:o=` cache prefix keep their names.
+> persisted keys are byte-identical). The L0 summary face that used to live here
+> (`session_summary.rs`, `GET /api/l0`, the `[gen] l0*` keys) was retired on 2026-12-16
+> (Occam batch H).
 
 ### 2.3 Runtime Modes and Ports
 
@@ -412,7 +411,7 @@ Inventory first, DDL after. Vector storage and the PG full-text index are delibe
 | 4 | `events` | The append-only audit stream |
 | 5 | `scope_acl` | Explicit per-scope ACL rows (reader/writer/admin) |
 | 6 | `dream_state` | KV store for dream watermarks and dedup memos |
-| 7 | `gen_cache` | Server-side generated-artifact cache (currently L0 only) |
+| 7 | `gen_cache` | Server-side generated-artifact cache (legacy — no longer read or written since the L0 face was retired on 2026-12-16; the table is kept, not dropped) |
 | 8 | `users` | User accounts (super-admin flag, soft-disable) |
 | 9 | `user_tokens` | Multi-token credentials (hash-only, per-token label and optional TTL) |
 | 10 | `memory_edges` | memory↔memory undirected edges (legacy — no longer written since the memory-edge graph was retired on 2026-12-14; the table is kept, not dropped) |
@@ -510,8 +509,9 @@ dream_state (                     -- v3: KV watermark/memo table (sqlite TEXT kv
   --   settings:llm the Web-UI model-access overrides document (§9.3);
   --   the legacy encode_watermark is read-only migration residue.
 );
-gen_cache (                       -- v7: server-side generated-artifact cache (currently L0 only)
-  cache_key TEXT PRIMARY KEY,     -- server-constant-derived (key shape in §9), no user input face
+gen_cache (                       -- v7: server-side generated-artifact cache (retired 2026-12-16
+                                  -- with the L0 face; table kept, nothing reads or writes it)
+  cache_key TEXT PRIMARY KEY,     -- server-constant-derived (the L0 key shape), no user input face
   payload TEXT NOT NULL,          -- redacted, line-clamped summary JSON
   fingerprint TEXT NOT NULL,      -- FNV-1a 64: hash of the selected N rows' (id,content) + N
   updated_at TEXT NOT NULL
@@ -708,7 +708,7 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 **Self-healing doctrine** — at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild (data is not recovered). The transaction shape is backend-dependent: on PG every multi-statement replay (a table together with its indexes) is one transaction; on SQLite only v11/v13/v14 are wrapped in an explicit BEGIN/COMMIT at the probe (v5/v10/v16 hold a transaction inside their step function, and the single-statement rebuilds need none):
 
 - v4/v5 vector tables (`memory_vectors` + HNSW on PG, `mem_vec` on SQLite): a probe-missing table is rebuilt **empty** — vectors are a rebuildable cache, `lingtai embed` refills them.
-- v6 scope_acl / v7 gen_cache / v12 project_team: a probe-missing table is rebuilt empty by one idempotent statement — ACL rows and project→team mappings are not recovered (re-grant / re-map); gen_cache recomputes on the next request.
+- v6 scope_acl / v12 project_team: a probe-missing table is rebuilt empty by one idempotent statement — ACL rows and project→team mappings are not recovered (re-grant / re-map). The v7 gen_cache self-heal block was removed with the L0 face (2026-12-16): the table is retired, nothing reads or writes it.
 - v8 users: only an **empty table** is rebuilt — account rows are not recovered; the super-admin recreates accounts via `POST /api/users` / UI `/app/users`.
 - v11 memory_edges (+ `idx_edges_dst`): table and index replay together; a **dropped** edge table is recreated empty — stock rows are not recovered, and nothing writes new ones (the link pass is retired).
 - v13 handoffs (+ its dual indexes): table and indexes replay together; handoff notes are not recovered — lost active notes void the release, and recipients request a new note.
@@ -1003,7 +1003,7 @@ require_approval = ["team:*"]   # scope prefix list; default empty = status-quo 
 
 ## 6. Retrieval (How It Is Read)
 
-Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 (the L0 rolling summary) and §6.5 (the generate artifacts) are the read faces Agent clients actually consume; §6.6 covers the transcript retrieval channel — the raw-session layer's own hybrid search, off by default.
+Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 records the retired L0 rolling-summary layer; §6.5 (the generate artifacts) is the read face Agent clients actually consume; §6.6 covers the transcript retrieval channel — the raw-session layer's own hybrid search, off by default.
 
 ![Hybrid retrieval pipeline](images/retrieval-pipeline.svg)
 
@@ -1104,34 +1104,26 @@ Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark 
 - MCP `memory_search` takes the same `since` / `until` (additive since M99, same semantics as REST; an illegal value answers the `invalid_params` tool error).
 - The LLM rewrite's `TIME:` line resolves against the **server's local-time now** — there is no user-timezone concept; on MCP the rewritten window applies silently (no `rewritten_query` / `rewritten_time` pass-through, §6.1).
 
-### 6.4 The L0 Session Summary Layer
+### 6.4 The L0 Session Summary Layer (retired)
 
-The **rolling summary of recent sessions** that has not been reviewed — the bottommost context layer of generate output (clearly distinguished from the review layer):
-
-- `GET /api/l0` (an authenticated global gate, reader+; `[gen] l0=false` → 404): returns `{summary, sessions, generated_at, cached}`.
-- Input: **owner-based scoping** — the window filters by the requester's identity (owner = the token's username; no-auth mode is always `"default"`; unrelated to the `[dream] default_user` config — L0 is a ledger view, not a memory-store view), taking the requester's own most recent `l0_sessions=8` sessions — deduped by (owner, machine, session_id), at descending; other people's rows neither enter the window nor occupy slots; zero own rows returns the empty-summary shape.
-- Pipeline: input redact → a Chinese system prompt (constant) → the LLM ≤ `l0_lines=15` lines → the output redacted again + the line count clamped. Budgets: the input is truncated at 24,000 chars (character boundary) before the call; the output budget is `max_tokens = lines × 128` clamped to [1024, 4096] (15 lines → 1920).
-- Cache (the gen_cache table): fingerprint = the FNV-1a hash of the selected N rows' (id,content) + N (re-capturing the same session changes the fingerprint and triggers a recompute; at does not participate — immune to clock perturbation); on a hit it replays directly without touching the LLM.
-- On LLM failure the endpoint **reports 503 honestly** (three paths: chat unconfigured / upstream error / empty output); the generate side drops the segment and does not block.
-- cache_key is server-side constant-derived (`l0:o=<owner>:s=8:l=15`); query-parameter injection is fully ignored; POST is 405.
+The L0 rolling-summary layer — `session_summary.rs`, the `GET /api/l0` route, the `[gen] l0*` config keys, and the gen_cache read/write — was retired on 2026-12-16 (Occam batch H): it was generate's internal acceleration segment with no independent consumer (the front end never called it). The `gen_cache` table stays in the schema, unwritten. Record in `docs/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`.
 
 ### 6.5 Generated Artifacts (`lingtai generate`)
 
-CLI generate pulls and generates over REST — one sedimentation, multi-client distribution: agents-md for generic Agent clients, claude-md for Claude Code's natively-loaded project instructions, cursor-rules for Cursor, finetune-data for embedding-model training. Output defaults: agents-md `./AGENTS.md`; claude-md `./CLAUDE.md`; cursor-rules `./.cursor/rules/`; finetune-data `./finetune-data.jsonl`.
+CLI generate pulls and generates over REST — one sedimentation, multi-client distribution: agents-md for generic Agent clients, claude-md for Claude Code's natively-loaded project instructions. Output defaults: agents-md `./AGENTS.md`; claude-md `./CLAUDE.md`.
 
-- **agents-md**: meta info + a `## Recent Session Summary (L0 · unreviewed)` section (when L0 is available) + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections**:
+- **agents-md**: meta info + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections**:
   - `--project <slug>` pulls `scope=project:<slug>` semantic/procedural and appends a project-shared section (defaulting to the basename of $PWD; the session ledger's `project` column takes the basename of the session's first message `cwd` — the same value when the session starts in the project root);
   - **a `## Active handoff notes addressed to me` section**: pulls `GET /api/handoffs?direction=in&status=pending,accepted` (the inbox) and filters by the **injection routing keys** — a note is injected only when `to_machine` is NULL or == `--machine` and `to_agent` is NULL or == `--agent` (NULL = unrestricted; `--machine`/`--agent` default to None = unrestricted routing, **no implicit hostname probing** — hostname drift would break routing reproducibility);
   - each note lists the from-workstation annotation / the note's id / its status (pending or accepted) / a four-field note summary / the docs roster / the count of drill-down-able sessions.
-- **claude-md** (back-injection): byte-identical rendering to agents-md (same sections, same best-effort L0/project/handoff pulls — locked by a byte-equality test on the section content), but the file-level write is **marker-section merge** semantics:
+- **claude-md** (back-injection): byte-identical rendering to agents-md (same sections, same best-effort project/handoff pulls — locked by a byte-equality test on the section content), but the file-level write is **marker-section merge** semantics:
   - generate converges exactly one `<!-- lingtai:memories -->…<!-- /lingtai:memories -->` section and never touches anything outside it — CLAUDE.md's ecological slot is a human-and-agent co-written file, so user-authored content is preserved verbatim;
   - the same convergence algorithm as install's memory-spec section in `~/.claude/CLAUDE.md`, deliberately different marker names so install and generate never strip each other's section;
   - agents-md keeps whole-file overwrite (its slot is a pure generated artifact, the round-trip design).
-- **cursor-rules**: one `.cursor/rules/` file per active memory (no L0/project-share/handoff sections; those requests are not even sent).
 - **skill-md**: retired on 2026-12-14 (Occam batch D) — the file channel's content fully overlapped the procedure sections above; procedural memories reach agents through the session-start hook's skill catalog + `memory_get` (§6.7). Record in `docs/specs/2026-12-14-occam-d-skill-channels.md`.
-- **finetune-data** (the embedding-selection data pipeline): `lingtai generate --target finetune-data` exports a FlagEmbedding-format training JSONL from active memories (LLM-generated queries via `LINGTAI_FINETUNE_CHAT_TOML` — defaults `--per-memory 2` queries per memory — + retrieval-mined hard negatives, default `--negatives 7`); the training itself is external — recipe in [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md).
+- **cursor-rules / finetune-data**: retired on 2026-12-16 (Occam batch H) — cursor-rules' output duplicated the user's hand-written `.cursor/rules/` tree, and finetune-data was a data-engineering export, not a memory face (the recipe was removed with it; the reverse read side of `.cursor/rules/*.mdc` lives on in `memory import`). Record in `docs/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`.
 - **Zero-drift hard assertions**: with no active notes, the agents-md output is byte-for-byte unchanged; with generate parameters defaulted, the existing behavior is byte-for-byte unchanged (frozen compatibility threshold).
-- Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live; gen_cache is L0-only.
+- Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live.
 
 ### 6.6 The transcript retrieval channel
 
@@ -1160,7 +1152,7 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: six pass
 
 ### 7.1 Scheduling and Round Identity
 
-- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → upgrade → merge → profile → entity → promote (6 pass functions; encode carries the write-time check and the cross_check hook). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven — the order has exactly one consumption point).
+- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → upgrade → merge → profile → entity → promote (6 pass functions; encode carries the write-time check and the cross_check hook; promote is gated off by default since 2026-12-16 — the loop itself keeps running). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven — the order has exactly one consumption point).
 - Without `[llm.chat]`, LLM-level stages auto-skip every tick (one startup warn, not a flood) while the scheduler loop keeps running. The loop staying alive is what lets models configured later from the settings page take effect without a restart.
 - **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — promote's judgment input goes through this switch (redacted, **not truncated** — the judge sees the redacted full text; the 120/480 truncation applies only to the entity inputs). Replaced markers are **self-explaining** (`[REDACTED:<class>（此处原为敏感信息，已由系统脱敏移除）]`, single `redacted_marker` template) and encode pairs them with a redact addendum on the system face plus a conditional user-message note — the three-piece set that stops the encode model from abandoning redacted segments wholesale (experiment matrix and readings in testing.md §1.6).
 - **Run identity (`run_id`)**: the scheduler mints a lowercase ULID at each round's head and sets it as the facade's run context —
@@ -1221,7 +1213,8 @@ Tunable parameters and defaults of the six passes (kill switches in §7.7):
 | `[dream] merge_scan` | `1000` | merge's per-round window of the latest active memories (0 = the merge stage off) |
 | `[dream] default_user` | `"default"` | the owner the ownerless world is named after (owner `default` maps to `personal:<default_user>`) |
 | `[dream] encode_prompt` | unset | operator override of the encode system prompt (unset = the built-in production constant, byte-identical) |
-| `[dream] profile` / `[dream] promote` | `true` | stage switches (`false` skips the stage) |
+| `[dream] profile` | `true` | stage switch (`false` skips the stage) |
+| `[dream] promote` | `false` | stage switch — **off by default since 2026-12-16** (Occam batch H): the pass's payoff assumes project/team mapping + ACL + a chat model in place, which default deployments lack; teams that want it set `true` explicitly (the loop keeps running with the stage short-circuited) |
 | `[dream] invalidate_on_rewrite` | `true` | on a transcript Rewrite, soft-invalidate the old-source memories to conflict (§5.1) |
 | `[dream] promote_scan` | `500` | promotion scan window |
 | `[dream] promote_confidence_floor` | `0.7` | L1 promotion confidence floor |
@@ -1296,7 +1289,7 @@ Tunable parameters and defaults of the six passes (kill switches in §7.7):
 - `[dream.entity_graph] enabled` defaults **false** (a cost gate — one LLM call per memory; the default is revisited once readings land); self-skips inside the pass without chat; event `dream.entity` (payload carries the additive `aliases_linked`/`disambiguated` counters; the mis-merge observability boundary is recorded in §10).
 - Idempotency: `ent:o:<owner>` watermark (the first sweep backfills the stock at full — the watermark starts from zero); re-extracting the same memory does not duplicate entities (UNIQUE(scope,name) idempotent merge); the disambiguation veto memo `ea:<owner>:<hash16>` (an unchanged (pending-names × canonical-set) content hash is not resubmitted to the LLM; cost converges: disambiguation runs only on exact-miss names, so a rich alias library reaches a steady state of zero judgment LLM calls).
 
-**promote** (sixth position, same-round finale after entity).
+**promote** (sixth position, same-round finale after entity) — **off by default since 2026-12-16** (Occam batch H): `[dream] promote = false` short-circuits the stage (the round still runs; `promote = true` re-enables it explicitly).
 
 - **L1 personal→project promotion + L2 project→team generalization (immediately following in the same round)**: a near window (`promote_scan=500`, no watermark) of active three-segment personal semantic/procedural entries.
 - Each through "eligibility gate → triple dedup defense → LLM judgment":
@@ -1426,7 +1419,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
   - **shared assets survive** (project/team scopes stay even when user-authored — promoted content is a team asset);
   - the events audit stream is **never deleted by the purge, only anonymized** — `actor` and the whitelisted `user.*` payload usernames (the `username` of wrong-password `user.login_failed` rows included; rows of that kind without the key are skipped) rewrite to `human:purged:<sha256(username)[..8]>` (same person = same stamp, irreversible, distinguishable); on those wrong-password rows the `ip` key — the only `user.*` payload key carrying a client address — is deleted. The match is by **the username that was attempted**: purging user A touches the rows whose `username` is A, whoever sent them — an attacker's row that guessed A loses its address too, while a row that carries A's own address under a mistyped username (`aalice`) keeps it (the audit row records no account for the sender — its actor is `anonymous` — so there is nothing to match A's addresses by);
 - This anonymization UPDATE is **the sole UPDATE face on the append-only events table** (the only other controlled mutation is §7.8's tiered-retention DELETE), recorded as such in §3.1/§8.1 (GDPR Art.30 makes the processing record an obligation — deleting audit would violate it). Surviving shared-scope version-chain actors are anonymized likewise.
-- Both tiers also clear the user's **owner-keyed cache family**, not counted in the tombstone: the L0 summaries under the `gen_cache` prefix `l0:o=<u>:` and the per-owner `dream_state` keys (`enc:o:<u>` ∪ its `:t:<machine>:<session>` session sub-keys, `pf:o:<u>` / `lk:o:<u>` / `ent:o:<u>`). Global keys (the legacy `feedback_cursor` / `decay_cursor` cursors, the pre-migration leftovers) and the memory-id memo families (`ug:`/`nm:`/`mj:`/`pv:`/`gv:`) are left alone.
+- Both tiers also clear the user's **owner-keyed cache family**, not counted in the tombstone: the L0 summaries under the `gen_cache` prefix `l0:o=<u>:` (the table itself is retired — the delete statement stays for the residual rows of pre-retirement databases) and the per-owner `dream_state` keys (`enc:o:<u>` ∪ its `:t:<machine>:<session>` session sub-keys, `pf:o:<u>` / `lk:o:<u>` / `ent:o:<u>`). Global keys (the legacy `feedback_cursor` / `decay_cursor` cursors, the pre-migration leftovers) and the memory-id memo families (`ug:`/`nm:`/`mj:`/`pv:`/`gv:`) are left alone.
 - A `user.purged` **tombstone** event lands in the same transaction (actor = the operating super admin; payload = scope + eleven counts + username_purged) — the erasure's own evidence.
 - purge is idempotent (empty-set rerun = all-zero counts + one more tombstone) and **orthogonal to account deletion** (it never touches users/user_tokens rows — "reset" semantics; offboarding end state = purge + the existing `DELETE /api/users/{u}`; runbook in [docs/deployment.md](deployment.md) §6).
 - Known boundary: pointers in surviving rows may dangle after a purge — the tolerance envelope is recorded in §10.
@@ -1503,12 +1496,12 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 
 **Known boundaries** (each locked by tests or documentation; changes must clear the corresponding threshold):
 
-- **Retrieval and ranking**: over-fetch truncation semantics (§6.1 — under extreme score ties, in-window items may still be truncated); the sub-µs time sliding window (§6.3); other reranker shapes are not in the pipeline (the tei/cohere dual forms are in); the redact miss surface (§9.3); the L0 owner-based scoping and its "unreviewed" positioning (§6.4).
+- **Retrieval and ranking**: over-fetch truncation semantics (§6.1 — under extreme score ties, in-window items may still be truncated); the sub-µs time sliding window (§6.3); other reranker shapes are not in the pipeline (the tei/cohere dual forms are in); the redact miss surface (§9.3).
 - **the write-time check's judge endpoint** (§7.4): the breaker bounds failed calls only — a slow-but-healthy judge stretches an encode round by up to `candidates × 60 s` (no dedicated timeout or per-round budget yet); recall is limited (of five calibration-judged bad memories the first pass caught one); a held row's verdict is on its `memories.added` event, not yet on the review page; a held prospective row keeps its `trigger_at` and fires only after approval. The trace keys carry text (a corrected row's replaced draft and the verdict's reason): `/api/events` projects them out (id keys only), `/api/audit` and webhook deliveries see the full payload, and like `memory.due`'s body they are not cleaned up by per-user erasure.
 - **transcripts tenant isolation**:
   - **default_user name collision** — when configured to a named owner's same-name value, both land in `personal:alice`; profile reverse-derivation always takes default; the profile's single key is later-write-overwrites (the version chain keeps the trail, rollback-able);
   - **the shared `default` capture tenant** — the MCP capture face is retired: capture reaches serve over REST `POST /api/capture` (the serve-side ingest scheduler enters the same facade method in-process), and the owner is resolved from the presented credential: unauthenticated and single-token deployments keep landing every capture in `default` (only a privileged request — super-admin or the no-auth trust state — may declare another `owner`), so their rewrite linkage hits across ledgers at full breadth (the collision surface = the no-auth / single-token face).
-- **docs ingestion orphan cleanup** (serve scheduler only; semantics in [docs/integrations.md](integrations.md) §6.4): the diff domain is restricted to roots successfully scanned this round — a root removed from config, a scan failure, or the root directory itself being absent (mount flap / network drive / wholesale deletion are indistinguishable) are all missing observations, not vanished files (no cleanup; prevents "disabling docs scanning wipes all transcripts" and a wholesale tombstone that would renew every row id and dangle existing `lt:t:` pointers); pre-upgrade watermarks without the session list are skipped until that file is re-ingested once (abs → session_id is not reversible); the retention block's two exemptions do not apply — the trigger is source-of-truth disappearance, not retention expiry (derived memories stay; `lt:t:` pointer consumers get the purged placeholder). Tombstoned segments leave the index in the same step (vector row + index document, through the facade's `tombstone_transcript_sessions`) — a tombstone without the index linkage left deleted documents occupying both roads of the transcript channel.
+- **docs ingestion orphan cleanup** (serve scheduler only; semantics in [docs/integrations.md](integrations.md) §5.4): the diff domain is restricted to roots successfully scanned this round — a root removed from config, a scan failure, or the root directory itself being absent (mount flap / network drive / wholesale deletion are indistinguishable) are all missing observations, not vanished files (no cleanup; prevents "disabling docs scanning wipes all transcripts" and a wholesale tombstone that would renew every row id and dangle existing `lt:t:` pointers); pre-upgrade watermarks without the session list are skipped until that file is re-ingested once (abs → session_id is not reversible); the retention block's two exemptions do not apply — the trigger is source-of-truth disappearance, not retention expiry (derived memories stay; `lt:t:` pointer consumers get the purged placeholder). Tombstoned segments leave the index in the same step (vector row + index document, through the facade's `tombstone_transcript_sessions`) — a tombstone without the index linkage left deleted documents occupying both roads of the transcript channel.
 - **pg_search mode**:
   - TopK two-column (score,id) push-down is unsupported at 0.27.0 (tiebreak on the Rust side); pdb.jieba treats spaces as tokens (the query side must use pre-tokenized arrays — internalized);
   - paradedb allows a single bm25 index per table (adding columns requires DROP+CREATE); the extversion ≥ 0.25 generational gate;
@@ -1569,8 +1562,8 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 **Long-term candidates**:
 
 - **Stronger embedding-model selection** — the deep-tail gap: gold sits outside each road's top-100, and even the wide fusion window (hybrid_recall=240) only reaches R@200 0.9103 — the r@20 ≈ 0.717 plateau is a fusion-window construction limit, not an embedding limit; the embedding-limited share is the tail beyond R@200. The public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see [docs/testing.md](testing.md) §1.1 and the §2.1 window curve.
-- **Multimodal memory** — all three steps landed: step one claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §6.5); step two the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §6.5; step three the **session-JSONL face**: inline base64 image bytes ride the `RawSegment.images` sideband to the backfill stage, raw bytes always land under `<data_dir>/imgraw/` (even without a describer — description can be backfilled later), and the shared describer + cache appends the description onto the existing placeholder line (the frozen placeholder format is untouched).
-- **Domain fine-tuning** of the embedding model on LingTai's own corpus (the finetune-data pipeline feeds it; recipe in recipes/finetune-bge-m3.md).
+- **Multimodal memory** — all three steps landed: step one claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §5.5); step two the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §5.5; step three the **session-JSONL face**: inline base64 image bytes ride the `RawSegment.images` sideband to the backfill stage, raw bytes always land under `<data_dir>/imgraw/` (even without a describer — description can be backfilled later), and the shared describer + cache appends the description onto the existing placeholder line (the frozen placeholder format is untouched).
+- **Domain fine-tuning** of the embedding model on LingTai's own corpus — moot: the finetune-data pipeline that fed it was retired on 2026-12-16 (Occam batch H; the recipe was removed with it — git history keeps it).
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).
 - Typed `kind` memory edges — moot: the memory-edge graph was retired on 2026-12-14 (`memory_edges` is kept unwritten; dropping the table is a recorded debt). (A former candidate here has landed and moved into the body: the entity REST management face for alias add/remove and mis-merge correction, in the entity-graph boundary above.)
 - **Graph-database backing for the entity graph** — deferred until `entity_neighborhood` P95 becomes a bottleneck on real data (the entity graph stays on the relational tables, §2.4).

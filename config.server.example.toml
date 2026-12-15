@@ -123,8 +123,9 @@ audit_on_write = true      # encode 写入时检查：入库前逐条纵向校�
                             # 横向对账（每条新记忆 +1 次检索、门过后 +1 次
                             # LLM 调用）；false = 两道检查一并短路
 promote = false             # 晋升级总开关（L1 personal→project + L2
-                            # project→team 泛化；缺省开的零动作由 ACL
-                            # 资格门保证——无 project ACL 行全程零动作）
+                            # project→team 泛化）；缺省关（奥卡姆批 H）——
+                            # 收益兑现前提（project/team 映射 + ACL + chat
+                            # 模型）配齐的团队显式设 true 开回
 promote_scan = 500          # 晋升级每轮候选上限（无水位近窗；0 = 关闭）
 promote_confidence_floor = 0.7  # L1 低置信人审阈值（钳 [0,1]；NaN 启动
                             # 报错）

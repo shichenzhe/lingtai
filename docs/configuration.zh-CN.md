@@ -36,7 +36,7 @@
 | `[llm.chat]` / `[llm.chat_small]` / `[llm.embedding]` / `[llm.reranker]` / `[llm.vision]` | LLM 能力 | 各段缺席 = 该能力关 |
 | `[dream]` / `[dream.entity_graph]` | 离线固化各 pass | pass 缺省开；实体图谱**关** |
 | `[governance]` | 写入审批门禁 | 空列表 = 直通 |
-| `[gen]` | L0 摘要端点 | 开 |
+| `[gen]` | 2026-12-16 已删（奥卡姆批 H）——存量配置带该段启动即失败并报段名 | — |
 | `[ingest]` / `[ingest.roots]` | 增量会话/文档采集 | agents 空 = 不起调度 |
 | `[webhook]` | 事件外发节奏与护栏 | 调度器恒起、走缺省 |
 | `[transcripts]` | 原始会话保留 | **缺省启用，30 天** |
@@ -45,9 +45,9 @@
 | `[events_retention]` | events 底账分级保留 | **缺省启用，86400 秒** |
 | `[search]` / `[search.type_weights]` | 检索排序参数 | 校准缺省，无须 LLM |
 | `[mcp]` | 原生 MCP skills 通道（SEP-2640） | **关**（`skills_supply = false`）；`skills_supply = true` 才是显式开启 |
-| `[client]`（+ 客户端文件内 `[llm.vision]`） | CLI 寻址、本地网关、离线缓存 | 内置默认 |
+| `[client]`（+ 客户端文件内 `[llm.vision]`） | CLI 寻址、本地网关 | 内置默认 |
 
-> 可直接抄用的推荐搭配在 `docs/recipes/`：**llm-tiered-config.md**（分级姿态——主模型管生成、小模型管判别/抽取、VLM 管 docs 图片）与 **finetune-bge-m3.md**（嵌入微调数据配方，GAP-9 延续）。
+> 可直接抄用的推荐搭配在 `docs/recipes/`：**llm-tiered-config.md**（分级姿态——主模型管生成、小模型管判别/抽取、VLM 管 docs 图片）。原 **finetune-bge-m3.md**（嵌入微调数据配方，GAP-9 延续）已于 2026-12-16 随 `finetune-data` 生成 target 一并移除（奥卡姆批 H）。
 
 ## 1. 服务器核心（[server]）
 
@@ -236,7 +236,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.profile` | true | 画像级开关（逐 owner 的 user/feedback 聚合） |
 | `dream.invalidate_on_rewrite` | true | 会话回退软失效联动——Rewrite 重捕获时旧 source 记忆批量置 conflict（软失效不删除，可人工回滚）；false = 三态判定仍返回但不联动 |
 | `dream.encode_prompt` | — | encode 级 system prompt 覆盖。**缺省/空白 = 现行生产 prompt 常量逐字零漂移**；配置值 trim 后在 encode_pass 选择点生效（输出 JSON 数组契约与 parse 层不动）。动机是消融跑数 D/H 臂的域适配 prompt（生产 prompt 为编码 Agent 会话口径，对日常生活语料结构性输出 `[]`）——方法学对照件非生产建议：域适配值只进跑数 `LINGTAI_EVAL_EXTRA_TOML` 与报告；config.example.toml 仅注释示例 |
-| `dream.promote` | true | 晋升级总开关（false = 整体短路；缺省零漂移由 ACL 资格门保证——无 project ACL 行的部署，晋升级全程零动作） |
+| `dream.promote` | **false** | 晋升级总开关——**2026-12-16 起缺省关**（奥卡姆批 H）：该级的收益兑现前提（project/team 映射 + ACL + chat 模型在场）在缺省部署普遍不成立；显式 `true` 开回（false = 整体短路、循环照跑） |
 | `dream.promote_scan` | 500 | 每轮候选上限（近窗无水位）；0 = 该级关 |
 | `dream.promote_confidence_floor` | 0.7 | L1 晋升低置信人审阈（越界值消费时钳 [0,1]；NaN 启动报错） |
 | `dream.generalize_confidence_floor` | 0.8 | L2 泛化人审阈（比 L1 严——team 广播面更宽，误泛化代价更高）。仅当 `generalize_require_approval = false` 时才决定 L2 落点：confidence ≥ 阈值 → active，低于 → pending |
@@ -257,13 +257,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数，钳 ≥1）；低于此值原文直通，不调 LLM |
 | `governance.extract_max_items` | `8` | 单次抽取条目上限；LLM 产出超限截断前 N 条（钳制 [1,32]，话痨防御——不报错） |
 
-## 8. 生成物（[gen]）
+## 8. 生成物（[gen]）——已删除
 
-| 节.键 | 缺省 | 说明 |
-|---|---|---|
-| `gen.l0` | true | L0 端点开关（false → `GET /api/l0` 404——配置性关停 = 能力不存在；CLI 侧降级省段） |
-| `gen.l0_sessions` | 8 | 输入窗口：最近 N 会话（钳 ≥1；不足 N 返回现有全部） |
-| `gen.l0_lines` | 15 | 产出行数上限 |
+`[gen]` 段（`gen.l0` / `gen.l0_sessions` / `gen.l0_lines`——L0 会话摘要端点的三开关）已于 2026-12-16（奥卡姆批 H）随 `GET /api/l0` 一并删除。存量配置带该段启动即失败：TOML 解析被拒并报出段名（``unknown field `gen` ``）。升级须知见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §4.3。
 
 ## 9. 增量采集（[ingest] / [ingest.roots]）
 
@@ -386,10 +382,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `client.gateway_bind` | `127.0.0.1:8421` | `lingtai local` 本地挂载的 streamable-http MCP 面的监听地址（stdio 网关的伴生面）——仅在 `--gateway` 可选形态下用到（install 缺省写直连 `/mcp` 条目） |
 | `client.auth_token` | 空 = 不发送 | serve 鉴权 token（生效优先级 `LINGTAI_TOKEN` env > 本键；空白 = 未配置） |
 | `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 memory_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 保持同值 |
-| `client.shared_cache_dir` | 空 = 缺省路径 | `lingtai pull` 的共享缓存根目录（空 = `~/.lingtai/shared-cache`） |
 | `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——`lingtai session ingest` 与会话结束 hook 的投递进程（`lingtai session flush --drain`）消费（docs 类 agent 推送前做本地 markdown 图片描述；非 docs 类 agent 与投递进程把内嵌 session 图片回填到占位行——预处理规则同 serve 面，见 §5；投递进程里每条记录的这一步有 120 秒总时限）。缓存落 `~/.lingtai/imgcache/`、原料落 `~/.lingtai/imgraw/`，键 = 原图 sha256（目录不可配、仅本人可读写、不自动清理） |
 
-客户端 vision 编辑注记：**`lingtai config set` 没有此键的通道——须手编 TOML**（set 只覆盖上表五个 `[client]` 键；`config init` 的骨架输出逐字节不变，该段仅在配置时才序列化落盘）。本段无 env 覆盖通道。
+客户端 vision 编辑注记：**`lingtai config set` 没有此键的通道——须手编 TOML**（set 只覆盖上表四个 `[client]` 键；`config init` 的骨架输出逐字节不变，该段仅在配置时才序列化落盘）。本段无 env 覆盖通道。
 
 客户端网络行为：对 lingtai 自有面（serve / `lingtai local` 网关 / REST——地址恒为本机或内网）的请求恒直连、不走系统代理（Clash 等系统代理劫持回环流量只会带来启动停顿与断链）；用户配置的外部 LLM/嵌入/重排端点（`[llm.*]`）保留系统代理（公司网络可能依赖代理出公网）。
 
@@ -457,6 +452,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 缺省翻转（2026-12-14，奥卡姆批 D）——**两种情况都不影响启动，但缺省姿态变了**：`[mcp] skills_supply` 缺省改为 `false`（§14）。依赖旧缺省的配置升级后会失去原生 MCP skills 面——此前批准过 `lingtai:lingtai-<id>` 技能的 Claude Code 会发现技能清单消失；显式设 `skills_supply = true` 即恢复。已经显式写了该键的配置不受影响。同批退役了 `generate` 的 `skill-md` 目标与 `skill_list` / `skill_read` 两件工具——这几处锐边见 [deployment.zh-CN.md](deployment.zh-CN.md) §4.3。
 
 **2026-12-15（奥卡姆批 F）删除——带旧键启动即失败**：配置里有 `[dream] audit_sample` 或 `[governance] audit_auto_confidence` 时启动失败并报出键名，手删这两行即可。本批之前两份样例配置的 `audit_sample = 20` 都是生效行，照样例配出来的部署升级都会撞上（`audit_auto_confidence` 在两份里都是注释行）。它们驾驭的抽查 pass 已退役——判决器改在 encode 里每条候选记忆入库前跑一次（写入时校验，见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7.4），encode 阶段的 token 量约为原来的 2.2–3.4 倍；`[dream] audit_on_write = false` 可把两道写入时检查一并关掉。
+
+**2026-12-16（奥卡姆批 H）删除——启动 / 加载即失败**：服务端配置带 `[gen]` 段（§8）启动失败并报段名；客户端配置带 `client.shared_cache_dir` 加载失败并报键名——本批之前两份样例配置都带 `[gen]` 段，照抄样例的部署升级前须删掉。同批把 `[dream] promote` 缺省翻 **false**（§6）——不失败，但缺省部署升级后不再自动晋升；要保留显式设 `dream.promote = true`。完整升级须知见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §4.3。
 
 **未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段或子表（`[llm.chat]` 这类子表同样拒收未知键）。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
 

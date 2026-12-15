@@ -7,4 +7,3 @@
 - 用户交代的将来事项（约定/计划/待办，如"周五记得和小王复盘"）用 `memory_add` 挂 `trigger_at` 可选键（RFC3339 绝对时间，服务端归一 UTC）；到期提醒出现在会话启动注入的【LingTai 到期提醒】段（已触发、待确认的事项，未 ack 会一直出现；按触发时间先后最多列 30 条；超出时段尾有一行「另有 N 条…未列出」的提示，那不是提醒）；详情用 `memory_get` 取全文，处理完成后调用 `reminder_ack` 摘除提醒（行本体保留为普通记忆，幂等可重放）。
 - 新会话注入的【LingTai 记忆索引】只是目录，细节用 `memory_get` 深读。
 - 上下文压缩（/compact 或自动压缩）前会再次注入该索引并指示压缩摘要保留记忆线索——压缩后若发现线索丢失，以 `memory_search` 找回而非臆造。
-- lingtai 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL），fallback 到共享记忆本地副本：先 Read `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。

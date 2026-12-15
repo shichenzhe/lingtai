@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 79 route 项 / 99 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、实体图谱与 entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
+| REST | `http://<host>:8420/api/...` | 78 route 项 / 98 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、实体图谱与 entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关——只有工具面） | 10 个工具 + 可选的原生 skills 面（缺省关；只在直连 `/mcp` 的 http 形态上，网关不带） | 工具 wire 冻结：agent 面检索/读取/写入/提案/到期提醒确认/交接单列读接手；另有显式开启的 SEP-2640 skills/resources 供给面 |
 | Web UI | `http://<host>:8420/` | `/app` 工作台（21 页）+ `/login` | `/app` 静态工作台（原生 JS 模块走 REST，无构建链）：search / memories / entities / transcripts / review 批量+veto / handoffs / stats / profile 自助 / OAuth 授权同意 + 超管组（acl / users / teams / webhooks / audit / system / export / settings） |
-| CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session`/`handoff` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
+| CLI | `lingtai <子命令>` | 15 个顶层子命令（`memory`/`session`/`handoff` 名词组叶 + `config` 3 子命令；`pull` 已于 2026-12-16 退役） | 运维与客户端侧入口 |
 
-## 1. REST（79 route 项 / 99 个 method handler）
+## 1. REST（78 route 项 / 98 个 method handler）
 
-计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 67 项 / 82 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助三路由（tokens / peers / profile）、账号状态两路由 `/api/users/{username}/disable` 与 `/enable`、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/export` 导出下载；团队 / 项目实体写路由；`/api/events/kinds`）+ `llm_settings.rs` 2 / 4 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：上一版数字（66 / 81）漏计了 `api/mod.rs` 里 `/api/users/{username}/disable` 与 `/enable` 两条账号状态路由——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
+计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 66 项 / 81 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助三路由（tokens / peers / profile）、账号状态两路由 `/api/users/{username}/disable` 与 `/enable`、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/export` 导出下载；团队 / 项目实体写路由；`/api/events/kinds`）+ `llm_settings.rs` 2 / 4 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：上一版数字（66 / 81）漏计了 `api/mod.rs` 里 `/api/users/{username}/disable` 与 `/enable` 两条账号状态路由——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。`GET /api/l0` 已于 2026-12-16（奥卡姆批 H）从 `api/mod.rs` 移除——上数为移除后的数（mod.rs 恰又回到 66 / 81，但成因不同）。
 
 整个 `/api` 面通用的约定：
 
@@ -208,7 +208,7 @@
 - `?max_chars=` 钳制 [1,24000]，缺省 24000；
 - 已过期（tombstone）行返回 **200 + status=purged**，携带 `purged_at`、无 content——指针链永不变成断链 404；
 - **交接单窄放行**（§2）扩展行级守卫；原文不做脱敏，本人租户限制是普通用户一侧的安全边界；
-- **超管通道**：超管（及无鉴权信任态）在两条路径上可读任意 owner 的行——他人 owner 的指针同样答三态（含 `200+missing`），防探测限制（他人 owner 的缺失 → 404）只对普通用户成立。检索面不随之放宽：`/api/search` 的 transcript 命中与 `/api/l0` 仍以请求者为 owner 锚。
+- **超管通道**：超管（及无鉴权信任态）在两条路径上可读任意 owner 的行——他人 owner 的指针同样答三态（含 `200+missing`），防探测限制（他人 owner 的缺失 → 404）只对普通用户成立。检索面不随之放宽：`/api/search` 的 transcript 命中仍以请求者为 owner 锚。
 
 **保留策略**——原始会话层自动过期（原始层短、提炼层长）：
 
@@ -285,7 +285,6 @@
 | `/api/entities/{id}/aliases/{alias}` | DELETE | admin+ | 人工拆链 |
 | `/api/events` | GET | 已认证 | 事件游标增量读（`{events, next}`；仅记忆变更 + due/ack 类 kind + payload 白名单投影） |
 | `/api/stats` | GET | 已认证 | 只读统计（dream 段冻结为六键：encode/audit/upgrade/merge/decay/quality——`audit`、`decay` 与 `quality` 已退役、恒为 `null`）；additive `auto_review` 段：用户面自动批质量两键（`auto_approved` / `conflict_opened_after`，每 kind 最近 2000 条事件扫描窗——只计 reason `auto:confidence` 前缀，dream 管道批准不混入）；additive `prospective` 段：`pending`（挂账未触发：`trigger_at` 在场、`fired_at` 为 null）+ `fired_24h`（24h 窗内已触发未 ack）——「配了没反应」排障定位：`pending` 不动 = 没进扫描面（还在待审），`fired_24h` 有数 = fire 了没消费；additive `llm_usage` 段：进程生命周期 LLM 用量总账 `{approximate: true, reset: "process", calls, prompt_tokens, completion_tokens}`——不落 events/DB、重启清零，`complete_with_usage` 是唯一写点（usage 缺失端按 0 值计调用事实）；additive `invalidation` 段：dream 自动失效质量——最近 2000 条失效扫描事件中 `actor=="dream"` 的按版本链落款前缀分列（`by_decay` = `decay candidate: `、`by_feedback` = `feedback quarantine: ` 与 `by_audit` = `audit: unverifiable`——三者均仅历史读数：对应 pass 已退役，数字只反映存量事件；`auto_invalidated` = 三者之和），外加 `vetoed`（人工否决自动失效——`memories.approved` 事件 `reason` 带 `veto:` 前缀者，即审核页恢复约定）与 `conflict_open`（未决矛盾行数，复用 `memories_by_status` 的 conflict 计数——零二次扫描）；additive `auth` 段：`{invalid_token_5m, anon_throttled}`——进程生命周期内存计数直读（认证失败节流器 5 分钟窗内的认证失败次数含重复——按任一通道呈递凭证计，Bearer、`X-Lingtai-Token` 或 cookie + 匿名限流器 429 拦截数）；限流关时两键读 0，重启清零，不落 events；additive `daily` 段：`{days, added, approved, opened}`——30 天事件日计数（`DAILY_DAYS`，day 轴 = 今日往前含今日，`YYYY-MM-DD`）；`added` = `memories.added`；`approved` = `memories.approved` + `conflicts.resolved` **合并**（人工审核裁决审计面一列承载）；`opened` = `conflicts.opened`；零日 Rust 侧补齐（连续轴，客户端不补洞）；一次 `event_daily_counts` 契约下推，服务端按 kind 分桶；键缺席 = 旧形态服务端（Web UI 整卡隐去） |
-| `/api/l0` | GET | 已认证 | L0 会话摘要（`[gen] l0=false` → 404） |
 | `/metrics` | GET | 已认证（401 形态，无 UI 302） | Prometheus 文本暴露：`text/plain; version=0.0.4`；门 = `[server] metrics_enabled`（缺省 true；路由恒挂载——关闭时由 handler 自身答 404） |
 
 - `GET /api/graph`（记忆图谱邻域）已于 2026-12-14 退役（奥卡姆批 C），带凭证请求答路由层 404（空响应体）——由 `tests/retired_memory_graph.rs` 锁定；`GET /api/graph/entities` 路径不变、行为不变。
@@ -305,8 +304,8 @@
   - `next` = **原始批**批末 id（空批 null）——kind 过滤不回退游标（webhook 投递面同款口径：被滤 kind 照推游标），回填为 `after` 即向后翻页，不漏行不重读；
   - 已认证全局门（stats 同款——本树 auth_mw 统一 401 早退，不做逐 scope 判定）；
   - 审计浏览（超管、全量 payload、全 kind、时间窗）→ `/api/audit`（§1.8）。
-- `/api/l0` 服务 L0 会话摘要——200 `{summary, sessions, generated_at, cached}`——`[gen] l0 = false` 时返回 404（能力不暴露）；`[llm.chat]` 未配置或摘要调用失败时答 503。
-- `/metrics`——Prometheus 文本暴露，标准 pull 采集端直接抓。响应 `Content-Type: text/plain; version=0.0.4; charset=utf-8`；只有 `# TYPE` 行（宏记录不带 description，无 `# HELP`）。指标族：`lingtai_http_requests_total`（标签 `method`/`route`/`status`）、`lingtai_http_request_duration_seconds`（标签 `route`）、`lingtai_dream_llm_tokens_total`（标签 `pass`/`direction`——逐 dream pass 的 prompt/completion token 计量，含 encode 内的写入时校验（`pass="check"`），另有 `l0` / `query_rewrite`）、`lingtai_dream_pass_duration_seconds`（标签 `pass`）、`lingtai_search_duration_seconds`、`lingtai_scheduler_ticks_total`（标签 `scheduler`）、`lingtai_webhook_deliveries_total`（标签 `result`）。基数守卫：`route` 标签恒为**路由模板**（`/api/memories/{id}`——具体 id 值不入标签；未匹配与 404 fallback 读 `unmatched`）。HTTP 计数层是最外层中间件——401/404 响应同样被观测。计数器进程生命周期（Prometheus 抓取约定：重启 reset 由抓取端 `rate()` 处理）。鉴权开时无凭据答 **401** 带 `WWW-Authenticate: Bearer`（机器面形态——302 到登录页会让抓取端拿到 HTML）。
+- `/api/l0`（L0 会话摘要）已于 2026-12-16 退役（奥卡姆批 H）——路由卸载、答路由层 404；`[gen] l0*` 配置键随之删除（存量配置带 `[gen]` 段启动失败并报键名）。
+- `/metrics`——Prometheus 文本暴露，标准 pull 采集端直接抓。响应 `Content-Type: text/plain; version=0.0.4; charset=utf-8`；只有 `# TYPE` 行（宏记录不带 description，无 `# HELP`）。指标族：`lingtai_http_requests_total`（标签 `method`/`route`/`status`）、`lingtai_http_request_duration_seconds`（标签 `route`）、`lingtai_dream_llm_tokens_total`（标签 `pass`/`direction`——逐 dream pass 的 prompt/completion token 计量，含 encode 内的写入时校验（`pass="check"`），另有 `query_rewrite`）、`lingtai_dream_pass_duration_seconds`（标签 `pass`）、`lingtai_search_duration_seconds`、`lingtai_scheduler_ticks_total`（标签 `scheduler`）、`lingtai_webhook_deliveries_total`（标签 `result`）。基数守卫：`route` 标签恒为**路由模板**（`/api/memories/{id}`——具体 id 值不入标签；未匹配与 404 fallback 读 `unmatched`）。HTTP 计数层是最外层中间件——401/404 响应同样被观测。计数器进程生命周期（Prometheus 抓取约定：重启 reset 由抓取端 `rate()` 处理）。鉴权开时无凭据答 **401** 带 `WWW-Authenticate: Bearer`（机器面形态——302 到登录页会让抓取端拿到 HTML）。
 
 ### 1.8 治理：ACL、project-team、teams、scope-meta、审计浏览
 
@@ -335,7 +334,7 @@
 - **ACL**——`PUT /api/acl/{scope}` body `{user, role}` 做 UPSERT 并返回 `{scope, user, role}`；`DELETE /api/acl/{scope}?user=` 删一行（204，行不存在同样 204）；两者都不落审计事件。`{scope}` 含逗号 → 400（`scope=` 过滤按逗号切分，带逗号的行永远命中不了），其余形态不限。
 - **project-team**——promote L2 的目标解析表：`PUT` body `{team}` 做 UPSERT 并返回行 DTO `{project, team, created_at, modified_at}`；`DELETE` 幂等 204；审计 `project.team.set` / `project.team.delete`。路径形态：`{project}` 是裸 slug（无冒号、无逗号，≤64 字符），body 的 `team` 是两段 `team:<name>`（name ≤64、无逗号）——否则 400。`PUT` 挂 GitLab 式天花板校验（目标 team 为 private 且 project 档位更开放 → **409**，形状见下）。
 - **teams / projects（实体）**——团队即 `team:<代码>`、项目即 `project:<代码>`：代码在建时录入（校验 + 唯一，重名 409 带 `field: "code"`，界面据此落到代码字段）且不可改；**名称必填**（清单与范围标签靠它显示），可与备注、可见性一起编辑（「编辑团队信息」/「编辑项目信息」）。项目至多归属一个团队（映射表以项目为主键），也可暂不归属——界面有「未归属项目」入口，重新挂回走编辑。天花板：项目不得比所属团队更开放（改归属时相对新团队判）。删除有守卫：团队仍被项目引用 → 409 `{projects}`，项目范围下仍有记忆 → 409 `{memories}`；两种行都带 `modified_at`。路径与字段规则：`{team}` 须是两段 `team:<code>`，`{project}` 是裸 slug；未登记的根 PUT 答 404 / DELETE 答 204；`name` ≤64 字符、`note` ≤1000；`visibility` 缺省 `internal`；新建答 201 + 行；审计 `team.updated` / `team.deleted` / `project.updated` / `project.deleted`。
-- **模型接入设置**——五个槽位作为覆盖文档存库，**保存后即时生效**——在处理这次请求的进程上（热刷新：运行中的客户端槽位——检索 embedder/reranker/查询改写、L0 chat、写入面 extractor/judge、dream 双模型、采集 vision——原地重建；飞行中的请求持旧客户端跑完）。**其余进程约 30 秒内收敛**：热刷新是进程内的，所以每个 serve 进程（api 副本与 worker 一视同仁）每 30 秒从库里重读一次文档，密文变了才重建自己的槽位（没变不解密、不重建）；`GET` 应答前先重读，设置页读数恒为库内现行值。没有 `restart_required` 标志——没有任何改动需要等重启。嵌入模型的 `dims` 锁定为库内向量维度。在已有配置上**更换向量模型**（接口地址或模型名）并保存，库里已有的向量不会重算——仍是旧模型算出的；定时回填只补缺、不覆盖——所以设置页会在表单上方给出提示和要在服务器上执行的命令：`lingtai embed --force`（按游标分步、中断后带 `--cursor` 续跑，见下文 `embed` 命令行一行）。提示由页面比对保存前后生效的模型得出，所以清除已保存的覆盖、回落到配置文件里的另一个模型时同样会出。提示不落库：页面刷新后不保留；「先清除、之后另配一个模型」也不会出（页面看到的是首次配置）——这种情形请手动跑一次 `lingtai embed --force`。设置页按槽位分页签（当前页签记在网址里，如 `/app/settings#reranker`，页签标题带来源标签）；重排槽有「接口形态」下拉（TEI / Cohere），TEI 形态不收模型名；保存时留空的密钥沿用——先看上一份库内覆盖，没有则取配置文件基线（页面提示「留空则保持不变」对两者都成立）。主密钥取 `[security] secrets_key`，缺省 `<data_dir>/secrets.key`（自动生成，0600）——须随数据库一起备份，多节点部署须显式配置同一把；主密钥不可用时设置页只读（`secrets_ready: false`）。`/app/settings` 页的数据面。
+- **模型接入设置**——五个槽位作为覆盖文档存库，**保存后即时生效**——在处理这次请求的进程上（热刷新：运行中的客户端槽位——检索 embedder/reranker/查询改写、写入面 extractor/judge、dream 双模型、采集 vision——原地重建；飞行中的请求持旧客户端跑完）。**其余进程约 30 秒内收敛**：热刷新是进程内的，所以每个 serve 进程（api 副本与 worker 一视同仁）每 30 秒从库里重读一次文档，密文变了才重建自己的槽位（没变不解密、不重建）；`GET` 应答前先重读，设置页读数恒为库内现行值。没有 `restart_required` 标志——没有任何改动需要等重启。嵌入模型的 `dims` 锁定为库内向量维度。在已有配置上**更换向量模型**（接口地址或模型名）并保存，库里已有的向量不会重算——仍是旧模型算出的；定时回填只补缺、不覆盖——所以设置页会在表单上方给出提示和要在服务器上执行的命令：`lingtai embed --force`（按游标分步、中断后带 `--cursor` 续跑，见下文 `embed` 命令行一行）。提示由页面比对保存前后生效的模型得出，所以清除已保存的覆盖、回落到配置文件里的另一个模型时同样会出。提示不落库：页面刷新后不保留；「先清除、之后另配一个模型」也不会出（页面看到的是首次配置）——这种情形请手动跑一次 `lingtai embed --force`。设置页按槽位分页签（当前页签记在网址里，如 `/app/settings#reranker`，页签标题带来源标签）；重排槽有「接口形态」下拉（TEI / Cohere），TEI 形态不收模型名；保存时留空的密钥沿用——先看上一份库内覆盖，没有则取配置文件基线（页面提示「留空则保持不变」对两者都成立）。主密钥取 `[security] secrets_key`，缺省 `<data_dir>/secrets.key`（自动生成，0600）——须随数据库一起备份，多节点部署须显式配置同一把；主密钥不可用时设置页只读（`secrets_ready: false`）。`/app/settings` 页的数据面。
 - **teams**——成员名册是授权数据（决定 `team:<name>` 子树的可见主体）：档位缺行时读 `internal`；成员行 `{team, user, role, created_at, modified_at}` 升序；`PUT` body `{role}` 做 UPSERT 并返回行 DTO `{team, user, role, created_at, modified_at}`；`DELETE` 幂等 204——行不存在同样答 204 且照落审计事件（project-team 与 scope-meta 的 DELETE 路由同口径）。审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`。
 - **scope-meta**——档位写入面：`PUT` body `{visibility, name?, note?}` 做 UPSERT 并返回 `{scope, visibility, name, note}`，天花板校验、违例 409 列明细；`DELETE` 删行 = 回退缺省 `internal`（project 侧视同调档 internal 校验），幂等 204。审计 `scope_meta.visibility_changed`。
 - **`/api/audit` kind 白名单**——审计浏览的 `kind` 过滤是**闭集白名单**（`AUDIT_KINDS`，66 项）：组合根聚合各域事件常量（memories / memory 提案-到期-确认，外加已退役的 feedback / exposed 两类（留给存量事件）/ conflicts / monitor-retention / user 账号族含 `user.login_failed` 与 `user.purged` / dream 各 pass（含已退役的 audit / decay / quality / feedback / link，留给只读目录）/ webhook 族含 `webhook.skipped`+`webhook.disabled` / entities / team+scope-meta / handoffs / 模型接入设置（`settings.updated`）/ `transcripts.purged`）；未知 kind → **400**，绝不静默空集。白名单漏列的 kind 仍全量可见（漏 = 损失过滤面不损失可见性）；新增事件 kind 落库须同批同步本表。
@@ -507,7 +506,7 @@ EXISTS (SELECT 1 FROM handoffs h
 |---|---|---|
 | `memory_search` | `(query, type?, scope?, since?, until?)` | 混合检索；返回包络 `{hits, graph_hits?, transcript_hits?, retrieval?}`；`since`/`until` additive 键（RFC3339 必带时区，闭区间作用于业务发生时间 `occurred_at`（缺值行回落 `created_at`）；非法 → `invalid_params`；tags 维持 REST-only，wire 冻结） |
 | `memory_get` | `(id)` | 读单条；additive `sources_readable` 键 |
-| `memory_add` | `(type, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?)` | 写入——先落 pending，系统判定置信度 ≥ `[governance] auto_approve_min_confidence` 阈值时同调用内自动批（无鉴权部署未配该阈值：缺省 0.5；判定调用失败则留 pending；`confidence` 不采信——系统判定，无判定器取缺省 0.5；procedural 豁免）；`trigger_at` additive 键 = 到期触发时刻（落库归一 UTC，非法 → `invalid_params`；过去时间合法 = 立即触发；行走同一道 pending → 自动审门——批准后进扫描面）；`occurred_at` additive 键 = 这条记忆所述的事何时发生（落库归一 UTC，非法 → `invalid_params`；不校验方向；不传 = 取创建时刻）；原子化抽取：`[governance] extract_on_add` 开 + body ≥ `extract_min_chars` 字符 → 正文经 LLM 拆为至多 `extract_max_items` 条自包含原子事实，逐条走同一道门（原文行不落库；拆分行继承 `occurred_at`、不带 `trigger_at` / `expires_at`；响应 = 首行 + additive `extracted_ids` 含全部 id）；失败或 <2 条回退原文单条（fail-open） |
+| `memory_add` | `(type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?)` | 写入——`type` 自 2026-12-16 起可选（奥卡姆批 H）：省略 = `episodic`；semantic 的升格归服务端 dream 管线、Agent 不必也不宜自行标注（`user` 画像事实、`procedural` 流程记忆按需）；先落 pending，系统判定置信度 ≥ `[governance] auto_approve_min_confidence` 阈值时同调用内自动批（无鉴权部署未配该阈值：缺省 0.5；判定调用失败则留 pending；`confidence` 不采信——系统判定，无判定器取缺省 0.5；procedural 豁免）；`trigger_at` additive 键 = 到期触发时刻（落库归一 UTC，非法 → `invalid_params`；过去时间合法 = 立即触发；行走同一道 pending → 自动审门——批准后进扫描面）；`occurred_at` additive 键 = 这条记忆所述的事何时发生（落库归一 UTC，非法 → `invalid_params`；不校验方向；不传 = 取创建时刻）；原子化抽取：`[governance] extract_on_add` 开 + body ≥ `extract_min_chars` 字符 → 正文经 LLM 拆为至多 `extract_max_items` 条自包含原子事实，逐条走同一道门（原文行不落库；拆分行继承 `occurred_at`、不带 `trigger_at` / `expires_at`；响应 = 首行 + additive `extracted_ids` 含全部 id）；失败或 <2 条回退原文单条（fail-open） |
 | `source_view` | `(id)` | 聚合回溯：T0 原文 + 记忆指针族 |
 | `memory_edit` | `(id, body?, title?, tags?, confidence?)` | 编辑提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） |
 | `memory_deprecate` | `(id, reason)` | 弃用提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） |
@@ -595,7 +594,7 @@ EXISTS (SELECT 1 FROM handoffs h
 |---|---|---|
 | `memory_search` | 混合检索；包络 `{hits, graph_hits?, transcript_hits?, retrieval?}` | `query, type?, scope?, since?, until?`（since/until——RFC3339 必带时区，闭区间作用于业务发生时间 occurred_at（缺值行回落 created_at）；非法 → invalid_params；tags 维持 REST-only，wire 冻结） |
 | `memory_get` | 读单条记忆 | `id` |
-| `memory_add` | 写入——先落 pending，再按置信阈值自动审（无鉴权部署缺省 ≥ 0.5）；`extract_on_add` 将长正文拆为至多 `extract_max_items` 条原子事实（additive `extracted_ids`） | `type, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?` |
+| `memory_add` | 写入——`type` 可选（省略 = episodic；semantic 升格归服务端，勿自行标注）；先落 pending，再按置信阈值自动审（无鉴权部署缺省 ≥ 0.5）；`extract_on_add` 将长正文拆为至多 `extract_max_items` 条原子事实（additive `extracted_ids`） | `type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?` |
 | `source_view` | 聚合回溯——T0 原文 + 指针族 | `id` |
 | `memory_edit` | 编辑提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） | `id, body?, title?, tags?, confidence?` |
 | `memory_deprecate` | 弃用提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） | `id, reason` |
@@ -633,7 +632,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 壳页本地化：`/app/*` 的 HTML 壳由服务端替换 `<html lang>` 与 `<title>`（非 zh 语言，字典 `locales/ui.yml`）；页面正文由 `static/js/i18n.js` 在客户端本地化。**资产交付**：`static/` 下全部文件在构建期内嵌（`build.rs` 生成的 `include_bytes!` 表，守卫测试锁全覆盖）；运行时磁盘文件优先——先源码树路径、其次 `./static`——源码树内改静态文件免重编，发布二进制与镜像则由内嵌副本服务整个工作台。
 
-## 5. CLI（16 顶层子命令 + config 3 子命令）
+## 5. CLI（15 顶层子命令 + config 3 子命令）
 
 二进制 `lingtai`（`crates/lingtai-cli`）。命令树为名词-动词形：记忆域动词归 `memory` 组、底账采集归 `session` 组、交接单面归 `handoff` 组；更名不保留别名。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--lang <zh|en>`（输出语言；缺省读 `LT_LANG` 环境变量，否则 zh）。`--config <PATH>` 不再是全局旗标——各读配置的子命令自带该旗标（客户端配置路径覆盖；缺省回落 `~/.lingtai/config.toml`）；serve/local 保留同名 `--config` 但语义不同（serve 指服务端 TOML、local 指网关客户端配置），uninstall/`memory export`/eval 不读客户端配置、无此旗标；install 读客户端配置（server_url / auth_token 决定写出的条目——缺省直连），但同样不带 `--config` 旗标。
 
@@ -652,28 +651,27 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `memory get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
 | `memory view` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200；即已退役 `index` 命令的主路径） |
 | `memory profile` | 画像正文预加载（2026-12-09）：`type=user` active 记忆的紧凑渲染——标题(日期):正文，超 300 字符处截断并给指针；`--limit` 缺省 5；`--scope` 省略 = 不过滤 scope（help 文案 2026-12-12 已对齐）。供 session-start hook 注入画像正文（索引视图只列目录行，否则 agent 得逐条 memory_get） |
-| `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：`--format` 取 `auto`（逐文件嗅探）或 `mirror\|cursor-rules\|windsurf\|clinerules\|agents-md\|mem0\|openmemory` 之一；经 `POST /api/memories/upsert-by-source` 入库——目标 scope 命中 `[governance] require_approval` 时落 pending、否则直 active——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §7 |
+| `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：`--format` 取 `auto`（逐文件嗅探）或 `mirror\|cursor-rules\|windsurf\|clinerules\|agents-md\|mem0\|openmemory` 之一；经 `POST /api/memories/upsert-by-source` 入库——目标 scope 命中 `[governance] require_approval` 时落 pending、否则直 active——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §6 |
 | `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属，PG 逃生舱是 pg_dump；`--out` 缺省 `./export`、`--data-dir` 缺省 `./data`、`--transcript-max-chars` 缺省 24000、0 = 不截断，`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `session` | 底账域名词组——`ingest` 与 `flush` 两叶，见下两行 |
-| `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §6.1）。`--follow` 持续采集：每轮完成把本轮开始时刻作为下一轮增量水位线（mtime 全精度比较），`--follow-interval` 轮询间隔缺省 30 秒，Ctrl-C 退出。更名史且不保留别名：`import` → `ingest` → `session ingest`——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
+| `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §5.1）。`--follow` 持续采集：每轮完成把本轮开始时刻作为下一轮增量水位线（mtime 全精度比较），`--follow-interval` 轮询间隔缺省 30 秒，Ctrl-C 退出。更名史且不保留别名：`import` → `ingest` → `session ingest`——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
 | `session flush [--enqueue \| --spawn \| --drain \| --status]` | 会话结束 hook 的待发队列（`~/.lingtai/spool/`）。`--enqueue`（hook 路径）：读 stdin 的 hook JSON，把 `transcript_path` 登记进 `pending/`、起一个脱离的后台投递进程后毫秒级返回；`--drain`：前台投递（先转送旧版 outbox，再按最旧优先投待发记录；瞬时失败按 2→60 秒退避八轮后留给下次触发、之后每次触发只试一次，与「别的记录送达」对照之下放弃满五次挪进 `failed/`；鉴权失败整轮收手留队，永久失败挪进 `failed/`）并打一行摘要；`--status`（不带开关时的缺省）：待发数、失败数、最旧登记时刻；`--spawn`：只唤起后台投递（session-start hook 用）。`--config` 指客户端配置文件（`--drain` 用，`--spawn` 原样传给后台投递；与 `--enqueue` / `--status` 互斥）。见 [docs/integrations.md](integrations.zh-CN.md) §3.1 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32）；`--force` 按游标分步强制重嵌全库——换嵌入模型后用（否则已有向量的行仍是旧模型算的）；每步结束把下一游标打到 stderr，某步失败时带续跑游标退出，`--cursor <游标>`（随 `--force`）从那里接着跑——失败那一步会重算一遍，幂等；服务端是不支持强制重嵌的旧版（响应里没有 `cursor` 键）时 `--force` 报错退出，不报成功 |
 | `skills` | skill 目录面（自己退役 `index` 拆出独立命令）：每条 active procedural 记忆一行 `<id>：<description>`——行首即 `memory_get` 能用的裸记忆 id（`--scope` / `--max-lines` 缺省 200、钳 1..200；会话启动 hook 的注入源，hook 里截 30 行——见 [docs/integrations.md](integrations.zh-CN.md) §3.4） |
 | `due` | 到期目录面（自己退役 `index` 拆出独立命令）：每条已触发未 ack 提醒一行 `<id>：<body 首行>（due <trigger_at>）`（`--scope` / `--due-window-secs` 缺省不限——已触发行 ack 前一直在列；`--max-lines` 缺省 200、会话启动 hook 传 30——服务端上限是与 `GET /api/due` 共用的 `DUE_CATALOG_LIMIT`；原文直出、空结果零输出——hook 零噪音契约；`--max-lines` 截断时段尾一行报未列出的条数） |
 | `handoff` | 交接单域名词组——单叶命令 `inbox` 见下行 |
 | `handoff inbox` | 发给我的活跃交接单（pending / accepted），新单在前——session-start hook 的数据源；`--limit`（缺省 5，钳 1..20）限定列出张数，其余以指路行带过；`--machine` / `--agent` 路由键（语义同 `generate`）；空结果零输出（hook 零噪音契约）；整次拉取 10s 有界 |
-| `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
-| `generate` | 生成物：`--target agents-md \| claude-md \| cursor-rules \| finetune-data` 必填（`skill-md` 已于 2026-12-14 退役）；`--out` 覆盖各 target 缺省路径；`--project` / `--machine` / `--agent` 注入路由——明细见下 generate 段 |
+| `generate` | 生成物：`--target agents-md \| claude-md` 必填（`skill-md` 已于 2026-12-14、`cursor-rules` / `finetune-data` 已于 2026-12-16 退役——奥卡姆批 H；三者 clap 均拒绝）；`--out` 覆盖各 target 缺省路径；`--project` / `--machine` / `--agent` 注入路由——明细见下 generate 段 |
 | `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；`--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval`——公共基准指引与全套旗标见 [docs/testing.md](testing.zh-CN.md) §1.2–§1.4） |
 
-`--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置在 `~/.lingtai/config.toml`（`[client]` 五键：server_url/gateway_bind/auth_token/shared_cache_dir/default_user——键表见 [docs/configuration.md](configuration.zh-CN.md)）；同文件另收可选的 `[llm.vision]` 段——供 `session ingest` 的 docs 通道与会话结束 hook 的投递进程做本地图片描述；缺省 = 不识图。原 `watch` 子命令（auto memory 目录双向同步）已移除：它只认 `memories/**.md` 子目录，对现行 Claude Code 记忆布局零同步；会话底账采集走 session-end hook、`[ingest]` 调度器或 `session ingest`（[docs/integrations.md](integrations.zh-CN.md) §4），本地 Markdown 记忆入库用 `memory import`。
+`--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置在 `~/.lingtai/config.toml`（`[client]` 四键：server_url/gateway_bind/auth_token/default_user——键表见 [docs/configuration.md](configuration.zh-CN.md)）；同文件另收可选的 `[llm.vision]` 段——供 `session ingest` 的 docs 通道与会话结束 hook 的投递进程做本地图片描述；缺省 = 不识图。原 `watch` 子命令（auto memory 目录双向同步）已移除：它只认 `memories/**.md` 子目录，对现行 Claude Code 记忆布局零同步；会话底账采集走 session-end hook、`[ingest]` 调度器或 `session ingest`（[docs/integrations.md](integrations.zh-CN.md) §4），本地 Markdown 记忆入库用 `memory import`。原 `pull` 子命令（离线共享缓存快照）已于 2026-12-16 退役（奥卡姆批 H）——`client.shared_cache_dir` 键随之删除，存量配置带它加载失败并报键名。
 
 **`lingtai memory export`**——`--with-transcripts` 追加 T0 原文；`--owner <u>` 过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO，是 `GET /api/users/{u}/export` 的本地等价面。
 
-**`lingtai generate`**——各 target 缺省 `--out` 路径：agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / finetune-data `./finetune-data.jsonl`；target 专属语义：
+**`lingtai generate`**——各 target 缺省 `--out` 路径：agents-md `./AGENTS.md` / claude-md `./CLAUDE.md`；target 专属语义：
 
 - **claude-md** 渲染与 agents-md 逐字节同构，但写入采用 **marker 段合并**语义——generate 在 `CLAUDE.md` 中只收敛恰好一个 `<!-- lingtai:memories -->` 段（Claude Code 原生加载），段外用户手写内容原样保留；agents-md 保持整文件覆写。target 语义见 [docs/architecture.md](architecture.zh-CN.md)；
-- **finetune-data**——active 记忆 → LLM 生成查询（`--per-memory` 缺省 2）+ 检索取 hard negatives（`--negatives` 缺省 7；`--limit` 限记忆数），FlagEmbedding JSONL；LLM 配置经 `LINGTAI_FINETUNE_CHAT_TOML`（一个 `[llm.chat]` 段）——训练与验收回环见 [docs/recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md)。
+- **cursor-rules / finetune-data** 已于 2026-12-16 退役（奥卡姆批 H）——两者不再是合法 `--target` 值、clap 拒绝（微调配方随之移除；`.cursor/rules/*.mdc` 仍是 `memory import` 的读取侧格式）。
 
 **`skill-md`** 已于 2026-12-14 退役（奥卡姆批 D）：`--target skill-md` 不再是合法取值，clap 直接拒绝。procedural 记忆经会话启动 hook 的 Skill 目录 + `memory_get`、agents-md / claude-md 产物的流程节与显式开启的原生 skills 面（§3.1）到达 Agent。旧版本落盘的 skill 目录（项目级或用户级的 `.claude/skills/lingtai-*`）不再有工具清理，会继续作为陈旧的原生技能被装载——须手工删除（见 [docs/integrations.md](integrations.zh-CN.md) §3.4）。
 
@@ -690,7 +688,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 - title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）；
 - mirror 格式逐条往返四个可选时间键——frontmatter 里的 `expires:` / `trigger_at:` / `fired_at:` / `occurred_at:`（仅当发生时间 ≠ 创建时间时导出）透传给 upsert-by-source（其余格式都不带）；
 - 元数据注意：body 未变时 upsert 即 no-op——只改已导入条目的 title/tags/scope/type/occurred_at，须先下线旧条目（source 前缀批量下线）再重导；
-- 格式明细与 `##` 拆条语义见 [docs/integrations.md](integrations.zh-CN.md) §7；generate/pull 双向闭环见 §7、§8。
+- 格式明细与 `##` 拆条语义见 [docs/integrations.md](integrations.zh-CN.md) §6；双向闭环见 §7。
 
 **`lingtai login`**——交互读取用户名（可见）+ 密码（隐藏读，或 `LINGTAI_PASSWORD` env 供 CI——绝不进 argv）→ `POST /api/auth/login` → 换发的 token 落盘 `[client] auth_token`（复用 `config set` 写入路径；配置文件不存在时从骨架起步，首登机器无须先 `config init`）：
 

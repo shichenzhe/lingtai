@@ -36,7 +36,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `[llm.chat]` / `[llm.chat_small]` / `[llm.embedding]` / `[llm.reranker]` / `[llm.vision]` | LLM capabilities | each section absent = that capability off |
 | `[dream]` / `[dream.entity_graph]` | offline consolidation passes | passes on by default; entity graph **off** |
 | `[governance]` | write-approval scope gate | empty list = pass-through |
-| `[gen]` | L0 summary endpoint | on |
+| `[gen]` | removed 2026-12-16 (Occam batch H) — a leftover section fails startup with the section named | — |
 | `[ingest]` / `[ingest.roots]` | incremental session/document ingestion | empty agents = no scheduler |
 | `[webhook]` | event-delivery pacing and guardrails | scheduler always runs on defaults |
 | `[transcripts]` | raw-transcript retention | **on by default, 30 days** |
@@ -45,9 +45,9 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `[events_retention]` | events ledger tiered retention | **on by default, 86400s** |
 | `[search]` / `[search.type_weights]` | retrieval ranking parameters | tuned defaults, no LLM required |
 | `[mcp]` | native MCP skills channel (SEP-2640) | **off** (`skills_supply = false`); `skills_supply = true` is the explicit opt-in |
-| `[client]` (+ `[llm.vision]` in the client file) | CLI addressing, local gateway, offline cache | built-in defaults |
+| `[client]` (+ `[llm.vision]` in the client file) | CLI addressing, local gateway | built-in defaults |
 
-> Recommended ready-to-copy pairings live in `docs/recipes/`: **llm-tiered-config.md** (tiered posture — main model for generation, small model for discrimination/extraction, VLM for docs images) and **finetune-bge-m3.md** (embedding fine-tuning data recipe, GAP-9 follow-on).
+> Recommended ready-to-copy pairings live in `docs/recipes/`: **llm-tiered-config.md** (tiered posture — main model for generation, small model for discrimination/extraction, VLM for docs images). The former **finetune-bge-m3.md** (embedding fine-tuning data recipe, GAP-9 follow-on) was removed on 2026-12-16 with the `finetune-data` generate target (Occam batch H).
 
 ## 1. Server core ([server])
 
@@ -236,7 +236,7 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `dream.profile` | true | Profile-tier switch (per-owner user/feedback aggregation) |
 | `dream.invalidate_on_rewrite` | true | Session-rollback soft-invalidation linkage — when Rewrite re-captures, old source memories are batch-set to conflict (soft invalidation never deletes; manual rollback possible); false = the three-state verdict is still returned but no linkage |
 | `dream.encode_prompt` | — | encode-tier system prompt override. **Absent/blank = the production prompt constant verbatim (zero drift)**; a configured value is trimmed and takes effect at the encode_pass selection point (the output JSON-array contract and parse layer stay unchanged). Motivation is the ablation D/H arms' domain-adapted prompt (the production prompt is coding-agent-session scoped and structurally yields `[]` on daily-life corpora) — a methodological comparison piece, not a production recommendation: the domain value lives only in the ablation runs' `LINGTAI_EVAL_EXTRA_TOML` and the report; config.example.toml carries it as a comment-only sample |
-| `dream.promote` | true | Promotion-tier master switch (false = the whole tier short-circuits; the default zero-drift is guaranteed by the ACL eligibility gate — deployments without project ACL rows see zero promote actions) |
+| `dream.promote` | **false** | Promotion-tier master switch — **off by default since 2026-12-16** (Occam batch H): the tier's payoff assumes project/team mapping + ACL + a chat model in place, which default deployments lack; `true` re-enables it explicitly (false = the whole tier short-circuits while the loop keeps running) |
 | `dream.promote_scan` | 500 | Per-round candidate cap (recent-active window, no watermark); 0 = tier off |
 | `dream.promote_confidence_floor` | 0.7 | L1 promotion low-confidence human-review threshold (out-of-range values clamp to [0,1]; NaN fails startup) |
 | `dream.generalize_confidence_floor` | 0.8 | L2 generalization human-review threshold (stricter than L1 — team broadcast surface is wider, mis-generalization costs more). It decides the L2 landing only while `generalize_require_approval = false`: confidence ≥ floor → active, below → pending |
@@ -257,13 +257,9 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `governance.extract_min_chars` | `200` | Minimum body length (chars) for extraction to trigger (clamped ≥1); shorter bodies pass through untouched without an LLM call |
 | `governance.extract_max_items` | `8` | Cap on facts per extraction; LLM output beyond the cap is truncated to the first N (clamped to [1,32], chatter defense — never an error) |
 
-## 8. Generated artifacts ([gen])
+## 8. Generated artifacts ([gen]) — removed
 
-| Section.key | Default | Description |
-|---|---|---|
-| `gen.l0` | true | L0 endpoint switch (false → `GET /api/l0` 404 — a config-disabled capability does not exist; the CLI side degrades by skipping the segment) |
-| `gen.l0_sessions` | 8 | Input window: the most recent N sessions (clamped ≥1; fewer than N returns all there are) |
-| `gen.l0_lines` | 15 | Output line cap |
+The `[gen]` section (`gen.l0` / `gen.l0_sessions` / `gen.l0_lines` — the L0 session-summary endpoint's switches) was removed on 2026-12-16 (Occam batch H) together with `GET /api/l0`. A config that still carries the section fails at startup: the TOML parse is rejected with the section name (`unknown field `gen``). Upgrade notes in [docs/deployment.md](deployment.md) §4.3.
 
 ## 9. Incremental ingestion ([ingest] / [ingest.roots])
 
@@ -386,10 +382,9 @@ Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables 
 | `client.gateway_bind` | `127.0.0.1:8421` | Listen address of `lingtai local`'s locally mounted streamable-http MCP face (the stdio gateway's companion face) — exercised only in the optional `--gateway` wiring (install defaults to direct `/mcp` entries) |
 | `client.auth_token` | empty = not sent | The serve auth token (effective precedence `LINGTAI_TOKEN` env > this key; blank/whitespace = unset) |
 | `client.default_user` | `default` | The user segment of the MCP default landing: when the `lingtai local` gateway's memory_add carries no scope it lands on `personal:<default_user>` — keep aligned with the upstream serve `[dream] default_user` |
-| `client.shared_cache_dir` | empty = default path | The shared-cache root directory for `lingtai pull` (empty = `~/.lingtai/shared-cache`) |
 | `llm.vision.*` (`base_url/model/api_key/enable_thinking`) | section absent = no image recognition | The **client-side** `[llm.vision]` face — consumed by `lingtai session ingest` and by the session-end hook's drainer (`lingtai session flush --drain`; docs agents do local markdown image description before the push; non-docs agents and the drainer backfill inline session images onto their placeholder lines — same preprocessing as the serve face, see §5; in the drainer the step has a 120 s overall budget per record). Cache lands at `~/.lingtai/imgcache/`, raw bytes at `~/.lingtai/imgraw/`, keyed by the original image's sha256 (directories not configurable, owner-only permissions, no automatic pruning) |
 
-Client-vision editing notes: **`lingtai config set` has no channel for this key — hand-edit the TOML** (set covers only the five `[client]` keys above; `config init`'s skeleton output stays byte-identical, the section serializes only when present). No env override for this section.
+Client-vision editing notes: **`lingtai config set` has no channel for this key — hand-edit the TOML** (set covers only the four `[client]` keys above; `config init`'s skeleton output stays byte-identical, the section serializes only when present). No env override for this section.
 
 Client HTTP behaviour: requests to lingtai's own face (serve / `lingtai local` gateway / REST — addresses are always loopback or LAN) always connect directly, bypassing the system proxy (a system proxy such as Clash hijacking loopback traffic only adds start-up stalls and link breakage). User-configured external LLM/embedding/reranker endpoints (`[llm.*]`) keep the system proxy (a corporate network may depend on it for outbound access).
 
@@ -457,6 +452,8 @@ Locked by `retired_memory_graph_keys_are_rejected` in `crates/lingtai-server/src
 Default flipped on 2026-12-14 (Occam batch D) — **no startup failure either way, but the default posture changed**: `[mcp] skills_supply` now defaults to `false` (§14). A config that relied on the old default loses the native MCP skills face on upgrade — a Claude Code that had approved `lingtai:lingtai-<id>` skills sees its skills list disappear; set `skills_supply = true` explicitly to restore it. A config that already sets the key explicitly is unaffected. The same batch retired the `skill-md` generate target and the `skill_list` / `skill_read` tools — those edges are in [deployment.md](deployment.md) §4.3.
 
 **Removed on 2026-12-15 (Occam batch F) — startup failure by design**: a config carrying `[dream] audit_sample` or `[governance] audit_auto_confidence` fails startup with the key named; delete the two lines. Both sample configs carried `audit_sample = 20` as an effective line until this batch, so a deployment set up from either sample hits this on upgrade (`audit_auto_confidence` was a comment line in both). The audit pass they steered is retired — its judge now runs once per candidate memory inside encode (the write-time check, [docs/architecture.md](architecture.md) §7.4), so the token volume of the encode stage is roughly 2.2–3.4× what it was; `[dream] audit_on_write = false` turns both write-time checks off.
+
+**Removed on 2026-12-16 (Occam batch H) — startup/load failure by design**: a config carrying the `[gen]` section (server side, §8) fails startup with the section named; a client config carrying `client.shared_cache_dir` fails to load with the key named — both sample configs carried the `[gen]` section until this batch, and deployments that copied it must delete it before upgrading. The same batch flipped `[dream] promote` to **default false** (§6) — no startup failure, but default deployments stop auto-promoting on upgrade; set `dream.promote = true` explicitly to keep it. Full upgrade notes in [docs/deployment.md](deployment.md) §4.3.
 
 **Unknown keys**: every config struct on the server and the client rejects unrecognized keys (`deny_unknown_fields`) — a misspelled or obsolete key in any section fails the TOML parse and the error names the key; no section or sub-table accepts a key silently while the default stays in effect (sub-tables such as `[llm.chat]` reject unknown keys too). The LLM settings face (Web UI and `PUT /api/system/settings/llm`) likewise accepts only the defined fields of each slot.
 

@@ -234,8 +234,9 @@ audit_on_write = true      # encode 写入时检查（两道，共用本开关�
                             # 一并短路
 promote = false             # 晋升级总开关（L1 personal→project 晋升 + L2
                             # project→team 泛化，entity 之后同轮）；false =
-                            # 整体短路；缺省开的零动作由 ACL 资格门保证
-                            #（无 project ACL 行的部署晋升级全程零动作）
+                            # 整体短路；缺省关（奥卡姆批 H）——收益兑现前提
+                            #（project/team 映射 + ACL + chat 模型）在个人与
+                            # 缺省团队部署普遍不成立，要用的显式设 true
 promote_scan = 500          # 晋升级每轮候选上限（无水位、取最近 active 记忆
                             # 窗口；0 = 关闭晋升级）
 promote_confidence_floor = 0.7  # L1 晋升低置信人审阈值：LLM 判 worth 而
