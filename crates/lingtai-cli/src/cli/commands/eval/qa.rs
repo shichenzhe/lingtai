@@ -401,12 +401,17 @@ struct GraphOnlyResponse {
     graph_hits: Vec<lingtai_mcp::GraphHitDto>,
 }
 
+/// graph_hits 取数的锚定 scope 集：synth 语料的两个 personal 槽 +
+/// `personal:default`（transcripts 蒸馏记忆的落点——pipeline 臂/外部
+/// 数据集库的实体图在缺省 scope；synth 库该 scope 恒空，多取一路无害）。
+/// team scope 恒空图不取。
+const GRAPH_SCOPES: [&str; 3] = ["personal:eval", "personal:beta", "personal:default"];
+
 /// `--qa-context-graph` 的 graph_hits 取数：逐 personal scope 锚定
-/// （graph_hits 的锚定单点只认精确 personal scope——语料两个 personal
-/// scope 各取一路，team scope 恒空图不取）。limit=1：hits 与本臂无关
-/// （图块只消费 additive 键），最小化检索开销。失败硬中断：与 QA 链
-/// chat 失败同口径（eval 自起 serve，静默吞掉反而掩盖回归）。只进 QA
-/// 生成链，不进检索打分。
+/// （graph_hits 的锚定单点只认精确 personal scope）。limit=1：hits 与
+/// 本臂无关（图块只消费 additive 键），最小化检索开销。失败硬中断：与
+/// QA 链 chat 失败同口径（eval 自起 serve，静默吞掉反而掩盖回归）。只进
+/// QA 生成链，不进检索打分。
 pub(super) async fn fetch_graph_hits(
     backend: &RestBackend,
     query: &str,
@@ -415,10 +420,7 @@ pub(super) async fn fetch_graph_hits(
         .build()
         .context("构造 graph_hits 取数客户端")?;
     let mut all = Vec::new();
-    for scope in super::dataset::SCOPES
-        .iter()
-        .filter(|s| s.starts_with("personal:"))
-    {
+    for scope in GRAPH_SCOPES {
         let mut url = backend
             .base
             .join("/api/search")
