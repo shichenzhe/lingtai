@@ -870,14 +870,7 @@ async fn multi() -> (Fixture, [String; 4]) {
         create_user_via_api(&app, BOOTSTRAP, "omar", false).await,
         create_user_via_api(&app, BOOTSTRAP, "xu", false).await,
     ];
-    (
-        Fixture {
-            app,
-            lt,
-            _dir: dir,
-        },
-        [rita, wanda, omar, xu],
-    )
+    (Fixture { app, lt, _dir: dir }, [rita, wanda, omar, xu])
 }
 
 /// 单 token（恒超管）与无鉴权两种部署形态，同一套种子。
@@ -890,11 +883,7 @@ async fn plain_app(single_token: bool) -> Fixture {
     } else {
         build_router(state)
     };
-    Fixture {
-        app,
-        lt,
-        _dir: dir,
-    }
+    Fixture { app, lt, _dir: dir }
 }
 
 /// 直落一条 active 行，返回 id。
@@ -978,11 +967,7 @@ async fn text(resp: axum::http::Response<Body>) -> String {
         .unwrap();
     String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
 }
-```
 
-请求与断言的辅助（接在同一文件里）：
-
-```rust
 /// 无会话（2026-07-28 代际）的 `/mcp` 请求 → JSON-RPC 消息（SSE 体与
 /// 直接 JSON 体都收，取首个含 result 或 error 的）。
 async fn mcp_rpc(
@@ -1048,7 +1033,12 @@ async fn tool_as(
     .await
 }
 
-async fn tool(app: &axum::Router, auth: &str, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+async fn tool(
+    app: &axum::Router,
+    auth: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
     tool_as(app, Some(auth), name, arguments).await
 }
 
@@ -1101,7 +1091,11 @@ fn bearer(token: &str) -> String {
 }
 
 /// 直连 `memory_search`（查询恒为 KW）的命中 id 集合；被拒时返回文案。
-async fn mcp_search_ids(app: &axum::Router, auth: &str, scope: Option<&str>) -> Result<Vec<String>, String> {
+async fn mcp_search_ids(
+    app: &axum::Router,
+    auth: &str,
+    scope: Option<&str>,
+) -> Result<Vec<String>, String> {
     let mut args = serde_json::json!({ "query": KW });
     if let Some(s) = scope {
         args["scope"] = serde_json::json!(s);
@@ -1114,7 +1108,11 @@ async fn mcp_search_ids(app: &axum::Router, auth: &str, scope: Option<&str>) -> 
 }
 
 /// REST `/api/search`（查询恒为 KW）的命中 id 集合；非 200 时返回状态码。
-async fn rest_search_ids(app: &axum::Router, auth: &str, scope: Option<&str>) -> Result<Vec<String>, StatusCode> {
+async fn rest_search_ids(
+    app: &axum::Router,
+    auth: &str,
+    scope: Option<&str>,
+) -> Result<Vec<String>, StatusCode> {
     let mut uri = format!("/api/search?q={KW}");
     if let Some(s) = scope {
         uri.push_str("&scope=");
@@ -1163,6 +1161,7 @@ async fn skill_names(app: &axum::Router, auth: Option<&str>) -> Vec<String> {
 }
 ```
 
+
 - [ ] **Step 2: 写用例（接在同一文件里）**
 
 ```rust
@@ -1171,15 +1170,50 @@ async fn skill_names(app: &axum::Router, auth: Option<&str>) -> Vec<String> {
 #[tokio::test]
 async fn search_matches_rest_for_every_grant() {
     let (fx, [rita, wanda, omar, xu]) = multi().await;
-    let eng_a = seed(&fx.lt, "team:eng", &format!("{KW} 团队库样本甲"), MemoryType::Semantic).await;
-    let eng_b = seed(&fx.lt, "team:eng", &format!("{KW} 团队库样本乙"), MemoryType::Semantic).await;
-    let rita_own = seed(&fx.lt, "personal:rita", &format!("{KW} rita 本人样本"), MemoryType::Semantic).await;
-    seed(&fx.lt, "team:sec", &format!("{KW} 私有团队样本"), MemoryType::Semantic).await;
-    for (name, token) in [("rita", &rita), ("wanda", &wanda), ("omar", &omar), ("xu", &xu)] {
+    let eng_a = seed(
+        &fx.lt,
+        "team:eng",
+        &format!("{KW} 团队库样本甲"),
+        MemoryType::Semantic,
+    )
+    .await;
+    let eng_b = seed(
+        &fx.lt,
+        "team:eng",
+        &format!("{KW} 团队库样本乙"),
+        MemoryType::Semantic,
+    )
+    .await;
+    let rita_own = seed(
+        &fx.lt,
+        "personal:rita",
+        &format!("{KW} rita 本人样本"),
+        MemoryType::Semantic,
+    )
+    .await;
+    seed(
+        &fx.lt,
+        "team:sec",
+        &format!("{KW} 私有团队样本"),
+        MemoryType::Semantic,
+    )
+    .await;
+    for (name, token) in [
+        ("rita", &rita),
+        ("wanda", &wanda),
+        ("omar", &omar),
+        ("xu", &xu),
+    ] {
         let auth = bearer(token);
         assert_same_as_rest(&fx.app, &auth, None, &format!("{name} 缺省检索")).await;
         for scope in ["team:eng", "team:eng*", "team:sec", "personal:rita"] {
-            assert_same_as_rest(&fx.app, &auth, Some(scope), &format!("{name} scope={scope}")).await;
+            assert_same_as_rest(
+                &fx.app,
+                &auth,
+                Some(scope),
+                &format!("{name} scope={scope}"),
+            )
+            .await;
         }
     }
     // 逐项点明（上面的集合比较可能两边都是空集）
@@ -1189,7 +1223,9 @@ async fn search_matches_rest_for_every_grant() {
         "reader 缺省检索 = 团队库两条 + 本人一条"
     );
     assert_eq!(
-        mcp_search_ids(&fx.app, &bearer(&xu), Some("team:eng")).await.unwrap(),
+        mcp_search_ids(&fx.app, &bearer(&xu), Some("team:eng"))
+            .await
+            .unwrap(),
         sorted([&eng_a, &eng_b]),
         "没有任何授权的用户读得到内部档位的团队库"
     );
@@ -1214,7 +1250,13 @@ async fn search_matches_rest_for_every_grant() {
 #[tokio::test]
 async fn acl_rows_decide_what_team_members_can_do() {
     let (fx, [rita, wanda, omar, xu]) = multi().await;
-    let eng = seed(&fx.lt, "team:eng", &format!("{KW} 团队库样本"), MemoryType::Semantic).await;
+    let eng = seed(
+        &fx.lt,
+        "team:eng",
+        &format!("{KW} 团队库样本"),
+        MemoryType::Semantic,
+    )
+    .await;
     let before = row_count(&fx.lt).await;
 
     for token in [&rita, &xu] {
@@ -1250,18 +1292,26 @@ async fn acl_rows_decide_what_team_members_can_do() {
     assert_eq!(row_count(&fx.lt).await, before, "被拒的写入不落任何行");
 
     // 读得到
-    let got = payload(&tool(&fx.app, &bearer(&rita), "memory_get", serde_json::json!({ "id": eng })).await);
+    let got = payload(
+        &tool(
+            &fx.app,
+            &bearer(&rita),
+            "memory_get",
+            serde_json::json!({ "id": eng }),
+        )
+        .await,
+    );
     assert_eq!(got["scope"], serde_json::json!("team:eng"));
 
     // writer：新增与提案都落 pending，目标行不被改动，确认提醒仍拒
     let wanda = bearer(&wanda);
     let added = payload(
-        tool(
+        &tool(
             &fx.app,
             &wanda,
             "memory_add",
             serde_json::json!({
-                "type": "semantic", "scope": "team:eng", "body": "写手写入的样本正文"
+                "type": "semantic", "scope": "team:eng", "body": "写手写入的一条样本正文"
             }),
         )
         .await,
@@ -1269,7 +1319,7 @@ async fn acl_rows_decide_what_team_members_can_do() {
     assert_eq!(added["scope"], serde_json::json!("team:eng"));
     assert_eq!(added["status"], serde_json::json!("pending"));
     let proposal = payload(
-        tool(
+        &tool(
             &fx.app,
             &wanda,
             "memory_edit",
@@ -1288,15 +1338,23 @@ async fn acl_rows_decide_what_team_members_can_do() {
         "目标行正文不被提案改动"
     );
     assert!(
-        refused(&tool(&fx.app, &wanda, "reminder_ack", serde_json::json!({ "id": eng })).await)
-            .contains("admin"),
+        refused(
+            &tool(
+                &fx.app,
+                &wanda,
+                "reminder_ack",
+                serde_json::json!({ "id": eng })
+            )
+            .await
+        )
+        .contains("admin"),
         "writer 确认提醒须拒"
     );
 
     // admin：确认提醒成功
     let fired = seed_due_fired(&fx.lt, "team:eng").await;
     let acked = payload(
-        tool(
+        &tool(
             &fx.app,
             &bearer(&omar),
             "reminder_ack",
@@ -1311,14 +1369,20 @@ async fn acl_rows_decide_what_team_members_can_do() {
 #[tokio::test]
 async fn private_team_is_closed_to_non_members() {
     let (fx, [_rita, _wanda, _omar, xu]) = multi().await;
-    let sec = seed(&fx.lt, "team:sec", &format!("{KW} 私有团队样本"), MemoryType::Semantic).await;
+    let sec = seed(
+        &fx.lt,
+        "team:sec",
+        &format!("{KW} 私有团队样本"),
+        MemoryType::Semantic,
+    )
+    .await;
     let xu = bearer(&xu);
     assert!(
         mcp_search_ids(&fx.app, &xu, None).await.unwrap().is_empty(),
         "非成员的缺省检索看不到 private 团队"
     );
     let msg = refused(
-        tool(
+        &tool(
             &fx.app,
             &xu,
             "memory_search",
@@ -1335,12 +1399,14 @@ async fn private_team_is_closed_to_non_members() {
 
     let beck = bearer(&create_user_via_api(&fx.app, BOOTSTRAP, "beck", false).await);
     assert_eq!(
-        mcp_search_ids(&fx.app, &beck, Some("team:sec")).await.unwrap(),
+        mcp_search_ids(&fx.app, &beck, Some("team:sec"))
+            .await
+            .unwrap(),
         vec![sec.clone()],
         "成员读得到 private 团队"
     );
     let msg = refused(
-        tool(
+        &tool(
             &fx.app,
             &beck,
             "memory_add",
@@ -1356,24 +1422,48 @@ async fn private_team_is_closed_to_non_members() {
 #[tokio::test]
 async fn skills_supply_follows_visibility() {
     let (fx, [_rita, _wanda, _omar, xu]) = multi().await;
-    let eng = seed(&fx.lt, "team:eng", "团队库的技能正文", MemoryType::Procedural).await;
-    let rita_skill = seed(&fx.lt, "personal:rita", "他人个人库的技能正文", MemoryType::Procedural).await;
-    let sec = seed(&fx.lt, "team:sec", "私有团队库的技能正文", MemoryType::Procedural).await;
+    let eng = seed(
+        &fx.lt,
+        "team:eng",
+        "团队库的一条技能正文",
+        MemoryType::Procedural,
+    )
+    .await;
+    let rita_skill = seed(
+        &fx.lt,
+        "personal:rita",
+        "他人个人库的技能正文",
+        MemoryType::Procedural,
+    )
+    .await;
+    let sec = seed(
+        &fx.lt,
+        "team:sec",
+        "私有团队库的技能正文",
+        MemoryType::Procedural,
+    )
+    .await;
     let name = |id: &str| format!("lingtai-{id}");
     assert_eq!(
         skill_names(&fx.app, Some(&bearer(&xu))).await,
         [name(&eng)],
         "没有任何授权的用户只见到内部档位团队库的技能"
     );
-    let beck = bearer(create_user_via_api(&fx.app, BOOTSTRAP, "beck", false).await);
+    let beck = bearer(&create_user_via_api(&fx.app, BOOTSTRAP, "beck", false).await);
     assert_eq!(
         skill_names(&fx.app, Some(&beck)).await,
-        sorted([&eng, &sec]).iter().map(|s| name(s)).collect::<Vec<_>>(),
+        sorted([&eng, &sec])
+            .iter()
+            .map(|s| name(s))
+            .collect::<Vec<_>>(),
         "成员见到自己团队的技能"
     );
     assert_eq!(
         skill_names(&fx.app, Some(&bearer(BOOTSTRAP))).await,
-        sorted([&eng, &rita_skill, &sec]).iter().map(|s| name(s)).collect::<Vec<_>>(),
+        sorted([&eng, &rita_skill, &sec])
+            .iter()
+            .map(|s| name(s))
+            .collect::<Vec<_>>(),
         "超管见全域"
     );
     let msg = mcp_rpc(
@@ -1385,7 +1475,10 @@ async fn skills_supply_follows_visibility() {
     .await;
     assert_eq!(msg["error"]["code"], serde_json::json!(-32602), "{msg}");
     assert!(
-        msg["error"]["message"].as_str().unwrap().contains("skill 不在供给面"),
+        msg["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("skill 不在供给面"),
         "不可见的技能取不到：{msg}"
     );
 }
@@ -1395,13 +1488,37 @@ async fn skills_supply_follows_visibility() {
 #[tokio::test]
 async fn privileged_deployments_unchanged() {
     let (fx, [_rita, _wanda, _omar, _xu]) = multi().await;
-    let sec = seed(&fx.lt, "team:sec", &format!("{KW} 私有团队样本"), MemoryType::Semantic).await;
-    let rita_row = seed(&fx.lt, "personal:rita", &format!("{KW} 他人个人库样本"), MemoryType::Semantic).await;
+    let sec = seed(
+        &fx.lt,
+        "team:sec",
+        &format!("{KW} 私有团队样本"),
+        MemoryType::Semantic,
+    )
+    .await;
+    let rita_row = seed(
+        &fx.lt,
+        "personal:rita",
+        &format!("{KW} 他人个人库样本"),
+        MemoryType::Semantic,
+    )
+    .await;
     privileged_calls(&fx.app, Some(&bearer(BOOTSTRAP)), &sec, &rita_row).await;
     for single_token in [true, false] {
         let fx = plain_app(single_token).await;
-        let sec = seed(&fx.lt, "team:sec", &format!("{KW} 私有团队样本"), MemoryType::Semantic).await;
-        let rita_row = seed(&fx.lt, "personal:rita", &format!("{KW} 他人个人库样本"), MemoryType::Semantic).await;
+        let sec = seed(
+            &fx.lt,
+            "team:sec",
+            &format!("{KW} 私有团队样本"),
+            MemoryType::Semantic,
+        )
+        .await;
+        let rita_row = seed(
+            &fx.lt,
+            "personal:rita",
+            &format!("{KW} 他人个人库样本"),
+            MemoryType::Semantic,
+        )
+        .await;
         let auth = single_token.then(|| bearer(BOOTSTRAP));
         privileged_calls(&fx.app, auth.as_deref(), &sec, &rita_row).await;
     }
@@ -1415,11 +1532,27 @@ async fn privileged_calls(app: &axum::Router, auth: Option<&str>, sec: &str, rit
         serde_json::json!({ "query": KW, "scope": "team:sec" }),
     )
     .await;
-    assert_eq!(hit_ids(&payload(&search)), vec![sec.to_string()], "private 团队照常可读");
-    let got = payload(&tool_as(app, auth, "memory_get", serde_json::json!({ "id": rita_row })).await);
-    assert_eq!(got["scope"], serde_json::json!("personal:rita"), "他人个人库照常可读");
+    assert_eq!(
+        hit_ids(&payload(&search)),
+        vec![sec.to_string()],
+        "private 团队照常可读"
+    );
+    let got = payload(
+        &tool_as(
+            app,
+            auth,
+            "memory_get",
+            serde_json::json!({ "id": rita_row }),
+        )
+        .await,
+    );
+    assert_eq!(
+        got["scope"],
+        serde_json::json!("personal:rita"),
+        "他人个人库照常可读"
+    );
     let added = payload(
-        tool_as(
+        &tool_as(
             app,
             auth,
             "memory_add",
@@ -1427,8 +1560,11 @@ async fn privileged_calls(app: &axum::Router, auth: Option<&str>, sec: &str, rit
         )
         .await,
     );
-    assert_eq!(added["scope"], serde_json::json!("team:eng*"), "尾星照常可存");
-}
+    assert_eq!(
+        added["scope"],
+        serde_json::json!("team:eng*"),
+        "尾星照常可存"
+    );
 }
 
 /// 他人个人库上的读权不延伸到会话原文（wire 级）：xu 有 `personal:rita` 的
@@ -1475,7 +1611,15 @@ async fn shared_personal_library_hides_transcripts() {
         .unwrap();
 
     async fn entry(fx: &Fixture, auth: &str, id: &str) -> serde_json::Value {
-        let got = payload(&tool(&fx.app, auth, "source_view", serde_json::json!({ "id": id })).await);
+        let got = payload(
+            &tool(
+                &fx.app,
+                auth,
+                "source_view",
+                serde_json::json!({ "id": id }),
+            )
+            .await,
+        );
         assert_eq!(got["memory"]["id"], serde_json::json!(id), "持有行返回");
         got["sources"][0].clone()
     }
@@ -1488,8 +1632,10 @@ async fn shared_personal_library_hides_transcripts() {
     assert_eq!(e["status"], "exact", "库主本人照常回溯");
     assert_eq!(e["content"], serde_json::json!(content));
 }
-
 ```
+
+
+- 代码块已按提交 `44664ebe` 的实际文件回写（格式化后的形态；Step 1 原来的两个代码块并成一个）。原稿照抄编译不过：一处多余的右花括号、七处多行调用漏了借用、两处样本正文不到记忆正文的最小长度（10 个字符）；逐字誊写的实现者修了这些，断言、用例名、常量与拒绝文案没有动。
 
 - [ ] **Step 3: 跑新用例**
 
