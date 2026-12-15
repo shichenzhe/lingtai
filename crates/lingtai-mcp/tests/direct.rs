@@ -3143,8 +3143,8 @@ async fn wire_text(
     name: &str,
     args: serde_json::Value,
 ) -> (bool, String) {
-    // 协议层 Err（invalid_params 等工具 Err 的传播形态——memory_search 钳制
-    // 同款）与 is_error 内容两径都归入错误路径
+    // 协议层 Err（invalid_params 等工具 Err 的传播形态——memory_search 的
+    // 授权拒绝同款）与 is_error 内容两径都归入错误路径
     let got = match client
         .call_tool(
             rmcp::model::CallToolRequestParams::new(name.to_string())
@@ -3309,8 +3309,8 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     assert!(out.transcript_hits.is_none(), "无命中键缺席");
 }
 
-/// direct 面 owner 钳制（search_as）：会话身份 owner 锚定本人段域——
-/// `Some("alice")` 只检 alice 的段（非超管工具层钳制的直连语义）；
+/// direct 面 owner 锚定（search_as）：会话身份 owner 锚定本人段域——
+/// `Some("alice")` 只检 alice 的段（非超管经工具层传入的会话用户名）；
 /// 缺省 None 回落配置 trusted-operator。
 #[tokio::test]
 async fn direct_search_as_owner_scopes_transcript_channel() {

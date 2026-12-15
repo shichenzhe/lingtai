@@ -360,10 +360,9 @@ pub trait MemoryBackend: Send + Sync {
         view: Option<&ScopeView>,
     ) -> anyhow::Result<MemorySearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
-    /// skill 目录面：active procedural 记忆专属列表——`lingtai skills` 目录与
-    /// 原生 skills 供给面的后端契约（type=procedural + status=active + TTL 过期行
-    /// 隐身，offset=0；limit 由调用方钳制，scope 段语法透传存储层；`view` 是
-    /// 行级可见谓词，见 [`Self::search_as`]）。
+    /// skill 目录面：active procedural 记忆专属列表——`lingtai skills` 目录与原生
+    /// skills 供给面的后端契约（type=procedural + status=active + TTL 过期行隐身，
+    /// offset=0；limit 由调用方钳制，scope 段语法透传；`view` 见 [`Self::search_as`]）。
     async fn list_skills(
         &self,
         scope: Option<&str>,
@@ -881,7 +880,8 @@ impl MemServer {
     /// 指针 / `lt:promote:` L1 晋升件→个人库原件 / `lt:generalize:` L2
     /// 泛化件→项目库原件）关联记忆概要（archived 原件亦可
     /// 下钻，不递归）；changed/missing 附防误读 note；单指针回溯基础设施
-    /// 失败折 kind=error entry 不炸聚合。持有记忆行与记忆指针族条目须可读。
+    /// 失败折 kind=error entry 不炸聚合。持有记忆行与记忆指针族条目须可读；
+    /// 持有行在他人个人库里时会话原文条目折 missing。
     #[tool(
         name = "source_view",
         description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers — and `lt:promote:`/`lt:generalize:` promotion pointers (M44: promoted project/team rows trace back to their personal/project originals) — resolve to the linked memory rows (for `lt:e:` upgrade archives originals in the same round; `lt:promote:`/`lt:generalize:` originals are never modified — promote copies, never moves) as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with memory_get/source_view. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}; kind=error entries carry {error} — that pointer's trace failed at the infrastructure level (transport / 5xx / decode drift) and is isolated per pointer; other entries are unaffected. Returns null when the memory id is not found."

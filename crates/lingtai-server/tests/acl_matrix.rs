@@ -1409,11 +1409,11 @@ async fn missing_memory_keeps_404_and_empty_versions() {
 /// streamable-http initialize 的协议形状请求体（与 accept-m8/auth.rs 同形）。
 const MCP_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
 
-/// 多用户模式：直挂 `/mcp` 普通用户 initialize 照常 200 建会话（M76
-/// 「非超管一律 403」的旧门已退役：工具层按角色授权
-/// 〔lingtai-mcp 的 scope 入口与目标行判定，角色与 REST 面同一套〕
-/// 护持下直连不再需要超管身份；原门的存在理由——rmcp 会话层不逐请求
-/// 携带身份、scope 客户端声明可越权——已被 M76 身份贯穿根除）；
+/// 多用户模式：直挂 `/mcp` 普通用户 initialize 照常 200 建会话（「非超管
+/// 一律 403」的旧门已退役：工具层按角色授权——lingtai-mcp 的 scope 入口与
+/// 目标行判定，角色与 REST 面同一套——直连不再需要超管身份；原门的存在
+/// 理由——rmcp 会话层不逐请求携带身份、scope 客户端声明可越权——已被
+/// 身份贯穿根除）；
 /// superadmin 照旧 200；坏 token 仍 401（token 门在最外层，先于一切身份语义）。
 #[tokio::test]
 async fn mcp_direct_mount_allows_non_super_in_multi_user_mode() {
@@ -1434,7 +1434,7 @@ async fn mcp_direct_mount_allows_non_super_in_multi_user_mode() {
     assert_eq!(
         resp.status(),
         StatusCode::OK,
-        "多用户模式非超管直挂 /mcp 应可用（M76 按角色授权护持）"
+        "多用户模式非超管直挂 /mcp 应可用（工具层按角色授权护持）"
     );
 
     // root（超管）initialize → 200（会话可建）

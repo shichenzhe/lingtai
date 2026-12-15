@@ -4,7 +4,7 @@
 //! tests/oauth_as.rs 的 build_app——测试文件独立惯例，不 import 其它
 //! 测试文件）。
 //!
-//! 语义锚（M76 R-M76-4 起）：
+//! 语义锚：
 //! - /mcp 门退役：普通用户 JWT 直连可用、按角色访问（不传 scope = 跨库
 //!   检索只留本人可见行；显式指向没有读权的 scope → invalid_params
 //!   「身份无权」）；超管 JWT 自由（既有断言不动）；
@@ -699,12 +699,12 @@ async fn full_flow_normal_user_mcp_gated_by_role() {
         assert_eq!(resp.status(), StatusCode::OK, "种子批转 {sid}");
     }
 
-    // /mcp initialize：非 403——M9-T4 门退役后是 MCP 协议响应（200 建会话）
+    // /mcp initialize：非 403——「非超管一律 403」的旧门已退役，是 MCP 协议响应
     let resp = mcp_initialize(&fxt.app, Some(&format!("Bearer {jwt}"))).await;
     assert_eq!(
         resp.status(),
         StatusCode::OK,
-        "普通用户 JWT 应得 MCP 协议响应（M9-T4 门退役，非 403）"
+        "普通用户 JWT 应得 MCP 协议响应（旧门已退役，非 403）"
     );
 
     // 同 JWT memory_search scope 缺省 → 跨库检索只留本人可见行：双命中查询

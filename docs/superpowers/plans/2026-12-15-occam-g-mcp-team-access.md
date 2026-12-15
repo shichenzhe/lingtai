@@ -789,7 +789,8 @@ use lingtai_server::{
     AppState, build_router, build_router_with_auth, build_router_with_identities,
 };
 use lingtai_store::backend::{Role, Visibility};
-use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
+use lingtai_types::pointer::content_hash16;
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（建号与播种用）。
@@ -1428,6 +1429,66 @@ async fn privileged_calls(app: &axum::Router, auth: Option<&str>, sec: &str, rit
     );
     assert_eq!(added["scope"], serde_json::json!("team:eng*"), "尾星照常可存");
 }
+}
+
+/// 他人个人库上的读权不延伸到会话原文（wire 级）：xu 有 `personal:rita` 的
+/// reader 行，读 rita 带 `lt:t:` 指针的记忆——持有行返回，会话原文条目是
+/// missing 且无 content；库主本人经同一入口回溯得到原文。
+#[tokio::test]
+async fn shared_personal_library_hides_transcripts() {
+    let (fx, [rita, _wanda, _omar, xu]) = multi().await;
+    fx.lt
+        .store
+        .set_acl("personal:rita", "xu", Role::Reader)
+        .await
+        .unwrap();
+    let content = "rita 的会话原文：密钥轮换定在周四。";
+    fx.lt
+        .capture_transcript(&NewTranscript {
+            owner: "rita".into(),
+            machine: "mac-r".into(),
+            project: "lingtai".into(),
+            session_id: "s-r".into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+            untrusted: false,
+        })
+        .await
+        .unwrap();
+    let rita_row = fx
+        .lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:rita".into(),
+            title: None,
+            body: "rita 的记忆正文。".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![format!("lt:t:mac-r:s-r:{}", content_hash16(content))],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+        })
+        .await
+        .unwrap();
+
+    async fn entry(fx: &Fixture, auth: &str, id: &str) -> serde_json::Value {
+        let got = payload(&tool(&fx.app, auth, "source_view", serde_json::json!({ "id": id })).await);
+        assert_eq!(got["memory"]["id"], serde_json::json!(id), "持有行返回");
+        got["sources"][0].clone()
+    }
+
+    let e = entry(&fx, &bearer(&xu), &rita_row.id).await;
+    assert_eq!(e["kind"], "transcript");
+    assert_eq!(e["status"], "missing", "他人的会话原文折 missing");
+    assert!(e["content"].is_null(), "不出原文");
+    let e = entry(&fx, &bearer(&rita), &rita_row.id).await;
+    assert_eq!(e["status"], "exact", "库主本人照常回溯");
+    assert_eq!(e["content"], serde_json::json!(content));
+}
+
 ```
 
 - [ ] **Step 3: 跑新用例**
@@ -1435,7 +1496,7 @@ async fn privileged_calls(app: &axum::Router, auth: Option<&str>, sec: &str, rit
 先 `cargo fmt --all`（上面的代码块按 100 列排版后会重排几处长行），再
 
 Run: `cargo test -p lingtai-server --test mcp_team_access`
-Expected: 5 个用例 PASS。
+Expected: 6 个用例 PASS。
 
 - [ ] **Step 4: 提交**
 
@@ -1471,8 +1532,8 @@ git commit -m "test(server): MCP 直连面的团队权限集成测试——角�
 **Tool-layer authorization** — a serve `/mcp` direct-connection session (static token, cookie, or OAuth JWT alike) is authorized by the same role model as the REST face (`ScopeGuard`: explicit ACL rows → team membership → personal ownership → private scope meta). Nothing is silently rewritten — a denied call is a tool error `invalid_params` whose message starts with `身份无权` and names the missing role (`reader` / `writer` / `admin`):
 
 - `memory_search`: an absent scope searches every row the session user can see (own library, own project libraries, team/project libraries with read access) — the same answer as REST `/api/search`; an explicit scope is judged on its star-stripped base with the `reader` role (leading/trailing whitespace is trimmed, an empty value is rejected);
-- `memory_get` / `source_view`: the holding row — and each memory-pointer entry — needs `reader` on its scope; another user's personal library stays denied unless an explicit ACL row grants it;
-- `memory_add`: an absent scope still lands in the caller's own `personal:<user>`; an explicit scope needs `writer` on its base; a trailing star is still not storable;
+- `memory_get` / `source_view`: the holding row — and each memory-pointer entry — needs `reader` on its scope; another user's personal library stays denied unless an explicit ACL row grants it — and even then `source_view` returns transcript entries as `missing`, so session text stays with its owner (the same answer as REST `/api/transcripts`);
+- `memory_add`: an absent scope still lands in the caller's own `personal:<user>` and passes the same `writer` gate (an explicit demotion row on the own library denies it); an explicit scope needs `writer` on its base; a trailing star is still not storable;
 - `memory_edit` / `memory_deprecate`: the target row needs `writer` (team/project proposals always stay pending for a human reviewer); `reminder_ack`: the target row needs `admin` on its scope;
 - `handoff_get` / `handoff_accept` sit behind the handoff visibility gate (sender / recipient / super admin — anyone else gets `null` / a not-found error, no existence leak), and `handoff_accept` is recipient-only even for a super admin; `handoff_list` narrows to the session user's own notes for non-super-admins;
 - super admin / no-auth sessions stay free — zero drift — and the `lingtai local` gateway is unaffected (it carries no tool-layer identity; the REST face judges by the gateway token); the **tool wire (names/parameter shapes/descriptions) is unchanged**.
@@ -1490,7 +1551,7 @@ git commit -m "test(server): MCP 直连面的团队权限集成测试——角�
 - `configuration.md:376`：改为「可见性：非超管会话的供给面只见本人库加有读权的团队 / 项目库（与 REST `/api/memories` 同一份行级可见视图）；超管 / 无鉴权见全库」。
 - `integrations.md:31`：把「直连在工具层身份钳制下可用——scope 锁 `personal:<sub>`、行级门；团队 / 项目库要走完整形态（网关）」改为「直连按角色授权，与 REST 面同一套 ACL / 成员 / 档位，团队 / 项目库可直接读写；`lingtai local` 网关形态能力等价」。
 - `deployment.md` §7.2：把「专用普通账号的直连在身份钳制下可用（scope 锁 `personal:<account>`…）」改为「专用普通账号的直连按该账号的角色授权——没有 ACL 行也不是团队成员时，权限恰好限于它自己的个人库；要给团队库访问权就给该账号加 ACL 行或成员名单」。
-- `testing.md:694` 与中文对应行：`with tool-layer clamping` → `with tool-layer role-based authorization`；并在这一条之后加一条「**MCP team-access family** (`tests/mcp_team_access.rs`, 5 cases) — role matrix over a real router: reader / writer / admin on a team library, a private team closed to non-members, search agreeing with REST `/api/search` for every grant, the skills supply face following visibility, privileged deployments unchanged」。
+- `testing.md:694` 与中文对应行：`with tool-layer clamping` → `with tool-layer role-based authorization`；并在这一条之后加一条「**MCP team-access family** (`tests/mcp_team_access.rs`, 6 cases) — role matrix over a real router: reader / writer / admin on a team library, a private team closed to non-members, search agreeing with REST `/api/search` for every grant, the skills supply face following visibility, transcript entries of another user's library returned as missing, privileged deployments unchanged」。
 
 - [ ] **Step 2: 终扫**
 

@@ -578,14 +578,15 @@ async fn team_members_act_by_member_role_across_subtree() {
             .0;
         assert_eq!(dto.scope, scope);
     }
-    // reader 成员：能检索团队库与子 scope（新写入的行是 pending、不可检索，
-    // 另播两条 active 行作检索样本），写不进（含子 scope）
+    // reader 成员：团队库与子 scope 的 active 行可检索（新写入的行是 pending、
+    // 不可检索，另播两条 active 行作检索样本；团队库是内部档位，已认证用户
+    // 都可读——读臂只作正向对照，判别成员角色的是写臂与 ack 臂），写不进
     seed(&lt, "team:eng", "成员检索样本 rolematrix 团队库").await;
     seed(&lt, "team:eng:sub", "成员检索样本 rolematrix 子 scope").await;
     assert_eq!(
         hit_scopes(&srv, id("rita", false), Some("team:eng*")).await,
         ["team:eng", "team:eng:sub"],
-        "成员角色可读团队库与子 scope"
+        "团队库与子 scope 的 active 行可检索"
     );
     assert_denied(
         srv.memory_add(add(Some("team:eng:sub"), "只读成员写入"), id("rita", false))
