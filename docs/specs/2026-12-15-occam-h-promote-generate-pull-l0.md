@@ -1,7 +1,7 @@
 # 奥卡姆批 H：promote 降可选、generate 收缩、`pull` 与 L0 退役、类型写入意图
 
 > 开工日期 2026-12-15；分支 `occam-h-promote-generate-pull-l0` 自批 D′ 尖端 `4d805d3c` 叠放（批 B–G、D′ 都停在合并确认点，未合入 main）。
-> 状态：进行中（规格撰写中）。
+> 状态：已收口，停在合并确认点（未合入 main、未推送；执行细节与读数见 §八）。
 
 总账 [`2026-12-12-occam-program.md`](2026-12-12-occam-program.md)：拆批 #7（Agent 选 semantic/feedback 类型负担多余、schema 不动）、#9（promote 根因是 MCP 团队权限，G → H）、#16（generate / pull / L0 各半：个人域多余）；批次表 H 行「promote 降可选，generate 收缩，`pull` 与 L0 退役，类型写入意图（依赖 G）」；跨批裁定 1（退役即删 + frozen-contracts 例外档案）、6（generate 只留 agents-md 与 claude-md）、8（批 B/C 后调度器不设门）。批 G 已补上团队权限（根因消除），批 D 已把 skill-md 移出 generate。事实底稿 `/tmp/lt-occam-h-research/facts.md`（只读研究代理对 `4d805d3c` 全量核验，控制者七处承重断言抽样亲核通过）。
 
@@ -122,4 +122,26 @@
 
 ## 八、收口记档
 
-（批次执行时滚动填写：执行形态、提交序列、执行中的改判、门读数、审查轨迹、停在合并确认点与合并时随动。）
+**执行形态**：控制者 + 五任务子代理（Task 1/2/3/5 sonnet、Task 4 haiku；每任务独立任务审查，Task 2 审查拦下 1 Critical、Task 1 审查拦下 2 Important、Task 5 审查附条件 2 Important——全部修复后收口）。
+
+**提交序列**（分支 `occam-h-promote-generate-pull-l0`，自批 D′ 尖端 `4d805d3c` 线性叠放）：`44466283` 规格 → `709bc53d` 计划 → `ab43bd6c` Task 1 promote 缺省 → `a8ce74c6` Task 2 L0 服务端与 store（77 文件 +209/−2486）→ `6e6fbfd1` Task 3 CLI 面（17 文件 +179/−2124）→ `202bbd1a` Task 4 MCP type 可选 → `b3f07fa0` Task 5 文档（22 文件 +187/−277）→ 收口记档一笔。
+
+**执行中的改判与裁定**：
+- Task 1：两件参考件 promote **值**随缺省翻 false（参考件冻结测试所迫，走审查方案 A）；报告的「lib 全量已覆盖」读数不成立——修复回合先取两红证据再修（166+2 → 168/0）。简报 Step 4 夹具前提与代码不符（16 测直调 promote_pass 不经配置），零夹具改动。
+- Task 2：迁移走降级路径（gen_cache DDL 留账、自愈块删——删 DDL 会炸 purge 级联/迁移表清单/truncate 三面）；两模板 [gen] 段被参考件测试逼出提前删；**研究断言「recent_session_transcripts 生产消费单点」被证伪**——ingest 侧六处读回换 list_transcripts，任务审查逐处判定语义等价（成员性断言不依赖排序、purged 过滤保持、生产幂等走 dream_state 水位）；审查拦下 mcp 替身转发漏删（Critical，实现者验证面恰好不含 lingtai-mcp——**派发镜头教训：契约变更先跑 workspace 级编译面再提交任务**）。
+- Task 3：补修 Task 2 波及的 13 处 CLI 测试 AppState 构造；`--epochs` 键名是计划猜错（按实际 finetune 三键写）；locales 删 10 键非 7（多删 3 个孤儿 ft_*，好于计划）。
+- Task 5：规格 §3.1「eval 显式关照旧成立」断言被证伪（eval 无自带 promote 注入），文档按代码事实写；审查补修两处 grep 盲区残留（api 热刷新槽列表 L0 chat、configuration [client] 行离线缓存，两语 4 行）。
+- 「计划与简报逐字文本落笔前对码」本批再添四例（断言消息流程词、夹具前提、--epochs 键名、eval 断言）——已滚动进项目记忆。
+
+**读数**（2026-12-16，尖端 `b3f07fa0`）：
+- **H-G1 确定性门四例全绿**：promote 缺省断言 2 测、`[gen]` 段拒绝 1、`shared_cache_dir` 键拒绝 1、clap 拒绝组（含 `lingtai pull`/两 target/finetune 三键四例）12 测、`memory_add` 省略 type 落 episodic 1 例。
+- **变异抽样**：缺省临时改回 true → `dream_promote_defaults_off` FAILED（杀）→ 还原 → 绿、树干净。
+- **全量门** `scripts/test-all.sh`：**2319 / 98 测试目标 / 0 失败 / 0 忽略**，rc=0（批 D′ 2361 / 101：目标 −3 恰对应三个删除的服务端测试文件〔session_summary 8 测 / llm_propagation 2 / hot_reload 2〕；用例净 −42，主要删除组 = 上述 12 + pull 16 + generate 收缩 10，新增 8 例拒绝/缺省/省略面）。
+- **验收** `scripts/accept-m3.sh`：ALL PASS（私有库 `lingtai_rpg`）。
+- 浏览器级不触发（`static/` 零改动——stats.js 明确不在本批面）。
+
+**已知边界补记**：模型接入设置热刷新/跨进程传播的 REST 级行为测试随 `/api/l0` 消失（机制保留、`llm_settings.rs` 7 单测仍在，记欠账 §七.5）；`gen_cache` 表留账停用；`docs/recipes/finetune-bge-m3.md` 已删（git 历史可寻）。
+
+**升级提醒**（已载 deployment 升级须知）：① `dream.promote` 缺省关——要保留显式设 `dream.promote = true`；② 服务端配置带 `[gen]` 段、客户端配置带 `shared_cache_dir` 键的存量部署升级即失败并报键名（删这两处再启动）；③ `lingtai pull` 子命令与 `generate --target cursor-rules|finetune-data` 不再合法；④ `GET /api/l0` 404；⑤ CLAUDE-memory.md 规范段变了（离线 fallback 条删除）——重跑 `lingtai install claude-code` 刷新已装副本。
+
+**停在合并确认点**：未合入 main、未推送。合并顺序 B → C → D → E → F → G → D′ → H。合并时随动：specs README 与总账行、docs/testing.md 标准句已随本批收口更新；frozen-contracts 例外档案第 10 条已载。

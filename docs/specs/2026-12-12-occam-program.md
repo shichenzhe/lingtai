@@ -43,7 +43,7 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 | E | edit / deprecate 个人域自动审，到期提醒的窗口与送达 | 都要行为门 |
 | F | audit 改写入时校验 | 先量 encode 的编造率 |
 | G | MCP 面团队权限 | 批 H 的根因，必须先行 |
-| H | promote 降可选，generate 收缩，`pull` 与 L0 退役，类型写入意图 | 依赖 G |
+| H | promote 降可选，generate 收缩，`pull` 与 L0 退役，类型写入意图 | 依赖 G——已收口（2026-12-16，spec `2026-12-15-occam-h-promote-generate-pull-l0.md`，停在合并确认点） |
 | I | entity 读数做实 | 是评测不是代码 |
 | J | 业务时间读取：一级 = 发生时间列 `occurred_at`（字段名由用户定）与时间过滤换轴；二级 = 有效期与「T 时刻为真」，视一级读数再定 | 新增功能，不属退役；as-of 的 `?at=` 去留并入此批设计 |
 
