@@ -730,10 +730,16 @@ struct SourceViewParams {
     id: String,
 }
 
+/// `type` 省略时的缺省记忆类型：episodic（升格 semantic 归服务端 dream 管线）。
+fn default_memory_type() -> String {
+    "episodic".into()
+}
+
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct MemoryAddParams {
-    /// 记忆类型（wire 参数名 `type`，与 memory_search 一致）。
-    #[serde(rename = "type")]
+    /// 记忆类型（wire 参数名 `type`，与 memory_search 一致）。省略 = episodic；
+    /// 升格 semantic 归服务端 dream 管线，不必自行标注。
+    #[serde(rename = "type", default = "default_memory_type")]
     r#type: String,
     body: String,
     #[serde(default)]
@@ -940,7 +946,7 @@ impl MemServer {
     /// scope 入口按写权判（尾星剥离后的段基）；普通用户没传 scope 时落本人库。
     #[tool(
         name = "memory_add",
-        description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending unless auto-approved). confidence is judged by the server, not by the caller — do not pass it. Optional occurred_at (RFC3339 with timezone): when the event happened or when you learned it — set it whenever the user mentions a date or a resolvable relative time; omit it for timeless facts (it defaults to now)."
+        description = "Add a memory. type is optional (omit = episodic; semantic promotion is the server dream pipeline's job — do not self-assign; user for durable profile facts, procedural for workflows); semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending unless auto-approved). confidence is judged by the server, not by the caller — do not pass it. Optional occurred_at (RFC3339 with timezone): when the event happened or when you learned it — set it whenever the user mentions a date or a resolvable relative time; omit it for timeless facts (it defaults to now)."
     )]
     async fn memory_add(
         &self,

@@ -78,6 +78,15 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         add_s["properties"].get("type").is_some(),
         "memory_add 参数名必须含 type: {add_s}"
     );
+    // type 可选缺省 episodic 的两个 wire 契约点：不进 required、default 进 schema
+    assert!(
+        add_s
+            .get("required")
+            .map(|r| r.as_array().unwrap().iter().any(|v| v == "type"))
+            != Some(true),
+        "memory_add 的 type 不在 required: {add_s}"
+    );
+    assert_eq!(add_s["properties"]["type"]["default"], "episodic");
     assert!(add_s["properties"].get("body").is_some());
     assert!(add_s["properties"].get("tags").is_some());
     let search_s = schema_of("memory_search");

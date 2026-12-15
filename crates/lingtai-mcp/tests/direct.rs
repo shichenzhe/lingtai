@@ -3551,6 +3551,40 @@ async fn memory_add_occurred_at_wire_normalized_and_default() {
     srv.await.unwrap().unwrap();
 }
 
+/// memory_add 省略 `type` 参数：缺省落 episodic（wire 响应与落库行一致）——
+/// 升格 semantic 归服务端 dream 管线，调用方不必自行标注。
+#[tokio::test]
+async fn memory_add_omitted_type_lands_episodic() {
+    use rmcp::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    let ms = MemServer::new(Arc::new(b), "personal:default");
+    let (srv_tx, cli_tx) = tokio::io::duplex(8192);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(cli_tx).await.unwrap();
+
+    // params 不带 type 字段调用 add
+    let (is_err, text) = wire_text(
+        &client,
+        "memory_add",
+        serde_json::json!({"body": "省略 type 的记忆正文样本"}),
+    )
+    .await;
+    assert!(!is_err, "省略 type 不应报错（缺省 episodic）: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["type"], "episodic", "响应缺省 episodic: {v}");
+    let row = lt.get(v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(row.type_, Ty::Episodic, "落库行 type = episodic");
+
+    client.cancel().await.unwrap();
+    srv.await.unwrap().unwrap();
+}
+
 /// ②④ reminder_ack 归零/幂等/未知 id 口径 + DTO 两读键呈现：挂账已 fire 行
 /// memory_get wire 呈现 trigger_at/fired_at 两键；reminder_ack → {acked:1} 双字段
 /// 归零（行保留可检索、memory_get 两键同时缺席）；重复 ack / 无 trigger 行 →
