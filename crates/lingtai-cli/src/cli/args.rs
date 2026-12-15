@@ -594,6 +594,15 @@ pub struct EvalArgs {
     /// 生效，缺省关 = 零漂移（零新增检索调用、报告零新键）
     #[arg(long)]
     pub qa_bootstrap_context: bool,
+    /// QA 上下文实体图臂：--qa-judge 的生成上下文在 title+body（与
+    /// transcript 块）之后追加 graph_hits 三元组文本（`实体 -谓词-> 实体`，
+    /// 逐 personal scope 锚定取数——serve 需 `[dream.entity_graph]`
+    /// enabled 且库有实体行）；臂间唯一差异 = 该块之有无；检索打分
+    /// （r@k/MRR）不受影响；报告 qa_judge 块加 context_graph: true 键；
+    /// 仅 --qa-judge 开时生效，缺省关 = 零漂移（零新增 REST 调用、报告
+    /// 零新键）
+    #[arg(long)]
+    pub qa_context_graph: bool,
     /// QA 逐查询分数明细（体积面收窄，opt-in）：报告 qa_judge 块
     /// 加 per_query 数组（元素 {idx, subset, score}——idx 与源数据集
     /// queries 行对齐，事后 join 文本可做任意拆分）；LOCOMO n≈1297 时
@@ -1531,6 +1540,7 @@ mod tests {
                 judge_form,
                 qa_context_date,
                 qa_bootstrap_context,
+                qa_context_graph: _,
                 qa_per_query,
                 qa_context_top,
                 qa_context_sweep: _,
@@ -1623,6 +1633,7 @@ mod tests {
                 judge_form: _,
                 qa_context_date,
                 qa_bootstrap_context,
+                qa_context_graph: _,
                 qa_per_query,
                 qa_context_top,
                 qa_context_sweep: _,

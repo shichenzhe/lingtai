@@ -202,6 +202,11 @@ pub(super) struct QaJudgeMetrics {
     /// 旗标关 = [`Option::is_none`] → 键不出现（报告逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bootstrap_context: Option<bool>,
+    /// `--qa-context-graph` 溯源键：开 = QA 生成上下文追加了 graph_hits
+    /// 三元组文本（entity 读数批的 graph 臂）；旗标关 = 键不出现
+    /// （报告逐字节零漂移）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) context_graph: Option<bool>,
     /// `--qa-context-sweep` 读数段（spec 2026-12-08-context-sweep）：per-k
     /// `{k, accuracy, n, delta_vs_first}`——干扰收益曲线（非单调 = 干扰
     /// 在场证据）；旗标关 = 键不出现（缺省报告逐字节零漂移）。

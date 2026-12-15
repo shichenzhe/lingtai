@@ -45,10 +45,10 @@ use pipeline::{
 };
 use qa::{
     JUDGE_MAX_TOKENS, JUDGE_SYSTEM_PROMPT, QA_CONTEXT_TOP, QA_PROGRESS_EVERY,
-    QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat, bootstrap_context_hits, ensure_qa_answers, judge_user,
-    merge_bootstrap_hits, parse_judge_form, qa_answer_of, qa_chat_cfg, qa_context,
-    qa_context_narrowed_note, qa_context_transcripts, qa_gen_empty_skip_line, qa_generate,
-    qa_progress_line, qa_skip_line,
+    QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat, bootstrap_context_hits, ensure_qa_answers,
+    fetch_graph_hits, judge_user, merge_bootstrap_hits, parse_judge_form, qa_answer_of,
+    qa_chat_cfg, qa_context, qa_context_graph_block, qa_context_narrowed_note,
+    qa_context_transcripts, qa_gen_empty_skip_line, qa_generate, qa_progress_line, qa_skip_line,
 };
 use report::{
     DatasetInfo, EvalReport, LatencyMetrics, PerQueryScore, PipelineInfo, QaJudgeMetrics, SubsetQa,
@@ -82,6 +82,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         judge_form,
         qa_context_date,
         qa_bootstrap_context,
+        qa_context_graph,
         qa_per_query,
         qa_context_top,
         qa_context_sweep,
@@ -187,6 +188,18 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         ensure_qa_answers(&dataset)?;
         let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
         let cfg = qa_chat_cfg(&extra)?;
+        // 判分端点分离（读数仪器面）：LINGTAI_EVAL_JUDGE_TOML 给出
+        // [llm.chat] 段时构造独立 judge 客户端；缺席 = 同主客户端
+        //（零漂移）。坏 TOML 早失败（与主配置同口径）。
+        let judge_extra = std::env::var("LINGTAI_EVAL_JUDGE_TOML").unwrap_or_default();
+        let judge_cfg =
+            if judge_extra.trim().is_empty() {
+                None
+            } else {
+                Some(qa_chat_cfg(&judge_extra).context(
+                    "解析 LINGTAI_EVAL_JUDGE_TOML 失败（判分端点分离——需 [llm.chat] 段）",
+                )?)
+            };
         // 宽上下文臂的超时放宽：200 条证据块的生成时长可远超缺省 60s
         // （lme haystack 单条更长，实测 60s 截断）；--qa-context-top > 50
         // 时挂 300s，缺省 5 不受影响（零漂移）；宽预算臂（
@@ -203,12 +216,23 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         };
         Some(QaChat {
             client,
-            judge_model: cfg.model,
+            judge_model: judge_cfg
+                .as_ref()
+                .map(|c| c.model.clone())
+                .unwrap_or_else(|| cfg.model.clone()),
             judge_form,
             // --qa-context-date：随 QA 链携带（qa 关时旗标闲置无效）
             context_date: qa_context_date,
             // --qa-bootstrap-context：同族随 QA 链携带（qa 关时闲置）
             bootstrap_context: qa_bootstrap_context,
+            // --qa-context-graph：同族随 QA 链携带（qa 关时闲置）
+            context_graph: qa_context_graph,
+            // 判分端点分离（LINGTAI_EVAL_JUDGE_TOML；缺席 = None 沿主客户端）
+            judge_client: judge_cfg
+                .as_ref()
+                .map(lingtai_llm::ChatClient::new)
+                .transpose()
+                .context("构造 judge 分离客户端失败（LINGTAI_EVAL_JUDGE_TOML）")?,
             // --qa-per-query：同族随 QA 链携带（qa 关路径到不了——
             // 依赖校验已拦；构造门按它置 per_query Some/None）
             per_query: qa_per_query,
@@ -697,6 +721,14 @@ async fn eval_body_sow(
                     None
                 };
                 let window: &[MemoryDto] = merged.as_deref().unwrap_or(&hits);
+                // --qa-context-graph：逐 personal scope 取 graph_hits
+                //（每查询一次，k-sweep 各 k 复用同一块——臂间唯一差异
+                // = 该块之有无）；失败硬中断（与 bootstrap 路同口径）
+                let graph_block = if chat.context_graph {
+                    qa_context_graph_block(&fetch_graph_hits(backend, &c.query).await?)
+                } else {
+                    String::new()
+                };
                 // k-sweep 臂（spec 2026-12-08-context-sweep）：同一命中集
                 // 只变进上下文条数——sweep 关 = 单值 [context_top] 循环体
                 // 恰为原行为（零漂移）；开 = 主链读数（score/per_query/
@@ -726,12 +758,21 @@ async fn eval_body_sow(
                         chrono::Utc::now(),
                         chat.transcript_ctx_budget,
                     );
-                    let ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
+                    let mut ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
                         (true, true) => String::new(),
                         (true, false) => tr_ctx,
                         (false, true) => mem_ctx,
                         (false, false) => format!("{mem_ctx}\n---\n{tr_ctx}"),
                     };
+                    // graph_hits 独立上下文块追加在末位（非空才接 ---
+                    // 分隔——空块零漂移）
+                    if !graph_block.is_empty() {
+                        if ctx.is_empty() {
+                            ctx = graph_block.clone();
+                        } else {
+                            ctx = format!("{ctx}\n---\n{graph_block}");
+                        }
+                    }
                     // 生成切 complete_with_usage（judge 沿
                     // complete——8-token 判分不进计量口径）；usage 逐题累计进
                     // 报告 qa_judge.token_usage。生成经
@@ -745,8 +786,10 @@ async fn eval_body_sow(
                         qa_prompt_tokens += completion.prompt_tokens;
                         qa_completion_tokens += completion.completion_tokens;
                         let generated = completion.content;
-                        let verdict = chat
-                            .client
+                        // 判分端点分离：LINGTAI_EVAL_JUDGE_TOML 配置时
+                        // judge 走独立客户端（同模型偏差分离），缺席沿主客户端
+                        let judge = chat.judge_client.as_ref().unwrap_or(&chat.client);
+                        let verdict = judge
                             .complete(
                                 JUDGE_SYSTEM_PROMPT,
                                 &judge_user(&c.query, gold, &generated),
@@ -1056,6 +1099,7 @@ async fn eval_body_sow(
                     .collect()
             }),
             bootstrap_context: chat.bootstrap_context.then_some(true),
+            context_graph: chat.context_graph.then_some(true),
             // k-sweep 曲线（旗标开才 Some；主链 score 上面只反映首值基线）
             context_sweep: chat.context_sweep.as_ref().map(|_| {
                 report::context_sweep_points(qa_sweep.as_ref().unwrap_or(&Default::default()))
