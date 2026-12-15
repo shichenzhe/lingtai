@@ -275,7 +275,9 @@ report.rs QaJudgeMetrics（`bootstrap_context` 字段后）加：
 
 ---
 
-### Task 2: 仪器编排脚本 + 单种子冒烟（控制者执行，真模型小额）
+### Task 2: 仪器编排脚本 + 冒烟（控制者执行，真模型小额）
+
+> **2026-12-16 修订（spec `278f53bf`）**：冒烟实证 synth 语料不可用（无 answer、39 记忆仅 7 关系），语料转向 LoCoMo locomo10 母库（裁定 R-I-5/R-I-6）——本任务实际形态 = `corpus-locomo.sh`（pipeline 播种 299 段 → dream 双稳态探针 6 小时上限）+ `subsample.py`（1973 题 → 801 题分类保比例）+ synth 冒烟（保留为仪器验证记录）。
 
 **Files:**
 - Create: `/tmp/lt-occam-i-ctrl/corpus.sh`（三阶段：播种 → dream 收敛 → 探针）
@@ -295,6 +297,8 @@ report.rs QaJudgeMetrics（`bootstrap_context` 字段后）加：
 ---
 
 ### Task 3: I-B 全矩阵 + I-C 成本（控制者执行，真模型）
+
+> **2026-12-16 修订（spec `278f53bf`）**：矩阵 = 母库副本 × 双臂 × 3 重跑（tag r1/r2/r3），题集 801 题；I-C 读数自母库单进程 metrics（encode/entity 分 pass 账）。
 
 **Files:**
 - Create: `/tmp/lt-occam-i-ctrl/matrix.sh`（3 种子 × {corpus, arms} 编排 + 汇总）
