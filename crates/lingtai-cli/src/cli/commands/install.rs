@@ -13,11 +13,62 @@ use crate::cli::args::InstallTarget;
 use crate::cli::i18n::{ct, ctf};
 
 /// CLI 入口薄壳：解析真实用户主目录与当前可执行文件路径后调编排内核
-/// （home/exe 注入，编排逻辑可测）。
-pub fn execute(target: InstallTarget, uninstall: bool) -> Result<()> {
+/// （home/exe 注入，编排逻辑可测）；install 且非 `--gateway` 时解析客户端
+/// 配置构造直连形态（uninstall 不读配置，形态参数仅占位）。
+pub fn execute(target: InstallTarget, uninstall: bool, gateway: bool) -> Result<()> {
     let home = dirs::home_dir().context("无法获取用户主目录")?;
     let exe = std::env::current_exe().context("无法定位 lingtai 可执行文件")?;
-    run(&home, &exe, target, uninstall)
+    let mode = if uninstall || gateway {
+        InstallMode::Gateway
+    } else {
+        let client = crate::config::settings::resolve_client(None)?;
+        InstallMode::Direct {
+            url: direct_url(&client.server_url),
+            with_token: !client.auth_token.trim().is_empty(),
+        }
+    };
+    run(&home, &exe, target, uninstall, &mode)
+}
+
+/// 直连端点：server_url 去尾部 `/` 后拼 `/mcp`。
+pub(crate) fn direct_url(server_url: &str) -> String {
+    format!("{}/mcp", server_url.trim_end_matches('/'))
+}
+
+/// install 写入形态：直连条目（url 已带 `/mcp` 后缀；with_token 决定写
+/// 不写凭证的环境变量引用——写引用不写值；Gemini 远程条目无此面恒裸）
+/// 或 stdio 网关条目（`--gateway`，逐字节同旧缺省）。
+pub(crate) enum InstallMode {
+    Direct { url: String, with_token: bool },
+    Gateway,
+}
+
+impl InstallMode {
+    /// 动作行括注：直连带端点地址；网关带各键现行 stdio 字样（zh 缺省
+    /// 路径字节级零漂移——mcp_oc 的现行字样与另两键不同，经参传入）。
+    fn detail(&self, gateway_note: &str) -> String {
+        match self {
+            InstallMode::Direct { url, .. } => ctf("install.detail.direct", &[("url", url)]),
+            InstallMode::Gateway => gateway_note.to_string(),
+        }
+    }
+}
+
+/// 直连且有令牌时的条件提示键：四家提示环境变量可见性，Gemini 提示
+/// 内建 OAuth（其远程条目不展开 headers 里的环境变量）。
+fn hint_key(target: InstallTarget, mode: &InstallMode) -> Option<&'static str> {
+    match mode {
+        InstallMode::Gateway => None,
+        InstallMode::Direct {
+            with_token: false, ..
+        } => None,
+        InstallMode::Direct {
+            with_token: true, ..
+        } => Some(match target {
+            InstallTarget::GeminiCli => "install.oauth_hint",
+            _ => "install.auth_hint",
+        }),
+    }
 }
 
 /// 编排内核（home/exe 注入，单测用 tempdir）：install 按目标调
@@ -28,6 +79,7 @@ pub(crate) fn run(
     exe_path: &Path,
     target: InstallTarget,
     uninstall: bool,
+    mode: &InstallMode,
 ) -> Result<()> {
     let label = match target {
         InstallTarget::ClaudeCode => "claude-code",
@@ -36,12 +88,12 @@ pub(crate) fn run(
         InstallTarget::GeminiCli => "gemini-cli",
         InstallTarget::Opencode => "opencode",
     };
-    let lines = match (target, uninstall) {
-        (InstallTarget::ClaudeCode, false) => install_claude_code(home, exe_path)?,
-        (InstallTarget::Codex, false) => install_codex(home, exe_path)?,
-        (InstallTarget::Cursor, false) => install_cursor(home, exe_path)?,
-        (InstallTarget::GeminiCli, false) => install_gemini_cli(home, exe_path)?,
-        (InstallTarget::Opencode, false) => install_opencode(home, exe_path)?,
+    let lines = match (&target, uninstall) {
+        (InstallTarget::ClaudeCode, false) => install_claude_code(home, exe_path, mode)?,
+        (InstallTarget::Codex, false) => install_codex(home, exe_path, mode)?,
+        (InstallTarget::Cursor, false) => install_cursor(home, exe_path, mode)?,
+        (InstallTarget::GeminiCli, false) => install_gemini_cli(home, exe_path, mode)?,
+        (InstallTarget::Opencode, false) => install_opencode(home, exe_path, mode)?,
         (InstallTarget::ClaudeCode, true) => uninstall_claude_code(home)?,
         (InstallTarget::Codex, true) => uninstall_codex(home)?,
         (InstallTarget::Cursor, true) => uninstall_cursor(home)?,
@@ -64,6 +116,9 @@ pub(crate) fn run(
         println!("{}", ct("install.next"));
         println!("{}", ct("install.restart_hint"));
         println!("{}", ct("install.config_hint"));
+        if let Some(k) = hint_key(target, mode) {
+            println!("{}", ct(k));
+        }
     }
     Ok(())
 }
@@ -261,14 +316,33 @@ fn toml_section_span(text: &str, header: &str) -> Option<(usize, usize)> {
 
 /// 写 ~/.codex/config.toml 的 [mcp_servers.lingtai] 段（文本级：文件存在
 /// 则替换同段（含子表范围），否则追加；文件不存在则新建）。返回动作描述行。
-pub(crate) fn install_codex(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
+pub(crate) fn install_codex(
+    home: &Path,
+    exe_path: &Path,
+    mode: &InstallMode,
+) -> Result<Vec<String>> {
     let path = codex_config_path(home);
     let existing = read_or_empty(&path)?;
-    let section = format!(
-        "{}\ncommand = \"{}\"\nargs = [\"local\"]\n",
-        CODEX_SECTION_HEADER,
-        toml_escape_basic(&exe_path.display().to_string())
-    );
+    let section = match mode {
+        InstallMode::Gateway => format!(
+            "{}\ncommand = \"{}\"\nargs = [\"local\"]\n",
+            CODEX_SECTION_HEADER,
+            toml_escape_basic(&exe_path.display().to_string())
+        ),
+        InstallMode::Direct {
+            url,
+            with_token: false,
+        } => format!(
+            "{}\nurl = \"{}\"\n",
+            CODEX_SECTION_HEADER,
+            toml_escape_basic(url)
+        ),
+        InstallMode::Direct { url, .. } => format!(
+            "{}\nurl = \"{}\"\nbearer_token_env_var = \"LINGTAI_TOKEN\"\n",
+            CODEX_SECTION_HEADER,
+            toml_escape_basic(url)
+        ),
+    };
     let new_text = match toml_section_span(&existing, CODEX_SECTION_HEADER) {
         // 同段已存在：整体替换（含子表）；段体终点前的空行已随 span 一并
         // 移除，与下一段之间补回恰好一个空行
@@ -301,41 +375,77 @@ pub(crate) fn install_codex(home: &Path, exe_path: &Path) -> Result<Vec<String>>
     write_text(&path, &new_text)?;
     Ok(vec![ctf(
         "install.line.mcp_toml",
-        &[("path", &path.display().to_string())],
+        &[
+            ("path", &path.display().to_string()),
+            ("detail", &mode.detail("stdio: lingtai local")),
+        ],
     )])
 }
 
 /// 写 ~/.cursor/mcp.json 的 mcpServers.lingtai（JSON merge；不存在则新建
 /// {"mcpServers":{...}}）。返回动作描述行。
-pub(crate) fn install_cursor(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
+pub(crate) fn install_cursor(
+    home: &Path,
+    exe_path: &Path,
+    mode: &InstallMode,
+) -> Result<Vec<String>> {
     let path = cursor_mcp_path(home);
     let mut v = read_json_for_merge(&path)?;
     ensure_object_key(&v, "mcpServers", &path)?;
-    v["mcpServers"]["lingtai"] = serde_json::json!({
-        "command": exe_path.display().to_string(),
-        "args": ["local"],
-    });
+    v["mcpServers"]["lingtai"] = match mode {
+        InstallMode::Gateway => serde_json::json!({
+            "command": exe_path.display().to_string(),
+            "args": ["local"],
+        }),
+        InstallMode::Direct {
+            url,
+            with_token: true,
+        } => serde_json::json!({
+            "url": url,
+            "headers": {"Authorization": "Bearer ${env:LINGTAI_TOKEN}"},
+        }),
+        InstallMode::Direct { url, .. } => serde_json::json!({
+            "url": url,
+        }),
+    };
     write_json_pretty(&path, &v)?;
     Ok(vec![ctf(
         "install.line.mcp_json",
-        &[("path", &path.display().to_string())],
+        &[
+            ("path", &path.display().to_string()),
+            ("detail", &mode.detail("stdio: lingtai local")),
+        ],
     )])
 }
 
-/// 写 ~/.gemini/settings.json 的 mcpServers.lingtai（JSON merge，形态
-/// 同 cursor——command/args 两键）。返回动作描述行。
-pub(crate) fn install_gemini_cli(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
+/// 写 ~/.gemini/settings.json 的 mcpServers.lingtai（JSON merge；条目形态
+/// 按 mode 分叉：Gateway 同 cursor 的 command/args 两键，Direct 恒裸
+/// httpUrl 远程条目、不带凭证头——其 headers 不展开环境变量）。
+/// 返回动作描述行。
+pub(crate) fn install_gemini_cli(
+    home: &Path,
+    exe_path: &Path,
+    mode: &InstallMode,
+) -> Result<Vec<String>> {
     let path = gemini_settings_path(home);
     let mut v = read_json_for_merge(&path)?;
     ensure_object_key(&v, "mcpServers", &path)?;
-    v["mcpServers"]["lingtai"] = serde_json::json!({
-        "command": exe_path.display().to_string(),
-        "args": ["local"],
-    });
+    v["mcpServers"]["lingtai"] = match mode {
+        InstallMode::Gateway => serde_json::json!({
+            "command": exe_path.display().to_string(),
+            "args": ["local"],
+        }),
+        InstallMode::Direct { url, .. } => serde_json::json!({
+            "httpUrl": url,
+        }),
+    };
     write_json_pretty(&path, &v)?;
     Ok(vec![ctf(
         "install.line.mcp_json",
-        &[("path", &path.display().to_string())],
+        &[
+            ("path", &path.display().to_string()),
+            ("detail", &mode.detail("stdio: lingtai local")),
+        ],
     )])
 }
 
@@ -344,7 +454,11 @@ pub(crate) fn install_gemini_cli(home: &Path, exe_path: &Path) -> Result<Vec<Str
 /// 的 V1 扁平形官方 schema 已标 deprecated，不写〕+ 条目为 type=local 与
 /// command argv 数组〔exe 与子命令同列〕，非 command/args 两键形）。
 /// 返回动作描述行。
-pub(crate) fn install_opencode(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
+pub(crate) fn install_opencode(
+    home: &Path,
+    exe_path: &Path,
+    mode: &InstallMode,
+) -> Result<Vec<String>> {
     let path = opencode_config_path(home);
     let mut v = read_json_for_merge(&path)?;
     ensure_object_key(&v, "mcp", &path)?;
@@ -352,14 +466,32 @@ pub(crate) fn install_opencode(home: &Path, exe_path: &Path) -> Result<Vec<Strin
         ensure_object_key(mcp, "servers", &path)?;
     }
     // mcp 缺失时索引赋值自动建容器；servers 已守卫为对象或缺失
-    v["mcp"]["servers"]["lingtai"] = serde_json::json!({
-        "type": "local",
-        "command": [exe_path.display().to_string(), "local"],
-    });
+    v["mcp"]["servers"]["lingtai"] = match mode {
+        InstallMode::Gateway => serde_json::json!({
+            "type": "local",
+            "command": [exe_path.display().to_string(), "local"],
+        }),
+        InstallMode::Direct {
+            url,
+            with_token: true,
+        } => serde_json::json!({
+            "type": "remote",
+            "url": url,
+            "oauth": false,
+            "headers": {"Authorization": "Bearer {env:LINGTAI_TOKEN}"},
+        }),
+        InstallMode::Direct { url, .. } => serde_json::json!({
+            "type": "remote",
+            "url": url,
+        }),
+    };
     write_json_pretty(&path, &v)?;
     Ok(vec![ctf(
         "install.line.mcp_oc",
-        &[("path", &path.display().to_string())],
+        &[
+            ("path", &path.display().to_string()),
+            ("detail", &mode.detail("local: lingtai local")),
+        ],
     )])
 }
 
@@ -584,9 +716,13 @@ pub(crate) fn strip_marker_sections(
 
 /// 写 hooks 三脚本到 ~/.lingtai/hooks/*.sh（0755，内容 = 仓库 integrations/
 /// claude-code/hooks/ 逐字节），注册 ~/.claude.json mcpServers.lingtai
-/// （stdio），merge ~/.claude/settings.json hooks 三段（幂等），替换
-/// ~/.claude/CLAUDE.md 的 marker 段。返回动作描述行。
-pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
+/// （stdio 或直连条目，按 mode），merge ~/.claude/settings.json hooks 三段
+/// （幂等），替换 ~/.claude/CLAUDE.md 的 marker 段。返回动作描述行。
+pub(crate) fn install_claude_code(
+    home: &Path,
+    exe_path: &Path,
+    mode: &InstallMode,
+) -> Result<Vec<String>> {
     let mut lines = Vec::new();
 
     // 1) hooks 三脚本逐字节落盘（unix 0755；非 unix 不设位）
@@ -609,19 +745,37 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
         ));
     }
 
-    // 2) ~/.claude.json：注册 mcpServers.lingtai（stdio）。此文件可能是
-    //    Claude Code 的巨大状态文件，只动这一个键，其余内容 round-trip 保留
+    // 2) ~/.claude.json：注册 mcpServers.lingtai（stdio 或直连条目，按
+    //    mode）。此文件可能是 Claude Code 的巨大状态文件，只动这一个键，
+    //    其余内容 round-trip 保留
     let cj_path = claude_json_path(home);
     let mut cj = read_json_for_merge(&cj_path)?;
     ensure_object_key(&cj, "mcpServers", &cj_path)?;
-    cj["mcpServers"]["lingtai"] = serde_json::json!({
-        "command": exe_path.display().to_string(),
-        "args": ["local"],
-    });
+    cj["mcpServers"]["lingtai"] = match mode {
+        InstallMode::Gateway => serde_json::json!({
+            "command": exe_path.display().to_string(),
+            "args": ["local"],
+        }),
+        InstallMode::Direct {
+            url,
+            with_token: true,
+        } => serde_json::json!({
+            "type": "http",
+            "url": url,
+            "headers": {"Authorization": "Bearer ${LINGTAI_TOKEN}"},
+        }),
+        InstallMode::Direct { url, .. } => serde_json::json!({
+            "type": "http",
+            "url": url,
+        }),
+    };
     write_json_pretty(&cj_path, &cj)?;
     lines.push(ctf(
         "install.line.mcp_json",
-        &[("path", &cj_path.display().to_string())],
+        &[
+            ("path", &cj_path.display().to_string()),
+            ("detail", &mode.detail("stdio: lingtai local")),
+        ],
     ));
 
     // 3) ~/.claude/settings.json：hooks 三事件 merge——先剥同段内我们的旧

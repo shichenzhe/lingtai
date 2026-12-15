@@ -164,15 +164,24 @@ install.restart_hint:
 install.config_hint:
   zh: '  若尚未配置服务端地址: lingtai config init && lingtai config set server_url <serve 地址>'
   en: '  If the server address is not configured yet: lingtai config init && lingtai config set server_url <serve address>'
+install.detail.direct:
+  zh: '直连 %{url}'
+  en: 'direct %{url}'
+install.auth_hint:
+  zh: '  ⚠ 鉴权头是 LINGTAI_TOKEN 的环境变量引用——请确保该变量在客户端会话环境可见（如 shell profile 中 export）'
+  en: '  ⚠ The auth header references the env var LINGTAI_TOKEN — make sure it is visible in the client session environment (e.g. export it in your shell profile)'
+install.oauth_hint:
+  zh: '  ⚠ 该客户端的远程条目不支持在 headers 里引用环境变量——已解析到令牌但未写入：走客户端内建 OAuth 授权，或手动加静态 Authorization 头'
+  en: '  ⚠ Remote entries of this client do not expand env vars in headers — a token was resolved but not written: use its built-in OAuth flow, or add a static Authorization header by hand'
 install.line.mcp_toml:
-  zh: '  ✓ MCP 注册 → %{path} ([mcp_servers.lingtai], stdio: lingtai local)'
-  en: '  ✓ MCP registered → %{path} ([mcp_servers.lingtai], stdio: lingtai local)'
+  zh: '  ✓ MCP 注册 → %{path} ([mcp_servers.lingtai], %{detail})'
+  en: '  ✓ MCP registered → %{path} ([mcp_servers.lingtai], %{detail})'
 install.line.mcp_json:
-  zh: '  ✓ MCP 注册 → %{path} (mcpServers.lingtai, stdio: lingtai local)'
-  en: '  ✓ MCP registered → %{path} (mcpServers.lingtai, stdio: lingtai local)'
+  zh: '  ✓ MCP 注册 → %{path} (mcpServers.lingtai, %{detail})'
+  en: '  ✓ MCP registered → %{path} (mcpServers.lingtai, %{detail})'
 install.line.mcp_oc:
-  zh: '  ✓ MCP 注册 → %{path} (mcp.servers.lingtai, local: lingtai local)'
-  en: '  ✓ MCP registered → %{path} (mcp.servers.lingtai, local: lingtai local)'
+  zh: '  ✓ MCP 注册 → %{path} (mcp.servers.lingtai, %{detail})'
+  en: '  ✓ MCP registered → %{path} (mcp.servers.lingtai, %{detail})'
 install.line.hooks_scripts:
   zh: '  ✓ Hooks 脚本 → %{path}'
   en: '  ✓ Hooks scripts → %{path}'

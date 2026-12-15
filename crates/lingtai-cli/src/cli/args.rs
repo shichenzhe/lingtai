@@ -191,12 +191,15 @@ pub struct DoctorArgs {
     pub config: Option<PathBuf>,
 }
 
-/// install 子命令 payload（纯接线动作，不读客户端配置）。
+/// install 子命令 payload（缺省直连形态解析客户端配置；`--gateway` 纯接线动作）。
 #[derive(Debug, Args)]
 pub struct InstallArgs {
     /// 目标客户端（claude-code 全套 / codex / cursor / gemini-cli / opencode）
     #[arg(value_enum)]
     pub target: InstallTarget,
+    /// 写 stdio 网关条目（lingtai local）；缺省写直连 serve /mcp 的远程条目
+    #[arg(long)]
+    pub gateway: bool,
 }
 
 /// uninstall 子命令 payload（纯接线动作，不读客户端配置）。
@@ -1740,7 +1743,7 @@ mod tests {
             ] {
                 let cli = Cli::try_parse_from(["lingtai", verb, name]).unwrap();
                 match cli.command {
-                    Command::Install(InstallArgs { target }) if !expected_uninstall => {
+                    Command::Install(InstallArgs { target, .. }) if !expected_uninstall => {
                         assert!(
                             matches!(target, w if std::mem::discriminant(&w) == std::mem::discriminant(&which))
                         )

@@ -17,7 +17,7 @@ const EXE: &str = "/usr/local/bin/lingtai";
 #[test]
 fn codex_install_creates_config_when_absent() {
     let (_d, home) = td();
-    let lines = install_codex(&home, Path::new(EXE)).unwrap();
+    let lines = install_codex(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
     assert!(text.contains(
         "[mcp_servers.lingtai]\ncommand = \"/usr/local/bin/lingtai\"\nargs = [\"local\"]"
@@ -35,7 +35,7 @@ fn codex_install_appends_after_existing_sections_and_keeps_comments() {
         "# 我的 codex 配置\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"foo\"\n",
     )
     .unwrap();
-    install_codex(&home, Path::new(EXE)).unwrap();
+    install_codex(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let text = fs::read_to_string(&p).unwrap();
     // 既有内容逐字节保留
     assert!(text.starts_with("# 我的 codex 配置\nmodel = \"gpt-5\""));
@@ -49,7 +49,7 @@ fn codex_install_replaces_existing_lingtai_section_including_subtables() {
     let p = home.join(".codex/config.toml");
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(&p, "[mcp_servers.lingtai]\ncommand = \"old\"\nargs = [\"x\"]\n[mcp_servers.lingtai.env]\nFOO = \"1\"\n\n[mcp_servers.other]\ncommand = \"keep\"\n").unwrap();
-    install_codex(&home, Path::new(EXE)).unwrap();
+    install_codex(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let text = fs::read_to_string(&p).unwrap();
     assert!(!text.contains("old"), "旧段应被整体替换: {text}");
     assert!(
@@ -69,8 +69,8 @@ fn codex_install_replaces_existing_lingtai_section_including_subtables() {
 #[test]
 fn codex_install_is_idempotent() {
     let (_d, home) = td();
-    install_codex(&home, Path::new(EXE)).unwrap();
-    install_codex(&home, Path::new(EXE)).unwrap();
+    install_codex(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
+    install_codex(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
     assert!(text.matches("[mcp_servers.lingtai]").count() == 1);
 }
@@ -78,7 +78,7 @@ fn codex_install_is_idempotent() {
 #[test]
 fn codex_uninstall_removes_section_and_is_idempotent() {
     let (_d, home) = td();
-    install_codex(&home, Path::new(EXE)).unwrap();
+    install_codex(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let lines = uninstall_codex(&home).unwrap();
     let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
     assert!(!text.contains("mcp_servers.lingtai"), "段应删净: {text}");
@@ -118,7 +118,7 @@ fn codex_install_replaces_spaced_section_header() {
         "[ mcp_servers.lingtai ]\ncommand = \"old\"\n\n[mcp_servers.other]\ncommand = \"keep\"\n",
     )
     .unwrap();
-    install_codex(&home, Path::new(EXE)).unwrap();
+    install_codex(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let text = fs::read_to_string(&p).unwrap();
     assert!(!text.contains("old"), "带空格旧段应被整体替换: {text}");
     assert!(
@@ -136,7 +136,7 @@ fn codex_install_replaces_spaced_section_header() {
 #[test]
 fn cursor_install_creates_mcp_json_when_absent() {
     let (_d, home) = td();
-    install_cursor(&home, Path::new(EXE)).unwrap();
+    install_cursor(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let v: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap();
     assert_eq!(v["mcpServers"]["lingtai"]["command"], EXE);
@@ -149,7 +149,7 @@ fn cursor_install_merges_keeps_existing_servers() {
     let p = home.join(".cursor/mcp.json");
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(&p, r#"{"mcpServers": {"other": {"command": "foo"}}}"#).unwrap();
-    install_cursor(&home, Path::new(EXE)).unwrap();
+    install_cursor(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     assert_eq!(
         v["mcpServers"]["other"]["command"], "foo",
@@ -161,7 +161,7 @@ fn cursor_install_merges_keeps_existing_servers() {
 #[test]
 fn cursor_uninstall_removes_key_and_is_idempotent() {
     let (_d, home) = td();
-    install_cursor(&home, Path::new(EXE)).unwrap();
+    install_cursor(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     uninstall_cursor(&home).unwrap();
     let v: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap();
@@ -181,7 +181,7 @@ fn cursor_uninstall_absent_file_is_noop() {
 #[test]
 fn gemini_install_creates_settings_when_absent() {
     let (_d, home) = td();
-    let lines = install_gemini_cli(&home, Path::new(EXE)).unwrap();
+    let lines = install_gemini_cli(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let v: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".gemini/settings.json")).unwrap())
             .unwrap();
@@ -201,7 +201,7 @@ fn gemini_install_merges_keeps_existing_settings() {
         r#"{"theme": "dark", "mcpServers": {"other": {"command": "foo"}}}"#,
     )
     .unwrap();
-    install_gemini_cli(&home, Path::new(EXE)).unwrap();
+    install_gemini_cli(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     assert_eq!(v["theme"], "dark", "用户顶层配置保留");
     assert_eq!(
@@ -214,9 +214,9 @@ fn gemini_install_merges_keeps_existing_settings() {
 #[test]
 fn gemini_install_is_idempotent() {
     let (_d, home) = td();
-    install_gemini_cli(&home, Path::new(EXE)).unwrap();
+    install_gemini_cli(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let first = fs::read_to_string(home.join(".gemini/settings.json")).unwrap();
-    install_gemini_cli(&home, Path::new(EXE)).unwrap();
+    install_gemini_cli(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     assert_eq!(
         fs::read_to_string(home.join(".gemini/settings.json")).unwrap(),
         first,
@@ -231,10 +231,10 @@ fn gemini_install_rejects_non_object_forms() {
     let p = home.join(".gemini/settings.json");
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(&p, r#"[1, 2]"#).unwrap();
-    let err = install_gemini_cli(&home, Path::new(EXE)).unwrap_err();
+    let err = install_gemini_cli(&home, Path::new(EXE), &InstallMode::Gateway).unwrap_err();
     assert!(err.to_string().contains("顶层不是 JSON 对象"), "{err}");
     fs::write(&p, r#"{"mcpServers": "x"}"#).unwrap();
-    let err = install_gemini_cli(&home, Path::new(EXE)).unwrap_err();
+    let err = install_gemini_cli(&home, Path::new(EXE), &InstallMode::Gateway).unwrap_err();
     assert!(
         err.to_string().contains("mcpServers 不是 JSON 对象"),
         "{err}"
@@ -284,7 +284,7 @@ fn gemini_uninstall_absent_file_is_noop() {
 #[test]
 fn opencode_install_creates_config_when_absent() {
     let (_d, home) = td();
-    let lines = install_opencode(&home, Path::new(EXE)).unwrap();
+    let lines = install_opencode(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let v: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
     )
@@ -305,7 +305,7 @@ fn opencode_install_merges_keeps_existing_config() {
             r#"{"theme": "dark", "mcp": {"servers": {"other": {"type": "local", "command": ["foo"]}}}}"#,
         )
         .unwrap();
-    install_opencode(&home, Path::new(EXE)).unwrap();
+    install_opencode(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     assert_eq!(v["theme"], "dark", "用户顶层配置保留");
     assert_eq!(
@@ -319,9 +319,9 @@ fn opencode_install_merges_keeps_existing_config() {
 #[test]
 fn opencode_install_is_idempotent() {
     let (_d, home) = td();
-    install_opencode(&home, Path::new(EXE)).unwrap();
+    install_opencode(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let first = fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap();
-    install_opencode(&home, Path::new(EXE)).unwrap();
+    install_opencode(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     assert_eq!(
         fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
         first,
@@ -336,13 +336,13 @@ fn opencode_install_rejects_non_object_forms() {
     let p = home.join(".config/opencode/opencode.json");
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(&p, r#"42"#).unwrap();
-    let err = install_opencode(&home, Path::new(EXE)).unwrap_err();
+    let err = install_opencode(&home, Path::new(EXE), &InstallMode::Gateway).unwrap_err();
     assert!(err.to_string().contains("顶层不是 JSON 对象"), "{err}");
     fs::write(&p, r#"{"mcp": [1]}"#).unwrap();
-    let err = install_opencode(&home, Path::new(EXE)).unwrap_err();
+    let err = install_opencode(&home, Path::new(EXE), &InstallMode::Gateway).unwrap_err();
     assert!(err.to_string().contains("mcp 不是 JSON 对象"), "{err}");
     fs::write(&p, r#"{"mcp": {"servers": "x"}}"#).unwrap();
-    let err = install_opencode(&home, Path::new(EXE)).unwrap_err();
+    let err = install_opencode(&home, Path::new(EXE), &InstallMode::Gateway).unwrap_err();
     assert!(err.to_string().contains("servers 不是 JSON 对象"), "{err}");
     assert_eq!(
         fs::read_to_string(&p).unwrap(),
@@ -406,7 +406,7 @@ fn claude_hooks_paths(home: &Path) -> [PathBuf; 3] {
 #[test]
 fn claude_code_install_writes_hooks_mcp_settings_and_spec() {
     let (_d, home) = td();
-    let lines = install_claude_code(&home, Path::new(EXE)).unwrap();
+    let lines = install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     // hooks 三脚本逐字节 = 内嵌源，0755
     for (p, src) in claude_hooks_paths(&home).iter().zip([
         HOOK_SESSION_START,
@@ -772,7 +772,7 @@ fn claude_code_install_merges_into_existing_user_config() {
     let md = home.join(".claude/CLAUDE.md");
     fs::write(&md, "# 我的规则\n- 永远用中文\n").unwrap();
 
-    install_claude_code(&home, Path::new(EXE)).unwrap();
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
 
     let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
     assert_eq!(v["projects"]["/w"]["a"], 1, "projects 状态保留");
@@ -794,8 +794,8 @@ fn claude_code_install_merges_into_existing_user_config() {
 #[test]
 fn claude_code_install_is_idempotent() {
     let (_d, home) = td();
-    install_claude_code(&home, Path::new(EXE)).unwrap();
-    install_claude_code(&home, Path::new(EXE)).unwrap();
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let s: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
             .unwrap();
@@ -821,7 +821,7 @@ fn claude_code_install_replaces_stale_marker_section() {
         "前文\n<!-- lingtai:memory-spec -->\n旧版规范\n<!-- /lingtai:memory-spec -->\n后文\n",
     )
     .unwrap();
-    install_claude_code(&home, Path::new(EXE)).unwrap();
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let md = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
     assert!(md.contains("前文") && md.contains("后文"));
     assert!(!md.contains("旧版规范"), "旧段内容应被替换");
@@ -835,7 +835,7 @@ fn claude_code_uninstall_restores_state() {
     let cj = home.join(".claude.json");
     fs::create_dir_all(home.join(".claude")).unwrap();
     fs::write(&cj, r#"{"mcpServers": {"other": {"command": "foo"}}}"#).unwrap();
-    install_claude_code(&home, Path::new(EXE)).unwrap();
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     uninstall_claude_code(&home).unwrap();
     // mcpServers.lingtai 删净、other 保留
     let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
@@ -879,7 +879,7 @@ fn claude_code_uninstall_keeps_mixed_hook_wrappers() {
             ),
         )
         .unwrap();
-    install_claude_code(&home, Path::new(EXE)).unwrap(); // 先删后加逻辑会先移除我们的旧条目
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap(); // 先删后加逻辑会先移除我们的旧条目
     uninstall_claude_code(&home).unwrap();
     let s: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
@@ -904,7 +904,7 @@ fn claude_code_install_bails_on_unclosed_marker_section() {
         "前文\n<!-- lingtai:memory-spec -->\n残段\n",
     )
     .unwrap();
-    let err = install_claude_code(&home, Path::new(EXE)).unwrap_err();
+    let err = install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap_err();
     assert!(err.to_string().contains("未闭合"), "{err}");
 }
 
@@ -918,7 +918,7 @@ fn claude_code_install_rejects_non_array_hook_event() {
         r#"{"hooks": {"SessionStart": "mine"}}"#,
     )
     .unwrap();
-    let err = install_claude_code(&home, Path::new(EXE)).unwrap_err();
+    let err = install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap_err();
     assert!(err.to_string().contains("SessionStart"), "{err}");
 }
 
@@ -941,7 +941,7 @@ fn claude_code_install_converges_multiple_marker_sections_to_one() {
             "前文\n<!-- lingtai:memory-spec -->\n旧段甲\n<!-- /lingtai:memory-spec -->\n中段\n<!-- lingtai:memory-spec -->\n旧段乙\n<!-- /lingtai:memory-spec -->\n后文\n",
         )
         .unwrap();
-    install_claude_code(&home, Path::new(EXE)).unwrap();
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let md = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
     assert!(md.contains("前文") && md.contains("中段") && md.contains("后文"));
     assert!(
@@ -986,7 +986,7 @@ fn claude_code_hook_filter_spares_prefix_sibling_dir() {
             ),
         )
         .unwrap();
-    install_claude_code(&home, Path::new(EXE)).unwrap();
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     uninstall_claude_code(&home).unwrap();
     let s: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
@@ -1012,7 +1012,7 @@ fn claude_code_hook_filter_covers_tilde_form_entries() {
             r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "bash ~/.lingtai/hooks/session-start.sh"}]}]}}"#,
         )
         .unwrap();
-    install_claude_code(&home, Path::new(EXE)).unwrap();
+    install_claude_code(&home, Path::new(EXE), &InstallMode::Gateway).unwrap();
     let s: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
             .unwrap();
@@ -1040,15 +1040,50 @@ fn run_dispatches_install_per_target_and_prints_summary() {
     let (_d, home) = td();
     // 编排走 println!——不捕获输出（stdout 是数据通道约定：install 是
     // 动作命令，非数据通道，直接打印）；这里只断言落盘副作用齐全
-    run(&home, Path::new(EXE), InstallTarget::Codex, false).unwrap();
+    run(
+        &home,
+        Path::new(EXE),
+        InstallTarget::Codex,
+        false,
+        &InstallMode::Gateway,
+    )
+    .unwrap();
     assert!(home.join(".codex/config.toml").exists());
-    run(&home, Path::new(EXE), InstallTarget::Cursor, false).unwrap();
+    run(
+        &home,
+        Path::new(EXE),
+        InstallTarget::Cursor,
+        false,
+        &InstallMode::Gateway,
+    )
+    .unwrap();
     assert!(home.join(".cursor/mcp.json").exists());
-    run(&home, Path::new(EXE), InstallTarget::GeminiCli, false).unwrap();
+    run(
+        &home,
+        Path::new(EXE),
+        InstallTarget::GeminiCli,
+        false,
+        &InstallMode::Gateway,
+    )
+    .unwrap();
     assert!(home.join(".gemini/settings.json").exists());
-    run(&home, Path::new(EXE), InstallTarget::Opencode, false).unwrap();
+    run(
+        &home,
+        Path::new(EXE),
+        InstallTarget::Opencode,
+        false,
+        &InstallMode::Gateway,
+    )
+    .unwrap();
     assert!(home.join(".config/opencode/opencode.json").exists());
-    run(&home, Path::new(EXE), InstallTarget::ClaudeCode, false).unwrap();
+    run(
+        &home,
+        Path::new(EXE),
+        InstallTarget::ClaudeCode,
+        false,
+        &InstallMode::Gateway,
+    )
+    .unwrap();
     assert!(home.join(".claude.json").exists());
     assert!(home.join(".claude/settings.json").exists());
     assert!(home.join(".lingtai/hooks/session-start.sh").exists());
@@ -1064,7 +1099,7 @@ fn run_uninstall_removes_all_targets() {
         InstallTarget::GeminiCli,
         InstallTarget::Opencode,
     ] {
-        run(&home, Path::new(EXE), t, false).unwrap();
+        run(&home, Path::new(EXE), t, false, &InstallMode::Gateway).unwrap();
     }
     for t in [
         InstallTarget::ClaudeCode,
@@ -1073,7 +1108,7 @@ fn run_uninstall_removes_all_targets() {
         InstallTarget::GeminiCli,
         InstallTarget::Opencode,
     ] {
-        run(&home, Path::new(EXE), t, true).unwrap();
+        run(&home, Path::new(EXE), t, true, &InstallMode::Gateway).unwrap();
     }
     assert!(
         !home.join(".claude.json").exists() || {
@@ -1130,7 +1165,7 @@ fn run_uninstall_bare_home_is_noop_for_all_targets() {
         InstallTarget::GeminiCli,
         InstallTarget::Opencode,
     ] {
-        run(&home, Path::new(EXE), t, true).unwrap();
+        run(&home, Path::new(EXE), t, true, &InstallMode::Gateway).unwrap();
     }
     // 全程零落盘（连空容器目录/文件都不写）
     assert!(!home.join(".codex").exists());
@@ -1218,5 +1253,184 @@ fn due_wake_receiver_selftest_passes() {
         out.status.success(),
         "selftest 须退出 0：{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// ---- 直连形态（缺省）：条目构造、URL 拼接与条件提示 ----
+
+const DIRECT_URL: &str = "http://127.0.0.1:8420/mcp";
+
+fn direct(with_token: bool) -> InstallMode {
+    InstallMode::Direct {
+        url: DIRECT_URL.to_string(),
+        with_token,
+    }
+}
+
+#[test]
+fn codex_install_direct_writes_url_section_without_token() {
+    let (_d, home) = td();
+    install_codex(&home, Path::new(EXE), &direct(false)).unwrap();
+    let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(text.contains("[mcp_servers.lingtai]\nurl = \"http://127.0.0.1:8420/mcp\"\n"));
+    assert!(
+        !text.contains("command"),
+        "直连段不带 stdio command: {text}"
+    );
+    assert!(
+        !text.contains("bearer_token_env_var"),
+        "无令牌不写凭证键: {text}"
+    );
+}
+
+#[test]
+fn codex_install_direct_with_token_writes_env_var_ref_not_value() {
+    let (_d, home) = td();
+    install_codex(&home, Path::new(EXE), &direct(true)).unwrap();
+    let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(text.contains("url = \"http://127.0.0.1:8420/mcp\"\n"));
+    assert!(text.contains("bearer_token_env_var = \"LINGTAI_TOKEN\"\n"));
+    // 引用的是环境变量名，条目里没有任何令牌值
+    assert!(!text.contains("secret"), "不得写入令牌值: {text}");
+}
+
+#[test]
+fn codex_install_direct_replaces_existing_stdio_section() {
+    let (_d, home) = td();
+    let p = home.join(".codex/config.toml");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(
+        &p,
+        "[mcp_servers.lingtai]\ncommand = \"/old/lingtai\"\nargs = [\"local\"]\n",
+    )
+    .unwrap();
+    install_codex(&home, Path::new(EXE), &direct(false)).unwrap();
+    let text = fs::read_to_string(&p).unwrap();
+    assert!(!text.contains("command"), "旧 stdio 段被整体替换: {text}");
+    assert!(text.contains("url = \"http://127.0.0.1:8420/mcp\""));
+    assert!(text.matches("[mcp_servers.lingtai]").count() == 1);
+}
+
+#[test]
+fn cursor_install_direct_writes_http_entry_with_env_ref() {
+    let (_d, home) = td();
+    install_cursor(&home, Path::new(EXE), &direct(true)).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap();
+    let e = &v["mcpServers"]["lingtai"];
+    assert_eq!(e["url"], "http://127.0.0.1:8420/mcp");
+    assert_eq!(e["headers"]["Authorization"], "Bearer ${env:LINGTAI_TOKEN}");
+    assert!(e.get("command").is_none(), "直连条目不带 stdio command");
+}
+
+#[test]
+fn cursor_install_direct_without_token_is_bare_entry() {
+    let (_d, home) = td();
+    install_cursor(&home, Path::new(EXE), &direct(false)).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap();
+    let e = &v["mcpServers"]["lingtai"];
+    assert_eq!(e["url"], "http://127.0.0.1:8420/mcp");
+    assert!(e.get("headers").is_none());
+}
+
+#[test]
+fn gemini_install_direct_writes_httpurl_even_with_token() {
+    let (_d, home) = td();
+    install_gemini_cli(&home, Path::new(EXE), &direct(true)).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    let e = &v["mcpServers"]["lingtai"];
+    assert_eq!(e["httpUrl"], "http://127.0.0.1:8420/mcp");
+    // Gemini headers 不展开环境变量：有令牌也写裸条目（提示行走 OAuth）
+    assert!(e.get("headers").is_none(), "Gemini 远程条目不带凭证头");
+    assert!(e.get("command").is_none());
+}
+
+#[test]
+fn opencode_install_direct_writes_remote_entry() {
+    let (_d, home) = td();
+    install_opencode(&home, Path::new(EXE), &direct(false)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
+    )
+    .unwrap();
+    let e = &v["mcp"]["servers"]["lingtai"];
+    assert_eq!(e["type"], "remote");
+    assert_eq!(e["url"], "http://127.0.0.1:8420/mcp");
+    assert!(e.get("headers").is_none());
+}
+
+#[test]
+fn opencode_install_direct_with_token_sets_oauth_false_and_env_header() {
+    let (_d, home) = td();
+    install_opencode(&home, Path::new(EXE), &direct(true)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
+    )
+    .unwrap();
+    let e = &v["mcp"]["servers"]["lingtai"];
+    assert_eq!(e["type"], "remote");
+    assert_eq!(e["oauth"], false);
+    assert_eq!(e["headers"]["Authorization"], "Bearer {env:LINGTAI_TOKEN}");
+}
+
+#[test]
+fn claude_code_install_direct_writes_http_entry_and_full_assets() {
+    let (_d, home) = td();
+    install_claude_code(&home, Path::new(EXE), &direct(true)).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    let e = &v["mcpServers"]["lingtai"];
+    assert_eq!(e["type"], "http");
+    assert_eq!(e["url"], "http://127.0.0.1:8420/mcp");
+    assert_eq!(e["headers"]["Authorization"], "Bearer ${LINGTAI_TOKEN}");
+    // 直连只换 MCP 条目：hooks 三件照常落盘
+    assert!(home.join(".lingtai/hooks/session-start.sh").exists());
+    assert!(home.join(".claude/settings.json").exists());
+    assert!(home.join(".claude/CLAUDE.md").exists());
+}
+
+#[test]
+fn codex_install_direct_is_idempotent() {
+    let (_d, home) = td();
+    install_codex(&home, Path::new(EXE), &direct(true)).unwrap();
+    install_codex(&home, Path::new(EXE), &direct(true)).unwrap();
+    let text = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(text.matches("[mcp_servers.lingtai]").count() == 1);
+    assert!(text.matches("bearer_token_env_var").count() == 1);
+}
+
+#[test]
+fn direct_url_appends_mcp_after_trimming_trailing_slash() {
+    assert_eq!(
+        direct_url("http://127.0.0.1:8420"),
+        "http://127.0.0.1:8420/mcp"
+    );
+    assert_eq!(
+        direct_url("http://127.0.0.1:8420/"),
+        "http://127.0.0.1:8420/mcp"
+    );
+    assert_eq!(direct_url("http://h/"), "http://h/mcp");
+}
+
+#[test]
+fn hint_key_distinguishes_gemini_oauth_from_env_visibility() {
+    let d_t = direct(true);
+    let d_n = direct(false);
+    assert_eq!(hint_key(InstallTarget::Codex, &InstallMode::Gateway), None);
+    assert_eq!(hint_key(InstallTarget::Codex, &d_n), None);
+    assert_eq!(
+        hint_key(InstallTarget::Codex, &d_t),
+        Some("install.auth_hint")
+    );
+    assert_eq!(
+        hint_key(InstallTarget::GeminiCli, &d_t),
+        Some("install.oauth_hint")
+    );
+    assert_eq!(
+        hint_key(InstallTarget::ClaudeCode, &d_t),
+        Some("install.auth_hint")
     );
 }
