@@ -119,7 +119,7 @@ if audit_on_write {
 
 - [x] **Step 5: 三条横向对账测试随调用序改**（提炼 → 校验 → 对账）：`audit_on_write_hook_supersedes_contradicting_old`（请求 3 次）、`audit_on_write_hook_llm_failure_skips_and_encodes`（500 落在对账调用上，`check_errors == 0`）、`encode_routes_audit_hook_to_chat_audit_client`（审计端点两次请求，system prompt 依次是 `CHECK_SYSTEM_PROMPT`、`CROSS_CHECK_SYSTEM_PROMPT`）。
 - [x] **Step 6: 验证**：`cargo test -p lingtai-dream`（单测与各集成测试文件全绿）；`cargo build --workspace --all-targets`。
-- [x] **Step 7: 提交**（提交 `a0c590f4`；实际落在规格书与本计划提交之前，见账本）。
+- [x] **Step 7: 提交**（提交 `a0c590f4`；实际落在规格书与本计划提交之前，见规格书 §八 的 R-F-22）。
 
 **审查后的修复回合**（提交 `c1e9c5c5`；评审 Important 1 / Minor 13，详见账本与 `task-1-report.md`）：接线测试补一条同 scope 的 active 近邻，让「留 pending 的条目不进横向对账」有会红的断言；`correction` / `reason` 的显式 `null` 容忍为空串；换了更正的条目再判一次重并摘掉触发时刻；四个计数挪到入库成功之后；熔断器提到轮级；失败告警带 transcript / owner、熔断打开时告警一次。接线测试 12 → 16 条，变异核验六处全杀。
 
@@ -146,19 +146,19 @@ if audit_on_write {
 
 **Files:** `docs/architecture{,-zh-CN}.md`、`docs/configuration{,-zh-CN}.md`、`docs/api{,-zh-CN}.md`、`docs/testing{,-zh-CN}.md`、`docs/frozen-contracts{,-zh-CN}.md`、`docs/recipes/llm-tiered-config.md`、`README.md`、`README.zh-CN.md`、`CLAUDE.md`、`docs/specs/README.md`、总账 `docs/specs/2026-12-12-occam-program.md` 状态行、`docs/milestones{,-zh-CN}.md`。
 
-- [ ] **Step 1: 架构板块**：pass 数七 → 六（概览表、分层段、目录树、流程图说明、调度序、模型路由表、参数表）；「audit」小节换成「写入时校验」小节（判决器、四种处置、失败放行与熔断、四计数）；冲突表与生效路径表里 audit 的提法改写；kill switches 去两键；统计六键说明补 audit 退役；已知边界里的相关句随动。流程图 `docs/images/dream-passes.svg` 若画了 audit 节点则重画。
-- [ ] **Step 2: 配置板块**：两键删除；`audit_on_write` 语义扩写；`chat_small` 路由表加写入时校验。
+- [x] **Step 1: 架构板块**：pass 数七 → 六（概览表、分层段、目录树、流程图说明、调度序、模型路由表、参数表）；「audit」小节换成「写入时校验」小节（判决器、四种处置、失败放行与熔断、四计数）；冲突表与生效路径表里 audit 的提法改写；kill switches 去两键；统计六键说明补 audit 退役；已知边界里的相关句随动。流程图 `docs/images/dream-passes.svg` 若画了 audit 节点则重画。
+- [x] **Step 2: 配置板块**：两键删除；`audit_on_write` 语义扩写；`chat_small` 路由表加写入时校验。
 - [x] **Step 3: API 板块**：`/api/stats` 六键说明（audit 退役恒 null）；事件种类目录里保留的退役条目一句；`invalidation.by_audit` 标只读历史。`dream.encode` payload 四键不逐键列在 API 板块（那里不逐键列 `dream.encode` 的 payload），落在架构板块 §7.4 与 §9.4。
-- [ ] **Step 4: 测试板块**：全量标准句随合并点读数校准（Task 4 填）；行为门读数落 §2；容器与评测口径里 audit 的提法随动。
-- [ ] **Step 5: 冻结契约档案、recipes、README 两语、CLAUDE.md**：pass 数与 audit 提法随动。
-- [ ] **Step 6: 终扫**：`grep -rnE "audit_sample|audit_auto_confidence|audit pass|七 pass|seven pass|AUDIT_SYSTEM_PROMPT|random_active_episodic|audit_pass"` 在 src / tests / static / scripts / docs / integrations / config*.toml 零命中（保留的历史提法须带「已退役」字样，逐一列进 ledger）。
-- [ ] **Step 7: 提交。**
+- [x] **Step 4: 测试板块**：全量标准句随合并点读数校准（Task 4 填）；行为门读数落 §2；容器与评测口径里 audit 的提法随动。
+- [x] **Step 5: 冻结契约档案、recipes、README 两语、CLAUDE.md**：pass 数与 audit 提法随动。
+- [x] **Step 6: 终扫**：`grep -rnE "audit_sample|audit_auto_confidence|audit pass|七 pass|seven pass|AUDIT_SYSTEM_PROMPT|random_active_episodic|audit_pass"` 在 src / tests / static / scripts / docs / integrations / config*.toml 零命中（保留的历史提法须带「已退役」字样，逐一列进 ledger）。
+- [x] **Step 7: 提交。**
 
 ### Task 4: 行为门、全量门与收口
 
-- [ ] **Step 1: 行为门 F-B-1**（真模型，串行）：新二进制 + 私有 serve，编码本地 Qwen3.6-35B（配置了 `enable_thinking = false`，端点仍推理）、判别 glm-5.4、语料 75 段；读 `dream.encode` 四计数；再用冻结二进制的 audit pass 对库里的 active episodic 全量复判一轮。
-- [ ] **Step 2: 行为门 F-B-2**：`lingtai eval --encode-quality`，同编码模型下校验开 / 关各两遍。
-- [ ] **Step 3: 行为门 F-B-3**：判别换 glm-5.3-flash，只记读数。
-- [ ] **Step 4: 全量门**：`scripts/test-all.sh`（私有 PG 库，与别的会话排队）；`scripts/ui-verify.sh`（动了 `static/`）；验收 `/tmp/lt-occam-c-ctrl/run-accept.sh`。
-- [ ] **Step 5: 整分支终审 → 一次修复 → 定向复审。**
-- [ ] **Step 6: 收口记档**：spec §八、测量记录、`docs/specs/README.md`、总账状态行、里程碑索引；停在合并确认点。
+- [x] **Step 1: 行为门 F-B-1**（真模型，串行）：新二进制 + 私有 serve，编码本地 Qwen3.6-35B（配置了 `enable_thinking = false`，端点仍推理）、判别 glm-5.4、语料 75 段；读 `dream.encode` 四计数；再用冻结二进制的 audit pass 对库里的 active episodic 全量复判一轮。
+- [x] **Step 2: 行为门 F-B-2**：`lingtai eval --encode-quality`，同编码模型下校验开 / 关各两遍。
+- [x] **Step 3: 行为门 F-B-3**：判别换 glm-5.3-flash，只记读数。
+- [x] **Step 4: 全量门**：`scripts/test-all.sh`（私有 PG 库，与别的会话排队）；`scripts/ui-verify.sh`（动了 `static/`）；验收 `/tmp/lt-occam-c-ctrl/run-accept.sh`。
+- [x] **Step 5: 整分支终审 → 一次修复 → 定向复审。**
+- [x] **Step 6: 收口记档**：spec §八、测量记录、`docs/specs/README.md`、总账状态行、里程碑索引；停在合并确认点。

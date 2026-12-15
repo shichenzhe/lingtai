@@ -82,4 +82,5 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 | C | `2026-12-14-occam-c-memory-graph-retire.md` | `docs/superpowers/plans/2026-12-14-occam-c-memory-graph-retire.md` | 已收口，停在合并确认点（分支 `occam-c-memory-graph-retire` 自批 B 尖端 `2f093343` 线性叠放，未合入 main；全量门 2275 / 98，行为门 C1 24 / 24、C2 通过；收口记档见批 C spec §八） |
 | D | `2026-12-14-occam-d-skill-channels.md` | `docs/superpowers/plans/2026-12-14-occam-d-skill-channels.md` | 已收口，停在合并确认点（分支 `occam-d-skill-local` 自批 C 尖端 `2947fb14` 线性叠放、开工前并入 main `c95e3d94`，未合入 main；全量门 2305 / 99，行为门 D1 28 / 28、D2 6 / 6；收口记档见批 D spec §八） |
 | E | `2026-12-14-occam-e-proposal-auto-and-due-delivery.md` | `docs/superpowers/plans/2026-12-14-occam-e-proposal-auto-and-due-delivery.md` | 已收口，停在合并确认点（分支 `occam-e-proposal-auto-and-due-delivery` 自批 D 尖端叠放、开工前并入 main `6aef3cf2`，未合入 main；全量门 2342 / 100，验收 ALL PASS，行为门 E1 四项全过、E2-A 通过、E2-B 协议面全过（「可办」场景的写库子线四次里一次未过，记观察）；收口记档见 spec §八） |
-| F–I | 待写 | 待写 | 未开工 |
+| F | `2026-12-15-occam-f-write-time-check.md` | `docs/superpowers/plans/2026-12-15-occam-f-write-time-check.md` | 已收口，停在合并确认点（分支 `occam-f-audit-write-time` 自批 E 尖端 `244ed87c` 线性叠放，未合入 main；全量门 2337 / 100，验收 ALL PASS，浏览器级 599 / 599，行为门 F-B-1 两遍都通过（复判 276 条拦 3、257 条拦 1）；F-B-2 两遍都按字面不过线——第一遍的判分回空正文是仪器缺陷，第二遍仪器干净、precision 开 − 关 −4.91 个百分点（线 2），差来自一次运行的产出条数，待用户裁定；F-B-3 只记读数；收口记档见批 F spec §八） |
+| G–I | 待写 | 待写 | 未开工 |

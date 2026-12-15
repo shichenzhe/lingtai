@@ -204,7 +204,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `llm.chat.base_url/model/api_key` | 无 = 能力关 | 主 chat 模型；eval `--qa-judge` 同源消费。`api_key` 可缺省（无鉴权服务） |
-| `llm.chat.enable_thinking` | 不发送 | 思考模式开关，以 `chat_template_kwargs.enable_thinking` 透传；关思考实测大幅提速（Qwen3 系思考模型须配 `false`——否则正文留在 `reasoning_content`、该次调用按失败计）。缺键 = 请求体逐字节不变（零漂移） |
+| `llm.chat.enable_thinking` | 不发送 | 思考模式开关，以 `chat_template_kwargs.enable_thinking` 透传；关思考实测大幅提速（Qwen3 系思考模型须配 `false`——否则正文留在 `reasoning_content`、该次调用按失败计）。端点认不认这个开关因端点而异——本机 omlx 端点 2026-12-15 试的六种写法都不生效（读数见 [docs/testing.zh-CN.md](testing.zh-CN.md) §2 的批 F 行为门）。缺键 = 请求体逐字节不变（零漂移） |
 | `llm.chat_small.*`（`base_url/model/api_key/enable_thinking`） | 无 = 判别类调用全走主模型（零漂移） | 判别/抽取**小模型**（主/辅分级）——独立完整的 ChatCfg 形状。写入时校验与横向对账走这一段：判别模型越弱，写入时校验的调用失败越多、整轮 encode 越慢（读数见 [docs/testing.zh-CN.md](testing.zh-CN.md) §2 的批 F 行为门，2026-12-15；横向对账没有单独量过）。未配置或配置无效（base_url 不可解析等）时，启动单次 warn 后回退到主 `[llm.chat]` 客户端（同一 Arc 实例，行为逐字节一致）。路由明细见下 |
 | `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝。已有库以库内向量维度为事实源：配置不符仅启动 warn 一次（此后新写入缺向量、检索报维度错——须人工对齐 `dims` 或重建库）。换成 `dims` 相同的另一个嵌入模型时，库内已有向量仍是旧模型算的：保存后跑一次 `lingtai embed --force`，让全库按新模型重算（可续跑：中断时报错里给出游标，用 `--cursor` 回传接着跑） |
 | `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |

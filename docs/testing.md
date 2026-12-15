@@ -552,11 +552,86 @@ Cost: the CLI-reported nominal cost was $5.81 over 21 sessions (C1 $1.11, C2 $1.
 - Two pre-existing quirks of the query rewriter: "by ⟨date⟩" / "as of ⟨date⟩" questions can get an inverted window (dropped by fail-open), and 2.8%–4.5% of passes emit no window on questions that should carry one.
 - Relative windows on backfilled corpora: the rewriter anchors to today while the corpus events are years earlier.
 
+### 2.7 The write-time check behavior gates (2026-12-15)
+
+The three real-model behavior gates of batch F (encode's write-time check, which replaces the audit pass; design and pass lines in `docs/specs/2026-12-15-occam-f-write-time-check.md` §五). Every number below is taken from a script output over the run artifacts (session-local drivers, not checked in).
+
+**Instrument.**
+
+- Models: local omlx `Qwen3.6-35B-A3B-4bit` (encode; `enable_thinking = false` is configured and the endpoint reasons anyway — see the caveats at the end); judge `glm-5.4` for F-B-1 and F-B-2, `glm-5.3-flash` for F-B-3.
+- Corpus: the measurement's 75 transcript segments in two shards (s1 = 36, s3 = 39). Every encode run works on its own empty private serve; the four counters are read from that run's `dream.encode` events.
+- Two passes, pass lines and run counts unchanged. Pass 1 ran on the release build of `c603c733` — before the whole-branch review's fix (no trace keys on the events, the check block still inline in `encode.rs`, the eval judge's output budget still 2048); pass 2 on the release build of the final code tip `09b5c027`.
+
+**F-B-1 — end-to-end residual rate.** After each encode run, every active episodic memory in the run's database goes to the old frozen binary's audit pass for one full re-judge round (same judge, same prompt). Pass lines: flagged re-judgments (contradictory + unverifiable) ≤ 3% of the memories re-judged; `check_errors / check_checked ≤ 5%`.
+
+| Pass | Shard | Segments | Created | Checked | Corrected | Held | Errors | Encode s | Re-judged | Flagged | Residual (line 3%) | errors / checked (line 5%) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `g2s1` | 36 | 136 | 135 | 5 | 0 | 1 | 755 | 122 | 1 | 0.82% | 0.74% |
+| 1 | `g2s3` | 39 | 166 | 165 | 7 | 0 | 1 | 914 | 154 | 2 | 1.30% | 0.61% |
+| 1 | Both shards——**PASS** | 75 | 302 | 300 | 12 | 0 | 2 | 1669 | 276 | 3 | **1.09%** | **0.67%** |
+| 2 | `h2s1` | 36 | 127 | 127 | 3 | 0 | 0 | 815 | 112 | 1 | 0.89% | 0.00% |
+| 2 | `h2s3` | 39 | 160 | 158 | 4 | 0 | 2 | 3274 | 145 | 0 | 0.00% | 1.27% |
+| 2 | Both shards——**PASS** | 75 | 287 | 285 | 7 | 0 | 2 | 4089 | 257 | 1 | **0.39%** | **0.70%** |
+
+Pass 1: **PASS** — residual 1.09% (3 of 276 re-judged: contradictory 1, unverifiable 2) against the 3% line; errors / checked 0.67% (2 of 300) against the 5% line; 0 encode calls lost; re-judged + skipped equals the active episodic count in every shard (0 skipped in total).
+
+Pass 2: **PASS** — residual 0.39% (1 of 257 re-judged: contradictory 1, unverifiable 0) against the 3% line; errors / checked 0.70% (2 of 285) against the 5% line; 0 encode calls lost; re-judged + skipped equals the active episodic count in every shard (0 skipped in total).
+
+**F-B-2 — `lingtai eval --encode-quality`, the check on against off.** 19 cases / 18 gold items, the same encoding model in every run, the other four dream pipelines off in both arms. Pass lines: with the check on, `gold_recall` no more than 5 percentage points below off and `precision` no more than 2 points below; the spread between the two runs of one configuration is the noise ruler.
+
+| Pass | Run | Seconds | gold_recall (%) | precision (%) | Gold / produced | judge_errors | In the arm: created / checked / corrected / held / errors |
+|---|---|---|---|---|---|---|---|
+| 1 | off `b2-off-1` | 214 | 100.00 | 115.38 | 18 / 19 | 3 | 19 / 0 / 0 / 0 / 0 |
+| 1 | on `b2-on-1` | 264 | 100.00 | 92.31 | 18 / 23 | 5 | 23 / 23 / 0 / 0 / 0 |
+| 1 | off `b2-off-2` | 212 | 100.00 | 86.67 | 18 / 23 | 4 | 23 / 0 / 0 / 0 / 0 |
+| 1 | on `b2-on-2` | 244 | 100.00 | 92.86 | 18 / 22 | 4 | 22 / 22 / 0 / 0 / 0 |
+| 2 | off `f2-off-1` | 226 | 97.22 | 79.55 | 18 / 22 | 0 | 22 / 0 / 0 / 0 / 0 |
+| 2 | on `f2-on-1` | 316 | 100.00 | 72.00 | 18 / 25 | 0 | 25 / 25 / 0 / 0 / 0 |
+| 2 | off `f2-off-2` | 220 | 100.00 | 81.82 | 18 / 22 | 0 | 22 / 0 / 0 / 0 / 0 |
+| 2 | on `f2-on-2` | 300 | 97.22 | 79.55 | 18 / 22 | 0 | 22 / 22 / 1 / 0 / 0 |
+
+Pass 1 — **FAIL by the letter**: gold_recall off 100.00 / 100.00, on 100.00 / 100.00 (on − off +0.00 points against the 5-point line); precision off 115.38 / 86.67, on 92.31 / 92.86 (on − off −8.44 points against the 2-point line); noise ruler: 28.72 points between the two off runs, 0.55 between the two on runs; produced items 19 / 23 / 23 / 22; judge_errors 3 / 5 / 4 / 4. Cases that waited for encode to converge and timed out, per run: not recorded in pass 1. Mechanism readings — the two on runs together: 45 / 45 / 0 / 0 / 0 (created / checked / corrected / held / errors).
+
+Pass 2 — **FAIL by the letter**: gold_recall off 97.22 / 100.00, on 100.00 / 97.22 (on − off +0.00 points against the 5-point line); precision off 79.55 / 81.82, on 72.00 / 79.55 (on − off −4.91 points against the 2-point line); noise ruler: 2.27 points between the two off runs, 7.55 between the two on runs; produced items 22 / 25 / 22 / 22; judge_errors 0 / 0 / 0 / 0. Cases that waited for encode to converge and timed out, per run: f2-off-1 19/0 / f2-on-1 19/0 / f2-off-2 19/0 / f2-on-2 19/0. Mechanism readings — the two on runs together: 47 / 47 / 1 / 0 / 0 (created / checked / corrected / held / errors).
+
+How to read the two passes. gold_recall did not drop in either pass (on − off +0.00 and +0.00 points). precision fell more than the 2-point line both times (−8.44 and −4.91 points), and the mechanism readings point the same way: the check took nothing out on this corpus — across the two passes' on arms it checked 92 items and held 0, failed 0 and corrected 1 — and the eval counts active items only, while a corrected item or one whose check call failed is still written: only a held item leaves the produced count, and none was held. So in these runs the check did not change how many items a run produced, which is where the precision gap lives. In pass 2 the gold coverage (covered plus half of partial) is 17.5–18.0 in all four runs, and one on run produced 25 items against 22 in the other three. With two runs per arm and about twenty produced items a run, one item is 4–5 points: split pass 2's four runs into two pairs and 2 of the 3 possible splits give a between-group gap at least as large as the observed one, so the design cannot resolve a difference of this size. Pass 1's numbers are not interpretable at face value either: with the judge budget at 2048, 3–5 cases per run came back with an empty judge body and were dropped from the denominators. The FAIL stands as pre-registered; what to do about the gate is the user's call (spec §八).
+
+**F-B-3 — judge swapped to `glm-5.3-flash` (recorded, not judged).** Same corpus and encoding model as F-B-1; only the judge changes (the glm-5.4 rows are the F-B-1 encode runs).
+
+| Pass | Judge | Shard | Segments | Created | Checked | Corrected | Held | Errors | Encode s | Judge output tokens |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | glm-5.4 | `g2s1` | 36 | 136 | 135 | 5 | 0 | 1 | 755 | 19723 |
+| 1 | glm-5.4 | `g2s3` | 39 | 166 | 165 | 7 | 0 | 1 | 914 | 28537 |
+| 1 | glm-5.4 | Both shards | 75 | 302 | 300 | 12 | 0 | 2 (0.66%) | 1669 | 48260 (about 160) |
+| 1 | glm-5.3-flash | `g3s1` | 36 | 130 | 129 | 5 | 0 | 1 | 1688 | 105845 |
+| 1 | glm-5.3-flash | `g3s3` | 39 | 166 | 161 | 7 | 0 | 5 | 2054 | 124507 |
+| 1 | glm-5.3-flash | Both shards | 75 | 296 | 290 | 12 | 0 | 6 (2.03%) | 3742 | 230352 (about 778) |
+| 2 | glm-5.4 | `h2s1` | 36 | 127 | 127 | 3 | 0 | 0 | 815 | 20295 |
+| 2 | glm-5.4 | `h2s3` | 39 | 160 | 158 | 4 | 0 | 2 | 3274 | 24868 |
+| 2 | glm-5.4 | Both shards | 75 | 287 | 285 | 7 | 0 | 2 (0.70%) | 4089 | 45163 (about 157) |
+| 2 | glm-5.3-flash | `h3s1` | 36 | 137 | 135 | 4 | 0 | 2 | 1734 | 97382 |
+| 2 | glm-5.3-flash | `h3s3` | 39 | 165 | 162 | 5 | 0 | 3 | 2292 | 123791 |
+| 2 | glm-5.3-flash | Both shards | 75 | 302 | 297 | 9 | 0 | 5 (1.66%) | 4026 | 221173 (about 732) |
+
+Encode time, flash against glm-5.4: 2.236 / 2.247 per shard and 2.242 over both in pass 1; pass 2's time is not reported (the two arms did not run in the same machine window, see the note below). Total judge output tokens: 4.77× / 4.90× in the two passes. Corrected items, glm-5.4 against flash: 12 against 12 and 7 against 9 in pass 1 and pass 2.
+
+Failure reasons, from the de-colored serve logs. Pass 1 — glm-5.4: `g2s1`: check verdict in Chinese ("一致") ×1; `g2s3`: check verdict in Chinese ("一致") ×1; flash: `g3s1`: check timeout ×1, encode empty body ×1; `g3s3`: check empty body ×4, check timeout ×1 (the empty encode call means that segment's distillation is lost — the watermark advances). Pass 2 — glm-5.4: `h2s3`: check verdict in Chinese ("一致") ×1, check timeout ×1; flash: `h3s1`: check empty body ×1, check timeout ×1; `h3s3`: check empty body ×1, check timeout ×2.
+
+Corrected items: flash 12 / 9 in the two passes, glm-5.4 12 / 7. Failed check calls: flash 6 / 5 (2.03% / 1.66% of checked + errors), glm-5.4 2 / 2 (0.66% / 0.70%). Judge output tokens per call: 4.87× / 4.65× glm-5.4's. Encode time is reported for pass 1 only: 2.24 / 2.25 per shard and 2.24 over both. Pass 2's time is not comparable: one round of glm-5.4's h2s3 ran while the machine was installing Xcode (74 items in 2792 s against a slowest round of 492 s for the same shard in pass 1), and the flash shards ran in a different window. The two judges did not correct the same drafts: on the two shards, 0 / 0 of the drafts flash corrected resemble one corrected by glm-5.4 (text similarity ≥ 0.8) — the two arms come from separate encode runs, so corrected counts compare in number only. The corrected counts are close in both passes, so the readings do not support 'a weaker judge detects less'; close counts are not equal detection — the two judges were never compared on the same drafts. The differences the readings do establish are more failed calls and more output tokens per call on flash.
+
+**Caveats.**
+
+- The local endpoint ignores every thinking-off switch (six tried): 2 of them burn the 1024 output budget before any body appears, the other 4 return a 52-character body after 1405–3662 characters of reasoning. All readings here were taken with the encoding model reasoning. It is why judge calls on thinking models need a generous output budget (batch E's `JUDGE_MAX_TOKENS`, this batch's 4096 for the write-time check and 8192 for the eval judge — §1.6) and why encode calls come back empty or time out now and then.
+- F-B-2's instrument changed between the passes: pass 1 ran the judge with the literal 2048 (empty bodies), pass 2 with `JUDGE_MAX_TOKENS = 8192`. Precision from the two passes is not directly comparable (§1.6). A same-case probe: 4 of 15 judge calls came back empty at 2048, 0 of 15 at 8192 (completed calls used 1277–2048 output tokens at 2048, 1162–2911 at 8192).
+- 19 cases / 18 gold items are coarse: one gold item is 5.56 points of recall, so the 5-point recall line means no gold item may be lost; one produced item moves precision by several points at this denominator size, which is what the off arm's spread shows.
+- The judge writes its verdict in Chinese now and then (`"一致"`); it parses as an unknown verdict, the item is written through and the call is counted in `check_errors`.
+- When `LINGTAI_EVAL_EXTRA_TOML` carries a `[dream]` section the eval arm no longer appends `schedule_secs = 1` — the section has to carry it, or every case times out with an empty yield (§1.6).
+
 ## 3. Full-suite testing standard
 
 ### 3.1 The standard and its entry point
 
-Full-suite criteria: **2342 tests pass / 100 test targets** (calibrated 2026-12-14 on the code tip `e021c2d2` of the Occam batch E line (proposal auto-review + due reminders); the same day's merge point `13626030` read 2319 / 100 — main `6aef3cf2` merged into batch D's tip `69bba22a`; the three readings reconcile exactly: main read 2421 / 103 at the failed-login throttle leftovers batch's merge point, batch D's code tip read 2305 / 99, and their common base read 2407 / 102 — 2421 + 2305 − 2407 = 2319 and 103 + 99 − 102 = 100; this batch adds 23 tests (2319 → 2342, test targets unchanged) on top of the merge point. Before the Occam line, in order: 2362 / 101 at the occurred_at batch merge point and 2339 / 100 at the session-end hook batch's merge point on 2026-12-13 — that batch's closeout note reads 2371 / 102 because it was measured on its branch before batch A retired two dream test files — then 1944 / 82 on 2026-12-05; the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
+Full-suite criteria: **2337 tests pass / 100 test targets** (calibrated 2026-12-15 on the code tip `09b5c027` of the Occam batch F line (the write-time check replacing the audit pass); batch E's code tip `e021c2d2` read 2342 / 100 — this batch removes a net 5 tests (34 test attributes removed, 29 added), test targets unchanged (`tests/audit_pass.rs` gave way to `tests/write_check.rs`); before that, batch E's merge point `13626030` (2026-12-14) read 2319 / 100 — main `6aef3cf2` merged into batch D's tip `69bba22a`; the three readings reconcile exactly: main read 2421 / 103 at the failed-login throttle leftovers batch's merge point, batch D's code tip read 2305 / 99, and their common base read 2407 / 102 — 2421 + 2305 − 2407 = 2319 and 103 + 99 − 102 = 100; batch E adds 23 tests (2319 → 2342, test targets unchanged) on top of the merge point. Before the Occam line, in order: 2362 / 101 at the occurred_at batch merge point and 2339 / 100 at the session-end hook batch's merge point on 2026-12-13 — that batch's closeout note reads 2371 / 102 because it was measured on its branch before batch A retired two dream test files — then 1944 / 82 on 2026-12-05; the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
 
 The standard entry `scripts/test-all.sh` runs four stages:
 
