@@ -29,60 +29,6 @@ impl PgStore {
         Ok(())
     }
 
-    /// 读 `gen_cache` 行（缺行 None）。
-    pub(crate) async fn get_gen_cache(
-        &self,
-        cache_key: &str,
-    ) -> anyhow::Result<Option<GenCacheRow>> {
-        let row = sqlx::query(
-            "SELECT payload, fingerprint, updated_at FROM gen_cache WHERE cache_key = $1",
-        )
-        .bind(cache_key)
-        .fetch_optional(&self.pool)
-        .await
-        .context("get gen cache")?;
-        row.map(|r| {
-            Ok(GenCacheRow {
-                payload: r
-                    .try_get::<String, _>(0)
-                    .context("decode gen cache payload")?,
-                fingerprint: r
-                    .try_get::<String, _>(1)
-                    .context("decode gen cache fingerprint")?,
-                updated_at: r
-                    .try_get::<String, _>(2)
-                    .context("decode gen cache updated_at")?,
-            })
-        })
-        .transpose()
-    }
-
-    /// `gen_cache` 行 UPSERT（同 key 整行覆盖；`updated_at` 在 Rust 侧生成
-    /// RFC3339 定长纳秒串写入 TEXT 列——与 SQLite 实现同形）。
-    pub(crate) async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO gen_cache (cache_key, payload, fingerprint, updated_at)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT(cache_key) DO UPDATE SET
-               payload = excluded.payload,
-               fingerprint = excluded.fingerprint,
-               updated_at = excluded.updated_at",
-        )
-        .bind(cache_key)
-        .bind(payload)
-        .bind(fingerprint)
-        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
-        .execute(&self.pool)
-        .await
-        .context("set gen cache")?;
-        Ok(())
-    }
-
     /// `/api/stats` 计数聚合：**单条语句**——标量子查询收拢三个
     /// COUNT 与两个 `jsonb_object_agg` pivot（分布 = GROUP BY 后聚成
     /// JSONB，空表聚合为 NULL，COALESCE 回 `'{}'`；`::text` 后与 SQLite

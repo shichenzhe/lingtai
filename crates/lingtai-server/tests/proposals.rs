@@ -530,7 +530,6 @@ async fn no_auth_actor_falls_back_to_header() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -632,7 +631,6 @@ fn reviewed_app(
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend: Arc::clone(&backend),
             default_scope: "personal:default".into(),

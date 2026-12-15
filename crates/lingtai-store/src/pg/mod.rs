@@ -38,7 +38,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
-    AclRow, AliasRow, EVENT_USER_PURGED, Entity, ExportBundle, GenCacheRow, KnnFilter, MemoryOrder,
+    AclRow, AliasRow, EVENT_USER_PURGED, Entity, ExportBundle, KnnFilter, MemoryOrder,
     PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Role,
     ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
     TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,

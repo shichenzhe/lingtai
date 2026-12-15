@@ -40,7 +40,6 @@ fn test_state(dir: &std::path::Path) -> AppState {
             skills_supply: true,
         },
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
@@ -94,15 +93,21 @@ fn docs_cfg() -> IngestCfg {
     }
 }
 
+/// owner 最近 transcripts 的 `(session_id, content)` 对（L0 输入窗口
+/// 契约已随批 H 退役——列表摘要定位 + `get_transcript` 下钻取全文）。
 async fn doc_rows(st: &AppState) -> Vec<(String, String)> {
-    st.lt
-        .store
-        .recent_session_transcripts("default", 10)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| (r.session_id, r.content))
-        .collect::<Vec<_>>()
+    use lingtai_store::backend::TranscriptFilter;
+    let f = TranscriptFilter {
+        owner: Some("default".into()),
+        ..Default::default()
+    };
+    let listed = st.lt.store.list_transcripts(&f, 10, 0).await.unwrap();
+    let mut out = Vec::with_capacity(listed.len());
+    for t in listed {
+        let full = st.lt.store.get_transcript(&t.id).await.unwrap();
+        out.push((t.session_id, full.map(|r| r.content).unwrap_or_default()));
+    }
+    out
 }
 
 /// M82：docs 增量调度 + vision 已配——md 内嵌图片经 mock 端点描述后

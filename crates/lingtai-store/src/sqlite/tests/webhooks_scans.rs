@@ -1,5 +1,5 @@
 //! webhooks 订阅表 v19 + 会话/未处理扫描
-use super::transcripts::{nt, nt_owner};
+use super::transcripts::nt;
 use super::*;
 
 // ---- webhooks 订阅表（v19）----
@@ -178,61 +178,6 @@ fn list_events_filtered_propagates_malformed_payload() {
     let msg = format!("{err:#}");
     assert!(msg.contains("decode event payload"), "{msg}");
     assert!(msg.contains(dirty), "报错须指名脏行 id：{msg}");
-}
-
-/// L0 输入窗口（sqlite 侧）——at 降序、limit 截断、零库空集
-/// （跨 machine 与 PG 的等价断言见 pg.rs 参数化用例）。
-/// 窗口按 owner 过滤（请求者本人最近 N 会话）。
-#[test]
-fn recent_session_transcripts_orders_and_limits() {
-    let s = tmp_store();
-    assert!(
-        s.recent_session_transcripts("default", 10)
-            .unwrap()
-            .is_empty()
-    );
-    let mut ids = Vec::new();
-    for i in 0..3 {
-        ids.push(
-            s.upsert_transcript_tristate(&nt(&format!("s{i}"), "内容"), None)
-                .unwrap()
-                .record
-                .id,
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    let all = s.recent_session_transcripts("default", 10).unwrap();
-    let got: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
-    assert_eq!(got, [ids[2].as_str(), ids[1].as_str(), ids[0].as_str()]);
-    let top1 = s.recent_session_transcripts("default", 1).unwrap();
-    assert_eq!(top1.len(), 1);
-    assert_eq!(top1[0].id, ids[2], "limit 取最新前 N");
-
-    // owner 过滤——bob 的窗口只有 bob 的会话（default 的
-    // 行不占窗口名额），default 的窗口不含 bob 的行
-    let bob = s
-        .upsert_transcript_tristate(&nt_owner("bob", "s-bob", "bob 的内容"), None)
-        .unwrap()
-        .record;
-    let bob_win = s.recent_session_transcripts("bob", 10).unwrap();
-    assert_eq!(
-        bob_win.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-        &[bob.id.as_str()],
-        "bob 窗口只含本人会话"
-    );
-    let def_win = s.recent_session_transcripts("default", 10).unwrap();
-    assert!(
-        def_win.iter().all(|t| t.owner == "default"),
-        "default 窗口不含 bob 的行"
-    );
-    assert_eq!(def_win.len(), 3, "窗口名额不被他人行占用");
-    // 无行的 owner → 空集
-    assert!(
-        s.recent_session_transcripts("carol", 10)
-            .unwrap()
-            .is_empty(),
-        "无本人行的 owner 空集"
-    );
 }
 
 #[test]

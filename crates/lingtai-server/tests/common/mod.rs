@@ -63,7 +63,6 @@ pub(crate) fn authed_test_app_with_system(
     let state = AppState {
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -154,7 +153,6 @@ pub(crate) fn ldap_test_app_with_throttle(
     let state = AppState {
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -220,7 +218,7 @@ impl Drop for DataDir {
 
 /// 经 `POST /api/users` 建号并取回 token（唯一一次可见，R-M15-1），
 /// payload 携带 `is_admin` 位（M93-T11 上移）。bootstrap 超管凭证
-/// 入参化——各测试文件的 `BOOTSTRAP` 常量值互不相同，沿 session_summary.rs /
+/// 入参化——各测试文件的 `BOOTSTRAP` 常量值互不相同，沿
 /// transcripts.rs 既有三参形态（原 3 参 `create_user_via_api` 七副本、
 /// serve.rs 的 `create_user_token` 内置常量形态与 2 参 is_admin:false
 /// 两副本同归此口）。

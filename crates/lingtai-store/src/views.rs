@@ -10,7 +10,7 @@ use lingtai_types::model::{
 };
 
 use crate::backend::{
-    AclRow, AliasRow, Entity, Event, ExportBundle, GenCacheRow, KnnFilter, MemFilter, MemoryOrder,
+    AclRow, AliasRow, Entity, Event, ExportBundle, KnnFilter, MemFilter, MemoryOrder,
     ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow, ScopeView, SearchHit,
     StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
     TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility, WebhookRecord,
@@ -382,14 +382,6 @@ impl TranscriptsRef<'_> {
         offset: u32,
     ) -> anyhow::Result<Vec<TranscriptSummary>> {
         self.inner.list_transcripts(filter, limit, offset).await
-    }
-
-    pub async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        self.inner.recent_session_transcripts(owner, limit).await
     }
 
     pub async fn unprocessed_transcripts(
@@ -1029,21 +1021,6 @@ impl DreamStateRef<'_> {
         prefix: &str,
     ) -> anyhow::Result<Vec<(String, String)>> {
         self.inner.list_dream_state_prefix(prefix).await
-    }
-
-    pub async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
-        self.inner.get_gen_cache(cache_key).await
-    }
-
-    pub async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .set_gen_cache(cache_key, payload, fingerprint)
-            .await
     }
 }
 

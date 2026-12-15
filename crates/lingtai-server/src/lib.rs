@@ -27,7 +27,6 @@ pub mod oauth;
 pub mod purge;
 pub mod rate_limit;
 pub mod retention_sched;
-pub mod session_summary;
 pub mod ui;
 pub mod webhook_sched;
 pub mod webhooks;
@@ -53,10 +52,10 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 
 pub use config::{
-    AuthSection, BackupCfg, DreamCfg, EntityGraphCfg, EventsRetentionCfg, GenCfg, IngestCfg,
-    LlmCfg, McpCfg, MonitorCfg, PostgresCfg, ProspectiveCfg, RerankContext, RewriteRoads,
-    SearchCfg, ServeConfig, ServerCfg, ServerRole, StorageCfg, TranscriptsCfg, TypeWeightsCfg,
-    WebhookCfg, ingest_cfg_roots, role_name, validate_monitor_floats,
+    AuthSection, BackupCfg, DreamCfg, EntityGraphCfg, EventsRetentionCfg, IngestCfg, LlmCfg,
+    McpCfg, MonitorCfg, PostgresCfg, ProspectiveCfg, RerankContext, RewriteRoads, SearchCfg,
+    ServeConfig, ServerCfg, ServerRole, StorageCfg, TranscriptsCfg, TypeWeightsCfg, WebhookCfg,
+    ingest_cfg_roots, role_name, validate_monitor_floats,
 };
 pub use lingtai_identity::ldap::{self, LdapCfg};
 pub use lingtai_identity::login_throttle;
@@ -65,15 +64,13 @@ pub use storage::{StorageKind, log_storage_capabilities, open_lingtai};
 
 /// 组装态：core 门面 + MCP 工具服务器（DirectBackend 直连）+ 写入门禁
 /// （`[governance] require_approval` 编译后的匹配器；缺省空门 =
-/// 恒 false 直通，见 [`governance`]）+ 会话摘要运行态（`[gen]`
-/// 装配产物，`/api/l0` 消费，见 [`session_summary::GenState`]）+ LDAP 验证器（
+/// 恒 false 直通，见 [`governance`]）+ LDAP 验证器（
 /// `[auth.ldap]` 装配产物，认证管道消费，见
 /// [`ldap`]）。
 pub struct AppState {
     pub lt: Arc<Lingtai>,
     pub mcp: MemServer,
     pub governance: governance::GovernanceGate,
-    pub session_summary: session_summary::GenState,
     /// LDAP 身份源配置快照（`None` = `[auth.ldap]` 未配，
     /// 现状零漂移）。生产由 `run()` 从 `ServeConfig` 装填。
     pub ldap: Option<LdapCfg>,
@@ -115,7 +112,6 @@ impl Clone for AppState {
                 skills_supply: self.mcp.skills_supply,
             },
             governance: self.governance.clone(),
-            session_summary: self.session_summary.clone(),
             ldap: self.ldap.clone(),
             ldap_verifier: self.ldap_verifier.clone(),
             rate_limiter: self.rate_limiter.clone(),

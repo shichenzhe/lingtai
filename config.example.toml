@@ -304,16 +304,6 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # extract_min_chars = 200
 # extract_max_items = 8
 
-[gen]
-l0 = true                   # 会话摘要端点开关（GET /api/l0）：false = 404
-                            #（配置性关停 = 能力不存在——端点不撒谎；lingtai
-                            # gen 侧降级省段）
-l0_sessions = 8             # 输入窗口：最近会话数 N（钳 ≥1；不足 N 返回现有
-                            # 全部）。依赖 [llm.chat]，结果按输入指纹缓存
-                            #（gen_cache 表，命中不触 LLM）
-l0_lines = 15               # 产出行数上限（system prompt 约束 + 服务端行数
-                            # 钳制）
-
 [search]
 confidence_hint = true       # 检索低置信元信号（spec 2026-12-08-confidence-hint）：
                              # thin（返回 < 3）时响应附 retrieval 键；false = 恒缺席

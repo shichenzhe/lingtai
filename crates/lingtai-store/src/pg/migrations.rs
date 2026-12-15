@@ -93,8 +93,9 @@ const MIGRATE_V6: &str = "CREATE TABLE IF NOT EXISTS scope_acl (
       PRIMARY KEY (scope, \"user\")
     )";
 
-/// v7：服务端生成物缓存表（L0 会话摘要的指纹
-/// 缓存）——与 SQLite MIGRATE_V7 同形（updated_at 两后端同为 RFC3339
+/// v7：服务端生成物缓存表（原 L0 会话摘要的指纹缓存）——L0 已随批 H
+/// 退役：表**停写不删**（与 SQLite MIGRATE_V7 同形，建表与迁移账原样
+/// 保留让新库与旧库同形；updated_at 两后端同为 RFC3339
 /// TEXT，字符串由实现侧生成，不用 timestamptz：行形状跨后端一致）。
 /// `IF NOT EXISTS` 幂等。
 const MIGRATE_V7: &str = "CREATE TABLE IF NOT EXISTS gen_cache (
@@ -923,28 +924,9 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
                 .context("self-heal recreate scope_acl")?;
         }
     }
-    // gen_cache 自愈：`schema_migrations` 已记 v7
-    // 但 `gen_cache` 缺失（DROP 后重启）→ info 日志 + 补建**空表**。行是
-    // 缓存数据、丢失不恢复——下一请求指纹未命中即重算补齐（缓存语义，
-    // 比 scope_acl 更轻：重算即自愈，无任何按需重配）。
-    if current >= 7 {
-        let present: Option<String> = sqlx::query("SELECT to_regclass('gen_cache')::text")
-            .fetch_one(pool)
-            .await
-            .context("check gen_cache presence")?
-            .try_get(0)
-            .context("check gen_cache presence")?;
-        if present.is_none() {
-            tracing::info!(
-                "gen_cache 表缺失（schema_migrations 已记 v7）：自愈补建空缓存表，\
-                 既有缓存行不恢复（纯缓存——下一请求重算补齐）"
-            );
-            sqlx::query(MIGRATE_V7)
-                .execute(pool)
-                .await
-                .context("self-heal recreate gen_cache")?;
-        }
-    }
+    // gen_cache（v7）自愈已随 L0 退役移除（批 H）：表停写不删，缺表不再
+    // 补建——purge 级联对该表按「表在场才清」的存量形态运行（新库基线
+    // 仍建空表）。
     // users 自愈：`schema_migrations` 已记 v8 但
     // `users` 缺失（DROP 后重启）→ info 日志 + 补建**空表**。账号行不恢复
     // （身份数据自证不能——空表后由 bootstrap 超管经 POST /api/users 重建，

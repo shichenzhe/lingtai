@@ -275,16 +275,6 @@ impl StoreBackend for PgStore {
         self.set_dream_state(key, value).await
     }
 
-    // ---- L0 输入窗口 + gen_cache DAO（v7 表；与 SQLite 等价） ----
-
-    async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        self.recent_session_transcripts(owner, limit).await
-    }
-
     async fn list_transcripts(
         &self,
         filter: &TranscriptFilter,
@@ -292,19 +282,6 @@ impl StoreBackend for PgStore {
         offset: u32,
     ) -> anyhow::Result<Vec<TranscriptSummary>> {
         self.list_transcripts(filter, limit, offset).await
-    }
-
-    async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
-        self.get_gen_cache(cache_key).await
-    }
-
-    async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()> {
-        self.set_gen_cache(cache_key, payload, fingerprint).await
     }
 
     async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {

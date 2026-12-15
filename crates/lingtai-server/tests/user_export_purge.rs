@@ -24,7 +24,6 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
-use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, ServeConfig, build_router, run};
 use lingtai_types::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript};
 use std::path::Path;
@@ -42,7 +41,6 @@ fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
         system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: GenState::default(),
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
@@ -540,7 +538,6 @@ async fn export_single_token_trusted_full_library() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: GenState::default(),
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,

@@ -860,16 +860,37 @@ fn purge_user_data_full_scope_transcripts_handoffs_and_idempotent() {
 /// pf/lk/ent:o:<u>）；他人（u2 / 前缀边界 u11）与团队命名空间
 /// （pf:o:team:eng 等）及非 per-owner 族（历史遗留的 feedback_cursor
 /// 全局键）保留；幂等重跑零残留照旧。与 pg.rs harness 同族用例逐断言等价。
+/// gen_cache DAO 已随 L0 退役删除（批 H）：种行/断言改直 SQL 夹具
+/// （表停写不删、purge 级联仍对该表生效——断言原样保留）。
 #[test]
 fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
     let s = tmp_store();
+    // gen_cache 直 SQL 夹具（种行 / 键在场断言）
+    let seed_cache = |key: &str| {
+        let c = s.inner.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO gen_cache (cache_key, payload, fingerprint, updated_at)
+             VALUES (?1, '{}', 'fp', '2026-12-15T00:00:00.000000000Z')
+             ON CONFLICT(cache_key) DO UPDATE SET payload = excluded.payload",
+            [key],
+        )
+        .unwrap();
+    };
+    let cache_present = |key: &str| {
+        let c = s.inner.conn.lock().unwrap();
+        c.query_row(
+            "SELECT COUNT(*) FROM gen_cache WHERE cache_key = ?1",
+            [key],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    };
     // 预置：u1 键族（gen_cache 两参数行 + dream_state 四族五行）+
     // 他人 u2 / 前缀边界 u11 / 团队 / 全局游标
     let seed_u1 = || {
-        s.set_gen_cache("l0:o=u1:s=0:l=0", r#"{"summary":"u1 摘要"}"#, "fp-1")
-            .unwrap();
-        s.set_gen_cache("l0:o=u1:s=8:l=15", r#"{"summary":"u1 摘要二"}"#, "fp-2")
-            .unwrap();
+        seed_cache("l0:o=u1:s=0:l=0");
+        seed_cache("l0:o=u1:s=8:l=15");
         s.set_dream_state("enc:o:u1", "42").unwrap();
         s.set_dream_state("enc:o:u1:t:mac-1:s-9", "hash-u1")
             .unwrap();
@@ -879,10 +900,8 @@ fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
         s.set_dream_state("ent:o:u1", "wm-u1").unwrap();
     };
     seed_u1();
-    s.set_gen_cache("l0:o=u11:s=0:l=0", r#"{"summary":"u11 摘要"}"#, "fp-3")
-        .unwrap();
-    s.set_gen_cache("l0:o=u2:s=0:l=0", r#"{"summary":"u2 摘要"}"#, "fp-4")
-        .unwrap();
+    seed_cache("l0:o=u11:s=0:l=0");
+    seed_cache("l0:o=u2:s=0:l=0");
     s.set_dream_state("enc:o:u2", "7").unwrap();
     s.set_dream_state("pf:o:u2", "wm-u2").unwrap();
     s.set_dream_state("lk:o:u2", "wm-u2").unwrap();
@@ -895,8 +914,7 @@ fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
 
     let assert_residue = |stage: &str| {
         assert!(
-            s.get_gen_cache("l0:o=u1:s=0:l=0").unwrap().is_none()
-                && s.get_gen_cache("l0:o=u1:s=8:l=15").unwrap().is_none(),
+            !cache_present("l0:o=u1:s=0:l=0") && !cache_present("l0:o=u1:s=8:l=15"),
             "{stage}：u1 的 gen_cache L0 摘要键零残留"
         );
         for k in [
@@ -913,9 +931,9 @@ fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
         }
     };
     let assert_others = || {
-        assert!(s.get_gen_cache("l0:o=u2:s=0:l=0").unwrap().is_some());
+        assert!(cache_present("l0:o=u2:s=0:l=0"));
         assert!(
-            s.get_gen_cache("l0:o=u11:s=0:l=0").unwrap().is_some(),
+            cache_present("l0:o=u11:s=0:l=0"),
             "前缀边界 l0:o=u11 不误删"
         );
         for (k, v) in [

@@ -21,7 +21,6 @@ use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_search::engine::SearchTuning;
 use lingtai_server::auth::AuthIdentities;
-use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, build_router, build_router_with_identities};
 use lingtai_types::model::{
     HandoffRecord, HandoffStatus, NewHandoff, NewTranscript, TranscriptRecord,
@@ -29,7 +28,7 @@ use lingtai_types::model::{
 use lingtai_types::pointer::content_hash16;
 use tower::ServiceExt;
 
-/// 起组装态（transcripts 端点不依赖 gen 运行态——缺省 GenState 即可）。
+/// 起组装态（transcripts 端点不依赖 gen 运行态）。
 fn state_with(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::new(
@@ -42,7 +41,6 @@ fn state_with(dir: &Path) -> AppState {
         system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),

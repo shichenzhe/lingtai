@@ -244,7 +244,6 @@ async fn auth_off_trusted_mode_200() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: lingtai_mcp::MemServer {
             backend: Arc::new(lingtai_mcp::DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),

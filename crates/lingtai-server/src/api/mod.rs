@@ -31,9 +31,6 @@
 //! capture/embed-backfill（无 scope 的系统级写）= 本人 `personal:<user>`
 //! 的 writer。actor 审计：有身份模式 versions/events 记
 //! `human:<user>`，`x-lingtai-actor` 头仅在无鉴权模式生效。
-//! `GET /api/l0`（会话摘要，[`crate::session_summary`]）——已认证全局门
-//! （stats 同款 reader+）；数据面按请求者身份（owner）过滤
-//! ——本人的最近会话窗口，见 [`crate::session_summary`] 模块注释。
 //! （spec §A4-1）`GET /api/transcripts/{id}` T0 回溯读端点——
 //! `:id` 双语义（ULID 行 id 直读 / URL 编码 `lt:t:` 指针串经
 //! [`resolve_pointer`] 展示语义解析），owner 门沿身份链口径（他人行
@@ -190,9 +187,6 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // 统一早退，不做逐 scope 判定）。
         .route("/api/events", get(events_list))
         .route("/api/events/kinds", get(audit::event_kinds_list))
-        // 会话摘要端点（已认证全局门——stats
-        // 同款 reader+；`[gen] l0 = false` 时处理器内出 404）
-        .route("/api/l0", get(crate::session_summary::view))
         // （spec §A4-1）T0 回溯读端点——`:id` 双语义（ULID 行 id 直读
         // / URL 编码 `lt:t:` 指针串，owner 门身份链口径）；与
         // 列表端点 `/api/transcripts`（摘要 + 过滤栈）共存（静态段与参数

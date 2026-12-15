@@ -273,7 +273,6 @@ fn replay_app(dir: &std::path::Path) -> (axum::Router, AppState, Arc<Lingtai>) {
             skills_supply: true,
         },
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,

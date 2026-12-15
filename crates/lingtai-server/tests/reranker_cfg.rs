@@ -24,7 +24,6 @@ use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::llm_settings;
-use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, build_router_with_identities};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -216,7 +215,6 @@ fn state_with(dir: &Path) -> AppState {
         system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),

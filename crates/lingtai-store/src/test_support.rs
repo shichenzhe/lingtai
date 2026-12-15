@@ -205,6 +205,66 @@ pub async fn seed_edge(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, a: &str
     }
 }
 
+/// 测试夹具：直插 `gen_cache` 行（gen_cache DAO 已随 L0 退役删除——
+/// 批 H 表停写不删，purge 级联用例经直 SQL 夹具种行，断言原样保留）。
+pub async fn seed_gen_cache(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, key: &str) {
+    match b.backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.execute(
+                "INSERT INTO gen_cache (cache_key, payload, fingerprint, updated_at) \
+                 VALUES (?1, '{}', 'fp', '2026-12-15T00:00:00.000000000Z')",
+                rusqlite::params![key],
+            )
+            .unwrap();
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query(
+                "INSERT INTO gen_cache (cache_key, payload, fingerprint, updated_at) \
+                 VALUES ($1, '{}', 'fp', '2026-12-15T00:00:00.000000000Z')",
+            )
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        other => panic!("unknown backend {other}"),
+    }
+}
+
+/// 测试夹具：直数 `gen_cache` 里 `cache_key` 是否在场（种行对侧断言）。
+pub async fn gen_cache_present(
+    b: &Arc<dyn StoreBackend>,
+    dir: &std::path::Path,
+    key: &str,
+) -> bool {
+    match b.backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM gen_cache WHERE cache_key = ?1",
+                rusqlite::params![key],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                > 0
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM gen_cache WHERE cache_key = $1")
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                > 0
+        }
+        other => panic!("unknown backend {other}"),
+    }
+}
+
 /// 测试夹具：直数 `memory_edges` 里触达 `id` 的存量行（任一端命中）。
 pub async fn edges_touching(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, id: &str) -> i64 {
     match b.backend_name() {

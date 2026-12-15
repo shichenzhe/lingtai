@@ -166,11 +166,6 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # extract_min_chars = 200
 # extract_max_items = 8
 
-[gen]
-l0 = true                   # 会话摘要端点开关（false = GET /api/l0 404）
-l0_sessions = 8             # 输入窗口：最近会话数 N（钳 ≥1）
-l0_lines = 15               # 产出行数上限
-
 [search]
 confidence_hint = true       # 检索低置信元信号（spec 2026-12-08-confidence-hint）：
                              # thin（返回 < 3）时响应附 retrieval 键；false = 恒缺席

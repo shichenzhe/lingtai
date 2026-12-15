@@ -27,7 +27,6 @@ use crate::monitor_sched;
 use crate::oauth;
 use crate::rate_limit;
 use crate::retention_sched;
-use crate::session_summary;
 use crate::storage::{
     dream_default_scope, dream_owner, log_storage_capabilities, open_lingtai, wire_query_rewriter,
 };
@@ -341,7 +340,6 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     crate::llm_settings::HotAttach {
         gov: cfg.governance.clone(),
         query_rewrite: cfg.search.query_rewrite,
-        gen_chat: state.session_summary.chat.clone(),
         write: write_slots,
         dream: std::sync::Arc::clone(&dream_slot),
         vision: std::sync::Arc::clone(&vision_slot),
@@ -679,7 +677,6 @@ fn wire(
     let state = AppState {
         lt,
         governance,
-        session_summary: session_summary::GenState::build(&cfg.r#gen, &cfg.llm),
         mcp: MemServer {
             backend,
             default_scope,

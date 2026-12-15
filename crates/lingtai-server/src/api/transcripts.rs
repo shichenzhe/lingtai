@@ -406,7 +406,7 @@ pub(crate) async fn handoff_grants_transcript(
 /// （可携任意 `owner` 解析指针——他人 owner 的 missing 同样回 200，
 /// 探测限制只对普通用户成立）。
 ///
-/// 授权面 = 已认证全局门（`/api/l0` 同款：中间件 401 已拒未认证；无鉴权
+/// 授权面 = 已认证全局门（中间件 401 已拒未认证；无鉴权
 /// 模式直通）。owner 口径沿身份链（token 用户名；未鉴权/无鉴权模式
 /// 恒 [`DEFAULT_OWNER`]，与 capture 的 owner 注入同源）。`?max_chars=`
 /// 钳 [1, 24000] 缺省 24000（[`clamp_transcript_max_chars`]）。

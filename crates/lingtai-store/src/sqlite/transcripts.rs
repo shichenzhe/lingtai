@@ -238,29 +238,6 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// L0 会话摘要输入窗口（按 owner 过滤）：该
-    /// owner 的会话按 `(machine, session_id)` 去重（组内取 `at` 最大行
-    /// ——SQLite 聚合查询裸列保证：MAX() 在场时裸列取自命中 MAX 的那一行；
-    /// WHERE owner 先行过滤，他人行不占窗口名额）、`at` 降序（同分 id
-    /// 降序）取前 `limit` 条。
-    pub(crate) fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, machine, project, session_id, agent, content, MAX(at) AS at, owner, \
-             purged_at, untrusted
-             FROM transcripts
-             WHERE owner = ?1 AND purged_at IS NULL
-             GROUP BY owner, machine, session_id
-             ORDER BY at DESC, id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![owner, limit], row_to_transcript)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
     /// transcripts 列表/检索（trait 文档同语义）：
     /// 动态 WHERE 拼接（在场谓词才进场，`list_handoffs` 同形态——占位
     /// 与绑定序严格同构）；摘要投影 SQL 侧完成（`substr(content, 1, 200)`

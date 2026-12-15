@@ -5373,18 +5373,6 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
-    async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        lingtai_store::backend::StoreBackend::recent_session_transcripts(
-            self.inner.as_ref(),
-            owner,
-            limit,
-        )
-        .await
-    }
     // M53：trait 扩口（编译期强制补齐）——转发即可（本 mock 只注入
     // touch/list 两类失败）
     async fn list_transcripts(
@@ -5398,26 +5386,6 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             filter,
             limit,
             offset,
-        )
-        .await
-    }
-    async fn get_gen_cache(
-        &self,
-        cache_key: &str,
-    ) -> anyhow::Result<Option<lingtai_store::backend::GenCacheRow>> {
-        lingtai_store::backend::StoreBackend::get_gen_cache(self.inner.as_ref(), cache_key).await
-    }
-    async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()> {
-        lingtai_store::backend::StoreBackend::set_gen_cache(
-            self.inner.as_ref(),
-            cache_key,
-            payload,
-            fingerprint,
         )
         .await
     }

@@ -63,8 +63,8 @@ impl SqliteStore {
     }
 
     /// 归属行 UPSERT：同 `project` 覆盖 `team`；`created_at` 首插定、
-    /// `modified_at` 每写刷新（纳秒定宽 RFC3339 串，与 PG 同形——
-    /// `set_gen_cache` 的 updated_at 同语义）。slug/scope 全形校验不在
+    /// `modified_at` 每写刷新（纳秒定宽 RFC3339 串，与 PG 同形）。
+    /// slug/scope 全形校验不在
     /// DAO（serve 写入面收口，users 先例）。
     pub(crate) fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()> {
         let conn = self.inner.conn.lock().unwrap();

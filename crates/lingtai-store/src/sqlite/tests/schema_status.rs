@@ -79,8 +79,9 @@ fn open_rejects_wrong_schema_version_table_driven() {
 /// 迁移折叠（两段式）现役路冒烟：v25 已记账但**全部结构缺席**的极端
 /// 残态库（空文件手盖章 25——等价于全表被 DROP 后的旧形态库）→ open
 /// 走自愈分支（结构探针序贯收敛：DDL 基线 → mem_vec → … → v16/v17/
-/// v24 列链）应重建出可用 v25 形态且功能照常。dream_state 与 v2 会话
-/// 去重索引是**新库初始化序列专属步**（无自愈探针，折叠前后同语义）
+/// v24 列链）应重建出可用 v25 形态且功能照常。dream_state、v2 会话
+/// 去重索引与 gen_cache（批 H 随 L0 退役去自愈）是**新库初始化序列
+/// 专属步**（无自愈探针，折叠前后同语义）
 /// ——本极端态不补，不作断言面。
 #[test]
 fn open_v25_stamped_empty_db_heals_to_working_shape() {
@@ -115,14 +116,14 @@ fn open_v25_stamped_empty_db_heals_to_working_shape() {
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN \
                  ('memories','transcripts','events','mem_vec','transcript_vec',\
-                  'scope_acl','gen_cache','users','user_tokens','memory_edges',\
+                  'scope_acl','users','user_tokens','memory_edges',\
                   'project_team','handoffs','entities','entity_relations',\
                   'entity_aliases','team_members','scope_meta','webhooks','conflicts')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 19, "自愈应补齐全部结构表");
+        assert_eq!(tables, 18, "自愈应补齐全部结构表");
         let view: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master \

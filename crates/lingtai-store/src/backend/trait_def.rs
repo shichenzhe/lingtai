@@ -516,19 +516,6 @@ pub trait StoreBackend: Send + Sync {
     /// 文件名字符，LIKE 域会误配）。本口只读不改。
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>>;
 
-    /// L0 会话摘要的输入窗口：**该 owner** 的会话按
-    /// `(machine, session_id)` 去重后 `at` 降序（同分 id 降序定序）取前
-    /// `limit` 条完整转录行（窗口按 owner 过滤——
-    /// L0 是底账视图，按请求者身份取**本人最近 N 会话**，他人行不占窗口
-    /// 名额；owner 口径 = 请求者身份，未鉴权 "default"）。去重在 SQL 内
-    /// 显式做（GROUP BY / DISTINCT ON）——语义不依赖 v2 唯一索引的存量
-    /// 前提；两后端对同一行集给同一顺序。
-    async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>>;
-
     /// transcripts 列表/检索：过滤栈（[`TranscriptFilter`]
     /// ——等值×4 + `query` 子串 + `at` 闭区间）+ `at DESC, id ASC` 确定性
     /// 排序 + `LIMIT/OFFSET` 窗口在全部谓词后的行集上取（分页精确，
@@ -560,19 +547,6 @@ pub trait StoreBackend: Send + Sync {
         kinds: &[String],
         days: u32,
     ) -> anyhow::Result<Vec<(String, String, u64)>>;
-
-    /// 读 `gen_cache` 行（v7 表）：按 `cache_key` 精确读；缺行 =
-    /// `None`（缓存未命中）。行是纯缓存（表缺失/行丢失由调用方重算兜底）。
-    async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>>;
-
-    /// `gen_cache` 行 UPSERT（同 `cache_key` 整行覆盖；`updated_at` 由实现
-    /// 侧写为当前 RFC3339 UTC 时间——两后端同形定长纳秒串）。
-    async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()>;
 
     /// 向量行 UPSERT（同 memory_id 整行覆盖）；dim 与 vec 长度不符直接拒绝。
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()>;
@@ -954,7 +928,7 @@ pub trait StoreBackend: Send + Sync {
     async fn list_project_team(&self) -> anyhow::Result<Vec<ProjectTeamRow>>;
 
     /// 归属行 UPSERT：同 `project` 覆盖 `team`；`created_at` 首插定、
-    /// `modified_at` 随每次 UPSERT 刷新（gen_cache 的 updated_at 同语义）。
+    /// `modified_at` 随每次 UPSERT 刷新。
     /// slug / scope 全形校验不在 DAO（serve 写入面收口，同 users 口径）。
     async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()>;
 

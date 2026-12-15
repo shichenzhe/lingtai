@@ -137,11 +137,10 @@ CREATE TABLE IF NOT EXISTS scope_acl (
 );
 ";
 
-/// v7 迁移：服务端生成物缓存表——L0 会话摘要
-/// `/api/l0` 的指纹缓存（payload = 响应载荷 JSON，fingerprint = 输入指纹，
-/// 命中直接返回不触 LLM）。纯缓存语义：表缺失自愈重建空表、行丢失由
-/// 下一请求重算补齐（scope_acl 自愈同教义——表是结构，行是数据）。
-/// `IF NOT EXISTS` 幂等。
+/// v7 迁移：服务端生成物缓存表——原 L0 会话摘要端点的指纹缓存
+/// （L0 已随批 H 退役：表**停写不删**——建表与迁移账原样保留让新库与
+/// 旧库同形，purge 级联的 owner 键清退仍对存量行生效；整表 DROP 记
+/// 欠账）。`IF NOT EXISTS` 幂等。
 const MIGRATE_V7: &str = "
 CREATE TABLE IF NOT EXISTS gen_cache (
   cache_key   TEXT PRIMARY KEY,
@@ -834,14 +833,9 @@ impl SqliteStore {
                 conn.execute_batch(MIGRATE_V6)
                     .context("self-heal recreate scope_acl")?;
             }
-            if !table_exists(&conn, "gen_cache")? {
-                tracing::info!(
-                    "gen_cache 表缺失（user_version=7 已记账）：自愈补建空缓存表，\
-                     既有缓存行不恢复（纯缓存——下一请求重算补齐）"
-                );
-                conn.execute_batch(MIGRATE_V7)
-                    .context("self-heal recreate gen_cache")?;
-            }
+            // gen_cache（v7）自愈已随 L0 退役移除（批 H）：表停写不删，
+            // 缺表不再补建——purge 级联对该表按「表在场才清」的存量形态
+            // 运行（新库基线仍建空表）。
             if !table_exists(&conn, "users")? {
                 tracing::info!(
                     "users 表缺失（user_version=8 已记账）：自愈补建空账号表，\

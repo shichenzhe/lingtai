@@ -40,7 +40,6 @@ fn state_with(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
         system_config: Default::default(),
         lt: lt.clone(),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),

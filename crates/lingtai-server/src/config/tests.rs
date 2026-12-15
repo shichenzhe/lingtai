@@ -13,7 +13,6 @@ use crate::run::{
     effective_auth_identities, effective_auth_token, rate_limit_log_plan,
     reject_removed_auth_section, warn_open_bind,
 };
-use crate::session_summary;
 use crate::storage::{
     StorageKind, dream_default_scope, dream_owner, guard_lock_line, open_lingtai,
     storage_capability_line, wire_query_rewriter,
@@ -794,36 +793,6 @@ async fn wire_query_rewriter_double_gate_matrix() {
     assert!(out.rewritten_query.is_none(), "无 chat → 恒关");
 }
 
-// ---- M13-TB：[gen] L0 会话摘要配置 ----
-
-/// 缺省 = l0 开 / 8 会话 / 15 行（spec §12.9-2）；段缺失或部分键 →
-/// 缺省；显式覆盖生效（false = 端点 404 语义）。
-#[test]
-fn config_gen_defaults_and_overrides() {
-    assert_eq!(
-        ServeConfig::default().r#gen,
-        GenCfg {
-            l0: true,
-            l0_sessions: 8,
-            l0_lines: 15
-        },
-        "缺省 = l0 开 + 8 会话 + 15 行"
-    );
-    // 段缺失 → 缺省（serde(default)，与既有段语义一致）
-    let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
-    assert_eq!(cfg.r#gen, GenCfg::default());
-    // 部分键覆盖：未给键取缺省
-    let cfg = parse_cfg("[gen]\nl0_sessions = 12\n");
-    assert!(cfg.r#gen.l0);
-    assert_eq!(cfg.r#gen.l0_sessions, 12);
-    assert_eq!(cfg.r#gen.l0_lines, 15);
-    // 全键显式
-    let cfg = parse_cfg("[gen]\nl0 = false\nl0_sessions = 3\nl0_lines = 7\n");
-    assert!(!cfg.r#gen.l0, "false = 端点 404（R-M13-6）");
-    assert_eq!(cfg.r#gen.l0_sessions, 3);
-    assert_eq!(cfg.r#gen.l0_lines, 7);
-}
-
 // ---- M14（spec §12.10-4）：[dream] invalidate_on_rewrite 两态 ----
 
 /// 缺省 true（缺省行为变化经用户显式批准——铁则例外裁定）；段缺失/
@@ -1009,6 +978,14 @@ fn retired_audit_keys_are_rejected_with_key_name() {
     assert!(e.to_string().contains("audit_auto_confidence"), "{e}");
 }
 
+/// 已退役的 `[gen]` 段（L0 会话摘要）不再可解析：存量配置带着它启动
+/// 会失败，错误里报出段名（不设兼容期；L0 会话摘要端点已随段退役）。
+#[test]
+fn retired_gen_section_is_rejected_with_section_name() {
+    let e = toml::from_str::<ServeConfig>("[gen]\nl0 = true\n").unwrap_err();
+    assert!(e.to_string().contains("gen"), "{e}");
+}
+
 // ---- 参考配置件：config.example.toml / config.server.example.toml ----
 
 /// 递归收集生效键（dotted path；数组元素带 [] 下标；空数组不产键）。
@@ -1078,10 +1055,6 @@ fn reference_config_effective_keys() -> Vec<String> {
         // [dream.entity_graph]
         "dream.entity_graph.enabled",
         "dream.entity_graph.hops",
-        // [gen]
-        "gen.l0",
-        "gen.l0_sessions",
-        "gen.l0_lines",
         // [search]
         "search.confidence_hint",
         "search.rerank_score_min",
@@ -1675,7 +1648,6 @@ async fn factory_pg_backend_integration_env_gated() {
         let app = build_router(AppState {
             lt: Arc::clone(&lt),
             governance: governance::GovernanceGate::default(),
-            session_summary: session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -2419,7 +2391,6 @@ fn unknown_keys_are_rejected_in_every_section() {
         "[llm.embedding]",
         "[llm.reranker]",
         "[llm.vision]",
-        "[gen]",
         "[dream]",
         "[dream.entity_graph]",
         "[search]",

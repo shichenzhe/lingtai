@@ -24,9 +24,6 @@ pub struct ServeConfig {
     pub search: SearchCfg,
     /// 写入门禁（spec §12.8-3；整段可缺省 = 空列表 = 现状直通）。
     pub governance: governance::GovernanceCfg,
-    /// 生成物配置（spec §12.9-2；整段可缺省 = 缺省值）。
-    /// 字段名 `r#gen`（`gen` 是 Rust 2024 保留字）；TOML 节名 `gen`。
-    pub r#gen: GenCfg,
     /// 增量采集配置（`[ingest]`，spec 2026-11-23 §7；整段可缺省 = 缺省值）。
     pub ingest: IngestCfg,
     /// webhook 投递调度参数（`[webhook]`，spec 2026-11-27；整段可
@@ -326,34 +323,6 @@ pub struct LlmCfg {
     /// 缺省 None → 图片行原样保留（零漂移）。
     #[serde(default)]
     pub vision: Option<ChatCfg>,
-}
-
-/// 生成物配置（`[gen]`，spec §12.9-2；整段可缺省 = 缺省值，
-/// 见 [`GenCfg::default`]）。当前消费方是会话摘要端点
-/// `GET /api/l0`（运行态装配见 [`session_summary::GenState`]）。
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct GenCfg {
-    /// L0 会话摘要端点开关：false = `GET /api/l0` 404（配置性
-    /// 关停 = 能力不存在——端点不撒谎，`lingtai generate` 侧降级省段）。
-    /// **缺省 true**。
-    pub l0: bool,
-    /// L0 输入窗口：最近会话数 N（钳 ≥1；不足 N 返回现有全部）。
-    /// **缺省 8**。
-    pub l0_sessions: usize,
-    /// L0 产出行数上限（system prompt 注入 + 服务端行数钳制）。
-    /// **缺省 15**。
-    pub l0_lines: usize,
-}
-
-impl Default for GenCfg {
-    fn default() -> Self {
-        Self {
-            l0: true,
-            l0_sessions: 8,
-            l0_lines: 15,
-        }
-    }
 }
 
 /// dream 离线固化配置（`[dream]`，可选）。编码级接

@@ -311,6 +311,8 @@ async fn pg_v15_self_heal_recreates_dropped_tables() {
 }
 
 // ---- L0 输入窗口 + gen_cache DAO（双后端等价，迁移 v7） ----
+// （gen_cache DAO 与自愈已随 L0 退役删除——批 H 表停写不删：基线仍建
+// 空表、缺表不再补建；本节仅存迁移账等价用例）
 
 /// schema_migrations 双轨等价（2026-12-02 迁移截断改写）：空库（drop
 /// schema 模拟）connect 走**单步全量基线**（建表全形 + 列归一 + 全索引）
@@ -1406,52 +1408,4 @@ async fn pg_occurred_at_v29_self_heal() {
     );
     assert_eq!(ver_row.try_get::<i64, _>(1).unwrap(), 1, "自愈不重复记账");
     drop(s2);
-}
-
-/// gen_cache 自愈——`schema_migrations` 已记
-/// v7 但表被 DROP → 重连补建**空表**（缓存行不恢复——下一请求指纹
-/// 未命中即重算补齐）；DAO 随即可用；版本账不动。
-#[tokio::test]
-async fn pg_self_heals_dropped_gen_cache() {
-    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
-        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，gen_cache 自愈用例跳过");
-        return;
-    };
-    let _g = PG_GUARD.lock().await;
-    let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-        .await
-        .unwrap();
-    s.truncate_for_test().await.expect("truncate PG 测试表");
-    s.set_gen_cache("l0:s=8:l=15", r#"{"summary":"旧"}"#, "fp-old")
-        .await
-        .unwrap();
-    assert!(
-        s.get_gen_cache("l0:s=8:l=15").await.unwrap().is_some(),
-        "前置：缓存行已落"
-    );
-    sqlx::query("DROP TABLE gen_cache")
-        .execute(&s.pool)
-        .await
-        .unwrap();
-    drop(s);
-
-    let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-        .await
-        .unwrap();
-    assert!(
-        s2.get_gen_cache("l0:s=8:l=15").await.unwrap().is_none(),
-        "自愈补建的是空表（缓存行不恢复）"
-    );
-    s2.set_gen_cache("l0:s=8:l=15", r#"{"summary":"新"}"#, "fp-new")
-        .await
-        .unwrap();
-    assert_eq!(
-        s2.get_gen_cache("l0:s=8:l=15")
-            .await
-            .unwrap()
-            .unwrap()
-            .fingerprint,
-        "fp-new",
-        "缓存 DAO 随即可用（重算即自愈）"
-    );
 }

@@ -213,22 +213,10 @@ pub struct StatsCounts {
     pub vectors: u64,
 }
 
-/// `gen_cache` 行（v7 表）：服务端生成物缓存（当前唯一消费方是
-/// L0 会话摘要 `/api/l0`）。`payload` 为调用方自定义的 JSON 载荷字符串，
-/// `fingerprint` 为输入指纹（缓存命中判据），`updated_at` 为 RFC3339 写入
-/// 时间（审计参考，不参与命中判定）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GenCacheRow {
-    pub payload: String,
-    pub fingerprint: String,
-    pub updated_at: String,
-}
-
 /// events 行（观测面）：完整事件行的读取形态——
 /// [`StoreBackend::list_recent_events`] 只回 `(id, kind, actor, at)` 四元组
 /// （不含 payload），`/review` 自动批准段需要 payload 里的 memory_id/
-/// pipeline/reason，故本结构按行整读（沿 [`GenCacheRow`] 的
-/// 读行结构先例）。`at` 为 RFC3339 UTC 串（PG 侧经 `ts_str` 归一同形态）；
+/// pipeline/reason，故本结构按行整读。`at` 为 RFC3339 UTC 串（PG 侧经 `ts_str` 归一同形态）；
 /// `payload` 为解析后的 JSON 值（TEXT/JSONB 落库形态由各后端解码）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {

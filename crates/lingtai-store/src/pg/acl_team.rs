@@ -84,7 +84,7 @@ impl PgStore {
 
     /// 归属行 UPSERT：同 `project` 覆盖 `team`；`created_at` 首插定、
     /// `modified_at` 每写刷新（时间串 Rust 侧生成纳秒定宽 RFC3339，与
-    /// SQLite 同形——`set_gen_cache` 的 updated_at 同先例）。slug/scope
+    /// SQLite 同形）。slug/scope
     /// 全形校验不在 DAO（serve 写入面收口，users 先例）。
     pub(crate) async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
