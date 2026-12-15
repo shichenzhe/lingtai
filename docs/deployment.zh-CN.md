@@ -48,7 +48,7 @@ A 与 B 是基础形态（§2、§3）；C 与 D 在其上扩容或外露（§7�
 ## 2. 形态 A——单机（SQLite，零配置）
 
 1. **启动**：`cargo build --release`，然后 `./target/release/lingtai serve`。无配置文件时存储后端缺省 SQLite（缺省 `data_dir`），bind `0.0.0.0:8420`——REST + MCP(http) + Web UI。
-2. **接 agent 客户端**：Claude Code hooks 指本机（接入物见 [integrations.md](integrations.zh-CN.md)）；`lingtai local` 网关（同进程双监听——stdio MCP server + 127.0.0.1:8421 本地挂载的 streamable-http MCP 端点，两面都持网关 token 调 serve 的 REST `/api/*`，已不是 `/mcp` 的反代）在单机形态下可选。
+2. **接 agent 客户端**：`lingtai install <target>` 给各客户端写指向本 serve `/mcp` 的直连条目（落点见 [integrations.md](integrations.zh-CN.md) §2.2）；`lingtai local` 网关（同进程双监听——stdio MCP server + 127.0.0.1:8421 本地挂载的 streamable-http MCP 端点，两面都持网关 token 调 serve 的 REST `/api/*`，已不是 `/mcp` 的反代）经 `lingtai install --gateway` 仍可用，面向 stdio-only 客户端。
 3. **健康自检**：`lingtai doctor`（§5.6）。
 
 该形态须知的两个行为：
@@ -107,7 +107,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 ### 3.7 多团队 runbook（按序）
 
-建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 配置 ACL → project-team 映射。
+建号 → 成员持本人 token 接入（缺省直连条目，或走 `lingtai local` 网关）→ 开门禁（`[governance] require_approval`）→ 配置 ACL → project-team 映射。
 
 ### 3.8 进程守护与 fail-closed 拉起
 
@@ -135,6 +135,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 - **SQLite** 经 `PRAGMA user_version` 记版本；**PG** 经 `schema_migrations` 表（单行，记当前版本）。当前 schema 版本 = **SQLite 28 / PG 29**。
 - 迁移内建于 connect/启动，且**历史链已截断**（项目从未发过版本）：新库一步建到当前全形；停在中间版本的库被**拒绝——须重建**（不再提供升级路径）；处于当前版本的库走结构自愈。**升级 lingtai = 换二进制 + 重启**——没有手工迁移步骤（迁移账见 [architecture.zh-CN.md](architecture.zh-CN.md) §3.2）。
+- **升级须知——2026-12-15，奥卡姆批 D′（install 缺省直连）**：`lingtai install <target>` 给各客户端写的条目从 stdio `lingtai local` 换成直连 `http://<serve>/mcp` 的远程条目。解析到令牌时写的是环境变量引用（`LINGTAI_TOKEN` 须在客户端会话环境可见）；Gemini CLI 的条目不带凭证（其远程形态不展开 headers 里的环境变量——走它的内建 OAuth 或手加静态头）。重跑 install 即把已装客户端迁移到直连条目；要保 stdio 网关形态传 `--gateway`。`lingtai local` 命令本身不变。
 - **升级须知——2026-12-15，奥卡姆批 G（MCP 面团队权限）**：本批没有增删配置键、工具名、参数与事件 kind，启动不会失败，但多用户部署的 `/mcp` 直连会话行为变了——普通账号的会话不再只到本人库：按它的角色（ACL 行、团队成员、库的档位——与 REST 面同一套模型）读写团队 / 项目库，`memory_search` 不带 scope 时跨库检索。此前靠旧钳制把团队库挡在直连 Agent 之外的部署，要把这些库设成 `private` 并管好成员名单（private 的项目库只能靠 ACL 行开放）；REST 面与 `lingtai local` 网关一直是这样（[api.zh-CN.md](api.zh-CN.md) §3）。
 - **升级须知——2026-12-15，奥卡姆批 F（dream 抽查 pass 退役，改由写入时校验承接）**：删除两个配置键——配置里仍带 `[dream]` 段的 `audit_sample` 或 `[governance]` 段的 `audit_auto_confidence` 的，**启动失败**（TOML 解析被拒，错误指名该键，``unknown field `audit_sample` ``）；升级前先删掉这两行——本批之前两份样例配置的 `audit_sample = 20` 都是生效行，照样例配出来的部署升级都会撞上（`audit_auto_confidence` 在两份里都是注释行）；完整的已移除键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。同批五点行为变化。（1）抽查 pass 不再运行——`/api/stats` 的 dream 段保留 `audit` 键但恒为 `null`，`audit_unverifiable` 一类矛盾不再产生（存量行仍可裁决）。（2）encode 每条候选记忆入库前对照源段原文裁决一次（写入时校验，见 [architecture.zh-CN.md](architecture.zh-CN.md) §7.4）：判相反且给得出更正的候选换成更正正文入库，给不出更正的落 **pending** 人审（在 `/app/review` 可见，批准前不进检索）；每条候选多一次判别调用，encode 阶段的 token 量约为原来的 2.2–3.4 倍——`[dream] audit_on_write = false` 可把两道写入时检查一并关掉。（3）`dream.encode` 事件 payload 新增 additive 四键（`check_checked` / `check_corrected` / `check_pending` / `check_errors`），统计页的提炼管道卡与管道表按三个在役级计数。（4）被处置的候选另在事件 payload 上新增 additive 键——换成更正的行，其 `memories.approved` 带 `check` / `check_reason` / `draft_body`（`draft_body` 是被换掉的草稿正文，已脱敏——webhook 订阅方收到全量 payload）；留审的行，其 `memories.added` 带 `check` / `check_reason`；指标标签 `pass="audit"` 不再产生（由 `pass="check"` 取代）；订阅了 `dream.audit` 的 webhook 不再触发；`monitor.alert` 多一种规则取值 `encode_check_error_ewma`（写入时校验失败率的 EWMA，阈值与编码调用错误率规则共用）。（5）判别模型是思考模型时每次校验更慢、输出 token 更多（读数见 docs/testing.md §2 的批 F 行为门）；带提醒时刻（`trigger_at`）的留审条目批准前不触发。
 - **升级须知——2026-12-14，奥卡姆批 E（提案自动审 + 到期提醒）**：本批没有新增或删除配置键，但有四点行为变化。（1）`memory_edit` / `memory_deprecate` 与两条 REST 提案路由在个人库上改走自动审——自动审策略在场时同调用内应用（无鉴权部署缺省注入 min = 0.5——未配判定器时缺省分即达阈，个人库提案同调用落定），调用返回目标行（active / conflict）而非 pending 提案；团队 / 项目库与 procedural 记忆仍需人工审批，版本链回滚照旧可用。（2）`lingtai due` 与 `GET /api/due` 的目录不再限 24h 时间窗——已触发提醒 ack 前一直在列；要显式窗口传 `--due-window-secs` / `window_secs`；`lingtai due` 截断时（hook 截 30 行）段尾出一行报未列出的条数。（3）会话启动 hook 的到期块截 30 行、尾行提示句变了——重跑 `lingtai install claude-code` 刷新已装副本——hook 与 CLAUDE-memory.md 规范两样都变了（`lingtai doctor` 只报 hook 旧副本，不查规范文件）。（4）单次判定允许 4096 个输出 token（原 256，思考模型的判定大多被截断），判定槽位配思考模型时每次带判定的写入会多出几秒——在意的话换非思考模型，或在端点支持时配 `llm.chat.enable_thinking = false`。
@@ -243,7 +244,7 @@ db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + v
 - **匿名限流在反代之后**：per-IP 窗的键取连接到达的地址——经 nginx 时所有客户端看到的都是 nginx 容器那一个地址。随栈的 `environments/cluster/nginx.conf` 追加 `X-Forwarded-For`；把 nginx 连到 api 副本的那个网段写进 `[server] trusted_proxies`，各客户端才有各自的窗（`docker network inspect <project>_default -f '{{(index .IPAM.Config 0).Subnet}}'`；compose 项目名缺省取目录名 `cluster`）。只写这一个网段——放宽成全部内网段时，内网客户端会落进受信集合，它自填的转发条目就会被采信。nginx 前面还有别的代理层时，每层的地址也要列入：漏列的那一层会成为键，经它来的客户端共用一个窗。键参考见 [configuration.md](configuration.zh-CN.md) §1。
 - **登录限流在反代之后**：失败登录限流的地址维度（[configuration.md](configuration.zh-CN.md) §2.1）取同一条客户端地址规则——不配 `trusted_proxies` 时所有客户端共用反代那一个窗（缺省的 15 分钟 30 次错口令就成了一个 nginx 后面整个办公室的额度），其计数同样适用上面的按进程计。
 - **webhook 投递只在 worker 上跑**：订阅（`POST /api/webhooks`，超管）存在数据库里，但投递循环是后台调度器——接收端须对 worker 可达，而不是对 api 副本可达。配方：[recipes/handoff-im-webhook.md](recipes/handoff-im-webhook.md)（webhook 事件 → 飞书/Slack IM 卡片转发）。到期提醒：[recipes/due-reminder-webhook.md](recipes/due-reminder-webhook.md)（webhook `memory.due` → 无头 Agent 处理并 ack）。
-- **成员接入零变化**：`server_url` 指 nginx 地址，`lingtai local` 网关照旧（见 [integrations.md](integrations.zh-CN.md)）。
+- **成员接入零变化**：`server_url` 指 nginx 地址，install 写的直连条目带该地址，`lingtai local` 网关照旧（见 [integrations.md](integrations.zh-CN.md)）。
 - nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`；随仓 `environments/cluster/nginx.conf` 另带 access log 配方（query string 不落日志——见 §5.1）。
 - **实机冒烟（2026-12-10——该栈首次真实启动）**：classic builder `docker build`，空库上 `docker compose up -d`。经 nginx 入口 `lingtai doctor` 通过（REST + MCP 握手，存储后端 `postgres`）；两个 api 容器日志零调度行；守卫 advisory lock 只由 worker 持有（`pg_locks` 恰一名持有者，地址即 worker）；对同库再起一个 worker 被守卫报错明确 fail-fast；停掉一台 api 期间 40/40 请求成功、最慢 2.0s（随仓 `proxy_connect_timeout 2s`——修复前，停掉容器的 IP 被回收致 connect 黑洞，10 次探测请求有 2 次在客户端超时）。这次启动共修四处，各有守卫测试锁定（`crates/lingtai-server/src/config/tests.rs`）：镜像没有 `CMD`（compose 不写 `command`，容器起的是裸 CLI，打印 help 后进重启循环）；Dockerfile 用了 BuildKit 专用语法（`RUN --mount`），参考机的 docker CLI 没有 buildx 组件、构不出来；db 服务的 `paradedb/paradedb:latest` 已漂到 PostgreSQL 19 镜像，其入口脚本拒收挂在 `/var/lib/postgresql/data` 的卷；nginx 没有连接超时。
 - **首启竞态根治后的冒烟（2026-12-11）**：生产样例 `deploy/compose` 的库（`lingtai-pg17-all`，全新——无扩展、无版本账）+ 宿主上的 serve 进程，api ×3 + worker ×1 同时首连。四个实例全部存活（`/api/index` 均 200），日志无「扩展不可用」与唯一约束冲突；版本账恰一行，`pg_search` 与 `vector` 在场；守卫键 `0x4c494e4754410014` 恰一名持有者（worker），引导键零行、不残留；稳态后再起一个 api 正常起来。**巡检注记**：`pg_locks` 里的 advisory 行不止 lingtai 的——pg_search 的后台 worker 自己持一把 `0x7064627377656570`（ASCII `pdbsweep`），按键过滤后再数持有者，别数 advisory 总行数。同日整栈容器形态也重跑了一遍（`environments/cluster/`，全新卷起栈）：api ×2 + worker 同时面对全新库，三容器零重启、日志无竞态报错（修复前该场景输家报「扩展不可用」退出一次）；api 日志零调度行，守卫锁恰一行且持有者是 worker；对同库再起一个 worker 被单写者守卫明确拒绝（报错指名持锁会话 pid 与地址）；经 nginx 入口 `lingtai doctor` 通过；停掉一台 api 后 10/10 请求仍 200。
@@ -251,7 +252,7 @@ db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + v
 
 ### 7.2 形态 D——远程托管 MCP（OAuth 授权层）
 
-把 `/mcp` 暴露给信任边界外的 MCP client（其他机器上的 agent 直连，而非经每机 `lingtai local` 网关）。叠在形态 B/C 之上——启用配方是三段配置齐备：
+把 `/mcp` 暴露给信任边界外的 MCP client（其他机器上的 agent 经不可信网络直连——install 缺省即直连形态）。叠在形态 B/C 之上——启用配方是三段配置齐备：
 
 - `[server] auth_token`——前提：鉴权须开启（鉴权关闭 + `[auth.oauth]` 在场启动报错）；
 - `[auth.ldap]`——表单登录，浏览器流的完整支持面。bootstrap-token-only 部署无表单，但换发流通路实测可用：浏览器打开授权 URL 时直接附 `&token=<bootstrap>`——`?token=` 换发分支 302 剥 token 回 authorize + Set-Cookie，登录态即成（表单 UX 仍限 LDAP 形态）；

@@ -118,11 +118,11 @@ lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表�
 
 接入物在 `integrations/claude-code/`（hooks 三脚本 + settings 模板 + 记忆规范）：
 
-1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。
+1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`url` 指向 serve 地址（`…/mcp`），开鉴权时确保会话环境可见 `LINGTAI_TOKEN`（未开鉴权删除 `headers` 段）。
 2. **Hooks**：把三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env：`LINGTAI_USER`（索引 scope）/ `LINGTAI_URL` / `LINGTAI_TOKEN`（serve 开鉴权时的凭证）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`（先检索后回答、semantic 需两个独立场景验证等铁则）。
 
-以上三步可一行代劳：`lingtai install claude-code`（另有 `codex` / `cursor` / `gemini-cli` / `opencode`；对称卸载 `lingtai uninstall`；写入落点见 **docs/integrations.zh-CN.md** §2.2）。其他 MCP 客户端的接入形态（stdio 网关 / http 端点）亦见该文档。
+以上三步可一行代劳：`lingtai install claude-code`（另有 `codex` / `cursor` / `gemini-cli` / `opencode`；对称卸载 `lingtai uninstall`；写入落点见 **docs/integrations.zh-CN.md** §2.2）。其他 MCP 客户端的接入形态（http 端点为缺省 / stdio 网关可选）亦见该文档。
 
 ## 文档
 

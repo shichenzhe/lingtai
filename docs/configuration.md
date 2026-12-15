@@ -383,7 +383,7 @@ Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables 
 | Section.key | Default | Description |
 |---|---|---|
 | `client.server_url` | `http://127.0.0.1:8420` | serve root address (REST `/api` and MCP `/mcp` same origin); `LINGTAI_URL` env overrides |
-| `client.gateway_bind` | `127.0.0.1:8421` | Listen address of `lingtai local`'s locally mounted streamable-http MCP face (the stdio gateway's companion face) |
+| `client.gateway_bind` | `127.0.0.1:8421` | Listen address of `lingtai local`'s locally mounted streamable-http MCP face (the stdio gateway's companion face) — exercised only in the optional `--gateway` wiring (install defaults to direct `/mcp` entries) |
 | `client.auth_token` | empty = not sent | The serve auth token (effective precedence `LINGTAI_TOKEN` env > this key; blank/whitespace = unset) |
 | `client.default_user` | `default` | The user segment of the MCP default landing: when the `lingtai local` gateway's memory_add carries no scope it lands on `personal:<default_user>` — keep aligned with the upstream serve `[dream] default_user` |
 | `client.shared_cache_dir` | empty = default path | The shared-cache root directory for `lingtai pull` (empty = `~/.lingtai/shared-cache`) |

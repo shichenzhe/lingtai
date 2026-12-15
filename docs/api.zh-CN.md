@@ -635,16 +635,16 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 ## 5. CLI（16 顶层子命令 + config 3 子命令）
 
-二进制 `lingtai`（`crates/lingtai-cli`）。命令树为名词-动词形：记忆域动词归 `memory` 组、底账采集归 `session` 组、交接单面归 `handoff` 组；更名不保留别名。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--lang <zh|en>`（输出语言；缺省读 `LT_LANG` 环境变量，否则 zh）。`--config <PATH>` 不再是全局旗标——各读配置的子命令自带该旗标（客户端配置路径覆盖；缺省回落 `~/.lingtai/config.toml`）；serve/local 保留同名 `--config` 但语义不同（serve 指服务端 TOML、local 指网关客户端配置），install/uninstall/`memory export`/eval 不读客户端配置、无此旗标。
+二进制 `lingtai`（`crates/lingtai-cli`）。命令树为名词-动词形：记忆域动词归 `memory` 组、底账采集归 `session` 组、交接单面归 `handoff` 组；更名不保留别名。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--lang <zh|en>`（输出语言；缺省读 `LT_LANG` 环境变量，否则 zh）。`--config <PATH>` 不再是全局旗标——各读配置的子命令自带该旗标（客户端配置路径覆盖；缺省回落 `~/.lingtai/config.toml`）；serve/local 保留同名 `--config` 但语义不同（serve 指服务端 TOML、local 指网关客户端配置），uninstall/`memory export`/eval 不读客户端配置、无此旗标；install 读客户端配置（server_url / auth_token 决定写出的条目——缺省直连），但同样不带 `--config` 旗标。
 
 | 子命令 | 职责 / 关键旗标 |
 |---|---|
 | `serve` | 启动 REST / MCP(http) / Web UI 服务端（`--config` 为服务端 TOML；缺省 bind `0.0.0.0:8420`、`./data`） |
-| `local` | 每台机器的 stdio MCP 网关 + 本地挂载的 streamable-http MCP 面（缺省 `127.0.0.1:8421`）；两面共用同一上游 REST 通道到 serve（每次调用中继、转发总超时 60s；原生 skills 供给面在此随缺省关、网关自身没有开关，见 §3.1）——http 绑定被占时降级为仅 stdio |
+| `local` | 每台机器的 stdio MCP 网关（可选形态——install 缺省写直连条目）+ 本地挂载的 streamable-http MCP 面（缺省 `127.0.0.1:8421`）；两面共用同一上游 REST 通道到 serve（每次调用中继、转发总超时 60s；原生 skills 供给面在此随缺省关、网关自身没有开关，见 §3.1）——http 绑定被占时降级为仅 stdio |
 | `login` | LDAP 凭证换发——见下 login 段 |
 | `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`——`show` 把 `auth_token` 打码为尾 4 位，但 `set` 会明文回显刚写入的值，`auth_token` 亦然；`--config <PATH>` 挂组级 |
 | `doctor` | 连通性自检：REST `/api/index` + MCP `/mcp` initialize 握手，任一失败退出码 1 |
-| `install <TARGET>` | 五 target 一键接入客户端——见下 install 段；幂等；落点清单见 [docs/integrations.md](integrations.zh-CN.md) §2.2 |
+| `install <TARGET>` | 五 target 一键接入客户端——缺省写直连 `/mcp` 条目，`--gateway` 写 stdio 网关形态（见下 install 段）；幂等；落点清单见 [docs/integrations.md](integrations.zh-CN.md) §2.2 |
 | `uninstall <TARGET>` | 对称卸载——只移除 `install` 写入的内容（不动用户其他配置；无已安装内容即幂等无操作） |
 | `memory` | 记忆域名词组——叶命令见下诸行：`add` / `search` / `get` / `view` / `profile` / `import` / `export` |
 | `memory add <TEXT>` | 经 `POST /api/memories` 写入记忆——先落 pending，随后由服务端自动审（无鉴权部署且未配阈值时，非 procedural 写入直接落 active）；`--type` 缺省 `episodic`；`--title` / `--scope` / `--tags`；成功时末行打印 ULID |
@@ -698,7 +698,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 - stdout 确认行只打 username/label/token 尾 4 位（绝不打完整 token）；
 - 任一失败（401/403/404/429/503/网络错）退出码 1，既有 token 不动——429 报错说明是哪一层限流（登录失败到了阈值，或匿名请求限流），服务端给了等待秒数就带上。
 
-**`lingtai install <TARGET>`**——stdio `lingtai local`、写入二进制绝对路径，凭证收敛于 `~/.lingtai/config.toml`；不读客户端配置（纯接线动作）。target：
+**`lingtai install <TARGET>`**——缺省写各客户端的直连远程条目，指向 `{server_url}/mcp`（地址与令牌按 `~/.lingtai/config.toml` / 环境变量解析；解析到令牌时按各家语法写环境变量引用、不写值；Gemini CLI 条目不带凭证）；`--gateway` 改写 stdio `lingtai local` 条目（二进制绝对路径，凭证收敛于 `~/.lingtai/config.toml`）。target：
 
 - `claude-code`——MCP 注册 `~/.claude.json` + hooks 三脚本 `~/.lingtai/hooks/` + hooks 配置 `~/.claude/settings.json` + 记忆规范 `~/.claude/CLAUDE.md` marker 段；
 - `codex`——`~/.codex/config.toml` 的 `[mcp_servers.lingtai]`；

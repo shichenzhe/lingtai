@@ -25,16 +25,16 @@ LingTai connects to **any MCP-capable Agent client**. The MCP wire is a frozen c
 
 ### 2.1 Connection forms
 
-Two forms cover every MCP client — pick whichever matches the client's config shape:
+Two forms cover every MCP client — the http form is what `lingtai install` writes by default; the stdio gateway form is the `--gateway` opt-in:
 
-- **stdio gateway form**: register an `mcpServers.lingtai` entry (JSON-shaped client config) or an `[mcp_servers.lingtai]` section (TOML-shaped) whose launch command is `lingtai local` — the per-machine stdio MCP gateway (default `127.0.0.1:8421`) that forwards uniformly to serve. Credentials are read from `~/.lingtai/config.toml` / environment, so nothing credential-bearing sits in the client config.
-- **http form**: point the client at the serve endpoint `http://<host>:8420/mcp` (streamable-http MCP). In multi-user mode a normal user's direct `/mcp` connection is authorized by that account's roles — the same ACL rows, team membership, and scope tiers as REST — so team/project libraries are read and written directly; the `lingtai local` gateway remains available for clients that need stdio ([architecture.md](architecture.md) §4.4).
+- **http form (default)**: point the client at the serve endpoint `http://<host>:8420/mcp` (streamable-http MCP) — each client's own remote-entry shape (five-target shapes in §2.2). In multi-user mode a normal user's direct `/mcp` connection is authorized by that account's roles — the same ACL rows, team membership, and scope tiers as REST — so team/project libraries are read and written directly ([architecture.md](architecture.md) §4.4).
+- **stdio gateway form (optional)**: register an `mcpServers.lingtai` entry (JSON-shaped client config) or an `[mcp_servers.lingtai]` section (TOML-shaped) whose launch command is `lingtai local` — the per-machine stdio MCP gateway (default `127.0.0.1:8421`) that forwards uniformly to serve, for stdio-only clients or a local relay; `lingtai install --gateway` writes this form. Credentials are read from `~/.lingtai/config.toml` / environment, so nothing credential-bearing sits in the client config.
 
   For MCP clients outside the trusted perimeter, serve can additionally enable its OAuth authorization layer (remotely-hosted-MCP topology in [deployment.md](deployment.md); bootstrap-token-only deployments complete the token exchange by appending `&token=<bootstrap>` to the authorization URL).
 
 **Protocol generations**: the serve `/mcp` face advertises exactly two protocol generations — `[2026-07-28, 2025-06-18]`. A new-generation client (Claude Code 2.1.331+ and peers) negotiates 2026-07-28 and connects **sessionlessly** — no `initialize` handshake, no session id, each request self-declaring via `_meta`. Existing clients and existing configs are **zero-change compatible**: an `initialize`-based client keeps the legacy session path unchanged. One behavior note for awareness: a client declaring an older version than both advertised generations (e.g. 2025-03-26) now negotiates to **2025-06-18** (the newest advertised generation carrying the legacy handshake) — where previously it saw its requested version echoed back; the wire difference is visible to such clients but no shipped assertion pins it. Tool semantics are identical on both paths ([api.md](api.md) §3).
 
-In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply points at the nginx load-balancer address — the `lingtai local` gateway works unchanged (see the cluster topology in [deployment.md](deployment.md)).
+In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply points at the nginx load-balancer address — install-written direct entries carry it and the `lingtai local` gateway works unchanged (see the cluster topology in [deployment.md](deployment.md)).
 
 ### 2.2 One-shot setup: `lingtai install` / `lingtai uninstall`
 
@@ -46,10 +46,10 @@ In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply poi
 | Codex CLI | `codex` | the `[mcp_servers.lingtai]` section in `~/.codex/config.toml` |
 | Cursor | `cursor` | the `mcpServers.lingtai` key in `~/.cursor/mcp.json` |
 | Gemini CLI | `gemini-cli` | the `mcpServers.lingtai` key in `~/.gemini/settings.json` |
-| OpenCode | `opencode` | the `mcp.servers.lingtai` key in `~/.config/opencode/opencode.json` — OpenCode's V2 two-level key path (server names directly under `mcp` are a deprecated V1 form we don't write), entry shaped `{"type": "local", "command": ["<exe>", "local"]}` (argv array) |
+| OpenCode | `opencode` | the `mcp.servers.lingtai` key in `~/.config/opencode/opencode.json` — OpenCode's V2 two-level key path (server names directly under `mcp` are a deprecated V1 form we don't write), entry shaped `{"type": "remote", "url": "<serve>/mcp"}` (direct default) / `{"type": "local", "command": ["<exe>", "local"]}` with `--gateway` (argv array) |
 | Others (Windsurf, VS Code, …) | — | manual wiring per §2.1 |
 
-- **What gets written**: all five targets register the **stdio gateway** `lingtai local` — `command` is the absolute path of the lingtai binary install runs under (client launch needs no PATH lookup), with `args = ["local"]` in the command/args form and the argv-array form for OpenCode. Nothing credential-bearing is written into the client config — credentials stay in `~/.lingtai/config.toml` (§2.1).
+- **What gets written**: the default is each client's **direct remote entry** pointing at `{server_url}/mcp` — the address and token are resolved from `~/.lingtai/config.toml` / `LINGTAI_URL` / `LINGTAI_TOKEN` (§2.1): Claude Code `{"type":"http","url":…}`, Codex `url = …`, Cursor `{"url":…}`, Gemini CLI `{"httpUrl":…}`, OpenCode `{"type":"remote","url":…}`. When a token resolves, the entry carries an **environment-variable reference in the client's own syntax** — `Bearer ${LINGTAI_TOKEN}` (Claude Code), `bearer_token_env_var = "LINGTAI_TOKEN"` (Codex), `Bearer ${env:LINGTAI_TOKEN}` (Cursor), `Bearer {env:LINGTAI_TOKEN}` plus `"oauth": false` (OpenCode) — never the token value; make sure `LINGTAI_TOKEN` is visible in the client's session environment. The Gemini CLI entry carries no credential (its headers do not expand env vars — use its built-in OAuth or a hand-added static header on multi-user deployments). `--gateway` writes the **stdio gateway** `lingtai local` instead — `command` is the absolute path of the lingtai binary install runs under (client launch needs no PATH lookup), with `args = ["local"]` in the command/args form and the argv-array form for OpenCode; credentials then stay in `~/.lingtai/config.toml` (§2.1).
 - **Semantics**: re-running install is idempotent — existing sections/keys are replaced in place, hook entries converge to exactly one of ours, and the memory-spec marker section converges to exactly one block.
   A corrupt client-config JSON or an unclosed marker section errors out; writes already completed before the error remain in place and converge on the next install (each step is independently idempotent).
   Uninstall is symmetric and touches nothing beyond install's own writes — nothing installed means an idempotent no-op.
@@ -65,7 +65,7 @@ In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply poi
 
 Claude Code is the deepest-integrated client, shipping the **complete integration assets** in `integrations/claude-code/` (`hooks/` subdirectory + `settings.example.json` + `CLAUDE-memory.md`); `lingtai install claude-code` (§2.2) wires them in automatically. Manual wiring is three steps (for the full MCP wire picture see [api.md](api.md)):
 
-1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into your project (or `~/.claude/settings.json`); point `env.LINGTAI_URL` at the serve address.
+1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into your project (or `~/.claude/settings.json`); point `url` at the serve address (`…/mcp`), and with auth on make sure `LINGTAI_TOKEN` is visible in the session environment (delete the `headers` block when auth is off).
 2. **Hooks**: replace `/path/to` in the settings template's three hook commands with this repository's actual path; the optional env vars are listed on each script's line in §3.1 (`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`).
 3. **Memory guidelines**: merge `CLAUDE-memory.md` into your project `CLAUDE.md` — the iron rules are summarized in §3.3.
 
@@ -81,7 +81,7 @@ Claude Code is the deepest-integrated client, shipping the **complete integratio
 
 ### 3.2 The settings template (`settings.example.json`)
 
-- `mcpServers.lingtai`: command `lingtai` + args `local` (the per-machine stdio MCP gateway); env sets `LINGTAI_URL`. The token rides `LINGTAI_TOKEN` — env takes precedence over `[client] auth_token` in `~/.lingtai/config.toml`; when serve runs without auth, configure nothing and send nothing. Comment keys inside the template must be deleted once used.
+- `mcpServers.lingtai`: the direct http form — `{"type": "http", "url": "<serve>/mcp"}` (what `lingtai install` writes by default); the token rides `LINGTAI_TOKEN` expanded by `${…}` in the headers entry, env taking precedence over `[client] auth_token` in `~/.lingtai/config.toml`. When serve runs without auth, delete the whole `headers` block. The stdio gateway form (command `lingtai` + args `local`, env `LINGTAI_URL`) is the alternative for stdio-only setups — `lingtai install --gateway` wires it. Comment keys inside the template must be deleted once used.
 - The three hook templates: `SessionStart` / `SessionEnd` wire up their corresponding scripts directly; `PreCompact` carries `matcher: "manual|auto"` — both compaction trigger modes pass through precompact.sh.
 
 ### 3.3 The memory guidelines (`CLAUDE-memory.md`)

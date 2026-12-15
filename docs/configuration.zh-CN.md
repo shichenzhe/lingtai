@@ -383,7 +383,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `client.server_url` | `http://127.0.0.1:8420` | serve 根地址（REST `/api` 与 MCP `/mcp` 同源）；`LINGTAI_URL` env 覆盖 |
-| `client.gateway_bind` | `127.0.0.1:8421` | `lingtai local` 本地挂载的 streamable-http MCP 面的监听地址（stdio 网关的伴生面） |
+| `client.gateway_bind` | `127.0.0.1:8421` | `lingtai local` 本地挂载的 streamable-http MCP 面的监听地址（stdio 网关的伴生面）——仅在 `--gateway` 可选形态下用到（install 缺省写直连 `/mcp` 条目） |
 | `client.auth_token` | 空 = 不发送 | serve 鉴权 token（生效优先级 `LINGTAI_TOKEN` env > 本键；空白 = 未配置） |
 | `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 memory_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 保持同值 |
 | `client.shared_cache_dir` | 空 = 缺省路径 | `lingtai pull` 的共享缓存根目录（空 = `~/.lingtai/shared-cache`） |

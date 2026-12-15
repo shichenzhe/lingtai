@@ -25,16 +25,16 @@
 
 ### 2.1 接入形态
 
-两种形态覆盖一切 MCP 客户端——按客户端配置形态任选：
+两种形态覆盖一切 MCP 客户端——`lingtai install` 缺省写 http 形态，stdio 网关形态是 `--gateway` 的显式选择：
 
-- **stdio 网关形态**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve。凭证由 `~/.lingtai/config.toml` / 环境变量读取，客户端配置里不含任何凭证。
-- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）。多用户模式普通用户直连 `/mcp` 按该账号的角色授权——与 REST 面同一套 ACL 行、团队成员与库的档位，team/project 共享库可直接读写；需要 stdio 的客户端仍可用 `lingtai local` 网关（[architecture.zh-CN.md](architecture.zh-CN.md) §4.4）。
+- **http 形态（缺省）**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）——各客户端按自家远程条目形态写（五家形态见 §2.2）。多用户模式普通用户直连 `/mcp` 按该账号的角色授权——与 REST 面同一套 ACL 行、团队成员与库的档位，team/project 共享库可直接读写（[architecture.zh-CN.md](architecture.zh-CN.md) §4.4）。
+- **stdio 网关形态（可选）**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve，面向只支持 stdio 的客户端或要本机中继的场景；`lingtai install --gateway` 写这一形态。凭证由 `~/.lingtai/config.toml` / 环境变量读取，客户端配置里不含任何凭证。
 
   可信边界外的 MCP 客户端，服务端可加开 OAuth 授权层（见 [deployment.zh-CN.md](deployment.zh-CN.md) 远程托管 MCP 形态；bootstrap-token-only 部署在授权 URL 追加 `&token=<bootstrap>` 即可完成换发）。
 
 **协议代际**：serve 的 `/mcp` 面精确广告两个协议代际——`[2026-07-28, 2025-06-18]`。新代际客户端（Claude Code 2.1.331+ 等）协商 2026-07-28 走**无会话直连**——无 initialize 握手、无会话 id，逐请求经 `_meta` 自报代际。旧版客户端与既有配置**零改动兼容**：基于 initialize 的客户端保持 legacy 会话路径不变。一条知悉说明：声明比两个广告代际都老的版本（如 2025-03-26）的客户端，协商落点现为 **2025-06-18**（广告列表里带 legacy 握手的最新代际）——此前它看到的是原版本回显；wire 差异对此类客户端可见，但无任何测试断言钉住该值。两条路径工具语义一致（[api.zh-CN.md](api.zh-CN.md) §3）。
 
-集群部署时，成员侧 `server_url` / `LINGTAI_URL` 指 nginx 负载均衡地址即可——`lingtai local` 网关照旧（见 [deployment.zh-CN.md](deployment.zh-CN.md) 集群形态）。
+集群部署时，成员侧 `server_url` / `LINGTAI_URL` 指 nginx 负载均衡地址即可——直连条目带该地址，`lingtai local` 网关照旧（见 [deployment.zh-CN.md](deployment.zh-CN.md) 集群形态）。
 
 ### 2.2 一键接入：`lingtai install` / `lingtai uninstall`
 
@@ -46,10 +46,10 @@
 | Codex CLI | `codex` | `~/.codex/config.toml` 的 `[mcp_servers.lingtai]` 段 |
 | Cursor | `cursor` | `~/.cursor/mcp.json` 的 `mcpServers.lingtai` 键 |
 | Gemini CLI | `gemini-cli` | `~/.gemini/settings.json` 的 `mcpServers.lingtai` 键 |
-| OpenCode | `opencode` | `~/.config/opencode/opencode.json` 的 `mcp.servers.lingtai` 键——OpenCode V2 两级键路径（`mcp` 下直挂服务器名的 V1 扁平形已废弃，不写），条目为异构形态 `{"type": "local", "command": ["<exe>", "local"]}`（argv 数组） |
+| OpenCode | `opencode` | `~/.config/opencode/opencode.json` 的 `mcp.servers.lingtai` 键——OpenCode V2 两级键路径（`mcp` 下直挂服务器名的 V1 扁平形已废弃，不写），条目为异构形态 `{"type": "remote", "url": "<serve>/mcp"}`（缺省直连）/ `--gateway` 时 `{"type": "local", "command": ["<exe>", "local"]}`（argv 数组） |
 | 其他（Windsurf、VS Code 等） | — | 按 §2.1 手动接线 |
 
-- **写入形态**：五 target 注册的都是 **stdio 网关** `lingtai local`——`command` 为 install 运行时 lingtai 二进制的绝对路径（客户端拉起不依赖 PATH），command/args 两键形 `args = ["local"]`、OpenCode argv 数组形同列。写入的客户端配置不含任何凭证——凭证在 `~/.lingtai/config.toml`（§2.1）。
+- **写入形态**：缺省写各客户端的**直连远程条目**，指向 `{server_url}/mcp`——地址与令牌按 `~/.lingtai/config.toml` / `LINGTAI_URL` / `LINGTAI_TOKEN` 解析（§2.1）：Claude Code `{"type":"http","url":…}`、Codex `url = …`、Cursor `{"url":…}`、Gemini CLI `{"httpUrl":…}`、OpenCode `{"type":"remote","url":…}`。解析到令牌时按各家语法写**环境变量引用**——Claude Code `Bearer ${LINGTAI_TOKEN}`、Codex `bearer_token_env_var = "LINGTAI_TOKEN"`、Cursor `Bearer ${env:LINGTAI_TOKEN}`、OpenCode `Bearer {env:LINGTAI_TOKEN}` 加 `"oauth": false`——不写令牌值；须确保 `LINGTAI_TOKEN` 在客户端会话环境可见。Gemini CLI 的条目不带凭证（其 headers 不展开环境变量——多用户部署走它的内建 OAuth 或手加静态头）。`--gateway` 改写 **stdio 网关** `lingtai local`——`command` 为 install 运行时 lingtai 二进制的绝对路径（客户端拉起不依赖 PATH），command/args 两键形 `args = ["local"]`、OpenCode argv 数组形同列；凭证收敛于 `~/.lingtai/config.toml`（§2.1）。
 - **语义**：install 重跑幂等——同段/键整体替换、hooks 条目收敛为恰一组、记忆规范 marker 段恒恰一段。客户端配置 JSON 损坏或 marker 段未闭合时报错；报错前已完成的部分写入就地保留，重跑收敛（单步各自幂等）。uninstall 对称移除 install 写入物——不动用户其他配置，无已安装内容即幂等无操作。
 - **升级不会刷新已安装的 hooks**：hook 脚本内嵌在二进制里，只在 install 运行时落一份到 `~/.lingtai/hooks/`——升级二进制后须重跑 `lingtai install claude-code` 才会得到新的 hook 内容（2026-12-12 新增的交接单段即是一例），否则已安装的副本仍是旧版。
 - **已知边界**：OpenCode 落点固定 `~/.config/opencode/opencode.json`，不读 `XDG_CONFIG_HOME` 重定向（五 target 中唯一 XDG 规范消费者）。
@@ -61,7 +61,7 @@
 
 Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/claude-code/`（`hooks/` 子目录 + `settings.example.json` + `CLAUDE-memory.md`）；`lingtai install claude-code`（§2.2）自动接线。手动接线三步（MCP wire 全貌见 [api.zh-CN.md](api.zh-CN.md)）：
 
-1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。
+1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`url` 指向 serve 地址（`…/mcp`），开鉴权时确保会话环境可见 `LINGTAI_TOKEN`（未开鉴权删除 `headers` 段）。
 2. **Hooks**：把 settings 模板三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env 见 §3.1 各脚本行（`LINGTAI_USER` / `LINGTAI_URL` / `LINGTAI_TOKEN`）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`——铁则摘要见 §3.3。
 
@@ -73,7 +73,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 ### 3.2 settings 模板（`settings.example.json`）
 
-- `mcpServers.lingtai`：command `lingtai` + args `local`（每台机器的 stdio MCP 网关）；env 注 `LINGTAI_URL`。token 经 `LINGTAI_TOKEN` 注入——env 优先于 `~/.lingtai/config.toml` 的 `[client] auth_token`，serve 未开鉴权则不配置不发送。模板内注释键用后须删。
+- `mcpServers.lingtai`：直连 http 形态——`{"type": "http", "url": "<serve>/mcp"}`（`lingtai install` 缺省写入的形态）；token 经 headers 里 `${LINGTAI_TOKEN}` 的环境变量展开注入——env 优先于 `~/.lingtai/config.toml` 的 `[client] auth_token`，serve 未开鉴权则整段 `headers` 删除。stdio 网关形态（command `lingtai` + args `local`、env 注 `LINGTAI_URL`）是 stdio-only 场景的替代——`lingtai install --gateway` 接这一形态。模板内注释键用后须删。
 - 三 hook 模板：`SessionStart` / `SessionEnd` 直接挂对应脚本；`PreCompact` 带 `matcher: "manual|auto"`——两种压缩触发方式都过 precompact.sh。
 
 ### 3.3 记忆规范（`CLAUDE-memory.md`）

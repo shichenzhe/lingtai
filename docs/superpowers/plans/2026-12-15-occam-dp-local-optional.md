@@ -524,9 +524,9 @@ cargo fmt --all -- --check && echo FMT_OK
 
 **Interfaces:** 无代码接口；本任务消费 Task 1 的行为语义（缺省直连、`--gateway`、环境变量引用、Gemini 裸条目、两提示键）。
 
-**执行方式**：控制者把下表写进 `/tmp/lt-occam-dp-ctrl/docs_data.py`（`(文件, 旧串, 新串)` 三元组表 + check/apply 执行器，check 模式断言每条旧串在目标文件恰一处）；实现者先跑 check 全 0、再跑 apply、然后按下表核对 git diff。表外一字不动（第 37 条是「不动」的防误改说明，不进数据表；模板整文件重写在 Step 3 单独做——故数据表 36 条）。
+**执行方式**：控制者把下表写进 `/tmp/lt-occam-dp-ctrl/docs_data.py`（`(文件, 旧串, 新串)` 三元组表 + check/apply 执行器，check 模式断言每条旧串在目标文件恰一处）；实现者先跑 check 全 0、再跑 apply、然后按下表核对 git diff。表外一字不动（第 37 条是「不动」的防误改说明，不进数据表；模板整文件重写在 Step 3 单独做——故数据表 36 条；任务审查回合追补第 39–42 条后共 40 条）。
 
-- [ ] **Step 1: 替换表 check（旧串恰一处，36 条全过）**
+- [ ] **Step 1: 替换表 check（旧串恰一处，36 条全过；审查补条后 40 条）**
 - [ ] **Step 2: apply + git diff 逐条核对（只允许表内差异）**
 - [ ] **Step 3: `settings.example.json` 整文件重写（见第 38 条）+ `node --check` 不适用（JSON 用 `/usr/bin/python3 -I -m json.tool` 验合法）**
 
@@ -804,6 +804,26 @@ Two forms cover every MCP client — the http form is what `lingtai install` wri
 }
 ```
 
+39. `README.md`——手动接线步骤 1（任务审查 F1 补条：模板已无 `env` 块，指引改指 `url` 与 `LINGTAI_TOKEN`）：
+
+旧：``1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into the project (or `~/.claude/settings.json`); point `env.LINGTAI_URL` at the serve address.``
+新：``1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into the project (or `~/.claude/settings.json`); point `url` at the serve address (`…/mcp`), and with auth on make sure `LINGTAI_TOKEN` is visible in the session environment (delete the `headers` block when auth is off).``
+
+40. `README.zh-CN.md`——手动接线步骤 1：
+
+旧：``1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。``
+新：``1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`url` 指向 serve 地址（`…/mcp`），开鉴权时确保会话环境可见 `LINGTAI_TOKEN`（未开鉴权删除 `headers` 段）。``
+
+41. `docs/integrations.md`——§3 手动接线步骤 1（与第 39 条仅 the/your 之差）：
+
+旧：``1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into your project (or `~/.claude/settings.json`); point `env.LINGTAI_URL` at the serve address.``
+新：``1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into your project (or `~/.claude/settings.json`); point `url` at the serve address (`…/mcp`), and with auth on make sure `LINGTAI_TOKEN` is visible in the session environment (delete the `headers` block when auth is off).``
+
+42. `docs/integrations.zh-CN.md`——§3 手动接线步骤 1（与第 40 条同文，两文件各一处）：
+
+旧：``1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`env.LINGTAI_URL` 指向 serve 地址。``
+新：``1. **MCP**：把 `settings.example.json` 的 `mcpServers.lingtai` 复制进项目（或 `~/.claude/settings.json`）；`url` 指向 serve 地址（`…/mcp`），开鉴权时确保会话环境可见 `LINGTAI_TOKEN`（未开鉴权删除 `headers` 段）。``
+
 - [ ] **Step 4: 本任务验证**
 
 ```bash
@@ -851,5 +871,5 @@ git diff --stat   # 只有表内 12 个文档 + 1 个模板
 
 ## 附记：与 spec 的对照
 
-- §3.1 条目表逐字 ⇔ Task 1 Step 3c 五个 match；§3.2 定位 ⇔ `execute` 的 `resolve_client(None)` + `direct_url`；§3.3 ⇔ `hint_key` + locales 三键两新键；§3.4 ⇔ Task 2 替换表 37 条 + 模板；§四涟漪 ⇔ 两任务的 Files；§五 ⇔ Task 1 Step 5（单测）、Task 3（D′-B1 + 门 + 验收）。
+- §3.1 条目表逐字 ⇔ Task 1 Step 3c 五个 match；§3.2 定位 ⇔ `execute` 的 `resolve_client(None)` + `direct_url`；§3.3 ⇔ `hint_key` + locales 三键两新键；§3.4 ⇔ Task 2 替换表 40 条 + 模板；§四涟漪 ⇔ 两任务的 Files；§五 ⇔ Task 1 Step 5（单测）、Task 3（D′-B1 + 门 + 验收）。
 - Gateway 臂逐字节保持现状的证据 = 既有 47 用例只改调用点、断言原样通过（Task 1 Step 4）+ zh 动作行经 `%{detail}` 渲染回现行字节（`detail("stdio: lingtai local")` / `detail("local: lingtai local")`）。
