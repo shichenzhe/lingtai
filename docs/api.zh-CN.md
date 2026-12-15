@@ -562,7 +562,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - `memory_search`：没传 scope 时检索会话用户可见的全部行（本人库及其项目子 scope、有读权的团队 / 项目库、经 ACL 行开放的他人个人库）——与 REST `/api/search` 同一份答案；传了则对尾星剥离后的段基判 `reader`（去首尾空白，空值拒绝）；
 - `memory_get` / `source_view`：持有行与每个记忆指针条目，对其所在 scope 须有 `reader`。`lt:t:` 会话原文条目只在持有行落在调用方本人的个人库时才解析得出：团队 / 项目库的持有行照旧回 `missing`，他人个人库的持有行（只有显式 ACL 行才读得到）同样回 `missing`——会话原文只跟着库主走（与 REST `/api/transcripts` 同一条属主规则，但没有它的交接单窄放行）；
 - `memory_add`：没传 scope 仍落调用方本人的 `personal:<user>`，并过同一道 `writer` 门（本人库上有显式降权行时拒绝）；传了则对段基判 `writer`；尾星照旧不可存储；
-- `memory_edit` / `memory_deprecate`：目标行须有 `writer`（团队 / 项目库的提案恒留人审）；`reminder_ack`：目标行所在 scope 须有 `admin`。个人库上的写面另过一道 owner 自查门——他人个人库上的 ACL 行不足以让那里的行在这里被改（REST 面允许）；
+- `memory_edit` / `memory_deprecate`：目标行须有 `writer`（团队 / 项目库的提案恒留人审）；`reminder_ack`：目标行所在 scope 须有 `admin`。个人库上的 `memory_edit` / `memory_deprecate` / `reminder_ack` 另过一道 owner 自查门——他人个人库上的 ACL 行不足以让那里的行在这里被改（REST 面允许；`memory_add` 没有这道门）；
 - `handoff_get` / `handoff_accept` 走交接单可见性门（发起人 / 受赠人 / 超管——其余人得 `null` / not-found 错误，不泄漏在场性），且 `handoff_accept` 仅受赠人可调、超管也不例外；`handoff_list` 对非超管会话收窄到本人的单；
 - 超管/无鉴权会话保持自由、零漂移，`lingtai local` 网关不受影响（工具层不带身份，REST 面按网关持有的 token 判）；且**工具 wire（名称/参数形状/描述）零改动**。
 

@@ -864,9 +864,9 @@ impl MemServer {
     ) -> Result<Json<Option<MemoryGetResponse>>, ErrorData> {
         let got = self.backend.get(&params.0.id).await.map_err(err_data)?;
         // 行级读权门（rest 面由 serve reader ACL 承担）；行不在场 →
-        // Ok(None) 现状（授权门不改变 not-found 契约）。
-        let guard = self.access(&identity).await?;
+        // Ok(None) 现状（授权门不改变 not-found 契约，也不为其取快照）。
         if let Some(memory) = &got {
+            let guard = self.access(&identity).await?;
             authorize_row(&guard, &params.0.id, &memory.scope, Role::Reader)?;
         }
         Ok(Json(got.map(|memory| MemoryGetResponse {

@@ -174,7 +174,7 @@
 10. 判定与后端方法各取一次行，中间行的 scope 被改的窗口没有二次校验（REST 提案端点同款），需要并发的属主变更才会触发。
 11. `subscriptions/listen` 每批重取授权门（R-G-8）没有专门用例；进程内构造不了带身份的订阅请求。
 12. 按角色访问的用例与既有单测模块各有一份夹具与拒绝断言辅助（测试脚手架，各模块私有）；要收可提成一个测试专用的公共模块。
-13. MCP 集成测试的请求 / 解析辅助已提进 `crates/lingtai-server/tests/common/mod.rs`，但 `tests/oauth_flow.rs` 与 `tests/serve.rs` 各留一份本地的 SSE 解析（`sse_rpc_json`）：公共版多一个「整体是 JSON 就直接返回」的前置分支，这两份服务的是 legacy 会话的 SSE 体，并入会把「本应 SSE 却回了 JSON 错误体」的 panic 放宽成通过。
+13. MCP 集成测试的请求 / 解析辅助已提进 `crates/lingtai-server/tests/common/mod.rs`，但 `tests/oauth_flow.rs` 与 `tests/serve.rs` 各留一份本地的 SSE 解析（`sse_rpc_json`）：公共版多一个「整体是 JSON 就直接返回」的前置分支，这两份服务的是 legacy 会话的 SSE 体，并入会把「本应 SSE 却回了 JSON 错误体」的 panic 放宽成通过。`tests/mcp_identity.rs` 的 legacy 会话面（`mcp_tools_call` 的 SSE 体）随本批换到了公共版——同款放宽对该文件同样成立（legacy 面 200 时恒 SSE，实际风险接近零，明示接受）。
 14. 文档门链路图（`docs/images/identity-gate*.svg`）里「Row-level filter: owner match / scope prefix match」的标签早于本批就与行级可见谓词不符；本批只随动了 MCP 面的五个标签，这一处没有动。
 
 ## 八、收口记档

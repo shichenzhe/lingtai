@@ -394,6 +394,13 @@ async fn search_matches_rest_for_every_grant() {
         sorted([&eng_a, &eng_b]),
         "没有任何授权的用户读得到内部档位的团队库"
     );
+    assert_eq!(
+        mcp_search_ids(&fx.app, &bearer(&wanda), None)
+            .await
+            .unwrap(),
+        sorted([&eng_a, &eng_b]),
+        "writer 缺省检索 = 团队库两条"
+    );
     assert!(
         mcp_search_ids(&fx.app, &bearer(&xu), Some("personal:rita"))
             .await
