@@ -1713,27 +1713,27 @@ Expected（实测）：只剩两处——`docs/milestones.md:88` 的里程碑行
 **Interfaces:**
 - Consumes: Task 1–3 的尖端；改前对照二进制（批 F 尖端 `4a6edb52` 的发布版，另存在仓库外）。
 
-- [ ] **Step 1: 行为门 G1 / G2（确定性探针，真 serve）**
+- [x] **Step 1: 行为门 G1 / G2（确定性探针，真 serve）**——实测（最终尖端 `dff5b365` 的发布版重跑）：G1 63 项、G2 18 项、零漂移 4 项，0 项未过；团队 admin 确认 PASS；改前对照在批 F 尖端的二进制上同脚本跑过（只作记录）。
 
 多用户模式、SQLite、bootstrap 超管 token + `POST /api/users` 建号；经 `PUT /api/acl/{scope}`、`PUT /api/teams/{team}/members/{user}`、`PUT /api/scope-meta/{scope}` 播种授权。改前、改后两个二进制各跑一遍同一脚本，读数落仓库外的文件。
 
 Expected: 按账本的预登记判定——G1 逐项相等、G2 全部断言通过；改前对照只作记录。
 
-- [ ] **Step 2: 行为门 G3（真客户端）**
+- [x] **Step 2: 行为门 G3（真客户端）**——实测（`b1ffea6e` 的发布版）：正例 3 / 3（三次都经不带 scope 的跨库检索）、负例 3 / 3（底账零新增、文案为身份无权）；其后唯一的生产改动是 `memory_get` 取快照顺序（无行为差），不重跑。
 
 无头 Claude Code 直连 `/mcp`（配方见项目记忆 `claude-headless-behavior-gate-recipe`）：带一个只有读权的团队库令牌问只在团队库里的事实，3 次；让它在只有读权的库里写一条，3 次。跑之前在聊天里报估时与费用。
 
 Expected: 两项都是 3 / 3。真模型门跑的期间不跑 cargo。
 
-- [ ] **Step 3: 全量门与验收**
+- [x] **Step 3: 全量门与验收**——实测：全量门 2349 / 101 / 0 / 0（930 秒）；验收 ALL PASS（38 秒，`LINGTAI_ACCEPT_PG_DSN` 指私有库）。`static/` 与 Web 路由没动，浏览器级不触发。
 
 Run: `scripts/test-all.sh`（私有 PG 库、LDAP 测试容器当闸门用、与别的会话排队；日志落仓库外）；`scripts/accept-m3.sh`
 Expected: 尾行 `== test-all EXIT rc=0 ==`；验收 ALL PASS。`static/` 与 Web 路由没动，浏览器级不触发。
 
-- [ ] **Step 4: 收口记档**
+- [x] **Step 4: 收口记档**——规格 §八 滚动填写（含提交序列、改判、读数与审查轨迹）；`docs/testing.md` 两语补 §2.8 与全量标准句；specs 索引与总账的批 G 行改已收口；本步勾选。
 
 规格 §八 滚动填写；`docs/testing.md` 两语补行为门读数与全量标准句校准；`docs/specs/README.md` 与总账的批 G 行改为已收口、停在合并确认点；实施计划的步骤勾选。读数一律取自脚本输出。
 
-- [ ] **Step 5: 提交并停在合并确认点**
+- [x] **Step 5: 提交并停在合并确认点**——本收口提交；不合并、不推送，向用户报告读数与待裁定项。
 
 不合并、不推送；向用户报告读数与待裁定项。
