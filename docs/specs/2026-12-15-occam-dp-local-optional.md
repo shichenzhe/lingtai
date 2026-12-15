@@ -1,7 +1,7 @@
 # 奥卡姆批 D′：`lingtai install` 缺省直连，stdio 网关降可选
 
 > 开工日期 2026-12-15；分支 `occam-dp-local-optional` 自批 G 尖端 `1b9fa8a3` 叠放（批 B–G 都停在合并确认点，未合入 main）。
-> 状态：进行中（规格撰写中）。
+> 状态：已收口，停在合并确认点（未合入 main、未推送；执行细节与读数见 §八）。
 
 总账 [`2026-12-12-occam-program.md`](2026-12-12-occam-program.md) 拆批表批 D 行：Skill 一段先行（已收官），`lingtai local` 一段排在批 G 之后（批 D spec §六裁定 1 / R-D-1）。批 G 已收官：`/mcp` 直连面按角色授权，直连成为严格更全的形态——本批把 `lingtai install` 的缺省从 stdio 网关改为直连 `/mcp`，stdio 形态留作 `--gateway` 可选，文档随动降级。
 
@@ -126,4 +126,22 @@
 
 ## 八、收口记档
 
-（批次执行时滚动填写：执行形态、提交序列、执行中的改判、行为门读数、审查轨迹、停在合并确认点与合并时随动。）
+**执行形态**：控制者 + 两轮子代理（Task 1 安装面 haiku 实现 + sonnet 任务审查 + 修复回合；Task 2 文档 haiku 实现 + sonnet 任务审查 + 控制者补条）；文档替换表驱动（40 条 + 模板整文件重写，check/apply 断言每条旧串恰一处，收口前对 BASE 重构与工作树逐字节复核）。
+
+**提交序列**（分支 `occam-dp-local-optional`，自批 G 尖端 `1b9fa8a3` 线性叠放）：`be202848` 规格（含 specs README 索引行）→ `64c060b1` 实施计划 → `a06b781e` Task 1 安装面（六文件 482+/100−）→ `23037c46` Task 2 文档与模板（14 文件）→ 收口记档一笔。
+
+**执行中的改判与裁定**：
+- Task 1 审查裁定：Direct 动作行括注不得硬编码中文——新增 `install.detail.direct` 双语键、`detail()` 改走 ctf（zh 渲染逐字节零漂移），i18n 键数守卫随动 87。简报逐字代码不豁免仓库级「用户可见文案双语」规则。
+- Task 2 审查裁定：补 4 条替换（计划表 39–42 条）——README / integrations 两语手动接线步骤 1 的 `env.LINGTAI_URL` 指引在模板改直连后失实，属本批范围，随批修掉。
+- 简报缺陷四处（实现者与审查者实证、最小修）：`--lib` 测试口径在纯 bin crate 跑不通（改 `--bin lingtai`）；计划 `run` 尾部代码自身 E0382（`match (&target, uninstall)` 借用匹配）；新用例 12 个非 13（总数 60 含 args 解析 1 个）；i18n.rs 精确键数断言须随新键改动（简报称无需改守卫有漏）。
+- 控制者事故一条：替换表扩条后对已应用树重跑全表 apply，锚插入条（升级须知）不幂等被插了两份——python 去重收敛为一份，随后 40 条对 BASE 重构与工作树逐字节全对。教训：已部分应用的树只用增量条目专用 runner；带副作用的脚本不接 `||` 兜底。
+
+**读数**（2026-12-15，探针二进制 sha256 前 16 位 `008261fcf66fa697`，自 `23037c46` 树）：
+- **D′-B1 真客户端探针 4/4 PASS**（无鉴权臂 ×2 + 令牌臂 ×2）：init 事件 `mcp_servers` 恰含 lingtai、`memory_search` 命中预播口令；令牌臂的关键增量——headers 的 `${LINGTAI_TOKEN}` 环境变量展开——实证可用。负例闭环：无凭证 401 / 错令牌 401 / 对令牌 initialize 200（406 为缺 Accept 头的内容协商层，在鉴权之后）。
+- **全量门** `scripts/test-all.sh`：2361 / 101 测试目标 / 0 失败 / 0 忽略（批 G 2349 + 12 个新 install 用例），rc=0。
+- **验收** `scripts/accept-m3.sh`：ALL PASS（私有库 `lingtai_rpg`）。
+- 浏览器级不触发（不动 `static/` 与 Web 路由）。
+
+**已知边界补记**：缺省直连读客户端配置——`~/.lingtai/config.toml` 损坏时 `lingtai install <target>` 报错拒写（文件缺失回落骨架默认、可正常安装；`--gateway` 不读配置不受影响），与 doctor 同链语义。审查 Nit 留档：模板注释「env 优先于 `[client] auth_token`」半句在直连路径上比较对象不存在（stdio 语境沿袭）、api/README 两处轻微双语不对仗——后续文档巡检顺手改。
+
+**停在合并确认点**：未合入 main、未推送。合并顺序 B → C → D → E → F → G → D′（均 `--no-ff`）。合并时随动：specs README 与总账行、docs/testing.md 标准句已随本批收口更新，无需另做；存量 stdio 条目重跑 install 即迁移（升级须知已载）。

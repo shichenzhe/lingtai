@@ -14,7 +14,7 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 |---|---|---|---|
 | 1 | 记忆边图谱（`link` pass、`memory_edges`、AGE / Neo4j、`/app/graph`） | 真多余 | C |
 | 2 | Skill 的三条通道 | 通道多余，目的不多余 | D |
-| 3 | `lingtai local` 网关 | 多余，降为可选 | D |
+| 3 | `lingtai local` 网关 | 多余，降为可选（已随批 D′ 收口：install 缺省直连、网关转 `--gateway` 可选） | D → D′ |
 | 4 | `session_capture` 工具 | 真多余 | B |
 | 5 | `decay` pass | 真多余 | A |
 | 6 | `quality` pass | 真多余 | A |
@@ -39,7 +39,7 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 | A | decay、quality 退役 | 纯删除，不依赖别的批 |
 | B | 反馈线退役，`session_capture` 摘除 | 动 MCP 工具名单与 `static/`，线协议变更一次做完 |
 | C | 记忆边图谱退役 | 改动面最大，等 A 把退役做法跑顺 |
-| D | Skill 通道取一，`lingtai local` 降可选 | 与未合入的 `fix-audit-batch2` 在 `skills_supply` 上重叠，排其后；读码后拆两段：Skill 一段先行，`lingtai local` 一段排在批 G 之后（批 D spec §六裁定 1） |
+| D | Skill 通道取一，`lingtai local` 降可选 | 与未合入的 `fix-audit-batch2` 在 `skills_supply` 上重叠，排其后；读码后拆两段：Skill 一段先行，`lingtai local` 一段排在批 G 之后（批 D spec §六裁定 1）——后者已随批 D′ 收口（2026-12-15，install 缺省直连 `/mcp`、stdio 网关转 `--gateway` 可选，spec `2026-12-15-occam-dp-local-optional.md`） |
 | E | edit / deprecate 个人域自动审，到期提醒的窗口与送达 | 都要行为门 |
 | F | audit 改写入时校验 | 先量 encode 的编造率 |
 | G | MCP 面团队权限 | 批 H 的根因，必须先行 |
