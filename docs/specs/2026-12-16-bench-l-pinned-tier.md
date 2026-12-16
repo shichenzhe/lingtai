@@ -79,7 +79,7 @@
 
 | 面 | 置顶位 | 说明 |
 |---|---|---|
-| `PATCH /api/memories/:id` | 请求体加 `pinned?: bool` | 传 = 置值，不传 = 保留。请求体只有 `pinned` 一个键时版本链的 reason 记 `pin via PATCH` / `unpin via PATCH`，否则沿用 `edit via PATCH` |
+| `PATCH /api/memories/:id` | 请求体加 `pinned?: bool` | 传 = 置值，不传 = 保留。版本链的 reason 沿用 `edit via PATCH`，不新增常量 |
 | `POST /api/memories`（save） | 不加键 | 新记忆恒不置顶 |
 | `POST /api/memories/upsert-by-source` | 请求体加 `pinned?: bool` | 镜像导入往返用；create 与 update 两个分支都取 `req.pinned` |
 | MCP `memory_add` / `memory_edit` / `memory_deprecate` | **不加入参** | Agent 面置不了；返回的 DTO 带 `pinned` |
@@ -161,7 +161,7 @@ fi
 
 | 面 | 文件 | 改动 |
 |---|---|---|
-| types | `model.rs`、`reasons.rs` | `Memory.pinned`、`NewMemory.pinned` 与 `Default`；`PIN_VIA_PATCH` / `UNPIN_VIA_PATCH` |
+| types | `model.rs` | `Memory.pinned`、`NewMemory.pinned` 与 `Default` |
 | store · SQLite | `sqlite/mod.rs`、`sqlite/migrations.rs`、`sqlite/memories.rs`、`sqlite/backend_bridge.rs`、`sqlite/tests/schema_status.rs` | v29 迁移与自愈、版本 29、DDL 基线、列与读写、快照与回滚、列表过滤 |
 | store · PG | `pg/mod.rs`、`pg/migrations.rs`、`pg/memories.rs`、`pg/backend_bridge.rs` | V30 迁移与自愈、版本 30，其余对称 |
 | store · IR 与契约 | `query_ir.rs`（`MemQuery`、子句、快照测试）、`backend/trait_def.rs` | `pinned` 谓词；两个契约方法各加一参，无缺省实现 |
@@ -238,6 +238,8 @@ L-B1 的置顶臂是本批的存在性证据，任一遍答错即 FAIL、回规�
 - Agent 申请置顶的通道没有；Agent 能做的是提出内容，由人置顶。
 - 批 N 之前 WebUI 看不到置顶位；在 WebUI 的待审队列里审批置顶行上的提案时，也看不到「这是置顶行」的标记（提案本来就是人审，不影响安全）。
 - Agent 持 `LINGTAI_TOKEN` 时可以调 REST PATCH 置顶（§4.8）。
+- 镜像重导入遇到正文未变的既有行时整条跳过（既有的 no-op 早退），文件里的 `pinned` 不会在这一步改到已存在的行；往新库导入不受影响。
+- 版本链里置顶与取消置顶的 reason 是 `edit via PATCH`——`is_edit_reason` 的前缀集是 UI 找矛盾原因的依据，新前缀会被当成带状态语义的快照，所以不另起常量。
 - 新 hook 撞旧服务端是安全的（R-L-11），旧 hook 撞新服务端会有一次重复注入。
 
 ## 九、收口记档

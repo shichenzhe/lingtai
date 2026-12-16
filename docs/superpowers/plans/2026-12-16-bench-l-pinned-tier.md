@@ -975,3 +975,169 @@ git -C /private/tmp/lt-bench-l-wt status --short
 ```
 
 Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
+
+---
+
+### Task 3: 写入面（PATCH 与 upsert-by-source）
+
+**Files:**
+- Modify: `crates/lingtai-server/src/api/memories.rs`（`PatchMemoryRequest` 169-198、`patch_memory` 200-287；`UpsertBySourceRequest` 997-1033、update 分支的字面量 1129-1172、create 分支的字面量 1197-1216）
+- Test: `crates/lingtai-server/tests/pinned.rs`（Task 2 建的文件，末尾追加两个用例）
+
+**Interfaces:**
+- Consumes: Task 1 的 `NewMemory.pinned` 两态；Task 2 的 `GET /api/memories?pinned=`
+- Produces: `PATCH /api/memories/:id` 请求体键 `pinned?: bool`（传 = 置值、不传 = 保留）；`POST /api/memories/upsert-by-source` 请求体键 `pinned?: bool`（create 与 update 两分支都取请求值）。Task 6 的 `lingtai memory pin / unpin` 靠前者。
+
+版本链的 reason 沿用既有的 `edit via PATCH`，不新增常量：置顶 / 取消置顶只改一个字段，属编辑类快照，UI 按 `is_edit_reason` 的前缀集跳过编辑快照去找矛盾原因，新前缀会被当成带状态语义的快照。
+
+- [ ] **Step 1: 写用例（先失败）**
+
+`crates/lingtai-server/tests/pinned.rs` 末尾加：
+
+```rust
+#[tokio::test]
+async fn patch_sets_and_clears_pinned() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+    let m = seed(&lt, "可置顶的行", false).await;
+    let uri = format!("/api/memories/{}", m.id);
+
+    let (status, v) = req(
+        &app,
+        "PATCH",
+        &uri,
+        Some(r#"{"pinned":true}"#.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["pinned"], true, "响应带置顶后的 DTO");
+    let got = lt.get_memory_quiet(&m.id).await.unwrap().unwrap();
+    assert!(got.pinned, "库里已置顶");
+
+    let (status, v) = req(
+        &app,
+        "PATCH",
+        &uri,
+        Some(r#"{"body":"改过的正文"}"#.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["pinned"].as_bool(), v["body"].as_str()),
+        (Some(true), Some("改过的正文")),
+        "不传 pinned 的 PATCH 不动置顶位"
+    );
+
+    let (status, v) = req(
+        &app,
+        "PATCH",
+        &uri,
+        Some(r#"{"pinned":false}"#.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["pinned"], false, "取消置顶");
+
+    let (status, _) = req(
+        &app,
+        "PATCH",
+        "/api/memories/01JUNKNOWN0000000000000000",
+        Some(r#"{"pinned":true}"#.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "未知 id 404");
+}
+
+#[tokio::test]
+async fn upsert_by_source_carries_pinned() {
+    let dir = DataDir::new();
+    let (_lt, app) = state_with(dir.path());
+    // (请求体, 这次之后库里置顶行应有几条)
+    let calls = [
+        (
+            r#"{"source":"lt:import:a","body":"第一版","scope":"personal:hjx","mtime":1.0,"pinned":true}"#,
+            1usize,
+        ),
+        (
+            r#"{"source":"lt:import:a","body":"第二版","scope":"personal:hjx","mtime":2.0,"pinned":true}"#,
+            1,
+        ),
+        (
+            r#"{"source":"lt:import:a","body":"第三版","scope":"personal:hjx","mtime":3.0}"#,
+            1,
+        ),
+        (
+            r#"{"source":"lt:import:a","body":"第四版","scope":"personal:hjx","mtime":4.0,"pinned":false}"#,
+            0,
+        ),
+    ];
+    for (body, want) in calls {
+        let (status, v) = req(
+            &app,
+            "POST",
+            "/api/memories/upsert-by-source",
+            Some(body.to_string()),
+        )
+        .await;
+        assert!(status.is_success(), "{v}");
+        let (status, v) = req(&app, "GET", "/api/memories?pinned=true", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v.as_array().unwrap().len(), want, "置顶行数：{v}");
+    }
+}
+```
+
+- [ ] **Step 2: 跑新用例，确认失败**
+
+Run: `cargo test -p lingtai-server --test pinned`
+Expected: 两个新用例 FAIL——`patch_sets_and_clears_pinned` 在 `v["pinned"] == true` 处断言失败（请求体的 `pinned` 被忽略，仍是 false）；`upsert_by_source_carries_pinned` 在第一轮 `置顶行数` 处断言失败（期望 1 实际 0）。
+
+- [ ] **Step 3: PATCH 加键**
+
+`crates/lingtai-server/src/api/memories.rs`：
+
+1. `patch_memory` 上方文档的 `/// （title/body/tags/confidence/type），未出现的字段保留旧值（scope/status/` 改为 `/// （title/body/tags/confidence/type/pinned），未出现的字段保留旧值（scope/status/`。
+2. `PatchMemoryRequest` 末尾（`occurred_at: Option<String>,` 之后）加：
+
+```rust
+    /// 置顶位——传 `true` / `false` 即置值；不传 = 保留旧值。
+    #[serde(default)]
+    pinned: Option<bool>,
+```
+
+3. `patch_memory` 里 `let merged = NewMemory { … }` 的末尾 `            occurred_at,\n        };` 改为 `            occurred_at,\n            pinned: req.pinned,\n        };`。
+
+- [ ] **Step 4: upsert-by-source 加键**
+
+同一文件：
+
+1. `UpsertBySourceRequest` 末尾（`occurred_at: Option<String>,` 之后）加：
+
+```rust
+    /// 置顶位（可选）——import（本家 mirror 格式）读回透传，语义同 PATCH：
+    /// 传入即设、不传保旧。
+    #[serde(default)]
+    pinned: Option<bool>,
+```
+
+2. update 分支的 `let merged = NewMemory { … }` 末尾，在 `occurred_at: match &req.occurred_at {…},` 那一段之后加一行 `                    pinned: req.pinned,`。
+3. create 分支 `lt.add(NewMemory { … })` 的末尾 `                        occurred_at: req.occurred_at.clone(),` 之后加 `                        pinned: req.pinned,`。
+
+- [ ] **Step 5: 跑用例**
+
+Run: `cargo test -p lingtai-server --test pinned`
+Expected: 文件里的三个用例全绿（Task 2 的 `list_filters_by_pinned` 加本任务的两个）。
+
+- [ ] **Step 6: lint、格式与提交**
+
+Run: `cargo clippy -p lingtai-server --all-targets -- -D warnings && cargo fmt --all -- --check`
+Expected: 无输出。
+
+```bash
+git -C /private/tmp/lt-bench-l-wt add crates/lingtai-server/src/api/memories.rs crates/lingtai-server/tests/pinned.rs
+git -C /private/tmp/lt-bench-l-wt commit -m "feat(write): 置顶位进写入面——PATCH 与 upsert-by-source 加可选键 pinned（传 = 置值、不传 = 保留）"
+git -C /private/tmp/lt-bench-l-wt log --oneline -1
+git -C /private/tmp/lt-bench-l-wt status --short
+```
+
+Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
