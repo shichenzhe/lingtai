@@ -161,6 +161,7 @@ mod tests {
             docs: vec!["a.md".into()],
             sessions: 1,
             team_pool: false,
+            pool_claimer: None,
         }
     }
 

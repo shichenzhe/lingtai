@@ -227,6 +227,9 @@ gen.handoff_status_pending_pool:
 gen.handoff_status_accepted_pool:
   zh: '已接手（accepted，团队池）'
   en: 'Accepted (team pool)'
+gen.handoff_status_accepted_pool_claimed:
+  zh: '已接手（accepted，%{claimer} 认领）'
+  en: 'Accepted (claimed by %{claimer})'
 
 # ---- eval（stdout 报告行；stderr 进度/诊断英文现状面不键化）----
 eval.note_no_vectors:

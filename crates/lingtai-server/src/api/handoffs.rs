@@ -222,8 +222,8 @@ pub(super) async fn handoff_create(
         .as_ref()
         .map(|Extension(ctx)| ctx.user.clone())
         .unwrap_or_else(|| DEFAULT_OWNER.to_string());
-    // 空白目标视同缺省（store 侧的「都空」判定是直连防御，serve 面先行
-    // 解析物化——到 store 的都空是绕过 serve 的直连形态）
+    // 空串目标视同缺省（`" "` 不归一：非空判定不 trim，会走定向，
+    // store trim 后判「都空」落 400）
     let has_user = req.to_user.as_deref().is_some_and(|s| !s.is_empty());
     let has_team = req.to_team.as_deref().is_some_and(|s| !s.is_empty());
     let (to_user, to_team) = match (has_user, has_team) {
@@ -570,9 +570,10 @@ pub(crate) fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
 /// ——from/超管非受赠人 → 403，recipient-only，is_super 不豁免，沿既有
 /// 口径；已认领单 to_user 已物化，非接手成员落 403）。认领换 CAS 契约
 /// [`StoreBackend::claim_handoff`]（认领原子竞争安全：并发认领一人
-/// 200 一人 409；重复认领 409，幂等口径与定向单重复 accept 一致——
-/// rest 网关的 `already:true` 回查兼容零改动）。审计 `handoff.accepted`。
-/// 200 + 全量 DTO。
+/// 200、落败方经 Invalid 后回读现态判 403（I-1——to_user 已非本人）；
+/// 本人重复认领 / 受赠人重复 accept 409，幂等口径与定向单重复 accept
+/// 一致——rest 网关的 `already:true` 回查兼容零改动，403 不进折判）。
+/// 审计 `handoff.accepted`。200 + 全量 DTO。
 pub(super) async fn handoff_accept(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -620,7 +621,26 @@ pub(super) async fn handoff_accept(
             .await;
             (StatusCode::OK, Json(HandoffDto::of_record(&updated))).into_response()
         }
-        Err(e) => handoff_action_store_err(&id, e),
+        Err(e) => {
+            // I-1（终审）：Invalid 后回读现态——to_user 已非本人（并发认领
+            // 落败方 / 受赠人被改派后 accept）→ 403。rest 网关的幂等面把
+            // 409+现态 accepted 折成 already:true 假成功，认领落败方经
+            // `lingtai local` 会拿到「自己已接手」的假回执——403 不进
+            // 该折判，透传为错误。to_user 仍是本人（认领人 / 受赠人重复
+            // accept）维持 409，幂等折判兼容零改动；回读失败不掩盖原始
+            // 错误（走原映射）。
+            if matches!(e.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_)))
+                && let Ok(Some(cur)) = st.lt.store.get_handoff(&id).await
+                && cur.to_user.as_deref().is_some_and(|u| u != me.as_str())
+            {
+                return handoff_forbidden(format!(
+                    "handoff {id}: accept 仅受赠人（to_user）或池单团队成员可操作\
+                     （单据已被 {} 接手）",
+                    cur.to_user.as_deref().unwrap_or_default()
+                ));
+            }
+            handoff_action_store_err(&id, e)
+        }
     }
 }
 

@@ -1467,7 +1467,8 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - 已知边界：
     - 超管 / 无鉴权会话下 `handoff_list` 的 `direction` 不过滤；`handoff inbox` 仅在无 token 时于客户端按信任态身份收窄——带超管 token 时（单 token 部署同理）不收窄，注入的是全库最新活跃单；
     - 接手后的单在办结前每次会话启动继续注入（条目带状态区分待接手 / 已接手）；
-    - 受赠人在 Agent 面没有退出权——decline 不把单移出活跃集、MCP 面无 decline 工具，不接的单须由发起人在工作台撤单或改派。
+    - 受赠人在 Agent 面没有退出权——decline 不把单移出活跃集、MCP 面无 decline 工具，不接的单须由发起人在工作台撤单或改派；
+    - 团队删除后池单成孤儿——团队删除的守卫只拦项目引用、不拦交接单，`to_team` 悬空：花名册行已去，成员过不了可见性门，单据仅 from / 超管可见可撤（已认领的单接手人同样可见——其 `to_user` 已物化）。
 - **per-user purge 指针悬空**：
   - **幸存**行携带的 `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 指针（及无 FK 的 `entity_relations.source_memory_id`）可能指向已抹除行——既有消费面容忍（open 提案检查只读幸存行 sources 不回查目标存在性；encode/source_view 指针消费对已删行与无行同答 404）；
   - v1 不做联动清理——边界如实记档，不静默吸收；

@@ -1397,6 +1397,119 @@ async fn pool_visibility_narrows_after_close() {
     );
 }
 
+/// I-1（终审修复波）：池单并发认领的落败方不得拿到可被 rest 网关折成
+/// `already:true` 假成功的 409——网关幂等面只折「409 + 现态 accepted」，
+/// 403 透传为错误。真实竞窗（B 过角色门后、claim 前单被 A 认领）在顺序
+/// 测试里不可达，本用例走等价路径：**预先 accept + B 再调 accept**——
+/// B 的请求在角色门读到已物化的 to_user 落 403，与竞窗落败方经
+/// Invalid 后回读现态落 403 同码同文案（对网关的可观语义一致）；另锁
+/// 认领人本人重复 accept 仍 409（幂等折判兼容零改动）与「受赠人被改派
+/// 后再 accept」的定向单同向断言（404——可见性门先拒，同样非 409）。
+/// m-4：非成员 accept 池单 → 404（可见性门先拒）；超管 GET 未认领池单
+/// → 200。
+#[tokio::test]
+async fn pool_claim_loser_403_not_foldable_409() {
+    let dir = DataDir::new();
+    let (app, lt, alice, bob, carol, root) = multi_app(dir.path()).await;
+    let erin = create_user_via_api(&app, BOOTSTRAP, "erin", false).await;
+    for u in ["alice", "bob", "carol"] {
+        join_team(&lt, "team:x", u).await;
+    }
+
+    // m-4：非成员（erin）accept 未认领池单 → 404（可见性门先拒，
+    // 存在性不泄露）；超管 GET 未认领池单 → 200（可见性门对超管开放）
+    let pool = create_pool(&app, &alice).await;
+    let resp = bearer(
+        &app,
+        &erin,
+        "POST",
+        &format!("/api/handoffs/{pool}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "非成员 accept 应 404");
+    let resp = bearer(&app, &root, "GET", &format!("/api/handoffs/{pool}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管读未认领池单应 200");
+
+    // I-1 等价路径：bob 先认领（竞窗里的胜方），carol（同队成员 = 竞窗
+    // 里的落败方）再 accept → 403——不是 409，rest 网关不会折成假成功
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{pool}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具认领");
+    let resp = bearer(
+        &app,
+        &carol,
+        "POST",
+        &format!("/api/handoffs/{pool}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "认领落败方（等价路径）应 403 而非可折成 already:true 的 409"
+    );
+
+    // 幂等兼容：认领人本人重复 accept → 409（回读现态 to_user == 本人，
+    // 维持 409——rest 网关折 already:true 的既有口径不动）
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{pool}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "认领人重复 accept 应 409"
+    );
+
+    // 定向单同向：受赠人被改派后再 accept——顺序路径下原受赠人已失去
+    // 可见性（可见性门 from/to/超管，to 已是新人）→ 404；竞窗内（读过旧
+    // to_user 过门、claim Invalid 后回读现态）落 403——两条路都不是 409，
+    // rest 网关均不会折成 already:true
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body(&carol, false),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "夹具定向单");
+    let directed = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{directed}/redirect"),
+        r#"{"to_user":"carol"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具改派 bob → carol");
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{directed}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "被改派后的原受赠人 accept 顺序路径应 404（不可见），非 409"
+    );
+}
+
 /// 池单列表：in 含本队活跃池单（列表瘦身 DTO 带 to_team 键）/ out 不含 /
 /// 零团队用户不见任何池单 / 认领后（accepted）仍含 / done 后收窄不含。
 #[tokio::test]

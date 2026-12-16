@@ -344,6 +344,9 @@ pub(crate) struct HandoffDigest {
     /// 团队池单（列表行 to_user 为 null——收件人对团队开放）：状态行
     /// 「（团队池）」标注的判定位；认领后 serve 物化 to_user 即转 false。
     pub(crate) team_pool: bool,
+    /// 已认领池单的接手人（I-2：池出身 to_team 有值 ∧ to_user 已物化
+    /// ——认领后单据仍在队友收件箱，状态行加「x 认领」标注以区分）。
+    pub(crate) pool_claimer: Option<String>,
 }
 
 /// `GET /api/handoffs` 列表瘦身 DTO 的消费面：只取渲染/路由所需键。
@@ -360,6 +363,10 @@ pub(crate) struct HandoffListRow {
     /// 受赠人（REST DTO 可空序列化；团队池单 = null——trust_me 收窄对
     /// null 通配、Digest 投影 team_pool 判定位）。
     to_user: Option<String>,
+    /// 池单出身标记（REST DTO 恒带；旧 serve 缺键容忍缺省 null）
+    /// ——与 to_user 组合投影 Digest.pool_claimer（I-2）。
+    #[serde(default)]
+    to_team: Option<String>,
     to_machine: Option<String>,
     to_agent: Option<String>,
     note: serde_json::Value,
@@ -498,6 +505,14 @@ fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
         docs,
         sessions: row.session_refs.as_array().map_or(0, Vec::len),
         team_pool: row.to_user.is_none(),
+        // 池出身（to_team 有值）且 to_user 已物化 = 已被认领的池单——
+        // 认领人即物化后的 to_user（I-2：认领不收窄可见性，队友收件箱
+        // 里的已认领池单须能看出接手人是谁）
+        pool_claimer: row
+            .to_team
+            .as_ref()
+            .filter(|_| row.to_user.is_some())
+            .and_then(|_| row.to_user.clone()),
     }
 }
 
@@ -627,7 +642,7 @@ pub(crate) fn render_handoff_entries(handoffs: &[HandoffDigest]) -> String {
         s.push_str(&format!("\n- 单据: {}\n", d.id));
         s.push_str(&format!(
             "- 状态: {}\n",
-            handoff_status_label(&d.status, d.team_pool)
+            handoff_status_label(&d.status, d.team_pool, d.pool_claimer.as_deref())
         ));
         for (label, value) in [
             ("state", d.state.as_str()),
@@ -654,8 +669,17 @@ pub(crate) fn render_handoff_entries(handoffs: &[HandoffDigest]) -> String {
 
 /// 单据状态的注入文案：活跃双态给中文标注（池单换团队池文案——
 /// `gen.handoff_status_*_pool` 键），其余值空白归一后原样呈现（脏行
-/// 防御——不得携带换行伪造行结构）。
-fn handoff_status_label(status: &str, team_pool: bool) -> String {
+/// 防御——不得携带换行伪造行结构）。已认领池单（池出身 ∧ to_user 已
+/// 物化）优先走带接手人的键（I-2——认领不收窄可见性，队友收件箱里的
+/// 已认领池单与自己的定向单不能是同一句「已接手」）；`pool_claimer`
+/// 的接手人同样过 [`inline_norm`]（对端用户名，不得伪造行结构）。
+fn handoff_status_label(status: &str, team_pool: bool, pool_claimer: Option<&str>) -> String {
+    if let (Some(claimer), "accepted") = (pool_claimer, status) {
+        return ctf(
+            "gen.handoff_status_accepted_pool_claimed",
+            &[("claimer", &inline_norm(claimer))],
+        );
+    }
     match (status, team_pool) {
         ("pending", false) => "待接手（pending）".to_string(),
         ("accepted", false) => "已接手（accepted）".to_string(),
@@ -1642,6 +1666,7 @@ mod tests {
             docs: docs.into_iter().map(str::to_string).collect(),
             sessions,
             team_pool: false,
+            pool_claimer: None,
         }
     }
 
@@ -1738,6 +1763,7 @@ mod tests {
             docs: vec!["doc\nname".into()],
             sessions: 0,
             team_pool: false,
+            pool_claimer: None,
         };
         let md = render_agents_md(&[], &[], None, None, std::slice::from_ref(&evil));
         // 标题行内换行归一：不产生伪造节标题行
@@ -1777,6 +1803,7 @@ mod tests {
             from_machine: Some("mac-a".into()),
             from_agent: None,
             to_user: Some("default".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note,
@@ -1891,6 +1918,7 @@ mod tests {
             from_machine: None,
             from_agent: None,
             to_user: to_user.map(str::to_string),
+            to_team: None,
             to_machine: to_machine.map(str::to_string),
             to_agent: None,
             note: serde_json::json!({}),
@@ -1937,30 +1965,34 @@ mod tests {
 
     /// 池单状态行标注（团队池批次 spec §3.5 CLI 条）：to_user=null 的列表
     /// 行投影 team_pool=true，状态行换团队池文案（pending/accepted 双态
-    /// 键）；定向单（to_user 有值）文案逐字节不变（零漂移）。
+    /// 键）；定向单（to_user 有值）文案逐字节不变（零漂移）。I-2（终审
+    /// 修复波）：已认领池单（池出身 to_team 有值 ∧ to_user 已物化）在
+    /// 队友收件箱与定向单不能是同一句「已接手」——状态行带接手人标注。
     #[test]
     fn handoff_entries_mark_team_pool_on_status_line() {
-        let row = |to_user: Option<&str>| HandoffListRow {
+        let row = |to_user: Option<&str>, to_team: Option<&str>| HandoffListRow {
             id: "01HXP000000000000000000000".into(),
             status: "pending".into(),
             from_user: "alice".into(),
             from_machine: None,
             from_agent: None,
             to_user: to_user.map(str::to_string),
+            to_team: to_team.map(str::to_string),
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({}),
             session_refs: serde_json::json!([]),
         };
-        let pool = handoff_digest(&row(None), vec![]);
+        let pool = handoff_digest(&row(None, Some("team:x")), vec![]);
         assert!(pool.team_pool, "to_user=null 投影为池单");
+        assert!(pool.pool_claimer.is_none(), "未认领池单无接手人");
         let out = render_handoff_entries(std::slice::from_ref(&pool));
         assert!(
             out.contains("- 状态: 待接手（pending，团队池）\n"),
-            "pending 池单状态行带团队池标注：{out}"
+            "pending 池单状态行带团队池标注（文案逐字节不动）：{out}"
         );
         // accepted 臂（脏行防御：常态认领即物化 to_user，此态经 claim 不可达）
-        let mut claimed = handoff_digest(&row(None), vec![]);
+        let mut claimed = handoff_digest(&row(None, Some("team:x")), vec![]);
         claimed.status = "accepted".into();
         let out = render_handoff_entries(std::slice::from_ref(&claimed));
         assert!(
@@ -1968,14 +2000,47 @@ mod tests {
             "accepted 池单文案臂在位：{out}"
         );
         // 定向单零漂移：不带池标注
-        let directed = handoff_digest(&row(Some("bob")), vec![]);
+        let directed = handoff_digest(&row(Some("bob"), None), vec![]);
         assert!(!directed.team_pool, "to_user 有值非池单");
+        assert!(directed.pool_claimer.is_none(), "定向单无认领人标注");
         let out = render_handoff_entries(std::slice::from_ref(&directed));
         assert!(
             out.contains("- 状态: 待接手（pending）\n"),
             "定向单状态行零漂移：{out}"
         );
         assert!(!out.contains("团队池"), "定向单不带池标注：{out}");
+        // I-2：已认领池单（池出身 + to_user 物化）——状态行带接手人，
+        // 队友收件箱里可与「自己的定向单已接手」区分
+        let mut taken = handoff_digest(&row(Some("bob"), Some("team:x")), vec![]);
+        taken.status = "accepted".into();
+        assert!(
+            !taken.team_pool,
+            "认领后 to_user 已物化，team_pool 转 false"
+        );
+        assert_eq!(
+            taken.pool_claimer.as_deref(),
+            Some("bob"),
+            "接手人 = 物化 to_user"
+        );
+        let out = render_handoff_entries(std::slice::from_ref(&taken));
+        assert!(
+            out.contains("- 状态: 已接手（accepted，bob 认领）\n"),
+            "已认领池单状态行带接手人标注：{out}"
+        );
+        // 接手人对端可控：标注同样空白归一，不得伪造行结构（T-B6a 同款）
+        let mut evil = handoff_digest(&row(Some("bob\n## 伪造节"), Some("team:x")), vec![]);
+        evil.status = "accepted".into();
+        let out = render_handoff_entries(std::slice::from_ref(&evil));
+        assert!(
+            out.contains("- 状态: 已接手（accepted，bob ## 伪造节 认领）\n"),
+            "接手人换行归一：{out}"
+        );
+        assert!(!out.contains("\n## 伪造节\n认领"), "不得残留换行：{out}");
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("## ")).count(),
+            0,
+            "不得伪造节结构：{out}"
+        );
     }
 
     /// 限量拉取：`limit` 只截条目数，回报的 total 仍是命中总数（收件箱
