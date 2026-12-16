@@ -1734,3 +1734,732 @@ git -C /private/tmp/lt-bench-l-wt status --short
 ```
 
 Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
+
+---
+
+### Task 6: CLI 三动词（pin / unpin / pinned）
+
+**Files:**
+- Modify: `crates/lingtai-mcp/src/rest.rs`（`profile_fetch` 之后、`index_view` 之前加两个固有方法）；Test: `crates/lingtai-mcp/tests/rest.rs`
+- Modify: `crates/lingtai-cli/src/cli/args.rs`（`MemoryCommand` 76-94、`ProfileArgs` 之后、tests 模块）、`crates/lingtai-cli/src/main.rs`（`MemoryCommand::Profile` 分发臂 76-78 之后）、`crates/lingtai-cli/src/cli/commands/memories/mod.rs:5-11`
+- Create: `crates/lingtai-cli/src/cli/commands/memories/pin.rs`、`crates/lingtai-cli/src/cli/commands/memories/pinned.rs`
+- Modify: `crates/lingtai-cli/locales/cli.yml`（文件末尾加六键）、`crates/lingtai-cli/src/cli/i18n.rs:114`
+
+**Interfaces:**
+- Consumes: Task 2 的 `GET /api/memories?pinned=`、`MemoryDto.pinned`；Task 3 的 PATCH 键 `pinned`
+- Produces: `RestBackend::pinned_fetch(&self, scope: Option<&str>, limit: usize) -> Result<(Vec<MemoryDto>, u64)>`（第二项 = 服务端置顶总数；返回前按 DTO 的 `pinned` 过滤）；`RestBackend::patch_pinned(&self, id: &str, pinned: bool) -> Result<MemoryDto>`；CLI `lingtai memory pin <id>` / `unpin <id>` / `pinned [--scope] [--limit] [--max-chars] [--usage]`。Task 7 的 hook 调 `lingtai memory pinned --scope …`。
+
+- [ ] **Step 1: 写 REST 形态的用例（先失败）**
+
+`crates/lingtai-mcp/tests/rest.rs` 的 `rest_profile_fetch_excludes_pinned`（Task 2 加的）之后加：
+
+```rust
+#[tokio::test]
+async fn rest_pinned_fetch_filters_and_reads_total() {
+    let server = MockServer::start().await;
+    let mut pinned = dto_json("01A");
+    pinned["pinned"] = serde_json::json!(true);
+    // 第二条模拟旧服务端：DTO 没有置顶位
+    let legacy = dto_json("01B");
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("pinned", "true"))
+        .and(query_param("status", "active"))
+        .and(query_param("scope", "personal:default"))
+        .and(query_param("order", "created_at_asc"))
+        .and(query_param("limit", "50"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([pinned, legacy]))
+                .insert_header("X-Total-Count", "7"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    let (mems, total) = b.pinned_fetch(Some("personal:default"), 50).await.unwrap();
+    assert_eq!(
+        mems.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["01A"],
+        "没有置顶位的 DTO 被滤掉"
+    );
+    assert_eq!(total, 7, "总数取 X-Total-Count");
+}
+
+/// 旧服务端忽略不认识的查询参数：回的是全部 active 行、DTO 没有置顶位
+/// → 过滤后为空，总数按 0 算（免得尾部告知行凭空报「未加载」）。
+#[tokio::test]
+async fn rest_pinned_fetch_on_legacy_server_is_empty() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([dto_json("01B")]))
+                .insert_header("X-Total-Count", "3"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    let (mems, total) = b.pinned_fetch(None, 50).await.unwrap();
+    assert!(mems.is_empty());
+    assert_eq!(total, 0);
+}
+
+#[tokio::test]
+async fn rest_patch_pinned_sends_only_the_flag() {
+    let server = MockServer::start().await;
+    let mut pinned = dto_json("01A");
+    pinned["pinned"] = serde_json::json!(true);
+    Mock::given(method("PATCH"))
+        .and(path("/api/memories/01A"))
+        .and(body_json(serde_json::json!({ "pinned": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pinned))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 旧服务端：忽略未知键，原样回一个没有置顶位的 DTO
+    Mock::given(method("PATCH"))
+        .and(path("/api/memories/01B"))
+        .and(body_json(serde_json::json!({ "pinned": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01B")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    assert!(b.patch_pinned("01A", true).await.unwrap().pinned);
+    assert!(
+        !b.patch_pinned("01B", true).await.unwrap().pinned,
+        "调用方据此报不支持"
+    );
+}
+```
+
+`crates/lingtai-cli/src/cli/args.rs` 的 tests 模块里 `session_flush_flags_and_config_scope` 用例之后加：
+
+```rust
+    /// `memory pin / unpin / pinned` 的参数形状：id 是位置参数；pinned 的
+    /// 三个数值旗标有缺省（50 条 / 6000 字符），`--usage` 是开关。
+    #[test]
+    fn memory_pin_unpin_pinned_args() {
+        use MemoryCommand::{Pin, Pinned, Unpin};
+        let parse = |a: &[&str]| Cli::try_parse_from(a).unwrap();
+        match parse(&["lingtai", "memory", "pin", "01A", "--config", "/x/lt.toml"]) {
+            Cli {
+                command: Command::Memory { command: Pin(args) },
+            } => {
+                assert_eq!(args.id, "01A");
+                assert_eq!(args.config, Some(std::path::PathBuf::from("/x/lt.toml")));
+            }
+            other => panic!("应解析为 Memory(Pin)，实际 {other:?}"),
+        }
+        assert!(matches!(
+            parse(&["lingtai", "memory", "unpin", "01B"]),
+            Cli {
+                command: Command::Memory { command: Unpin(_) }
+            }
+        ));
+        let pinned = |a: &[&str]| {
+            let cli = Cli::try_parse_from(["lingtai", "memory", "pinned"].iter().chain(a)).unwrap();
+            match cli {
+                Cli {
+                    command:
+                        Command::Memory {
+                            command: Pinned(args),
+                        },
+                } => args,
+                other => panic!("应解析为 Memory(Pinned)，实际 {other:?}"),
+            }
+        };
+        let args = pinned(&[]);
+        assert_eq!((args.limit, args.max_chars, args.usage), (50, 6000, false));
+        let args = pinned(&[
+            "--scope",
+            "u1",
+            "--limit",
+            "5",
+            "--max-chars",
+            "0",
+            "--usage",
+        ]);
+        assert_eq!(args.scope.as_deref(), Some("u1"));
+        assert_eq!((args.limit, args.max_chars, args.usage), (5, 0, true));
+        assert!(
+            Cli::try_parse_from(["lingtai", "memory", "pin"]).is_err(),
+            "缺 id 应报错"
+        );
+    }
+```
+
+- [ ] **Step 2: 跑这两个文件的用例，确认失败**
+
+Run: `cargo test -p lingtai-mcp --test rest pinned && cargo test -p lingtai-cli --lib memory_pin_unpin_pinned_args`
+Expected: 编译失败——`RestBackend` 没有 `pinned_fetch` / `patch_pinned`（E0599），`MemoryCommand` 没有 `Pin` / `Unpin` / `Pinned`（E0412 / E0599）。
+
+- [ ] **Step 3: REST 形态的两个固有方法**
+
+`crates/lingtai-mcp/src/rest.rs` 的 `profile_fetch` 之后加：
+
+```rust
+    /// 置顶列表（会话启动 hook 的置顶段取数）：GET `/api/memories?pinned=true&
+    /// status=active&order=created_at_asc`。返回前按 DTO 的 `pinned` 再过滤
+    /// 一遍——旧服务端会忽略不认识的查询参数。第二项 = 服务端的置顶总数。
+    pub async fn pinned_fetch(
+        &self,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<crate::MemoryDto>, u64)> {
+        let mut url = self
+            .base
+            .join("/api/memories")
+            .context("join /api/memories")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("pinned", "true");
+            q.append_pair("status", "active");
+            if let Some(s) = scope {
+                q.append_pair("scope", s);
+            }
+            q.append_pair("order", "created_at_asc");
+            q.append_pair("limit", &limit.max(1).to_string());
+        }
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/memories (pinned)")?;
+        if !resp.status().is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET /api/memories (pinned) failed: {status}: {body}");
+        }
+        let header_total = resp
+            .headers()
+            .get("X-Total-Count")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let mems: Vec<crate::MemoryDto> = resp
+            .json()
+            .await
+            .context("decode /api/memories (pinned) body")?;
+        let mems: Vec<crate::MemoryDto> = mems.into_iter().filter(|m| m.pinned).collect();
+        // 旧服务端回的是全部 active 行、DTO 没有置顶位：过滤后为空，总数
+        // 也按 0 算，免得尾部告知行凭空报「未加载」
+        let total = if mems.is_empty() {
+            0
+        } else {
+            header_total.unwrap_or(0).max(mems.len() as u64)
+        };
+        Ok((mems, total))
+    }
+
+    /// 置顶 / 取消置顶：PATCH `/api/memories/{id}` 只带 `pinned` 一个键，
+    /// 返回更新后的 DTO（调用方自行核对 `pinned` 是否置上）。
+    pub async fn patch_pinned(&self, id: &str, pinned: bool) -> Result<crate::MemoryDto> {
+        let url = self
+            .base
+            .join(&format!("/api/memories/{}", encode_path_segment(id)))
+            .context("join /api/memories/{id}")?;
+        let resp = self
+            .http()
+            .patch(url)
+            .json(&serde_json::json!({ "pinned": pinned }))
+            .send()
+            .await
+            .context("PATCH /api/memories/{id} (pinned)")?;
+        if !resp.status().is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("PATCH /api/memories/{id} (pinned) failed: {status}: {body}");
+        }
+        resp.json()
+            .await
+            .context("decode PATCH /api/memories/{id} (pinned) body")
+    }
+```
+
+- [ ] **Step 4: 参数定义与分发**
+
+`crates/lingtai-cli/src/cli/args.rs`：
+
+1. `MemoryCommand` 上方文档的 `/// 记忆域子命令（add/search/get/view/import/export）。` 改为 `/// 记忆域子命令（add/search/get/view/pin/unpin/pinned/import/export）。`。
+2. `    Profile(ProfileArgs),` 之后加：
+
+```rust
+    /// 置顶一条记忆（人定的常驻层：会话启动时全文注入）；打印置顶后的 id
+    Pin(PinArgs),
+    /// 取消一条记忆的置顶；打印取消后的 id
+    Unpin(PinArgs),
+    /// 置顶记忆列表（全文，带常驻预算——session-start hook 注入面）
+    Pinned(PinnedArgs),
+```
+
+3. `ProfileArgs` 结构体之后加：
+
+```rust
+/// memory pin / unpin 子命令 payload。
+#[derive(Debug, Clone, Args)]
+pub struct PinArgs {
+    /// 记忆 ULID
+    pub id: String,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory pinned 子命令 payload。
+#[derive(Debug, Clone, Args)]
+pub struct PinnedArgs {
+    /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 至多条数（缺省 50）
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+    /// 常驻预算（字符；缺省 6000，0 = 不设预算）
+    #[arg(long, default_value_t = 6000)]
+    pub max_chars: usize,
+    /// 末行多一条占用读数（给人看的；hook 不带）
+    #[arg(long)]
+    pub usage: bool,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+```
+
+`crates/lingtai-cli/src/main.rs` 的 `MemoryCommand::Profile` 分发臂之后加：
+
+```rust
+        Command::Memory {
+            command: MemoryCommand::Pin(args),
+        } => cli::commands::memories::pin::execute(args, true)?,
+        Command::Memory {
+            command: MemoryCommand::Unpin(args),
+        } => cli::commands::memories::pin::execute(args, false)?,
+        Command::Memory {
+            command: MemoryCommand::Pinned(args),
+        } => cli::commands::memories::pinned::execute(args)?,
+```
+
+`crates/lingtai-cli/src/cli/commands/memories/mod.rs` 的 `pub mod import_mem;` 之后加 `pub mod pin;` 与 `pub mod pinned;`（各占一行，字母序在 `profile` 之前）；同文件第 1 行的 `//! memory 命令组：add / search / get / view 经 ` 改为 `//! memory 命令组：add / search / get / view / pin / unpin / pinned 经 `。
+
+- [ ] **Step 5: 新建 `pinned.rs`**
+
+`crates/lingtai-cli/src/cli/commands/memories/pinned.rs`（条目渲染文本是给模型看的，照 `profile.rs` 的先例写代码里的中文字面量；尾部告知行与 `--usage` 那一行是给用户看的文案，照 `due.rs` 的先例走 `cli.yml` 双语键）：
+
+```rust
+//! memory pinned 子命令：置顶记忆列表——session-start hook 的置顶注入面。
+//! 全文进上下文（单条与总量都有预算）。确定性预取：置顶是人定下的常驻
+//! 内容，每会话都该在。
+
+use anyhow::Result;
+
+use crate::cli::args::PinnedArgs;
+use crate::cli::i18n::ctf;
+
+use super::backend;
+
+/// 单条正文上限（字符）——超出截断并给 memory_get 指针。
+const ITEM_BODY_MAX_CHARS: usize = 800;
+
+/// 渲染一条：`- id｜title（type，date）`，下一行起是缩进两格的正文。
+fn render_item(m: &lingtai_mcp::MemoryDto) -> String {
+    let date = m.modified_at.split('T').next().unwrap_or("");
+    let title = m.title.as_deref().unwrap_or("无标题");
+    let mut out = format!("- {}｜{title}（{}，{date}）\n", m.id, m.type_);
+    let full = m.body.chars().count();
+    let body = lingtai_types::text::truncate_chars(&m.body, ITEM_BODY_MAX_CHARS);
+    for line in body.split('\n') {
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    if full > ITEM_BODY_MAX_CHARS {
+        out.push_str(&format!(
+            "  …（正文已截断：原文 {full} 字符；全文用 memory_get({})）\n",
+            m.id
+        ));
+    }
+    out
+}
+
+/// 整段渲染（纯函数，测试锁）：按列表顺序贪心装填，条目间空一行，累计
+/// 字符数不超过 `max_total_chars`（0 = 不设预算），第一条恒加载。返回
+/// 文本与已加载条数。
+fn render_pinned(mems: &[lingtai_mcp::MemoryDto], max_total_chars: usize) -> (String, usize) {
+    let mut out = String::new();
+    let (mut used, mut loaded) = (0usize, 0usize);
+    for m in mems {
+        let item = render_item(m);
+        let sep = if loaded == 0 { 0 } else { 2 };
+        let item_chars = item.chars().count();
+        if max_total_chars != 0 && loaded > 0 && used + sep + item_chars > max_total_chars {
+            break;
+        }
+        if loaded > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&item);
+        used += sep + item_chars;
+        loaded += 1;
+    }
+    (out, loaded)
+}
+
+/// 尾部告知行（有未加载的置顶条目才出）：没装下的条数、预算与单次上限；
+/// 文案键按有无预算选。
+fn more_unloaded_line(skipped: u64, max_chars: usize, limit: usize) -> Option<String> {
+    (skipped > 0).then(|| {
+        let key = if max_chars == 0 {
+            "memory.pinned.more_unloaded_unbounded"
+        } else {
+            "memory.pinned.more_unloaded"
+        };
+        ctf(
+            key,
+            &[
+                ("n", &skipped.to_string()),
+                ("budget", &max_chars.to_string()),
+                ("limit", &limit.to_string()),
+            ],
+        )
+    })
+}
+
+pub fn execute(args: PinnedArgs) -> Result<()> {
+    let PinnedArgs {
+        scope,
+        limit,
+        max_chars,
+        usage,
+        config,
+    } = args;
+    let rt = tokio::runtime::Runtime::new()?;
+    let be = backend(config.as_deref())?;
+    let (mems, total) = rt.block_on(be.pinned_fetch(scope.as_deref(), limit))?;
+    let (text, loaded) = render_pinned(&mems, max_chars);
+    print!("{text}");
+    let skipped = total.saturating_sub(loaded as u64);
+    if let Some(line) = more_unloaded_line(skipped, max_chars, limit) {
+        println!("{line}");
+    }
+    if usage {
+        let budget = if max_chars == 0 {
+            "∞".to_string()
+        } else {
+            max_chars.to_string()
+        };
+        println!(
+            "{}",
+            ctf(
+                "memory.pinned.usage",
+                &[
+                    ("used", &text.chars().count().to_string()),
+                    ("budget", &budget),
+                    ("total", &total.to_string()),
+                    ("loaded", &loaded.to_string()),
+                ],
+            )
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dto(id: &str, title: Option<&str>, type_: &str, body: &str) -> lingtai_mcp::MemoryDto {
+        lingtai_mcp::MemoryDto {
+            id: id.to_string(),
+            type_: type_.to_string(),
+            scope: "personal:hjx".to_string(),
+            title: title.map(String::from),
+            body: body.to_string(),
+            confidence: 0.8,
+            status: "active".to_string(),
+            tags: vec![],
+            sources: vec![],
+            modified_at: "2026-12-16T01:02:03.000000000Z".to_string(),
+            occurred_at: "2026-12-16T01:02:03.000000000Z".to_string(),
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            proposal_kind: None,
+            proposal_target: None,
+            extracted_ids: None,
+            pinned: true,
+        }
+    }
+
+    /// 渲染形状：标题行带 id、类型、日期；多行正文逐行缩进两格；无标题
+    /// 用占位。
+    #[test]
+    fn renders_header_and_indented_body() {
+        let out = render_pinned(
+            &[
+                dto(
+                    "01a",
+                    Some("发布前规约"),
+                    "semantic",
+                    "先跑全量门。\n再跑验收。",
+                ),
+                dto("01b", None, "procedural", "单行"),
+            ],
+            6000,
+        );
+        assert_eq!(
+            out.0,
+            "- 01a｜发布前规约（semantic，2026-12-16）\n  先跑全量门。\n  再跑验收。\n\n\
+             - 01b｜无标题（procedural，2026-12-16）\n  单行\n"
+        );
+        assert_eq!(out.1, 2);
+    }
+
+    /// 单条超 800 字符截断并给指针行；恰好 800 不加。
+    #[test]
+    fn truncates_item_body_with_pointer() {
+        let long = "长".repeat(900);
+        let (out, loaded) = render_pinned(&[dto("01c", Some("t"), "semantic", &long)], 6000);
+        assert_eq!(loaded, 1);
+        assert!(
+            out.contains("…（正文已截断：原文 900 字符；全文用 memory_get(01c)）"),
+            "{out}"
+        );
+        assert!(!out.contains(&"长".repeat(801)), "超出部分不进上下文");
+        let exact = "字".repeat(super::ITEM_BODY_MAX_CHARS);
+        let (out, _) = render_pinned(&[dto("01d", Some("t"), "semantic", &exact)], 6000);
+        assert!(!out.contains("截断"), "恰好边界不加指针行");
+    }
+
+    /// 预算：第一条恒加载；装不下的尾部不加载；0 = 不设预算。
+    #[test]
+    fn budget_is_greedy_and_the_first_item_always_loads() {
+        let items = [
+            dto("01a", Some("甲"), "semantic", &"一".repeat(100)),
+            dto("01b", Some("乙"), "semantic", &"二".repeat(100)),
+            dto("01c", Some("丙"), "semantic", &"三".repeat(100)),
+        ];
+        let full = render_pinned(&items, 0);
+        assert_eq!(full.1, 3, "0 = 不设预算");
+        let (out, loaded) = render_pinned(&items, full.0.chars().count() - 1);
+        assert_eq!(loaded, 2, "差一个字符装不下第三条：\n{out}");
+        assert!(out.contains("01a｜甲") && out.contains("01b｜乙") && !out.contains("01c｜丙"));
+        let (out, loaded) = render_pinned(&items, 1);
+        assert_eq!(loaded, 1, "第一条恒加载");
+        assert!(out.starts_with("- 01a｜甲"));
+    }
+
+    /// 没有置顶行 → 空文本（hook 的零噪音契约靠它）。
+    #[test]
+    fn empty_input_renders_nothing() {
+        assert_eq!(render_pinned(&[], 6000), (String::new(), 0));
+    }
+
+    /// 尾部告知行：没有未加载的就不出；出了必带条数、预算与单次上限，
+    /// 文案键按有无预算选，占位符全部替换。
+    #[test]
+    fn trailer_only_when_something_is_left_unloaded() {
+        assert_eq!(more_unloaded_line(0, 6000, 50), None);
+        let bounded = more_unloaded_line(3, 6000, 50).unwrap();
+        assert!(
+            bounded.contains("另有 3 条置顶未加载")
+                && bounded.contains("常驻预算 6000 字符")
+                && bounded.contains("单次最多 50 条"),
+            "{bounded}"
+        );
+        let unbounded = more_unloaded_line(2, 0, 5).unwrap();
+        assert!(
+            unbounded.contains("另有 2 条置顶未加载")
+                && unbounded.contains("不设常驻预算")
+                && unbounded.contains("单次最多 5 条")
+                && !unbounded.contains("%{"),
+            "{unbounded}"
+        );
+    }
+}
+```
+
+- [ ] **Step 6: 新建 `pin.rs`**
+
+`crates/lingtai-cli/src/cli/commands/memories/pin.rs`：
+
+```rust
+//! memory pin / unpin 子命令：置顶位是人定的常驻层开关——经 REST PATCH
+//! 只带 `pinned` 一个键；拿回 DTO 后核对是否真的置上（旧服务端会忽略
+//! 不认识的键，不能谎报成功）。
+
+use anyhow::Result;
+
+use crate::cli::args::PinArgs;
+use crate::cli::i18n::ctf;
+
+use super::backend;
+
+pub fn execute(args: PinArgs, pinned: bool) -> Result<()> {
+    let PinArgs { id, config } = args;
+    let rt = tokio::runtime::Runtime::new()?;
+    let dto = rt.block_on(backend(config.as_deref())?.patch_pinned(&id, pinned))?;
+    if dto.pinned != pinned {
+        return Err(anyhow::anyhow!(ctf(
+            "memory.pin.unsupported",
+            &[("id", dto.id.as_str())],
+        )));
+    }
+    let title = dto.title.as_deref().unwrap_or("（无标题）");
+    let key = if pinned {
+        "memory.pin.done"
+    } else {
+        "memory.unpin.done"
+    };
+    println!("{}", ctf(key, &[("id", dto.id.as_str()), ("title", title)]));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// PATCH 只带 `pinned` 一个键 → 以给定 DTO 应答（挂到 `/api/memories/01A`）。
+    fn mount_patch(rt: &tokio::runtime::Runtime, server: &MockServer, respond: serde_json::Value) {
+        rt.block_on(async {
+            Mock::given(method("PATCH"))
+                .and(path("/api/memories/01A"))
+                .and(body_json(serde_json::json!({ "pinned": true })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(respond))
+                .expect(1)
+                .mount(server)
+                .await;
+        });
+    }
+
+    fn dto_json(pinned: bool) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "id": "01A", "type": "semantic", "scope": "personal:hjx", "title": "常驻规约",
+            "body": "合并前跑全量门", "confidence": 0.8, "status": "active", "tags": [],
+            "sources": [], "modified_at": "2026-12-16T01:02:03.000000000Z",
+            "occurred_at": "2026-12-16T01:02:03.000000000Z",
+        });
+        if pinned {
+            v["pinned"] = serde_json::json!(true);
+        }
+        v
+    }
+
+    /// 服务端把置顶位存上了 → 成功返回。
+    #[test]
+    fn pin_succeeds_when_the_server_stores_the_flag() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(MockServer::start());
+        mount_patch(&rt, &server, dto_json(true));
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = crate::config::settings::Settings::skeleton();
+        settings
+            .set("client", "server_url", server.uri().as_str())
+            .unwrap();
+        let cfg = dir.path().join("config.toml");
+        settings.save_to(&cfg).unwrap();
+
+        execute(
+            PinArgs {
+                id: "01A".into(),
+                config: Some(cfg),
+            },
+            true,
+        )
+        .unwrap();
+        rt.block_on(server.verify());
+    }
+
+    /// 旧服务端忽略不认识的键：拿回的 DTO 没置上 → 报不支持、不谎报成功。
+    #[test]
+    fn pin_fails_when_the_server_ignores_the_flag() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(MockServer::start());
+        mount_patch(&rt, &server, dto_json(false));
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = crate::config::settings::Settings::skeleton();
+        settings
+            .set("client", "server_url", server.uri().as_str())
+            .unwrap();
+        let cfg = dir.path().join("config.toml");
+        settings.save_to(&cfg).unwrap();
+
+        let err = execute(
+            PinArgs {
+                id: "01A".into(),
+                config: Some(cfg),
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("01A"), "报错里带 id：{err}");
+        rt.block_on(server.verify());
+    }
+}
+```
+
+- [ ] **Step 7: 文案键与键数守卫**
+
+`crates/lingtai-cli/locales/cli.yml` 文件末尾追加（先空一行，再是分节注释与六个键）：
+
+```yaml
+# ---- memory pin / unpin / pinned（置顶记忆档）----
+memory.pin.done:
+  zh: '已置顶：%{id}（%{title}）'
+  en: 'Pinned: %{id} (%{title})'
+memory.unpin.done:
+  zh: '已取消置顶：%{id}（%{title}）'
+  en: 'Unpinned: %{id} (%{title})'
+memory.pin.unsupported:
+  zh: '服务端没有保存置顶位（版本不支持？）：%{id}'
+  en: 'The server did not store the pinned flag (unsupported version?): %{id}'
+memory.pinned.more_unloaded:
+  zh: '另有 %{n} 条置顶未加载（常驻预算 %{budget} 字符、单次最多 %{limit} 条；调大 --max-chars / --limit 可看全部）。'
+  en: '%{n} more pinned memories not loaded (resident budget %{budget} characters, at most %{limit} per call; raise --max-chars / --limit to see all).'
+memory.pinned.more_unloaded_unbounded:
+  zh: '另有 %{n} 条置顶未加载（不设常驻预算、单次最多 %{limit} 条；调大 --limit 可看全部）。'
+  en: '%{n} more pinned memories not loaded (no resident budget, at most %{limit} per call; raise --limit to see all).'
+memory.pinned.usage:
+  zh: '常驻预算：已用 %{used} / %{budget} 字符；置顶共 %{total} 条，加载 %{loaded} 条。'
+  en: 'Resident budget: %{used} / %{budget} characters used; %{total} pinned in total, %{loaded} loaded.'
+```
+
+`crates/lingtai-cli/src/cli/i18n.rs` 的 `        assert_eq!(count, 77, "cli.yml 键数应为 77，实际 {count}");` 改为 `        assert_eq!(count, 83, "cli.yml 键数应为 83，实际 {count}");`。
+
+- [ ] **Step 8: 跑用例**
+
+Run: `cargo test -p lingtai-mcp --test rest && cargo test -p lingtai-cli --lib`
+Expected: Step 1 的四个用例、`pinned.rs` 的四个渲染用例与一个尾部告知行用例、`pin.rs` 的两个用例、`cli_yml_keys_both_langs`（83）全绿。
+
+- [ ] **Step 9: lint、格式与提交**
+
+Run: `cargo clippy -p lingtai-mcp -p lingtai-cli --all-targets -- -D warnings && cargo fmt --all -- --check`
+Expected: 无输出。
+
+```bash
+git -C /private/tmp/lt-bench-l-wt status --short
+git -C /private/tmp/lt-bench-l-wt add crates/lingtai-mcp crates/lingtai-cli
+git -C /private/tmp/lt-bench-l-wt commit -m "feat(cli): memory pin / unpin / pinned 三个动词——置顶只认人的显式动作；列表全文带常驻预算，新 hook 撞旧服务端时按 DTO 二次过滤、PATCH 结果核对不谎报"
+git -C /private/tmp/lt-bench-l-wt log --oneline -1
+git -C /private/tmp/lt-bench-l-wt status --short
+```
+
+Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
