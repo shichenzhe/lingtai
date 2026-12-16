@@ -160,6 +160,7 @@ mod tests {
             pitfalls: "别动旧表。".into(),
             docs: vec!["a.md".into()],
             sessions: 1,
+            team_pool: false,
         }
     }
 

@@ -22,7 +22,8 @@
 //!   ——避免 hostname 漂移破坏路由可复现性），docs 名单经详情端点逐单
 //!   补拉；空集或拉取失败（warn 省段不阻塞）→ 不追加任何字节（零漂移）。
 //!   无鉴权信任态服务端列表全量（direction 不参与）→客户端按 trust 身份
-//!   （身份链 default）收窄 to_user。
+//!   （身份链 default）收窄 to_user；团队池单（to_user=null）两谓词通配
+//!   命中（目标是团队不是某个人/某台工作站），状态行加「（团队池）」标注。
 //! - claude-md：与 agents-md 同构（仅缺省输出文件名不同）；落盘走
 //!   marker 段合并（见 [`write_claude_md`]）——CLAUDE.md 生态位是人机
 //!   共写文件，段外用户手写内容原样保留。
@@ -340,12 +341,15 @@ pub(crate) struct HandoffDigest {
     pub(crate) docs: Vec<String>,
     /// 可下钻会话数（session_refs 数组长度；非数组形态计 0——脏行防御）
     pub(crate) sessions: usize,
+    /// 团队池单（列表行 to_user 为 null——收件人对团队开放）：状态行
+    /// 「（团队池）」标注的判定位；认领后 serve 物化 to_user 即转 false。
+    pub(crate) team_pool: bool,
 }
 
 /// `GET /api/handoffs` 列表瘦身 DTO 的消费面：只取渲染/路由所需键。
 /// docs/memory_snapshots 在列表形态以 docs_count 计数键替代且数组整体
 /// 缺席——docs 名单走详情端点补拉；未知/additive 键 serde 缺省容忍。
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Debug)]
 pub(crate) struct HandoffListRow {
     id: String,
     #[serde(default)]
@@ -353,7 +357,8 @@ pub(crate) struct HandoffListRow {
     from_user: String,
     from_machine: Option<String>,
     from_agent: Option<String>,
-    /// 受赠人（REST DTO 可空序列化；团队池单 = null，收窄谓词按 as_deref 等值）。
+    /// 受赠人（REST DTO 可空序列化；团队池单 = null——trust_me 收窄对
+    /// null 通配、Digest 投影 team_pool 判定位）。
     to_user: Option<String>,
     to_machine: Option<String>,
     to_agent: Option<String>,
@@ -492,11 +497,16 @@ fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
         pitfalls: note_field(&row.note, "pitfalls"),
         docs,
         sessions: row.session_refs.as_array().map_or(0, Vec::len),
+        team_pool: row.to_user.is_none(),
     }
 }
 
 /// 路由过滤（[`handoff_route_matches`]）+ 信任态收窄（to_user == trust_me
-/// ——serve 未鉴权分支列表全量，收窄在客户端）。
+/// ——serve 未鉴权分支列表全量，收窄在客户端）。池单（to_user 为 null，
+/// 收件人对团队开放）两谓词恒命中：trust_me 侧 null 通配（池单不是发给
+/// 某个人，团队人人可认领）；route 侧无需池单前置支——池单无
+/// to_machine/to_agent，而 [`handoff_route_matches`] 的 dim 对单侧 null
+/// 恒真（天然通配）。
 pub(crate) fn filter_handoff_rows(
     rows: Vec<HandoffListRow>,
     machine: Option<&str>,
@@ -510,7 +520,7 @@ pub(crate) fn filter_handoff_rows(
                 row.to_agent.as_deref(),
                 machine,
                 agent,
-            ) && trust_me.is_none_or(|me| row.to_user.as_deref() == Some(me))
+            ) && trust_me.is_none_or(|me| row.to_user.as_deref().is_none_or(|to| to == me))
         })
         .collect()
 }
@@ -615,7 +625,10 @@ pub(crate) fn render_handoff_entries(handoffs: &[HandoffDigest]) -> String {
     for d in handoffs {
         s.push_str(&format!("\n### {}\n", inline_norm(&d.from)));
         s.push_str(&format!("\n- 单据: {}\n", d.id));
-        s.push_str(&format!("- 状态: {}\n", handoff_status_label(&d.status)));
+        s.push_str(&format!(
+            "- 状态: {}\n",
+            handoff_status_label(&d.status, d.team_pool)
+        ));
         for (label, value) in [
             ("state", d.state.as_str()),
             ("decisions", d.decisions.as_str()),
@@ -639,13 +652,16 @@ pub(crate) fn render_handoff_entries(handoffs: &[HandoffDigest]) -> String {
     s
 }
 
-/// 单据状态的注入文案：活跃双态给中文标注，其余值空白归一后原样呈现
-/// （脏行防御——不得携带换行伪造行结构）。
-fn handoff_status_label(status: &str) -> String {
-    match status {
-        "pending" => "待接手（pending）".to_string(),
-        "accepted" => "已接手（accepted）".to_string(),
-        other => inline_norm(other),
+/// 单据状态的注入文案：活跃双态给中文标注（池单换团队池文案——
+/// `gen.handoff_status_*_pool` 键），其余值空白归一后原样呈现（脏行
+/// 防御——不得携带换行伪造行结构）。
+fn handoff_status_label(status: &str, team_pool: bool) -> String {
+    match (status, team_pool) {
+        ("pending", false) => "待接手（pending）".to_string(),
+        ("accepted", false) => "已接手（accepted）".to_string(),
+        ("pending", true) => ct("gen.handoff_status_pending_pool"),
+        ("accepted", true) => ct("gen.handoff_status_accepted_pool"),
+        (other, _) => inline_norm(other),
     }
 }
 
@@ -1625,6 +1641,7 @@ mod tests {
             pitfalls: "别动旧表。".into(),
             docs: docs.into_iter().map(str::to_string).collect(),
             sessions,
+            team_pool: false,
         }
     }
 
@@ -1720,6 +1737,7 @@ mod tests {
             pitfalls: "别动旧表。".into(),
             docs: vec!["doc\nname".into()],
             sessions: 0,
+            team_pool: false,
         };
         let md = render_agents_md(&[], &[], None, None, std::slice::from_ref(&evil));
         // 标题行内换行归一：不产生伪造节标题行
@@ -1858,6 +1876,106 @@ mod tests {
             0,
             "不得伪造节结构：{out}"
         );
+    }
+
+    /// 池单通配（团队池批次 spec §3.5 CLI 条）：to_user=null 的池单
+    /// （收件人对团队开放、无 to_machine/to_agent——目标是团队不是某台
+    /// 工作站）对 trust_me 与 --machine/--agent 两谓词恒命中；定向单给
+    /// 他人照旧滤除（现状不变）。
+    #[test]
+    fn filter_handoff_rows_wildcards_pool_notes() {
+        let row = |id: &str, to_user: Option<&str>, to_machine: Option<&str>| HandoffListRow {
+            id: id.into(),
+            status: "pending".into(),
+            from_user: "alice".into(),
+            from_machine: None,
+            from_agent: None,
+            to_user: to_user.map(str::to_string),
+            to_machine: to_machine.map(str::to_string),
+            to_agent: None,
+            note: serde_json::json!({}),
+            session_refs: serde_json::json!([]),
+        };
+        // ① 池单在 trust_me=Some("bob") 下保留（收件人对 my 所属团队开放），
+        //    同批的他人定向单滤除
+        let kept = filter_handoff_rows(
+            vec![row("01HXP", None, None), row("01HXC", Some("carol"), None)],
+            None,
+            None,
+            Some("bob"),
+        );
+        assert_eq!(
+            kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["01HXP"],
+            "池单通配保留、他人定向单滤除：{kept:?}"
+        );
+        // ② --machine=m1 时池单（to_machine=null）保留——目标非某台工作站；
+        //    反差：定向到他人工作站的单仍被路由滤除（现状不变）
+        let kept = filter_handoff_rows(
+            vec![row("01HXP", None, None)],
+            Some("m1"),
+            None,
+            Some("bob"),
+        );
+        assert_eq!(kept.len(), 1, "池单对 --machine 通配命中：{kept:?}");
+        let kept = filter_handoff_rows(
+            vec![row("01HXM", Some("bob"), Some("m2"))],
+            Some("m1"),
+            None,
+            Some("bob"),
+        );
+        assert!(kept.is_empty(), "定向他机的单仍滤除：{kept:?}");
+        // ③ trust_me=None（鉴权态，服务端已按 me/团队收窄）不二次收窄
+        let kept = filter_handoff_rows(
+            vec![row("01HXP", None, None), row("01HXB", Some("bob"), None)],
+            None,
+            None,
+            None,
+        );
+        assert_eq!(kept.len(), 2, "trust_me 缺省不收窄：{kept:?}");
+    }
+
+    /// 池单状态行标注（团队池批次 spec §3.5 CLI 条）：to_user=null 的列表
+    /// 行投影 team_pool=true，状态行换团队池文案（pending/accepted 双态
+    /// 键）；定向单（to_user 有值）文案逐字节不变（零漂移）。
+    #[test]
+    fn handoff_entries_mark_team_pool_on_status_line() {
+        let row = |to_user: Option<&str>| HandoffListRow {
+            id: "01HXP000000000000000000000".into(),
+            status: "pending".into(),
+            from_user: "alice".into(),
+            from_machine: None,
+            from_agent: None,
+            to_user: to_user.map(str::to_string),
+            to_machine: None,
+            to_agent: None,
+            note: serde_json::json!({}),
+            session_refs: serde_json::json!([]),
+        };
+        let pool = handoff_digest(&row(None), vec![]);
+        assert!(pool.team_pool, "to_user=null 投影为池单");
+        let out = render_handoff_entries(std::slice::from_ref(&pool));
+        assert!(
+            out.contains("- 状态: 待接手（pending，团队池）\n"),
+            "pending 池单状态行带团队池标注：{out}"
+        );
+        // accepted 臂（脏行防御：常态认领即物化 to_user，此态经 claim 不可达）
+        let mut claimed = handoff_digest(&row(None), vec![]);
+        claimed.status = "accepted".into();
+        let out = render_handoff_entries(std::slice::from_ref(&claimed));
+        assert!(
+            out.contains("- 状态: 已接手（accepted，团队池）\n"),
+            "accepted 池单文案臂在位：{out}"
+        );
+        // 定向单零漂移：不带池标注
+        let directed = handoff_digest(&row(Some("bob")), vec![]);
+        assert!(!directed.team_pool, "to_user 有值非池单");
+        let out = render_handoff_entries(std::slice::from_ref(&directed));
+        assert!(
+            out.contains("- 状态: 待接手（pending）\n"),
+            "定向单状态行零漂移：{out}"
+        );
+        assert!(!out.contains("团队池"), "定向单不带池标注：{out}");
     }
 
     /// 限量拉取：`limit` 只截条目数，回报的 total 仍是命中总数（收件箱
