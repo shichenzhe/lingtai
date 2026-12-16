@@ -1135,7 +1135,7 @@ where
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-server --lib sched::tests`
-Expected: PASS（5 passed）。连跑三遍确认不闪红：`for i in 1 2 3; do cargo test -p lingtai-server --lib sched::tests || break; done`
+Expected: PASS（6 passed）。连跑三遍确认不闪红：`for i in 1 2 3; do cargo test -p lingtai-server --lib sched::tests || break; done`
 
 - [ ] **Step 5: lint 与提交**
 
