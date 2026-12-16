@@ -989,13 +989,7 @@ async fn patch_sets_and_clears_pinned() {
     let m = seed(&lt, "可置顶的行", false).await;
     let uri = format!("/api/memories/{}", m.id);
 
-    let (status, v) = req(
-        &app,
-        "PATCH",
-        &uri,
-        Some(r#"{"pinned":true}"#.to_string()),
-    )
-    .await;
+    let (status, v) = req(&app, "PATCH", &uri, Some(r#"{"pinned":true}"#.to_string())).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["pinned"], true, "响应带置顶后的 DTO");
     let got = lt.get(&m.id).await.unwrap().unwrap();
@@ -1015,13 +1009,7 @@ async fn patch_sets_and_clears_pinned() {
         "不传 pinned 的 PATCH 不动置顶位"
     );
 
-    let (status, v) = req(
-        &app,
-        "PATCH",
-        &uri,
-        Some(r#"{"pinned":false}"#.to_string()),
-    )
-    .await;
+    let (status, v) = req(&app, "PATCH", &uri, Some(r#"{"pinned":false}"#.to_string())).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["pinned"], false, "取消置顶");
 
