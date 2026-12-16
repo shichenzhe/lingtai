@@ -801,7 +801,7 @@ impl MemoryBackend for DirectBackend {
         } else {
             self.lt
                 .store
-                .list_handoffs(user, direction, &HANDOFF_ACTIVE)
+                .list_handoffs(user, &[], direction, &HANDOFF_ACTIVE)
                 .await?
         };
         Ok(rows.iter().map(HandoffBrief::of_record).collect())

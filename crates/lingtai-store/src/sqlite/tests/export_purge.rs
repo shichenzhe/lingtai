@@ -811,7 +811,7 @@ fn purge_user_data_full_scope_transcripts_handoffs_and_idempotent() {
         "幸存交接单的父引用置空（悬空容忍家族），purge 不被 FK 卡死"
     );
     assert!(
-        s.list_handoffs("u1", "all", &[]).unwrap().is_empty(),
+        s.list_handoffs("u1", &[], "all", &[]).unwrap().is_empty(),
         "u1 双向交接全清"
     );
     let created = s.list_events_by_kind("user.created", 10).unwrap();

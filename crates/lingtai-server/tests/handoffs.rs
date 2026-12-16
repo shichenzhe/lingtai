@@ -891,7 +891,7 @@ async fn handoff_action_state_machine_and_permissions() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "无行 accept 应 404");
 
     // ===== 六类审计事件核对（list_events_by_kind 新→旧）=====
-    // payload 只含标识三件套（id/from_user/to_user），快照内容（note/
+    // payload 只含标识四键（id/from_user/to_user/to_team），快照内容（note/
     // docs/memory_snapshots）不进事件；actor = human:<user>（R-M9-5）。
     let created = StoreBackend::list_events_by_kind(&*lt.store, "handoff.created", 200)
         .await

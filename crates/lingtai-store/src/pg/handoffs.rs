@@ -5,7 +5,8 @@ impl PgStore {
     /// PG 建交接单（sqlite 同形）：服务端生成小写 ULID id 与 `created_at`
     /// （纳秒定宽 RFC3339），初态 `pending`。写入校验
     /// [`ensure_handoff_input`]（backend.rs 两后端共用）；`parent_handoff_id`
-    /// 有值时目标行必须在场（悬空 → `Invalid`——先查后插，FK 约束作库级
+    /// 有值时目标行必须在场、`to_team` 有值时目标团队必须注册（花名册行
+    /// ∨ scope_meta 行——悬空 → `Invalid`——先查后插，FK 约束作库级
     /// 兜底；交接单无删除口、parent 行不消失，检查后间隙仅理论存在）。
     pub(crate) async fn create_handoff(&self, h: &NewHandoff) -> anyhow::Result<HandoffRecord> {
         ensure_handoff_input(h)?;
@@ -20,6 +21,24 @@ impl PgStore {
             if present.is_none() {
                 return Err(CoreError::Invalid(format!(
                     "handoff parent {pid} 不存在（parent 悬空拒绝）"
+                ))
+                .into());
+            }
+        }
+        if let Some(team) = h.to_team.as_deref() {
+            // 存在判据 = 花名册行 ∨ scope_meta 行（serve teams_list 的根
+            // 集合同源——空团队是合法注册形态，只查花名册会漏）
+            let present = sqlx::query(
+                "SELECT 1 WHERE EXISTS (SELECT 1 FROM team_members WHERE team = $1)
+                        OR EXISTS (SELECT 1 FROM scope_meta WHERE scope = $1)",
+            )
+            .bind(team)
+            .fetch_optional(&self.pool)
+            .await
+            .context("check handoff to_team presence")?;
+            if present.is_none() {
+                return Err(CoreError::Invalid(format!(
+                    "handoff to_team {team} 不存在（团队悬空拒绝）"
                 ))
                 .into());
             }
@@ -82,23 +101,32 @@ impl PgStore {
     }
 
     /// PG 用户向交接单列表（sqlite 同形）：方向过滤（[`handoff_direction_sql`]
-    /// ）+ 状态过滤（[`handoff_status_pg_sql`]），确定性排序
-    /// `created_at DESC, id ASC`——`COLLATE "C"` 显式字节序（list_project_team
-    /// 先例：PG 缺省排序随库 locale 走，显式 C 序使两后端对同一行集给同一
-    /// 顺序，与 SQLite BINARY 同口径）。
+    /// ，含池单支）+ 状态过滤（[`handoff_status_pg_sql`]——起始偏移随池单
+    /// 支插参动态计算），确定性排序 `created_at DESC, id ASC`——
+    /// `COLLATE "C"` 显式字节序（list_project_team 先例：PG 缺省排序随
+    /// 库 locale 走，显式 C 序使两后端对同一行集给同一顺序，与 SQLite
+    /// BINARY 同口径）。
     pub(crate) async fn list_handoffs(
         &self,
         user: &str,
+        my_teams: &[String],
         direction: &str,
         statuses: &[HandoffStatus],
     ) -> anyhow::Result<Vec<HandoffRecord>> {
-        let dir_sql = handoff_direction_sql(direction)?;
-        let status_sql = handoff_status_pg_sql(statuses, 2);
+        let (dir_sql, pool_args) = handoff_direction_sql(direction, my_teams)?;
+        let status_sql = handoff_status_pg_sql(statuses, 2 + pool_args);
         let sql = format!(
             "SELECT {HANDOFF_COLS} FROM handoffs WHERE {dir_sql}{status_sql} \
              ORDER BY created_at COLLATE \"C\" DESC, id COLLATE \"C\" ASC"
         );
         let mut q = sqlx::query(&sql).bind(user);
+        // 池单支省略时（out 向 / 零团队）不绑 my_teams（PG 扩展协议
+        // 占位稠密要求——多余绑定即报错）
+        if pool_args > 0 {
+            for t in my_teams {
+                q = q.bind(t);
+            }
+        }
         for s in statuses {
             q = q.bind(s.as_str());
         }
@@ -203,6 +231,66 @@ impl PgStore {
         Ok(updated)
     }
 
+    /// PG 池单认领（CAS，sqlite 同形，契约源 = trait 文档）：先读现态
+    /// （缺行 → `CoreError::NotFound`），非 pending → `Invalid`（serve 转
+    /// 409）；再条件 UPDATE `WHERE status = 'pending'` 原子判定并发认领
+    /// 侧写，物化 `to_user = claimer`、封 `accepted_at`；`to_team` 保留。
+    /// `actor` 不落库（审计面由 serve 的事件流决定）。
+    pub(crate) async fn claim_handoff(
+        &self,
+        id: &str,
+        claimer: &str,
+        _actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        let now = ts_str(&Utc::now());
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin tx for claim_handoff")?;
+        let cur_s: String = sqlx::query("SELECT status FROM handoffs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("read handoff status")?
+            .ok_or_else(|| CoreError::NotFound(format!("handoff {id}")))?
+            .try_get(0)
+            .context("decode handoff status")?;
+        if cur_s != "pending" {
+            return Err(CoreError::Invalid(format!(
+                "handoff {id} 非 pending（当前 {cur_s}），认领被拒（仅 pending 可认领）"
+            ))
+            .into());
+        }
+        let n = sqlx::query(
+            "UPDATE handoffs SET status = 'accepted', accepted_at = $2, to_user = $3 \
+             WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(id)
+        .bind(&now)
+        .bind(claimer)
+        .execute(&mut *tx)
+        .await
+        .context("guarded handoff claim")?
+        .rows_affected();
+        if n == 0 {
+            // 存在性已由前置 SELECT 判定——0 行命中只可能是并发认领拦下
+            return Err(
+                CoreError::Invalid(format!("handoff {id} 状态已并发变化，认领未生效")).into(),
+            );
+        }
+        let row = sqlx::query(&format!(
+            "SELECT {HANDOFF_COLS} FROM handoffs WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("read claimed handoff")?;
+        let updated = row_to_handoff(&row)?;
+        tx.commit().await.context("commit claim_handoff")?;
+        Ok(updated)
+    }
+
     /// PG 重定向（sqlite 同形）：`new_to_user` 过 username 形态白名单
     /// （[`valid_username_shape`]，非法 → `Invalid`）；仅 pending/accepted
     /// 可改（终态 → `Invalid`，缺行 → `NotFound`）；改写 to_user 并清空
@@ -282,10 +370,14 @@ impl PgStore {
     }
 
     /// PG 会话放行查询（Task 5 判权原语，sqlite 同形）：单条 EXISTS——
-    /// 活跃单（pending/accepted）to_user/from_user 与入参对位且
-    /// session_refs 某项 `{machine, session_id}` 命中。JSON 列 TEXT 存，
-    /// `::jsonb` 转换仅在查询内（brief 给定的 `jsonb_array_elements` SQL
-    /// ——sqlite json_each 的 PG 等价）。脏行防御（与 sqlite
+    /// 活跃单（pending/accepted）from_user 对位且（to_user 对位 ∨ 池单支
+    /// `to_user IS NULL ∧ to_team IN my_teams ∧ status='pending'`——认领
+    /// 前团队成员的预览上下文）且 session_refs 某项 `{machine,
+    /// session_id}` 命中。池单支 IN 占位 `$5..` 逐个展开（固定参 $1-$4
+    /// 前置，machine/session_id 锚位不动）；`my_teams` 空切片 → 池单支拼
+    /// `1=0` 恒 false 占位（`IN ()` 非法）。JSON 列 TEXT 存，
+    /// `::jsonb` 转换仅在查询内（`jsonb_array_elements` SQL——sqlite
+    /// json_each 的 PG 等价）。脏行防御（与 sqlite
     /// 的 `je.type` 守卫对称）：`jsonb_typeof(je.value)='object'` 谓词
     /// 把非对象元素挡在 `->>` 提取之外；外层 CASE 守卫整列**非数组**
     /// 的脏行（`jsonb_array_elements` 原样会报 cannot extract——CASE 作
@@ -294,29 +386,48 @@ impl PgStore {
     pub(crate) async fn handoff_reachable(
         &self,
         to_user: &str,
+        my_teams: &[String],
         row_owner: &str,
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<bool> {
-        let hit: bool = sqlx::query_scalar(
+        // 空切片 → 恒 false 占位（IN () 两后端均非法；1=0 作独立谓词
+        // 而非 IN 列元素——PG 的 text = boolean 无隐式转换）
+        let team_sql = if my_teams.is_empty() {
+            "1=0".to_string()
+        } else {
+            let placeholders = my_teams
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("${}", 5 + i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("h.to_team IN ({placeholders})")
+        };
+        let sql = format!(
             "SELECT EXISTS(
                SELECT 1 FROM handoffs h
                WHERE h.status IN ('pending', 'accepted')
-                 AND h.to_user = $1 AND h.from_user = $2
+                 AND h.from_user = $2
+                 AND (h.to_user = $1
+                      OR (h.to_user IS NULL AND {team_sql}
+                          AND h.status = 'pending'))
                  AND EXISTS (SELECT 1 FROM jsonb_array_elements(
                                CASE WHEN jsonb_typeof(h.session_refs::jsonb) = 'array'
                                     THEN h.session_refs::jsonb END) je
                              WHERE jsonb_typeof(je.value) = 'object'
                                AND je->>'machine' = $3 AND je->>'session_id' = $4)
-             )",
-        )
-        .bind(to_user)
-        .bind(row_owner)
-        .bind(machine)
-        .bind(session_id)
-        .fetch_one(&self.pool)
-        .await
-        .context("handoff_reachable")?;
+             )"
+        );
+        let mut q = sqlx::query_scalar(&sql)
+            .bind(to_user)
+            .bind(row_owner)
+            .bind(machine)
+            .bind(session_id);
+        for t in my_teams {
+            q = q.bind(t);
+        }
+        let hit: bool = q.fetch_one(&self.pool).await.context("handoff_reachable")?;
         Ok(hit)
     }
 }
@@ -376,18 +487,42 @@ fn handoff_transition_legal(from: HandoffStatus, to: HandoffStatus) -> bool {
     )
 }
 
-/// 方向过滤片段（sqlite 同名 fn 同形）：`in`（收件箱）/ `out`（发件箱）/
-/// `all`（两向并集）；其他值 → `CoreError::Invalid`（serve 面转 400）。
-fn handoff_direction_sql(direction: &str) -> anyhow::Result<&'static str> {
-    match direction {
-        "in" => Ok("to_user = $1"),
-        "out" => Ok("from_user = $1"),
-        "all" => Ok("(to_user = $1 OR from_user = $1)"),
-        other => Err(CoreError::Invalid(format!(
-            "list_handoffs direction {other:?} 非法（in | out | all）"
-        ))
-        .into()),
+/// 方向过滤片段（sqlite 同名 fn 同形，池单支挂在 in/all）：`in`（收件
+/// 箱）/ `out`（发件箱，不含池单支）/ `all`（两向并集 + 池单支）；其他
+/// 值 → `CoreError::Invalid`（serve 面转 400）。参数序 `$1` = user、池单
+/// 支消费 `$2..`（仅 in/all，占位稠密——PG 扩展协议要求）；返回池单支
+/// 占用的参数个数（status 占位起始偏移动态计算）。池单支 = `to_team IN
+/// my_teams ∧ status IN ('pending','accepted')`——**不带** `to_user IS
+/// NULL` 守卫（spec：认领不收窄可见性，认领后 to_user 已物化团队仍可
+/// 见；done/cancelled 收窄）且 status 用字面量（池单只认活跃态，不受
+/// 调用方 statuses 过滤影响）。`my_teams` 为空切片 → 池单支整段省略
+/// （零团队 = 旧态谓词）。
+fn handoff_direction_sql(direction: &str, my_teams: &[String]) -> anyhow::Result<(String, usize)> {
+    let base = match direction {
+        "in" => "to_user = $1",
+        "out" => "from_user = $1",
+        "all" => "(to_user = $1 OR from_user = $1)",
+        other => {
+            return Err(CoreError::Invalid(format!(
+                "list_handoffs direction {other:?} 非法（in | out | all）"
+            ))
+            .into());
+        }
+    };
+    if direction == "out" || my_teams.is_empty() {
+        return Ok((base.to_string(), 0));
     }
+    let placeholders = my_teams
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!("${}", 2 + i))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pool = format!(
+        "(to_team IN ({placeholders}) \
+           AND status IN ('pending', 'accepted'))"
+    );
+    Ok((format!("({base} OR {pool})"), my_teams.len()))
 }
 
 /// 状态过滤片段（sqlite `handoff_status_sql` 同形，占位换 PG `$k`）：

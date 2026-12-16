@@ -1067,7 +1067,10 @@ async fn purge_user_data_full_scope_equivalent_across_backends() {
             "[{name}] 幸存交接单的父引用置空（悬空容忍家族），purge 不被 FK 卡死"
         );
         assert!(
-            b.list_handoffs("u1", "all", &[]).await.unwrap().is_empty(),
+            b.list_handoffs("u1", &[], "all", &[])
+                .await
+                .unwrap()
+                .is_empty(),
             "[{name}] u1 双向交接全清"
         );
         let created = b.list_events_by_kind("user.created", 10).await.unwrap();

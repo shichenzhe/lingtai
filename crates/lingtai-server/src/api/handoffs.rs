@@ -278,7 +278,7 @@ pub(super) async fn handoff_list(
         Some(ctx) => {
             st.lt
                 .store
-                .list_handoffs(&ctx.user, direction, &statuses)
+                .list_handoffs(&ctx.user, &[], direction, &statuses)
                 .await
         }
     };

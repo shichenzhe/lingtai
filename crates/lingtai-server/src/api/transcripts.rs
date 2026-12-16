@@ -351,7 +351,7 @@ pub(crate) async fn handoff_grants_transcript(
     match st
         .lt
         .store
-        .handoff_reachable(me, row_owner, machine, session_id)
+        .handoff_reachable(me, &[], row_owner, machine, session_id)
         .await
     {
         Ok(hit) => hit,
