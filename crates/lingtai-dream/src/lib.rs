@@ -18,6 +18,11 @@
 /// 检查为 encode 内挂不在序）
 pub const PASS_ORDER: &[&str] = &["encode", "upgrade", "merge", "profile", "entity", "promote"];
 
+/// 压缩边界唤醒标记的 dream_state 键：serve 的 capture 在带 `compact` 标记
+/// 的采集落库后写入，dream 调度循环取走即开一轮——采集与提炼可以不在同一
+/// 进程，标记走库；前缀不是 owner 命名空间。用户数据抹除不碰它。
+pub const WAKE_KEY: &str = "wk:dream";
+
 /// dream pass 的落库事件 kind（值 = events 表 wire 契约，落库与消费面一律
 /// 引常量勿手抄字面量；常量序 = 定义序非执行序）。AUDIT / DECAY / FEEDBACK /
 /// LINK / QUALITY 五个 pass 已退役，常量留给存量事件与只读目录。

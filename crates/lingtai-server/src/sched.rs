@@ -62,7 +62,6 @@ where
 
 /// 唤醒轮询参数（[`spawn_tick_loop_with_wake`]）：轮询间隔、取到标记后的
 /// 静置期、相邻两轮的最小开轮间隔。
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakePoll {
     pub poll: Duration,
@@ -71,12 +70,10 @@ pub struct WakePoll {
 }
 
 /// 取走唤醒标记的单轮 future：`Ok(Some(标记值))` = 取到，`Ok(None)` = 没有。
-#[allow(dead_code)]
 pub(crate) type WakeFuture<'a> =
     Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>>;
 
 /// 取标记 future 的装箱点（闭包返回位的类型收口）。
-#[allow(dead_code)]
 pub(crate) fn boxed_wake<'a, F: Future<Output = anyhow::Result<Option<String>>> + Send + 'a>(
     fut: F,
 ) -> WakeFuture<'a> {
@@ -86,7 +83,6 @@ pub(crate) fn boxed_wake<'a, F: Future<Output = anyhow::Result<Option<String>>> 
 /// [`spawn_tick_loop`] 的可唤醒变体：按 `wake.poll` 轮询唤醒标记（`take_wake`
 /// 取走即消费），取到就多开一轮、把标记值交给 tick。定时轮也顺手取走标记、
 /// 最小间隔内不探测——规则全文见 docs/architecture.md 的 dream 调度一节。
-#[allow(dead_code)]
 pub(crate) fn spawn_tick_loop_with_wake<T, P>(
     sched_name: &'static str,
     interval_secs: u64,

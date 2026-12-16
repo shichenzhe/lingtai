@@ -10,7 +10,10 @@ use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::AppState;
 use lingtai_server::ServeConfig;
-use lingtai_server::dream_sched::spawn_dream_scheduler;
+use lingtai_server::dream_sched::{
+    DreamChats, DreamChatsSlot, WAKE, WakePoll, spawn_dream_scheduler,
+    spawn_dream_scheduler_with_wake,
+};
 use lingtai_types::model::NewTranscript;
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -921,13 +924,29 @@ fn buf_string(buf: &SharedBuf) -> String {
     String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
 }
 
+/// 本二进制的日志捕获缓冲：全局 subscriber 只能装一次——断言日志的测试
+/// 都从这取，先到的测试装、后到的直接用。
+fn global_log_buf() -> SharedBuf {
+    static BUF: std::sync::OnceLock<SharedBuf> = std::sync::OnceLock::new();
+    BUF.get_or_init(|| {
+        let buf = SharedBuf(Default::default());
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(sub).expect("本二进制只在这里装全局 subscriber");
+        buf
+    })
+    .clone()
+}
+
 /// M40 ④：encode 轮 info 日志行含 `parse_retried` 字段（M38 单次重试的
 /// 调度层观测——dream.encode 事件 payload M38 已带，本测锁日志行）。
 /// 捕获形态 = serve.rs `capture_llm_log` 先例（SharedBuf MakeWriter），
 /// 但装成**进程级默认 subscriber**（`set_global_default`）：调度器经
 /// `tokio::spawn` 跑在 runtime 任务里，线程局部 `with_default` 对
 /// spawn 任务不可靠（全套件并行下实测丢行）；全局 dispatcher 与线程
-/// 无关，spawn 任务的日志必经捕获面。本二进制内仅此测试装 subscriber，
+/// 无关，spawn 任务的日志必经捕获面。subscriber 经 [`global_log_buf`] 只装一次，
 /// 其余测试不断言日志、不受影响。场景：坏输出（`[`）→ 首次 parse 失败
 /// 触发单次重试、重试仍坏 → parse_retried=1 + skipped_parse_fail=1、
 /// 水位照推（transcripts_scanned=1 > 0 → info 行必出）。行级联合签名
@@ -966,12 +985,7 @@ async fn dream_scheduler_encode_log_carries_parse_retried() {
         enable_thinking: None,
     });
 
-    let buf = SharedBuf(Default::default());
-    let sub = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_ansi(false)
-        .finish();
-    tracing::subscriber::set_global_default(sub).expect("本二进制仅此测试装全局 subscriber");
+    let buf = global_log_buf();
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1058,4 +1072,126 @@ async fn dream_scheduler_round_sets_and_clears_run_context() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     task.abort();
+}
+
+// ---- 压缩边界唤醒：标记落库即开轮，不等定时轮 ----
+
+/// 测试用的短轮询参数（生产值见 WAKE，另有钉死用例）。
+fn quick_wake() -> WakePoll {
+    WakePoll {
+        poll: Duration::from_millis(50),
+        settle: Duration::from_millis(50),
+        min_gap: Duration::from_millis(200),
+    }
+}
+
+/// 假 chat：LLM 说「没有值得记的」——本轮 0 条记忆但会调 chat、水位推进。
+async fn fake_chat(cfg: &mut ServeConfig) -> wiremock::MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "[]"}}]
+        })))
+        .mount(&server)
+        .await;
+    cfg.llm.chat = Some(ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+        enable_thinking: None,
+    });
+    server
+}
+
+/// 定时轮远未到时置标记：唤醒轮在秒级开跑并推进水位；标记被取走；
+/// 开轮一行 info 带标记值。
+#[tokio::test]
+async fn wake_marker_runs_a_round_long_before_the_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 3600;
+    let _server = fake_chat(&mut cfg).await;
+    let buf = global_log_buf();
+    let slot: DreamChatsSlot =
+        std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(&cfg.llm)));
+    let task = spawn_dream_scheduler_with_wake(state.clone(), &cfg, slot, quick_wake());
+    // 等开机的首轮定时轮跑完（库里没有会话，它什么都不做）
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        state
+            .lt
+            .store
+            .get_dream_state("enc:o:default")
+            .await
+            .unwrap()
+            .is_none(),
+        "定时轮之后、唤醒之前没有东西可编码"
+    );
+    let t_id = upsert_transcript(&state.lt).await;
+    state
+        .lt
+        .store
+        .set_dream_state(lingtai_dream::WAKE_KEY, "wake-1")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state
+            .lt
+            .store
+            .get_dream_state("enc:o:default")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "5 秒内唤醒轮应推进水位（定时轮在 3600 秒外）"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        state
+            .lt
+            .store
+            .get_dream_state("enc:o:default")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(t_id.as_str())
+    );
+    assert!(
+        state
+            .lt
+            .store
+            .get_dream_state(lingtai_dream::WAKE_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "标记取走即消费"
+    );
+    let logs = buf_string(&buf);
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("dream 唤醒轮：压缩边界采集触发") && l.contains("wake=wake-1")),
+        "唤醒轮开轮一行 info（带标记值）：{logs}"
+    );
+    task.abort();
+}
+
+/// 生产轮询参数钉死：5 + 8 = 压缩后到开轮的最坏时延 13 秒；唤醒轮至多每分钟一轮。
+#[test]
+fn wake_poll_production_values_are_pinned() {
+    assert_eq!(
+        WAKE,
+        WakePoll {
+            poll: Duration::from_secs(5),
+            settle: Duration::from_secs(8),
+            min_gap: Duration::from_secs(60),
+        }
+    );
 }
