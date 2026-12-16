@@ -215,18 +215,19 @@ const MIGRATE_V12: &[&str] = &["CREATE TABLE IF NOT EXISTS project_team (
 /// 存，`::jsonb` 转换仅出现在查询内（`handoff_reachable`），与 SQLite
 /// json_each 存取同形）、`parent_handoff_id` 自引用（续交链，悬空在
 /// DAO 面拒绝，FK 作库级兜底）、status 与三时间戳（created_at 必落，
-/// accepted_at/closed_at 终态封存）。收件箱/发件箱双索引
-/// (`(to_user, status)` / `(from_user, status)`)：列表方向扫与放行查询
-/// 的活跃单谓词都吃序。纯增量表：缺省世界无交接单，既有路径零查询变化
-/// （零漂移）。`IF NOT EXISTS` 幂等（迁移链步与自愈重放共用，见
-/// [`migrate`]）。
+/// accepted_at/closed_at 终态封存）。收件箱/发件箱/团队池三索引
+/// (`(to_user, status)` / `(from_user, status)` / `(to_team, status)`)：
+/// 列表方向扫与放行查询的活跃单谓词都吃序。池单形态：`to_user` 可空
+/// （定向单恒有值——存量行为零漂移）、`to_team` 尾加池单定向团队列
+/// （写入面在 v30 之后接线）。`IF NOT EXISTS` 幂等（迁移链步与自愈
+/// 重放共用，见 [`migrate`]）。
 const MIGRATE_V13: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS handoffs (
       id TEXT PRIMARY KEY,
       from_user TEXT NOT NULL,
       from_machine TEXT,
       from_agent TEXT,
-      to_user TEXT NOT NULL,
+      to_user TEXT,
       to_machine TEXT,
       to_agent TEXT,
       note TEXT NOT NULL,
@@ -237,10 +238,12 @@ const MIGRATE_V13: &[&str] = &[
       status TEXT NOT NULL,
       created_at TEXT NOT NULL,
       accepted_at TEXT,
-      closed_at TEXT
+      closed_at TEXT,
+      to_team TEXT
     )",
     "CREATE INDEX IF NOT EXISTS idx_handoffs_inbox  ON handoffs(to_user, status)",
     "CREATE INDEX IF NOT EXISTS idx_handoffs_outbox ON handoffs(from_user, status)",
+    "CREATE INDEX IF NOT EXISTS idx_handoffs_team   ON handoffs(to_team, status)",
 ];
 
 /// v14（与 SQLite `MIGRATE_V14` 语义
@@ -553,6 +556,16 @@ const MIGRATE_V28: &[&str] = &["ALTER TABLE scope_meta ADD COLUMN IF NOT EXISTS 
 const MIGRATE_V29: &[&str] =
     &["ALTER TABLE memories ADD COLUMN IF NOT EXISTS occurred_at TIMESTAMPTZ"];
 
+/// v30（与 SQLite `migrate_v29` 语义等价）：handoffs 池单改造——to_user
+/// 去 NOT NULL + 尾加 to_team（sqlite v29 表重建的 PG 镜像：PG 支持
+/// ALTER，无需重建）。基线内 MIGRATE_V13 本体已同步新形态，本步只
+/// 服务旧形态残态收敛（基线列归一段）；全部语句幂等、零回填零行触变。
+const MIGRATE_V30: &[&str] = &[
+    "ALTER TABLE handoffs ALTER COLUMN to_user DROP NOT NULL",
+    "ALTER TABLE handoffs ADD COLUMN IF NOT EXISTS to_team TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_handoffs_team ON handoffs(to_team, status)",
+];
+
 /// 四通道可见性视图（与 SQLite 版 [`crate::sqlite`] 的
 /// `VIEW_SCOPE_VISIBLE` 逐通道语义等价）：`v_scope_visible(owner, scope)`
 /// = 「视角用户 owner 可见 scope 行」对的全集——① personal 本人：scope
@@ -633,7 +646,10 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     baseline.push(USERS_TABLE_FINAL.to_string()); // users 终态（v16 后形态，含 v25 档案列）
     baseline.extend(collect(MIGRATE_V11)); // memory_edges + idx_dst
     baseline.extend(collect(MIGRATE_V12)); // project_team
-    baseline.extend(collect(MIGRATE_V13)); // handoffs + 双索引
+    // handoffs 表全形（池单形态，v30 批起含 to_team）；idx_handoffs_*
+    // 不在此建——旧形态表须先经列归一段（MIGRATE_V30）补列，索引后置
+    // 到索引段（本段建索引会撞「column to_team does not exist」）
+    baseline.push(MIGRATE_V13[0].to_string());
     baseline.extend(collect(MIGRATE_V14)); // entities + entity_relations + idx
     baseline.extend(collect(MIGRATE_V15)); // team_members + idx + scope_meta
     baseline.extend(collect(MIGRATE_V16_DDL)); // user_tokens 全形（含 v17 expires_at）
@@ -661,6 +677,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     baseline.extend(collect(MIGRATE_V27)); // events idx_events_kind_at
     baseline.extend(collect(MIGRATE_V28)); // scope_meta.name
     baseline.extend(collect(MIGRATE_V29)); // memories.occurred_at
+    baseline.extend(collect(MIGRATE_V30)); // handoffs to_user 可空 + to_team 池位列 + idx_team
     // —— 索引段（列归一之后——索引引用的列此时必在：旧形态表先补列
     // 再建索引；v1 内不置任何索引，全部索引集中于此，旧版本链的
     // MIGRATE_V10_INDEXES 换代终态两条 + v1 原两条 memories 部分索引）。
@@ -684,6 +701,9 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
      WHERE trigger_at IS NOT NULL AND fired_at IS NULL"
             .to_string(),
     );
+    // handoffs 三索引（表段的 MIGRATE_V13[0] 只建表——此时 to_team 必已
+    // 由列归一段补齐，含 idx_handoffs_team 池单支谓词索引）
+    baseline.extend(collect(&MIGRATE_V13[1..]));
     // —— 视图段（依赖表全在场后）——批 3：四通道可见性视图（生产谓词
     // 单源，[`VIEW_SCOPE_VISIBLE`]；自愈段同常量，`CREATE OR REPLACE`
     // 幂等重放零漂移）

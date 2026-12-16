@@ -1,7 +1,7 @@
 //! sqlite 方言单测（批 14 T5 展平+按域拆目录：原单文件 mod tests 壳
 //! 去除〔路径 sqlite::tests::*〕，12 域文件纯搬移，行字节恒等——各子
 //! 模块 `use super::*` 取共享助手）。
-use super::migrations::{column_exists, table_exists};
+use super::migrations::{column_exists, migrate_v29, table_exists};
 use super::*;
 
 mod export_purge;
