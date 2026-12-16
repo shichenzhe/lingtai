@@ -166,7 +166,7 @@ pub fn spawn_dream_scheduler_with_chat_slot(
 }
 
 /// 同上，唤醒轮询参数由调用方给（集成测试传短时长；生产取 [`WAKE`]）。
-/// `poll` 须非零——零会让 tokio 的 interval 在首次取拍时 panic。
+/// `poll` 须非零——零会让 tokio 的 interval 在构造时 panic（调度任务起跑即死）。
 pub fn spawn_dream_scheduler_with_wake(
     state: AppState,
     cfg: &ServeConfig,
