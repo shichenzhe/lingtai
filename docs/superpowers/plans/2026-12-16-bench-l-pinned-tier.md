@@ -546,3 +546,432 @@ git -C /private/tmp/lt-bench-l-wt status --short
 ```
 
 Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
+
+---
+
+### Task 2: 列表过滤与读出面
+
+**Files:**
+- Modify: `crates/lingtai-store/src/query_ir.rs`（`MemQuery` 153-171、`build_memories_where` 的 status 块 211-216、文件内 tests 模块）、`backend/trait_def.rs:104-139`
+- Modify: `crates/lingtai-store/src/sqlite/memories.rs`（`mem_where_clause` 824-863、`list_memories_ranged` 243 起、`count_memories_ranged` 302 起、`mem_where_clause` 的另两个调用点 347 与 374）、`sqlite/backend_bridge.rs:110-146,903-940`
+- Modify: `crates/lingtai-store/src/pg/memories.rs`（`pg_where_clause` 1136 起、list 299 起、count 335 起、另两个调用点 382 与 907、954）、`pg/backend_bridge.rs:66-85,648-670`
+- Modify: `crates/lingtai-store/src/views.rs:189-245`；`crates/` 下 `list_memories_ranged(` 与 `count_memories_ranged(` 的全部调用点（现有 65 + 13 处，多数在测试里）
+- Modify: `crates/lingtai-server/src/api/memories.rs:694-917`、`api/mod.rs`（`to_dto` 656-679）
+- Modify: `crates/lingtai-mcp/src/lib.rs:61-110`、`direct.rs:317-340`、`rest.rs:566-597`、`lib_tests.rs:213-219`；`crates/lingtai-mcp/tests/rest.rs`
+- Modify: `crates/lingtai-store/src/dual_tests/pinned.rs`
+- Create: `crates/lingtai-server/tests/pinned.rs`
+- Modify（机械涟漪）: `crates/` 下编译器指到的全部 `MemoryDto {` 字面量构造点
+
+**Interfaces:**
+- Consumes: Task 1 的 `Memory.pinned`
+- Produces: `MemQuery.pinned: Option<bool>`；`StoreBackend::list_memories_ranged` 与 `count_memories_ranged` 各在 `exclude_expired` 之后多一个 `pinned: Option<bool>`（全部调用点在该位补 `None`）；`GET /api/memories?pinned=true|false`；`MemoryDto.pinned: bool`（恒序列化）；`profile_fetch` 的查询串带 `pinned=false`。Task 3 的 PATCH、Task 6 的 `pinned_fetch` 都靠这三样。
+
+- [ ] **Step 1: 写用例（先失败）**
+
+`crates/lingtai-store/src/query_ir.rs` 的 tests 模块末尾加：
+
+```rust
+    /// pinned 等值（在场才有子句）：排在 status 之后；值是布尔不是用户
+    /// 文本，走方言真假字面、不占绑定。
+    #[test]
+    fn where_pinned_clause_after_status() {
+        let active = MemoryStatus::Active;
+        for p in [true, false] {
+            let q = MemQuery {
+                types: None,
+                not_types: None,
+                status: Some(&active),
+                scopes: None,
+                not_scopes: None,
+                tags: None,
+                source_prefix: None,
+                view: None,
+                range: None,
+                exclude_expired: false,
+                pinned: Some(p),
+            };
+            let (frag, binds) = build_memories_where(&q, &SqliteDialect);
+            let lit = i32::from(p);
+            assert_eq!(frag, format!(" WHERE status = ?1 AND pinned = {lit}"));
+            assert_eq!(kinds(&binds), ["text"]);
+            let (frag, binds) = build_memories_where(&q, &PgDialect);
+            assert_eq!(frag, format!(" WHERE status = $1::text AND pinned = {p}"));
+            assert_eq!(kinds(&binds), ["text"]);
+        }
+    }
+```
+
+`crates/lingtai-store/src/dual_tests/pinned.rs` 末尾加（文件头部再导出行之后已有 `use crate::pg::{…}`，另加一行 `use crate::backend::MemoryOrder;`）：
+
+```rust
+/// 列表与计数认 `pinned` 谓词，与 status 过滤叠加；缺省不过滤。
+#[tokio::test]
+async fn pinned_filter_in_list_and_count() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        for (body, pinned) in [("置顶甲", true), ("置顶乙", true), ("未置顶", false)] {
+            let mut v = nm(body);
+            v.pinned = Some(pinned);
+            v.status = MemoryStatus::Active;
+            b.add_memory(&v).await.unwrap();
+        }
+        let mut pending = nm("待审的置顶行");
+        pending.pinned = Some(true);
+        b.add_memory(&pending).await.unwrap();
+
+        let active = MemoryStatus::Active;
+        let listed = b
+            .list_memories_ranged(
+                None,
+                Some(&active),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(true),
+                MemoryOrder::CreatedAtAsc,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        let mut bodies: Vec<&str> = listed.iter().map(|m| m.body.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, ["置顶乙", "置顶甲"], "[{name}] 置顶且 active 的两条");
+        assert_eq!(
+            b.count_memories_ranged(
+                None, Some(&active), None, None, None, None, None, None, false, Some(true), None
+            )
+            .await
+            .unwrap(),
+            2,
+            "[{name}] 计数同栈"
+        );
+        let unpinned = b
+            .list_memories_ranged(
+                None,
+                Some(&active),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(false),
+                MemoryOrder::CreatedAtAsc,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(unpinned.len(), 1, "[{name}] pinned=false 取另一边");
+        let all = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                MemoryOrder::CreatedAtAsc,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 4, "[{name}] 缺省不过滤");
+    }
+}
+```
+
+`crates/lingtai-mcp/src/lib_tests.rs` 的 `memory_dto_occurred_at_key_always_serialized` 之后加：
+
+```rust
+    /// 读键恒在：缺 `pinned` 的旧版 wire 可反序列化（回 false），序列化恒带该键。
+    #[test]
+    fn memory_dto_pinned_key_always_serialized() {
+        let raw = r#"{"id":"01","type":"semantic","scope":"personal:hjx","title":null,"body":"b","confidence":0.5,"status":"active","tags":[],"sources":[],"modified_at":"t","occurred_at":"t"}"#;
+        let dto: MemoryDto = serde_json::from_str(raw).unwrap();
+        assert!(!dto.pinned, "旧版 wire（无该键）回 false");
+        let v = serde_json::to_value(&dto).unwrap();
+        assert_eq!(v["pinned"], false, "序列化恒带键");
+    }
+```
+
+`crates/lingtai-mcp/tests/rest.rs` 的 `rest_backend_index_view` 之后加：
+
+```rust
+#[tokio::test]
+async fn rest_profile_fetch_excludes_pinned() {
+    let server = MockServer::start().await;
+    // 已置顶的 user 型记忆只走会话启动的置顶段，画像取数带上 pinned=false
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("type", "user"))
+        .and(query_param("status", "active"))
+        .and(query_param("pinned", "false"))
+        .and(query_param("scope", "personal:default"))
+        .and(query_param("limit", "5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    let got = b.profile_fetch(Some("personal:default"), 5).await.unwrap();
+    assert!(got.is_empty());
+}
+```
+
+新建 `crates/lingtai-server/tests/pinned.rs`：
+
+```rust
+//! REST 面置顶位端到端：列表 `pinned=` 过滤（与 status 叠加、非布尔值 400、与
+//! `source` 不同现）、DTO 恒带 `pinned` 键。
+
+mod common;
+
+use common::DataDir;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
+use lingtai_server::{AppState, build_router};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
+use tower::ServiceExt;
+
+/// 无鉴权态 AppState（occurred_at.rs 同款）。
+fn state_with(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
+    let st = AppState {
+        system_config: Default::default(),
+        lt: lt.clone(),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    (lt, build_router(st))
+}
+
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<String>,
+) -> (StatusCode, serde_json::Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        b = b.header("content-type", "application/json");
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::from(body.unwrap_or_default())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::String(
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    };
+    (status, v)
+}
+
+/// 直落一条 active 行（REST save 落 pending，不进缺省列表的 active 过滤）。
+async fn seed(lt: &Lingtai, body: &str, pinned: bool) -> lingtai_types::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: None,
+        body: body.into(),
+        confidence: 0.6,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: Some(pinned),
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn list_filters_by_pinned() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+    seed(&lt, "置顶甲", true).await;
+    seed(&lt, "置顶乙", true).await;
+    seed(&lt, "未置顶", false).await;
+
+    let (status, v) = req(
+        &app,
+        "GET",
+        "/api/memories?pinned=true&status=active&order=created_at_asc",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let mut bodies: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    bodies.sort_unstable();
+    assert_eq!(bodies, ["置顶乙", "置顶甲"], "只回置顶且 active 的两条");
+
+    let (status, v) = req(&app, "GET", "/api/memories?pinned=false", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 1, "pinned=false 取另一边：{v}");
+
+    let (status, v) = req(&app, "GET", "/api/memories", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 3, "缺省不过滤");
+    assert_eq!(v[0]["pinned"], false, "DTO 恒带 pinned 键：{v}");
+
+    let (status, _) = req(&app, "GET", "/api/memories?pinned=maybe", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "非布尔值 400");
+
+    let (status, _) = req(
+        &app,
+        "GET",
+        "/api/memories?source=lt:t:x&pinned=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "与 source 不同现");
+}
+```
+
+- [ ] **Step 2: 跑新用例，确认失败**
+
+Run: `cargo test -p lingtai-store --lib pinned_`
+Expected: 编译失败，`error[E0560]: struct `MemQuery` has no field named `pinned``（连带 `list_memories_ranged` 实参个数不符的 E0060）。
+
+- [ ] **Step 3: 过滤 IR 加谓词**
+
+`crates/lingtai-store/src/query_ir.rs`：
+
+1. `MemQuery` 的 `    pub exclude_expired: bool,` 之后加：
+
+```rust
+    /// 置顶等值过滤（REST `pinned=` 面）：None = 不过滤。
+    pub pinned: Option<bool>,
+```
+
+2. `build_memories_where` 上方文档里 `/// NOT IN → status → scope 段 OR（substr 前缀）→ TTL → not_scope 否定` 改为 `/// NOT IN → status → pinned → scope 段 OR（substr 前缀）→ TTL → not_scope 否定`。
+3. status 块（`binds.push(BoundArg::Text(s.as_str().to_string()));\n    }`）之后加：
+
+```rust
+    // —— pinned 等值（在场才有子句）：值是布尔不是用户文本，走方言真假
+    //    字面、不占绑定 ——
+    if let Some(p) = q.pinned {
+        parts.push(format!("pinned = {}", d.bool_lit(p)));
+    }
+```
+
+4. 本文件 tests 模块里每一个既有的 `MemQuery {` 字面量，在 `exclude_expired: …,` 之后补一行 `pinned: None,`（Step 1 新写的那个已有）。既有的全栈快照期望串不用改：全栈查询不带 `pinned`，子句串与占位编号都不变。
+
+- [ ] **Step 4: 契约、两后端与全部调用点**
+
+1. `crates/lingtai-store/src/backend/trait_def.rs`：`list_memories_ranged` 与 `count_memories_ranged` 的签名各在 `        exclude_expired: bool,` 之后加一行 `        pinned: Option<bool>,`；`list_memories_ranged` 上方文档里的 `/// （allow 有意）。exclude_expired：true = 滤` 之前插一行 `/// pinned：置顶等值过滤（None = 不过滤），与 status 同栈下推。`。
+2. `crates/lingtai-store/src/sqlite/memories.rs`：`mem_where_clause` 的签名在 `    exclude_expired: bool,` 之后加 `    pinned: Option<bool>,`，函数体里 `MemQuery` 字面量的 `        exclude_expired,` 之后加 `        pinned,`；固有的 `list_memories_ranged`（243 起）与 `count_memories_ranged`（302 起）签名同样在 `exclude_expired: bool,` 之后加 `pinned: Option<bool>,`，它们调用 `mem_where_clause(…)` 的实参在 `exclude_expired,` 之后加 `pinned,`；`mem_where_clause` 的另两个调用点（347 的单行调用在末尾 `false` 之后加 `, None`；374 的多行调用在 `false,` 之后加一行 `None,`）。
+3. `crates/lingtai-store/src/pg/memories.rs`：`pg_where_clause`（1136 起）与固有的 list（299 起）/ count（335 起）做完全对称的改动；`pg_where_clause` 的另三个调用点（382、907、954）在 `false` 之后补 `None`。
+4. 转发层：`sqlite/backend_bridge.rs` 的两个 `async fn list_memories_ranged` / `count_memories_ranged`（110、903 起）、`pg/backend_bridge.rs` 的两个（66、648 起）、`views.rs` 的两个（189、225 起）：签名在 `exclude_expired` 对应形参之后加 `pinned: Option<bool>`，转发调用在同一位置加 `pinned`。
+5. 其余全部调用点（`crates/` 下，主要在各 crate 的 tests 里）：**在 `exclude_expired` 实参（第 9 个实参，布尔）之后插入 `None`**。逐个补到 `cargo check --workspace --all-targets` 无错——编译器会把每一个缺参的调用点报出来（E0060）；这一位前后的实参类型各异（前 `bool`、后枚举或 `Option<&str>`），插错位置编译不过。
+
+- [ ] **Step 5: REST 列表参数**
+
+`crates/lingtai-server/src/api/memories.rs`：
+
+1. `ListQuery` 的 `    include_expired: Option<bool>,` 之后加：
+
+```rust
+    /// 置顶等值过滤——缺省不过滤；`true` / `false` 各取一边。与 `source`
+    /// 不同现（窄路径不开放组合）。
+    pinned: Option<bool>,
+```
+
+2. `source` 互斥守卫的清单里 `            ("include_expired", p.include_expired.is_some()),` 之后加 `            ("pinned", p.pinned.is_some()),`。
+3. 窄路径的 `count_memories_ranged(` 调用（`view.as_ref(),\n                    None,\n                    false,\n                    Some(src),`）在 `false,` 与 `Some(src),` 之间加一行 `None,`。
+4. 宽路径的 `count_memories_ranged(` 调用里 `                    !p.include_expired.unwrap_or(false),` 之后加 `                    p.pinned,`；宽路径的 `list_memories_ranged(` 调用里同样的 `!p.include_expired.unwrap_or(false),` 之后也加 `                    p.pinned,`。
+
+- [ ] **Step 6: DTO 与两处转换**
+
+`crates/lingtai-mcp/src/lib.rs` 的 `MemoryDto` 末尾（`    pub extracted_ids: Option<Vec<String>>,` 之后）加：
+
+```rust
+    /// 置顶位（人显式置顶的常驻记忆）。**恒在**；旧版 wire 缺键时反序列化回 false。
+    #[serde(default)]
+    pub pinned: bool,
+```
+
+`crates/lingtai-mcp/src/direct.rs` 与 `crates/lingtai-server/src/api/mod.rs` 的两处 `to_dto`，各在 `        extracted_ids: None,` 之后加 `        pinned: m.pinned,`。随后 `crates/` 下编译器指到的 `MemoryDto {` 字面量构造点按机械涟漪规则各补一行 `pinned: false,`。
+
+- [ ] **Step 7: 画像取数排除已置顶**
+
+`crates/lingtai-mcp/src/rest.rs` 的 `profile_fetch`：文档里 `/// 过滤 + TTL 隐身缺省口径），serve 侧零改动。` 改为 `/// 过滤 + 排除置顶 + TTL 隐身缺省口径）。`；`            q.append_pair("status", "active");` 之后加：
+
+```rust
+            // 已置顶的 user 型记忆只走会话启动的置顶段（全文注入），这里排除
+            q.append_pair("pinned", "false");
+```
+
+- [ ] **Step 8: 跑用例**
+
+Run: `cargo test -p lingtai-store --lib pinned_ && cargo test -p lingtai-store --lib where_ && cargo test -p lingtai-mcp && cargo test -p lingtai-server --test pinned`
+Expected: Step 1 的五个用例全绿（`where_snapshot_full_stack` 等既有快照用例不变仍绿；PG 臂未设 DSN 时 skip-warn）。
+
+- [ ] **Step 9: lint、格式与提交**
+
+Run: `cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all -- --check`
+Expected: 无输出。
+
+```bash
+git -C /private/tmp/lt-bench-l-wt status --short
+git -C /private/tmp/lt-bench-l-wt add -A
+git -C /private/tmp/lt-bench-l-wt commit -m "feat(read): 置顶位进读出面——列表过滤 IR 与契约加 pinned 谓词、GET /api/memories?pinned=、DTO 恒带 pinned 键、画像取数排除已置顶"
+git -C /private/tmp/lt-bench-l-wt log --oneline -1
+git -C /private/tmp/lt-bench-l-wt status --short
+```
+
+Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
