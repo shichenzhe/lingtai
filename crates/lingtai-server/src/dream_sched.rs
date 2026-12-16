@@ -47,8 +47,9 @@ use crate::{AppState, ServeConfig};
 /// 每 tick 的编码批量（水位扫描 limit）。
 pub const ENCODE_BATCH: usize = 20;
 
-/// 压缩边界唤醒的轮询参数：poll + settle = 压缩后到开轮的最坏时延；settle
-/// 留给同一次采集的其余段落库；min_gap 界住唤醒轮频率（标记不丢只延迟）。
+/// 压缩边界唤醒的轮询参数：上一轮开轮已满 min_gap 时 poll + settle 是压缩后
+/// 到开轮的最坏时延，不足则等满 min_gap 再探测（标记只延迟不丢失）；settle
+/// 留给同一次采集的其余段落库。
 pub const WAKE: WakePoll = WakePoll {
     poll: Duration::from_secs(5),
     settle: Duration::from_secs(8),

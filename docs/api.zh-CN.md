@@ -120,7 +120,7 @@
 
 - `kind="transcript"` 时 payload 为 `{machine, project, session_id, agent, content, at?, owner?, untrusted?, compact?}`（前五必填；可选 `at` = RFC3339 事件时间，缺省服务端墙钟，非法 → 400 零写入）；
 - 可选 `untrusted` 布尔（缺省 false）即外部上下文标记：落库、读面与 `lt:t:` 溯源不受影响；dream encode 门**与** transcript 段检索召回（段索引/段向量守卫）都将其排除（防污染）；
-- 可选 `compact`（布尔，缺省 false）标记这次采集来自压缩边界（PreCompact hook 的登记）：行落库后 serve 写 dream_state 键 `wk:dream`，dream 调度循环取到标记即开一轮提炼（最坏约 13 秒后），不等 `[dream] schedule_secs`；旧 serve 忽略该键
+- 可选 `compact`（布尔，缺省 false）标记这次采集来自压缩边界（PreCompact hook 的登记）：行落库后 serve 写 dream_state 键 `wk:dream`，dream 调度循环取到标记即开一轮提炼（最坏约 13 秒后；仅当上一轮开轮不满一分钟时要等满一分钟），不等 `[dream] schedule_secs`；旧 serve 忽略该键
 - 它是 payload 键而非配置键，且只有采集面能设——`session ingest` 无旗标，`POST /api/transcripts` 恒写 `false`。
 
 **as-of 读**——`GET /api/memories/{id}?at=<RFC3339 必须带时区>` 返回**T 时刻的行形态**（既有 GET 上的 additive 参数，不是新路由；REST-only）：

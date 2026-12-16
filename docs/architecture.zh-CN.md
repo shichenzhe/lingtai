@@ -1084,7 +1084,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
   - 整轮各 pass 经 `Lingtai::append_event` 写入的事件（dream.* 报告 + pass 内 conflicts.opened / memories.approved / memories.added）自动附同一 additive `run_id` payload 键——一轮 = 一 run，轮与轮天然隔离；
   - 轮尾清上下文：调度器轮外事件（REST/MCP 用户面、login/ingest/retention/webhook 调度器、人工裁决）与 CLI 直跑路径不带 run 键，与历史事件逐字节同态；
   - 读面 = `GET /api/dream/runs`（+ `/{id}` 明细）——events 按 run_id 聚合成 run 行（run_id 之前的历史不造伪 run）。
-- **压缩边界唤醒**（2026-12-16）：Claude Code 的 PreCompact hook 在每次压缩前把当前会话登记进待发队列（`session flush --enqueue --compact`），投递的每段带加法键 `compact`。这类采集落库后，serve 的 `capture` 写 dream_state 单键 `wk:dream`（值为新 ULID）——api 角色收采集、worker 角色跑 dream，标记走库。dream 循环（`sched::spawn_tick_loop_with_wake`）五条规则：① 每 5 秒轮询一次；② 任何一轮开轮前都 `take` 走标记——定时轮也取（轮内会处理全部新内容）；③ 取到后静置 8 秒（同一次采集逐段上送），静置结束再取一次吸收新到的，然后开唤醒轮；④ 距上一轮开轮不足 60 秒不探测——标记只延迟不丢失；⑤ 探测出错只告警。压缩后到开轮最坏 13 秒；唤醒轮至多每分钟一轮，开轮一行 info（`dream 唤醒轮：压缩边界采集触发`，带 `run_id` 与标记值）并计 `lingtai_dream_wake_rounds_total`。晚于静置期落库的段会再置标记，由补轮提炼。前提（Claude Code v2.1.337 实测）：会话记录在压缩后只追加，压缩时采 + 结束时再采判 Growth。
+- **压缩边界唤醒**（2026-12-16）：Claude Code 的 PreCompact hook 在每次压缩前把当前会话登记进待发队列（`session flush --enqueue --compact`），投递的每段带加法键 `compact`。这类采集落库后，serve 的 `capture` 写 dream_state 单键 `wk:dream`（值为新 ULID）——api 角色收采集、worker 角色跑 dream，标记走库。dream 循环（`sched::spawn_tick_loop_with_wake`）五条规则：① 每 5 秒轮询一次；② 任何一轮开轮前都 `take` 走标记——定时轮也取（轮内会处理全部新内容）；③ 取到后静置 8 秒（同一次采集逐段上送），静置结束再取一次吸收新到的，然后开唤醒轮；④ 距上一轮开轮不足 60 秒不探测——标记只延迟不丢失；⑤ 探测出错只告警。压缩后到开轮最坏 13 秒（轮询 5 + 静置 8）——前提是上一轮开轮已满一分钟；落在这一分钟之内的压缩要等它过去，最坏 73 秒（其间若逢定时轮，由定时轮取走标记顺手处理）；唤醒轮至多每分钟一轮，开轮一行 info（`dream 唤醒轮：压缩边界采集触发`，带 `run_id` 与标记值）并计 `lingtai_dream_wake_rounds_total`。晚于静置期落库的段会再置标记，由补轮提炼。前提（Claude Code v2.1.337 实测）：会话记录在压缩后只追加，压缩时采 + 结束时再采判 Growth。
 
 ### 7.2 LLM 路由——小/主两列（`[llm.chat_small]`）
 
