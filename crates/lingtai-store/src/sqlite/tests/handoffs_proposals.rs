@@ -160,6 +160,89 @@ fn handoff_v29_rebuild_preserves_rows_and_is_idempotent() {
     assert_eq!(n, 3, "幂等重跑不得增减行");
 }
 
+/// v29 残态自愈：`user_version=29` 已记账但 handoffs 被手工拆回旧形态
+/// （DROP INDEX idx_handoffs_team + DROP COLUMN to_team——DBA 残态）→
+/// 重开列探针重放 v29 表重建——列回来、三索引重建、存量行不丢；
+/// 版本不重拨；自愈后 DAO 照常。
+#[test]
+fn handoff_v29_selfheal_readds_dropped_to_team() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    {
+        let s = SqliteStore::open(f.path()).unwrap();
+        s.create_handoff(&NewHandoff {
+            from_user: "alice".into(),
+            from_machine: None,
+            from_agent: None,
+            to_user: "bob".into(),
+            to_machine: None,
+            to_agent: None,
+            note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+            docs: serde_json::json!([]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([]),
+            parent_handoff_id: None,
+        })
+        .unwrap();
+        let c = s.inner.conn.lock().unwrap();
+        // 索引先拆（SQLite 拒绝 DROP 被索引的列）
+        c.execute_batch(
+            "DROP INDEX idx_handoffs_team;
+             ALTER TABLE handoffs DROP COLUMN to_team;",
+        )
+        .unwrap();
+        assert!(
+            !column_exists(&c, "handoffs", "to_team").unwrap(),
+            "前置：列已拆回旧形态"
+        );
+    }
+    let s2 = SqliteStore::open(f.path()).unwrap();
+    {
+        let c = s2.inner.conn.lock().unwrap();
+        assert!(
+            column_exists(&c, "handoffs", "to_team").unwrap(),
+            "自愈应补回 to_team 列"
+        );
+        // 存量行保留 + 补列恒 NULL（只补结构不触行）
+        let (to_user, to_team): (String, Option<String>) = c
+            .query_row("SELECT to_user, to_team FROM handoffs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(to_user, "bob", "自愈不丢存量行");
+        assert_eq!(to_team, None, "补列恒 NULL");
+        let idx: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN \
+                 ('idx_handoffs_inbox', 'idx_handoffs_outbox', 'idx_handoffs_team')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 3, "自愈应连同重建三索引（表重建连带）");
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不得重拨版本");
+    }
+    // 自愈后 DAO 照常
+    let h = s2
+        .create_handoff(&NewHandoff {
+            from_user: "alice".into(),
+            from_machine: None,
+            from_agent: None,
+            to_user: "carol".into(),
+            to_machine: None,
+            to_agent: None,
+            note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+            docs: serde_json::json!([]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([]),
+            parent_handoff_id: None,
+        })
+        .unwrap();
+    assert_eq!(h.status, HandoffStatus::Pending);
+}
+
 /// v29 新库路径：version==0 全序列直落新形态——v13 本体建出 to_user
 /// 可空 + to_team 池位列 + 三索引；v29 步守卫跳过（幂等关系）。
 #[test]

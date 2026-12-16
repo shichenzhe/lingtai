@@ -1106,6 +1106,16 @@ impl SqliteStore {
                 );
                 migrate_v28(&conn).context("self-heal v28 (memories.occurred_at)")?;
             }
+            // v29 触发面：已记账但 handoffs.to_team 缺列（DBA DROP COLUMN
+            // 残态；DROP 须先拆 idx_handoffs_team）→ 重放 v29 表重建收敛
+            // 新形态（v16「重放收敛形态」同房式；行数据全拷不丢）
+            if !column_exists(&conn, "handoffs", "to_team")? {
+                tracing::info!(
+                    "handoffs.to_team 列缺失(user_version=29 已记账):\
+                     自愈重放 v29 重建表,行数据不动"
+                );
+                migrate_v29(&conn).context("self-heal v29 (handoffs pool)")?;
+            }
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）

@@ -1394,6 +1394,40 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
                 }
             }
         }
+        // v30 自愈：已记账但 handoffs.to_team 缺列（DBA DROP COLUMN 残态）
+        // → 单事务重放 MIGRATE_V30 补列补索引（v22 同房式：列步与索引
+        // 同批提交——分句 autocommit 中断会让下次 connect 的探针见列在场
+        // 即跳过、索引永不补建；语句本身幂等，探针只驱动日志）。纯结构
+        // 自愈，行数据不动（补列恒 NULL）。
+        if current >= 30 {
+            let has_to_team: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                   SELECT 1 FROM pg_attribute
+                   WHERE attrelid = to_regclass('handoffs') AND attname = 'to_team')",
+            )
+            .fetch_one(pool)
+            .await
+            .context("check handoffs.to_team presence")?;
+            if !has_to_team {
+                tracing::info!(
+                    "handoffs.to_team 列缺失（schema_migrations 已记 v30）：\
+                     单事务自愈重放 v30 补齐，行数据不动"
+                );
+                let mut tx = pool
+                    .begin()
+                    .await
+                    .context("begin tx for self-heal v30 (handoffs pool)")?;
+                for stmt in MIGRATE_V30 {
+                    sqlx::query(stmt)
+                        .execute(&mut *tx)
+                        .await
+                        .context("self-heal handoffs pool (v30)")?;
+                }
+                tx.commit()
+                    .await
+                    .context("commit self-heal handoffs pool (v30)")?;
+            }
+        }
         // v26 自愈：已记账但 trigger_at/fired_at 任一列缺失（DBA DROP
         // COLUMN 残态；列在 idx_memories_due 的键位与 WHERE 里，PG 的 DROP
         // COLUMN 会连带回收该索引）→ 重放 MIGRATE_V26 补列补部分索引
