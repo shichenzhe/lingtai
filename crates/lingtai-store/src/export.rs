@@ -268,3 +268,61 @@ pub fn memory_md(m: &Memory) -> String {
         m.body
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType};
+
+    /// frontmatter 键序显式断言（批 J 评审小项）：全键形态下键序
+    /// type→scope→confidence→status→tags→sources→created→modified→
+    /// expires→trigger_at→fired_at→occurred_at——mirror 往返与人的
+    /// 对照都依赖稳定序，序变即破形。
+    #[test]
+    fn memory_md_frontmatter_key_order_stable() {
+        let m = Memory {
+            id: "x".into(),
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "正文".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            created_at: "2026-01-01T00:00:00.000000000Z".into(),
+            modified_at: "2026-01-02T00:00:00.000000000Z".into(),
+            last_accessed_at: None,
+            expires_at: Some("2027-01-01T00:00:00.000000000Z".into()),
+            trigger_at: Some("2026-06-01T00:00:00.000000000Z".into()),
+            fired_at: Some("2026-06-01T00:00:01.000000000Z".into()),
+            occurred_at: "2025-12-31T00:00:00.000000000Z".into(),
+        };
+        let md = memory_md(&m);
+        let keys: Vec<&str> = md
+            .lines()
+            .skip(1) // 开界 ---
+            .take_while(|l| *l != "---") // 止于闭界
+            .map(|l| l.split(':').next().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "type",
+                "scope",
+                "confidence",
+                "status",
+                "tags",
+                "sources",
+                "created",
+                "modified",
+                "expires",
+                "trigger_at",
+                "fired_at",
+                "occurred_at",
+            ],
+            "frontmatter 键序稳定（mirror 往返依赖）"
+        );
+        assert!(md.contains("occurred_at: 2025-12-31"), "≠创建时间时出键");
+    }
+}
