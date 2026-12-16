@@ -572,6 +572,12 @@ async fn assert_list_pool_support(sb: &dyn StoreBackend) {
         .await
         .unwrap();
     assert_eq!(all.len(), 2, "all 含池单支");
+    // 空 statuses = 不过滤（in/all × 非空 my_teams × 空 statuses 的缺格：
+    // 此刻库内两单均 pending，与 active 过滤结果同形——收满参数矩阵）
+    let no_status = sb.list_handoffs("bob", &teams, "in", &[]).await.unwrap();
+    assert_eq!(no_status.len(), 1, "空 statuses 的 in 不过滤");
+    let no_status = sb.list_handoffs("bob", &teams, "all", &[]).await.unwrap();
+    assert_eq!(no_status.len(), 2, "空 statuses 的 all 不过滤");
     // 认领后团队持续可见（accepted 态池单支仍命中——变的只是所有权）
     sb.claim_handoff(&pool.id, "carol", "carol").await.unwrap();
     let claimed = sb

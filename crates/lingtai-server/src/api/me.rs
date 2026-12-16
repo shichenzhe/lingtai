@@ -64,6 +64,30 @@ pub(super) async fn me_tokens(
     }
 }
 
+/// GET /api/me/teams：本人所属团队 `{teams: [{team, role}]}`——花名册
+/// 全量过滤本人（team 升序，花名册契约序；`(team, user)` 主键无重复）；
+/// 零团队空数组（前端做团队下拉的数据源，`me_peers` 不含团队 code 的
+/// 补位端点）。角色面：成员关系对成员本就可见（团队页即成员清单）。
+pub(super) async fn me_teams(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    let Some(Extension(ctx)) = auth else {
+        return me_unauthorized();
+    };
+    match st.lt.store.list_team_members().await {
+        Ok(rows) => {
+            let teams: Vec<serde_json::Value> = rows
+                .into_iter()
+                .filter(|r| r.user == ctx.user)
+                .map(|r| serde_json::json!({ "team": r.team, "role": r.role.as_str() }))
+                .collect();
+            (StatusCode::OK, Json(serde_json::json!({ "teams": teams }))).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
 /// PATCH /api/me/profile 入参：`{display_name?, email?}`——None 不改 /
 /// Some 覆盖（PATCH 逐字段语义同超管面单点 [`lingtai_store::backend::
 /// StoreBackend::update_user_profile`]；LDAP 用户允许编辑本地列——

@@ -55,7 +55,7 @@ use axum::http::StatusCode;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
-use lingtai_store::backend::StoreBackend;
+use lingtai_store::backend::{Role, StoreBackend};
 use lingtai_types::model::NewEvent;
 use tower::ServiceExt;
 
@@ -979,4 +979,456 @@ async fn handoff_list_super_direction_validated() {
     // 合法值照常放行（超管 in/out 不参与过滤仍全量，但不再静默吃掉非法值）
     let resp = bearer(&app, &root, "GET", "/api/handoffs?direction=in", "").await;
     assert_eq!(resp.status(), StatusCode::OK, "超管合法 direction 照常 200");
+}
+
+// ---- 团队池单（Task 4）：缺省物化 / gate / 收窄 / 列表 ----
+
+/// 团队成员夹具（store 直造——花名册写面是超管 REST 面，本文件聚焦
+/// serve gate 语义，team_project.rs 管理面另有覆盖）。
+async fn join_team(lt: &Arc<Lingtai>, team: &str, user: &str) {
+    StoreBackend::upsert_team_member(&*lt.store, team, user, Role::Writer)
+        .await
+        .unwrap();
+}
+
+/// 无投递目标建单体（缺省物化形：to_user / to_team 均缺——note 四键齐
+/// 的其余合法形态沿 `handoff_body`）。
+fn handoff_body_no_target() -> String {
+    r#"{"from_machine":"mac-1","from_agent":"claude-code","note":{"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"},"docs":[],"memory_snapshots":[],"session_refs":[]}"#
+        .to_string()
+}
+
+/// 显式团队池建单体（to_team 形态）。
+fn handoff_body_team(team: &str) -> String {
+    format!(
+        r#"{{"to_team":"{team}","from_machine":"mac-1","from_agent":"claude-code","note":{{"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"}},"docs":[],"memory_snapshots":[],"session_refs":[]}}"#
+    )
+}
+
+/// 建池单夹具（token 用户缺省物化形建单，返回单 id）。
+async fn create_pool(app: &axum::Router, token: &str) -> String {
+    let resp = bearer(
+        app,
+        token,
+        "POST",
+        "/api/handoffs",
+        &handoff_body_no_target(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "夹具建池单应 201");
+    json_body(resp).await["id"]
+        .as_str()
+        .expect("建单响应应含 id")
+        .to_string()
+}
+
+/// 缺省物化四态：零团队 400（文案指路建团队）/ 恰一团队物化 to_team
+/// （to_user null）/ 多团队 400（须显式选）；显式 to_team 不受创建者成员
+/// 资格约束，但悬空（未注册团队）400；to_user 与 to_team 同传 400。
+#[tokio::test]
+async fn pool_creation_defaults() {
+    let dir = DataDir::new();
+    let (app, lt, alice, bob, _carol, _root) = multi_app(dir.path()).await;
+
+    // 零团队 → 400（文案指路「先建团队」）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body_no_target(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "零团队缺省建单应 400"
+    );
+    assert!(
+        json_body(resp).await["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("团队")),
+        "零团队文案指路建团队"
+    );
+
+    // 恰一团队 → 201 且物化 to_team（to_user null）
+    join_team(&lt, "team:x", "alice").await;
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body_no_target(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "唯一团队缺省物化应 201");
+    let v = json_body(resp).await;
+    assert_eq!(v["to_team"], "team:x", "缺省物化 to_team = 唯一团队");
+    assert_eq!(v["to_user"], serde_json::Value::Null, "池单 to_user null");
+    assert_eq!(v["status"], "pending");
+
+    // 多团队 → 400（文案指路显式选）
+    join_team(&lt, "team:y", "alice").await;
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body_no_target(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "多团队缺省建单应 400"
+    );
+    assert!(
+        json_body(resp).await["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("显式选")),
+        "多团队文案指路显式选 to_team"
+    );
+
+    // to_user 与 to_team 同传 → 400（一单一个投递目标）
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        r#"{"to_user":"bob","to_team":"team:x","from_machine":"mac-1","note":{"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"},"docs":[],"memory_snapshots":[],"session_refs":[]}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "to_user 与 to_team 同传应 400"
+    );
+
+    // to_team 悬空（未注册团队）→ 400
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/handoffs",
+        &handoff_body_team("team:ghost"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "悬空 to_team 应 400"
+    );
+    assert!(
+        json_body(resp).await["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("team:ghost")),
+        "悬空文案点名团队"
+    );
+
+    // 对照：显式指定在册团队 → 201（不受创建者成员资格约束——bob 不在
+    // team:y 也能显式投给该队）
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/handoffs",
+        &handoff_body_team("team:y"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "显式在册团队应 201");
+    let v = json_body(resp).await;
+    assert_eq!(v["to_team"], "team:y");
+    assert_eq!(v["to_user"], serde_json::Value::Null);
+}
+
+/// 池单 gate：成员可见 / 无团队 404；成员认领 200（to_user 物化 bob +
+/// to_team 保留）/ 重复认领 409 / 认领后其他成员 accept 403；done 第二道
+/// 角色门（接手人 / from 200，其他成员 403）；超管 accept 403
+/// （recipient-only 不豁免）；池单 decline 恒 403。
+#[tokio::test]
+async fn pool_gates_claim_done_decline() {
+    let dir = DataDir::new();
+    let (app, lt, alice, bob, carol, root) = multi_app(dir.path()).await;
+    let erin = create_user_via_api(&app, BOOTSTRAP, "erin", false).await;
+    for u in ["alice", "bob", "carol"] {
+        join_team(&lt, "team:x", u).await;
+    }
+
+    let pool = create_pool(&app, &alice).await;
+
+    // 成员可见（bob / carol）；无团队（erin）404
+    for tok in [&bob, &carol] {
+        let resp = bearer(&app, tok, "GET", &format!("/api/handoffs/{pool}"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "团队成员可见池单");
+    }
+    let resp = bearer(&app, &erin, "GET", &format!("/api/handoffs/{pool}"), "").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "无团队不可见池单");
+
+    // bob 认领 → 200：to_user 物化 bob + accepted + accepted_at + to_team 保留
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{pool}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "成员认领应 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["to_user"], "bob", "认领物化 to_user = 认领人");
+    assert_eq!(v["status"], "accepted");
+    assert_eq!(v["to_team"], "team:x", "认领后 to_team 保留（出身标记）");
+    assert!(
+        v["accepted_at"].as_str().is_some_and(|s| !s.is_empty()),
+        "认领封 accepted_at"
+    );
+
+    // bob（认领人）再 accept → 409（幂等口径与定向单重复 accept 一致）
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{pool}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "重复认领应 409");
+
+    // 认领后其他成员（carol）accept → 403（recipient-only，to_user 已物化）
+    let resp = bearer(
+        &app,
+        &carol,
+        "POST",
+        &format!("/api/handoffs/{pool}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "认领后他人 accept 403"
+    );
+    // 认领后团队持续可见（accepted 仍见——变的只是所有权）
+    let resp = bearer(&app, &carol, "GET", &format!("/api/handoffs/{pool}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "认领后团队成员仍可见");
+
+    // done：接手人（bob）→ 200
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{pool}/done"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "接手人 done 应 200");
+    assert_eq!(json_body(resp).await["status"], "done");
+
+    // done 第二道门：from（alice）200 / 其他成员（carol）403
+    let p2 = create_pool(&app, &alice).await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{p2}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具认领");
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{p2}/done"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "from done 应 200");
+
+    let p3 = create_pool(&app, &alice).await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{p3}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具认领");
+    let resp = bearer(
+        &app,
+        &carol,
+        "POST",
+        &format!("/api/handoffs/{p3}/done"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "团队成员可见但不可 done（第二道角色门）"
+    );
+
+    // 超管 accept → 403（recipient-only：is_super 不豁免，沿定向单口径）
+    let p4 = create_pool(&app, &alice).await;
+    let resp = bearer(
+        &app,
+        &root,
+        "POST",
+        &format!("/api/handoffs/{p4}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "超管认领他人池单 403");
+
+    // decline：池单（认领前）成员 → 403（角色门 to only，池单恒空不中）
+    let p5 = create_pool(&app, &alice).await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{p5}/decline"),
+        r#"{"reason":"pool"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "池单 decline 恒 403");
+}
+
+/// 池单收窄：done / cancelled 后非相关方成员 404（可见性收窄回
+/// from/to/超管）；from 与接手人仍可见。
+#[tokio::test]
+async fn pool_visibility_narrows_after_close() {
+    let dir = DataDir::new();
+    let (app, lt, alice, bob, carol, _root) = multi_app(dir.path()).await;
+    for u in ["alice", "bob", "carol"] {
+        join_team(&lt, "team:x", u).await;
+    }
+
+    // done 收窄
+    let p1 = create_pool(&app, &alice).await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{p1}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具认领");
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{p1}/done"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具 done");
+    let resp = bearer(&app, &carol, "GET", &format!("/api/handoffs/{p1}"), "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "done 后非接手成员收窄 404"
+    );
+    // 相关方（接手人 bob / from alice）仍可见
+    let resp = bearer(&app, &bob, "GET", &format!("/api/handoffs/{p1}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "接手人 done 后仍可见");
+    let resp = bearer(&app, &alice, "GET", &format!("/api/handoffs/{p1}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "from done 后仍可见");
+
+    // cancelled 收窄（from 撤回同收）
+    let p2 = create_pool(&app, &alice).await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{p2}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具认领");
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        &format!("/api/handoffs/{p2}/cancel"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具 cancel");
+    let resp = bearer(&app, &carol, "GET", &format!("/api/handoffs/{p2}"), "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "cancelled 后非接手成员收窄 404"
+    );
+}
+
+/// 池单列表：in 含本队活跃池单（列表瘦身 DTO 带 to_team 键）/ out 不含 /
+/// 零团队用户不见任何池单 / 认领后（accepted）仍含 / done 后收窄不含。
+#[tokio::test]
+async fn pool_list_in_out_and_narrowing() {
+    let dir = DataDir::new();
+    let (app, lt, alice, bob, _carol, _root) = multi_app(dir.path()).await;
+    let erin = create_user_via_api(&app, BOOTSTRAP, "erin", false).await;
+    for u in ["alice", "bob"] {
+        join_team(&lt, "team:x", u).await;
+    }
+
+    let pool = create_pool(&app, &alice).await;
+
+    // bob 收件箱含池单（列表项带 to_team 键）
+    let resp = bearer(&app, &bob, "GET", "/api/handoffs?direction=in", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let inbox = json_body(resp).await;
+    let inbox = inbox.as_array().expect("列表为数组");
+    assert_eq!(inbox.len(), 1, "收件箱含本队池单");
+    assert_eq!(inbox[0]["id"], serde_json::json!(pool));
+    assert_eq!(inbox[0]["to_team"], "team:x", "列表项带 to_team");
+    assert_eq!(inbox[0]["to_user"], serde_json::Value::Null);
+
+    // out 不含池单支（alice 发件箱含——方向维度）
+    let resp = bearer(&app, &bob, "GET", "/api/handoffs?direction=out", "").await;
+    let out = json_body(resp).await;
+    assert_eq!(out.as_array().unwrap().len(), 0, "bob out 不含池单");
+    let resp = bearer(&app, &alice, "GET", "/api/handoffs?direction=out", "").await;
+    let out = json_body(resp).await;
+    assert_eq!(out.as_array().unwrap().len(), 1, "alice out 含（from 向）");
+
+    // 零团队用户（erin）不见任何池单
+    let resp = bearer(&app, &erin, "GET", "/api/handoffs?direction=in", "").await;
+    let got = json_body(resp).await;
+    assert_eq!(
+        got.as_array().unwrap().len(),
+        0,
+        "零团队用户不见池单（缺省 statuses 含 pending 也不进）"
+    );
+
+    // 认领后（accepted）团队仍见
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{pool}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具认领");
+    let resp = bearer(&app, &bob, "GET", "/api/handoffs?direction=in", "").await;
+    let got = json_body(resp).await;
+    assert_eq!(got.as_array().unwrap().len(), 1, "认领后收件箱仍含");
+
+    // done 后收窄不含
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/handoffs/{pool}/done"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具 done");
+    let resp = bearer(&app, &bob, "GET", "/api/handoffs?direction=in", "").await;
+    let got = json_body(resp).await;
+    assert_eq!(got.as_array().unwrap().len(), 0, "done 后池单从收件箱收窄");
 }
