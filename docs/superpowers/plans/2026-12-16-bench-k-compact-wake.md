@@ -1639,59 +1639,77 @@ git -C /private/tmp/lt-bench-k-wt commit -m "feat(server): capture 的压缩标�
 ### Task 8: 文档两语
 
 **Files:**
-- Modify: `docs/api.md`、`docs/api.zh-CN.md`（`/api/capture` 的 payload 键清单与 `untrusted` 说明处，约 L121-122；CLI 速查的 `session flush` 行，en L657 / zh L658；`Capturing session text` 条目，en L168）
-- Modify: `docs/architecture.md`、`docs/architecture.zh-CN.md`（§7.1 调度小节，en L1157 起；指标清单，en L1493-1495 / zh L1411-1413）
-- Modify: `docs/integrations.md`（L75 的 `hooks/precompact.sh` 条目、L115 起的采集触发表）、`docs/integrations.zh-CN.md`（对应处）
+- Modify: `docs/api.md`、`docs/api.zh-CN.md`（`/api/capture` 的 payload 键清单与 `untrusted` 说明 L121-122；CLI 速查的 `session flush` 行 en L657 / zh L658；`Capturing session text` / `采集会话原文` 条目 L168）
+- Modify: `docs/architecture.md`、`docs/architecture.zh-CN.md`（§7.1 末尾 en L1165 / zh L1086 之后；指标清单的 ticks 行 en L1495 / zh L1413 之后）
+- Modify: `docs/integrations.md`（precompact 条目 L75 与 L79；采集触发表 L115 之后）、`docs/integrations.zh-CN.md`（precompact 条目 L71；采集触发表 L106 之后）
 - Modify: `docs/deployment.md` L290、`docs/deployment.zh-CN.md` L289
-- Modify: `docs/frozen-contracts.md`（en 第 10 条之后，即 L42 之后；zh 对应处）
-- Check: `docs/configuration.md`、`docs/configuration.zh-CN.md` 的 `[dream] schedule_secs` 行
+- Modify: `docs/frozen-contracts.md`（第 10 条 L42 之后）、`docs/frozen-contracts.zh-CN.md`（第 10 条 L35 之后）
+- Modify: `docs/configuration.md` L230、`docs/configuration.zh-CN.md` L230
 
-**Interfaces:** 无代码接口；内容以 spec §3 为准。
+**Interfaces:** 无代码接口；内容以 spec §3 为准。两个语言版本是同一条目：下面每段标明落到哪个文件；一律行内编辑（表格行、列表项都不要断行），「改为」指把引号里的原文整段换掉。
 
 - [ ] **Step 1: `docs/api.md` 与 `docs/api.zh-CN.md`**
 
-两份都做三处改动（英文版是中文版的对应翻译）：
+1. 两份的 L121 里 `at?, owner?, untrusted?}` 改为 `at?, owner?, untrusted?, compact?}`。
+2. L122（`untrusted` 那条）之后各加一条。
 
-1. `/api/capture` 的 payload 键清单里 `{machine, project, session_id, agent, content, at?, owner?, untrusted?}` 改为 `{machine, project, session_id, agent, content, at?, owner?, untrusted?, compact?}`。
-2. `untrusted` 那条说明之后加一条：
+`docs/api.md`：
 
 ```markdown
 - the optional `compact` boolean (default false) marks a capture that a compaction boundary triggered (the PreCompact hook's registration): once the row lands, serve writes the `wk:dream` wake marker and the dream scheduler runs a round within about 13 seconds instead of waiting for `[dream] schedule_secs`; an older serve ignores the key
 ```
 
+`docs/api.zh-CN.md`：
+
 ```markdown
 - 可选 `compact`（布尔，缺省 false）标记这次采集来自压缩边界（PreCompact hook 的登记）：行落库后 serve 写 dream_state 键 `wk:dream`，dream 调度循环取到标记即开一轮提炼（最坏约 13 秒后），不等 `[dream] schedule_secs`；旧 serve 忽略该键
 ```
 
-3. CLI 速查的 `session flush` 行，说明单元末尾追加（表格行内编辑，别断行）：
+3. CLI 速查的 `session flush` 行（`docs/api.md` L657、`docs/api.zh-CN.md` L658），每份两处：
+
+- 用法单元里 `` `session flush [--enqueue \| --spawn \| --drain \| --status]` `` 改为 `` `session flush [--enqueue [--compact] \| --spawn \| --drain \| --status]` ``（两份相同）；
+- `docs/api.md`：`it conflicts with `--enqueue` / `--status`). See [docs/integrations.md](integrations.md) §3.1 |` 改为：
 
 ```markdown
- `--compact` only pairs with `--enqueue`: the registration comes from the PreCompact hook (a compaction boundary), so every segment the drainer posts carries the `compact` marker.
+it conflicts with `--enqueue` / `--status`). `--compact` only pairs with `--enqueue`: the registration comes from the PreCompact hook (a compaction boundary), so every segment the drainer posts carries the `compact` marker. See [docs/integrations.md](integrations.md) §3.1 |
 ```
+
+- `docs/api.zh-CN.md`：`与 `--enqueue` / `--status` 互斥）。见 [docs/integrations.md](integrations.zh-CN.md) §3.1 |` 改为：
 
 ```markdown
- `--compact` 只与 `--enqueue` 连用：登记来自 PreCompact hook（压缩边界），投递的每一段带 `compact` 标记。
+与 `--enqueue` / `--status` 互斥）。`--compact` 只与 `--enqueue` 连用：登记来自 PreCompact hook（压缩边界），投递的每一段带 `compact` 标记。见 [docs/integrations.md](integrations.zh-CN.md) §3.1 |
 ```
 
-`docs/api.md` 的 `Capturing session text` 条目（L168）里 `lingtai session ingest` 与会话结束 hook 并列处，补上 PreCompact hook（措辞照该行现有写法，例如 `the session-end and pre-compaction hooks' drainer`）；zh 版对应条目同样补。
+4. L168 的采集单点条目：
+
+- `docs/api.md`：`where `lingtai session ingest` and the session-end hook's drainer post segment by segment` 改为 `where `lingtai session ingest`, the session-end hook's drainer, and the pre-compaction hook's drainer post segment by segment`；
+- `docs/api.zh-CN.md`：`` `lingtai session ingest` 与会话结束 hook 的投递进程逐段 POST `` 改为 `` `lingtai session ingest` 与会话结束、压缩前两个 hook 的投递进程逐段 POST ``。
 
 - [ ] **Step 2: `docs/architecture.md` 与 `docs/architecture.zh-CN.md`**
 
-§7.1 调度小节末尾加一段（英文版对应翻译）：
+§7.1 末尾：最后一个小节行之后各加一个顶层列表项（紧接在那一行后面，另起一行）——`docs/architecture.md` 是 L1165 那行 `  - the read face is `GET /api/dream/runs`…`，`docs/architecture.zh-CN.md` 是 L1086 那行 `  - 读面 = `GET /api/dream/runs`…`）各加一个顶层列表项（另起一行，前面留一个空行不需要——紧接在那一行后面）：
+
+`docs/architecture.md`：
 
 ```markdown
 - **Compaction wake** (2026-12-16): the Claude Code PreCompact hook registers the current session before every compaction (`session flush --enqueue --compact`); each segment the drainer posts carries the additive key `compact`. After such a capture lands, the serve `capture` handler writes the single `dream_state` key `wk:dream` (a fresh ULID) — the api role receives captures while the worker role runs dream, so the marker travels through the database. The dream loop (`sched::spawn_tick_loop_with_wake`) follows five rules: (1) it polls every 5 seconds; (2) every round, timer rounds included, takes the marker first (the round handles all new content); (3) after taking a marker it settles for 8 seconds (one capture is posted segment by segment), takes again to absorb anything that arrived meanwhile, then runs the wake round; (4) within 60 seconds of the previous round's start it does not even probe — the marker is delayed, never dropped; (5) a failed probe only warns. Worst case from compaction to round start is 13 seconds; wake rounds run at most once a minute and log one `info` line (`dream 唤醒轮：压缩边界采集触发`, with `run_id` and the marker value) plus `lingtai_dream_wake_rounds_total`. Segments that land after the settle window re-set the marker and are picked up by the follow-up round. Premise (measured on Claude Code v2.1.337): the transcript is append-only across compaction, so capturing at compaction and again at session end classifies as Growth.
 ```
 
+`docs/architecture.zh-CN.md`：
+
 ```markdown
 - **压缩边界唤醒**（2026-12-16）：Claude Code 的 PreCompact hook 在每次压缩前把当前会话登记进待发队列（`session flush --enqueue --compact`），投递的每段带加法键 `compact`。这类采集落库后，serve 的 `capture` 写 dream_state 单键 `wk:dream`（值为新 ULID）——api 角色收采集、worker 角色跑 dream，标记走库。dream 循环（`sched::spawn_tick_loop_with_wake`）五条规则：① 每 5 秒轮询一次；② 任何一轮开轮前都 `take` 走标记——定时轮也取（轮内会处理全部新内容）；③ 取到后静置 8 秒（同一次采集逐段上送），静置结束再取一次吸收新到的，然后开唤醒轮；④ 距上一轮开轮不足 60 秒不探测——标记只延迟不丢失；⑤ 探测出错只告警。压缩后到开轮最坏 13 秒；唤醒轮至多每分钟一轮，开轮一行 info（`dream 唤醒轮：压缩边界采集触发`，带 `run_id` 与标记值）并计 `lingtai_dream_wake_rounds_total`。晚于静置期落库的段会再置标记，由补轮提炼。前提（Claude Code v2.1.337 实测）：会话记录在压缩后只追加，压缩时采 + 结束时再采判 Growth。
 ```
 
-指标清单（`lingtai_scheduler_ticks_total` 那行之后）加一行，并在 ticks 那行补「唤醒轮也计一次」：
+指标清单：ticks 那行（`docs/architecture.md` L1495、`docs/architecture.zh-CN.md` L1413，本身不动）之后各加一行。
+
+`docs/architecture.md`：
 
 ```markdown
 - `lingtai_dream_wake_rounds_total` — dream rounds started because a compaction-boundary capture set the `wk:dream` wake marker; such rounds also count in `lingtai_scheduler_ticks_total{scheduler="dream"}`;
 ```
+
+`docs/architecture.zh-CN.md`：
 
 ```markdown
 - `lingtai_dream_wake_rounds_total`——压缩边界采集置了 `wk:dream` 唤醒标记而开跑的 dream 轮数；这类轮同样计入 `lingtai_scheduler_ticks_total{scheduler="dream"}`；
@@ -1699,67 +1717,117 @@ git -C /private/tmp/lt-bench-k-wt commit -m "feat(server): capture 的压缩标�
 
 - [ ] **Step 3: `docs/integrations.md` 与 `docs/integrations.zh-CN.md`**
 
-`hooks/precompact.sh` 条目（en L75 现为一句「prints a plain-text pre-compaction context hint to stdout」）改写为两件事并说明升级须重装（英文版对应翻译）：
+1. `docs/integrations.md` 的 precompact 条目两处：
+
+- L75 整行 `- **`hooks/precompact.sh`**: prints a plain-text pre-compaction context hint to stdout.` 改为：
 
 ```markdown
-- **`hooks/precompact.sh`**: registers the compaction, then prints a plain-text pre-compaction context hint to stdout. The registration runs first: `printf '%s' "$input" | lingtai session flush --enqueue --compact` hands the hook JSON to the pending queue (millisecond-level and local — no transcript read, no network; a detached drainer delivers, see `session-end.sh`), and every failure is swallowed so the hint and the compaction are never affected. Each segment the drainer posts carries the `compact` marker, so serve wakes the dream scheduler after it lands instead of waiting for the next timer round. Changed 2026-12-16: hooks are embedded in the binary, so re-run `lingtai install claude-code` after upgrading — an old hook simply does not register.
+- **`hooks/precompact.sh`**: registers the compaction, then prints a plain-text pre-compaction context hint to stdout. The registration runs first: `printf '%s' "$input" | lingtai session flush --enqueue --compact` hands the hook JSON to the pending queue (millisecond-level and local — no transcript read, no network; a detached drainer delivers, see `session-end.sh`), and every failure is swallowed so the hint and the compaction are never affected. Each segment the drainer posts carries the `compact` marker, so serve wakes the dream scheduler after it lands instead of waiting for the next timer round.
 ```
 
+- L79 `  lingtai missing / failing / empty index exits 0 silently — it never blocks compaction.` 改为：
+
 ```markdown
-- **`hooks/precompact.sh`**: 先登记压缩边界，再输出纯文本的压缩前上下文提示。登记在前：`printf '%s' "$input" | lingtai session flush --enqueue --compact` 把 hook JSON 原样交给待发队列（毫秒级、纯本地——不读会话文件、不碰网络；脱离的后台进程投递，见 `session-end.sh`），任何失败都被吸收，绝不影响提示输出与压缩本身。投递的每一段带 `compact` 标记，serve 落库后即唤醒 dream，不等下一个定时轮。2026-12-16 变更：hook 嵌在二进制里，升级后须重跑 `lingtai install claude-code`——旧 hook 不登记、功能静默不生效。
+  lingtai missing / failing / empty index exits 0 silently — it never blocks compaction. Changed 2026-12-16: hooks are embedded in the binary, so re-run `lingtai install claude-code` after upgrading — an old hook simply does not register.
 ```
 
-采集触发表（en L115 那张表，现有 `session-end.sh` 一行）加一行（英文版对应翻译）：
+2. `docs/integrations.zh-CN.md` L71 是一整行，两处：
+
+- 开头的 `- **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示。` 改为：
 
 ```markdown
-| Claude Code hook `precompact.sh` | Event-driven at every compaction boundary (`/compact`, auto-compact, idle compaction): registers only (`lingtai session flush --enqueue --compact`); the detached drainer posts segment by segment with the `compact` marker, and serve wakes the dream scheduler once it lands |
+- **`hooks/precompact.sh`**：先登记压缩边界，再输出纯文本的压缩前上下文提示。登记在前：`printf '%s' "$input" | lingtai session flush --enqueue --compact` 把 hook JSON 原样交给待发队列（毫秒级、纯本地——不读会话文件、不碰网络；脱离的后台进程投递，见 `session-end.sh`），任何失败都被吸收，绝不影响提示输出与压缩本身。投递的每一段带 `compact` 标记，serve 落库后即唤醒 dream，不等下一个定时轮。
 ```
 
+- 该行结尾的 `lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。` 改为：
+
 ```markdown
-| Claude Code hook `precompact.sh` | 事件驱动，每个压缩边界一次（`/compact`、自动压缩、空闲压缩）：只登记（`lingtai session flush --enqueue --compact`）；脱离的后台进程逐段上送并带 `compact` 标记，serve 落库后唤醒 dream |
+lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。2026-12-16 变更：hook 嵌在二进制里，升级后须重跑 `lingtai install claude-code`——旧 hook 不登记、功能静默不生效。
+```
+
+3. 采集触发表（三列：路径 / 触发 / 适用形态）：`session-end.sh` 那一行之后各加一行——`docs/integrations.md` 在 L115 之后，`docs/integrations.zh-CN.md` 在 L106 之后。
+
+`docs/integrations.md`：
+
+```markdown
+| Claude Code hook `precompact.sh` | Event-driven at every compaction boundary (`/compact` and auto-compact): the hook only registers (`lingtai session flush --enqueue --compact`) and the detached drainer posts segment by segment with the `compact` marker; serve wakes the dream scheduler once it lands | Any form with the Claude Code hooks installed (remote serve included) |
+```
+
+`docs/integrations.zh-CN.md`：
+
+```markdown
+| Claude Code hook `precompact.sh` | 每个压缩边界事件触发一次（`/compact` 与自动压缩）；hook 只登记（`lingtai session flush --enqueue --compact`），脱离 hook 的后台进程逐段上送并带 `compact` 标记，serve 落库后唤醒 dream | 装了 Claude Code hooks 的任何形态（含远程 serve） |
 ```
 
 - [ ] **Step 4: `docs/deployment.md` L290 与 `docs/deployment.zh-CN.md` L289**
 
-该行是验收脚本覆盖的链路清单。行末（分号之前）追加（英文版对应翻译）：
+「待人工验收」清单里 Claude Code 全链路那一行，括号里补一句（两行各自整行替换）。
+
+`docs/deployment.md`：`- Claude Code full chain (SessionEnd→transcripts→dream→review→generate + the three PreCompact items);` 改为：
 
 ```markdown
-；PreCompact 的压缩边界登记与 dream 唤醒不在验收脚本里，由行为门覆盖（见 docs/testing.md）
+- Claude Code full chain (SessionEnd→transcripts→dream→review→generate + the three PreCompact items; the compaction-boundary registration and the dream wake are covered by the behavior gate, see [testing.md](testing.md));
 ```
 
-- [ ] **Step 5: `docs/frozen-contracts.md`（两语）**
+`docs/deployment.zh-CN.md`：`- Claude Code 全链路（SessionEnd→transcripts→dream→review→generate + PreCompact 三项）；` 改为：
 
-时代契约面第 10 条之后加第 11 条（英文版对应翻译）：
+```markdown
+- Claude Code 全链路（SessionEnd→transcripts→dream→review→generate + PreCompact 三项；压缩边界登记与 dream 唤醒由行为门覆盖，见 [testing.md](testing.zh-CN.md)）；
+```
+
+- [ ] **Step 5: `docs/frozen-contracts.md` 与 `docs/frozen-contracts.zh-CN.md`**
+
+时代契约面的第 10 条（`docs/frozen-contracts.md` L42、`docs/frozen-contracts.zh-CN.md` L35，各是一整行）之后各加第 11 条（第 10 条与其后的空行都保留）。
+
+`docs/frozen-contracts.md`：
+
+```markdown
+11. **`POST /api/capture` additive key and PreCompact hook behavior change** (2026-12-16, compaction-boundary wake batch): the transcript payload gains an optional `compact` boolean (default false) — when true, a successful landing writes the `dream_state` key `wk:dream` and the dream scheduler runs a round as soon as it takes it (previously timer rounds only); CLI `session flush --enqueue` gains an optional `--compact`; `precompact.sh` now registers the current session before printing the index. An old serve ignores `compact` and an old CLI rejects `--compact` as an unknown flag (already swallowed inside the hook), so mixed versions are safe; re-run `lingtai install claude-code` after upgrading.
+```
+
+`docs/frozen-contracts.zh-CN.md`：
 
 ```markdown
 11. **`POST /api/capture` 加法键与 PreCompact hook 行为变更**（2026-12-16，压缩边界联动批）：transcript payload 加可选 `compact`（布尔，缺省 false）——为 true 时落库后写 dream_state 键 `wk:dream`，dream 调度循环取到即开一轮（原先只有定时轮）；CLI `session flush --enqueue` 加可选 `--compact`；`precompact.sh` 在输出索引前先登记当前会话。旧 serve 忽略 `compact`、旧 CLI 把 `--compact` 当未知旗标（hook 里已吸收），新旧混用安全；升级后须重跑 `lingtai install claude-code`。
 ```
 
-- [ ] **Step 6: 检查 `docs/configuration.md`（两语）的 `[dream] schedule_secs` 行**
+- [ ] **Step 6: `docs/configuration.md` L230 与 `docs/configuration.zh-CN.md` L230**
 
-若该行暗示定时轮是唯一触发（例如只说「每 N 秒一轮」），在该说明末尾补「；压缩边界的采集另会唤醒一轮（见 architecture §7.1）」/ 英文对应句；若已无误导则不动。
+`[dream] schedule_secs` 那一行各补半句（整行替换）。
+
+`docs/configuration.md`：`| `dream.schedule_secs` | 3600 | Scheduling interval (clamped ≥1); **0 = dream scheduler off** |` 改为：
+
+```markdown
+| `dream.schedule_secs` | 3600 | Scheduling interval (clamped ≥1); **0 = dream scheduler off**; a compaction-boundary capture also wakes a round (architecture §7.1) |
+```
+
+`docs/configuration.zh-CN.md`：`| `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关** |` 改为：
+
+```markdown
+| `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关**；压缩边界的采集另会唤醒一轮（architecture §7.1） |
+```
 
 - [ ] **Step 7: 核对与提交**
 
 Run:
 
 ```bash
-cd /private/tmp/lt-bench-k-wt && for f in api architecture integrations deployment frozen-contracts; do for l in "" .zh-CN; do printf '%s%s: ' "$f" "$l"; grep -c -i "compact" docs/$f$l.md; done; done
+cd /private/tmp/lt-bench-k-wt && for f in api architecture integrations deployment frozen-contracts configuration; do for l in "" .zh-CN; do printf '%s%s: ' "$f" "$l"; grep -c -E 'wk:dream|--compact|压缩边界|compaction-boundary' docs/$f$l.md; done; done; git -C /private/tmp/lt-bench-k-wt diff --name-only
 ```
 
-Expected: 十个文件每个都 ≥ 1（`deployment` 两语各 1 条新句即可）
-
-Run: `cargo test -p lingtai-cli docs` 与 `cargo test --workspace --doc` 里有文档一致性守卫的话应全绿（没有就跳过——全量门会兜底）
-Expected: 无红
+Expected: 十二个文件每个计数 ≥ 1；`diff --name-only` 列出的恰好是这十二个文件（没有别的）。
 
 ```bash
-git -C /private/tmp/lt-bench-k-wt add docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/integrations.md docs/integrations.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md
-git -C /private/tmp/lt-bench-k-wt commit -m "docs: 压缩边界联动 dream 两语记档——capture 加法键 compact、session flush --compact、precompact.sh 登记职责与升级须重装、唤醒循环规则与新计数器、时代契约第 11 条"
+git -C /private/tmp/lt-bench-k-wt add docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/integrations.md docs/integrations.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md docs/configuration.md docs/configuration.zh-CN.md
+git -C /private/tmp/lt-bench-k-wt commit -m "docs: 压缩边界联动 dream 两语记档——capture 加法键 compact、session flush --compact、precompact.sh 登记职责与升级须重装、唤醒循环规则与新计数器、时代契约第 11 条、schedule_secs 说明"
+git -C /private/tmp/lt-bench-k-wt log --oneline -1
+git -C /private/tmp/lt-bench-k-wt status --short
 ```
 
-（`docs/configuration.md` 若在 Step 6 改了，一并 add。）
+Expected: 提交落在 `bench-k-compact-wake`；最后一条 `status` 无输出。
 
 ---
+
 
 ### Task 9: 全量门、验收与变异核验（主控执行，不派实现者）
 
