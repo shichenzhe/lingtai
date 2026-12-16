@@ -1440,3 +1440,90 @@ async fn superuser_writes_transcripts_for_another_owner() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body.as_array().unwrap().len(), 1, "超管本人一行：{body}");
 }
+
+// ---- 压缩边界采集：落库后留 dream 唤醒标记 ----
+
+/// 一份带占位符的 capture 请求体；`"COMPACT"` 换成想要的键片段。
+const COMPACT_CAPTURE: &str = r#"{"kind":"transcript","payload":{"machine":"mac-k","project":"lingtai","session_id":"s-compact","agent":"claude-code","content":"压缩前的一段对话""COMPACT"}}"#;
+
+/// 发一次 capture，返回（状态码, 库里的唤醒标记）。
+async fn capture_and_marker(body: String) -> (StatusCode, Option<String>) {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let resp = build_router(st)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capture")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let marker = lt
+        .store
+        .get_dream_state(lingtai_dream::WAKE_KEY)
+        .await
+        .unwrap();
+    (resp.status(), marker)
+}
+
+/// 带 `compact: true` → 204、行照常落库、dream_state 里有唤醒标记（值 = ULID）。
+#[tokio::test]
+async fn capture_with_compact_sets_the_wake_marker() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let resp = build_router(st)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capture")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    COMPACT_CAPTURE.replace("\"COMPACT\"", ",\"compact\":true"),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let rows = lt
+        .store
+        .unprocessed_transcripts(None, 10, false)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "采集照常落库");
+    let marker = lt
+        .store
+        .get_dream_state(lingtai_dream::WAKE_KEY)
+        .await
+        .unwrap()
+        .expect("落库后有唤醒标记");
+    assert_eq!(marker.len(), 26, "标记值是 ULID：{marker}");
+}
+
+/// 缺键、false、字符串 "true"（不是严格布尔）→ 都 204、都不置标记。
+#[tokio::test]
+async fn capture_without_a_true_compact_leaves_no_marker() {
+    for keys in ["", ",\"compact\":false", ",\"compact\":\"true\""] {
+        let (status, marker) =
+            capture_and_marker(COMPACT_CAPTURE.replace("\"COMPACT\"", keys)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "键片段 {keys:?}");
+        assert!(marker.is_none(), "键片段 {keys:?} 不该置标记：{marker:?}");
+    }
+}
+
+/// 采集被拒（at 畸形 → 400）时不置标记。
+#[tokio::test]
+async fn rejected_capture_leaves_no_marker() {
+    let (status, marker) = capture_and_marker(COMPACT_CAPTURE.replace(
+        "\"COMPACT\"",
+        ",\"compact\":true,\"at\":\"not-a-timestamp\"",
+    ))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(marker.is_none(), "没落库就不置标记：{marker:?}");
+}

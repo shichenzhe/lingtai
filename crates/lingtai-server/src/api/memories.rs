@@ -946,6 +946,8 @@ pub(super) async fn list_memories(
 /// （spec 2026-11-28）transcript payload 可选 `untrusted`
 /// （bool，缺省 false 零漂移）= 外部上下文标记——行照常落库（读面/
 /// `lt:t:` 溯源照常），encode 门下推排除（不可信会话不进提炼）。
+/// transcript payload 可选 `compact`（bool，缺省 false）= 压缩边界的采集：
+/// 落库后留 dream 唤醒标记，提炼不等下一个定时轮。
 pub(super) async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -968,8 +970,43 @@ pub(super) async fn capture(
         Ok(o) => o,
         Err(resp) => return *resp,
     };
+    // 压缩边界的采集（payload.compact 严格布尔 true）：落库后留唤醒标记，
+    // dream 调度循环取走即开一轮——不等下一个定时轮。采集与提炼可以不在
+    // 同一进程，标记走库；旧 serve 忽略这个键，混用安全。
+    let compact = ev.kind == "transcript"
+        && ev
+            .payload
+            .get("compact")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    let session_id = ev
+        .payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     match capture_event(&st.lt, ev, &actor, &owner).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if compact {
+                let wake = ulid::Ulid::new().to_string();
+                match st
+                    .lt
+                    .store
+                    .set_dream_state(lingtai_dream::WAKE_KEY, &wake)
+                    .await
+                {
+                    Ok(()) => tracing::debug!(
+                        wake = %wake,
+                        session_id = session_id.as_deref().unwrap_or(""),
+                        "capture：压缩边界采集已落库，留 dream 唤醒标记"
+                    ),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "capture：写 dream 唤醒标记失败（下次定时轮兜底）"
+                    ),
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => error_response(e),
     }
 }
