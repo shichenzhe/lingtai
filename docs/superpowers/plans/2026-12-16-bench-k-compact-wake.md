@@ -1406,9 +1406,7 @@ pub fn spawn_dream_scheduler_with_wake(
         },
         |st: &mut DreamLoop| {
             let store = Arc::clone(&st.lt.store);
-            sched::boxed_wake(async move {
-                store.take_dream_state(lingtai_dream::WAKE_KEY).await
-            })
+            sched::boxed_wake(async move { store.take_dream_state(lingtai_dream::WAKE_KEY).await })
         },
     )
 }
