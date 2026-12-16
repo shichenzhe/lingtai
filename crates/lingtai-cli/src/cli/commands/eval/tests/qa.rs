@@ -1,6 +1,9 @@
 //! QA-judge 链与上下文面（打分链 / context-date / bootstrap 上下文 /
 //! per_query / token 计量）。
 use super::*;
+// 判分三符号显式导入：消费点在本文件（mod.rs 的 use 链对 bin 面是
+// 未使用导入——判分调用已收进 qa::judge_complete）
+use crate::cli::commands::eval::qa::{JUDGE_MAX_TOKENS, JUDGE_SYSTEM_PROMPT};
 
 // ---- M29 Task 1：QA-judge 链（--qa-judge；检索 top-k → chat 生成 → judge 0/1） ----
 

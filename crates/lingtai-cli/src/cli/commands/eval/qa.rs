@@ -300,6 +300,41 @@ pub(super) fn qa_gen_empty_skip_line(n: usize) -> String {
     format!("qa-judge: {n} queries skipped (empty content after retry)")
 }
 
+/// judge 调用 + 空 content 单次重试（判分端点间歇性空正文——重试一次；
+/// 仍空 → `Ok(None)` 该问跳过判分，调用方计数不炸整评测）。非空 content
+/// 失败原样上抛（配置性失败不静默——与 [`qa_generate`] 同口径）。
+pub(super) async fn judge_complete(
+    client: &lingtai_llm::ChatClient,
+    question: &str,
+    gold: &str,
+    candidate: &str,
+) -> Result<Option<String>> {
+    let user = judge_user(question, gold, candidate);
+    match client
+        .complete(JUDGE_SYSTEM_PROMPT, &user, JUDGE_MAX_TOKENS)
+        .await
+    {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_empty_content_err(&e) => {
+            match client
+                .complete(JUDGE_SYSTEM_PROMPT, &user, JUDGE_MAX_TOKENS)
+                .await
+            {
+                Ok(v) => Ok(Some(v)),
+                Err(e2) if is_empty_content_err(&e2) => Ok(None),
+                Err(e2) => Err(e2),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// judge 空 content 重试后仍空的跳过计数行（stderr 汇总；qa_gen_empty_skip_line
+/// 同款先例——分母透明不静默缩）。
+pub(super) fn judge_empty_skip_line(n: usize) -> String {
+    format!("qa-judge: {n} queries skipped (judge empty content after retry)")
+}
+
 /// QA 生成调用 + 空 content 单问重试（d-prod 实测：特定 query
 /// 稳定触发 omlx thinking 空正文——fail-fast 一次即崩整评测，两次跑数
 /// 同位置挂）。空 content → 原样重试 1 次（同 prompt 同参数）：重试

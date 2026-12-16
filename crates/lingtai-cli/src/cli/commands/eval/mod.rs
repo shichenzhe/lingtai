@@ -44,11 +44,11 @@ use pipeline::{
     turn_session_key,
 };
 use qa::{
-    JUDGE_MAX_TOKENS, JUDGE_SYSTEM_PROMPT, QA_CONTEXT_TOP, QA_PROGRESS_EVERY,
-    QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat, bootstrap_context_hits, ensure_qa_answers,
-    fetch_graph_hits, judge_user, merge_bootstrap_hits, parse_judge_form, qa_answer_of,
-    qa_chat_cfg, qa_context, qa_context_graph_block, qa_context_narrowed_note,
-    qa_context_transcripts, qa_gen_empty_skip_line, qa_generate, qa_progress_line, qa_skip_line,
+    QA_CONTEXT_TOP, QA_PROGRESS_EVERY, QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat,
+    bootstrap_context_hits, ensure_qa_answers, fetch_graph_hits, judge_complete,
+    judge_empty_skip_line, merge_bootstrap_hits, parse_judge_form, qa_answer_of, qa_chat_cfg,
+    qa_context, qa_context_graph_block, qa_context_narrowed_note, qa_context_transcripts,
+    qa_gen_empty_skip_line, qa_generate, qa_progress_line, qa_skip_line,
 };
 use report::{
     DatasetInfo, EvalReport, LatencyMetrics, PerQueryScore, PipelineInfo, QaJudgeMetrics, SubsetQa,
@@ -622,6 +622,9 @@ async fn eval_body_sow(
     // 分母——报告 n 相应减一；stderr 汇总行在循环后；fail-fast 崩整
     // 评测的跑数阻断修复）
     let mut qa_gen_empty = 0usize;
+    // judge 空 content 重试后仍空的跳过计数（判分端点间歇抖动——该问不进
+    // QA 分母，与生成空 content 同口径）
+    let mut qa_judge_empty = 0usize;
     // answerer 生成的 usage 逐题累计（complete_with_usage；judge 沿
     // complete 不计量）——qa=None 时零累计不动（零漂移）
     let mut qa_prompt_tokens = 0u64;
@@ -787,16 +790,18 @@ async fn eval_body_sow(
                         qa_completion_tokens += completion.completion_tokens;
                         let generated = completion.content;
                         // 判分端点分离：LINGTAI_EVAL_JUDGE_TOML 配置时
-                        // judge 走独立客户端（同模型偏差分离），缺席沿主客户端
+                        // judge 走独立客户端（同模型偏差分离），缺席沿主客户端。
+                        // 空正文单次重试，仍空 → 跳过该问判分（计数不炸整评测）
                         let judge = chat.judge_client.as_ref().unwrap_or(&chat.client);
-                        let verdict = judge
-                            .complete(
-                                JUDGE_SYSTEM_PROMPT,
-                                &judge_user(&c.query, gold, &generated),
-                                JUDGE_MAX_TOKENS,
-                            )
+                        let Some(verdict) = judge_complete(judge, &c.query, gold, &generated)
                             .await
-                            .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
+                            .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?
+                        else {
+                            if is_base {
+                                qa_judge_empty += 1;
+                            }
+                            continue;
+                        };
                         let (s, parsed) = parse_judge_form(&verdict, chat.judge_form.lenient());
                         // sweep per-k 累计（开才 Some；parse fail 计 0.0 与
                         // 主口径一致——读数不掺假即不删样本）
@@ -939,6 +944,11 @@ async fn eval_body_sow(
     // 不静默缩分母（qa_gen_empty_skip_line）
     if qa.is_some() && qa_gen_empty > 0 {
         eprintln!("{}", qa_gen_empty_skip_line(qa_gen_empty));
+    }
+    // judge 空 content 跳过计数（判分端点间歇抖动，重试后仍空）——
+    // 同款分母透明（judge_empty_skip_line）
+    if qa.is_some() && qa_judge_empty > 0 {
+        eprintln!("{}", judge_empty_skip_line(qa_judge_empty));
     }
     // transcript 通道命中汇总：pipeline 臂的「通道非空」可观测
     // 信号（recall 数字之外的冒烟/消融读数面）；memory 臂恒 0 不出
