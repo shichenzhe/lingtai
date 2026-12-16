@@ -1597,3 +1597,140 @@ git -C /private/tmp/lt-bench-l-wt status --short
 ```
 
 Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
+
+---
+
+### Task 5: 导出、导入与用户数据导出
+
+**Files:**
+- Modify: `crates/lingtai-store/src/export.rs:213-270`（`memory_md`）
+- Modify: `crates/lingtai-cli/src/cli/commands/memories/import_mem/parsers.rs`（`ParsedEntry` 64 起、`parse_mirror` 424-466、tests 模块）、`import_mem/mod.rs:287-293`（upsert 请求体）及同文件 tests（夹具 470、期望体 580）
+- Modify: `crates/lingtai-server/src/api/users.rs:609-628`（`memory_jsonl`）
+- Test: `crates/lingtai-memory/tests/export_facade.rs`、`crates/lingtai-server/tests/user_export_purge.rs`
+
+**Interfaces:**
+- Consumes: Task 1 的 `Memory.pinned`；Task 3 的 upsert-by-source 请求体键 `pinned`
+- Produces: 导出 frontmatter 条件键 `pinned: true`；`ParsedEntry.pinned: Option<bool>`；导入请求体透传；用户数据导出 jsonl 多一个 `pinned` 键。没有生产代码上的新接口。
+
+- [ ] **Step 1: 写用例（先失败）**
+
+`crates/lingtai-memory/tests/export_facade.rs` 的 `export_occurred_at_line_only_when_differs_from_created` 之后加：
+
+```rust
+/// 置顶位进导出：置顶行写 `pinned: true`；未置顶行不出键（既有导出形态
+/// 零漂移）。
+#[tokio::test]
+async fn export_pinned_line_only_when_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open(dir.path()).unwrap();
+    let mut pinned = nm("被置顶的常驻记忆");
+    pinned.pinned = Some(true);
+    let pinned = lt.add(pinned).await.unwrap();
+    let plain = lt.add(nm("普通记忆不置顶")).await.unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let root = lt.export_md(out.path()).await.unwrap();
+    let path_of = |id: &str| root.join("personal/hjx/memories").join(format!("{id}.md"));
+    let f = std::fs::read_to_string(path_of(&pinned.id)).unwrap();
+    assert!(f.contains("pinned: true\n"), "置顶行导出含置顶键：\n{f}");
+    let pf = std::fs::read_to_string(path_of(&plain.id)).unwrap();
+    assert!(!pf.contains("pinned:"), "未置顶行不出键：\n{pf}");
+}
+```
+
+`crates/lingtai-cli/src/cli/commands/memories/import_mem/parsers.rs` 的 tests 模块里 `mirror_reads_occurred_at` 之后加：
+
+```rust
+    /// mirror 读回置顶位（仅本家导出在置顶时写 `pinned: true`）；缺席或
+    /// 其它取值 → None（旧导出零漂移）。
+    #[test]
+    fn mirror_reads_pinned() {
+        let md = "---\ntype: semantic\nscope: personal:hjx\npinned: true\n---\n\n正文\n";
+        let es = parse_mirror(Path::new("x.md"), md).unwrap();
+        assert_eq!(es[0].pinned, Some(true));
+        let legacy = "---\ntype: episodic\n---\n\n正文\n";
+        let es = parse_mirror(Path::new("x.md"), legacy).unwrap();
+        assert_eq!(es[0].pinned, None, "旧导出不带该键");
+    }
+```
+
+`crates/lingtai-cli/src/cli/commands/memories/import_mem/mod.rs` 的 tests：夹具里的 `occurred_at: 2024-03-12T01:00:00.000000000Z\n---\n` 改为 `occurred_at: 2024-03-12T01:00:00.000000000Z\npinned: true\n---\n`（一处，470 行）；期望体的 `                "occurred_at": "2024-03-12T01:00:00.000000000Z",` 之后加 `                "pinned": true,`（一处，580 行）。
+
+`crates/lingtai-server/tests/user_export_purge.rs`：`                assert!(v["last_accessed_at"].is_null());` 之前加 `                assert!(v["pinned"].as_bool().is_some(), "pinned 恒在");`。
+
+- [ ] **Step 2: 跑新用例，确认失败**
+
+Run: `cargo test -p lingtai-memory --test export_facade pinned && cargo test -p lingtai-cli --lib mirror_reads_pinned && cargo test -p lingtai-server --test user_export_purge`
+Expected: 编译失败——`ParsedEntry` 没有 `pinned` 字段（E0609）；export_facade 的用例若先编译过则在 `f.contains("pinned: true\n")` 处失败。
+
+- [ ] **Step 3: 导出 frontmatter 条件键**
+
+`crates/lingtai-store/src/export.rs`：
+
+1. `memory_md` 上方文档的 `/// `occurred_at` 仅在发生时间 ≠ 创建时间时出键（mirror 读回透传）。` 之后加一行 `/// `pinned` 仅在置顶时出键（mirror 读回透传）。`。
+2. `occurred_line` 那段（`    };` 结尾）之后加：
+
+```rust
+    // 置顶位仅在置顶时写键（未置顶 = 缺省语义，写键徒增噪声；读回经
+    // upsert 透传）
+    let pinned_line = if m.pinned { "pinned: true\n" } else { "" };
+```
+
+3. 格式串里 `         {}{}{}{}\` 改为 `         {}{}{}{}{}\`；实参里的 `        occurred_line,` 之后加 `        pinned_line,`。
+
+- [ ] **Step 4: 镜像解析读回与透传**
+
+`crates/lingtai-cli/src/cli/commands/memories/import_mem/parsers.rs`：
+
+1. `ParsedEntry` 的 `occurred_at` 字段之后加：
+
+```rust
+    /// 置顶位（仅本家 mirror 读 `pinned:`——导出侧只在置顶时写键；经
+    /// upsert 请求体透传）。缺席 → None（不改动既有行的置顶位）。
+    pub pinned: Option<bool>,
+```
+
+2. `parse_mirror` 的 `    let occurred_at = ts_field("occurred_at");` 之后加：
+
+```rust
+    // `pinned:` 读回：本家导出只在置顶时写 `true`；缺席或其它取值 → None
+    let pinned = match fm_str(&fm, "pinned").map(str::trim) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    };
+```
+
+   同函数的 `ParsedEntry { … occurred_at, }` 里 `        occurred_at,` 之后加 `        pinned,`。
+3. 本文件其余每一个既有的 `ParsedEntry {` 字面量，在 `fired_at: None,`（或 `fired_at,`）之后补一行 `pinned: None,`（编译器会把每一处报出来）。
+
+`crates/lingtai-cli/src/cli/commands/memories/import_mem/mod.rs` 的 `                    "occurred_at": e.occurred_at,` 之后加：
+
+```rust
+                    // 本家 mirror 的置顶位读回透传（None → null 与缺席等价
+                    // ——端点保留既有行的置顶位）
+                    "pinned": e.pinned,
+```
+
+- [ ] **Step 5: 用户数据导出**
+
+`crates/lingtai-server/src/api/users.rs` 的 `        "occurred_at": m.occurred_at,` 之后加 `        "pinned": m.pinned,`。
+
+- [ ] **Step 6: 跑用例**
+
+Run: `cargo test -p lingtai-store -p lingtai-memory --test export_facade && cargo test -p lingtai-cli --lib import_mem && cargo test -p lingtai-server --test user_export_purge`
+Expected: 全绿（含 Step 1 的四个落点）。
+
+- [ ] **Step 7: lint、格式与提交**
+
+Run: `cargo clippy -p lingtai-store -p lingtai-cli -p lingtai-server --all-targets -- -D warnings && cargo fmt --all -- --check`
+Expected: 无输出。
+
+```bash
+git -C /private/tmp/lt-bench-l-wt add crates/lingtai-store/src/export.rs crates/lingtai-cli/src/cli/commands/memories/import_mem crates/lingtai-memory/tests/export_facade.rs crates/lingtai-server/src/api/users.rs crates/lingtai-server/tests/user_export_purge.rs
+git -C /private/tmp/lt-bench-l-wt commit -m "feat(export): 置顶位进导出往返——frontmatter 条件键 pinned、镜像读回与 upsert 透传、用户数据导出 jsonl 带 pinned"
+git -C /private/tmp/lt-bench-l-wt log --oneline -1
+git -C /private/tmp/lt-bench-l-wt status --short
+```
+
+Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
