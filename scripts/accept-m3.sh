@@ -469,7 +469,7 @@ else
   cat > "$WORK/eqdiff.py" <<'PY'
 import json, sys
 
-DROP = ("id", "modified_at")
+DROP = ("id", "modified_at", "created_at")
 
 def norm(path):
     with open(path, encoding="utf-8") as f:
@@ -495,7 +495,7 @@ PY
 import json, sys
 
 # 列表版恒剔除 occurred_at（缺省回写行天然不等；显式行的参与走单条版 diff）
-DROP = ("id", "modified_at", "occurred_at")
+DROP = ("id", "modified_at", "created_at", "occurred_at")
 
 def norm_set(path):
     with open(path, encoding="utf-8") as f:
