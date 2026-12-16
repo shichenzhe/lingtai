@@ -227,7 +227,7 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 
 | Section.key | Default | Description |
 |---|---|---|
-| `dream.schedule_secs` | 3600 | Scheduling interval (clamped ≥1); **0 = dream scheduler off**; a compaction-boundary capture also wakes a round (architecture §7.1) |
+| `dream.schedule_secs` | 3600 | Scheduling interval (clamped ≥1); **0 = dream scheduler off** (compaction wake is off with it — the marker stays until the first timer round after the scheduler is turned back on); while the scheduler is on, a compaction-boundary capture wakes an extra round — with an interval of 60 seconds or less the marker is always taken by a timer round instead (architecture §7.1) |
 | `dream.default_user` | `default` | The user that dream rows with owner=="default" map to (one same-source mapping consumed in two places: encode landing / profile aggregation; named owners always land on `personal:<owner>` and are unaffected) |
 | `dream.upgrade_scan` | 2000 | Recent-active episodic window scanned per round; 0 = upgrade pass off (includes approval reconciliation) |
 | `dream.merge_scan` | 1000 | Recent-active memory window scanned per round; 0 = merge pass off |
