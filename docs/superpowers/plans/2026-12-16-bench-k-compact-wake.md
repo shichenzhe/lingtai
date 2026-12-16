@@ -101,7 +101,11 @@ Expected: 编译失败，报 `no field 'compact'` 之类
 ```rust
         /// 与 --enqueue 连用：登记来自压缩边界（PreCompact hook），投递的每一段带
         /// 压缩标记，服务端落库后唤醒 dream 提炼
-        #[arg(long, requires = "enqueue")]
+        #[arg(
+            long,
+            requires = "enqueue",
+            conflicts_with_all = ["spawn", "drain", "status"]
+        )]
         compact: bool,
 ```
 
@@ -184,7 +188,7 @@ fn compact_flag_roundtrips_and_old_records_read_false() {
     let mut c = rec(&t, "2026-12-16T01:00:00Z");
     c.compact = true;
     assert_eq!(serde_json::to_value(&c).unwrap()["compact"], true);
-    let plain = serde_json::to_value(&rec(&t, "2026-12-16T01:00:00Z")).unwrap();
+    let plain = serde_json::to_value(rec(&t, "2026-12-16T01:00:00Z")).unwrap();
     assert!(plain.get("compact").is_none(), "普通记录不带键：{plain}");
     let old = r#"{"transcript_path":"/x/a.jsonl","session_id":"s","project":"p","enqueued_at":"2026-12-16T01:00:00Z"}"#;
     let back: PendingRecord = serde_json::from_str(old).unwrap();

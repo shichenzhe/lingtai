@@ -79,7 +79,7 @@ L21 的行尾注释改为「读走 stdin hook JSON（压缩登记时原样转交
 
 ### 3.3 CLI 登记
 
-- `SessionCommand::Flush` 加 `compact: bool`，`#[arg(long, requires = "enqueue")]`，帮助文案：「与 --enqueue 连用：登记来自压缩边界（PreCompact hook），投递的每一段带压缩标记，服务端落库后唤醒 dream 提炼」。
+- `SessionCommand::Flush` 加 `compact: bool`，`#[arg(long, requires = "enqueue", conflicts_with_all = ["spawn", "drain", "status"])]`（`requires` 单挂会被 clap 的「被要求的旗标与在场旗标互斥」豁免放过，故与 `--enqueue` 同样双挂互斥），帮助文案：「与 --enqueue 连用：登记来自压缩边界（PreCompact hook），投递的每一段带压缩标记，服务端落库后唤醒 dream 提炼」。
 - `PendingRecord` 加 `#[serde(default, skip_serializing_if = "std::ops::Not::not")] pub compact: bool`（旧二进制写的记录读得回）。
 - `execute` 的 `--enqueue` 路径：`rec.compact = a.compact || 既有待发记录的 compact`。同路径已有待发记录（读 `pending/<record_name>.json`，读不出或不存在按 false）且它是压缩登记时，新登记保留该位——压缩登记还没投递就会话结束再来登记，不丢唤醒意图（R-K-11）。其余字段的覆盖语义不变（新登记不欠旧记录的账）。
 - `main.rs` 接线随动。
