@@ -42,14 +42,14 @@
 
 ### 3.1 I-A 人审
 
-- 语料：**LoCoMo locomo10 母库**（10 会话 / 5882 轮 → `--sow pipeline` 播种 transcripts → dream〔chat + `[dream.entity_graph] enabled`〕跑至 encode 与实体双收敛），冻结后作全批唯一母库。
+- 语料：**LoCoMo locomo10 → 5 会话母库**（conv-41/42/43/47/48，3342 轮 → `--sow pipeline` 播种 transcripts → dream〔chat + `[dream.entity_graph] enabled`〕跑至 encode 扫描全覆盖与实体双收敛；encode_prompt 用**评测专用域适配 personal-facts 契约**经 `[dream] encode_prompt` 覆盖——生产 coding-Agent 契约在生活方式语料上结构性低蒸馏，批 J M91 同款教训，R-I-12），冻结后作全批唯一母库。
 - 抽样：实体层与关系层分层抽样各 ≥60 条（canonical 实体按度数分层；关系按 predicate 长尾分层），盲序呈现（不含抽取置信信息），审计口径 = 对照 source_memory_id 的记忆原文判「实体名规范 / 类型恰当」「三元组关系被原文支持」，二元判（对/错）+ 错误类型标注（幻觉 / 过泛 / 类型错 / 关系曲解）。
 - 通过线（M47 门）：实体准确率 ≥80% 且关系准确率 ≥80%。人审者是控制者（Claude）——读数记「模型人审」并保留抽样清单与逐条判定供复核；基线 = archive 那轮 n=20 点估计 85%（本批 ≥60 分层样本是对它的统计强度升级）。
 
 ### 3.2 I-B 双臂增益
 
 - **eval 加 graph 臂**（评测代码，已落）：`--qa-context-graph` 旗——QA 上下文在 title+body 块之后追加 graph_hits 三元组文本（`实体 -谓词-> 实体`，逐 personal scope 锚定取数：synth 槽 + `personal:default`〔蒸馏库落点〕）；臂间唯一差异 = 该块之有无。判分端点分离：`LINGTAI_EVAL_JUDGE_TOML` 独立判分客户端（生成与判分异模型异家族）。
-- 跑法：母库 = **5/10 会话**（conv-41/42/43/47/48，3342 轮 → 预期 ~750 蒸馏记忆，量级对齐 M47 devlog 748 先例；10 会话全量的 encode 长尾不可行——glm-5.4 代理实测节奏外推 40 小时）；写入时校验关（`[governance] audit_on_write = false`——批 J 仪器本无此 pass，check 逐记忆调用是节奏主因之一）；母库副本 × 两臂 × **重跑 ≥3**（重跑种子 = 生成/判分采样噪声；母库单一 = 语料生成方差不测，记局限）；题集 = 5 会话题池 1120 的确定性子采样 **n=600**（分类保比例、RNG 42）；`--qa-per-query` 落逐题明细。检索两臂同形态（纯 BM25——代理无 embedding 路由，仪器差异记档）。
+- 跑法：母库 = **5/10 会话**（conv-41/42/43/47/48，3342 轮；glm-5.4 域适配 prompt 蒸馏，量程以收敛实测为准——R-I-11/R-I-12；10 会话全量的 encode 长尾不可行——glm-5.4 代理实测节奏外推 40 小时）；写入时校验关（`[governance] audit_on_write = false`——批 J 仪器本无此 pass，check 逐记忆调用是节奏主因之一）；母库副本 × 两臂 × **重跑 ≥3**（重跑种子 = 生成/判分采样噪声；母库单一 = 语料生成方差不测，记局限）；题集 = 5 会话题池 1120 的确定性子采样 **n=600**（分类保比例、RNG 42）；`--qa-per-query` 落逐题明细。检索两臂同形态（纯 BM25——代理无 embedding 路由，仪器差异记档；`[search] transcript_enabled` 不开——测生产缺省形态下图块的边际，段全文在场会淹没图块贡献）。
 - **通过线（预登记）**：两臂逐重跑 accuracy 差全同号且均值 ≥ +3.2pp（仓库噪声带）；或 B 类找回 ≥2 条全 miss 题（M47 门；B 类 = adversarial / hop 类题——跨记忆链式查询）——两条过其一记「增益成立」，都不过记「增益不成立」。
 - 库隔离：每臂每次重跑用母库的**新副本**（recency 回写互污的既有教训；pipeline 臂 transcripts 重播幂等）。
 
