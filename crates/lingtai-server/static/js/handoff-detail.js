@@ -126,7 +126,7 @@ async function runAction(act, btn) {
       // 输入型动作：确认键用具体动词（改派 / 婉拒），不是「保存」
       okText: isRedirect ? t("hdo.rd.ok") : t("hdo.decline.ok"),
       fields: isRedirect
-        ? [{ name: "to_user", label: t("hdo.rd.f.to"), required: true, placeholder: t("hdo.ph.touser") }]
+        ? [{ name: "to_user", label: t("hdo.rd.f.to"), required: true, placeholder: t("hdo.rd.ph.to") }]
         : [{ name: "reason", label: t("hdo.decline.f.reason") }],
       onSubmit: async (v, h) => {
         await api(`/api/handoffs/${encodeURIComponent(id)}/${act}`, {
