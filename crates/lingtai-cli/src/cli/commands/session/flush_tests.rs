@@ -738,6 +738,10 @@ async fn drain_delivers_redacted_segments_with_event_time() {
     );
     assert_eq!(first["payload"]["agent"], "claude-code");
     assert!(
+        first["payload"].get("compact").is_none(),
+        "普通登记不带 compact 键（既有请求体零漂移）"
+    );
+    assert!(
         first["payload"].get("owner").is_none(),
         "owner 不发送（服务端身份面）"
     );
@@ -3144,4 +3148,238 @@ fn compact_flag_survives_a_later_plain_registration() {
     let all = spool.pending().unwrap();
     let (_, b) = all.iter().find(|(_, r)| r.transcript_path == t2).unwrap();
     assert!(!b.compact, "普通登记重复仍是普通登记");
+}
+
+// ---- 压缩边界登记的投递 ----
+
+/// 压缩登记：每一段的请求体都带 `compact: true`；投递出队之后再登记是
+/// 新的一条、不带压缩位（唤醒已经发生过了）。
+#[tokio::test]
+async fn compact_record_carries_the_compact_key_on_every_segment() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .and(body_partial_json(
+            serde_json::json!({"payload": {"compact": true}}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2)
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = transcript(
+        tmp.path(),
+        "compact.jsonl",
+        &[
+            ("2026-12-16T01:00:00.000Z", "first window"),
+            ("2026-12-16T03:00:00.000Z", "later window"),
+        ],
+    );
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T03:05:00Z"), true)
+        .unwrap();
+    let rep = drain(&spool, &base, None, None, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.segments, rep.failed, rep.pending),
+        (1, 2, 0, 0),
+        "两段都带着压缩标记送达"
+    );
+    srv.verify().await;
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T04:00:00Z"), false)
+        .unwrap();
+    let all = spool.pending().unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(!all[0].1.compact, "出队之后的登记是新的一条");
+}
+
+/// 图片描述栈的测试装配：带一张图的会话文件 + 指向桩端点的 vision 配置。
+/// 返回（会话文件路径, VisionCfg, 缓存目录, 原料目录）。
+fn one_image_session(
+    dir: &Path,
+    vision: &wiremock::MockServer,
+) -> (PathBuf, lingtai_llm::ChatCfg, PathBuf, PathBuf) {
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let t = dir.join("img.jsonl");
+    let line = r#"{"type":"user","timestamp":"2026-12-16T01:00:00.000Z","message":{"content":[{"type":"text","text":"看这张图"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}]}}"#
+        .replace("{PNG_B64}", PNG_B64);
+    std::fs::write(&t, line).unwrap();
+    let cache = dir.join("imgcache");
+    let raw = dir.join("imgraw");
+    let vcfg = lingtai_llm::ChatCfg {
+        base_url: vision.uri(),
+        model: "test-vlm".to_string(),
+        ..Default::default()
+    };
+    (t, vcfg, cache, raw)
+}
+
+/// 压缩登记有图片没描述成（图片模型报错）就不投递：一个请求都不发、记录移出
+/// 待发、不计送达。占位行换成描述会改变同一段内容，结束那次会被判成改写。
+#[tokio::test]
+async fn compact_record_with_a_failed_image_description_is_not_delivered() {
+    use crate::cli::commands::session::ingest::VisionCtx;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (vision, _) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(vision)
+        .await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let (t, vcfg, cache, raw) = one_image_session(tmp.path(), vision);
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T01:05:00Z"), true)
+        .unwrap();
+    let stack = VisionStack::new(&VisionCtx {
+        cfg: &vcfg,
+        cache_dir: Some(&cache),
+        raw_dir: Some(&raw),
+    })
+    .unwrap();
+    let rep = drain_with(
+        &spool,
+        &base,
+        None,
+        Some(&stack),
+        Duration::from_secs(10),
+        &mut |_| {},
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.segments, rep.failed, rep.pending),
+        (0, 0, 0, 0),
+        "没发过请求：不计送达也不算失败，记录移出待发"
+    );
+    assert!(
+        srv.received_requests().await.unwrap().is_empty(),
+        "一个请求都不发"
+    );
+    assert!(
+        !spool.claim_dir().join(record_name(&t)).exists(),
+        "认领件已删"
+    );
+}
+
+/// 图片模型卡住、到总时限也没描述完：压缩登记同样不投递（普通登记是到点带
+/// 占位行照常上送，见 image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_drain）。
+#[tokio::test]
+async fn compact_record_whose_image_description_times_out_is_not_delivered() {
+    use crate::cli::commands::session::ingest::VisionCtx;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (vision, _) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+        .mount(vision)
+        .await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let (t, vcfg, cache, raw) = one_image_session(tmp.path(), vision);
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T01:05:00Z"), true)
+        .unwrap();
+    let stack = VisionStack::new(&VisionCtx {
+        cfg: &vcfg,
+        cache_dir: Some(&cache),
+        raw_dir: Some(&raw),
+    })
+    .unwrap();
+    let rep = drain_with(
+        &spool,
+        &base,
+        None,
+        Some(&stack),
+        Duration::from_millis(300),
+        &mut |_| {},
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.segments, rep.failed, rep.pending),
+        (0, 0, 0, 0)
+    );
+    assert!(
+        srv.received_requests().await.unwrap().is_empty(),
+        "一个请求都不发"
+    );
+}
+
+/// 图片都描述成了：压缩登记照常投递，请求体带描述与压缩标记。
+#[tokio::test]
+async fn compact_records_with_fully_described_images_is_delivered() {
+    use crate::cli::commands::session::ingest::VisionCtx;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (vision, _) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "一个红色方块"}}]
+        })))
+        .expect(1)
+        .mount(vision)
+        .await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .and(body_partial_json(
+            serde_json::json!({"payload": {"compact": true}}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let (t, vcfg, cache, raw) = one_image_session(tmp.path(), vision);
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T01:05:00Z"), true)
+        .unwrap();
+    let stack = VisionStack::new(&VisionCtx {
+        cfg: &vcfg,
+        cache_dir: Some(&cache),
+        raw_dir: Some(&raw),
+    })
+    .unwrap();
+    let rep = drain(&spool, &base, None, Some(&stack), &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.segments, rep.failed), (1, 1, 0));
+    let reqs = srv.received_requests().await.unwrap();
+    let content: String =
+        serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap()["payload"]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert!(
+        content.contains("] 一个红色方块"),
+        "描述接在占位行后面：{content}"
+    );
+    srv.verify().await;
 }

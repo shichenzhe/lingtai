@@ -602,18 +602,23 @@ pub(crate) struct DrainReport {
 }
 
 /// 逐段 POST /api/capture；任一段失败即返回那一段的归类（已送出的段幂等，
-/// 重送无害）。
+/// 重送无害）。`compact` = 压缩边界的采集：每段带加法键 `compact: true`
+/// （服务端落库后唤醒 dream）；false 时请求体与从前逐字节相同。
 async fn post_segments(
     http: &reqwest::Client,
     base: &reqwest::Url,
     segs: &[IngestSegment],
+    compact: bool,
 ) -> std::result::Result<usize, Failure> {
     let machine = machine_name();
     let url = base
         .join("/api/capture")
         .map_err(|e| Failure::Permanent(e.to_string()))?;
     for seg in segs {
-        let body = segment_body(&machine, seg);
+        let mut body = segment_body(&machine, seg);
+        if compact {
+            body["payload"]["compact"] = serde_json::Value::Bool(true);
+        }
         let sent = http.post(url.clone()).json(&body).send().await;
         match sent {
             Ok(resp) if !resp.status().is_success() => return Err(classify_status(resp.status())),
@@ -634,13 +639,13 @@ struct Ctx<'a> {
     vision_budget: Duration,
 }
 
-/// 一条待发记录 → 段：读会话文件、解析、图片描述。会话键取文件名去扩展
-/// 名，与 `session ingest` 同键（两条路径写同一批行）；出错只会是永久的
-/// （源文件不在、读不出来），Err 是原因。
+/// 一条待发记录 → （段, 是否有图片没描述成）：读会话文件、解析、图片描述。
+/// 会话键取文件名去扩展名，与 `session ingest` 同键（两条路径写同一批行）；
+/// 出错只会是永久的（源文件不在、读不出来），Err 是原因。
 async fn prepare(
     ctx: &Ctx<'_>,
     rec: &PendingRecord,
-) -> std::result::Result<Vec<IngestSegment>, String> {
+) -> std::result::Result<(Vec<IngestSegment>, bool), String> {
     let Ctx {
         vision,
         vision_budget,
@@ -657,6 +662,8 @@ async fn prepare(
         .unwrap_or_else(|| rec.session_id.clone());
     let ad = ClaudeCodeAdapter;
     let mut raw = ad.parse_text(&text, &session_key, &rec.project);
+    let images = raw.images.len();
+    let mut undescribed = false;
     // 图片描述与 session ingest 同一步（配了 [llm.vision] 才做）：三个采集面
     // 写同一批行，内容不一致会被判成改写、连带软失效派生出来的记忆
     if let Some(v) = vision {
@@ -674,6 +681,8 @@ async fn prepare(
                 (0, 0)
             }
         };
+        // 超时时内层的结果拿不回来（按 0 计）：没处理的张数自然对不上
+        undescribed = fail > 0 || ok + fail < images;
         tracing::debug!(ok, fail, "session flush：图片描述");
     }
     let (segs, st) = segments_of(&ad, vec![raw]);
@@ -683,7 +692,7 @@ async fn prepare(
         redacted = %st.redacted.len(),
         "session flush：解析完成"
     );
-    Ok(segs)
+    Ok((segs, undescribed))
 }
 
 /// 旧版待发目录这一回转送到哪一步。
@@ -796,7 +805,9 @@ async fn deliver_legacy(
     if segs.is_empty() {
         return Err(Failure::Permanent("no_segments".into()));
     }
-    post_segments(http, base, &segs).await.map(|_| Some(()))
+    post_segments(http, base, &segs, false)
+        .await
+        .map(|_| Some(()))
 }
 
 /// 删文件；已经不在不算错（列举之后被别的进程或用户删了）。
@@ -874,8 +885,8 @@ async fn handle(
 ) -> Result<Disposition> {
     // 解析这一回只做一次：退避重试的是上送，不是解析（图片描述有总时限，
     // 每次重试都重做的话一条记录最长等九个时限）。解析出错只会是永久的
-    let segs = match prepare(ctx, rec).await {
-        Ok(segs) => segs,
+    let (segs, undescribed) = match prepare(ctx, rec).await {
+        Ok(x) => x,
         Err(reason) => {
             tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：永久失败，挪进 failed");
             ctx.spool
@@ -884,8 +895,20 @@ async fn handle(
             return Ok(Disposition::Failed);
         }
     };
+    // 压缩边界的登记若有图片没描述成就不投递：占位行换成描述会改变同一段
+    // 内容，会话结束那次会被判成改写、连带软失效。宁可这次不采（会话结束
+    // 照常）。着落与空会话相同——没发过请求，不计送达。
+    if rec.compact && undescribed {
+        tracing::warn!(session = %rec.session_id, "session flush：压缩边界的登记有图片没描述成，这次不投递（会话结束时照常采集）");
+        fs::remove_file(claimed).with_context(|| format!("删 {} 失败", claimed.display()))?;
+        if let Err(e) = ctx.spool.forget_failure(claimed) {
+            tracing::warn!(error = %e, "session flush：清 failed/ 里的旧副本失败");
+        }
+        backoff.reset();
+        return Ok(Disposition::Delivered(0));
+    }
     loop {
-        match post_segments(ctx.http, ctx.base, &segs).await {
+        match post_segments(ctx.http, ctx.base, &segs, rec.compact).await {
             Ok(segments) => {
                 fs::remove_file(claimed)
                     .with_context(|| format!("删 {} 失败", claimed.display()))?;
