@@ -1269,7 +1269,8 @@ async fn pool_gates_claim_done_decline() {
         "团队成员可见但不可 done（第二道角色门）"
     );
 
-    // 超管 accept → 403（recipient-only：is_super 不豁免，沿定向单口径）
+    // 超管 accept → 403（recipient-only：is_super 不豁免，沿定向单口径；
+    // root 零团队——成员资格来自花名册，与超管位无关）
     let p4 = create_pool(&app, &alice).await;
     let resp = bearer(
         &app,
@@ -1280,6 +1281,38 @@ async fn pool_gates_claim_done_decline() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "超管认领他人池单 403");
+
+    // Important-1：超管恰是目标团队花名册成员 → 认领未认领池单 200
+    // （spec §3.3 角色门公式对超管同样成立——成员资格来自花名册；超管
+    // 短路留下的空 my_teams 不得吃掉这一支）。显式投 team:y（root 在
+    // team:y，alice 不在也能显式建）
+    join_team(&lt, "team:y", "root").await;
+    let resp = bearer(
+        &app,
+        &alice,
+        "POST",
+        "/api/handoffs",
+        &handoff_body_team("team:y"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let p6 = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = bearer(
+        &app,
+        &root,
+        "POST",
+        &format!("/api/handoffs/{p6}/accept"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "目标团队成员超管认领池单应 200（spec 公式对超管成立）"
+    );
+    let v = json_body(resp).await;
+    assert_eq!(v["to_user"], "root", "认领物化 to_user = 超管本人");
+    assert_eq!(v["to_team"], "team:y", "认领后 to_team 保留");
 
     // decline：池单（认领前）成员 → 403（角色门 to only，池单恒空不中）
     let p5 = create_pool(&app, &alice).await;

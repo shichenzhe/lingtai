@@ -579,11 +579,23 @@ pub(super) async fn handoff_accept(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (rec, me, _is_super, actor, my_teams) =
+    let (rec, me, is_super, actor, my_teams) =
         match handoff_action_ctx(&st, &auth, &headers, &id).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
+    // Important-1：超管短路留下的空 my_teams 会让「恰是目标团队花名册
+    // 成员的超管」在池单认领门落 403——spec §3.3 角色门公式对超管同样
+    // 成立（成员资格来自花名册，与 is_super 无关）。仅此窄形（超管 ∧
+    // 未认领池单 ∧ 短路列表）补查一次，正常路径零开销
+    let my_teams = if is_super && rec.to_user.is_none() && my_teams.is_empty() {
+        match my_teams_for(&st, &me).await {
+            Ok(t) => t,
+            Err(e) => return error_response(e),
+        }
+    } else {
+        my_teams
+    };
     // 角色门（spec §3.3，含 to_user.is_none——认领前才可团队认领；已认领
     // 单 to_user 已物化，非接手成员落 403 而非 409）
     let can_claim = rec.to_user.as_deref() == Some(me.as_str())
