@@ -1481,3 +1481,131 @@ async fn legacy_pending_cross_scope_proposal_is_not_cleaned() {
         );
     }
 }
+
+/// 把一条已有记忆置顶：照旧行重建待写入形态，只把置顶位置真。
+async fn pin(lt: &Lingtai, m: &Memory) {
+    lt.update(
+        &m.id,
+        &NewMemory {
+            type_: m.type_.clone(),
+            scope: m.scope.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            confidence: m.confidence,
+            status: m.status.clone(),
+            tags: m.tags.clone(),
+            sources: m.sources.clone(),
+            expires_at: m.expires_at.clone(),
+            trigger_at: m.trigger_at.clone(),
+            fired_at: m.fired_at.clone(),
+            occurred_at: Some(m.occurred_at.clone()),
+            pinned: Some(true),
+        },
+        "human:hjx",
+        "pin",
+    )
+    .await
+    .unwrap();
+}
+
+/// 置顶的 episodic 原件不自动归档：同一条 semantic 指向一条普通原件与一条
+/// 置顶原件，只有普通原件归档；置顶原件 active、没有归档快照，warn 含其 id。
+#[tokio::test]
+async fn reconciliation_skips_pinned_originals() {
+    async fn plain_original(lt: &Lingtai, title: &str, body: &str) -> Memory {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some(title.into()),
+            body: body.into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let original =
+        plain_original(&lt, "普通原件", "被批准 semantic 正确引用的普通原件正文。").await;
+    let pinned_orig = plain_original(&lt, "置顶原件", "被人置顶的常驻原件正文。").await;
+    pin(&lt, &pinned_orig).await;
+    let _sem = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("已批准规则".into()),
+            body: "已被人工批准生效的语义规则正文。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![
+                format!("lt:e:{}", original.id),
+                format!("lt:e:{}", pinned_orig.id),
+            ],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap();
+
+    // warn 捕获：线程局部默认 subscriber（#[tokio::test] 单线程 runtime）
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+    drop(_guard);
+
+    assert_eq!(
+        rep.reconciled_archived, 1,
+        "置顶原件不进 reconciled_archived：{rep:?}"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory(&original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Archived,
+        "普通原件照常归档"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory(&pinned_orig.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Active,
+        "置顶原件不得被归档"
+    );
+    assert!(
+        versions_of(dir.path(), &pinned_orig.id)
+            .iter()
+            .all(|v| !v.2.starts_with("upgraded to ")),
+        "置顶原件不得落归档快照"
+    );
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains(&pinned_orig.id) && log.contains("pinned"),
+        "应有置顶原件跳过 warn（含 id）：{log}"
+    );
+}

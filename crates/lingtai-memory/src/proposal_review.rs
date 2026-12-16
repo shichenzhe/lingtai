@@ -43,11 +43,13 @@ pub enum ProposalReviewVerdict {
     KeepPending,
 }
 
-/// 域门槛（与判定分无关）：目标在个人域且不是 procedural——team /
-/// project 留人审，procedural 是 Agent 执行面不静默改写。判目标行而非
-/// 提案行：deprecate 提案的 type 恒为 feedback，不承载目标的豁免。
+/// 域门槛：目标在个人域、非 procedural、未置顶——team / project 与
+/// procedural 留人审，置顶是人定下的常驻内容。判目标行而非提案行：
+/// deprecate 提案的 type 恒为 feedback，不承载目标的豁免。
 pub fn in_auto_domain(target: &Memory) -> bool {
-    owner_of_scope(&target.scope).is_some() && target.type_ != MemoryType::Procedural
+    owner_of_scope(&target.scope).is_some()
+        && target.type_ != MemoryType::Procedural
+        && !target.pinned
 }
 
 /// 终判（纯函数）：deprecate 不看置信度；edit 须判定分达阈值；

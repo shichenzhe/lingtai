@@ -370,9 +370,9 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
         .store
         .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await?;
-    let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType)> = all
+    let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType, bool)> = all
         .iter()
-        .map(|m| (m.id.clone(), (m.status.clone(), m.type_.clone())))
+        .map(|m| (m.id.clone(), (m.status.clone(), m.type_.clone(), m.pinned)))
         .collect();
     let mut archived = 0usize;
     for sem in &all {
@@ -383,7 +383,7 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
             let Some(id) = src.strip_prefix("lt:e:").filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let Some((status, type_)) = status_by_id.get(id) else {
+            let Some((status, type_, pinned)) = status_by_id.get(id) else {
                 continue; // 指针悬空：幂等不动
             };
             if status != &MemoryStatus::Active {
@@ -400,10 +400,20 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
                      skip archiving");
                 continue;
             }
+            if *pinned {
+                // 置顶原件是人定下的常驻记忆——不自动归档（处置同非 episodic 目标）
+                tracing::warn!(memory_id = %id, semantic_id = %sem.id,
+                    "dream upgrade reconcile: lt:e: pointer target is pinned; \
+                     skip archiving");
+                continue;
+            }
             let reason = format!("{ARCHIVE_REASON_PREFIX}{}", sem.id);
             lt.set_status(id, MemoryStatus::Archived, "dream", &reason)
                 .await?;
-            status_by_id.insert(id.to_string(), (MemoryStatus::Archived, type_.clone()));
+            status_by_id.insert(
+                id.to_string(),
+                (MemoryStatus::Archived, type_.clone(), *pinned),
+            );
             tracing::debug!(memory_id = %id, semantic_id = %sem.id,
                 "dream upgrade reconcile: episodic original archived");
             archived += 1;

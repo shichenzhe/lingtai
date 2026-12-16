@@ -231,6 +231,12 @@ pub async fn merge_pass(
     let mut archived: HashSet<String> = HashSet::new();
     for (earlier, later) in &pairs {
         report.pairs_scanned += 1;
+        // 置顶的早入者不自动归档——整对跳过（不送 LLM；两行都保持 active）
+        if earlier.pinned {
+            tracing::debug!(memory_id = %earlier.id, keep = %later.id,
+                "dream merge: earlier member is pinned; pair skipped");
+            continue;
+        }
         // 成员 title/body 足够判定等价；a=先入者、b=后入者（序仅影响呈现）。
         // 输入侧脱敏：对成员 title/body 送 LLM 前过滤（title 保持
         // Option 形态——None 序列化为 null，与既有请求体一致）

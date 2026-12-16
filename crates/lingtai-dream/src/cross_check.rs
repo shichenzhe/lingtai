@@ -392,8 +392,9 @@ pub async fn cross_check(
             // 不动）。旧条 dream 判据 = sources 指针前缀（伪造 `lt:` 前缀
             // 只会让伪造者自己的旧条失去保护，无提权面）；读旧条失败
             // fail-safe 降人审（权限/对账面不因存储读失败走归档）。
+            let old_row = lt.store.get_memory_quiet(old_id).await;
             let asymmetric = if new_is_dream {
-                match lt.store.get_memory_quiet(old_id).await {
+                match &old_row {
                     Ok(Some(o)) => !is_dream_sourced(&o.sources),
                     Ok(None) => false, // 旧条已不在——旧径走 set_status 自然 NotFound
                     Err(_) => true,    // 读失败 fail-safe：人审
@@ -405,6 +406,21 @@ pub async fn cross_check(
                 let evidence = format!(
                     "{llm_reason} [downgraded: supersede of human-curated old \
                      by dream new requires human review]"
+                );
+                return act_new_suspect(lt, new, owner, &evidence, Some(old_id.clone())).await;
+            }
+            // 置顶门：旧条是人置顶的常驻记忆——dream 新条与人写新条都不得
+            // 静默淘汰它，降级为 NewSuspect（新条 conflict 进人审，旧条
+            // 不动）；读失败 fail-safe 降人审。
+            let old_pinned = match &old_row {
+                Ok(Some(o)) => o.pinned,
+                Ok(None) => false, // 旧条已不在——旧径走 set_status 自然 NotFound
+                Err(_) => true,    // 读失败 fail-safe：人审
+            };
+            if old_pinned {
+                let evidence = format!(
+                    "{llm_reason} [downgraded: superseding a pinned old memory \
+                     requires human review]"
                 );
                 return act_new_suspect(lt, new, owner, &evidence, Some(old_id.clone())).await;
             }
