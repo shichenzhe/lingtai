@@ -127,7 +127,15 @@ if [ -n "$pinned_list" ]; then
 fi
 ```
 
-画像段那一行 hook 文本不变；排除已置顶的 user 型记忆在 `profile_fetch` 里做（查询串多带一个 `pinned=false`），一条 user 型记忆被置顶后只在置顶段出现一次，也不再占画像的 5 个名额。
+画像段那一行改为**置顶段有内容时**带 `--exclude-pinned`（CLI 把它翻成查询串里的 `pinned=false`）；置顶段为空时不带（原注释保留）：
+
+```bash
+profile_exclude=()
+[ -n "$pinned_list" ] && profile_exclude=(--exclude-pinned)
+profile="$(lingtai memory profile --scope "personal:${LINGTAI_USER:-default}" --limit 5 "${profile_exclude[@]}" 2>/dev/null || true)"
+```
+
+这样一条 user 型记忆被置顶后只在置顶段出现一次，也不再占画像的 5 个名额；而版本混用时（旧 CLI 不认识 `pinned` 子命令、置顶段为空）画像照旧列出它——**置顶一条记忆不会让它反而从会话启动的上下文里消失**（R-L-6）。
 
 **CLI `lingtai memory pinned`**（`--scope`、`--limit` 缺省 50、`--max-chars` 缺省 6000、`--usage`、`--config`）
 - 取数：`GET /api/memories?pinned=true&status=active&scope=…&order=created_at_asc&limit=…`（TTL 隐身走缺省口径）。取回后**在客户端再按 DTO 的 `pinned` 过滤一遍**——旧服务端会忽略不认识的查询参数，不过滤就会把全部 active 记忆当成置顶吐出来。
@@ -141,14 +149,17 @@ fi
   单条上限 800 字符，超出截断并另起一行 `…（正文已截断：原文 N 字符；全文用 memory_get({id}）`；条目之间空一行；按列表顺序贪心装填，累计字符数（含分隔空行）不超过 `--max-chars`（`0` = 不设预算），第一条恒加载。有未加载的条数时末行 `另有 N 条置顶未加载（常驻预算 M 字符、单次最多 L 条；调大 --max-chars / --limit 可看全部）。`——N = `X-Total-Count` − 已加载条数。
 - `--usage`：末行多一条占用读数 `常驻预算：已用 U / M 字符；置顶共 K 条，加载 K' 条。`（人看的；hook 不带这个旗标）。
 
-**CLI `lingtai memory pin <id>` / `unpin <id>`**：发 `PATCH {pinned: true|false}`，拿回 DTO 后核对 `pinned` 是否等于想要的值——不等（旧服务端忽略未知键）就报「服务端没有保存置顶位」并非零退出，不谎报成功。成功行与这条失败文案进 `cli.yml` 双语（`memory.pin.done`、`memory.unpin.done`、`memory.pin.unsupported`，键数 77 → 80）。
+**CLI `lingtai memory profile --exclude-pinned`**：查询串多带 `pinned=false`；缺省不带（不带时画像取数与改动前逐字节相同）。
+
+**CLI `lingtai memory pin <id>` / `unpin <id>`**：发 `PATCH {pinned: true|false}`，拿回 DTO 后核对 `pinned` 是否等于想要的值——不等（旧服务端忽略未知键）就报「服务端没有保存置顶位」并非零退出，不谎报成功。成功行、这条失败文案、尾部告知行（有预算 / 不设预算两条）与 `--usage` 的占用读数进 `cli.yml` 双语（`memory.pin.done`、`memory.unpin.done`、`memory.pin.unsupported`、`memory.pinned.more_unloaded`、`memory.pinned.more_unloaded_unbounded`、`memory.pinned.usage`，键数 77 → 83）。
 
 这三个动词都走 `RestBackend` 的固有方法（与 `profile_fetch` 同款），`MemoryBackend` trait 不加方法。
 
 ### 4.7 升级与混用
 
-- 新 hook + 旧服务端：`pinned=true` 被忽略，但 CLI 按 DTO 的 `pinned` 二次过滤后为空 → 不输出置顶段；`pinned=false` 被忽略，旧服务端没有置顶行 → 画像段不变。
-- 旧 hook + 新服务端：没有置顶段；画像段会把已置顶的 user 型也列出（重复一次，不丢）。
+- 新 hook + 旧服务端：`pinned=true` 被忽略，但 CLI 按 DTO 的 `pinned` 二次过滤后为空 → 不输出置顶段，也不带 `--exclude-pinned`（带了旧服务端也会忽略，那里没有置顶行）→ 画像段不变。
+- 旧 hook + 新 CLI / 新服务端（升了二进制没重装 hook）：没有置顶段，置顶记忆不注入；画像段不带 `--exclude-pinned`，已置顶的 user 型照旧列出、不会看不见。重跑 `lingtai install claude-code` 即恢复（`lingtai doctor` 会提示 hook 漂移）。
+- 新 hook + 旧 CLI：`lingtai memory pinned` 报不认识的子命令（stderr 丢弃）→ 不输出置顶段、不带 `--exclude-pinned` → 画像段不变。
 - `lingtai memory pin` 对旧服务端：PATCH 忽略未知键，返回的 DTO 没有 `pinned` → CLI 报不支持、非零退出。
 - 迁移照既有规矩：schema 抬版本后旧二进制拒绝启动（前向降级拒绝门），滚动升级要先停旧进程。
 
@@ -169,10 +180,10 @@ fi
 | store · 导出 | `export.rs` 及其测试 | frontmatter 条件键 |
 | memory | `proposal_review.rs` 及测试 | `in_auto_domain` 加条件 |
 | dream | `merge.rs`、`cross_check.rs`、`upgrade.rs` 及各自测试；`profile.rs` 字面量 | 三处豁免；画像 upsert 保留置顶位的用例 |
-| mcp | `lib.rs`（DTO、两处 description）、`direct.rs`（`to_dto`）、`rest.rs`（`profile_fetch`、`pinned_fetch`、`patch_pinned`）、`lib_tests.rs` | DTO 加键；固有方法三个 |
+| mcp | `lib.rs`（DTO、两处 description）、`direct.rs`（`to_dto`）、`rest.rs`（`profile_fetch` 加参数、`pinned_fetch`、`patch_pinned`）、`lib_tests.rs` | DTO 加键；固有方法三个 |
 | server | `api/memories.rs`（`ListQuery`、PATCH、upsert-by-source）、`api/mod.rs`（`to_dto`）、`api/users.rs`（jsonl）、`tests/` 下受影响的字面量 | 见 §4.2、§4.5 |
-| cli | `args.rs`、`main.rs`、`commands/memories/{mod,pinned,pin}.rs`、`commands/memories/import_mem/{parsers,mod}.rs`、`locales/cli.yml`、`i18n.rs` | 三个动词、渲染、导入往返、三条文案与键数 |
-| hooks | `integrations/claude-code/hooks/session-start.sh`、`commands/install.rs`（模板单源）、`install_tests.rs` | 置顶段；文本锁定与桩运行用例 |
+| cli | `args.rs`、`main.rs`、`commands/memories/{mod,pinned,pin,profile}.rs`、`commands/memories/import_mem/{parsers,mod}.rs`、`locales/cli.yml`、`i18n.rs` | 三个动词、画像排除旗标、渲染、导入往返、六条文案与键数 |
+| hooks | `integrations/claude-code/hooks/session-start.sh`、`commands/install.rs`（模板单源）、`install_tests.rs` | 置顶段、画像段排除旗标；文本锁定与桩运行用例 |
 | 机械涟漪 | `crates/` 下 `NewMemory {` / `Memory {` / `MemoryDto {` 的全量字面量构造点 | 编译器指到哪儿补哪儿：`None` / `false` / `false`；不逐点列进计划 |
 | docs 两语 | `api`、`architecture`、`deployment`、`integrations`、`frozen-contracts`、`testing`、`milestones`、`README` 特性速览、`docs/specs/README.md` | 见 §九 |
 | 不动 | `static/`（批 N）、配置键、`CLAUDE-memory.md`、`scripts/accept-m3.sh`（`pinned` 两库同值，不进 DROP）、评测播种 | |
@@ -186,9 +197,9 @@ fi
 - **store（两后端矩阵）**：置顶位往返（INSERT 的 `None` → 0）；`update_memory` 传 `None` 保留、传 `Some` 置值；`set_status` 与 `apply_memory_proposal` 之后置顶位不变；`pinned` 过滤与 `status` / `scope` / TTL 叠加；快照第 14 键、回滚还原置顶位、旧 13 键快照回滚保留现值、as-of 读旧快照得 false。
 - **memory**：`in_auto_domain` 对置顶目标为 false（个人库、非 procedural 的行置顶前后各一例）；`review_proposal` 对置顶目标的 edit / deprecate 都留 pending。
 - **dream**：等价对的早入者置顶 → 两行都 active、`merged` 不加；新代旧的旧条置顶 → 旧条 active、新条 conflict、矛盾对落库；对账归档的原件置顶 → 不归档；画像 upsert 后置顶位保留。
-- **mcp / server**：DTO 恒带 `pinned`、旧 wire 缺键读 false；`GET /api/memories?pinned=true|false` 与 400；PATCH 只传 `pinned` 的往返与 reason；upsert-by-source 的 create / update 两分支；jsonl 18 键；`profile_fetch` 的查询串带 `pinned=false`。
-- **cli**：三个动词的参数解析；`render_pinned` 的首条恒加载、预算边界、单条截断、未加载告知行、`--max-chars 0`；二次过滤（DTO 不带 `pinned` 的条目被滤掉）；`pin` 对「返回的 DTO 没置上」报不支持；`cli.yml` 键数 80。
-- **hooks**：`session-start.sh` 文本含置顶段且排在画像段之前；桩 lingtai 的 `pinned` 子命令回空时输出与改动前逐字节相同（零噪音）；回非空时标题、列表、尾行逐字。
+- **mcp / server**：DTO 恒带 `pinned`、旧 wire 缺键读 false；`GET /api/memories?pinned=true|false` 与 400；PATCH 只传 `pinned` 的往返与 reason；upsert-by-source 的 create / update 两分支；jsonl 18 键；`profile_fetch` 缺省不带 `pinned`、要求排除时带 `pinned=false`。
+- **cli**：三个动词与 `profile --exclude-pinned` 的参数解析；`render_pinned` 的首条恒加载、预算边界、单条截断、未加载告知行、`--max-chars 0`；二次过滤（DTO 不带 `pinned` 的条目被滤掉）；`pin` 对「返回的 DTO 没置上」报不支持；`cli.yml` 键数 83。
+- **hooks**：`session-start.sh` 文本含置顶段且排在画像段之前；桩 lingtai 的 `pinned` 子命令回空时输出与改动前逐字节相同（零噪音）；回非空时标题、列表、尾行逐字，且画像那一行的调用带 `--exclude-pinned`；回空时画像那一行不带（与改动前逐字相同）。
 - **导出**：置顶行写出 `pinned: true`、未置顶不写键；镜像导入往返后置顶位不变。
 
 ### 6.2 变异核验（抽样；先确认变异成立、再确认被杀、`git checkout -- <文件>` 恢复）
@@ -199,7 +210,8 @@ fi
 | m2 `cross_check.rs` 的置顶门去掉 | 「旧条置顶不归档」用例 |
 | m3 hook 置顶段去掉 `[ -n "$pinned_list" ]` 守卫 | 「无置顶时输出逐字节相同」用例 |
 | m4 rollback 不再写 `pinned` | 「回滚还原置顶位」用例 |
-| m5 `profile_fetch` 去掉 `pinned=false` | rest 的查询串用例 |
+| m5 `profile_fetch` 的 `exclude_pinned` 失效（恒不带或恒带 `pinned=false`） | rest 的查询串用例 |
+| m6 hook 在置顶段有内容时不给画像行带 `--exclude-pinned` | 「有置顶时画像调用带排除旗标」用例 |
 
 ### 6.3 行为门（预登记；开跑前在对话里报估时与费用）
 
@@ -220,7 +232,7 @@ L-B1 的置顶臂是本批的存在性证据，任一遍答错即 FAIL、回规�
 - **R-L-3 对置顶行的 edit / deprecate 提案不自动应用** — R-L-2 的推论：否则 Agent 可以经「改正文」换掉常驻内容 — 置顶行的纠错多一道人审。
 - **R-L-4 dream 不自动归档置顶行** — 自动归档会让一条常驻指令无声消失；`cross_check` 命中时新条降级进人审，沿用既有的两道门形态 — 置顶行上会积压等价对，要人处理。
 - **R-L-5 画像行被置顶时正文仍随画像轮演进，不豁免** — 画像行本来就是 dream 维护的内容，今天的画像预载注入的也是它；置顶画像行 = 画像全文常驻，不是冻结。想要不变的常驻内容就自己写一条再置顶 — 人若以为置顶等于冻结会意外。
-- **R-L-6 预载：置顶段在画像段之前，画像段排除已置顶的 user 型** — 置顶是最高优先级的常驻内容；同一条不注入两遍，也不占画像名额 — 排序用创建时间升序，没有「最近置顶在前」。
+- **R-L-6 预载：置顶段在画像段之前；画像段在置顶段有内容时排除已置顶的 user 型** — 置顶是最高优先级的常驻内容；同一条不注入两遍，也不占画像名额。排除由调用方声明、不写死在 `profile_fetch` 里：写死的话，升了二进制没重装 hook 的窗口里置顶一条 user 型记忆反而会从会话上下文消失（置顶段没有、画像又把它排除）；由 hook 在置顶段有内容时带 `--exclude-pinned`，任何版本组合下置顶都不降低可见性 — 排序用创建时间升序，没有「最近置顶在前」。
 - **R-L-7 置顶不免除来源失效** — 会话记录 Rewrite 证明来源有变时，常驻内容不该继续注入；`status` 回到 active 后置顶位还在 — 一条被误判改写的置顶行会暂时从常驻层消失，等人处理。
 - **R-L-8 预算用常量：单条 800 字符、总量 6000 字符、至多取 50 条** — 参照 Claude Code 的 200 行 / 25KB 与 Letta 的 per-block 上限；`--usage` 给出占用读数，补上「预算可见性」的一半 — 用户要别的数值得等做成配置键。
 - **R-L-9 `NewMemory.pinned` 用 `Option` + COALESCE 两态** — 全仓唯一的「全新字面量整行覆盖」写法在画像 upsert，缺省保留才不会被它冲掉；批 J 的 `occurred_at` 是同款先例 — 想显式清零必须写 `Some(false)`。
@@ -240,11 +252,11 @@ L-B1 的置顶臂是本批的存在性证据，任一遍答错即 FAIL、回规�
 - Agent 持 `LINGTAI_TOKEN` 时可以调 REST PATCH 置顶（§4.8）。
 - 镜像重导入遇到正文未变的既有行时整条跳过（既有的 no-op 早退），文件里的 `pinned` 不会在这一步改到已存在的行；往新库导入不受影响。
 - 版本链里置顶与取消置顶的 reason 是 `edit via PATCH`——`is_edit_reason` 的前缀集是 UI 找矛盾原因的依据，新前缀会被当成带状态语义的快照，所以不另起常量。
-- 新 hook 撞旧服务端是安全的（R-L-11），旧 hook 撞新服务端会有一次重复注入。
+- 版本混用下置顶段只是不出现或为空，画像段行为不变（§4.7）；代价是旧 hook / 旧 CLI 期间置顶记忆不注入——升级后要重跑 `lingtai install claude-code`。
 
 ## 九、收口记档
 
-- `docs/api.md`（两语）：`GET /api/memories` 参数表加 `pinned`；PATCH 与 upsert-by-source 请求体键；DTO 键清单；版本快照 14 键；用户导出 jsonl 18 键；`memory_edit` / `memory_deprecate` 条目的自动审说明；CLI 表加三个动词。
+- `docs/api.md`（两语）：`GET /api/memories` 参数表加 `pinned`；PATCH 与 upsert-by-source 请求体键；DTO 键清单；版本快照 14 键；用户导出 jsonl 18 键；`memory_edit` / `memory_deprecate` 条目的自动审说明；CLI 表加三个动词与 `memory profile --exclude-pinned`。
 - `docs/architecture.md`（两语）：数据模型加列；dream 三处豁免；治理的置顶条；迁移账 v29 / V30 行、自愈清单、DDL 注释、快照键数、schema 版本区间。
 - `docs/deployment.md`（两语）：当前 schema 版本行；升级小节补「置顶位随版本链回滚」。
 - `docs/integrations.md`（两语）：`session-start.sh` 条目的置顶段与预算。

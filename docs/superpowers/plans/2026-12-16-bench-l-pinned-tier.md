@@ -557,14 +557,14 @@ Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出�
 - Modify: `crates/lingtai-store/src/pg/memories.rs`（`pg_where_clause` 1136 起、list 299 起、count 335 起、另两个调用点 382 与 907、954）、`pg/backend_bridge.rs:66-85,648-670`
 - Modify: `crates/lingtai-store/src/views.rs:189-245`；`crates/` 下 `list_memories_ranged(` 与 `count_memories_ranged(` 的全部调用点（现有 65 + 13 处，多数在测试里）
 - Modify: `crates/lingtai-server/src/api/memories.rs:694-917`、`api/mod.rs`（`to_dto` 656-679）
-- Modify: `crates/lingtai-mcp/src/lib.rs:61-110`、`direct.rs:317-340`、`rest.rs:566-597`、`lib_tests.rs:213-219`；`crates/lingtai-mcp/tests/rest.rs`
+- Modify: `crates/lingtai-mcp/src/lib.rs:61-110`、`direct.rs:317-340`、`lib_tests.rs:213-219`
 - Modify: `crates/lingtai-store/src/dual_tests/pinned.rs`
 - Create: `crates/lingtai-server/tests/pinned.rs`
 - Modify（机械涟漪）: `crates/` 下编译器指到的全部 `MemoryDto {` 字面量构造点
 
 **Interfaces:**
 - Consumes: Task 1 的 `Memory.pinned`
-- Produces: `MemQuery.pinned: Option<bool>`；`StoreBackend::list_memories_ranged` 与 `count_memories_ranged` 各在 `exclude_expired` 之后多一个 `pinned: Option<bool>`（全部调用点在该位补 `None`）；`GET /api/memories?pinned=true|false`；`MemoryDto.pinned: bool`（恒序列化）；`profile_fetch` 的查询串带 `pinned=false`。Task 3 的 PATCH、Task 6 的 `pinned_fetch` 都靠这三样。
+- Produces: `MemQuery.pinned: Option<bool>`；`StoreBackend::list_memories_ranged` 与 `count_memories_ranged` 各在 `exclude_expired` 之后多一个 `pinned: Option<bool>`（全部调用点在该位补 `None`）；`GET /api/memories?pinned=true|false`；`MemoryDto.pinned: bool`（恒序列化）。Task 3 的 PATCH、Task 6 的 `pinned_fetch` 与 `profile_fetch` 的排除参数都靠这三样。
 
 - [ ] **Step 1: 写用例（先失败）**
 
@@ -704,35 +704,6 @@ async fn pinned_filter_in_list_and_count() {
         let v = serde_json::to_value(&dto).unwrap();
         assert_eq!(v["pinned"], false, "序列化恒带键");
     }
-```
-
-`crates/lingtai-mcp/tests/rest.rs` 的 `rest_backend_index_view` 之后加：
-
-```rust
-#[tokio::test]
-async fn rest_profile_fetch_excludes_pinned() {
-    let server = MockServer::start().await;
-    // 已置顶的 user 型记忆只走会话启动的置顶段，画像取数带上 pinned=false
-    Mock::given(method("GET"))
-        .and(path("/api/memories"))
-        .and(query_param("type", "user"))
-        .and(query_param("status", "active"))
-        .and(query_param("pinned", "false"))
-        .and(query_param("scope", "personal:default"))
-        .and(query_param("limit", "5"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let b = RestBackend {
-        base: reqwest::Url::parse(&server.uri()).unwrap(),
-        auth_token: None,
-        timeout: None,
-    };
-    let got = b.profile_fetch(Some("personal:default"), 5).await.unwrap();
-    assert!(got.is_empty());
-}
 ```
 
 新建 `crates/lingtai-server/tests/pinned.rs`：
@@ -947,21 +918,12 @@ Expected: 编译失败，`error[E0560]: struct `MemQuery` has no field named `pi
 
 `crates/lingtai-mcp/src/direct.rs` 与 `crates/lingtai-server/src/api/mod.rs` 的两处 `to_dto`，各在 `        extracted_ids: None,` 之后加 `        pinned: m.pinned,`。随后 `crates/` 下编译器指到的 `MemoryDto {` 字面量构造点按机械涟漪规则各补一行 `pinned: false,`。
 
-- [ ] **Step 7: 画像取数排除已置顶**
-
-`crates/lingtai-mcp/src/rest.rs` 的 `profile_fetch`：文档里 `/// 过滤 + TTL 隐身缺省口径），serve 侧零改动。` 改为 `/// 过滤 + 排除置顶 + TTL 隐身缺省口径）。`；`            q.append_pair("status", "active");` 之后加：
-
-```rust
-            // 已置顶的 user 型记忆只走会话启动的置顶段（全文注入），这里排除
-            q.append_pair("pinned", "false");
-```
-
-- [ ] **Step 8: 跑用例**
+- [ ] **Step 7: 跑用例**
 
 Run: `cargo test -p lingtai-store --lib pinned_ && cargo test -p lingtai-store --lib where_ && cargo test -p lingtai-mcp && cargo test -p lingtai-server --test pinned`
-Expected: Step 1 的五个用例全绿（`where_snapshot_full_stack` 等既有快照用例不变仍绿；PG 臂未设 DSN 时 skip-warn）。
+Expected: Step 1 的四个用例全绿（`where_snapshot_full_stack` 等既有快照用例不变仍绿；PG 臂未设 DSN 时 skip-warn）。
 
-- [ ] **Step 9: lint、格式与提交**
+- [ ] **Step 8: lint、格式与提交**
 
 Run: `cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all -- --check`
 Expected: 无输出。
@@ -969,7 +931,7 @@ Expected: 无输出。
 ```bash
 git -C /private/tmp/lt-bench-l-wt status --short
 git -C /private/tmp/lt-bench-l-wt add -A
-git -C /private/tmp/lt-bench-l-wt commit -m "feat(read): 置顶位进读出面——列表过滤 IR 与契约加 pinned 谓词、GET /api/memories?pinned=、DTO 恒带 pinned 键、画像取数排除已置顶"
+git -C /private/tmp/lt-bench-l-wt commit -m "feat(read): 置顶位进读出面——列表过滤 IR 与契约加 pinned 谓词、GET /api/memories?pinned=、DTO 恒带 pinned 键"
 git -C /private/tmp/lt-bench-l-wt log --oneline -1
 git -C /private/tmp/lt-bench-l-wt status --short
 ```
@@ -1737,21 +1699,21 @@ Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出�
 
 ---
 
-### Task 6: CLI 三动词（pin / unpin / pinned）
+### Task 6: CLI 三动词与画像排除旗标（pin / unpin / pinned / profile --exclude-pinned）
 
 **Files:**
-- Modify: `crates/lingtai-mcp/src/rest.rs`（`profile_fetch` 之后、`index_view` 之前加两个固有方法）；Test: `crates/lingtai-mcp/tests/rest.rs`
-- Modify: `crates/lingtai-cli/src/cli/args.rs`（`MemoryCommand` 76-94、`ProfileArgs` 之后、tests 模块）、`crates/lingtai-cli/src/main.rs`（`MemoryCommand::Profile` 分发臂 76-78 之后）、`crates/lingtai-cli/src/cli/commands/memories/mod.rs:5-11`
+- Modify: `crates/lingtai-mcp/src/rest.rs`（`profile_fetch` 加第四个参数；`profile_fetch` 之后、`index_view` 之前加两个固有方法）；Test: `crates/lingtai-mcp/tests/rest.rs`
+- Modify: `crates/lingtai-cli/src/cli/args.rs`（`MemoryCommand` 76-94、`ProfileArgs` 之内与之后、tests 模块）、`crates/lingtai-cli/src/main.rs`（`MemoryCommand::Profile` 分发臂 76-78 之后）、`crates/lingtai-cli/src/cli/commands/memories/mod.rs:5-11`、`crates/lingtai-cli/src/cli/commands/memories/profile.rs:32-38`
 - Create: `crates/lingtai-cli/src/cli/commands/memories/pin.rs`、`crates/lingtai-cli/src/cli/commands/memories/pinned.rs`
 - Modify: `crates/lingtai-cli/locales/cli.yml`（文件末尾加六键）、`crates/lingtai-cli/src/cli/i18n.rs:114`
 
 **Interfaces:**
 - Consumes: Task 2 的 `GET /api/memories?pinned=`、`MemoryDto.pinned`；Task 3 的 PATCH 键 `pinned`
-- Produces: `RestBackend::pinned_fetch(&self, scope: Option<&str>, limit: usize) -> Result<(Vec<MemoryDto>, u64)>`（第二项 = 服务端置顶总数；返回前按 DTO 的 `pinned` 过滤）；`RestBackend::patch_pinned(&self, id: &str, pinned: bool) -> Result<MemoryDto>`；CLI `lingtai memory pin <id>` / `unpin <id>` / `pinned [--scope] [--limit] [--max-chars] [--usage]`。Task 7 的 hook 调 `lingtai memory pinned --scope …`。
+- Produces: `RestBackend::pinned_fetch(&self, scope: Option<&str>, limit: usize) -> Result<(Vec<MemoryDto>, u64)>`（第二项 = 服务端置顶总数；返回前按 DTO 的 `pinned` 过滤）；`RestBackend::patch_pinned(&self, id: &str, pinned: bool) -> Result<MemoryDto>`；CLI `lingtai memory pin <id>` / `unpin <id>` / `pinned [--scope] [--limit] [--max-chars] [--usage]`。另有 `RestBackend::profile_fetch(&self, scope, limit, exclude_pinned: bool)` 与 CLI 旗标 `lingtai memory profile --exclude-pinned`（缺省关，画像取数与改动前逐字节相同）。Task 7 的 hook 调 `lingtai memory pinned --scope …`，并在置顶段有内容时给画像那一行带上 `--exclude-pinned`。
 
 - [ ] **Step 1: 写 REST 形态的用例（先失败）**
 
-`crates/lingtai-mcp/tests/rest.rs` 的 `rest_profile_fetch_excludes_pinned`（Task 2 加的）之后加：
+`crates/lingtai-mcp/tests/rest.rs` 的 `rest_backend_index_view`（171 行的 `}`）之后加：
 
 ```rust
 #[tokio::test]
@@ -1848,6 +1810,41 @@ async fn rest_patch_pinned_sends_only_the_flag() {
         "调用方据此报不支持"
     );
 }
+
+/// 画像取数缺省不排除置顶行；调用方要求排除时查询串多带 `pinned=false`。
+#[tokio::test]
+async fn rest_profile_fetch_excludes_pinned_only_on_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    b.profile_fetch(Some("personal:default"), 5, false)
+        .await
+        .unwrap();
+    b.profile_fetch(Some("personal:default"), 5, true)
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.expect("captured requests");
+    let query = |i: usize| reqs[i].url.query().unwrap_or("").to_string();
+    assert!(
+        !query(0).contains("pinned="),
+        "缺省不带 pinned 参数：{}",
+        query(0)
+    );
+    assert!(
+        query(1).contains("pinned=false"),
+        "要求排除时带 pinned=false：{}",
+        query(1)
+    );
+}
 ```
 
 `crates/lingtai-cli/src/cli/args.rs` 的 tests 模块里 `session_flush_flags_and_config_scope` 用例之后加：
@@ -1904,16 +1901,54 @@ async fn rest_patch_pinned_sends_only_the_flag() {
             "缺 id 应报错"
         );
     }
+
+    /// `memory profile --exclude-pinned` 是开关，缺省关。
+    #[test]
+    fn memory_profile_exclude_pinned_flag() {
+        let parse = |a: &[&str]| match Cli::try_parse_from(a).unwrap() {
+            Cli {
+                command:
+                    Command::Memory {
+                        command: MemoryCommand::Profile(args),
+                    },
+            } => args,
+            other => panic!("应解析为 Memory(Profile)，实际 {other:?}"),
+        };
+        assert!(!parse(&["lingtai", "memory", "profile"]).exclude_pinned);
+        assert!(parse(&["lingtai", "memory", "profile", "--exclude-pinned"]).exclude_pinned);
+    }
 ```
 
 - [ ] **Step 2: 跑这两个文件的用例，确认失败**
 
-Run: `cargo test -p lingtai-mcp --test rest pinned && cargo test -p lingtai-cli --lib memory_pin_unpin_pinned_args`
-Expected: 编译失败——`RestBackend` 没有 `pinned_fetch` / `patch_pinned`（E0599），`MemoryCommand` 没有 `Pin` / `Unpin` / `Pinned`（E0412 / E0599）。
+Run: `cargo test -p lingtai-mcp --test rest pinned && cargo test -p lingtai-cli --lib -- memory_pin_unpin_pinned_args memory_profile_exclude_pinned_flag`
+Expected: 编译失败——`RestBackend` 没有 `pinned_fetch` / `patch_pinned`、`profile_fetch` 不收第四个参数（E0599 / E0061），`MemoryCommand` 没有 `Pin` / `Unpin` / `Pinned`（E0412 / E0599），`ProfileArgs` 没有 `exclude_pinned` 字段（E0609）。
 
 - [ ] **Step 3: REST 形态的两个固有方法**
 
-`crates/lingtai-mcp/src/rest.rs` 的 `profile_fetch` 之后加：
+`crates/lingtai-mcp/src/rest.rs` 的 `profile_fetch` 改三处：
+
+1. 文档的三行改为（`serve 侧零改动` 已不成立：排除置顶靠 Task 2 的列表参数）：
+
+```rust
+    /// 画像正文预载（会话启动 hook 的画像段取数）：GET
+    /// `/api/memories?type=user&status=active[&pinned=false]`——复用既有列表面
+    /// （type 过滤 + TTL 隐身缺省口径；排除置顶由调用方按需声明）。
+```
+
+2. 签名里 `        limit: usize,` 之后加一行 `        exclude_pinned: bool,`。
+
+3. `            q.append_pair("status", "active");` 之后加：
+
+```rust
+            if exclude_pinned {
+                // 已置顶的 user 型只走会话启动的置顶段（全文注入）；旧服务端
+                // 忽略不认识的参数，那里也没有置顶行
+                q.append_pair("pinned", "false");
+            }
+```
+
+`profile_fetch` 之后加：
 
 ```rust
     /// 置顶列表（会话启动 hook 的置顶段取数）：GET `/api/memories?pinned=true&
@@ -2008,7 +2043,16 @@ Expected: 编译失败——`RestBackend` 没有 `pinned_fetch` / `patch_pinned`
     Pinned(PinnedArgs),
 ```
 
-3. `ProfileArgs` 结构体之后加：
+3. `ProfileArgs` 结构体的 `    pub limit: usize,` 之后加：
+
+```rust
+    /// 排除已置顶的行（会话启动 hook 在置顶段有内容时带：置顶段已全文注入，
+    /// 不重复、不占画像名额）
+    #[arg(long)]
+    pub exclude_pinned: bool,
+```
+
+4. `ProfileArgs` 结构体之后加：
 
 ```rust
 /// memory pin / unpin 子命令 payload。
@@ -2057,6 +2101,13 @@ pub struct PinnedArgs {
 ```
 
 `crates/lingtai-cli/src/cli/commands/memories/mod.rs` 的 `pub mod import_mem;` 之后加 `pub mod pin;` 与 `pub mod pinned;`（各占一行，字母序在 `profile` 之前）；同文件第 1 行的 `//! memory 命令组：add / search / get / view 经 ` 改为 `//! memory 命令组：add / search / get / view / pin / unpin / pinned 经 `。
+
+`crates/lingtai-cli/src/cli/commands/memories/profile.rs`：解构里的 `        limit,` 之后加一行 `        exclude_pinned,`；取数那一行 `    let mems = rt.block_on(backend(config.as_deref())?.profile_fetch(scope.as_deref(), limit))?;` 改为：
+
+```rust
+    let be = backend(config.as_deref())?;
+    let mems = rt.block_on(be.profile_fetch(scope.as_deref(), limit, exclude_pinned))?;
+```
 
 - [ ] **Step 5: 新建 `pinned.rs`**
 
@@ -2447,7 +2498,7 @@ memory.pinned.usage:
 - [ ] **Step 8: 跑用例**
 
 Run: `cargo test -p lingtai-mcp --test rest && cargo test -p lingtai-cli --lib`
-Expected: Step 1 的四个用例、`pinned.rs` 的四个渲染用例与一个尾部告知行用例、`pin.rs` 的两个用例、`cli_yml_keys_both_langs`（83）全绿。
+Expected: Step 1 的六个用例（REST 形态四个、参数解析两个）、`pinned.rs` 的四个渲染用例与一个尾部告知行用例、`pin.rs` 的两个用例、`cli_yml_keys_both_langs`（83）全绿。
 
 - [ ] **Step 9: lint、格式与提交**
 
@@ -2457,7 +2508,7 @@ Expected: 无输出。
 ```bash
 git -C /private/tmp/lt-bench-l-wt status --short
 git -C /private/tmp/lt-bench-l-wt add crates/lingtai-mcp crates/lingtai-cli
-git -C /private/tmp/lt-bench-l-wt commit -m "feat(cli): memory pin / unpin / pinned 三个动词——置顶只认人的显式动作；列表全文带常驻预算，新 hook 撞旧服务端时按 DTO 二次过滤、PATCH 结果核对不谎报"
+git -C /private/tmp/lt-bench-l-wt commit -m "feat(cli): memory pin / unpin / pinned 三个动词与 profile --exclude-pinned——置顶只认人的显式动作；列表全文带常驻预算，新 hook 撞旧服务端时按 DTO 二次过滤、PATCH 结果核对不谎报；画像排除置顶由调用方声明，版本混用时置顶一条 user 型记忆不会反而看不见"
 git -C /private/tmp/lt-bench-l-wt log --oneline -1
 git -C /private/tmp/lt-bench-l-wt status --short
 ```
