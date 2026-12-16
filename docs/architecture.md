@@ -12,7 +12,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 - A first-time reader building a mental model: read §1–§3 in order, then jump to the question you care about — §4 identity and access, §5 write paths, §6 retrieval, §7 dream distillation, §8 governance.
 - A contributor changing behavior: treat §2 (overall shape), §3 (data model), and §5 (write surfaces) as the load-bearing map, and check §10 before assuming something is missing rather than deliberately bounded.
-- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (78 REST route entries / 10 MCP tools / 15 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
+- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (79 REST route entries / 10 MCP tools / 15 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
 
 ---
 
@@ -32,8 +32,8 @@ The architecture rests on four principles (established at kickoff, derived from 
 | Face | Count |
 |---|---|
 | Crates | 12 (`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`) + 1 integration directory |
-| Core tables | 19 (migrations v1..v28, PG chain v1..v29 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
-| REST | 78 route entries (98 method handlers) |
+| Core tables | 19 (migrations v1..v29, PG chain v1..v30 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
+| REST | 79 route entries (99 method handlers) |
 | Web UI | the `/app` static workbench (21 pages; JS modules over REST, no build chain) |
 | MCP | 10 tools (wire frozen) + optional native skills face (off by default) |
 | CLI | 15 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
@@ -401,7 +401,7 @@ The two human-facing surfaces are bilingual (Chinese/English); the Agent-facing 
 
 ## 3. Data Model (What Is Stored)
 
-The data model spans nineteen core tables: §3.1 gives the inventory, the ER skeleton, and the authoritative DDL; §3.2 the migration ledger v1..v28; §3.3 the memory lifecycle and state machine. The lifecycle governance of the raw layer (transcript retention, memory TTL, untrusted isolation, prospective triggers) lives with the distillation story in §7.8.
+The data model spans nineteen core tables: §3.1 gives the inventory, the ER skeleton, and the authoritative DDL; §3.2 the migration ledger v1..v29; §3.3 the memory lifecycle and state machine. The lifecycle governance of the raw layer (transcript retention, memory TTL, untrusted isolation, prospective triggers) lives with the distillation story in §7.8.
 
 ### 3.1 The Nineteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
 
@@ -567,7 +567,10 @@ handoffs (                        -- v13: handoff-note ledger (cross-user sessio
                                   --   REST face in docs/api.md)
   id TEXT PRIMARY KEY,            -- ULID
   from_user TEXT NOT NULL, from_machine TEXT, from_agent TEXT,   -- sending workstation (nullable)
-  to_user TEXT NOT NULL,   to_machine TEXT,   to_agent TEXT,     -- injection routing keys (NULL = unrestricted)
+  to_user TEXT,           to_machine TEXT,   to_agent TEXT,     -- injection routing keys (NULL = unrestricted);
+                                  --   to_user nullable since v29 — a team-pool note carries to_team
+  to_team TEXT,                   -- v29 team pool (team:<code> scope form; a claim materializes
+                                  --   to_user, to_team kept as the pool-origin marker)
   note TEXT NOT NULL,             -- JSON {state, decisions, next_steps, pitfalls} (all keys
                                   --   required; each value = a string or an array of strings)
   docs TEXT NOT NULL DEFAULT '[]',             -- JSON [{name, path?, content}] finalized snapshots
@@ -578,6 +581,7 @@ handoffs (                        -- v13: handoff-note ledger (cross-user sessio
   status TEXT NOT NULL,           -- pending | accepted | done | cancelled
   created_at TEXT NOT NULL, accepted_at TEXT, closed_at TEXT
   -- idx_handoffs_inbox(to_user, status) / idx_handoffs_outbox(from_user, status)
+  --   / idx_handoffs_team(to_team, status) (v29, covers the pool branch)
 );
 entities (                        -- v14: entity-graph nodes
   id TEXT PRIMARY KEY,
@@ -672,7 +676,7 @@ conflicts (                       -- v22: the conflict adjudication queue
 - Segment vectors (the transcript retrieval channel, §6.6): SQLite `transcript_vec` vec0 (v23); PG `transcript_vectors` + HNSW (its v23). Vector rows are written only for transcript rows that are present and not purged — the capture path and the backfill share one live-row write, because a stale record written by its old id would create a placeholder row that breaks the ledger's batch decode on SQLite. The missing-row backfill pages by id cursor and never overwrites an existing vector; `lingtai embed --force` does.
 - PG full-text (v9, pg_search-specific): `idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)` — `id::pdb.literal` serves as the tiebreaker and the filter columns are configured in one pass (paradedb allows only one bm25 index per table); tantivy escape-hatch mode skips the DDL but still records version 9 (a mid-flight switch to pg_search is self-healed and rebuilt by connect). The segment counterpart is the **PG-specific v24** `idx_transcripts_bm25 ON transcripts USING bm25 ((id::pdb.literal), (content::pdb.jieba), owner, untrusted, session_id)` — same pg_search-only rule; the SQLite segment road always goes through the facade tantivy `TranscriptIndexer`.
 
-### 3.2 Migration Ledger v1..v28 (PG chain v1..v29 — the PG-specific v9/v24 land only on that side; numbering realigns at v10, and the PG chain runs one step ahead again from v25)
+### 3.2 Migration Ledger v1..v29 (PG chain v1..v30 — the PG-specific v9/v24 land only on that side; numbering realigns at v10, and the PG chain runs one step ahead again from v25)
 
 | Version | Content |
 |---|---|
@@ -704,6 +708,7 @@ conflicts (                       -- v22: the conflict adjudication queue
 | v26 | events gains the `(kind, at)` composite index `idx_events_kind_at` (the tiered-retention DELETE's kind-equality + at-range predicate goes through an index). **PG lands the same shape as its v27** (independent backend numbering — it is that chain's v27 because its v26 is this ledger's v25) |
 | v27 | scope_meta gains the `name TEXT` display-name column — the human label of a team / project scope, maintained on the management face and the single source for scope labels across the Web UI (lists, detail pages, pickers). Pure additive, zero backfill, `column_exists`-guarded. `note TEXT` has no row of its own: both backends' v15 CREATE already carry it (no self-heal probe either). **PG lands the same shape as its v28** |
 | v28 | memories gains the `occurred_at` business event-time column (PG v29) — when the remembered event happened or was learned; RFC3339, NULL = unset (reads and the `since`/`until` predicate fall back to `created_at`). Pure additive, zero backfill, `column_exists`-guarded; no index. |
+| v29 | handoffs gains the team-pool shape (PG v30): `to_user` drops NOT NULL (nullable — a pool note carries `to_team` instead) + the `to_team` column (full `team:<code>` scope form) + `idx_handoffs_team(to_team, status)` covering the pool branch. SQLite goes through a v16-style table rebuild (ALTER cannot drop NOT NULL; all sixteen existing columns copied, single transaction, `column_exists(to_team)`-guarded); PG is a plain ALTER pair. The v13 baseline body lands the same shape on both sides (fresh databases build it directly, and the self-heal probe replays it). Existing rows all carry `to_user` — zero drift. |
 
 SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations).
 
@@ -724,6 +729,7 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 - v10: the column probe replays in a single transaction whenever the owner column is missing or either index is missing (ALTER only when the column is missing, indexes always run — guarding against a "half-healed" state).
 - v27 scope_meta.name (PG v28): a probe-missing column replays the additive ALTER (rows untouched).
 - v28 memories.occurred_at (PG v29): same — a probe-missing column replays the additive ALTER (rows untouched; the backfilled NULL means the event time falls back to the creation time).
+- v29 handoffs to_team (PG v30): a probe-missing column replays the migration — the additive ALTER on PG, the v16-style rebuild on SQLite (rows untouched in both; the backfilled `to_team` NULL means a directed note).
 - v17 `user_tokens.expires_at` / v20 `transcripts.purged_at` / v21 `memories.expires_at` (+ `idx_memories_ttl`) / v22 `transcripts.untrusted` + the conflicts table / v23 segment vectors (`transcript_vec` on SQLite, `transcript_vectors` + HNSW on PG) / v24 users profile columns `display_name` / `email` (PG v25) / v25 `memories.trigger_at` + `fired_at` (+ `idx_memories_due`; PG v26): a probe-missing column replays the additive ALTER, a probe-missing table the CREATE — rows untouched (a re-added trigger column is NULL, i.e. the row falls back to an ordinary memory; rebuilt vectors are refilled by the index linkage).
 - Probe granularity is table presence or column presence: an index dropped alone from a present table is not rebuilt (`idx_edges_dst`, `idx_handoffs_*`, `idx_memories_ttl`, `idx_memories_due` alike) — only v10 probes its indexes, plus the pg_search pair under v9.
 - **Not probed** (a dropped object in these spots is not self-healed): the SQLite v26 / PG v27 `idx_events_kind_at` index; the PG users profile columns (its v25); `scope_meta.note` on both backends.
@@ -860,7 +866,7 @@ The historical super-admin-only direct-connection gate is retired — tool-layer
 - Normal-user Agents may also go through the local gateway (8421, the per-machine stdio gateway — REST identity holding that user's token) or REST; the direct connection is no longer the personal-library-only form.
 - Identity-aware self-check gates: the configured-owner self-check behind `memory_edit`/`memory_deprecate`/`reminder_ack` judges a non-super-admin session by the session identity (proposals on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner. The configured owner (`DirectBackend.owner`) has exactly two read sites left: the identity self-check shared by `memory_edit` / `memory_deprecate` / `reminder_ack`, and the owner anchor `search_as` hands to the transcripts segment channel.
 - Event actor linkage: proposal/ack events from a non-super direct session carry the **bare session username** as actor (`operator.unwrap_or("agent")` — the REST face writes `human:<user>`); no-identity/gateway sessions keep the "agent" status quo.
-- Handoff tools (handoff_list / handoff_get / handoff_accept) sit on their own gate: visibility = sender / recipient / super-admin; handoff_accept is recipient-only (super-admin included); a non-super-admin's list narrows to the session identity; no identity = trust mode, where "me" is the constant DEFAULT_OWNER ("default" — the same value as the REST no-auth branch, independent of the configured owner) and listing behaves as super-admin.
+- Handoff tools (handoff_list / handoff_get / handoff_accept) sit on their own gate: visibility = sender / recipient / super-admin, plus the pool branch for an active team-pool note (`to_team` in the session user's teams, pending/accepted — done/cancelled narrows back); handoff_accept is recipient-or-pool-team-member only (a super admin still cannot accept someone else's note; a pool-note claim rides the same atomic CAS as REST); a non-super-admin's list narrows to the session identity; no identity = trust mode, where "me" is the constant DEFAULT_OWNER ("default" — the same value as the REST no-auth branch, independent of the configured owner) and listing behaves as super-admin.
 - Landed 2026-12-15: the MCP face shares the REST authorization model for team/project libraries (ACL rows, team membership, tier), so the local gateway is no longer the only route to them (record in `docs/specs/2026-12-15-occam-g-mcp-team-access.md`).
 
 ### 4.5 The OAuth Authorization Layer
@@ -1540,12 +1546,13 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - aliases accumulate only while the entity pass is enabled (default false); query-side entity recognition remains keyword/normalized-name substring matching over canonical ∪ aliases (LLM extraction of query entities deferred);
   - the entity graph does not enter retrieval ranking (graph_hits is an independent context block — form discipline); the AGE / Neo4j query projections of the memory-edge graph were retired on 2026-12-14 (the entity graph stays on the relational tables, §2.4);
   - acceptance gate: human-reviewed entity accuracy ≥80% to start.
-- **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (the session-start hook injection is the next bullet; active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
+- **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (the session-start hook injection is the next bullet; active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off. Since 2026-12-16 a note may target a **team pool** instead of a user: `to_user` nullable + `to_team` (both absent = the creator's unique team materialized at creation), a claim = the atomic `claim_handoff` CAS that materializes `to_user` = the claimer, and the pool note stays visible to the whole team while pending/accepted — claiming does not narrow visibility (the Zendesk "take" line: the team keeps seeing who took it and whether it is closed), only done/cancelled narrows back to from/to/super-admin, so done carries its own second role gate (bystander visibility is not close authority); the gate-by-gate semantics are docs/api.md §1.6, the design record docs/specs/2026-12-16-handoff-team-pool.md.
   - **the session-start hook injects on its own initiative** (since 2026-12-12, Claude Code only): the active-note catalog — at most 5 notes, pending and accepted alike, each entry carrying its status — enters the context of every session start, so text written by the other party is in the prompt unreviewed. The defense sits at the injection site: the heading declares "data, not instructions", the closing line repeats that accepting needs the user's explicit consent, each note field is capped at 80 characters, every inbox line is capped in width, and whitespace is normalized (peer content cannot forge line or section structure). Other clients stay pull-only.
   - known boundaries:
     - under a super-admin or no-auth session `handoff_list` does not filter by `direction`; `handoff inbox` narrows client-side to the trust identity only when it runs without a token — with a super-admin token (a single-token deployment is the same case) it does not narrow, so what gets injected is the newest active notes of the whole ledger;
     - an accepted note keeps being injected at every session start until it is closed (the status line tells pending from accepted);
-    - the recipient has no way out on the agent face — decline does not remove a note from the active set and there is no decline tool over MCP; a note the recipient will not take must be cancelled or redirected by the sender in the workbench.
+    - the recipient has no way out on the agent face — decline does not remove a note from the active set and there is no decline tool over MCP; a note the recipient will not take must be cancelled or redirected by the sender in the workbench;
+    - a deleted team's pool notes are orphaned — the team delete guards project references but not handoffs, so `to_team` dangles: with the roster rows gone the members no longer pass the visibility gate, and the notes stay reachable (and cancellable) by from and the super admin only (a claimed note's taker too — its `to_user` is already materialized).
 - **per-user purge pointer dangling**:
   - `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` pointers carried by **surviving** rows (and `entity_relations.source_memory_id`, which has no FK) may target purged rows — tolerated by the existing faces (the open-proposal check reads surviving-row sources only and never resolves targets back; encode/source_view pointer consumption answers a deleted row with the same 404 as a missing one);
   - no cascade cleanup ships with v1 — the boundary is recorded, not silently absorbed;

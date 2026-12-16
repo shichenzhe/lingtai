@@ -335,12 +335,14 @@ fn transcript_not_found(id: &str) -> Response {
 
 /// 窄放行探针（fail-closed）：活跃交接单（pending/accepted）
 /// `to_user = me` 且 `from_user = row_owner` 且 `session_refs` 命中行的
-/// `{machine, session_id}` → true。这是 `owner == me` 租户不变式的唯一
+/// `{machine, session_id}` → true；团队池单支（`to_user` 恒空 ∧
+/// `to_team` ∈ 本人所属团队 ∧ pending——认领前团队成员可读源会话的
+/// 预览上下文，spec §3.3）同判。这是 `owner == me` 租户不变式的唯一
 /// additive 例外（交接通道的判权原语——行 id 径与指针径同款消费）。
-/// store 查询失败（Err）→ warn + false：**按不放行处理**——安全面开孔
-/// 从窄，故障态宁可拒绝合法请求也不放行越权读（404 与无行同文案，不
-/// 泄漏故障成因）。2026-11-30 起 UI transcript 下钻页同款消费
-/// （pub(crate) 放开，行为零变化）。
+/// store 查询失败（Err，含花名册查询）→ warn + false：**按不放行处
+/// 理**——安全面开孔从窄，故障态宁可拒绝合法请求也不放行越权读
+/// （404 与无行同文案，不泄漏故障成因）。2026-11-30 起 UI transcript
+/// 下钻页同款消费（pub(crate) 放开，行为零变化）。
 pub(crate) async fn handoff_grants_transcript(
     st: &Arc<AppState>,
     me: &str,
@@ -348,10 +350,22 @@ pub(crate) async fn handoff_grants_transcript(
     machine: &str,
     session_id: &str,
 ) -> bool {
+    // 池单支的成员资格（花名册过滤）：Err 按零团队处理（fail-closed 同款）
+    let my_teams = match super::handoffs::my_teams_for(st, me).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                me,
+                "team_members 花名册查询失败，池单支按零团队处理（fail-closed）"
+            );
+            Vec::new()
+        }
+    };
     match st
         .lt
         .store
-        .handoff_reachable(me, row_owner, machine, session_id)
+        .handoff_reachable(me, &my_teams, row_owner, machine, session_id)
         .await
     {
         Ok(hit) => hit,

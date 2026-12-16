@@ -773,12 +773,13 @@ impl HandoffsRef<'_> {
     pub async fn handoff_reachable(
         &self,
         to_user: &str,
+        my_teams: &[String],
         row_owner: &str,
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<bool> {
         self.inner
-            .handoff_reachable(to_user, row_owner, machine, session_id)
+            .handoff_reachable(to_user, my_teams, row_owner, machine, session_id)
             .await
     }
 
@@ -803,13 +804,26 @@ impl HandoffsRef<'_> {
         self.inner.set_handoff_status(id, to, actor).await
     }
 
+    /// 池单认领（CAS）——成员资格 gate 在 serve/mcp，DAO 只做原子转移。
+    pub async fn claim_handoff(
+        &self,
+        id: &str,
+        claimer: &str,
+        actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        self.inner.claim_handoff(id, claimer, actor).await
+    }
+
     pub async fn list_handoffs(
         &self,
         user: &str,
+        my_teams: &[String],
         direction: &str,
         statuses: &[HandoffStatus],
     ) -> anyhow::Result<Vec<HandoffRecord>> {
-        self.inner.list_handoffs(user, direction, statuses).await
+        self.inner
+            .list_handoffs(user, my_teams, direction, statuses)
+            .await
     }
 
     pub async fn list_handoffs_all(
@@ -1135,7 +1149,7 @@ mod tests {
             .unwrap();
         store
             .handoffs()
-            .list_handoffs("u1", "all", &[])
+            .list_handoffs("u1", &[], "all", &[])
             .await
             .unwrap();
         store.webhooks().list_webhooks().await.unwrap();

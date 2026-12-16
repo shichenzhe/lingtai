@@ -65,7 +65,7 @@ function render() {
       <tbody>${state.rows.map((h) => `
         <tr class="rowlink" data-x="${esc(h.id)}" title="${t("hdo.rowdetail")}">
           <td><code>${esc(h.id.slice(0, 16))}</code></td>
-          <td style="white-space:nowrap">${userHtml(h.from_user)} <span class="text-body-3">→</span> <b>${userHtml(h.to_user)}</b></td>
+          <td style="white-space:nowrap">${userHtml(h.from_user)} <span class="text-body-3">→</span> ${toTargetHtml(h)}</td>
           <td>${STATUS_TAG[h.status] ?? esc(h.status)}</td>
           <td style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
             ${esc(firstLine(h.note?.state)) || t("hdo.emptycell")}</td>
@@ -110,13 +110,31 @@ const firstLine = (v) => {
   return v == null ? "" : JSON.stringify(v).slice(0, 80);
 };
 
+// 受赠目标：池单（to_team 有值）显示 team: 短码 + 池标记（认领后 to_user
+// 物化但池单出身标记保留）；定向单照旧 userHtml 出姓名
+const toTargetHtml = (h) => h.to_team
+  ? `<b>${esc(h.to_team.replace(/^team:/, ""))}</b> <span class="lt-tag default">${t("hdo.list.pool")}</span>`
+  : `<b>${userHtml(h.to_user)}</b>`;
+
 /* ---------- 建单模态（页头按钮触发） ---------- */
 
-function openCreate() {
+async function openCreate() {
+  // 团队池下拉数据源 /api/me/teams 属 me 面：鉴权关闭形态无身份恒 401，
+  // api() 的 401 分流会踢登录页（peersNames 同坑）——先问身份；失败 /
+  // 无身份 / 零团队一律降级为仅占位项，不挡建单模态（to_user 与 to_team
+  // 都留空 = serve 缺省物化，多团队的 400 文案走表单错误管道显示）
+  const teams = (await app.selfFace) === "off"
+    ? []
+    : await api("/api/me/teams").then((r) => (Array.isArray(r?.teams) ? r.teams : [])).catch(() => []);
+  const teamOpts = [
+    ["", t("hdo.ph.toteam")],
+    ...teams.map((x) => [x.team, String(x.team ?? "").replace(/^team:/, "")]),
+  ];
   modalForm({
     title: t("hdo.new.title"),
     fields: [
-      { name: "to_user", label: t("hdo.f.to_user"), required: true, placeholder: t("hdo.ph.touser") },
+      { name: "to_user", label: t("hdo.f.to_user"), placeholder: t("hdo.ph.touser") },
+      { name: "to_team", label: t("hdo.f.to_team"), type: "select", options: teamOpts },
       { name: "to_machine", label: t("hdo.f.to_machine"), placeholder: t("hdo.ph.optional") },
       { name: "to_agent", label: t("hdo.f.to_agent"), placeholder: t("hdo.ph.optional") },
       { name: "parent", label: t("hdo.f.parent"), placeholder: t("hdo.ph.parent") },
@@ -131,6 +149,7 @@ function openCreate() {
         method: "POST",
         body: JSON.stringify({
           to_user: v.to_user.trim(),
+          to_team: v.to_team || null,
           to_machine: v.to_machine.trim() || null,
           to_agent: v.to_agent.trim() || null,
           parent_handoff_id: v.parent.trim() || null,

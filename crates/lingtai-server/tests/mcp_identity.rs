@@ -812,7 +812,8 @@ async fn handoff_tools_wire_identity_and_trust_mode_me() {
         from_user: "erin".into(),
         from_machine: Some("mac-a".into()),
         from_agent: None,
-        to_user: to_user.into(),
+        to_user: Some(to_user.into()),
+        to_team: None,
         to_machine: Some("mac-b".into()),
         to_agent: None,
         note: serde_json::json!({

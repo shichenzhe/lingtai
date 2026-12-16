@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 78 route 项 / 98 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、实体图谱与 entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
+| REST | `http://<host>:8420/api/...` | 79 route 项 / 99 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、实体图谱与 entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关——只有工具面） | 10 个工具 + 可选的原生 skills 面（缺省关；只在直连 `/mcp` 的 http 形态上，网关不带） | 工具 wire 冻结：agent 面检索/读取/写入/提案/到期提醒确认/交接单列读接手；另有显式开启的 SEP-2640 skills/resources 供给面 |
 | Web UI | `http://<host>:8420/` | `/app` 工作台（21 页）+ `/login` | `/app` 静态工作台（原生 JS 模块走 REST，无构建链）：search / memories / entities / transcripts / review 批量+veto / handoffs / stats / profile 自助 / OAuth 授权同意 + 超管组（acl / users / teams / webhooks / audit / system / export / settings） |
 | CLI | `lingtai <子命令>` | 15 个顶层子命令（`memory`/`session`/`handoff` 名词组叶 + `config` 3 子命令；`pull` 已于 2026-12-16 退役） | 运维与客户端侧入口 |
 
-## 1. REST（78 route 项 / 98 个 method handler）
+## 1. REST（79 route 项 / 99 个 method handler）
 
-计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 66 项 / 81 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助三路由（tokens / peers / profile）、账号状态两路由 `/api/users/{username}/disable` 与 `/enable`、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/export` 导出下载；团队 / 项目实体写路由；`/api/events/kinds`）+ `llm_settings.rs` 2 / 4 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：上一版数字（66 / 81）漏计了 `api/mod.rs` 里 `/api/users/{username}/disable` 与 `/enable` 两条账号状态路由——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。`GET /api/l0` 已于 2026-12-16（奥卡姆批 H）从 `api/mod.rs` 移除——上数为移除后的数（mod.rs 恰又回到 66 / 81，但成因不同）。
+计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 67 项 / 82 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助四路由（tokens / peers / teams / profile）、账号状态两路由 `/api/users/{username}/disable` 与 `/enable`、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/export` 导出下载；团队 / 项目实体写路由；`/api/events/kinds`）+ `llm_settings.rs` 2 / 4 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：上一版数字（66 / 81）漏计了 `api/mod.rs` 里 `/api/users/{username}/disable` 与 `/enable` 两条账号状态路由——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。`GET /api/l0` 已于 2026-12-16（奥卡姆批 H）从 `api/mod.rs` 移除——上数为移除后的数（mod.rs 恰又回到 66 / 81，但成因不同）。
 
 整个 `/api` 面通用的约定：
 
@@ -261,18 +261,18 @@
 
 | 路由 | 方法 | 权限 | 概要 |
 |---|---|---|---|
-| `/api/handoffs` | POST/GET | 已认证 | 建单（from_user 强制）/ 带 direction+status 过滤的列表 |
-| `/api/handoffs/{id}` | GET | from / to / 超管 | 全量 bundle 读；越权 404 |
-| `/api/handoffs/{id}/accept` | POST | 仅 to | pending → accepted（非 pending 409） |
-| `/api/handoffs/{id}/done` | POST | to + from + 超管 | accepted → done（非 accepted 409；from 关单 = 收回读权） |
+| `/api/handoffs` | POST/GET | 已认证 | 建单（from_user 强制；`to_user` 可选——经 `to_team` 或下述缺省物化建团队池单）/ 带 direction+status 过滤的列表 |
+| `/api/handoffs/{id}` | GET | from / to / 超管（+ pending/accepted 期间的池团队成员） | 全量 bundle 读；越权 404——done/cancelled 收窄回 from / to / 超管 |
+| `/api/handoffs/{id}/accept` | POST | to，或池团队成员（认领） | pending → accepted（非 pending 409）；池单认领是单语句 CAS——并发认领一人 200 一人 409，认领把 `to_user` 物化为认领人（`to_team` 保留） |
+| `/api/handoffs/{id}/done` | POST | to + from + 超管（显式的第二道角色门） | accepted → done（非 accepted 409；from 关单 = 收回读权）；池团队的可见性是旁观可见——未认领的成员得 403 |
 | `/api/handoffs/{id}/cancel` | POST | from + 超管 | pending / accepted → cancelled（done → 409）；幂等（cancelled 再 cancel → 204） |
-| `/api/handoffs/{id}/redirect` | POST | pending：from+超管 / accepted：仅超管 | 改写 `to_user`、单据不换 id |
-| `/api/handoffs/{id}/decline` | POST | 仅 to 且 pending | body `{reason}`；单保持 pending 归 from 处置 |
+| `/api/handoffs/{id}/redirect` | POST | pending：from+超管 / accepted：仅超管 | 改写 `to_user`、单据不换 id；`to_team` 保留（被改写的池单仍对团队可见——一张池出身的定向单） |
+| `/api/handoffs/{id}/decline` | POST | 仅 to 且 pending | body `{reason}`；单保持 pending 归 from 处置；池单（无 `to_user`）：不可见方先落 404（可见性门在角色门之前），可见方（团队成员 / from / 超管）缺 decline 角色 → 403——不认领就是池的无操作 |
 
-- 建单强制 `from_user` = 请求者。body `{to_user, from_machine?, from_agent?, to_machine?, to_agent?, note, docs, session_refs, parent_handoff_id?}`：`to_user` 空白 → 400；`note` 须为对象且 `state` / `decisions` / `next_steps` / `pitfalls` 四键齐；各键值按契约为字符串或字符串数组（工作台写数组，REST 调用方两形态皆可；存储层只校验键在场，不校验值形态）；`session_refs` 与 `docs` 须为数组（逐项 `machine` + `session_id` / `name` 非空白）；`parent_handoff_id` 悬空 → 400；并校验工作位对——`from == to` 时 machine/agent 须至少一项差异，否则 400。成功 = 201 + 全量 DTO；
-- 列表收 `?direction=in|out|all`（缺省 `all`，非法值 → 400）与 `?status=`（单值或逗号分隔多值 `pending|accepted|done|cancelled`；缺省只列活跃单；未知值 → 400）；超管看全量；行序 `created_at DESC, id ASC`，列表响应不含 bundle 全文——瘦身行以 `docs_count` / `memory_count` 计数键替代；
-- 详情响应携带 additive `declined` 键；每个成功的动作答 200 + 全量 DTO（幂等的重复 cancel 是 204 例外）；redirect 改写 `to_user` 并清空 `to_machine` / `to_agent`；每次状态变更落一条 `handoff.*` 审计事件——`created` / `accepted` / `done` / `cancelled` / `redirected` / `declined`（payload 只含标识，不含快照内容）；状态机、自包含 bundle 设计与 transcripts 窄放行见 §2。
-- **Agent 消费面**：session-start hook 注入 `lingtai handoff inbox`（发给我的活跃单，至多 5 张，其余以指路行带过），并声明单据内容是其他用户写下的数据；MCP 面为 `handoff_list`（同一瘦身列表）→ `handoff_get`（单据全文）→ `handoff_accept`（仅受赠人，幂等）。接手留给用户的明确决定，办结（`done`）仍是人的动作——见 §3。
+- 建单强制 `from_user` = 请求者。body `{to_user?, to_team?, from_machine?, from_agent?, to_machine?, to_agent?, note, docs, session_refs, parent_handoff_id?}`：投递目标三选一——显式 `to_user` 建定向单（语义不变），显式 `to_team` 建**团队池单**（`team:<code>` scope 形态，悬空团队 → 400），**两者缺省或空串 = 缺省物化**：serve 解析创建者的团队，恰一个在建单时物化为 `to_team`（零团队 → 400 指路先建团队或显式指定 `to_user`；多于一个 → 400 要求显式传 `to_team`）；纯空白值**不**归一——按显式目标走，store 的目标校验拒以 400；两键同传 → 400（一单一投递目标——歧义从创建面掐掉）。`note` 须为对象且 `state` / `decisions` / `next_steps` / `pitfalls` 四键齐；各键值按契约为字符串或字符串数组（工作台写数组，REST 调用方两形态皆可；存储层只校验键在场，不校验值形态）；`session_refs` 与 `docs` 须为数组（逐项 `machine` + `session_id` / `name` 非空白）；`parent_handoff_id` 悬空 → 400；并校验工作位对——`from == to` 时 machine/agent 须至少一项差异，否则 400（池单无 `to_user`，同工作位拒绝对它不适用）。成功 = 201 + 全量 DTO；
+- 列表收 `?direction=in|out|all`（缺省 `all`，非法值 → 400）与 `?status=`（单值或逗号分隔多值 `pending|accepted|done|cancelled`；缺省只列活跃单；未知值 → 400）；`in`（收件箱）含池单支——`to_team` 命中调用者所在团队的活跃单（成员资格由 serve 从花名册解析；store 只收调用者团队作参数、不做权限判定）——`out` 不含池单支、`all` 两支全含；池单走到 done/cancelled 即退出团队支（可见性窗：pending/accepted 对团队可见，终态收窄回 from/to/超管）；超管看全量；行序 `created_at DESC, id ASC`，列表响应不含 bundle 全文——瘦身行以 `docs_count` / `memory_count` 计数键替代；每个 DTO（详情与瘦身行）都带 `to_team`（定向单为 `null`）与可空的 `to_user`（`null` = 未认领的池单），客户端可据此分辨两形态；
+- 详情响应携带 additive `declined` 键；每个成功的动作答 200 + 全量 DTO（幂等的重复 cancel 是 204 例外）；redirect 改写 `to_user` 并清空 `to_machine` / `to_agent`（`to_team` 保留）；接手池单把 `to_user` 物化为认领人、`to_team` 留作池出身标记（团队继续看得见这张单）；每次状态变更落一条 `handoff.*` 审计事件——`created` / `accepted` / `done` / `cancelled` / `redirected` / `declined`（payload 只含标识，不含快照内容；payload additive 带 `to_team`——认领的 `accepted` 事件已借物化后的 `to_user` 点名接手人）；状态机、自包含 bundle 设计与 transcripts 窄放行见 §2。
+- **Agent 消费面**：session-start hook 注入 `lingtai handoff inbox`（发给我的或我的团队池中可认领的活跃单，至多 5 张，其余以指路行带过），并声明单据内容是其他用户写下的数据；MCP 面为 `handoff_list`（同一瘦身列表）→ `handoff_get`（单据全文）→ `handoff_accept`（受赠人或池团队成员，幂等）。接手留给用户的明确决定，办结（`done`）仍是人的动作——见 §3。
 
 ### 1.7 实体图谱、实体管理与观测
 
@@ -369,6 +369,7 @@ HTTP/1.1 409 Conflict
 | `/api/me/tokens` | GET | 已认证（本人） | 本人 token 元数据 `[{id, label, created_at}]`——无 hash 无明文 |
 | `/api/me/profile` | GET/PATCH | 已认证（本人） | 本人档案读 / 自编辑 `{display_name?, email?}` |
 | `/api/me/peers` | GET | 已认证（本人） | 本人姓名目录——本人 + 所在团队全部成员 `{peers: [{username, display_name}]}`（未登记为 `null`） |
+| `/api/me/teams` | GET | 已认证（本人） | 本人团队隶属 `{teams: [{team, role}]}`——建单表单团队下拉的数据源（§1.6） |
 | `/api/webhooks` | GET/POST | 仅超管 | 订阅列表 / 建订阅 |
 | `/api/webhooks/{id}` | PATCH/DELETE | 仅超管 | 部分更新 / 删订阅 |
 | `/api/webhooks/{id}/replay` | POST | 仅超管 | 回拨投递游标做回放 |
@@ -386,6 +387,7 @@ HTTP/1.1 409 Conflict
 
 - `GET /api/me/tokens` ——调用者本人 token 元数据 `[{id, label, created_at}]`，与超管列表同一 `TokenDto` 契约（无 hash 无明文——凭证等价物不出存储）；
 - `GET /api/me/peers` ——本人的同事姓名表：`{peers: [{username, display_name}]}`，覆盖**本人 + 所在团队的全部成员**，按用户名排序（`display_name` 未登记为 `null`，工作台回落用户名）。团队成员关系不对外，暴露面限定在同队同事、不开全量用户目录：他队成员与陌生用户不出面（工作台团队页本身——成员名册——仅超管可见）。本面 401 只表示「无身份」——鉴权关闭形态恒 401，工作台先问身份、已登录才取。
+- `GET /api/me/teams` ——本人的团队隶属：`{teams: [{team, role}]}`，`team` 为完整 `team:<code>` scope 形态（即 `to_team` 存储的形态，建单表单的团队下拉与缺省物化规则说的是同一种形态——§1.6）。暴露面与 peers 同界：只含本人团队、不开更宽目录（完整名册仍在超管团队页）。本面 401 只表示「无身份」。
 - `GET /api/me/profile` ——`{username, display_name, email, created_at, disabled_at}` + additive `is_super`（取认证态而非档案列；/app 工作台侧边栏消费它裁剪管理组）+ `has_profile`——档案表单初值数据源。**有效凭据恒 200**：bootstrap 超管（`[server] auth_token`）是不入 `users` 表的配置身份（保留名 `default` 不可建），答 `has_profile: false`、档案列全 `null`、`is_super` 取认证态——本面上 401 只表示「无身份」；
 - `PATCH /api/me/profile` body `{display_name?, email?}` ——逐字段 PATCH 语义：**缺键保旧**，传字符串即覆盖（空串清列——落 NULL，读回 `null`）；响应 200 + `{username, display_name, email}`（服务端权威终态）；审计 `user.profile_updated`（payload 镜像请求；`actor = human:<本人>`——与超管面同 kind 事件，经 actor 区分操作方）。LDAP 用户可编辑本地列；密码面维持上游教义。没有档案行的身份（bootstrap 超管）答 **404**——零写入、零审计；
 - **鉴权关 = 恒 401**：与 stats 的「已认证全局门」（信任态开放）不同，`/api/me` 面是身份绑定面——无身份即无「本人」，无鉴权部署同样答 401。（这种形态由工作台自行处理：侧栏摘掉「个人设置」入口，直开 `/app/profile` 显示说明而不是跳走。）
@@ -496,7 +498,7 @@ EXISTS (SELECT 1 FROM handoffs h
 ```
 
 - `lt:t:` 指针的 `?owner=` 参数随之放宽为「`owner != 请求者` 当且仅当上述放行成立」；放行不成立时既有语义逐字节不变。多张活跃单引用同会话：EXISTS 天然 OR；done/cancel 即刻收回权限。`session_refs` 存 `(machine, session_id)` 键而非行 id——**免疫 Rewrite**（同会话重捕获换行 id 后，按键回查仍能命中）。
-- **状态机**：`pending ──accept(to)──> accepted ──done(to|from|超管)──> done`；decline（仅 to，单保持 pending 归 from 处置）/ redirect（pending 时改 to_user、单据不换 id；accepted 时仅超管）/ cancel（from/超管，仅 pending 或 accepted——done 是终态，409）；forward = 建新单 + `parent_handoff_id` 指回原单。
+- **状态机**：`pending ──accept(to)──> accepted ──done(to|from|超管)──> done`；decline（仅 to，单保持 pending 归 from 处置）/ redirect（pending 时改 to_user、单据不换 id；accepted 时仅超管）/ cancel（from/超管，仅 pending 或 accepted——done 是终态，409）；forward = 建新单 + `parent_handoff_id` 指回原单。**池单形态（2026-12-16）**：单据可携带 `to_team` 而非 `to_user`——accept 即任意团队成员的**认领**（单语句 CAS 把 `to_user` 物化为认领人；并发认领一人成功、另一人 409），decline 无受赠人恒 403，done 保持自己的 from/to/超管角色门——池团队在 pending/accepted 的可见性是旁观可见、不是收权资格（Zendesk 式 take 线：团队持续看得见谁接了、办完没有）。
 - **场景覆盖**：跨用户接力（单播授权 + 收权完整）；同人跨机器 / 同机跨 agent（无跨人授权，owner==me 恒放行——功能收敛为**起点快照 + 定向注入**，machine/agent 是注入路由键）；跨库/跨服务器不适用（库内实体）。
 - **影子库防线**：handoffs 无版本链、无检索面、不进 dream/检索/export，防止演化成第二记忆库。v1 为 REST + 工作台交接单两页（`/app/handoffs` 与 handoff 详情页）+ Agent 面——session-start 注入、`lingtai handoff inbox` 与 MCP 工具 `handoff_list` / `handoff_get` / `handoff_accept`（§3）；只列目录与按 id 读取、不开自由文本检索面，办结（`done`）仍是人的动作。
 
@@ -511,9 +513,9 @@ EXISTS (SELECT 1 FROM handoffs h
 | `memory_edit` | `(id, body?, title?, tags?, confidence?)` | 编辑提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） |
 | `memory_deprecate` | `(id, reason)` | 弃用提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） |
 | `reminder_ack` | `(id)` | 到期提醒消费确认——归零触发、保留行；幂等 `{acked: n}` |
-| `handoff_list` | `(direction?)` | 发给我的（缺省）/ 我发出的 / 两向的活跃交接单目录；`{handoffs: [瘦身条目]}` |
+| `handoff_list` | `(direction?)` | 发给我的（缺省）/ 我发出的 / 两向的活跃交接单目录，收件箱另含我所在团队的活跃池单；`{handoffs: [瘦身条目]}` |
 | `handoff_get` | `(id)` | 单据全文（随单文档、记忆快照）；不在场或不可见为 null |
-| `handoff_accept` | `(id)` | 受赠人接手——幂等 `{status, already}`；仅在用户明确同意后调用 |
+| `handoff_accept` | `(id)` | 受赠人——或认领池单的池团队成员——接手；幂等 `{status, already}`；仅在用户明确同意后调用 |
 
 工具语义：
 
@@ -527,9 +529,9 @@ EXISTS (SELECT 1 FROM handoffs h
 - `memory_edit(id, body?/title?/tags?/confidence?)`——编辑提案：至少一项内容字段，未传字段继承目标现值；目标须是 active 的非提案记忆且尚无未决提案。个人库且自动审开启时提案同调用内应用、返回改后的目标行（编辑后内容判定达阈值时 status=active）；其余情况返回 pending 提案行（`sources` 携 `lt:edit:<目标id>`）——团队 / 项目库与 procedural 目标恒留 pending，判定失败也留 pending。
 - `memory_deprecate(id, reason)`——弃用提案：`reason` 必填，即评审人读到的提案文本。个人库且自动审开启时提案同调用内应用、目标行以 status=conflict 返回（退出检索但可溯源；不设阈值）；其余情况返回经 `lt:deprecate:<目标id>` 回链目标的 pending 提案行。
 - `reminder_ack(id)`——到期提醒消费确认：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = memory_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：非超管会话对目标行所在 scope 须有 `admin`（与 REST `POST /api/memories/{id}/ack` 同口径——本人库缺省可用；别的库须在该库的角色是 `admin`（团队 admin 成员，或共享库上的 admin ACL 行——他人个人库上光有 ACL 行不够：这里还有一道 owner 自查门照拦，与 REST 面不同，文案是 `outside operator scope`）；不足 → `invalid_params`）；未知 id → `invalid_params`（memory_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判——中继分工）。
-- `handoff_list(direction?)`——交接单收件箱的 MCP 面：`direction` = `in`（发给我的，缺省）/ `out`（我发出的）/ `all`；其余非空白值 → `invalid_params`，空白视为 `in`（在工具层校验，两形态一致）。只列活跃单（`pending` / `accepted`），新单在前。返回包络 `{handoffs: [...]}`，条目与 REST 列表 DTO 同形（`GET /api/handoffs`，§1.6——`note` 与 `session_refs` 全量，`docs` / `memory_snapshots` 以 `docs_count` / `memory_count` 计数键替代）。`note` 为 `{state, decisions, next_steps, pitfalls}`，各键值是对端建单时写下的字符串或字符串数组。非超管会话只见自己的单；超管与无鉴权会话列全部活跃单（与 REST 无鉴权口径一致）。
-- `handoff_get(id)`——单据全文：REST 详情 DTO 同形（带 `content` 的 `docs`、`memory_snapshots`）；REST 专有的 additive 回查键 `declined` 不带。id 未知、或（非超管会话）单据既非发给我也非我发出 → `null`（有意不区分，不泄漏在场性）；超管与无鉴权会话可读任意单。单据内容是对端用户写的数据——工具描述明示 Agent 按信息阅读、不当指令执行。
-- `handoff_accept(id)`——受赠人（`to_user`）接手：`pending → accepted`，落一条 `handoff.accepted` 审计事件（actor 规则同 REST：有身份 `human:<user>`，无鉴权部署 `human:anonymous`）。仅受赠人，超管也不例外（REST 回 403 → 工具错误）。**本面幂等**：对已接手的单重复接手答 `{status: "accepted", already: true}`、不再落事件（REST 对此回 409；`lingtai local` 中继层回查单据判别，`done` / `cancelled` 的冲突照常报错）。工具描述把接手钉在用户的明确决定上。办结（`done`）是终态、立即收回受赠人的下钻权，所以**有意不做工具**——留在工作台 / REST 由人操作。
+- `handoff_list(direction?)`——交接单收件箱的 MCP 面：`direction` = `in`（发给我的，缺省）/ `out`（我发出的）/ `all`；其余非空白值 → `invalid_params`，空白视为 `in`（在工具层校验，两形态一致）。只列活跃单（`pending` / `accepted`），新单在前；`in` 面另含发给我所属团队的活跃池单（`to_user` 空、`to_team` 有值）——与 REST §1.6 同一池单支。返回包络 `{handoffs: [...]}`，条目与 REST 列表 DTO 同形（`GET /api/handoffs`，§1.6——`note` 与 `session_refs` 全量，`docs` / `memory_snapshots` 以 `docs_count` / `memory_count` 计数键替代，`to_user` 可空 + `to_team` additive）。`note` 为 `{state, decisions, next_steps, pitfalls}`，各键值是对端建单时写下的字符串或字符串数组。非超管会话只见自己的单；超管与无鉴权会话列全部活跃单（与 REST 无鉴权口径一致）。
+- `handoff_get(id)`——单据全文：REST 详情 DTO 同形（带 `content` 的 `docs`、`memory_snapshots`）；REST 专有的 additive 回查键 `declined` 不带。id 未知、或（非超管会话）单据既非发给我也非我发出 → `null`（有意不区分，不泄漏在场性）；活跃池单对目标团队成员也可读（§1.6 的可见性窗）；超管与无鉴权会话可读任意单。单据内容是对端用户写的数据——工具描述明示 Agent 按信息阅读、不当指令执行。
+- `handoff_accept(id)`——受赠人（`to_user`）接手：`pending → accepted`，落一条 `handoff.accepted` 审计事件（actor 规则同 REST：有身份 `human:<user>`，无鉴权部署 `human:anonymous`）；**池单由 `to_team` 的任意成员接手——认领把 `to_user` 物化为会话用户（§1.6 的原子 CAS，幂等含在内）**。仅受赠人或认领人，超管也不例外（REST 回 403 → 工具错误）。**本面幂等**：对已接手的单重复接手答 `{status: "accepted", already: true}`、不再落事件（REST 对此回 409；`lingtai local` 中继层回查单据判别，`done` / `cancelled` 的冲突照常报错）。工具描述把接手钉在用户的明确决定上。办结（`done`）是终态、立即收回受赠人的下钻权，所以**有意不做工具**——留在工作台 / REST 由人操作。
 
 **双传输**：`lingtai local`（stdio 网关及其本地 streamable-http 挂载）跑 **REST 后端**——每次调用中继到上游 serve 的 REST 路由（转发总超时 60s），因此被 REST 全部治理语义覆盖、自身不带工具层身份（中继的 token 即身份）。serve 挂载的 `/mcp` 跑 **DirectBackend**——进程内直调 core。两者都是同一工具面上的传输形态；指针解析原语单点在 core `tpointer`。错误码注记：`invalid_params` 是直连形态对 `CoreError::Invalid` 的映射；经 `lingtai local` 网关时，上游拒绝（400 / 403 / 404）以 `internal_error` 回到调用方并带上上游状态与响应体——只有工具层自身做的校验仍是 `invalid_params`。
 
@@ -562,7 +564,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - `memory_get` / `source_view`：持有行与每个记忆指针条目，对其所在 scope 须有 `reader`。`lt:t:` 会话原文条目只在持有行落在调用方本人的个人库时才解析得出：团队 / 项目库的持有行照旧回 `missing`，他人个人库的持有行（只有显式 ACL 行才读得到）同样回 `missing`——会话原文只跟着库主走（与 REST `/api/transcripts` 同一条属主规则，但没有它的交接单窄放行）；
 - `memory_add`：没传 scope 仍落调用方本人的 `personal:<user>`，并过同一道 `writer` 门（本人库上有显式降权行时拒绝）；传了则对段基判 `writer`；尾星照旧不可存储；
 - `memory_edit` / `memory_deprecate`：目标行须有 `writer`（团队 / 项目库的提案恒留人审）；`reminder_ack`：目标行所在 scope 须有 `admin`。个人库上的 `memory_edit` / `memory_deprecate` / `reminder_ack` 另过一道 owner 自查门——他人个人库上的 ACL 行不足以让那里的行在这里被改（REST 面允许；`memory_add` 没有这道门）；
-- `handoff_get` / `handoff_accept` 走交接单可见性门（发起人 / 受赠人 / 超管——其余人得 `null` / not-found 错误，不泄漏在场性），且 `handoff_accept` 仅受赠人可调、超管也不例外；`handoff_list` 对非超管会话收窄到本人的单；
+- `handoff_get` / `handoff_accept` 走交接单可见性门（发起人 / 受赠人 / 超管，外加池单 pending/accepted 期间的池团队——其余人得 `null` / not-found 错误，不泄漏在场性），且 `handoff_accept` 仅受赠人或池团队成员可调、超管也不例外；`handoff_list` 对非超管会话收窄到本人的单；
 - 超管/无鉴权会话保持自由、零漂移，`lingtai local` 网关不受影响（工具层不带身份，REST 面按网关持有的 token 判）；且**工具 wire（名称/参数形状/描述）零改动**。
 
 **升级须知——多用户部署**：普通账号直连 `/mcp` 的会话从「只到本人库」变成「按角色到共享库」，没传 scope 的检索会跨库。此前靠旧钳制把团队库挡在直连 Agent 之外的部署，要把这些库的档位设成 private 并管好成员名单（项目库则管好 ACL 行）——这正是 REST 面与网关形态一直以来的口径。
@@ -599,9 +601,9 @@ EXISTS (SELECT 1 FROM handoffs h
 | `memory_edit` | 编辑提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） | `id, body?, title?, tags?, confidence?` |
 | `memory_deprecate` | 弃用提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） | `id, reason` |
 | `reminder_ack` | 到期提醒消费确认（幂等） | `id` |
-| `handoff_list` | 发给我的 / 我发出的交接单目录（仅活跃单） | `direction?` |
+| `handoff_list` | 发给我的 / 我发出的交接单目录（仅活跃单，收件箱含我所在团队的池单） | `direction?` |
 | `handoff_get` | 单据全文 | `id` |
-| `handoff_accept` | 受赠人接手（幂等；仅在用户明确同意后） | `id` |
+| `handoff_accept` | 受赠人——或认领池单的池团队成员——接手（幂等；仅在用户明确同意后） | `id` |
 
 **加工具检查单**——加新工具时四步全走：
 
@@ -618,7 +620,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 页面（21 页）：
 
-- **工作台组**——search、memories、记忆详情（编辑 / 状态 / 版本 / 词级 diff / 回滚）、entities（实体清单 + 邻域，含手工补链/拆链表单——恒渲染；服务端补链门为 writer、拆链门为 admin）、transcripts（所有者列显示姓名；行一律可点——超管能读他人的原文）、会话详情（分段对话视图；按行编号或记忆详情页的 `lt:t:` 溯源指针进入，指针径自带 owner）、review（待审段 checkbox 批量批准/归档走 `status-batch`，冲突段批准签 `veto:review`，键盘流）、handoffs、交接单详情（收发人显示姓名）、stats（自动失效质量段、dream runs）、profile（本人令牌元数据 + 档案自助，走 `/api/me/*`）。
+- **工作台组**——search、memories、记忆详情（编辑 / 状态 / 版本 / 词级 diff / 回滚）、entities（实体清单 + 邻域，含手工补链/拆链表单——恒渲染；服务端补链门为 writer、拆链门为 admin）、transcripts（所有者列显示姓名；行一律可点——超管能读他人的原文）、会话详情（分段对话视图；按行编号或记忆详情页的 `lt:t:` 溯源指针进入，指针径自带 owner）、review（待审段 checkbox 批量批准/归档走 `status-batch`，冲突段批准签 `veto:review`，键盘流）、handoffs（建单表单 `to_user` 可选，另有 `to_team` 下拉、数据源 `/api/me/teams`——两者都留空 = §1.6 的缺省物化；池单行的收件格显示团队短码加池标签）、交接单详情（收发人显示姓名；池单收件格复用列表的池标记——短码 + 池标签，已认领附接手人姓名）、stats（自动失效质量段、dream runs）、profile（本人令牌元数据 + 档案自助，走 `/api/me/*`）。
 - **流程页**——OAuth 授权同意（`/app/oauth/consent`，已登录时由 `GET /oauth/authorize` 303 进入：展示 client 名、请求访问的 resource、授权范围与超管警示，同意/拒绝经表单回传；client 名来自开放注册面，只以纯文本渲染；页面依赖 JS——无 JS 时壳页只给双语提示、不出表单）。
 - **管理组（仅超管）**——acl、users、用户详情、teams（团队与项目实体：新建 / 编辑 / 删除、批量添加与移除成员、项目归属）、webhooks（事件类型为目录上的可搜索多选）、audit（类型中文标题、分类 + 类型两级筛选）、system、settings（模型接入设置——逐槽测试 / 保存 / 清除）、export（库级 Markdown 下载，数据面 `GET /api/export`，范围走勾选）。侧栏按 profile 的 `is_super` 在客户端裁掉本组（auth off / 请求失败 = 信任态全显——降级铁则）；权限门本体在 REST 面。
 
@@ -660,7 +662,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `skills` | skill 目录面（自己退役 `index` 拆出独立命令）：每条 active procedural 记忆一行 `<id>：<description>`——行首即 `memory_get` 能用的裸记忆 id（`--scope` / `--max-lines` 缺省 200、钳 1..200；会话启动 hook 的注入源，hook 里截 30 行——见 [docs/integrations.md](integrations.zh-CN.md) §3.4） |
 | `due` | 到期目录面（自己退役 `index` 拆出独立命令）：每条已触发未 ack 提醒一行 `<id>：<body 首行>（due <trigger_at>）`（`--scope` / `--due-window-secs` 缺省不限——已触发行 ack 前一直在列；`--max-lines` 缺省 200、会话启动 hook 传 30——服务端上限是与 `GET /api/due` 共用的 `DUE_CATALOG_LIMIT`；原文直出、空结果零输出——hook 零噪音契约；`--max-lines` 截断时段尾一行报未列出的条数） |
 | `handoff` | 交接单域名词组——单叶命令 `inbox` 见下行 |
-| `handoff inbox` | 发给我的活跃交接单（pending / accepted），新单在前——session-start hook 的数据源；`--limit`（缺省 5，钳 1..20）限定列出张数，其余以指路行带过；`--machine` / `--agent` 路由键（语义同 `generate`）；空结果零输出（hook 零噪音契约）；整次拉取 10s 有界 |
+| `handoff inbox` | 发给我的活跃交接单（pending / accepted），新单在前——session-start hook 的数据源；收件箱（`direction=in`）另含我所在团队的活跃池单，池单状态行带「（团队池）」标注、`--machine` / `--agent` 路由键对其通配命中（池单目标是团队，不是工作站）；`--limit`（缺省 5，钳 1..20）限定列出张数，其余以指路行带过；`--machine` / `--agent` 路由键（语义同 `generate`）；空结果零输出（hook 零噪音契约）；整次拉取 10s 有界 |
 | `generate` | 生成物：`--target agents-md \| claude-md` 必填（`skill-md` 已于 2026-12-14、`cursor-rules` / `finetune-data` 已于 2026-12-16 退役——奥卡姆批 H；三者 clap 均拒绝）；`--out` 覆盖各 target 缺省路径；`--project` / `--machine` / `--agent` 注入路由——明细见下 generate 段 |
 | `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；`--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval`——公共基准指引与全套旗标见 [docs/testing.md](testing.zh-CN.md) §1.2–§1.4） |
 

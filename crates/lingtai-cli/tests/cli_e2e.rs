@@ -118,7 +118,8 @@ async fn handoff_tools_roundtrip_via_real_serve() {
             from_user: "alice".into(),
             from_machine: Some("mac-a".into()),
             from_agent: Some("claude-code".into()),
-            to_user: "default".into(),
+            to_user: Some("default".into()),
+            to_team: None,
             to_machine: Some("mac-b".into()),
             to_agent: None,
             note: serde_json::json!({

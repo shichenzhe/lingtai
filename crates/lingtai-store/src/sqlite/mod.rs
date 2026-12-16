@@ -35,9 +35,10 @@ use lingtai_types::model::{
 /// 本侧 v24 = Web UI 用户档案列（PG 侧的 24 是段 BM25 索引）、v25 =
 /// prospective 两列（PG 侧同语义落 26——其 24/25 已被用户档案面占用）、
 /// v26 = events (kind,at) 复合索引（PG 侧同语义落 27）、v27 = scope_meta 显示名列
-/// （PG 侧同语义落 28）、v28 = memories 业务发生时间列（PG 侧同语义落 29）。
+/// （PG 侧同语义落 28）、v28 = memories 业务发生时间列（PG 侧同语义落 29）、
+/// v29 = handoffs 池单改造（to_user 可空 + to_team 池位列；PG 侧同语义落 30）。
 /// 各步建表/加列语义见对应 migrate_vN / MIGRATE_VN 文档。
-pub const SQLITE_SCHEMA_VERSION: i64 = 28;
+pub const SQLITE_SCHEMA_VERSION: i64 = 29;
 
 /// 缺省向量维度（bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度

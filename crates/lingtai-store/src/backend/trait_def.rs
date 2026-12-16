@@ -802,14 +802,22 @@ pub trait StoreBackend: Send + Sync {
     async fn get_handoff(&self, id: &str) -> anyhow::Result<Option<HandoffRecord>>;
 
     /// 某用户的交接单列表：`direction` = `"in"`（收件箱，
-    /// `to_user = user`）| `"out"`（发件箱，`from_user = user`）| `"all"`
-    /// （两向并集）；其他值 → `CoreError::Invalid`。`statuses` 为状态
-    /// 过滤集（空切片 = 不过滤）。确定性排序 `created_at DESC, id ASC`
-    /// （最新在前，两后端同形——同 `list_recent_events` 序）。超管全量
-    /// 走 [`StoreBackend::list_handoffs_all`]，不在本方法加旁路。
+    /// `to_user = user` ∨ 池单支）| `"out"`（发件箱，`from_user = user`，
+    /// 不含池单支）| `"all"`（两向并集 + 池单支）；其他值 →
+    /// `CoreError::Invalid`。`my_teams` 为调用方（serve）从花名册预过滤
+    /// 的所属团队列表——池单支 `to_team IN my_teams ∧ status IN
+    /// ('pending','accepted')` 只认活跃态（认领不收窄可见性：认领后
+    /// to_user 已物化，团队仍可见；done/cancelled 收窄；不受 `statuses`
+    /// 影响——statuses 仍作用于整条 WHERE 的 AND 尾）；空切片 = 零团队
+    /// = 池单支整段省略（旧态谓词）。`statuses` 为状态过滤集（空切片
+    /// = 不过滤）。确定性排序 `created_at DESC, id ASC`（最新在前，两
+    /// 后端同形——同 `list_recent_events` 序）。超管全量走
+    /// [`StoreBackend::list_handoffs_all`]，不在本方法加旁路；DAO 不做
+    /// 权限判定（`list_handoffs_all` 同思路）。
     async fn list_handoffs(
         &self,
         user: &str,
+        my_teams: &[String],
         direction: &str,
         statuses: &[HandoffStatus],
     ) -> anyhow::Result<Vec<HandoffRecord>>;
@@ -839,6 +847,22 @@ pub trait StoreBackend: Send + Sync {
         actor: &str,
     ) -> anyhow::Result<HandoffRecord>;
 
+    /// 池单认领（CAS 原子，认领竞争安全的单一入口）：条件 UPDATE 置
+    /// `status='accepted'`、封 `accepted_at`、物化 `to_user = claimer`，
+    /// `WHERE status='pending'`——缺行 → `CoreError::NotFound`；0 行命中
+    /// （并发认领侧写/非 pending）→ `CoreError::Invalid`（serve 面 409，
+    /// 与 [`Self::set_handoff_status`] 同表）。`to_team` 保留（池单出身
+    /// 标记，团队持续可见的依据）；`to_machine`/`to_agent` 不物化（接手
+    /// 者身份即 user）。DAO 不做权限判定（成员资格 gate 在 serve/mcp
+    /// ——`list_handoffs_all` 同思路）；`actor` 同
+    /// [`Self::set_handoff_status`]（不落库，审计面由 serve 决定）。
+    async fn claim_handoff(
+        &self,
+        id: &str,
+        claimer: &str,
+        actor: &str,
+    ) -> anyhow::Result<HandoffRecord>;
+
     /// 重定向：改派受赠人——仅 `pending`/`accepted` 可改（终态 →
     /// `Invalid`）；行不存在 → `CoreError::NotFound`。`new_to_user` 过
     /// username 形态白名单（[`valid_username_shape`]，非法 → `Invalid`）；
@@ -861,16 +885,21 @@ pub trait StoreBackend: Send + Sync {
         actor: &str,
     ) -> anyhow::Result<HandoffRecord>;
 
-    /// 会话放行查询（交接通道的判权原语）：存在**活跃单**
-    /// （pending/accepted）满足 `to_user = to_user` 且
-    /// `from_user = row_owner` 且 `session_refs` 中某项的
-    /// `{machine, session_id}` 与入参命中 → true。单条 EXISTS 谓词，
-    /// 只读无副作用。`session_refs` 形态脏行（历史脏数据：整列非数组 /
-    /// 数组内混入非对象元素）按不命中计（→ false，不报错）——两后端
-    /// 防御谓词对称（合法行元素全为对象，行为零变更）。
+    /// 会话放行查询（交接通道的判权原语）：存在单满足 `from_user =
+    /// row_owner` 且（`to_user = to_user` 入参 ∧ 活跃态（pending/
+    /// accepted），∨ 池单支 `to_user IS NULL ∧ to_team IN my_teams ∧
+    /// status='pending'`——认领前团队成员可读源会话的预览上下文；认领
+    /// 后 to_user 物化，非接手成员自然不中第二支）且 `session_refs` 中
+    /// 某项的 `{machine, session_id}` 与入参命中 → true。`my_teams` 为
+    /// 调用方（serve）预过滤的所属团队（空切片 = 池单支恒 false）——DAO
+    /// 不做权限判定。单条 EXISTS 谓词，只读无副作用。`session_refs`
+    /// 形态脏行（历史脏数据：整列非数组 / 数组内混入非对象元素）按不
+    /// 命中计（→ false，不报错）——两后端防御谓词对称（合法行元素全为
+    /// 对象，行为零变更）。
     async fn handoff_reachable(
         &self,
         to_user: &str,
+        my_teams: &[String],
         row_owner: &str,
         machine: &str,
         session_id: &str,

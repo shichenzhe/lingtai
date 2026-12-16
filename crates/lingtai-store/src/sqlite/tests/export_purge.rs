@@ -117,7 +117,8 @@ fn purge_handoff(from: &str, to: &str) -> NewHandoff {
         from_user: from.into(),
         from_machine: None,
         from_agent: None,
-        to_user: to.into(),
+        to_user: Some(to.into()),
+        to_team: None,
         to_machine: None,
         to_agent: None,
         note: serde_json::json!({
@@ -801,8 +802,8 @@ fn purge_user_data_full_scope_transcripts_handoffs_and_idempotent() {
     let all = s.list_handoffs_all(&[]).unwrap();
     assert_eq!(all.len(), 1, "纯他人交接保留");
     assert_eq!(
-        (all[0].from_user.as_str(), all[0].to_user.as_str()),
-        ("u2", "u3")
+        (all[0].from_user.as_str(), all[0].to_user.as_deref()),
+        ("u2", Some("u3"))
     );
     assert_eq!(all[0].id, b.id, "幸存交接单 = 引用了被抹除父单的 b");
     assert_eq!(
@@ -810,7 +811,7 @@ fn purge_user_data_full_scope_transcripts_handoffs_and_idempotent() {
         "幸存交接单的父引用置空（悬空容忍家族），purge 不被 FK 卡死"
     );
     assert!(
-        s.list_handoffs("u1", "all", &[]).unwrap().is_empty(),
+        s.list_handoffs("u1", &[], "all", &[]).unwrap().is_empty(),
         "u1 双向交接全清"
     );
     let created = s.list_events_by_kind("user.created", 10).unwrap();

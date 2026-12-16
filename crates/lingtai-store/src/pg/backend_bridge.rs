@@ -831,10 +831,12 @@ impl StoreBackend for PgStore {
     async fn list_handoffs(
         &self,
         user: &str,
+        my_teams: &[String],
         direction: &str,
         statuses: &[HandoffStatus],
     ) -> anyhow::Result<Vec<HandoffRecord>> {
-        self.list_handoffs(user, direction, statuses).await
+        self.list_handoffs(user, my_teams, direction, statuses)
+            .await
     }
 
     async fn list_handoffs_all(
@@ -892,6 +894,15 @@ impl StoreBackend for PgStore {
         self.set_handoff_status(id, to, _actor).await
     }
 
+    async fn claim_handoff(
+        &self,
+        id: &str,
+        claimer: &str,
+        _actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        self.claim_handoff(id, claimer, _actor).await
+    }
+
     async fn redirect_handoff(
         &self,
         id: &str,
@@ -906,11 +917,12 @@ impl StoreBackend for PgStore {
     async fn handoff_reachable(
         &self,
         to_user: &str,
+        my_teams: &[String],
         row_owner: &str,
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<bool> {
-        self.handoff_reachable(to_user, row_owner, machine, session_id)
+        self.handoff_reachable(to_user, my_teams, row_owner, machine, session_id)
             .await
     }
 }

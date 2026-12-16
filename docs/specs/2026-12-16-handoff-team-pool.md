@@ -110,3 +110,23 @@
 - SQLite 新库全序列（version==0）下 v29 守卫的幂等形态与 v13/v29 两段的关系。
 - MCP `HandoffBase.to_user` 改 Option 后 schemars 生成的 schema 变化与 wire 兼容（additive + nullable）。
 - `list_handoffs` 签名变更的调用方普查（serve / MCP direct / CLI fetch 三处 + 测试夹具）。
+
+## 六、执行记录（2026-12-17 收口，SDD 兜底：终态裁决段）
+
+**分支** `feat/handoff-team-pool`（worktree `/private/tmp/lt-pool-wt`，BASE `4f98fc19`，尖端见提交链），SDD 账本 `.superpowers/sdd/2026-12-16-handoff-team-pool/progress.md`。
+
+**提交链（九任务 + 两轮行为修复）**：迁移 `2b32a049`+`6272a095`（fix1 残态探针）→ types/机械 `c9861f93` → claim/池单 store `b7bcb92c` → serve `4fe5dca6`+`7298ceea`（fix1 超管惰性补查）→ MCP `d67fcef4`+`1e33a5a5`（fix2 B-2 边界文案）→ CLI `79b1d325` → UI+hook `d7806b10`+`b0a0060c`+`5d1e1950`+`a07e7f54`（fix1 改派独立键；hook 在 `b0a0060c`/`a07e7f54` 两提交）→ 套件 `4f54626c`（fix2 ui-verify 用例随动）。
+
+**门读数**：全量门 **2368 / 98 目标 ALL PASS**（462s，worktree 独立缓存，PG 真库臂实跑；§3.1 校准待合并点复跑）；ui-verify **599/599**（双形态全套件，套件用例随建单表单新「团队池」字段随动一次）；行为门读数进 testing §2.12（两语）——B-1 5/5、B-3 5/5+B-3′ 5/5（Bash 真在工具集的补充臂）、**B-2 按登记口径不过**（详见下 Ruling ③）。
+
+**Ruling 汇总（全部落此，账本同记）**：
+1. **plan Task3 锚 SQL 的 `to_user IS NULL` 与 spec §3.3 冲突**——spec 无 IS NULL（认领后团队持续可见，业界对标改判落点）。裁定：spec 优先，实现按 spec；**本节即 plan 文本的更正记录**（plan 文件不回改，历史留痕）。代价若错：认领后团队成员仍见单（spec 改判的有意行为）。
+2. **Task4 超管短路 × accept 角色门**——短路置空 my_teams 使「超管∧目标团队成员」接池单 403，违 spec §3.3（成员资格是 accept 面唯一判据）。裁定：accept 路径对超管惰性补查真花名册（`7298ceea`，窄形 `is_super ∧ 未认领池单 ∧ 短路空列表`）；REST/MCP 同口径（MCP direct 恒查，四象限审查核齐）。代价若错：多拒且两面分叉。
+3. **行为门 B-2 两段**——首轮 0/5（泛指「接手」五次全部未授权批量扫池）终判真产品问题：修边界文案（accept 描述 + hook 尾行「一次只接手一张」，`1e33a5a5`）后复测恰一张 2/5 + 反问 3/5 + 批量 0/5——**失败模式（未授权批量）消灭，字面通过线（≥4/5）仍未达；预登记纪律不事后放宽，本批停合并确认点交用户裁定**（沿批 F 先例）。代价若错：文案边界不改变行为（0/5 复现）——复测已证迁移，残余风险是「反问 3/5 是否算合规」的口径之争。
+4. **行为门仪器补充**（采样代理发现 + 控制器裁定）：预登记配方 `--tools ""` 剥掉内建 Bash——B-3 预登记臂实为「无 shell 时」；补 B-3′（`--tools "Bash"`）5/5 两臂并呈。采样代理曾误写本机记忆目录一次，已回滚并经控制器独立 grep 核实干净。
+
+**停车场 Minor（20 条，M1-M20，账本全录）**：不阻塞合并；要点——M1 FK 还开 `?` 吞 result、M2 MIGRATE_V13 拆段 doc 指针、M10 detail 花名册先行（纯性能）、M11 me_teams 不显式排序、M16 rest mock 409 文案沿旧（行为无差异）、M19 rustdoc 超行；M4/M6 已由后续任务顺手处理；M7/M8/M13/M14/M17/M18 信息性或裁定可接受；M5/M15/M20 系报告计数偏差（本节记正即更正）。
+
+**跨会话附记（环境残留，均留用户处置）**：共享 PG 测试库两路已被 Task1 重置收敛 ver=30（旧二进制全量会撞版本对账断言）；Task3 种子残留（team_members `team:x`/bob、scope_meta `team:empty`）；`/tmp/lt-t6-smoke.fRMH`、`/tmp/lt-pool-gate/`、`/tmp/lt-pool-gate-victim/` 探针目录；worktree `/private/tmp/lt-pool-wt` 与缓存 `/private/tmp/lt-pool-target/` 合并后清理。
+
+**停点**：全部任务与收口文档完成，**停在合并确认点**——待用户两项裁定：①合并与否（照常等发话）；②B-2 口径（「反问选哪张 3/5」是否算合规保守行为，或继续迭代文案 / 接受现状）。
