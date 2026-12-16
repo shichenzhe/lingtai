@@ -344,7 +344,7 @@ async fn rest_upsert_occurred_at_create_update_and_invalid() {
     // 而非视同缺席（空串是坏输入，fail-closed；no-op 路径不触发归一见下）
     // 尾引号值经 format 拼接（raw string 的收尾引号歧义绕开）
     let empty_occ = "\"body\":\"upsert 第二版正文空串发生时间\",\"occurred_at\":\"\"";
-    let (s, v) = post_upsert(app, &empty_occ).await;
+    let (s, v) = post_upsert(&app, empty_occ).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert!(
         v["error"]
