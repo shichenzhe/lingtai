@@ -32,10 +32,12 @@ pub fn execute(args: ProfileArgs) -> Result<()> {
     let ProfileArgs {
         scope,
         limit,
+        exclude_pinned,
         config,
     } = args;
     let rt = tokio::runtime::Runtime::new()?;
-    let mems = rt.block_on(backend(config.as_deref())?.profile_fetch(scope.as_deref(), limit))?;
+    let be = backend(config.as_deref())?;
+    let mems = rt.block_on(be.profile_fetch(scope.as_deref(), limit, exclude_pinned))?;
     print!("{}", render_profiles(&mems));
     Ok(())
 }

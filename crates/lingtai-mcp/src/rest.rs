@@ -560,13 +560,14 @@ impl RestBackend {
             .map_err(SearchError::Transport)
     }
 
-    /// 画像正文预载（spec 2026-12-08-profile-preload）：GET
-    /// `/api/memories?type=user&status=active`——复用既有列表面（type
-    /// 过滤 + TTL 隐身缺省口径），serve 侧零改动。
+    /// 画像正文预载（会话启动 hook 的画像段取数）：GET
+    /// `/api/memories?type=user&status=active[&pinned=false]`——复用既有列表面
+    /// （type 过滤 + TTL 隐身缺省口径；排除置顶由调用方按需声明）。
     pub async fn profile_fetch(
         &self,
         scope: Option<&str>,
         limit: usize,
+        exclude_pinned: bool,
     ) -> Result<Vec<crate::MemoryDto>> {
         let mut url = self
             .base
@@ -576,6 +577,11 @@ impl RestBackend {
             let mut q = url.query_pairs_mut();
             q.append_pair("type", "user");
             q.append_pair("status", "active");
+            if exclude_pinned {
+                // 已置顶的 user 型只走会话启动的置顶段（全文注入）；旧服务端
+                // 忽略不认识的参数，那里也没有置顶行
+                q.append_pair("pinned", "false");
+            }
             if let Some(s) = scope {
                 q.append_pair("scope", s);
             }
@@ -594,6 +600,81 @@ impl RestBackend {
         resp.json()
             .await
             .context("decode /api/memories (profile) body")
+    }
+
+    /// 置顶列表（会话启动 hook 的置顶段取数）：GET `/api/memories?pinned=true&
+    /// status=active&order=created_at_asc`。返回前按 DTO 的 `pinned` 再过滤
+    /// 一遍——旧服务端会忽略不认识的查询参数。第二项 = 服务端的置顶总数。
+    pub async fn pinned_fetch(
+        &self,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<crate::MemoryDto>, u64)> {
+        let mut url = self
+            .base
+            .join("/api/memories")
+            .context("join /api/memories")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("pinned", "true");
+            q.append_pair("status", "active");
+            if let Some(s) = scope {
+                q.append_pair("scope", s);
+            }
+            q.append_pair("order", "created_at_asc");
+            q.append_pair("limit", &limit.max(1).to_string());
+        }
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/memories (pinned)")?;
+        if !resp.status().is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET /api/memories (pinned) failed: {status}: {body}");
+        }
+        let header_total = resp
+            .headers()
+            .get("X-Total-Count")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let mems: Vec<crate::MemoryDto> = resp
+            .json()
+            .await
+            .context("decode /api/memories (pinned) body")?;
+        let mems: Vec<crate::MemoryDto> = mems.into_iter().filter(|m| m.pinned).collect();
+        // 旧服务端回的是全部 active 行、DTO 没有置顶位：过滤后为空，总数
+        // 也按 0 算，免得尾部告知行凭空报「未加载」
+        let total = if mems.is_empty() {
+            0
+        } else {
+            header_total.unwrap_or(0).max(mems.len() as u64)
+        };
+        Ok((mems, total))
+    }
+
+    /// 置顶 / 取消置顶：PATCH `/api/memories/{id}` 只带 `pinned` 一个键，
+    /// 返回更新后的 DTO（调用方自行核对 `pinned` 是否置上）。
+    pub async fn patch_pinned(&self, id: &str, pinned: bool) -> Result<crate::MemoryDto> {
+        let url = self
+            .base
+            .join(&format!("/api/memories/{}", encode_path_segment(id)))
+            .context("join /api/memories/{id}")?;
+        let resp = self
+            .http()
+            .patch(url)
+            .json(&serde_json::json!({ "pinned": pinned }))
+            .send()
+            .await
+            .context("PATCH /api/memories/{id} (pinned)")?;
+        if !resp.status().is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("PATCH /api/memories/{id} (pinned) failed: {status}: {body}");
+        }
+        resp.json()
+            .await
+            .context("decode PATCH /api/memories/{id} (pinned) body")
     }
 
     /// scope 索引视图（MEMORY.md 列表文本）。GET `/api/index?scope=&max_lines=`。

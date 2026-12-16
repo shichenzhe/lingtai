@@ -262,3 +262,23 @@ doctor.spool:
 doctor.spool_unreadable:
   zh: '提示：会话待发队列读不出来（%{error}）——看 ~/.lingtai/spool/ 的属主与权限。'
   en: 'note: the session outbox cannot be read (%{error}) — check the owner and permissions of ~/.lingtai/spool/.'
+
+# ---- memory pin / unpin / pinned（置顶记忆档）----
+memory.pin.done:
+  zh: '已置顶：%{id}（%{title}）'
+  en: 'Pinned: %{id} (%{title})'
+memory.unpin.done:
+  zh: '已取消置顶：%{id}（%{title}）'
+  en: 'Unpinned: %{id} (%{title})'
+memory.pin.unsupported:
+  zh: '服务端没有保存置顶位（版本不支持？）：%{id}'
+  en: 'The server did not store the pinned flag (unsupported version?): %{id}'
+memory.pinned.more_unloaded:
+  zh: '另有 %{n} 条置顶未加载（常驻预算 %{budget} 字符、单次最多 %{limit} 条；调大 --max-chars / --limit 可看全部）。'
+  en: '%{n} more pinned memories not loaded (resident budget %{budget} characters, at most %{limit} per call; raise --max-chars / --limit to see all).'
+memory.pinned.more_unloaded_unbounded:
+  zh: '另有 %{n} 条置顶未加载（不设常驻预算、单次最多 %{limit} 条；调大 --limit 可看全部）。'
+  en: '%{n} more pinned memories not loaded (no resident budget, at most %{limit} per call; raise --limit to see all).'
+memory.pinned.usage:
+  zh: '常驻预算：已用 %{used} / %{budget} 字符；置顶共 %{total} 条，加载 %{loaded} 条。'
+  en: 'Resident budget: %{used} / %{budget} characters used; %{total} pinned in total, %{loaded} loaded.'

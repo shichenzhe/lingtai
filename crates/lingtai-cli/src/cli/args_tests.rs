@@ -1148,3 +1148,75 @@ fn session_flush_flags_and_config_scope() {
         assert!(parse(bad).is_err(), "{bad:?} 应当互斥");
     }
 }
+
+/// `memory pin / unpin / pinned` 的参数形状：id 是位置参数；pinned 的
+/// 三个数值旗标有缺省（50 条 / 6000 字符），`--usage` 是开关。
+#[test]
+fn memory_pin_unpin_pinned_args() {
+    use MemoryCommand::{Pin, Pinned, Unpin};
+    let parse = |a: &[&str]| Cli::try_parse_from(a).unwrap();
+    match parse(&["lingtai", "memory", "pin", "01A", "--config", "/x/lt.toml"]) {
+        Cli {
+            command: Command::Memory { command: Pin(args) },
+            ..
+        } => {
+            assert_eq!(args.id, "01A");
+            assert_eq!(args.config, Some(std::path::PathBuf::from("/x/lt.toml")));
+        }
+        other => panic!("应解析为 Memory(Pin)，实际 {other:?}"),
+    }
+    assert!(matches!(
+        parse(&["lingtai", "memory", "unpin", "01B"]),
+        Cli {
+            command: Command::Memory { command: Unpin(_) },
+            ..
+        }
+    ));
+    let pinned = |a: &[&str]| {
+        let cli = Cli::try_parse_from(["lingtai", "memory", "pinned"].iter().chain(a)).unwrap();
+        match cli {
+            Cli {
+                command:
+                    Command::Memory {
+                        command: Pinned(args),
+                    },
+                ..
+            } => args,
+            other => panic!("应解析为 Memory(Pinned)，实际 {other:?}"),
+        }
+    };
+    let args = pinned(&[]);
+    assert_eq!((args.limit, args.max_chars, args.usage), (50, 6000, false));
+    let args = pinned(&[
+        "--scope",
+        "u1",
+        "--limit",
+        "5",
+        "--max-chars",
+        "0",
+        "--usage",
+    ]);
+    assert_eq!(args.scope.as_deref(), Some("u1"));
+    assert_eq!((args.limit, args.max_chars, args.usage), (5, 0, true));
+    assert!(
+        Cli::try_parse_from(["lingtai", "memory", "pin"]).is_err(),
+        "缺 id 应报错"
+    );
+}
+
+/// `memory profile --exclude-pinned` 是开关，缺省关。
+#[test]
+fn memory_profile_exclude_pinned_flag() {
+    let parse = |a: &[&str]| match Cli::try_parse_from(a).unwrap() {
+        Cli {
+            command:
+                Command::Memory {
+                    command: MemoryCommand::Profile(args),
+                },
+            ..
+        } => args,
+        other => panic!("应解析为 Memory(Profile)，实际 {other:?}"),
+    };
+    assert!(!parse(&["lingtai", "memory", "profile"]).exclude_pinned);
+    assert!(parse(&["lingtai", "memory", "profile", "--exclude-pinned"]).exclude_pinned);
+}

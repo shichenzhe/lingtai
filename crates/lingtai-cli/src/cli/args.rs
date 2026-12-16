@@ -71,7 +71,7 @@ pub enum Command {
     Eval(EvalArgs),
 }
 
-/// 记忆域子命令（add/search/get/view/import/export）。
+/// 记忆域子命令（add/search/get/view/pin/unpin/pinned/import/export）。
 #[derive(Debug, Subcommand)]
 pub enum MemoryCommand {
     /// 添加一条记忆；成功时最后一行打印新记忆的 ULID id
@@ -85,6 +85,12 @@ pub enum MemoryCommand {
     /// 画像正文预载（user 型记忆紧凑渲染——session-start hook 注入面：
     /// 确定性预取，画像恒相关）
     Profile(ProfileArgs),
+    /// 置顶一条记忆（人定的常驻层：会话启动时全文注入）；打印置顶后的 id
+    Pin(PinArgs),
+    /// 取消一条记忆的置顶；打印取消后的 id
+    Unpin(PinArgs),
+    /// 置顶记忆列表（全文，带常驻预算——session-start hook 注入面）
+    Pinned(PinnedArgs),
     /// 他牌记忆/rules 导入（mirror/cursor-rules/windsurf/clinerules/
     ///   agents-md 五格式 + auto 嗅探；入库走 upsert-by-source 直 active；
     ///   transcripts 采集在 `session ingest`）
@@ -293,6 +299,40 @@ pub struct ProfileArgs {
     /// 至多条数（画像面小，缺省 5）
     #[arg(long, default_value_t = 5)]
     pub limit: usize,
+    /// 排除已置顶的行（会话启动 hook 在置顶段有内容时带：置顶段已全文注入，
+    /// 不重复、不占画像名额）
+    #[arg(long)]
+    pub exclude_pinned: bool,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory pin / unpin 子命令 payload。
+#[derive(Debug, Clone, Args)]
+pub struct PinArgs {
+    /// 记忆 ULID
+    pub id: String,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory pinned 子命令 payload。
+#[derive(Debug, Clone, Args)]
+pub struct PinnedArgs {
+    /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 至多条数（缺省 50）
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+    /// 常驻预算（字符；缺省 6000，0 = 不设预算）
+    #[arg(long, default_value_t = 6000)]
+    pub max_chars: usize,
+    /// 末行多一条占用读数（给人看的；hook 不带）
+    #[arg(long)]
+    pub usage: bool,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,

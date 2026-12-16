@@ -77,6 +77,15 @@ fn main() -> anyhow::Result<()> {
             command: MemoryCommand::Profile(args),
         } => cli::commands::memories::profile::execute(args)?,
         Command::Memory {
+            command: MemoryCommand::Pin(args),
+        } => cli::commands::memories::pin::execute(args, true)?,
+        Command::Memory {
+            command: MemoryCommand::Unpin(args),
+        } => cli::commands::memories::pin::execute(args, false)?,
+        Command::Memory {
+            command: MemoryCommand::Pinned(args),
+        } => cli::commands::memories::pinned::execute(args)?,
+        Command::Memory {
             command: MemoryCommand::Import(args),
         } => cli::commands::memories::import_mem::run(args)?,
         Command::Memory {
