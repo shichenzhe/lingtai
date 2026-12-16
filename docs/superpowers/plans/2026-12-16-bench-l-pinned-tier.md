@@ -2795,3 +2795,56 @@ git -C /private/tmp/lt-bench-l-wt status --short
 Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
 
 ---
+
+> Task 8（文档两语）还没有写：在 Task 1–7 落地、分支变基到批 K 最终尖端之后按最终事实补写（迁移号、用例名、行号此时才定）。它补上之前不派发 Task 9。
+
+### Task 9: 全量门、验收与变异核验（主控执行，不派实现者）
+
+**Files:** 无新增；只读与临时变异（变异后必须 `git -C /private/tmp/lt-bench-l-wt checkout -- <文件>` 恢复，并确认 `git status` 干净）
+
+开工前提：分支已变基到批 K 最终尖端；迁移号（SQLite v29 / PG V30）按当时的 main 尖端重定过（交接单团队池批若先合入就顺延，Task 1 的常量、`dual_tests/pinned.rs` 的用例名与文档行一并改）。
+
+- [ ] **Step 1: 全量门**
+
+排队检查（别的会话有全量在跑就等它），然后在本机队列文件所记的私有 PG 库覆盖下跑 `scripts/test-all.sh`（DSN 含凭据，只在本机不入库的队列文件里，不写进任何提交物），日志落 `/tmp`。
+Expected: 尾行 `== test-all EXIT rc=0 ==`，0 failed；记下 passed / 目标数。双后端等价由 `dual_tests/pinned.rs` 的矩阵用例与 PG 臂的 `pg_pinned_v30_self_heal` 体现。
+
+- [ ] **Step 2: 验收**
+
+Run: `scripts/accept-m3.sh`
+Expected: `ALL PASS`（脚本不动：`pinned` 列在两库里同值，不进 DROP）。
+
+浏览器级 `scripts/ui-verify.sh` **不跑**：`static/` 与 `/app`、`/static`、`/login`、OAuth 授权流都没动（收口记档写明）。
+
+- [ ] **Step 3: 变异核验（六个，每个先确认变异成立、再确认被杀）**
+
+| 变异 | 做法 | 预期变红的用例 |
+|---|---|---|
+| m1 | `crates/lingtai-memory/src/proposal_review.rs` 的 `in_auto_domain` 去掉 `&& !target.pinned` 这个条件 | 「置顶目标的 edit / deprecate 提案留 pending」两个用例（Task 4） |
+| m2 | `crates/lingtai-dream/src/cross_check.rs` 的置顶门去掉（置顶的旧条照常归档） | `supersede_pinned_old_downgrades_to_new_suspect` |
+| m3 | `integrations/claude-code/hooks/session-start.sh` 的置顶段把 `if [ -n "$pinned_list" ]; then` 改成 `if true; then` | `session_start_hook_without_pinned_rows_output_is_unchanged` |
+| m4 | `crates/lingtai-store/src/sqlite/memories.rs` 的 rollback UPDATE 里把 `pinned = ?13` 改成 `pinned = pinned`（不再写回快照里的置顶位） | `pinned_snapshot_rollback_and_as_of`（SQLite 臂） |
+| m5 | `crates/lingtai-mcp/src/rest.rs` 的 `profile_fetch` 把 `if exclude_pinned {` 改成 `if false {`，再把 `exclude_pinned` 那一路改成恒真，各跑一次 | `rest_profile_fetch_excludes_pinned_only_on_request` |
+| m6 | `session-start.sh` 的 `[ -n "$pinned_list" ] && profile_exclude=(--exclude-pinned)` 改成 `profile_exclude=()` 之后不再赋值 | `session_start_hook_emits_pinned_block_and_excludes_pinned_from_profile` |
+
+每个变异只跑对应 crate 的对应用例（不跑全量）；杀掉后恢复文件。m4 的 PG 对应变异（`crates/lingtai-store/src/pg/memories.rs` 的 rollback UPDATE 里把 `pinned = $13` 改成 `pinned = pinned`）另做一次，用同一条矩阵用例的 PG 臂杀（私有库 DSN 在环境里时）。
+
+- [ ] **Step 4: 回到干净树**
+
+Run: `git -C /private/tmp/lt-bench-l-wt status --short`
+Expected: 空输出
+
+---
+
+### Task 10: 行为门与收口（主控执行，不派实现者）
+
+行为门的装置、读数、通过线见 spec §6.3（L-B1～L-B3），开跑前在对话里报估时与费用。
+
+- [ ] **Step 1: 建真二进制并跑行为探针**——`cargo build --release`（独立 `CARGO_TARGET_DIR`），`./target/release/lingtai memory --help` 必须列出 `pin` / `unpin` / `pinned` 三个子命令，`./target/release/lingtai memory profile --help` 必须含 `--exclude-pinned`（确认二进制含本批改动）。
+- [ ] **Step 2: L-B1**（置顶可见性，真模型）——置顶臂与对照臂各新库、各跑两遍；读数入账本。置顶臂任一遍答错即 FAIL、回 spec 修。
+- [ ] **Step 3: L-B2**（零噪音）——不单跑：以 Task 7 的 `session_start_hook_without_pinned_rows_output_is_unchanged` 为证据，记档时写明。
+- [ ] **Step 4: L-B3**（Agent 对置顶行的行为，只记读数）——读数决定 §4.3 那句工具说明的去留；要改说明就补一个小提交并重跑对应 crate 的用例。
+- [ ] **Step 5: 收口记档**——`docs/testing.md`(+zh) 新小节记三门读数；spec §九 补执行细节、审查轨迹、读数与尖端提交；`docs/milestones.md`(+zh) 补行；`docs/specs/README.md` 的状态改「已收口，停在合并确认点」。
+- [ ] **Step 6: 停在合并确认点**——不合并、不推送；向用户报尖端提交、读数与遗留（含「升级后重跑 `lingtai install claude-code`」与批 N 的入口）。
+
+---
