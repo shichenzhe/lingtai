@@ -79,4 +79,15 @@
 
 ## 八、收口记档
 
-（批次执行时滚动填写。）
+**执行形态**（分支 `occam-j-cleanup` 自 main `741cff77`，提交 `772e9237` 规格 → `594e3258` 计划 → `aaa18e3b` Task1 → `ac1b894c` Task2 → occurred_dt Task3 → accept-m3 Task4 → WebUI/CLI Task5 → `c232fd97` Task6）：控制者内联实现（清理批改动面小而局部，Task 1 排序面与 Task 6 空串断言的调试轮次见 journal）。
+
+**读数**：
+- 排序确定性行为门：**过线**——跨进程探针（纯 BM25 形态，混合形态本机无 embedding 不可得、按仪器事实记裁定）491 有效查询逐条相等 **99.4%**（488/491），残余 3 题全为 tantivy 末位差的尾部形态（1 纯位次互换、2 第 5 位边界成员差），前三名全部一致；对照批 J 改前历史带 90–95%。改前对照未重跑（主工作区 target/ 权限拦），对表批 J B-1 历史实测。
+- TIME: 单侧窗行为门：**14/14 全对**（上界 4/4、下界 4/4、双侧 4/4、无时间意图 2/2），线 ≥10/14 大幅过；判定脚本初版 `TIME:-` 分支序 bug 目验修正（真实 14/14 非报告的 12/14）。
+- occurred_dt：双后端矩阵两用例（坏串 Invalid、亚 µs 钉微秒）sqlite 案过；PG 案在全量门真库跑。normalize_occurred_at 单点微秒钉（门面全量经它）；PG occurred_dt fail-closed；sqlite add 同款归一。
+- 三条测试小项：空串 400 钉（upsert update 分支；no-op 早退在归一前的既有语义保留）；导出 frontmatter 键序 12 键显式断言；NULL 回落以既有双路断言（occurred_at.rs ② list+knn）+ SQL 单源快照（query_ir COALESCE 字面）收敛记档——检索路共用同一 OCCURRED_TIME_EXPR 单源，不再加第三路断言。
+- 顺带修复：WebUI「创建」列渲染 DTO 不存在的键恒「—」（批前既有 bug）——MemoryDto 补 created_at（additive）+ 发生列 + profile/index_view 日期源换轴 occurred_at。
+
+**边界与欠账**：tantivy 跨进程浮点末位差（残余 3 题形态）不在本批；跨秒边界的 1 秒粒度差（取整后残余）；注入面日期（hook 提示）另立行为门批；accept-m3 C 段的 feedback type 播种是批 B 后未真跑过的既有面（本批 C 段真跑在收口验收——若红另处置）。
+
+**停点**：文档两语 + ui-verify + 全量门 + 验收全绿后停合并确认点。
