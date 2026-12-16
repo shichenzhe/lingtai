@@ -68,6 +68,7 @@
 
 use super::harness::*;
 use lingtai_types::model::MemoryStatus;
+use sqlx::Row;
 
 /// 插入缺省不置顶；`update_memory` 传 `None` 保留现值、传 `Some` 置值。
 #[tokio::test]
@@ -169,9 +170,17 @@ async fn pinned_snapshot_rollback_and_as_of() {
             (t - chrono::TimeDelta::milliseconds(1))
                 .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
         };
-        let (got, _) = b.get_memory_as_of(&m.id, &before(at(0))).await.unwrap().unwrap();
+        let (got, _) = b
+            .get_memory_as_of(&m.id, &before(at(0)))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!got.pinned, "[{name}] 第一版快照之前：未置顶");
-        let (got, _) = b.get_memory_as_of(&m.id, &before(at(1))).await.unwrap().unwrap();
+        let (got, _) = b
+            .get_memory_as_of(&m.id, &before(at(1)))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(got.pinned, "[{name}] 第二版快照之前：已置顶");
 
         let restored = b.rollback_memory(&m.id, 1, "human:hjx").await.unwrap();
@@ -225,7 +234,7 @@ async fn pg_pinned_v30_self_heal() {
 }
 ```
 
-`PG_GUARD`、`PgStore`、`Bm25Backend`、`PG_SCHEMA_VERSION` 不在 `harness` 的再导出里，在文件头部 `use` 段的 `use super::harness::*;` 之后加一行：
+`PG_GUARD`、`PgStore`、`Bm25Backend`、`PG_SCHEMA_VERSION` 不在 `harness` 的再导出里，在文件头部 `use` 段的 `use super::harness::*;` 之后加一行（`sqlx::Row` 代码块里已经带上——自愈用例的 `try_get` 要它在域内）：
 
 ```rust
 use crate::pg::{Bm25Backend, PG_GUARD, PG_SCHEMA_VERSION, PgStore};
@@ -332,9 +341,8 @@ fn migrate_v29(conn: &Connection) -> anyhow::Result<()> {
 /// v30（与 SQLite `migrate_v29` 语义等价）：memories 加 `pinned BOOLEAN NOT NULL
 /// DEFAULT FALSE`——置顶位。幂等（`ADD COLUMN IF NOT EXISTS`）、纯加列零回填，
 /// 存量行取缺省 FALSE；自愈列探针重放见 [`migrate`]。
-const MIGRATE_V30: &[&str] = &[
-    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE",
-];
+const MIGRATE_V30: &[&str] =
+    &["ALTER TABLE memories ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE"];
 ```
 
 3. 基线登记里 `baseline.extend(collect(MIGRATE_V29)); // memories.occurred_at` 之后加：
@@ -426,7 +434,7 @@ const MIGRATE_V30: &[&str] = &[
 
 5. `memory_snapshot_json` 的 `        "occurred_at": m.occurred_at,` 之后加 `        "pinned": m.pinned,`。
 
-6. `SnapshotRow` 的 `pinned` 之前（`occurred_at` 字段之后）加：
+6. `SnapshotRow` 的 `occurred_at` 字段之后加：
 
 ```rust
     /// 置顶位：缺键（置顶列落地前的旧 13 键快照）→ None = 回滚保留现值。
@@ -444,7 +452,7 @@ const MIGRATE_V30: &[&str] = &[
             .unwrap_or(false),
 ```
 
-   同函数里注释 `// 快照 JSON 携 13 键（expires_at/trigger_at/fired_at 不随快照` 的 `13 键` 改 `14 键`。
+   同函数里注释 `// 快照 JSON 携 13 键（expires_at/trigger_at/fired_at 不随快照` 的 `13 键` 改 `14 键`；函数上方文档的 `只取 10 字段` 改 `只取 11 字段`、`as-of 需 13 键全行` 改 `as-of 需 14 键全行`。
 
 8. `row_to_memory` 的 `occurred_at: r.get::<_, Option<String>>(15)?.unwrap_or(created_at),` 之后加 `pinned: r.get(16)?,`。
 
@@ -641,10 +649,24 @@ async fn pinned_filter_in_list_and_count() {
             .unwrap();
         let mut bodies: Vec<&str> = listed.iter().map(|m| m.body.as_str()).collect();
         bodies.sort_unstable();
-        assert_eq!(bodies, ["置顶乙", "置顶甲"], "[{name}] 置顶且 active 的两条");
+        assert_eq!(
+            bodies,
+            ["置顶乙", "置顶甲"],
+            "[{name}] 置顶且 active 的两条"
+        );
         assert_eq!(
             b.count_memories_ranged(
-                None, Some(&active), None, None, None, None, None, None, false, Some(true), None
+                None,
+                Some(&active),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(true),
+                None
             )
             .await
             .unwrap(),
@@ -838,18 +860,19 @@ async fn list_filters_by_pinned() {
     let (status, v) = req(&app, "GET", "/api/memories", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v.as_array().unwrap().len(), 3, "缺省不过滤");
-    assert_eq!(v[0]["pinned"], false, "DTO 恒带 pinned 键：{v}");
+    let mut flags: Vec<bool> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["pinned"].as_bool().expect("DTO 恒带布尔 pinned 键"))
+        .collect();
+    flags.sort_unstable();
+    assert_eq!(flags, [false, true, true], "DTO 恒带 pinned 键：{v}");
 
     let (status, _) = req(&app, "GET", "/api/memories?pinned=maybe", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "非布尔值 400");
 
-    let (status, _) = req(
-        &app,
-        "GET",
-        "/api/memories?source=lt:t:x&pinned=true",
-        None,
-    )
-    .await;
+    let (status, _) = req(&app, "GET", "/api/memories?source=lt:t:x&pinned=true", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "与 source 不同现");
 }
 ```
@@ -974,7 +997,7 @@ async fn patch_sets_and_clears_pinned() {
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["pinned"], true, "响应带置顶后的 DTO");
-    let got = lt.get_memory_quiet(&m.id).await.unwrap().unwrap();
+    let got = lt.get(&m.id).await.unwrap().unwrap();
     assert!(got.pinned, "库里已置顶");
 
     let (status, v) = req(
@@ -1015,26 +1038,32 @@ async fn patch_sets_and_clears_pinned() {
 async fn upsert_by_source_carries_pinned() {
     let dir = DataDir::new();
     let (_lt, app) = state_with(dir.path());
-    // (请求体, 这次之后库里置顶行应有几条)
+    // mtime 取远未来（2101 年起）：仲裁拿条目的 modified_at 比请求 mtime，
+    // 取 1970 年的值会被判成旧内容拒更新（skipped_stale），走不到 update 分支。
+    // (请求体, 这次是否新建, 这次之后库里置顶行应有几条)
     let calls = [
         (
-            r#"{"source":"lt:import:a","body":"第一版","scope":"personal:hjx","mtime":1.0,"pinned":true}"#,
+            r#"{"source":"lt:import:a","body":"第一版","scope":"personal:hjx","mtime":4102444801,"pinned":true}"#,
+            true,
             1usize,
         ),
         (
-            r#"{"source":"lt:import:a","body":"第二版","scope":"personal:hjx","mtime":2.0,"pinned":true}"#,
+            r#"{"source":"lt:import:a","body":"第二版","scope":"personal:hjx","mtime":4102444802,"pinned":true}"#,
+            false,
             1,
         ),
         (
-            r#"{"source":"lt:import:a","body":"第三版","scope":"personal:hjx","mtime":3.0}"#,
+            r#"{"source":"lt:import:a","body":"第三版","scope":"personal:hjx","mtime":4102444803}"#,
+            false,
             1,
         ),
         (
-            r#"{"source":"lt:import:a","body":"第四版","scope":"personal:hjx","mtime":4.0,"pinned":false}"#,
+            r#"{"source":"lt:import:a","body":"第四版","scope":"personal:hjx","mtime":4102444804,"pinned":false}"#,
+            false,
             0,
         ),
     ];
-    for (body, want) in calls {
+    for (body, created, want) in calls {
         let (status, v) = req(
             &app,
             "POST",
@@ -1042,7 +1071,9 @@ async fn upsert_by_source_carries_pinned() {
             Some(body.to_string()),
         )
         .await;
-        assert!(status.is_success(), "{v}");
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["created"], created, "{v}");
+        assert_eq!(v["skipped_stale"], false, "必须真走到写入分支：{v}");
         let (status, v) = req(&app, "GET", "/api/memories?pinned=true", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v.as_array().unwrap().len(), want, "置顶行数：{v}");
@@ -1202,9 +1233,7 @@ async fn pinned_earlier_member_skips_the_pair() {
     pin(&lt, &m1).await;
 
     let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
-    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false)
-        .await
-        .unwrap();
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(
         rep,
         MergeReport {
@@ -1308,7 +1337,8 @@ async fn reconciliation_skips_pinned_originals() {
 
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
-    let original = plain_original(&lt, "普通原件", "被批准 semantic 正确引用的普通原件正文。").await;
+    let original =
+        plain_original(&lt, "普通原件", "被批准 semantic 正确引用的普通原件正文。").await;
     let pinned_orig = plain_original(&lt, "置顶原件", "被人置顶的常驻原件正文。").await;
     pin(&lt, &pinned_orig).await;
     let sem = lt
@@ -1351,12 +1381,22 @@ async fn reconciliation_skips_pinned_originals() {
         "置顶原件不进 reconciled_archived：{rep:?}"
     );
     assert_eq!(
-        lt.store.get_memory(&original.id).await.unwrap().unwrap().status,
+        lt.store
+            .get_memory(&original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         MemoryStatus::Archived,
         "普通原件照常归档"
     );
     assert_eq!(
-        lt.store.get_memory(&pinned_orig.id).await.unwrap().unwrap().status,
+        lt.store
+            .get_memory(&pinned_orig.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         MemoryStatus::Active,
         "置顶原件不得被归档"
     );
@@ -1412,7 +1452,10 @@ async fn profile_update_keeps_pinned() {
     assert_eq!(rows.len(), 1, "单键 upsert：不另起新行");
     assert_eq!(rows[0].id, v1.id);
     assert!(rows[0].pinned, "置顶位跨画像更新保留");
-    assert_eq!(rows[0].body, "偏好中文回复与简洁代码注释，重视迁移步骤完整性。");
+    assert_eq!(
+        rows[0].body,
+        "偏好中文回复与简洁代码注释，重视迁移步骤完整性。"
+    );
 }
 ```
 
@@ -1623,7 +1666,7 @@ async fn export_pinned_line_only_when_pinned() {
 
 - [ ] **Step 2: 跑新用例，确认失败**
 
-Run: `cargo test -p lingtai-memory --test export_facade pinned && cargo test -p lingtai-cli --lib mirror_reads_pinned && cargo test -p lingtai-server --test user_export_purge`
+Run: `cargo test -p lingtai-memory --test export_facade pinned && cargo test -p lingtai-cli --bin lingtai mirror_reads_pinned && cargo test -p lingtai-server --test user_export_purge`
 Expected: 编译失败——`ParsedEntry` 没有 `pinned` 字段（E0609）；export_facade 的用例若先编译过则在 `f.contains("pinned: true\n")` 处失败。
 
 - [ ] **Step 3: 导出 frontmatter 条件键**
@@ -1681,7 +1724,7 @@ Expected: 编译失败——`ParsedEntry` 没有 `pinned` 字段（E0609）；ex
 
 - [ ] **Step 6: 跑用例**
 
-Run: `cargo test -p lingtai-store -p lingtai-memory --test export_facade && cargo test -p lingtai-cli --lib import_mem && cargo test -p lingtai-server --test user_export_purge`
+Run: `cargo test -p lingtai-store -p lingtai-memory --test export_facade && cargo test -p lingtai-cli --bin lingtai import_mem && cargo test -p lingtai-server --test user_export_purge`
 Expected: 全绿（含 Step 1 的四个落点）。
 
 - [ ] **Step 7: lint、格式与提交**
@@ -1922,7 +1965,7 @@ fn memory_profile_exclude_pinned_flag() {
 
 - [ ] **Step 2: 跑这两个文件的用例，确认失败**
 
-Run: `cargo test -p lingtai-mcp --test rest pinned && cargo test -p lingtai-cli --lib -- memory_pin_unpin_pinned_args memory_profile_exclude_pinned_flag`
+Run: `cargo test -p lingtai-mcp --test rest pinned && cargo test -p lingtai-cli --bin lingtai -- memory_pin_unpin_pinned_args memory_profile_exclude_pinned_flag`
 Expected: 编译失败——`RestBackend` 没有 `pinned_fetch` / `patch_pinned`、`profile_fetch` 不收第四个参数（E0599 / E0061），`MemoryCommand` 没有 `Pin` / `Unpin` / `Pinned`（E0412 / E0599），`ProfileArgs` 没有 `exclude_pinned` 字段（E0609）。
 
 - [ ] **Step 3: REST 形态的两个固有方法**
@@ -2498,7 +2541,7 @@ memory.pinned.usage:
 
 - [ ] **Step 8: 跑用例**
 
-Run: `cargo test -p lingtai-mcp --test rest && cargo test -p lingtai-cli --lib`
+Run: `cargo test -p lingtai-mcp --test rest && cargo test -p lingtai-cli --bin lingtai`
 Expected: Step 1 的六个用例（REST 形态四个、参数解析两个）、`pinned.rs` 的四个渲染用例与一个尾部告知行用例、`pin.rs` 的两个用例、`cli_yml_keys_both_langs`（83）全绿。
 
 - [ ] **Step 9: lint、格式与提交**
@@ -2529,7 +2572,7 @@ Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出�
 
 - [ ] **Step 1: 写用例**
 
-`install_tests.rs` 的 `session_start_hook_index_header_follows_view_result`（收尾的 `}` 在 754 行）之后、`claude_code_install_merges_into_existing_user_config` 的文档注释之前加：
+`install_tests.rs` 的 `session_start_hook_index_header_follows_view_result`（收尾的 `}` 在 754 行）之后加（它后面紧跟的是批 K 加的 `precompact_hook_registers_the_compaction_before_the_index`）：
 
 ```rust
 /// session-start 置顶段内容锁定：`lingtai memory pinned` 调用、零噪音门、标题行、
@@ -2743,7 +2786,7 @@ exit 0
 
 - [ ] **Step 2: 跑用例确认失败**
 
-Run: `cargo test -p lingtai-cli --lib session_start_hook`
+Run: `cargo test -p lingtai-cli --bin lingtai session_start_hook`
 Expected: 两个新用例 FAIL——`session_start_hook_carries_pinned_block_before_profile` 在「置顶段调用须在场」处断言失败；`session_start_hook_emits_pinned_block_and_excludes_pinned_from_profile` 在「置顶段须输出」处 panic。`session_start_hook_without_pinned_rows_output_is_unchanged` 是特征化用例，改动前后都绿（它锁的是「没有置顶时输出不变」）。既有用例全绿。
 
 - [ ] **Step 3: 改 hook 模板】
@@ -2777,7 +2820,7 @@ profile="$(lingtai memory profile --scope "personal:${LINGTAI_USER:-default}" --
 
 - [ ] **Step 4: 跑用例确认通过**
 
-Run: `cargo test -p lingtai-cli --lib session_start_hook && cargo test -p lingtai-cli --lib install`
+Run: `cargo test -p lingtai-cli --bin lingtai session_start_hook && cargo test -p lingtai-cli --bin lingtai install`
 Expected: 全绿（新增 3 个；既有 session-start hook 用例与 install 用例不变——桩对 `memory pinned` 静默成功，置顶段为空，输出逐字节不变）。
 
 - [ ] **Step 5: lint 与提交**
@@ -2824,11 +2867,11 @@ Expected: `ALL PASS`（脚本不动：`pinned` 列在两库里同值，不进 DR
 | m1 | `crates/lingtai-memory/src/proposal_review.rs` 的 `in_auto_domain` 去掉 `&& !target.pinned` 这个条件 | 「置顶目标的 edit / deprecate 提案留 pending」两个用例（Task 4） |
 | m2 | `crates/lingtai-dream/src/cross_check.rs` 的置顶门去掉（置顶的旧条照常归档） | `supersede_pinned_old_downgrades_to_new_suspect` |
 | m3 | `integrations/claude-code/hooks/session-start.sh` 的置顶段把 `if [ -n "$pinned_list" ]; then` 改成 `if true; then` | `session_start_hook_without_pinned_rows_output_is_unchanged` |
-| m4 | `crates/lingtai-store/src/sqlite/memories.rs` 的 rollback UPDATE 里把 `pinned = ?13` 改成 `pinned = pinned`（不再写回快照里的置顶位） | `pinned_snapshot_rollback_and_as_of`（SQLite 臂） |
+| m4 | `crates/lingtai-store/src/sqlite/memories.rs` 的 rollback UPDATE 里把 `pinned = COALESCE(?13, pinned)` 改成 `pinned = pinned`（不再写回快照里的置顶位） | `pinned_snapshot_rollback_and_as_of`（SQLite 臂） |
 | m5 | `crates/lingtai-mcp/src/rest.rs` 的 `profile_fetch` 把 `if exclude_pinned {` 改成 `if false {`，再把 `exclude_pinned` 那一路改成恒真，各跑一次 | `rest_profile_fetch_excludes_pinned_only_on_request` |
 | m6 | `session-start.sh` 的 `[ -n "$pinned_list" ] && profile_exclude=(--exclude-pinned)` 改成 `profile_exclude=()` 之后不再赋值 | `session_start_hook_emits_pinned_block_and_excludes_pinned_from_profile` |
 
-每个变异只跑对应 crate 的对应用例（不跑全量）；杀掉后恢复文件。m4 的 PG 对应变异（`crates/lingtai-store/src/pg/memories.rs` 的 rollback UPDATE 里把 `pinned = $13` 改成 `pinned = pinned`）另做一次，用同一条矩阵用例的 PG 臂杀（私有库 DSN 在环境里时）。
+每个变异只跑对应 crate 的对应用例（不跑全量）；杀掉后恢复文件。m4 的 PG 对应变异（`crates/lingtai-store/src/pg/memories.rs` 的 rollback UPDATE 里把 `pinned = COALESCE($13::boolean, pinned)` 改成 `pinned = pinned`）另做一次，用同一条矩阵用例的 PG 臂杀（私有库 DSN 在环境里时）。
 
 - [ ] **Step 4: 回到干净树**
 
