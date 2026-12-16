@@ -287,7 +287,7 @@ The raw-session layer auto-expires **on by default** (`[transcripts] retention_d
 **Pending manual acceptance** (requires real environments; this list is the authoritative complete surface — the README acceptance quick-view links here):
 
 - Multi-machine session-ledger capture (session-end hook and the serve `[ingest]` scheduler verified once on real multi-machine setup);
-- Claude Code full chain (SessionEnd→transcripts→dream→review→generate + the three PreCompact items);
+- Claude Code full chain (SessionEnd→transcripts→dream→review→generate + the three PreCompact items; the compaction-boundary registration and the dream wake are covered by the behavior gate, see [testing.md](testing.md));
 - Real PG server deployment (including one of the three pg_search forms + a pg_dump backup/restore drill — the restore target database must have pg_search + preload);
 - Cluster compose live smoke — **done 2026-12-10** (results and the two known behaviors in §7.1). Not yet exercised on the real stack: a rolling upgrade across image versions;
 - Multi-user three-role walkthrough;

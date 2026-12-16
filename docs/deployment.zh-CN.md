@@ -286,7 +286,7 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 **待人工验收**（需真实环境；本清单为权威完整面，README 验收速览链接至此）：
 
 - 多机会话底账采集（session-end hook 与 serve `[ingest]` 调度器在真实多机环境下同步跑通一次）；
-- Claude Code 全链路（SessionEnd→transcripts→dream→review→generate + PreCompact 三项）；
+- Claude Code 全链路（SessionEnd→transcripts→dream→review→generate + PreCompact 三项；压缩边界登记与 dream 唤醒由行为门覆盖，见 [testing.md](testing.zh-CN.md)）；
 - 真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；
 - 集群 compose 实机冒烟——**2026-12-10 已完成**（结论与两个已知行为见 §7.1）。真栈上尚未演练的：跨镜像版本的滚动升级；
 - 多用户三角色走查；

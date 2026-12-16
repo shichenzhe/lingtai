@@ -227,7 +227,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关** |
+| `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关**；压缩边界的采集另会唤醒一轮（architecture §7.1） |
 | `dream.default_user` | `default` | owner=="default" 的 dream 落库映射到的用户（同源映射两处消费：encode 落点 / profile 聚合；具名 owner 恒落 `personal:<owner>`，不受此键影响） |
 | `dream.upgrade_scan` | 2000 | 每轮扫描的最近 active episodic 窗口条数；0 = 升级级关（含批准对账） |
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
