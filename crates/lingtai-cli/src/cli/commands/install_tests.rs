@@ -753,6 +753,76 @@ exit 0
     );
 }
 
+/// PreCompact 的压缩边界登记：stdin 原样交给 `session flush --enqueue
+/// --compact`，排在取索引**之前**；登记子命令失败（非零退出、有输出）也不
+/// 影响索引注入——stdout 只有索引、stderr 为空、退出 0。
+#[cfg(unix)]
+#[test]
+fn precompact_hook_registers_the_compaction_before_the_index() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("stub.log");
+    // PATH 桩：按调用顺序把子命令记进日志（`session flush` 那次连 stdin 一起
+    // 记）并故意失败；`memory view` 回一行目录文本
+    let stub = bin.join("lingtai");
+    fs::write(
+        &stub,
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> "{LOG}"
+if [ "$1" = session ]; then cat >> "{LOG}"; echo >> "{LOG}"; echo flush-out; echo flush-err >&2; exit 7; fi
+if [ "$1" = memory ] && [ "$2" = view ]; then echo stub-index; fi
+exit 0
+"#,
+            LOG = log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = dir.path().join("precompact.sh");
+    fs::write(&script, HOOK_PRECOMPACT).unwrap();
+    let json = r#"{"session_id":"abc","transcript_path":"/x/abc.jsonl","cwd":"/y","hook_event_name":"PreCompact","trigger":"auto","custom_instructions":null}"#;
+
+    let mut child = std::process::Command::new("bash")
+        .arg(&script)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(json.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "hook 恒退出 0");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout,
+        "【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。\n生成压缩摘要时请保留这些记忆线索的引用；压缩后需要细节时调用 MCP 工具 memory_search / memory_get 深读。\nstub-index\n",
+        "stdout 只有索引（登记子命令的输出不得混进压缩摘要指令）"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "登记子命令的 stderr 不外泄：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        logged,
+        format!(
+            "session flush --enqueue --compact\n{json}\nmemory view --scope personal:default --max-lines 120\n"
+        ),
+        "登记排在取索引之前，stdin 原样转交"
+    );
+}
+
 #[test]
 fn claude_code_install_merges_into_existing_user_config() {
     let (_d, home) = td();

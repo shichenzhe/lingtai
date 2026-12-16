@@ -18,8 +18,13 @@
 # --max-lines 120 减行，再对成品按字符自截到 9500（留余量给官方计法
 # 差异），并用自家截断标记一行告知 Agent 不完整（指令在头两行——任何
 # 保前缀的截断下天然存活）。
-input=$(cat)  # 读走 stdin hook JSON（trigger/custom_instructions 等，本脚本不解析）
+input=$(cat)  # 读走 stdin hook JSON（压缩登记时原样转交）
 command -v lingtai >/dev/null 2>&1 || exit 0
+# 压缩边界登记采集：一段对话在此收口，原文此刻就该沉淀、提炼此刻就该跟上，
+# 不等会话结束。只登记（毫秒级，不读会话文件、不碰网络），投递由脱离的后台
+# 进程完成，见 session-end.sh；--compact 让投递的每一段带压缩标记，服务端
+# 落库后唤醒 dream。失败绝不影响下面的索引注入与压缩。
+printf '%s' "$input" | lingtai session flush --enqueue --compact >/dev/null 2>&1 || true
 index=$(lingtai memory view --scope "personal:${LINGTAI_USER:-default}" --max-lines 120 2>/dev/null) || exit 0
 [ -n "$index" ] || exit 0  # 索引为空不注入
 out="【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。
