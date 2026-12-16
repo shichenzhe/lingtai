@@ -1887,8 +1887,8 @@ module.exports = async (ctx) => {
     );
     const labels = await page.evaluate(() => [...document.querySelectorAll("#lt-modal-form .lt-field > label")].map((l) => l.textContent.trim()));
     check(
-      "交接单：表单字段纯中文（受赠人 / 受赠机器 / 受赠代理 / 续交的上一份交接单 / 现状 / 决策 / 后续步骤 / 注意事项）",
-      labels.join("|") === "*受赠人|受赠机器|受赠代理|续交的上一份交接单|*现状（一行一句）|*决策（一行一条）|*后续步骤（一行一条）|*注意事项（一行一条）",
+      "交接单：表单字段纯中文（受赠人 / 团队池 / 受赠机器 / 受赠代理 / 续交的上一份交接单 / 现状 / 决策 / 后续步骤 / 注意事项）",
+      labels.join("|") === "受赠人|团队池|受赠机器|受赠代理|续交的上一份交接单|*现状（一行一句）|*决策（一行一条）|*后续步骤（一行一条）|*注意事项（一行一条）",
       labels.join("|"),
     );
     await page.fill('#lt-modal-form [name="to_user"]', "bob");
