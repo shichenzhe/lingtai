@@ -1141,3 +1141,459 @@ git -C /private/tmp/lt-bench-l-wt status --short
 ```
 
 Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
+
+---
+
+### Task 4: 治理与 dream 豁免
+
+**Files:**
+- Modify: `crates/lingtai-memory/src/proposal_review.rs:46-51`；Test: `crates/lingtai-memory/tests/proposals.rs`（末尾追加）
+- Modify: `crates/lingtai-mcp/src/lib.rs`（`memory_edit` 的 description 1003、`memory_deprecate` 的 description 1050，各改一句）
+- Modify: `crates/lingtai-dream/src/merge.rs:233`、`cross_check.rs:395-409`、`upgrade.rs:371-410`
+- Test: `crates/lingtai-dream/tests/{merge,cross_check,upgrade,profile}.rs`（各在文件末尾追加）
+
+**Interfaces:**
+- Consumes: Task 1 的 `Memory.pinned`
+- Produces: `in_auto_domain` 对置顶目标返回 false（edit / deprecate 提案留 pending 人审）；dream 三处归档点对置顶行不动。没有新的对外接口。
+
+本任务在五个测试文件里各放一份同名辅助函数 `pin`（本仓 dream 与 memory 的集成测试文件互不共享辅助函数，`chat_returning` 等都是每文件一份）。
+
+- [ ] **Step 1: 写用例（先失败）**
+
+`crates/lingtai-memory/tests/proposals.rs` 末尾加：
+
+```rust
+/// 把一条已有记忆置顶：照旧行重建待写入形态，只把置顶位置真。
+async fn pin(lt: &Lingtai, m: &Memory) {
+    lt.update(
+        &m.id,
+        &NewMemory {
+            type_: m.type_.clone(),
+            scope: m.scope.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            confidence: m.confidence,
+            status: m.status.clone(),
+            tags: m.tags.clone(),
+            sources: m.sources.clone(),
+            expires_at: m.expires_at.clone(),
+            trigger_at: m.trigger_at.clone(),
+            fired_at: m.fired_at.clone(),
+            occurred_at: Some(m.occurred_at.clone()),
+            pinned: Some(true),
+        },
+        "human:hjx",
+        "pin",
+    )
+    .await
+    .unwrap();
+}
+
+/// 置顶行不进自动审域：个人库里过阈值的 edit 提案也留 pending，目标原样。
+#[tokio::test]
+async fn reviewed_edit_on_pinned_target_stays_pending() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(review_gate(0.8, 0.9));
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    pin(&lt, &t).await;
+    let out = lt
+        .propose_edit_reviewed(
+            &t.id,
+            &patch("修正后的记忆正文：发布前统一跑全量门再合并"),
+            "human:hjx",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &t, "lt:edit:").await;
+    let fresh = lt.get(&t.id).await.unwrap().unwrap();
+    assert!(fresh.pinned, "提案留 pending，置顶位不动");
+}
+
+/// 同上，deprecate 提案：置顶目标留 pending，不被自动置 conflict。
+#[tokio::test]
+async fn reviewed_deprecate_on_pinned_target_stays_pending() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(review_gate(0.8, 0.9));
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    pin(&lt, &t).await;
+    let out = lt
+        .propose_deprecate_reviewed(&t.id, "已被新结论取代，长度足够通过校验", "human:hjx")
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &t, "lt:deprecate:").await;
+}
+```
+
+`crates/lingtai-dream/tests/merge.rs` 末尾加（`pin` 同上，逐字）：
+
+```rust
+/// 早入者是置顶行 → 整对不动：不送 LLM、不归档、merged==0、两行都 active。
+#[tokio::test]
+async fn pinned_earlier_member_skips_the_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await; // m1 先入、m2 后入
+    pin(&lt, &m1).await;
+
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        rep,
+        MergeReport {
+            pairs_scanned: 1,
+            merged: 0,
+            near_misses: 0,
+            skipped_llm_error: 0,
+            skipped_parse_fail: 0,
+            redacted: 0,
+        },
+        "置顶的早入者不自动归档"
+    );
+    assert!(
+        server.received_requests().await.is_empty(),
+        "置顶对不送 LLM"
+    );
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "两行都保持 active"
+        );
+    }
+    assert_eq!(
+        versions_of(dir.path(), &m1.id).len(),
+        1,
+        "只有置顶那一格快照，没有归档快照"
+    );
+}
+```
+
+`crates/lingtai-dream/tests/cross_check.rs` 末尾加（`pin` 同上，只是签名里的类型写全称 `lingtai_types::model::Memory`——本文件没导入 `Memory`）：
+
+```rust
+/// 置顶门：旧条是人置顶的常驻记忆——dream 新条与人写新条的 supersede 都
+/// 降级 NewSuspect（新条 conflict 进人审），旧条不动。
+#[tokio::test]
+async fn supersede_pinned_old_downgrades_to_new_suspect() {
+    for new_is_dream in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+        let old = human_active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
+        pin(&lt, &old).await;
+        seed_vector(&lt, &old.id, NEAR).await;
+        let new = if new_is_dream {
+            active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await
+        } else {
+            human_active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await
+        };
+
+        let (_server, chat) =
+            chat_returning(r#"{"verdict":"supersede","reason":"新更可信","old":1}"#).await;
+        let outcome = cross_check(&lt, &chat, &new, OWNER, false, new_is_dream, &mut 0).await;
+        assert_eq!(
+            outcome,
+            Outcome::Decided(Verdict::NewSuspect {
+                old_id: Some(old.id.clone())
+            }),
+            "置顶旧条的 supersede 降级 NewSuspect（new_is_dream={new_is_dream}）"
+        );
+        assert_eq!(
+            lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "置顶旧条不被归档"
+        );
+        assert_eq!(
+            lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+            MemoryStatus::Conflict,
+            "新条置 conflict 进人审"
+        );
+    }
+}
+```
+
+`crates/lingtai-dream/tests/upgrade.rs` 末尾加（`pin` 同上）：
+
+```rust
+/// 置顶的 episodic 原件不自动归档：同一条 semantic 指向一条普通原件与一条
+/// 置顶原件，只有普通原件归档；置顶原件 active、没有归档快照，warn 含其 id。
+#[tokio::test]
+async fn reconciliation_skips_pinned_originals() {
+    async fn plain_original(lt: &Lingtai, title: &str, body: &str) -> Memory {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some(title.into()),
+            body: body.into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let original = plain_original(&lt, "普通原件", "被批准 semantic 正确引用的普通原件正文。").await;
+    let pinned_orig = plain_original(&lt, "置顶原件", "被人置顶的常驻原件正文。").await;
+    pin(&lt, &pinned_orig).await;
+    let sem = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("已批准规则".into()),
+            body: "已被人工批准生效的语义规则正文。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![
+                format!("lt:e:{}", original.id),
+                format!("lt:e:{}", pinned_orig.id),
+            ],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap();
+
+    // warn 捕获：线程局部默认 subscriber（#[tokio::test] 单线程 runtime）
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+    drop(_guard);
+
+    assert_eq!(
+        rep.reconciled_archived, 1,
+        "置顶原件不进 reconciled_archived：{rep:?}"
+    );
+    assert_eq!(
+        lt.store.get_memory(&original.id).await.unwrap().unwrap().status,
+        MemoryStatus::Archived,
+        "普通原件照常归档"
+    );
+    assert_eq!(
+        lt.store.get_memory(&pinned_orig.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "置顶原件不得被归档"
+    );
+    assert!(
+        versions_of(dir.path(), &pinned_orig.id)
+            .iter()
+            .all(|v| !v.2.starts_with("upgraded to ")),
+        "置顶原件不得落归档快照"
+    );
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains(&pinned_orig.id) && log.contains("pinned"),
+        "应有置顶原件跳过 warn（含 id）：{log}"
+    );
+}
+```
+
+`crates/lingtai-dream/tests/profile.rs` 末尾加（`pin` 同上）：
+
+```rust
+/// 画像行被置顶后，画像轮的 upsert 不冲掉置顶位（正文照常更新）。
+#[tokio::test]
+async fn profile_update_keeps_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    seed_mixture(&lt).await;
+    let v1 = lt
+        .add(NewMemory {
+            type_: MemoryType::User,
+            scope: "personal:default".into(),
+            title: None,
+            body: "旧画像：只记录了早期偏好。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![profile_source("default")],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap();
+    pin(&lt, &v1).await;
+
+    let (_server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.updated, 1, "{report:?}");
+    let rows = profile_rows(&lt).await;
+    assert_eq!(rows.len(), 1, "单键 upsert：不另起新行");
+    assert_eq!(rows[0].id, v1.id);
+    assert!(rows[0].pinned, "置顶位跨画像更新保留");
+    assert_eq!(rows[0].body, "偏好中文回复与简洁代码注释，重视迁移步骤完整性。");
+}
+```
+
+- [ ] **Step 2: 跑新用例，确认失败**
+
+Run: `cargo test -p lingtai-memory --test proposals pinned && cargo test -p lingtai-dream --test merge --test cross_check --test upgrade --test profile pinned`
+Expected: 五个新用例全 FAIL——治理两个在 `assert_pending` 处断言失败（提案被自动应用，返回的是目标行）；merge 在 `merged: 0` 处失败（实际 1）；cross_check 在 `Outcome::Decided(Verdict::NewSuspect {…})` 处失败（实际 `SupersedeOld`）；upgrade 在 `reconciled_archived == 1` 处失败（实际 2）；profile 在 `rows[0].pinned` 处失败（Task 1 已让画像 upsert 传 `None`，这一条此时应当已经通过——它是对 Task 1 的回归守卫；若确实通过，在报告里写明）。
+
+- [ ] **Step 3: 治理域门槛与工具说明**
+
+`crates/lingtai-memory/src/proposal_review.rs`：
+
+```rust
+/// 域门槛（与判定分无关）：目标在个人域且不是 procedural——team /
+/// project 留人审，procedural 是 Agent 执行面不静默改写。判目标行而非
+/// 提案行：deprecate 提案的 type 恒为 feedback，不承载目标的豁免。
+pub fn in_auto_domain(target: &Memory) -> bool {
+    owner_of_scope(&target.scope).is_some() && target.type_ != MemoryType::Procedural
+}
+```
+
+改为
+
+```rust
+/// 域门槛：目标在个人域、非 procedural、未置顶——team / project 与
+/// procedural 留人审，置顶是人定下的常驻内容。判目标行而非提案行：
+/// deprecate 提案的 type 恒为 feedback，不承载目标的豁免。
+pub fn in_auto_domain(target: &Memory) -> bool {
+    owner_of_scope(&target.scope).is_some()
+        && target.type_ != MemoryType::Procedural
+        && !target.pinned
+}
+```
+
+`crates/lingtai-mcp/src/lib.rs`：两处 description 里的 `Team/project libraries and procedural memories always need a human reviewer.`（`memory_edit` 与 `memory_deprecate` 各一处）改为 `Pinned memories, team/project libraries and procedural memories always need a human reviewer.`。别处不动。
+
+- [ ] **Step 4: merge——置顶的早入者整对跳过**
+
+`crates/lingtai-dream/src/merge.rs` 的 `        report.pairs_scanned += 1;` 之后加：
+
+```rust
+        // 置顶的早入者不自动归档——整对跳过（不送 LLM；两行都保持 active）
+        if earlier.pinned {
+            tracing::debug!(memory_id = %earlier.id, keep = %later.id,
+                "dream merge: earlier member is pinned; pair skipped");
+            continue;
+        }
+```
+
+- [ ] **Step 5: cross_check——置顶门**
+
+`crates/lingtai-dream/src/cross_check.rs` 里下面这一段（来源不对称门）：
+
+```rust
+            let asymmetric = if new_is_dream {
+                match lt.store.get_memory_quiet(old_id).await {
+                    Ok(Some(o)) => !is_dream_sourced(&o.sources),
+                    Ok(None) => false, // 旧条已不在——旧径走 set_status 自然 NotFound
+                    Err(_) => true,    // 读失败 fail-safe：人审
+                }
+            } else {
+                false
+            };
+            if asymmetric {
+                let evidence = format!(
+                    "{llm_reason} [downgraded: supersede of human-curated old \
+                     by dream new requires human review]"
+                );
+                return act_new_suspect(lt, new, owner, &evidence, Some(old_id.clone())).await;
+            }
+```
+
+整段换成（旧条只读一次，两道门共用）：
+
+```rust
+            let old_row = lt.store.get_memory_quiet(old_id).await;
+            let asymmetric = if new_is_dream {
+                match &old_row {
+                    Ok(Some(o)) => !is_dream_sourced(&o.sources),
+                    Ok(None) => false, // 旧条已不在——旧径走 set_status 自然 NotFound
+                    Err(_) => true,    // 读失败 fail-safe：人审
+                }
+            } else {
+                false
+            };
+            if asymmetric {
+                let evidence = format!(
+                    "{llm_reason} [downgraded: supersede of human-curated old \
+                     by dream new requires human review]"
+                );
+                return act_new_suspect(lt, new, owner, &evidence, Some(old_id.clone())).await;
+            }
+            // 置顶门：旧条是人置顶的常驻记忆——dream 新条与人写新条都不得
+            // 静默淘汰它，降级为 NewSuspect（新条 conflict 进人审，旧条
+            // 不动）；读失败 fail-safe 降人审。
+            let old_pinned = match &old_row {
+                Ok(Some(o)) => o.pinned,
+                Ok(None) => false, // 旧条已不在——旧径走 set_status 自然 NotFound
+                Err(_) => true,    // 读失败 fail-safe：人审
+            };
+            if old_pinned {
+                let evidence = format!(
+                    "{llm_reason} [downgraded: superseding a pinned old memory \
+                     requires human review]"
+                );
+                return act_new_suspect(lt, new, owner, &evidence, Some(old_id.clone())).await;
+            }
+```
+
+- [ ] **Step 6: upgrade——置顶原件不归档**
+
+`crates/lingtai-dream/src/upgrade.rs` 的 `reconcile_archived`：
+
+1. `    let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType)> = all` 改为 `    let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType, bool)> = all`；下一行 `.map(|m| (m.id.clone(), (m.status.clone(), m.type_.clone())))` 改为 `.map(|m| (m.id.clone(), (m.status.clone(), m.type_.clone(), m.pinned)))`。
+2. `            let Some((status, type_)) = status_by_id.get(id) else {` 改为 `            let Some((status, type_, pinned)) = status_by_id.get(id) else {`。
+3. type-guard 的 `if type_ != &MemoryType::Episodic { … continue; }` 块之后加：
+
+```rust
+            if *pinned {
+                // 置顶原件是人定下的常驻记忆——不自动归档（处置同非 episodic 目标）
+                tracing::warn!(memory_id = %id, semantic_id = %sem.id,
+                    "dream upgrade reconcile: lt:e: pointer target is pinned; \
+                     skip archiving");
+                continue;
+            }
+```
+
+4. `            status_by_id.insert(id.to_string(), (MemoryStatus::Archived, type_.clone()));` 改为 `            status_by_id.insert(id.to_string(), (MemoryStatus::Archived, type_.clone(), *pinned));`。
+
+- [ ] **Step 7: 跑用例**
+
+Run: `cargo test -p lingtai-memory -p lingtai-dream -p lingtai-mcp`
+Expected: 全绿（五个新用例 + 各自既有的来源不对称、非 episodic 跳过、等价对归档用例不受影响）。
+
+- [ ] **Step 8: lint、格式与提交**
+
+Run: `cargo clippy -p lingtai-memory -p lingtai-dream -p lingtai-mcp --all-targets -- -D warnings && cargo fmt --all -- --check`
+Expected: 无输出。
+
+```bash
+git -C /private/tmp/lt-bench-l-wt add crates/lingtai-memory crates/lingtai-dream crates/lingtai-mcp/src/lib.rs
+git -C /private/tmp/lt-bench-l-wt commit -m "feat(governance): 置顶行只信人——对它的 edit / deprecate 提案不自动应用；dream 三处归档点不动置顶行（merge 跳过、cross_check 降级人审、upgrade 跳过）"
+git -C /private/tmp/lt-bench-l-wt log --oneline -1
+git -C /private/tmp/lt-bench-l-wt status --short
+```
+
+Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
