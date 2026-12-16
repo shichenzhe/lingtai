@@ -1118,6 +1118,9 @@ pub(crate) struct FlushArgs {
     pub spawn: bool,
     pub drain: bool,
     pub status: bool,
+    /// 登记来自压缩边界（hook 路径专用）。
+    #[allow(dead_code)]
+    pub compact: bool,
     pub config: Option<PathBuf>,
 }
 

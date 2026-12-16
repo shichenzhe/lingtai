@@ -96,6 +96,7 @@ fn main() -> anyhow::Result<()> {
                     drain,
                     status,
                     config,
+                    compact,
                 },
         } => cli::commands::session::flush::execute(FlushArgs {
             enqueue,
@@ -103,6 +104,7 @@ fn main() -> anyhow::Result<()> {
             drain,
             status,
             config,
+            compact,
         })?,
         Command::Embed(args) => cli::commands::embed::execute(args)?,
         Command::Skills(args) => cli::commands::skills::execute(args)?,

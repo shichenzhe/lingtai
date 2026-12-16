@@ -103,6 +103,14 @@ pub enum SessionCommand {
         /// 供 hook 调用：读 stdin 的 hook JSON、登记、起后台投递，随即退出
         #[arg(long, conflicts_with_all = ["spawn", "drain", "status"])]
         enqueue: bool,
+        /// 与 --enqueue 连用：登记来自压缩边界（PreCompact hook），投递的每一段带
+        /// 压缩标记，服务端落库后唤醒 dream 提炼
+        #[arg(
+            long,
+            requires = "enqueue",
+            conflicts_with_all = ["spawn", "drain", "status"]
+        )]
+        compact: bool,
         /// 起后台投递后立即返回（供 session-start hook 与手工触发）
         #[arg(long, conflicts_with_all = ["drain", "status"])]
         spawn: bool,
@@ -1902,7 +1910,7 @@ mod tests {
 
     /// `session flush` 的旗标互斥与 `--config` 的作用面：`--enqueue` 是 hook
     /// 路径、不读客户端配置，与 `--config` 互斥；`--spawn` 带 `--config`
-    /// 合法（原样传给后台投递进程）。
+    /// 合法（原样传给后台投递进程）；`--compact` 只与 `--enqueue` 连用。
     #[test]
     fn session_flush_flags_and_config_scope() {
         use SessionCommand::Flush;
@@ -1917,18 +1925,24 @@ mod tests {
                         drain,
                         status,
                         config,
+                        compact,
                     },
-            } => (enqueue, spawn, drain, status, config),
+            } => (enqueue, spawn, drain, status, config, compact),
             other => panic!("应解析为 Session(Flush)，实际 {other:?}"),
         };
         assert_eq!(
             flags(parse(&[]).unwrap()),
-            (false, false, false, false, None),
+            (false, false, false, false, None, false),
             "不带开关 = 看状态"
         );
         assert_eq!(
             flags(parse(&["--spawn", "--config", "/x/lt.toml"]).unwrap()),
-            (false, true, false, false, Some("/x/lt.toml".into()))
+            (false, true, false, false, Some("/x/lt.toml".into()), false)
+        );
+        assert_eq!(
+            flags(parse(&["--enqueue", "--compact"]).unwrap()),
+            (true, false, false, false, None, true),
+            "--compact 与 --enqueue 连用合法"
         );
         for bad in [
             &["--enqueue", "--drain"][..],
@@ -1936,6 +1950,9 @@ mod tests {
             &["--enqueue", "--status"][..],
             &["--status", "--config", "/x/lt.toml"][..],
             &["--enqueue", "--config", "/x/lt.toml"][..],
+            &["--compact"][..],
+            &["--spawn", "--compact"][..],
+            &["--drain", "--compact"][..],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} 应当互斥");
         }
