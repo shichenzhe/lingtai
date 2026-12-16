@@ -1705,7 +1705,7 @@ Expected: 编译失败——`ParsedEntry` 没有 `pinned` 字段（E0609）；ex
 ```
 
    同函数的 `ParsedEntry { … occurred_at, }` 里 `        occurred_at,` 之后加 `        pinned,`。
-3. 本文件其余每一个既有的 `ParsedEntry {` 字面量，在 `fired_at: None,`（或 `fired_at,`）之后补一行 `pinned: None,`（编译器会把每一处报出来）。
+3. 本文件其余每一个既有的 `ParsedEntry {` 字面量（六处），在字面量末尾的 `occurred_at: None,` 之后补一行 `pinned: None,`——与结构体字段序一致（编译器会把每一处报出来）。
 
 `crates/lingtai-cli/src/cli/commands/memories/import_mem/mod.rs` 的 `                    "occurred_at": e.occurred_at,` 之后加：
 
