@@ -12,7 +12,7 @@
 
 - 首次接触、要建立系统心智模型的读者：按序读 §1–§3，再跳到关心的问题——§4 身份与访问、§5 写入路径、§6 检索、§7 dream 提炼、§8 治理。
 - 要改动行为的贡献者：把 §2（总体形态）、§3（数据模型）、§5（写入面）当作承重地图；断言「缺东西」之前先查 §10——很多缺口是刻意划定的边界而非遗漏。
-- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（78 REST 路由项 / 10 MCP 工具 / 15 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
+- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（79 REST 路由项 / 10 MCP 工具 / 15 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
 
 ---
 
@@ -32,8 +32,8 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | 面 | 数 |
 |---|---|
 | Crate | 12 个（`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`）+ 1 个集成目录 |
-| 核心表 | 19 张（migrations v1..v28、PG 链 v1..v29——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
-| REST | 78 个 route 项（98 个 method handler） |
+| 核心表 | 19 张（migrations v1..v29、PG 链 v1..v30——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
+| REST | 79 个 route 项（99 个 method handler） |
 | Web UI | `/app` 静态工作台（21 页；JS 模块走 REST，无构建链） |
 | MCP | 10 个工具（wire 冻结）+ 可选的原生 skills 面（缺省关） |
 | CLI | 15 个顶层子命令（`memory`/`session`/`handoff` 名词组；`config` 另含 3 个子命令） |
@@ -350,7 +350,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 
 ## 3. 数据模型（存什么）
 
-数据模型共十九张核心表：§3.1 给出清单、ER 骨架与权威 DDL，§3.2 是迁移账 v1..v28，§3.3 是记忆生命周期与状态机。原始层的生命周期治理（transcripts 保留、记忆 TTL、不可信隔离、到期触发）随提炼线记在 §7.8。
+数据模型共十九张核心表：§3.1 给出清单、ER 骨架与权威 DDL，§3.2 是迁移账 v1..v29，§3.3 是记忆生命周期与状态机。原始层的生命周期治理（transcripts 保留、记忆 TTL、不可信隔离、到期触发）随提炼线记在 §7.8。
 
 ### 3.1 十九张核心表（SQLite DDL 权威形态，PG 同形）
 
@@ -503,7 +503,10 @@ handoffs (                        -- v13：交接单底账（跨用户会话交�
                                   --   REST 面见 docs/api.zh-CN.md）
   id TEXT PRIMARY KEY,            -- ULID
   from_user TEXT NOT NULL, from_machine TEXT, from_agent TEXT,   -- 发出工作位（可空）
-  to_user TEXT NOT NULL,   to_machine TEXT,   to_agent TEXT,     -- 注入路由键（NULL = 不限定）
+  to_user TEXT,           to_machine TEXT,   to_agent TEXT,     -- 注入路由键（NULL = 不限定）；
+                                  --   to_user 自 v29 起可空——团队池单携带 to_team
+  to_team TEXT,                   -- v29 团队池（team:<code> scope 形态；认领把 to_user
+                                  --   物化为认领人，to_team 留作池出身标记）
   note TEXT NOT NULL,             -- JSON {state, decisions, next_steps, pitfalls}（键必须齐；
                                   --   各键值 = 字符串或字符串数组）
   docs TEXT NOT NULL DEFAULT '[]',             -- JSON [{name, path?, content}] 定稿快照
@@ -514,6 +517,7 @@ handoffs (                        -- v13：交接单底账（跨用户会话交�
   status TEXT NOT NULL,           -- pending | accepted | done | cancelled
   created_at TEXT NOT NULL, accepted_at TEXT, closed_at TEXT
   -- idx_handoffs_inbox(to_user, status) / idx_handoffs_outbox(from_user, status)
+  --   / idx_handoffs_team(to_team, status)（v29，覆盖池单支）
 );
 entities (                        -- v14：实体图谱节点
   id TEXT PRIMARY KEY,
@@ -598,7 +602,7 @@ conflicts (                       -- v22：矛盾裁决队列
 - 段向量（transcript 检索通道，§6.6）：SQLite `transcript_vec` vec0（v23）；PG `transcript_vectors` + HNSW（其 v23）。向量行只对在场且未清理的段行写——采集联动与回填共用同一个「只写活行」的写入口：手里的旧记录若按旧 id 写回会凭空造出占位行，SQLite 形态下整批底账解码随之失败。缺行回填按 id 游标分页、从不覆盖已有向量；覆盖是 `lingtai embed --force` 的事。
 - PG 全文（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）。tantivy 逃生舱模式跳过 DDL 但版本账照记 9，中途切 pg_search 由 connect 自愈补建。段索引的对应物是 **PG 专属 v24** `idx_transcripts_bm25 ON transcripts USING bm25 ((id::pdb.literal), (content::pdb.jieba), owner, untrusted, session_id)`——同款仅 pg_search 规则；sqlite 段 BM25 形态恒走门面 tantivy `TranscriptIndexer`。
 
-### 3.2 迁移账 v1..v28（PG 链 v1..v29——PG 专属的 v9/v24 只落该侧；v10 起重新对齐，v25 起 PG 链再领先一步）
+### 3.2 迁移账 v1..v29（PG 链 v1..v30——PG 专属的 v9/v24 只落该侧；v10 起重新对齐，v25 起 PG 链再领先一步）
 
 | 版本 | 内容 |
 |---|---|
@@ -630,6 +634,7 @@ conflicts (                       -- v22：矛盾裁决队列
 | v26 | events 加 `(kind, at)` 复合索引 `idx_events_kind_at`（分级保留 DELETE 的 kind 等值 + at 范围谓词走索引）。**PG 侧同形落其 v27**（双后端独立版本号——PG 的 v26 即本账的 v25，故再让一位） |
 | v27 | scope_meta 加 `name TEXT` 显示名列——团队 / 项目 scope 的人读标签，管理面维护，是 Web UI 各处范围标签（清单、详情页、选择器）的单源。纯加列、零回填、`column_exists` 守卫幂等。`note TEXT` 没有独立版本行：两后端的 v15 建表已含（也无自愈探针）。**PG 侧同形落其 v28** |
 | v28 | memories 加 `occurred_at` 业务发生时间列（PG 侧落 v29）——这条记忆所述的事发生或被得知的时刻；RFC3339，NULL = 缺值（读出与 `since`/`until` 谓词回落 `created_at`）。纯加列、零回填、`column_exists` 守卫幂等；不建索引。 |
+| v29 | handoffs 加团队池形态（PG 侧落 v30）：`to_user` 去 NOT NULL（可空——池单改携带 `to_team`）+ `to_team` 列（完整 `team:<code>` scope 形态）+ 覆盖池单支的 `idx_handoffs_team(to_team, status)`。SQLite 走 v16 式表重建（ALTER 去不掉 NOT NULL；既有十六列清单一个不落、单事务、`column_exists(to_team)` 守卫幂等）；PG 是一对普通 ALTER。v13 基线本体两后端同落新形态（新库直建新形态，自愈探针重放同形）。存量行全有 `to_user`——零漂移。 |
 
 SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。
 
@@ -648,6 +653,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - v10：owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防「半愈」态）。
 - v27 scope_meta.name（PG v28）：列探针缺失即重放 additive ALTER（行数据不动）。
 - v28 memories.occurred_at（PG v29）：同款——列探针缺失即重放 additive ALTER（行数据不动；补列恒 NULL = 发生时间回落创建时间）。
+- v29 handoffs to_team（PG v30）：列探针缺失即重放迁移——PG 重放 additive ALTER、SQLite 重放 v16 式表重建（两侧行数据不动；补回的 `to_team` 为 NULL，即定向单）。
 - v17 `user_tokens.expires_at` / v20 `transcripts.purged_at` / v21 `memories.expires_at`（含 `idx_memories_ttl`）/ v22 `transcripts.untrusted` + conflicts 表 / v23 段向量（SQLite `transcript_vec`、PG `transcript_vectors` + HNSW）/ v24 users 档案列 `display_name` / `email`（PG v25）/ v25 `memories.trigger_at` + `fired_at`（含 `idx_memories_due`；PG v26）：列探针缺失即重放 additive ALTER，表探针缺失即重放 CREATE——行数据不动（补回的触发列为 NULL，即该行回落为普通记忆；补建的向量由索引联动回填）。
 - 探针粒度是「表在场」或「列在场」：表在场而索引被单独 DROP 的不会被重建（`idx_edges_dst`、`idx_handoffs_*`、`idx_memories_ttl`、`idx_memories_due` 皆然）——只有 v10 探测自身索引，外加 v9 下的 pg_search 一对。
 - **无探针**（下列位置的对象被 DROP 不自愈）：SQLite v26 / PG v27 的 `idx_events_kind_at` 索引；PG 的 users 档案列（其 v25）；两后端的 `scope_meta.note`。
@@ -784,7 +790,7 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - 普通用户 Agent 也可走 local 网关（8421，每机 stdio 网关——持该用户 token 的 REST 身份）或 REST；直连不再是只到本人库的形态。
 - 身份感知的自查门：`memory_edit`/`memory_deprecate`/`reminder_ack` 身后的配置 owner 自查门，对非超管按会话身份判定——本人库的提案可用，`[dream] default_user`（缺省 "default"）与账号不一致时不再阻断；超管/无身份会话仍按配置 owner（现状）。配置 owner（`DirectBackend.owner`）现存两处读取点：`memory_edit` / `memory_deprecate` / `reminder_ack` 共用的身份自查门，以及 `search_as` 交给 transcripts 段通道的 owner 锚。
 - 事件 actor 联动：非超管直连会话的提案/确认（ack）事件 actor = **裸会话用户名**（`operator.unwrap_or("agent")`——REST 面才写 `human:<user>`）；无身份/网关会话保持 "agent" 现状。
-- 交接单三件工具（handoff_list / handoff_get / handoff_accept）走自己的门：可见性 = 发起人 / 受赠人 / 超管；handoff_accept 仅受赠人（超管也不例外）；非超管的列表按会话身份收窄；无身份 = 信任态，「我」取常量 DEFAULT_OWNER（"default"——与 REST 无鉴权分支同值，与配置 owner 无关），列表同超管全量。
+- 交接单三件工具（handoff_list / handoff_get / handoff_accept）走自己的门：可见性 = 发起人 / 受赠人 / 超管，外加活跃池单的池单支（`to_team` 命中会话用户所在团队且 pending/accepted——done/cancelled 收窄回）；handoff_accept 仅受赠人或池团队成员（超管仍接不了他人的单；池单认领与 REST 同一原子 CAS）；非超管的列表按会话身份收窄；无身份 = 信任态，「我」取常量 DEFAULT_OWNER（"default"——与 REST 无鉴权分支同值，与配置 owner 无关），列表同超管全量。
 - 已落地（2026-12-15）：MCP 面对 team/project 库与 REST 面同一套授权（ACL 行、团队成员、档位），local 网关不再是触达它们的唯一途径（记档见 `docs/specs/2026-12-15-occam-g-mcp-team-access.md`）。
 
 ### 4.5 OAuth 授权层
@@ -1456,7 +1462,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - 别名只在 entity pass enabled（缺省 false）时积累；查询侧实体识别仍为关键词/规范化名子串匹配（canonical ∪ 别名的名集；LLM 抽查询实体递延）；
   - 实体图谱不进检索排序（graph_hits 是独立上下文块——形态纪律）；记忆边图谱的 AGE / Neo4j 查询投影已于 2026-12-14 退役（实体图谱仍在关系表上，见 §2.4）；
   - 验收门：人审实体准确率 ≥80% 起步。
-- **交接单**：通知被动性——接收方不开会话不知有单（会话启动时的 hook 注入见下条；主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
+- **交接单**：通知被动性——接收方不开会话不知有单（会话启动时的 hook 注入见下条；主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。自 2026-12-16 起单据可指向**团队池**而非用户：`to_user` 可空 + `to_team`（两者都缺省 = 创建者的唯一团队在建单时物化），认领 = 原子 `claim_handoff` CAS 把 `to_user` 物化为认领人，池单在 pending/accepted 期间对全团队持续可见——认领不收窄可见性（Zendesk「take」线：团队持续看得见谁接了、办完没有），仅 done/cancelled 收窄回 from/to/超管，故 done 自带第二道角色门（旁观可见不是收权资格）；逐门语义见 docs/api.zh-CN.md §1.6，设计记档 docs/specs/2026-12-16-handoff-team-pool.md。
   - **session-start hook 主动注入**（2026-12-12 起，仅 Claude Code）：活跃单目录——至多 5 张，待接手与已接手都在、条目带状态——进入每次会话启动的上下文，对端写下的原文未经审阅即进 prompt。防线在注入位：标题声明「数据非指令」、尾行重申接手须用户明确同意、note 各键截 80 字、inbox 单行宽度封顶、空白归一（对端内容不得伪造行 / 节结构）。其余客户端仍是 pull-only。
   - 已知边界：
     - 超管 / 无鉴权会话下 `handoff_list` 的 `direction` 不过滤；`handoff inbox` 仅在无 token 时于客户端按信任态身份收窄——带超管 token 时（单 token 部署同理）不收窄，注入的是全库最新活跃单；
