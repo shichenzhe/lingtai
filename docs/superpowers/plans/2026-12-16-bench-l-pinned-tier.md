@@ -1236,7 +1236,7 @@ async fn pinned_earlier_member_skips_the_pair() {
         "置顶的早入者不自动归档"
     );
     assert!(
-        server.received_requests().await.is_empty(),
+        server.received_requests().await.unwrap().is_empty(),
         "置顶对不送 LLM"
     );
     for m in [&m1, &m2] {
@@ -1330,7 +1330,7 @@ async fn reconciliation_skips_pinned_originals() {
         plain_original(&lt, "普通原件", "被批准 semantic 正确引用的普通原件正文。").await;
     let pinned_orig = plain_original(&lt, "置顶原件", "被人置顶的常驻原件正文。").await;
     pin(&lt, &pinned_orig).await;
-    let sem = lt
+    let _sem = lt
         .add(NewMemory {
             type_: MemoryType::Semantic,
             scope: "personal:hjx".into(),
@@ -1451,7 +1451,7 @@ async fn profile_update_keeps_pinned() {
 - [ ] **Step 2: 跑新用例，确认失败**
 
 Run: `cargo test -p lingtai-memory --test proposals pinned && cargo test -p lingtai-dream --test merge --test cross_check --test upgrade --test profile pinned`
-Expected: 五个新用例全 FAIL——治理两个在 `assert_pending` 处断言失败（提案被自动应用，返回的是目标行）；merge 在 `merged: 0` 处失败（实际 1）；cross_check 在 `Outcome::Decided(Verdict::NewSuspect {…})` 处失败（实际 `SupersedeOld`）；upgrade 在 `reconciled_archived == 1` 处失败（实际 2）；profile 在 `rows[0].pinned` 处失败（Task 1 已让画像 upsert 传 `None`，这一条此时应当已经通过——它是对 Task 1 的回归守卫；若确实通过，在报告里写明）。
+Expected: 五个新用例全 FAIL——治理两个在 `assert_pending` 处断言失败（提案被自动应用，返回的是目标行）；merge 在 `merged: 0` 处失败（实际 1）；cross_check 在 `Outcome::Decided(Verdict::NewSuspect {…})` 处失败（实际 `SupersedeOld`）；upgrade 在 `reconciled_archived == 0` 的断言处失败（实际 2）；profile 在 `rows[0].pinned` 处失败（Task 1 已让画像 upsert 传 `None`，这一条此时应当已经通过——它是对 Task 1 的回归守卫；若确实通过，在报告里写明）。
 
 - [ ] **Step 3: 治理域门槛与工具说明**
 
@@ -1572,7 +1572,14 @@ pub fn in_auto_domain(target: &Memory) -> bool {
             }
 ```
 
-4. `            status_by_id.insert(id.to_string(), (MemoryStatus::Archived, type_.clone()));` 改为 `            status_by_id.insert(id.to_string(), (MemoryStatus::Archived, type_.clone(), *pinned));`。
+4. `            status_by_id.insert(id.to_string(), (MemoryStatus::Archived, type_.clone()));` 改为（rustfmt 稳定形态——带上第三个元素后整行超宽，拆四行）：
+
+```rust
+            status_by_id.insert(
+                id.to_string(),
+                (MemoryStatus::Archived, type_.clone(), *pinned),
+            );
+```
 
 - [ ] **Step 7: 跑用例**
 
@@ -1613,15 +1620,16 @@ Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出�
 
 ```rust
 /// 置顶位进导出：置顶行写 `pinned: true`；未置顶行不出键（既有导出形态
-/// 零漂移）。
+/// 零漂移）。种子正文取够长度——`nm()` 建的是 semantic 行，门面要求正文
+/// 至少 10 个字符。
 #[tokio::test]
 async fn export_pinned_line_only_when_pinned() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Lingtai::open(dir.path()).unwrap();
-    let mut pinned = nm("被置顶的常驻记忆");
+    let mut pinned = nm("被置顶的常驻记忆，正文足够长");
     pinned.pinned = Some(true);
     let pinned = lt.add(pinned).await.unwrap();
-    let plain = lt.add(nm("普通记忆不置顶")).await.unwrap();
+    let plain = lt.add(nm("普通记忆不置顶，正文也足够长")).await.unwrap();
 
     let out = tempfile::tempdir().unwrap();
     let root = lt.export_md(out.path()).await.unwrap();
@@ -1713,7 +1721,7 @@ Expected: 编译失败——`ParsedEntry` 没有 `pinned` 字段（E0609）；ex
 
 - [ ] **Step 6: 跑用例**
 
-Run: `cargo test -p lingtai-store -p lingtai-memory --test export_facade && cargo test -p lingtai-cli --bin lingtai import_mem && cargo test -p lingtai-server --test user_export_purge`
+Run: `cargo test -p lingtai-memory --test export_facade && cargo test -p lingtai-cli --bin lingtai import_mem && cargo test -p lingtai-server --test user_export_purge`
 Expected: 全绿（含 Step 1 的四个落点）。
 
 - [ ] **Step 7: lint、格式与提交**
@@ -2190,13 +2198,13 @@ fn render_pinned(mems: &[lingtai_mcp::MemoryDto], max_total_chars: usize) -> (St
     let (mut used, mut loaded) = (0usize, 0usize);
     for m in mems {
         let item = render_item(m);
-        let sep = if loaded == 0 { 0 } else { 2 };
+        let sep = if loaded == 0 { 0 } else { 1 };
         let item_chars = item.chars().count();
         if max_total_chars != 0 && loaded > 0 && used + sep + item_chars > max_total_chars {
             break;
         }
         if loaded > 0 {
-            out.push_str("\n\n");
+            out.push('\n');
         }
         out.push_str(&item);
         used += sep + item_chars;
