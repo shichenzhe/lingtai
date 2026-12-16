@@ -789,6 +789,7 @@ exit 0
     let mut child = std::process::Command::new("bash")
         .arg(&script)
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("LINGTAI_USER", "u7")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -817,7 +818,7 @@ exit 0
     assert_eq!(
         logged,
         format!(
-            "session flush --enqueue --compact\n{json}\nmemory view --scope personal:default --max-lines 120\n"
+            "session flush --enqueue --compact\n{json}\nmemory view --scope personal:u7 --max-lines 120\n"
         ),
         "登记排在取索引之前，stdin 原样转交"
     );

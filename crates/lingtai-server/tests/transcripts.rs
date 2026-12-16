@@ -1505,10 +1505,17 @@ async fn capture_with_compact_sets_the_wake_marker() {
     assert_eq!(marker.len(), 26, "标记值是 ULID：{marker}");
 }
 
-/// 缺键、false、字符串 "true"（不是严格布尔）→ 都 204、都不置标记。
+/// 缺键、false、字符串 "true"、数字 1、null（不是严格布尔 true）→ 都 204、
+/// 都不置标记。
 #[tokio::test]
 async fn capture_without_a_true_compact_leaves_no_marker() {
-    for keys in ["", ",\"compact\":false", ",\"compact\":\"true\""] {
+    for keys in [
+        "",
+        ",\"compact\":false",
+        ",\"compact\":\"true\"",
+        ",\"compact\":1",
+        ",\"compact\":null",
+    ] {
         let (status, marker) =
             capture_and_marker(COMPACT_CAPTURE.replace("\"COMPACT\"", keys)).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "键片段 {keys:?}");
@@ -1526,4 +1533,19 @@ async fn rejected_capture_leaves_no_marker() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(marker.is_none(), "没落库就不置标记：{marker:?}");
+}
+
+/// 非 transcript 的 kind 带 `compact: true` → 204（照常落 events）、不置标记：
+/// 唤醒只跟会话采集走。
+#[tokio::test]
+async fn capture_of_other_kinds_never_sets_the_wake_marker() {
+    let body = COMPACT_CAPTURE
+        .replace("\"kind\":\"transcript\"", "\"kind\":\"note\"")
+        .replace("\"COMPACT\"", ",\"compact\":true");
+    let (status, marker) = capture_and_marker(body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        marker.is_none(),
+        "非 transcript kind 不该置标记：{marker:?}"
+    );
 }
