@@ -1463,7 +1463,7 @@ git -C /private/tmp/lt-bench-k-wt commit -m "feat(server): dream 调度器改走
 // ---- 压缩边界采集：落库后留 dream 唤醒标记 ----
 
 /// 一份带占位符的 capture 请求体；`"COMPACT"` 换成想要的键片段。
-const COMPACT_CAPTURE: &str = r#"{"kind":"transcript","payload":{"machine":"mac-k","project":"lingtai","session_id":"s-compact","agent":"claude-code","content":"压缩前的一段对话""COMPACT""}}"#;
+const COMPACT_CAPTURE: &str = r#"{"kind":"transcript","payload":{"machine":"mac-k","project":"lingtai","session_id":"s-compact","agent":"claude-code","content":"压缩前的一段对话""COMPACT"}}"#;
 
 /// 发一次 capture，返回（状态码, 库里的唤醒标记）。
 async fn capture_and_marker(body: String) -> (StatusCode, Option<String>) {
