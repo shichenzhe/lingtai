@@ -12,8 +12,8 @@
 
 ## Global Constraints
 
-- 工作目录 `/private/tmp/lt-occam2-wt`（分支 `bench-k-compact-wake`）；所有 cargo 命令带 `CARGO_TARGET_DIR=/private/tmp/lt-occam2-target`。下文命令一律先 `cd /private/tmp/lt-occam2-wt && export CARGO_TARGET_DIR=/private/tmp/lt-occam2-target`。
-- git 一律 `git -C /private/tmp/lt-occam2-wt …`，不设 `GIT_DIR`；每次提交后核对分支与 `git status` 干净。
+- 工作目录 `/private/tmp/lt-bench-k-wt`（分支 `bench-k-compact-wake`）；所有 cargo 命令带 `CARGO_TARGET_DIR=/private/tmp/lt-bench-k-target`。下文命令一律先 `cd /private/tmp/lt-bench-k-wt && export CARGO_TARGET_DIR=/private/tmp/lt-bench-k-target`。
+- git 一律 `git -C /private/tmp/lt-bench-k-wt …`，不设 `GIT_DIR`；每次提交后核对分支与 `git status` 干净。
 - 与用户交流、注释、提交信息用中文；代码标识符保持原文。
 - 新写的 rustdoc 注释不超过 3 行；注释里不写批次名、裁定编号、spec 文件名（规则细节进 docs，代码留一句话）。
 - 不改 `session-end.sh` / `session-start.sh` / `CLAUDE-memory.md`、`ingest.rs` 的 `segment_body`、`lingtai-mcp` 的 `TranscriptPayload`、存储 schema、配置键、`static/`。
@@ -153,8 +153,8 @@ Run: `cargo clippy -p lingtai-cli --all-targets -- -D warnings && cargo fmt --al
 Expected: 无输出
 
 ```bash
-git -C /private/tmp/lt-occam2-wt add crates/lingtai-cli/src/cli/args.rs crates/lingtai-cli/src/main.rs crates/lingtai-cli/src/cli/commands/session/flush.rs
-git -C /private/tmp/lt-occam2-wt commit -m "feat(cli): session flush 加 --compact 旗标——与 --enqueue 连用，标记这次登记来自压缩边界"
+git -C /private/tmp/lt-bench-k-wt add crates/lingtai-cli/src/cli/args.rs crates/lingtai-cli/src/main.rs crates/lingtai-cli/src/cli/commands/session/flush.rs
+git -C /private/tmp/lt-bench-k-wt commit -m "feat(cli): session flush 加 --compact 旗标——与 --enqueue 连用，标记这次登记来自压缩边界"
 ```
 
 ---
@@ -279,8 +279,8 @@ Run: `cargo clippy -p lingtai-cli --all-targets -- -D warnings && cargo fmt --al
 Expected: 无输出
 
 ```bash
-git -C /private/tmp/lt-occam2-wt add crates/lingtai-cli/src/cli/commands/session/flush.rs crates/lingtai-cli/src/cli/commands/session/flush_tests.rs
-git -C /private/tmp/lt-occam2-wt commit -m "feat(cli): 待发记录加压缩位——同路径重复登记时取或，压缩登记没投递就再登记不丢唤醒意图"
+git -C /private/tmp/lt-bench-k-wt add crates/lingtai-cli/src/cli/commands/session/flush.rs crates/lingtai-cli/src/cli/commands/session/flush_tests.rs
+git -C /private/tmp/lt-bench-k-wt commit -m "feat(cli): 待发记录加压缩位——同路径重复登记时取或，压缩登记没投递就再登记不丢唤醒意图"
 ```
 
 ---
@@ -673,8 +673,8 @@ Run: `cargo clippy -p lingtai-cli --all-targets -- -D warnings && cargo fmt --al
 Expected: 无输出
 
 ```bash
-git -C /private/tmp/lt-occam2-wt add crates/lingtai-cli/src/cli/commands/session/flush.rs crates/lingtai-cli/src/cli/commands/session/flush_tests.rs
-git -C /private/tmp/lt-occam2-wt commit -m "feat(cli): 压缩边界的登记投递时每段带 compact 键；图片没描述成的压缩登记不投递，免得结束那次被判成改写"
+git -C /private/tmp/lt-bench-k-wt add crates/lingtai-cli/src/cli/commands/session/flush.rs crates/lingtai-cli/src/cli/commands/session/flush_tests.rs
+git -C /private/tmp/lt-bench-k-wt commit -m "feat(cli): 压缩边界的登记投递时每段带 compact 键；图片没描述成的压缩登记不投递，免得结束那次被判成改写"
 ```
 
 ---
@@ -801,8 +801,8 @@ Run: `cargo clippy -p lingtai-cli --all-targets -- -D warnings && cargo fmt --al
 Expected: 无输出
 
 ```bash
-git -C /private/tmp/lt-occam2-wt add integrations/claude-code/hooks/precompact.sh crates/lingtai-cli/src/cli/commands/install_tests.rs
-git -C /private/tmp/lt-occam2-wt commit -m "feat(hooks): PreCompact 在压缩边界登记会话采集——登记先于取索引，失败不影响索引注入与压缩"
+git -C /private/tmp/lt-bench-k-wt add integrations/claude-code/hooks/precompact.sh crates/lingtai-cli/src/cli/commands/install_tests.rs
+git -C /private/tmp/lt-bench-k-wt commit -m "feat(hooks): PreCompact 在压缩边界登记会话采集——登记先于取索引，失败不影响索引注入与压缩"
 ```
 
 ---
@@ -1126,8 +1126,8 @@ Run: `cargo clippy -p lingtai-server --all-targets -- -D warnings && cargo fmt -
 Expected: 无输出（fmt 若要重排新代码，跑 `cargo fmt --all` 后再 `--check`）
 
 ```bash
-git -C /private/tmp/lt-occam2-wt add crates/lingtai-server/src/sched.rs crates/lingtai-server/src/sched_tests.rs
-git -C /private/tmp/lt-occam2-wt commit -m "feat(server): tick 循环骨架加可唤醒变体——轮询唤醒标记、定时轮顺手取走、最小间隔内只延迟不丢"
+git -C /private/tmp/lt-bench-k-wt add crates/lingtai-server/src/sched.rs crates/lingtai-server/src/sched_tests.rs
+git -C /private/tmp/lt-bench-k-wt commit -m "feat(server): tick 循环骨架加可唤醒变体——轮询唤醒标记、定时轮顺手取走、最小间隔内只延迟不丢"
 ```
 
 ---
@@ -1381,8 +1381,8 @@ Run: `cargo clippy -p lingtai-server -p lingtai-dream --all-targets -- -D warnin
 Expected: 无输出
 
 ```bash
-git -C /private/tmp/lt-occam2-wt add crates/lingtai-dream/src/lib.rs crates/lingtai-server/src/dream_sched.rs crates/lingtai-server/tests/dream_sched.rs
-git -C /private/tmp/lt-occam2-wt commit -m "feat(server): dream 调度器改走可唤醒循环——压缩边界采集落库后秒级开轮，定时轮顺手取走标记，唤醒轮至多每分钟一轮"
+git -C /private/tmp/lt-bench-k-wt add crates/lingtai-dream/src/lib.rs crates/lingtai-server/src/dream_sched.rs crates/lingtai-server/tests/dream_sched.rs
+git -C /private/tmp/lt-bench-k-wt commit -m "feat(server): dream 调度器改走可唤醒循环——压缩边界采集落库后秒级开轮，定时轮顺手取走标记，唤醒轮至多每分钟一轮"
 ```
 
 ---
@@ -1550,8 +1550,8 @@ Run: `cargo clippy -p lingtai-server --all-targets -- -D warnings && cargo fmt -
 Expected: 无输出
 
 ```bash
-git -C /private/tmp/lt-occam2-wt add crates/lingtai-server/src/api/memories.rs crates/lingtai-server/tests/transcripts.rs
-git -C /private/tmp/lt-occam2-wt commit -m "feat(server): capture 的压缩标记采集落库后写 dream 唤醒标记——api 角色收采集、worker 角色被唤醒"
+git -C /private/tmp/lt-bench-k-wt add crates/lingtai-server/src/api/memories.rs crates/lingtai-server/tests/transcripts.rs
+git -C /private/tmp/lt-bench-k-wt commit -m "feat(server): capture 的压缩标记采集落库后写 dream 唤醒标记——api 角色收采集、worker 角色被唤醒"
 ```
 
 ---
@@ -1664,7 +1664,7 @@ git -C /private/tmp/lt-occam2-wt commit -m "feat(server): capture 的压缩标�
 Run:
 
 ```bash
-cd /private/tmp/lt-occam2-wt && for f in api architecture integrations deployment frozen-contracts; do for l in "" .zh-CN; do printf '%s%s: ' "$f" "$l"; grep -c -i "compact" docs/$f$l.md; done; done
+cd /private/tmp/lt-bench-k-wt && for f in api architecture integrations deployment frozen-contracts; do for l in "" .zh-CN; do printf '%s%s: ' "$f" "$l"; grep -c -i "compact" docs/$f$l.md; done; done
 ```
 
 Expected: 十个文件每个都 ≥ 1（`deployment` 两语各 1 条新句即可）
@@ -1673,8 +1673,8 @@ Run: `cargo test -p lingtai-cli docs` 与 `cargo test --workspace --doc` 里有�
 Expected: 无红
 
 ```bash
-git -C /private/tmp/lt-occam2-wt add docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/integrations.md docs/integrations.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md
-git -C /private/tmp/lt-occam2-wt commit -m "docs: 压缩边界联动 dream 两语记档——capture 加法键 compact、session flush --compact、precompact.sh 登记职责与升级须重装、唤醒循环规则与新计数器、时代契约第 11 条"
+git -C /private/tmp/lt-bench-k-wt add docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/integrations.md docs/integrations.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md
+git -C /private/tmp/lt-bench-k-wt commit -m "docs: 压缩边界联动 dream 两语记档——capture 加法键 compact、session flush --compact、precompact.sh 登记职责与升级须重装、唤醒循环规则与新计数器、时代契约第 11 条"
 ```
 
 （`docs/configuration.md` 若在 Step 6 改了，一并 add。）
@@ -1683,7 +1683,7 @@ git -C /private/tmp/lt-occam2-wt commit -m "docs: 压缩边界联动 dream 两�
 
 ### Task 9: 全量门、验收与变异核验（主控执行，不派实现者）
 
-**Files:** 无新增；只读与临时变异（变异后必须 `git -C /private/tmp/lt-occam2-wt checkout -- <文件>` 恢复，并确认 `git status` 干净）
+**Files:** 无新增；只读与临时变异（变异后必须 `git -C /private/tmp/lt-bench-k-wt checkout -- <文件>` 恢复，并确认 `git status` 干净）
 
 - [ ] **Step 1: 全量门**
 
@@ -1710,7 +1710,7 @@ Expected: `ALL PASS`
 
 - [ ] **Step 4: 回到干净树**
 
-Run: `git -C /private/tmp/lt-occam2-wt status --short`
+Run: `git -C /private/tmp/lt-bench-k-wt status --short`
 Expected: 空输出
 
 ---

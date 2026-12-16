@@ -1,6 +1,6 @@
 # 批 K：压缩边界联动 dream（bench-k-compact-wake）
 
-> 状态：规格定稿，待实施。基线 main `741cff77`，分支 `bench-k-compact-wake`，工作树 `/private/tmp/lt-occam2-wt`。
+> 状态：规格定稿，待实施。基线 main `741cff77`，分支 `bench-k-compact-wake`，工作树 `/private/tmp/lt-bench-k-wt`。
 > 来源：letta-code 第二轮对比的两条真差距之一。姊妹批：批 L（置顶记忆档，叠放于本批尖端）。
 
 ## 一、事实（开工前核实；行号对 `741cff77`）
