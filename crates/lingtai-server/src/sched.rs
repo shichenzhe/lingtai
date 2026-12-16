@@ -59,3 +59,97 @@ where
         }
     })
 }
+
+/// 唤醒轮询参数（[`spawn_tick_loop_with_wake`]）：轮询间隔、取到标记后的
+/// 静置期、相邻两轮的最小开轮间隔。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakePoll {
+    pub poll: Duration,
+    pub settle: Duration,
+    pub min_gap: Duration,
+}
+
+/// 取走唤醒标记的单轮 future：`Ok(Some(标记值))` = 取到，`Ok(None)` = 没有。
+#[allow(dead_code)]
+pub(crate) type WakeFuture<'a> =
+    Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>>;
+
+/// 取标记 future 的装箱点（闭包返回位的类型收口）。
+#[allow(dead_code)]
+pub(crate) fn boxed_wake<'a, F: Future<Output = anyhow::Result<Option<String>>> + Send + 'a>(
+    fut: F,
+) -> WakeFuture<'a> {
+    Box::pin(fut)
+}
+
+/// [`spawn_tick_loop`] 的可唤醒变体：按 `wake.poll` 轮询唤醒标记（`take_wake`
+/// 取走即消费），取到就多开一轮、把标记值交给 tick。定时轮也顺手取走标记、
+/// 最小间隔内不探测——规则全文见 docs/architecture.md 的 dream 调度一节。
+#[allow(dead_code)]
+pub(crate) fn spawn_tick_loop_with_wake<T, P>(
+    sched_name: &'static str,
+    interval_secs: u64,
+    wake: WakePoll,
+    err_msg: &'static str,
+    prologue: P,
+    mut tick: impl for<'a> FnMut(&'a mut T, bool, Option<&'a str>) -> TickFuture<'a> + Send + 'static,
+    mut take_wake: impl for<'a> FnMut(&'a mut T) -> WakeFuture<'a> + Send + 'static,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Send + 'static,
+    P: FnOnce() -> Option<T> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let Some(mut state) = prologue() else { return };
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip); // 慢轮不补跑
+        let mut poller = tokio::time::interval(wake.poll);
+        poller.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut first = true;
+        let mut last_round: Option<std::time::Instant> = None;
+        loop {
+            let marker = tokio::select! {
+                biased;
+                _ = ticker.tick() => {
+                    // 定时轮也取走标记：轮内会处理全部新内容，留着只会多开一轮
+                    if let Err(e) = take_wake(&mut state).await {
+                        tracing::warn!(error = %e, "{} scheduler: 取走唤醒标记失败（本轮照跑）", sched_name);
+                    }
+                    None
+                }
+                _ = poller.tick() => {
+                    // 最小间隔之内不探测：标记留在原地，只延迟不丢失
+                    if last_round.is_some_and(|t| t.elapsed() < wake.min_gap) {
+                        continue;
+                    }
+                    let marker = match take_wake(&mut state).await {
+                        Ok(marker) => marker,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "{} scheduler: 取走唤醒标记失败（下个轮询点再试）", sched_name);
+                            continue;
+                        }
+                    };
+                    let Some(marker) = marker else { continue };
+                    // 静置：同一次采集的其余部分还在逐段落库
+                    tokio::time::sleep(wake.settle).await;
+                    if let Err(e) = take_wake(&mut state).await {
+                        tracing::warn!(error = %e, "{} scheduler: 取走唤醒标记失败（本轮照跑）", sched_name);
+                    }
+                    Some(marker)
+                }
+            };
+            last_round = Some(std::time::Instant::now());
+            metrics::counter!("lingtai_scheduler_ticks_total", "scheduler" => sched_name)
+                .increment(1);
+            if let Err(e) = tick(&mut state, first, marker.as_deref()).await {
+                tracing::warn!(error = %e, "{}", err_msg);
+            }
+            first = false;
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "sched_tests.rs"]
+mod tests;
