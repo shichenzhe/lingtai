@@ -44,6 +44,10 @@ pub(crate) struct PendingRecord {
     pub failed_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_at: Option<String>,
+    /// 这次登记来自压缩边界：投递的每一段带 `compact` 标记，服务端落库后
+    /// 唤醒 dream。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -189,6 +193,19 @@ impl Spool {
         private_dir(&dir).with_context(|| format!("创建目录 {} 失败", dir.display()))?;
         let body = serde_json::to_vec_pretty(rec).context("序列化待发记录失败")?;
         write_atomic(&dir.join(record_name(&rec.transcript_path)), &body)
+    }
+
+    /// 登记一条来自 hook 的待发记录；`compact` = 这次登记是不是压缩边界。
+    /// 同一路径已有待发记录且它是压缩登记时，压缩位保留（没投递就又被
+    /// 登记，不丢唤醒意图）；其余字段照常被新登记覆盖。
+    pub(crate) fn enqueue_hook(&self, rec: &PendingRecord, compact: bool) -> Result<PathBuf> {
+        let mut rec = rec.clone();
+        rec.compact = compact
+            || std::fs::read(self.pending_dir().join(record_name(&rec.transcript_path)))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
+                .is_some_and(|old| old.compact);
+        self.enqueue(&rec)
     }
 
     /// 待发记录：没试过的在前、放弃过的在后（从 failed/ 挪回来的算没试过
@@ -472,6 +489,7 @@ pub(crate) fn record_from_hook_input(
         confirmed_giveups: 0,
         failed_reason: None,
         failed_at: None,
+        compact: false,
     })
 }
 
@@ -1119,7 +1137,6 @@ pub(crate) struct FlushArgs {
     pub drain: bool,
     pub status: bool,
     /// 登记来自压缩边界（hook 路径专用）。
-    #[allow(dead_code)]
     pub compact: bool,
     pub config: Option<PathBuf>,
 }
@@ -1144,7 +1161,7 @@ pub fn execute(a: FlushArgs) -> Result<()> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let registered = match record_from_hook_input(&input, &cwd, &now_rfc3339()) {
             Some(rec) => {
-                spool.enqueue(&rec)?;
+                spool.enqueue_hook(&rec, a.compact)?;
                 // 只有真超限了才读记录排序（hook 路径上不多读 1000 个文件）
                 match json_file_count(&spool.pending_dir(), "") {
                     Ok(n) if n > MAX_PENDING => {

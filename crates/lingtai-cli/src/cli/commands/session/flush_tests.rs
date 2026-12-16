@@ -12,6 +12,7 @@ fn rec(path: &Path, at: &str) -> PendingRecord {
         confirmed_giveups: 0,
         failed_reason: None,
         failed_at: None,
+        compact: false,
     }
 }
 
@@ -3089,4 +3090,58 @@ fn detached_child_gets_its_own_process_group() {
         .status()
         .unwrap();
     let _ = child.wait();
+}
+
+// ---- 压缩边界登记：待发记录的压缩位 ----
+
+/// `compact` 位的落盘形态：为 true 才写键（普通记录与旧二进制写出的同形）；
+/// 没有这个键的旧记录读回 false。
+#[test]
+fn compact_flag_roundtrips_and_old_records_read_false() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path().join("a.jsonl");
+    let mut c = rec(&t, "2026-12-16T01:00:00Z");
+    c.compact = true;
+    assert_eq!(serde_json::to_value(&c).unwrap()["compact"], true);
+    let plain = serde_json::to_value(rec(&t, "2026-12-16T01:00:00Z")).unwrap();
+    assert!(plain.get("compact").is_none(), "普通记录不带键：{plain}");
+    let old = r#"{"transcript_path":"/x/a.jsonl","session_id":"s","project":"p","enqueued_at":"2026-12-16T01:00:00Z"}"#;
+    let back: PendingRecord = serde_json::from_str(old).unwrap();
+    assert!(!back.compact, "没有 compact 键的旧记录读回 false");
+}
+
+/// 同一路径重复登记：新登记照常覆盖，但压缩位取或——压缩登记还没投递、
+/// 会话就结束再来登记，不丢唤醒意图。
+#[test]
+fn compact_flag_survives_a_later_plain_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = tmp.path().join("a.jsonl");
+    std::fs::write(&t, "x").unwrap();
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T01:00:00Z"), true)
+        .unwrap();
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T02:00:00Z"), false)
+        .unwrap();
+    let all = spool.pending().unwrap();
+    assert_eq!(all.len(), 1, "同一路径是覆盖不是追加");
+    assert_eq!(
+        all[0].1.enqueued_at, "2026-12-16T02:00:00Z",
+        "新登记照常覆盖"
+    );
+    assert!(all[0].1.compact, "压缩位保留");
+
+    // 两次都是普通登记：不会无中生有
+    let t2 = tmp.path().join("b.jsonl");
+    std::fs::write(&t2, "x").unwrap();
+    spool
+        .enqueue_hook(&rec(&t2, "2026-12-16T01:00:00Z"), false)
+        .unwrap();
+    spool
+        .enqueue_hook(&rec(&t2, "2026-12-16T02:00:00Z"), false)
+        .unwrap();
+    let all = spool.pending().unwrap();
+    let (_, b) = all.iter().find(|(_, r)| r.transcript_path == t2).unwrap();
+    assert!(!b.compact, "普通登记重复仍是普通登记");
 }
