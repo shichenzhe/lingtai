@@ -1449,7 +1449,7 @@ git -C /private/tmp/lt-bench-k-wt commit -m "feat(server): dream 调度器改走
 ### Task 7: capture 落唤醒标记
 
 **Files:**
-- Modify: `crates/lingtai-server/src/api/memories.rs:961-975`（`capture` handler 末段）
+- Modify: `crates/lingtai-server/src/api/memories.rs`（`capture` 的 rustdoc 932-948 末尾加两行；`capture` handler 末段 971-975 的五行换成落标记的 match）
 - Test: `crates/lingtai-server/tests/transcripts.rs`（文件末尾追加三个用例）
 
 **Interfaces:**
@@ -1503,7 +1503,9 @@ async fn capture_with_compact_sets_the_wake_marker() {
                 .method("POST")
                 .uri("/api/capture")
                 .header("content-type", "application/json")
-                .body(Body::from(COMPACT_CAPTURE.replace("\"COMPACT\"", ",\"compact\":true")))
+                .body(Body::from(
+                    COMPACT_CAPTURE.replace("\"COMPACT\"", ",\"compact\":true"),
+                ))
                 .unwrap(),
         )
         .await
@@ -1531,19 +1533,17 @@ async fn capture_without_a_true_compact_leaves_no_marker() {
         let (status, marker) =
             capture_and_marker(COMPACT_CAPTURE.replace("\"COMPACT\"", keys)).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "键片段 {keys:?}");
-        assert!(
-            marker.is_none(),
-            "键片段 {keys:?} 不该置标记：{marker:?}"
-        );
+        assert!(marker.is_none(), "键片段 {keys:?} 不该置标记：{marker:?}");
     }
 }
 
 /// 采集被拒（at 畸形 → 400）时不置标记。
 #[tokio::test]
 async fn rejected_capture_leaves_no_marker() {
-    let (status, marker) = capture_and_marker(
-        COMPACT_CAPTURE.replace("\"COMPACT\"", ",\"compact\":true,\"at\":\"not-a-timestamp\""),
-    )
+    let (status, marker) = capture_and_marker(COMPACT_CAPTURE.replace(
+        "\"COMPACT\"",
+        ",\"compact\":true,\"at\":\"not-a-timestamp\"",
+    ))
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(marker.is_none(), "没落库就不置标记：{marker:?}");
@@ -1557,15 +1557,38 @@ Expected: FAIL——`落库后有唤醒标记` 的 expect panic
 
 - [ ] **Step 3: 实现**
 
-`memories.rs` 的 `capture` handler 末段（从 `let actor = …` 之后到函数结束的 `match capture_event(…)`）替换为：
+`memories.rs` 两处：
+
+1. `capture` 的 rustdoc 末行 `/// `lt:t:` 溯源照常），encode 门下推排除（不可信会话不进提炼）。` 之后加两行：
+
+```rust
+/// transcript payload 可选 `compact`（bool，缺省 false）= 压缩边界的采集：
+/// 落库后留 dream 唤醒标记，提炼不等下一个定时轮。
+```
+
+2. owner 守卫块之后、从 `    match capture_event(&st.lt, ev, &actor, &owner).await {` 起到函数收尾的 `}` 为止的五行
+
+```rust
+    match capture_event(&st.lt, ev, &actor, &owner).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(e),
+    }
+}
+```
+
+替换为下面整段（owner 守卫块 `let declared = …` 起到 `    };` 都不动）：
 
 ```rust
     // 压缩边界的采集（payload.compact 严格布尔 true）：落库后留唤醒标记，
     // dream 调度循环取走即开一轮——不等下一个定时轮。采集与提炼可以不在
     // 同一进程，标记走库；旧 serve 忽略这个键，混用安全。
     let compact = ev.kind == "transcript"
-        && ev.payload.get("compact").and_then(serde_json::Value::as_bool) == Some(true);
-    let session = ev
+        && ev
+            .payload
+            .get("compact")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    let session_id = ev
         .payload
         .get("session_id")
         .and_then(|v| v.as_str())
@@ -1582,7 +1605,7 @@ Expected: FAIL——`落库后有唤醒标记` 的 expect panic
                 {
                     Ok(()) => tracing::debug!(
                         wake = %wake,
-                        session = session.as_deref().unwrap_or(""),
+                        session_id = session_id.as_deref().unwrap_or(""),
                         "capture：压缩边界采集已落库，留 dream 唤醒标记"
                     ),
                     Err(e) => tracing::warn!(
