@@ -123,6 +123,7 @@ fn dto_serde_roundtrip() {
         proposal_kind: None,
         proposal_target: None,
         extracted_ids: None,
+        pinned: false,
     };
     let v = serde_json::to_value(&dto).unwrap();
     assert_eq!(v["type"], "semantic");
@@ -1287,6 +1288,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         view: Option<&lingtai_store::backend::ScopeView>,
         range: Option<&lingtai_store::backend::TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: lingtai_store::backend::MemoryOrder,
         limit: u32,
         offset: u32,
@@ -1302,6 +1304,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
             view,
             range,
             exclude_expired,
+            pinned,
             order,
             limit,
             offset,
@@ -2200,6 +2203,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         view: Option<&lingtai_store::backend::ScopeView>,
         range: Option<&lingtai_store::backend::TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64> {
         lingtai_store::backend::StoreBackend::count_memories_ranged(
@@ -2213,6 +2217,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
             view,
             range,
             exclude_expired,
+            pinned,
             source,
         )
         .await
@@ -4259,6 +4264,7 @@ fn dto_wire_extracted_ids_additive() {
         proposal_kind: None,
         proposal_target: None,
         extracted_ids: None,
+        pinned: false,
     };
     let v = serde_json::to_value(&dto).unwrap();
     assert!(v.get("extracted_ids").is_none(), "未触发 wire 零漂移");

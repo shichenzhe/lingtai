@@ -288,6 +288,7 @@ impl PgStore {
             None,
             None,
             false,
+            None,
             MemoryOrder::ModifiedAtDesc,
             limit,
             offset,
@@ -311,6 +312,7 @@ impl PgStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: MemoryOrder,
         limit: u32,
         offset: u32,
@@ -325,6 +327,7 @@ impl PgStore {
             view,
             range,
             exclude_expired,
+            pinned,
             order,
             limit,
             offset,
@@ -347,6 +350,7 @@ impl PgStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64> {
         let (where_clause, ir_binds) = pg_where_clause(
@@ -360,6 +364,7 @@ impl PgStore {
             view,
             range,
             exclude_expired,
+            pinned,
         )?;
         let sql = format!("SELECT COUNT(*) FROM memories{where_clause}");
         let mut q = sqlx::query_scalar::<_, i64>(&sql);
@@ -382,8 +387,9 @@ impl PgStore {
         view: Option<&ScopeView>,
         limit: u32,
     ) -> anyhow::Result<Vec<String>> {
-        let (where_clause, ir_binds) =
-            pg_where_clause(None, None, None, None, None, None, None, view, None, false)?;
+        let (where_clause, ir_binds) = pg_where_clause(
+            None, None, None, None, None, None, None, view, None, false, None,
+        )?;
         let base = ir_binds.len();
         let lim = crate::query_ir::PgDialect.placeholder(base + 1);
         let sql = format!(
@@ -908,6 +914,7 @@ impl PgStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: MemoryOrder,
         limit: u32,
         offset: u32,
@@ -923,6 +930,7 @@ impl PgStore {
             view,
             range,
             exclude_expired,
+            pinned,
         )?;
         // 分页窗口（恒在场）：占位编号顺延绑定数（绑定序 = 编号序）
         let base = ir_binds.len();
@@ -970,6 +978,7 @@ impl PgStore {
             view,
             None,
             false,
+            None,
         )?;
         let base = ir_binds.len();
         let lim = crate::query_ir::PgDialect.placeholder(base + 1);
@@ -1153,6 +1162,7 @@ pub(super) fn pg_where_clause<'a>(
     view: Option<&'a ScopeView>,
     range: Option<&'a TimeRange>,
     exclude_expired: bool,
+    pinned: Option<bool>,
 ) -> anyhow::Result<(String, Vec<crate::query_ir::BoundArg>)> {
     // scope 段逐段归一（尾星语法；列表化——任一段纯星 Invalid；
     // A7 not_scope 同归一）
@@ -1175,6 +1185,7 @@ pub(super) fn pg_where_clause<'a>(
         view,
         range,
         exclude_expired,
+        pinned,
     };
     Ok(crate::query_ir::build_memories_where(
         &mq,

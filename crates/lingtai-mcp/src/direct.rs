@@ -337,6 +337,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
             .map(|(k, _)| k.as_str().to_string()),
         proposal_target: lingtai_types::model::proposal_kind_of(&m.sources).map(|(_, t)| t),
         extracted_ids: None,
+        pinned: m.pinned,
     }
 }
 
@@ -610,6 +611,7 @@ impl MemoryBackend for DirectBackend {
                 view,
                 None,
                 true,
+                None,
                 MemoryOrder::ModifiedAtDesc,
                 limit,
                 0,

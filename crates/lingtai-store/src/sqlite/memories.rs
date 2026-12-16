@@ -176,6 +176,7 @@ impl SqliteStore {
             None,
             None,
             false,
+            None,
             MemoryOrder::ModifiedAtDesc,
             limit,
             offset,
@@ -253,6 +254,7 @@ impl SqliteStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: MemoryOrder,
         limit: u32,
         offset: u32,
@@ -271,6 +273,7 @@ impl SqliteStore {
             view,
             range,
             exclude_expired,
+            pinned,
         )?;
         // 分页窗口（恒在场）：占位编号顺延绑定数（绑定序 = 编号序）
         let base = ir_binds.len();
@@ -312,6 +315,7 @@ impl SqliteStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64> {
         use rusqlite::types::Value as Sv;
@@ -326,6 +330,7 @@ impl SqliteStore {
             view,
             range,
             exclude_expired,
+            pinned,
         )?;
         let sql = format!("SELECT COUNT(*) FROM memories{where_clause}");
         let binds: Vec<Sv> = sv_binds(&ir_binds);
@@ -345,8 +350,9 @@ impl SqliteStore {
         limit: u32,
     ) -> anyhow::Result<Vec<String>> {
         use rusqlite::types::Value as Sv;
-        let (where_clause, ir_binds) =
-            mem_where_clause(None, None, None, None, None, None, None, view, None, false)?;
+        let (where_clause, ir_binds) = mem_where_clause(
+            None, None, None, None, None, None, None, view, None, false, None,
+        )?;
         let base = ir_binds.len();
         let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
         let sql = format!(
@@ -384,6 +390,7 @@ impl SqliteStore {
             view,
             None,
             false,
+            None,
         )?;
         let base = ir_binds.len();
         let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
@@ -840,6 +847,7 @@ pub(super) fn mem_where_clause<'a>(
     view: Option<&'a ScopeView>,
     range: Option<&'a TimeRange>,
     exclude_expired: bool,
+    pinned: Option<bool>,
 ) -> anyhow::Result<(String, Vec<crate::query_ir::BoundArg>)> {
     let sels: Option<Vec<ScopeSel>> = match scope {
         Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
@@ -860,6 +868,7 @@ pub(super) fn mem_where_clause<'a>(
         view,
         range,
         exclude_expired,
+        pinned,
     };
     Ok(crate::query_ir::build_memories_where(
         &mq,

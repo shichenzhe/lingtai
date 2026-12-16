@@ -581,6 +581,7 @@ fn qa_pure_helpers_locks() {
         proposal_kind: None,
         proposal_target: None,
         extracted_ids: None,
+        pinned: false,
     };
     let two = vec![
         mk("a", Some("T"), "B1", "2026-03-15T09:00:00Z"),

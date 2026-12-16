@@ -96,6 +96,7 @@ pub trait StoreBackend: Send + Sync {
     /// `tags=` 面）+ view + range + TTL 全参数化 + 排序键（M113/R7-I③
     /// `?order=` 面——[`MemoryOrder`] 白名单闭集，SQL 片段硬编码）的
     /// 诚实形态，聚参 struct 反而模糊调用点
+    /// pinned：置顶等值过滤（None = 不过滤），与 status 同栈下推。
     /// （allow 有意）。exclude_expired：true = 滤
     /// `expires_at` 过期行（SQL 下推，分页窗口在过滤后行集上取）；缺省
     /// 调用面（dream/watch/gen 全量拉取）传 `MemoryOrder::ModifiedAtDesc`
@@ -112,6 +113,7 @@ pub trait StoreBackend: Send + Sync {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: MemoryOrder,
         limit: u32,
         offset: u32,
@@ -135,6 +137,7 @@ pub trait StoreBackend: Send + Sync {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64>;
 

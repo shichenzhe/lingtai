@@ -2,6 +2,7 @@
 //! 定点状态变更不冲位、快照第 14 键与回滚、PG 结构自愈。
 
 use super::harness::*;
+use crate::backend::MemoryOrder;
 use crate::pg::{Bm25Backend, PG_GUARD, PG_SCHEMA_VERSION, PgStore};
 use lingtai_types::model::MemoryStatus;
 use sqlx::Row;
@@ -167,4 +168,105 @@ async fn pg_pinned_v30_self_heal() {
     );
     assert_eq!(ver_row.try_get::<i64, _>(1).unwrap(), 1, "自愈不重复记账");
     drop(s2);
+}
+
+/// 列表与计数认 `pinned` 谓词，与 status 过滤叠加；缺省不过滤。
+#[tokio::test]
+async fn pinned_filter_in_list_and_count() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        for (body, pinned) in [("置顶甲", true), ("置顶乙", true), ("未置顶", false)] {
+            let mut v = nm(body);
+            v.pinned = Some(pinned);
+            v.status = MemoryStatus::Active;
+            b.add_memory(&v).await.unwrap();
+        }
+        let mut pending = nm("待审的置顶行");
+        pending.pinned = Some(true);
+        b.add_memory(&pending).await.unwrap();
+
+        let active = MemoryStatus::Active;
+        let listed = b
+            .list_memories_ranged(
+                None,
+                Some(&active),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(true),
+                MemoryOrder::CreatedAtAsc,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        let mut bodies: Vec<&str> = listed.iter().map(|m| m.body.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(
+            bodies,
+            ["置顶乙", "置顶甲"],
+            "[{name}] 置顶且 active 的两条"
+        );
+        assert_eq!(
+            b.count_memories_ranged(
+                None,
+                Some(&active),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(true),
+                None
+            )
+            .await
+            .unwrap(),
+            2,
+            "[{name}] 计数同栈"
+        );
+        let unpinned = b
+            .list_memories_ranged(
+                None,
+                Some(&active),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(false),
+                MemoryOrder::CreatedAtAsc,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(unpinned.len(), 1, "[{name}] pinned=false 取另一边");
+        let all = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                MemoryOrder::CreatedAtAsc,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 4, "[{name}] 缺省不过滤");
+    }
 }

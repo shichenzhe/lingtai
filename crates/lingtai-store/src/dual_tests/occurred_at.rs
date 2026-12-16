@@ -397,6 +397,7 @@ async fn occurred_at_time_filter_axis_list_and_knn() {
                     None,
                     range.as_ref(),
                     false,
+                    None,
                     MemoryOrder::ModifiedAtDesc,
                     10,
                     0,

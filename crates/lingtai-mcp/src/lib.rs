@@ -107,6 +107,9 @@ pub struct MemoryDto {
     /// 未触发 = None = wire 形状零漂移（direct/rest 两形态同 schema）。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub extracted_ids: Option<Vec<String>>,
+    /// 置顶位（人显式置顶的常驻记忆）。**恒在**；旧版 wire 缺键时反序列化回 false。
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 // ---- skill 投影渲染：本体在 skill_render.rs（原生 skills 供给面与 hook 目录的渲染单点）----

@@ -1212,6 +1212,7 @@ async fn pg_memories_ttl_self_heal() {
             None,
             None,
             true,
+            None,
             MemoryOrder::ModifiedAtDesc,
             100,
             0,

@@ -183,6 +183,7 @@ mod tests {
             proposal_kind: None,
             proposal_target: None,
             extracted_ids: None,
+            pinned: false,
         };
         let v = serde_json::to_value(MemoryGetResponse {
             sources_readable: true,
@@ -216,6 +217,16 @@ mod tests {
         assert_eq!(dto.occurred_at, "", "旧版 wire（无该键）回空串");
         let v = serde_json::to_value(&dto).unwrap();
         assert_eq!(v["occurred_at"], "", "序列化恒带键");
+    }
+
+    /// 读键恒在：缺 `pinned` 的旧版 wire 可反序列化（回 false），序列化恒带该键。
+    #[test]
+    fn memory_dto_pinned_key_always_serialized() {
+        let raw = r#"{"id":"01","type":"semantic","scope":"personal:hjx","title":null,"body":"b","confidence":0.5,"status":"active","tags":[],"sources":[],"modified_at":"t","occurred_at":"t"}"#;
+        let dto: MemoryDto = serde_json::from_str(raw).unwrap();
+        assert!(!dto.pinned, "旧版 wire（无该键）回 false");
+        let v = serde_json::to_value(&dto).unwrap();
+        assert_eq!(v["pinned"], false, "序列化恒带键");
     }
 
     /// 构造函数的供给开关缺省关：原生 skills 通道要显式开启。
@@ -1155,6 +1166,7 @@ mod m92_skill_catalog_tests {
             proposal_kind: None,
             proposal_target: None,
             extracted_ids: None,
+            pinned: false,
         }
     }
 
@@ -1205,6 +1217,7 @@ mod m96_due_catalog_tests {
             extracted_ids: None,
             trigger_at: Some(trigger_at.into()),
             fired_at: Some("2026-12-02T00:00:00Z".into()),
+            pinned: false,
         }
     }
 

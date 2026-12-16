@@ -5209,6 +5209,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         view: Option<&lingtai_store::backend::ScopeView>,
         range: Option<&lingtai_store::backend::TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: lingtai_store::backend::MemoryOrder,
         limit: u32,
         offset: u32,
@@ -5227,6 +5228,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             view,
             range,
             exclude_expired,
+            pinned,
             order,
             limit,
             offset,
@@ -6198,6 +6200,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         view: Option<&lingtai_store::backend::ScopeView>,
         range: Option<&lingtai_store::backend::TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64> {
         lingtai_store::backend::StoreBackend::count_memories_ranged(
@@ -6211,6 +6214,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             view,
             range,
             exclude_expired,
+            pinned,
             source,
         )
         .await

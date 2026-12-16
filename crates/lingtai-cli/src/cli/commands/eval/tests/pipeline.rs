@@ -714,6 +714,7 @@ fn distilled_hit(id: &str, sources: &[&str]) -> MemoryDto {
         proposal_kind: None,
         proposal_target: None,
         extracted_ids: None,
+        pinned: false,
     }
 }
 

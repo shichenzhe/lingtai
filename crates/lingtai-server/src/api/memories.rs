@@ -710,6 +710,9 @@ pub(super) struct ListQuery {
     /// true 显式含过期（治理/巡检面）；与 transcripts `include_purged`
     /// 同款语义形态。
     include_expired: Option<bool>,
+    /// 置顶等值过滤——缺省不过滤；`true` / `false` 各取一边。与 `source`
+    /// 不同现（窄路径不开放组合）。
+    pinned: Option<bool>,
     /// 排序键（M113/R7-I③，白名单闭集）：`modified_at`（缺省，
     /// ModifiedAtDesc 零漂移）/`created_at`（新→旧）/`created_at_asc`
     /// （旧→新）/`confidence`（高→低）/`confidence_asc`（低→高）。
@@ -777,6 +780,7 @@ pub(super) async fn list_memories(
             ("since", p.since.is_some()),
             ("until", p.until.is_some()),
             ("include_expired", p.include_expired.is_some()),
+            ("pinned", p.pinned.is_some()),
         ] {
             if present {
                 return (
@@ -867,6 +871,7 @@ pub(super) async fn list_memories(
                     view.as_ref(),
                     None,
                     false,
+                    None,
                     Some(src),
                 )
                 .await?;
@@ -892,6 +897,7 @@ pub(super) async fn list_memories(
                     // 缺省滤 TTL 过期行；include_expired=true
                     // 显式含过期（SQL 下推——与列表同栈）
                     !p.include_expired.unwrap_or(false),
+                    p.pinned,
                     None,
                 )
                 .await?;
@@ -909,6 +915,7 @@ pub(super) async fn list_memories(
                     // 缺省滤 TTL 过期行；include_expired=true
                     // 显式含过期（SQL 下推——分页窗口在过滤后行集上取）
                     !p.include_expired.unwrap_or(false),
+                    p.pinned,
                     order,
                     limit,
                     offset,
