@@ -199,14 +199,18 @@ pub fn normalize_trigger_at(raw: &str) -> anyhow::Result<String> {
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
-/// 写入面 occurred_at（业务发生时间）归一：RFC3339 解析 → UTC Z 纳秒
-/// 定长串（[`normalize_trigger_at`] 同族同形）。非法形态 `Invalid`
-/// （REST 400 / MCP 工具错）；**不校验方向**——过去时间是一级的主用例。
+/// 写入面 occurred_at（业务发生时间）归一：RFC3339 解析 → UTC Z 定长串
+/// （[`normalize_trigger_at`] 同族同形），**小数截到微秒（6 位）**——
+/// PG timestamptz 精度即微秒，在此单点钉齐后两后端落库读出逐字节相等
+/// （纳秒尾差不再跨后端漂移）。非法形态 `Invalid`（REST 400 / MCP 工具错）；
+/// **不校验方向**——过去时间是一级的主用例。
 pub fn normalize_occurred_at(raw: &str) -> anyhow::Result<String> {
     let t = chrono::DateTime::parse_from_rfc3339(raw)
         .map_err(|e| CoreError::Invalid(format!("occurred_at must be RFC3339: {e}")))?;
-    Ok(t.with_timezone(&chrono::Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+    let micros = t.timestamp_subsec_nanos() / 1_000 * 1_000;
+    let t6 = chrono::DateTime::<chrono::Utc>::from_timestamp(t.timestamp(), micros)
+        .ok_or_else(|| CoreError::Invalid("occurred_at out of range".to_string()))?;
+    Ok(t6.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
 /// due 面时刻入参解析：RFC3339 → `DateTime<Utc>`
