@@ -21,7 +21,7 @@
 - 非置顶行为零漂移：`pinned` 为 false 的行，一切读写、导出与会话启动输出与改动前逐字节相同；唯一的加法是 DTO 多一个 `"pinned": false` 键。
 - 机械涟漪规则：编译器指到的字面量构造点，`NewMemory { … }` 补 `pinned: None`，`Memory { … }` 与 `MemoryDto { … }` 补 `pinned: false`；只有任务文本点名的地方才写别的值。
 - 生产文件 < 2000 行；对外 pub trait ≤ 20 方法（`MemoryBackend` 维持 17 个方法）。
-- `args.rs` 的测试模块开工前已拆到 `args_tests.rs`（`#[cfg(test)] #[path = "args_tests.rs"] mod tests;`，仿 `flush.rs`；拆后 809 + 1153 行，是开工前的独立提交，不属于任何任务）——加上本批的三个动词后它才不会撞 2000 行上限；Task 6 新加的参数用例写在 `args_tests.rs`。
+- `args.rs` 的测试模块开工前已拆到 `args_tests.rs`（`#[cfg(test)] #[path = "args_tests.rs"] mod tests;`，仿 `flush.rs`；拆后 809 + 1150 行，是开工前的独立提交，不属于任何任务）——加上本批的三个动词后它才不会撞 2000 行上限；Task 6 新加的参数用例写在 `args_tests.rs`。
 - 面向人的运行时文案双语（`locales/cli.yml` + 键数守卫随动）；hook 面向模型的渲染文本照 `render_profiles` 先例用代码里的中文字面量。
 - 每个任务结束跑 `cargo clippy -p <crate> --all-targets -- -D warnings`（Task 1 另跑 `--workspace`）与 `cargo fmt --all -- --check`。
 - 不要跑 `scripts/test-all.sh`（全量门统一在 Task 9 排队跑）；不要并行跑多个全量。
