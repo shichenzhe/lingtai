@@ -1900,6 +1900,7 @@ fn memory_pin_unpin_pinned_args() {
     match parse(&["lingtai", "memory", "pin", "01A", "--config", "/x/lt.toml"]) {
         Cli {
             command: Command::Memory { command: Pin(args) },
+            ..
         } => {
             assert_eq!(args.id, "01A");
             assert_eq!(args.config, Some(std::path::PathBuf::from("/x/lt.toml")));
@@ -1909,7 +1910,8 @@ fn memory_pin_unpin_pinned_args() {
     assert!(matches!(
         parse(&["lingtai", "memory", "unpin", "01B"]),
         Cli {
-            command: Command::Memory { command: Unpin(_) }
+            command: Command::Memory { command: Unpin(_) },
+            ..
         }
     ));
     let pinned = |a: &[&str]| {
@@ -1920,6 +1922,7 @@ fn memory_pin_unpin_pinned_args() {
                     Command::Memory {
                         command: Pinned(args),
                     },
+                ..
             } => args,
             other => panic!("应解析为 Memory(Pinned)，实际 {other:?}"),
         }
@@ -1952,6 +1955,7 @@ fn memory_profile_exclude_pinned_flag() {
                 Command::Memory {
                     command: MemoryCommand::Profile(args),
                 },
+            ..
         } => args,
         other => panic!("应解析为 Memory(Profile)，实际 {other:?}"),
     };
@@ -1963,7 +1967,7 @@ fn memory_profile_exclude_pinned_flag() {
 - [ ] **Step 2: 跑这两个文件的用例，确认失败**
 
 Run: `cargo test -p lingtai-mcp --test rest pinned && cargo test -p lingtai-cli --bin lingtai -- memory_pin_unpin_pinned_args memory_profile_exclude_pinned_flag`
-Expected: 编译失败——`RestBackend` 没有 `pinned_fetch` / `patch_pinned`、`profile_fetch` 不收第四个参数（E0599 / E0061），`MemoryCommand` 没有 `Pin` / `Unpin` / `Pinned`（E0412 / E0599），`ProfileArgs` 没有 `exclude_pinned` 字段（E0609）。
+Expected: 编译失败——`RestBackend` 没有 `pinned_fetch` / `patch_pinned`、`profile_fetch` 不收第四个参数（E0599 / E0061），`MemoryCommand` 没有 `Pin` / `Unpin` / `Pinned`（E0432——`use MemoryCommand::{…}` 处短路，走不到变体臂），`ProfileArgs` 没有 `exclude_pinned` 字段（E0609）。
 
 - [ ] **Step 3: REST 形态的两个固有方法**
 
