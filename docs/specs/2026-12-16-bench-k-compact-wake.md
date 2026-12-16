@@ -101,7 +101,7 @@ L21 的行尾注释改为「读走 stdin hook JSON（压缩登记时原样转交
 `sched.rs` 加 [`spawn_tick_loop`] 的变体 [`spawn_tick_loop_with_wake`]，既有 `spawn_tick_loop` 不动，其余 8 个调度器继续走它（dream 改走新变体）：
 
 ```rust
-pub(crate) struct WakePoll { pub poll: Duration, pub settle: Duration, pub min_gap: Duration }
+pub struct WakePoll { pub poll: Duration, pub settle: Duration, pub min_gap: Duration }  // pub：经 pub fn spawn_dream_scheduler_with_wake 进公开接口
 /// 取走标记：Ok(Some(标记值)) = 取到；Ok(None) = 没有。
 pub(crate) type WakeFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>>;
 
@@ -124,7 +124,7 @@ pub(crate) fn spawn_tick_loop_with_wake<T, P>(
 3. 轮询点：距上一轮开轮不足 `min_gap` → 不探测（标记留在库里，下个轮询点再看）；否则调 `take_wake`。取到 → 静置 `settle`，静置结束再取一次（吸收静置期内新到的，丢弃其值），把**第一次**取到的值交给 tick，开**唤醒轮**；没取到 → 继续；出错 → warn，继续。
 4. 每轮（定时与唤醒）都给 `lingtai_scheduler_ticks_total{scheduler}` 计数（保持「ticks = 轮数」）。
 
-`dream_sched.rs`：三个常量 `WAKE_POLL_SECS = 5` / `WAKE_SETTLE_SECS = 8` / `WAKE_MIN_GAP_SECS = 60`（理由见 R-K-3 / R-K-6 / R-K-7）；`take_wake` = `lt.store.take_dream_state(lingtai_dream::WAKE_KEY)` 的结果；`dream_tick` 加 `wake: Option<&str>` 入参。`spawn_dream_scheduler` / `spawn_dream_scheduler_with_chat_slot` 签名不变（生产走 `WakePoll` 的常量值）；另开 `pub fn spawn_dream_scheduler_with_wake(…, wake: WakePoll)` 供集成测试传短时长。压缩后到开轮的最坏时延 = poll + settle = 13 秒。
+`dream_sched.rs`：常量 `WAKE: WakePoll`（`poll` 5 秒 / `settle` 8 秒 / `min_gap` 60 秒，理由见 R-K-3 / R-K-6 / R-K-7；值由用例钉死）并在模块里再导出 `WakePoll`；`take_wake` = `lt.store.take_dream_state(lingtai_dream::WAKE_KEY)` 的结果；`dream_tick` 加 `wake: Option<String>` 入参（循环层把标记值转成 owned 串交给 tick）。`spawn_dream_scheduler` / `spawn_dream_scheduler_with_chat_slot` 签名不变（生产走 `WakePoll` 的常量值）；另开 `pub fn spawn_dream_scheduler_with_wake(…, wake: WakePoll)` 供集成测试传短时长。压缩后到开轮的最坏时延 = poll + settle = 13 秒。
 
 ### 3.7 可观测性
 
@@ -149,8 +149,8 @@ hooks 经 `include_str!` 嵌入、逐字节写进 `~/.lingtai/hooks/`：**升级
 | CLI 旗标 | `crates/lingtai-cli/src/cli/args.rs`、`main.rs` | §3.3 | `args.rs` 旗标互斥测试：`--compact` 无 `--enqueue` 报错；有则通过 |
 | 队列 | `…/session/flush.rs`（新测试模块 `flush_compact_tests.rs`） | §3.3 / §3.4 | 记录序列化往返；旧记录（无 `compact` 键）读回 false；同路径或合并；压缩记录每段请求体带 `compact`、非压缩不带；图片描述不完整不投递（`Delivered(0)`，零请求）；描述齐全照常投递；旧版 outbox 转送不带键 |
 | dream 常量 | `crates/lingtai-dream/src/lib.rs` | `WAKE_KEY` | — |
-| 循环骨架 | `crates/lingtai-server/src/sched.rs` | §3.6 | 单元测试（假 tick / 假 take，短时长）：唤醒即开轮且 `woken=true`；没标记不开轮；`min_gap` 内不探测且标记不丢；定时轮吸收标记；探测出错循环存活；首轮恒定时 |
-| dream 接线 | `crates/lingtai-server/src/dream_sched.rs` | §3.6 / §3.7 | `tests/dream_sched.rs`：定时轮远未到时置标记 → 水位推进；`WakePoll` 生产常量值钉死；唤醒轮日志含 `trigger` 锚 |
+| 循环骨架 | `crates/lingtai-server/src/sched.rs` | §3.6 | 单元测试（假 tick / 假 take，短时长）：取到标记即多开一轮并带上标记值；没标记不多开轮；定时轮顺手取走残留标记；`min_gap` 内不探测且标记不丢；静置期内新到的标记被吸收（只开一轮）；探测出错循环存活（各用例首轮恒为定时轮） |
+| dream 接线 | `crates/lingtai-server/src/dream_sched.rs` | §3.6 / §3.7 | `tests/dream_sched.rs`：定时轮远未到时置标记 → 唤醒轮秒级开跑、水位推进、标记取走即消费、开轮 info 行带标记值；`WAKE` 生产常量值钉死 |
 | capture | `crates/lingtai-server/src/api/memories.rs` | §3.5 | `tests/transcripts.rs`：带键落标记、不带键不落、非布尔不落、采集失败不落；旧调用方请求体零漂移 |
 | 文档 | 见下 | — | 两语逐条 |
 

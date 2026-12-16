@@ -833,7 +833,8 @@ use super::*;
 const POLL: Duration = Duration::from_millis(20);
 
 /// 假调度器状态：记每轮的（首轮标志, 取到的标记值）与开轮时刻；`pending`
-/// 是「库里」的标记；`outages` = 接下来几次取标记要报错的次数。
+/// 是「库里」的标记；`outages` = 接下来几次取标记要报错的次数；
+/// `reseed_with` = 取到标记后立刻再放一枚（模拟静置期内新到的）。
 #[derive(Default)]
 struct Fake {
     rounds: Vec<(bool, Option<String>)>,
@@ -841,6 +842,7 @@ struct Fake {
     pending: Option<String>,
     outages: u32,
     probes: Vec<Instant>,
+    reseed_with: Option<&'static str>,
 }
 
 /// 起循环、按 `script` 摆布状态、等 `wait` 后收回记录。定时轮取 3600 秒——
@@ -884,7 +886,11 @@ async fn run(
                     f.outages -= 1;
                     Err(anyhow::anyhow!("库连不上"))
                 } else {
-                    Ok(f.pending.take())
+                    let taken = f.pending.take();
+                    if taken.is_some() {
+                        f.pending = f.reseed_with.take().map(str::to_string);
+                    }
+                    Ok(taken)
                 }
             };
             boxed_wake(async move { taken })
@@ -917,16 +923,14 @@ async fn a_marker_runs_an_extra_round_carrying_its_value() {
         Duration::from_millis(400),
     )
     .await;
-    assert_eq!(
-        rounds,
-        vec![(true, None), (false, Some("w1".into()))]
-    );
+    assert_eq!(rounds, vec![(true, None), (false, Some("w1".into()))]);
 }
 
 /// 没有标记就不多开轮（轮询在跑：探测次数持续增长）。
 #[tokio::test]
 async fn no_marker_means_no_extra_round() {
-    let (rounds, _, probes) = run(Duration::ZERO, None, 0, |_| {}, Duration::from_millis(200)).await;
+    let (rounds, _, probes) =
+        run(Duration::ZERO, None, 0, |_| {}, Duration::from_millis(200)).await;
     assert_eq!(rounds, vec![(true, None)]);
     assert!(probes.len() >= 5, "轮询照常在探测：{}", probes.len());
 }
@@ -949,7 +953,8 @@ async fn the_timer_round_takes_a_stale_marker() {
     );
 }
 
-/// 距上一轮开轮不满最小间隔时不探测；标记留在原地，间隔一到就开轮。
+/// 距上一轮开轮不满最小间隔时不探测；标记留在原地，间隔一到就开轮
+/// （标记是单槽值：间隔内后到的覆盖先到的，一轮把它们都处理掉）。
 #[tokio::test]
 async fn a_marker_inside_the_minimum_gap_waits_without_being_dropped() {
     let gap = Duration::from_millis(300);
@@ -957,33 +962,48 @@ async fn a_marker_inside_the_minimum_gap_waits_without_being_dropped() {
         gap,
         None,
         0,
-        |f| {
-            mark_after(f, Duration::from_millis(80), "w1");
-            mark_after(f, Duration::from_millis(140), "w2");
-        },
+        |f| mark_after(f, Duration::from_millis(80), "w1"),
         Duration::from_millis(900),
     )
     .await;
     assert_eq!(
         rounds,
-        vec![
-            (true, None),
-            (false, Some("w1".into())),
-            (false, Some("w2".into()))
-        ],
-        "两枚标记各开一轮，一枚都不丢"
+        vec![(true, None), (false, Some("w1".into()))],
+        "间隔内的标记不丢：间隔一到就开唤醒轮"
     );
-    let second_gap = started[2] - started[1];
+    let second_gap = started[1] - started[0];
     assert!(
         second_gap >= gap - Duration::from_millis(5),
-        "第二轮唤醒距上一轮开轮不小于最小间隔：{second_gap:?}"
+        "唤醒轮距上一轮开轮不小于最小间隔：{second_gap:?}"
     );
-    let first_wake = started[1];
     assert!(
-        !probes
-            .iter()
-            .any(|p| *p > first_wake && *p < first_wake + gap - Duration::from_millis(5)),
+        !probes.iter().any(|p| {
+            *p > started[0] + Duration::from_millis(5)
+                && *p < started[0] + gap - Duration::from_millis(5)
+        }),
         "间隔之内不探测"
+    );
+}
+
+/// 静置期内新到的标记被静置后的那次取走吸收（值丢弃）：只开一轮唤醒轮。
+/// 第二枚在取到第一枚的同一时刻放回「库」——等价于静置期内的任意时刻。
+#[tokio::test]
+async fn a_marker_arriving_during_settle_is_absorbed() {
+    let (rounds, _, _) = run(
+        Duration::ZERO,
+        None,
+        0,
+        |f| {
+            f.lock().unwrap().reseed_with = Some("late");
+            mark_after(f, Duration::from_millis(80), "w1");
+        },
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(
+        rounds,
+        vec![(true, None), (false, Some("w1".into()))],
+        "静置期内的 late 被吸收：不开第二轮，标记值仍是第一次取到的"
     );
 }
 
@@ -998,10 +1018,7 @@ async fn probe_errors_do_not_kill_the_loop() {
         Duration::from_millis(500),
     )
     .await;
-    assert_eq!(
-        rounds,
-        vec![(true, None), (false, Some("w1".into()))]
-    );
+    assert_eq!(rounds, vec![(true, None), (false, Some("w1".into()))]);
 }
 ```
 
@@ -1021,11 +1038,12 @@ Expected: 编译失败（`cannot find function 'spawn_tick_loop_with_wake'` / `W
 
 - [ ] **Step 3: 实现**
 
-`sched.rs` 的 `spawn_tick_loop` 之后（测试模块声明之前）追加：
+`sched.rs` 的 `spawn_tick_loop` 之后（测试模块声明之前）追加。四个新项各带一行 `#[allow(dead_code)]`：它们在 Task 6 接线之前没有调用点，带上才能让这一笔提交过 clippy 门；Task 6 的提交把四行删掉：
 
 ```rust
 /// 唤醒轮询参数（[`spawn_tick_loop_with_wake`]）：轮询间隔、取到标记后的
 /// 静置期、相邻两轮的最小开轮间隔。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakePoll {
     pub poll: Duration,
@@ -1034,23 +1052,22 @@ pub struct WakePoll {
 }
 
 /// 取走唤醒标记的单轮 future：`Ok(Some(标记值))` = 取到，`Ok(None)` = 没有。
+#[allow(dead_code)]
 pub(crate) type WakeFuture<'a> =
     Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>>;
 
 /// 取标记 future 的装箱点（闭包返回位的类型收口）。
-pub(crate) fn boxed_wake<
-    'a,
-    F: Future<Output = anyhow::Result<Option<String>>> + Send + 'a,
->(
+#[allow(dead_code)]
+pub(crate) fn boxed_wake<'a, F: Future<Output = anyhow::Result<Option<String>>> + Send + 'a>(
     fut: F,
 ) -> WakeFuture<'a> {
     Box::pin(fut)
 }
 
-/// [`spawn_tick_loop`] 的可唤醒变体：除定时 tick 外按 `wake.poll` 轮询唤醒
-/// 标记（`take_wake` 取走即消费），取到就多开一轮、把标记值交给 tick。
-/// 规则（定时轮也取走标记、最小间隔内不探测、探测出错只告警）见
-/// docs/architecture.md 的 dream 调度一节。
+/// [`spawn_tick_loop`] 的可唤醒变体：按 `wake.poll` 轮询唤醒标记（`take_wake`
+/// 取走即消费），取到就多开一轮、把标记值交给 tick。定时轮也顺手取走标记、
+/// 最小间隔内不探测——规则全文见 docs/architecture.md 的 dream 调度一节。
+#[allow(dead_code)]
 pub(crate) fn spawn_tick_loop_with_wake<T, P>(
     sched_name: &'static str,
     interval_secs: u64,
@@ -1153,6 +1170,39 @@ use lingtai_server::dream_sched::{
 };
 ```
 
+同文件的 `fn buf_string` 函数之后加。全局 subscriber 只能装一次：既有的 `dream_scheduler_encode_log_carries_parse_retried` 自己装了一个并断言日志，新用例再装会让后跑的那个 `expect` 失败——所以改成断言日志的两个用例共用一份缓冲：
+
+```rust
+/// 本二进制的日志捕获缓冲：全局 subscriber 只能装一次——断言日志的测试
+/// 都从这取，先到的测试装、后到的直接用。
+fn global_log_buf() -> SharedBuf {
+    static BUF: std::sync::OnceLock<SharedBuf> = std::sync::OnceLock::new();
+    BUF.get_or_init(|| {
+        let buf = SharedBuf(Default::default());
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(sub).expect("本二进制只在这里装全局 subscriber");
+        buf
+    })
+    .clone()
+}
+```
+
+既有用例 `dream_scheduler_encode_log_carries_parse_retried` 里装 subscriber 的六行
+
+```rust
+    let buf = SharedBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(sub).expect("本二进制仅此测试装全局 subscriber");
+```
+
+替换为 `    let buf = global_log_buf();`；它文档注释里的「本二进制内仅此测试装 subscriber，」改为「subscriber 经 [`global_log_buf`] 只装一次，」。
+
 文件末尾追加：
 
 ```rust
@@ -1187,7 +1237,8 @@ async fn fake_chat(cfg: &mut ServeConfig) -> wiremock::MockServer {
     server
 }
 
-/// 定时轮远未到时置标记：唤醒轮在秒级开跑并推进水位；标记被取走。
+/// 定时轮远未到时置标记：唤醒轮在秒级开跑并推进水位；标记被取走；
+/// 开轮一行 info 带标记值。
 #[tokio::test]
 async fn wake_marker_runs_a_round_long_before_the_timer() {
     let dir = tempfile::tempdir().unwrap();
@@ -1195,9 +1246,9 @@ async fn wake_marker_runs_a_round_long_before_the_timer() {
     let mut cfg = ServeConfig::default();
     cfg.dream.schedule_secs = 3600;
     let _server = fake_chat(&mut cfg).await;
-    let slot: DreamChatsSlot = std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(
-        &cfg.llm,
-    )));
+    let buf = global_log_buf();
+    let slot: DreamChatsSlot =
+        std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(&cfg.llm)));
     let task = spawn_dream_scheduler_with_wake(state.clone(), &cfg, slot, quick_wake());
     // 等开机的首轮定时轮跑完（库里没有会话，它什么都不做）
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1255,6 +1306,12 @@ async fn wake_marker_runs_a_round_long_before_the_timer() {
             .unwrap()
             .is_none(),
         "标记取走即消费"
+    );
+    let logs = buf_string(&buf);
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("dream 唤醒轮：压缩边界采集触发") && l.contains("wake=wake-1")),
+        "唤醒轮开轮一行 info（带标记值）：{logs}"
     );
     task.abort();
 }
@@ -1368,12 +1425,14 @@ pub fn spawn_dream_scheduler_with_wake(
     }
 ```
 
-（`dream_tick` 若在本文件另有调用点，同步补 `None` 实参。）
+同文件单测里的另一个调用点 `        dream_tick(st).await.unwrap();` 改为 `        dream_tick(st, None).await.unwrap();`。
+
+`crates/lingtai-server/src/sched.rs`：删掉 Task 5 留下的四行 `#[allow(dead_code)]`（四个新项此时都有调用点了）。
 
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-server --test dream_sched`
-Expected: 全绿（既有 13 个 + 新增 2 个）。连跑三遍 `wake_marker_runs_a_round_long_before_the_timer` 确认不闪红。
+Expected: 全绿（既有 11 个 + 新增 2 个 = 13）。连跑三遍 `wake_marker_runs_a_round_long_before_the_timer` 确认不闪红。
 
 - [ ] **Step 5: lint 与提交**
 
@@ -1381,7 +1440,7 @@ Run: `cargo clippy -p lingtai-server -p lingtai-dream --all-targets -- -D warnin
 Expected: 无输出
 
 ```bash
-git -C /private/tmp/lt-bench-k-wt add crates/lingtai-dream/src/lib.rs crates/lingtai-server/src/dream_sched.rs crates/lingtai-server/tests/dream_sched.rs
+git -C /private/tmp/lt-bench-k-wt add crates/lingtai-dream/src/lib.rs crates/lingtai-server/src/dream_sched.rs crates/lingtai-server/src/sched.rs crates/lingtai-server/tests/dream_sched.rs
 git -C /private/tmp/lt-bench-k-wt commit -m "feat(server): dream 调度器改走可唤醒循环——压缩边界采集落库后秒级开轮，定时轮顺手取走标记，唤醒轮至多每分钟一轮"
 ```
 
