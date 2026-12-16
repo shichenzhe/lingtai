@@ -81,13 +81,13 @@ L21 的行尾注释改为「读走 stdin hook JSON（压缩登记时原样转交
 
 - `SessionCommand::Flush` 加 `compact: bool`，`#[arg(long, requires = "enqueue", conflicts_with_all = ["spawn", "drain", "status"])]`（`requires` 单挂会被 clap 的「被要求的旗标与在场旗标互斥」豁免放过，故与 `--enqueue` 同样双挂互斥），帮助文案：「与 --enqueue 连用：登记来自压缩边界（PreCompact hook），投递的每一段带压缩标记，服务端落库后唤醒 dream 提炼」。
 - `PendingRecord` 加 `#[serde(default, skip_serializing_if = "std::ops::Not::not")] pub compact: bool`（旧二进制写的记录读得回）。
-- `execute` 的 `--enqueue` 路径：`rec.compact = a.compact || 既有待发记录的 compact`。同路径已有待发记录（读 `pending/<record_name>.json`，读不出或不存在按 false）且它是压缩登记时，新登记保留该位——压缩登记还没投递就会话结束再来登记，不丢唤醒意图（R-K-11）。其余字段的覆盖语义不变（新登记不欠旧记录的账）。
+- `execute` 的 `--enqueue` 路径：`rec.compact = a.compact`。同路径已有待发记录时整条被新登记覆盖，压缩位也取本次登记的——压缩登记还没投递、会话就结束时，会话结束这次是照常采集的那一回，不带压缩位（原「取或」裁定经整分支终审撤回，见 R-K-11）。其余字段的覆盖语义不变（新登记不欠旧记录的账）。
 - `main.rs` 接线随动。
 
 ### 3.4 投递
 
 - `post_segments` 加 `compact: bool` 入参：为 true 时每段请求体 `payload.compact = true`（`segment_body` 的返回值上置键——`ingest.rs` 不动）；`handle` 传 `rec.compact`，旧版 outbox 转送（L781）传 false。非压缩记录的请求体逐字节不变。
-- **图片描述不完整的压缩记录不投递**（R-K-9）：`prepare` 另带回「是否有图片没描述成」= 配了 vision 且（失败数 > 0 或 成功数 + 失败数 < 图片数）。`handle` 里 `rec.compact` 且该标志为真 → 删认领件、清 failed/ 旧副本、返回 `Disposition::Delivered(0)`，并打一行 warn。理由：没描述成的图留着占位行，会话结束那次若描述成功，同一段内容就变了——会被判成改写、连带软失效。非压缩记录行为不变。
+- **图片描述不完整的压缩记录不投递**（R-K-9）：`prepare` 另带回「是否有图片没描述成」= 配了 vision 且（失败数 > 0 或 成功数 + 失败数 < 图片数）。`handle` 里 `rec.compact` 且该标志为真 → 删认领件、返回 `Disposition::Delivered(0)`，并打一行 warn；不清 failed/ 里的旧副本——这次什么都没送出，上次登记留下的失败提示还得由 doctor 报（终审 M-1）。理由：没描述成的图留着占位行，会话结束那次若描述成功，同一段内容就变了——会被判成改写、连带软失效。非压缩记录行为不变。
 
 ### 3.5 serve：capture 落唤醒标记
 
@@ -124,7 +124,7 @@ pub(crate) fn spawn_tick_loop_with_wake<T, P>(
 3. 轮询点：距上一轮开轮不足 `min_gap` → 不探测（标记留在库里，下个轮询点再看）；否则调 `take_wake`。取到 → 静置 `settle`，静置结束再取一次（吸收静置期内新到的，丢弃其值），把**第一次**取到的值交给 tick，开**唤醒轮**；没取到 → 继续；出错 → warn，继续。
 4. 每轮（定时与唤醒）都给 `lingtai_scheduler_ticks_total{scheduler}` 计数（保持「ticks = 轮数」）。
 
-`dream_sched.rs`：常量 `WAKE: WakePoll`（`poll` 5 秒 / `settle` 8 秒 / `min_gap` 60 秒，理由见 R-K-3 / R-K-6 / R-K-7；值由用例钉死）并在模块里再导出 `WakePoll`；`take_wake` = `lt.store.take_dream_state(lingtai_dream::WAKE_KEY)` 的结果；`dream_tick` 加 `wake: Option<String>` 入参（循环层把标记值转成 owned 串交给 tick）。`spawn_dream_scheduler` / `spawn_dream_scheduler_with_chat_slot` 签名不变（生产走 `WakePoll` 的常量值）；另开 `pub fn spawn_dream_scheduler_with_wake(…, wake: WakePoll)` 供集成测试传短时长。压缩后到开轮的最坏时延 = poll + settle = 13 秒。
+`dream_sched.rs`：常量 `WAKE: WakePoll`（`poll` 5 秒 / `settle` 8 秒 / `min_gap` 60 秒，理由见 R-K-3 / R-K-6 / R-K-7；值由用例钉死）并在模块里再导出 `WakePoll`；`take_wake` = `lt.store.take_dream_state(lingtai_dream::WAKE_KEY)` 的结果；`dream_tick` 加 `wake: Option<String>` 入参（循环层把标记值转成 owned 串交给 tick）。`spawn_dream_scheduler` / `spawn_dream_scheduler_with_chat_slot` 签名不变（生产走 `WakePoll` 的常量值）；另开 `pub fn spawn_dream_scheduler_with_wake(…, wake: WakePoll)` 供集成测试传短时长。从采集落库（写标记）到开轮的最坏时延 = poll + settle = 13 秒——前提是上一轮已跑完且开轮已满一分钟；上一轮仍在跑时循环不探测，这一轮结束后 5 秒内首探；落在最小间隔内的标记等间隔一到再开（最坏 73 秒，其间若逢定时轮由定时轮取走）。
 
 ### 3.7 可观测性
 
@@ -147,7 +147,7 @@ hooks 经 `include_str!` 嵌入、逐字节写进 `~/.lingtai/hooks/`：**升级
 |---|---|---|---|
 | hook 模板 | `integrations/claude-code/hooks/precompact.sh` | §3.2 逐字 | `install_tests.rs`：登记行在取索引之前；桩 `lingtai` 收到原样 stdin 与 `--enqueue --compact`；登记子命令失败时仍输出索引、退出 0、stderr/stdout 不混入 |
 | CLI 旗标 | `crates/lingtai-cli/src/cli/args.rs`、`main.rs` | §3.3 | `args.rs` 旗标互斥测试：`--compact` 无 `--enqueue` 报错；有则通过 |
-| 队列 | `…/session/flush.rs`（新测试模块 `flush_compact_tests.rs`） | §3.3 / §3.4 | 记录序列化往返；旧记录（无 `compact` 键）读回 false；同路径或合并；压缩记录每段请求体带 `compact`、非压缩不带；图片描述不完整不投递（`Delivered(0)`，零请求）；描述齐全照常投递；旧版 outbox 转送不带键 |
+| 队列 | `…/session/flush.rs`（新测试模块 `flush_compact_tests.rs`） | §3.3 / §3.4 | 记录序列化往返；旧记录（无 `compact` 键）读回 false；同路径覆盖、压缩位取本次登记；压缩登记未出队时会话结束再登记 → 图片没描述成也照常带占位行投递；压缩记录每段请求体带 `compact`、非压缩不带；图片描述不完整不投递（`Delivered(0)`，零请求）；描述齐全照常投递；旧版 outbox 转送不带键 |
 | dream 常量 | `crates/lingtai-dream/src/lib.rs` | `WAKE_KEY` | — |
 | 循环骨架 | `crates/lingtai-server/src/sched.rs` | §3.6 | 单元测试（假 tick / 假 take，短时长）：取到标记即多开一轮并带上标记值；没标记不多开轮；定时轮顺手取走残留标记；`min_gap` 内不探测且标记不丢；静置期内新到的标记被吸收（只开一轮）；探测出错循环存活（各用例首轮恒为定时轮） |
 | dream 接线 | `crates/lingtai-server/src/dream_sched.rs` | §3.6 / §3.7 | `tests/dream_sched.rs`：定时轮远未到时置标记 → 唤醒轮秒级开跑、水位推进、标记取走即消费、开轮 info 行带标记值；`WAKE` 生产常量值钉死 |
@@ -169,7 +169,7 @@ hooks 经 `include_str!` 嵌入、逐字节写进 `~/.lingtai/hooks/`：**升级
 | 变异 | 预期变红 |
 |---|---|
 | m1 handler 不置标记 | capture 集成测试、唤醒集成测试 |
-| m2 `take_wake` 改成只读不取 | 定时轮吸收、`min_gap` 不丢标记两个用例 |
+| m2 `take_wake` 改成只读不取 | `tests/dream_sched.rs` 的「标记取走即消费」断言（`sched_tests.rs` 用的是假取标记、不红——终审更正） |
 | m3 去掉图片描述不完整守卫 | 「不完整不投递」用例 |
 | m4 hook 登记行挪到取索引之后 | 「登记先于取索引」用例 |
 
@@ -181,8 +181,8 @@ hooks 经 `include_str!` 嵌入、逐字节写进 `~/.lingtai/hooks/`：**升级
 |---|---|---|---|---|
 | **K-B1** 压缩标记唤醒提炼（两臂配对） | 压缩标记的采集能否让 dream 在秒级开轮；无标记是否不动 | SQLite 临时库，`schedule_secs = 3600`，`audit_on_write = false`。前台 `session flush --drain` 投同一份真实会话文件的两个登记：压缩臂 `--compact`、对照臂不带。读数 Δ = 桩端点首个 chat 请求时刻 − 首个 capture 请求时刻；对照臂读 60 秒观察窗内的 chat 请求数 | 压缩臂两遍 Δ ≤ 20 秒；对照臂两遍请求数 = 0 | 约 5 分钟 |
 | **K-B2** 跨进程唤醒 | api 角色收采集、worker 角色跑 dream 时是否成立 | 私有 PG 库同库两个 serve：`role = "api"`（收 capture）与 `role = "worker"`（`schedule_secs = 3600`，桩 chat）。读数同 K-B1；另看 api 进程无 `dream scheduler started` 日志 | worker 侧 Δ ≤ 20 秒，两遍；api 侧无调度日志 | 约 5 分钟 |
-| **K-B3** 真实客户端真链路 + 前提复核（真模型） | 真 Claude Code 压缩能否驱动整条链；压缩时采 + 结束时再采是否不触发改写软失效 | `lingtai install claude-code` 装进隔离 HOME，指向临时 serve（真 chat 模型）。stream-json 无头会话、`CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000`：消息 1 = 含若干可记事实的独白；消息 2 = 约 7 万 token 填充；消息 3 =「继续」→ 自动压缩 → PreCompact → 投递 → 唤醒 → encode。(a) 会话仍存活（stdin 未关）时 `memory_search` 能找回消息 1 的至少一条事实；(b) 关闭 stdin → SessionEnd 采集后，`memories.invalidated` 事件里没有该会话的条目；(c) `lingtai session flush --enqueue --compact` 单独量 20 次的耗时 p50 / max | (a) 两遍各至少一条；(b) 两遍零条——**不满足即 FAIL，按 R-K-2 回退**；(c) p50 < 100 毫秒，只作读数 | 约 10 分钟；每遍约 30 万输入 token（代理缺省模型）+ 一轮 encode 的真模型调用 |
-| **K-B4** 静置期覆盖（只记读数） | 8 秒静置期能否覆盖长会话的逐段上送 | ≥ 40 段的真实会话文件走压缩臂，读「首段 capture 请求 → 末段 capture 请求」的跨度与唤醒轮开轮时刻 | 不设通过线 | 约 3 分钟 |
+| **K-B3** 真实客户端真链路 + 前提复核（真模型） | 真 Claude Code 压缩能否驱动整条链；压缩时采 + 结束时再采是否不触发改写软失效 | `lingtai install claude-code` 装进隔离 HOME，指向临时 serve（真 chat 模型）。stream-json 无头会话、`CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000`：消息 1 = 含若干可记事实的独白；消息 1 之后先来一轮短问答凑够两个助手响应块（不足两块时自动压缩报 `too_few_groups` 不执行，而 PreCompact 照样触发；须断言 `compact_result == success`，否则这一遍算仪器未命中）；消息 3 = 约 7 万 token 填充；消息 4 =「继续」→ 自动压缩 → PreCompact → 投递 → 唤醒 → encode。(a) 会话仍存活时 `memory_search` 能找回消息 1 的至少一条事实；(b) 结束会话 → SessionEnd 采集后（用 SIGINT；2.1.337 的流式无头会话关 stdin 不退出），`memories.invalidated` 事件里没有该会话的条目；(c) `lingtai session flush --enqueue --compact` 单独量 20 次的耗时 p50 / max | (a) 两遍各至少一条；(b) 两遍零条——**不满足即 FAIL，按 R-K-2 回退**；(c) p50 < 100 毫秒，只作读数 | 约 10 分钟；每遍约 30 万输入 token（代理缺省模型）+ 一轮 encode 的真模型调用 |
+| **K-B4** 静置期覆盖（只记读数） | 8 秒静置期能否覆盖长会话的逐段上送 | ≥ 40 段的会话文件走压缩臂，读「首段 capture 请求 → 末段 capture 请求」的跨度与唤醒轮开轮时刻；正式读数配 `[llm.embedding]`（未配嵌入时每段上送只有几毫秒，测不到 R-K-7 要覆盖的「逐段上送跨数秒到数十秒」——终审建议） | 不设通过线 | 约 3 分钟 |
 
 K-B1、K-B2 是确定性接线，任一遍不过即 FAIL。K-B3(a) 依赖真模型产出，两遍里找回条数都记；K-B3(b) 是硬线。
 
@@ -196,9 +196,9 @@ K-B1、K-B2 是确定性接线，任一遍不过即 FAIL。K-B3(a) 依赖真模�
 - **R-K-6 `min_gap` 60 秒，标记不丢只延迟** — 界定唤醒轮频率（至多每分钟一轮）；能调 capture 的调用方就能触发 — 连续压缩时第二次唤醒最多晚 60 秒 — 没有它，高频采集可把 dream 变成连续循环。
 - **R-K-7 `settle` 8 秒、每段都置标记** — 长会话逐段上送（每段一次 upsert + 重嵌入）会跨数秒到数十秒；晚于静置期的段靠「每段都置标记」在 60 秒后补一轮 — 首轮可能只提炼了前几段，其余等补轮 — 不静置则首轮常撞在半截上。
 - **R-K-8 零新配置键** — 成本中性：同样的提炼只是提前；关闭途径是不装新 hook 或 `schedule_secs = 0` — 没有单独的成本闸 — 要时再加布尔键（加法，缺省开）。
-- **R-K-9 图片描述不完整的压缩记录不投递** — 占位行换成描述会改变同一段的内容，结束那次会被判改写并软失效；宁可少一次唤醒 — 配了 vision 且图片描述偶发失败时，这次压缩不采集（会话结束照常）。
+- **R-K-9 图片描述不完整的压缩记录不投递** — 占位行换成描述会改变同一段的内容，结束那次会被判改写并软失效；宁可少一次唤醒 — 配了 vision 且图片描述偶发失败时，这次压缩不采集（会话结束照常）；被跳过的这一次不留痕——不进 failed/、doctor 不报、脱离进程的 warn 不落日志（计数面记为后续）。
 - **R-K-10 `compact` 是请求级加法键，不进表** — 只在「落库 → 唤醒」一跳有用，行级没有消费面 — 日后要统计「多少段来自压缩边界」得加列（迁移）。
-- **R-K-11 同路径重复登记时 `compact` 取或** — 压缩登记尚未投递、会话就结束再来登记，不丢唤醒意图 — 极端情况下多一轮静默唤醒（零 LLM）。
+- **R-K-11 同路径重复登记时 `compact` 取本次登记的**（2026-12-17 整分支终审撤回原裁定「取或」）— 原裁定与 R-K-9 合看有缺口：压缩登记还在待发队列时会话结束，会话结束的登记继承压缩位，轮到它投递时图片若仍没描述成，就被 R-K-9 的守卫丢掉——那是这个会话唯一一次采集，且不留任何痕迹；取或的收益只是罕见情形下少等一个定时轮 — 代价：压缩登记没投递就结束的会话，这次压缩的内容随会话结束的登记照常入库，但提炼要等下一个定时轮（`schedule_secs`）。
 - **R-K-12 只加一行 info 与一个计数器，不加事件、不加 run 字段** — 唤醒轮至多每分钟一轮，一行日志是「为什么这一轮跑了」的锚；事件种类与 run 聚合面不动 — WebUI 的 run 行看不到触发源，要时加法扩。
 
 ## 七、已知边界
@@ -209,6 +209,11 @@ K-B1、K-B2 是确定性接线，任一遍不过即 FAIL。K-B3(a) 依赖真模�
 4. 晚于静置期落库的段，最晚在 60 秒后的补轮提炼（R-K-7）；K-B4 给覆盖面的读数。
 5. Unchanged 的压缩采集也会开一轮唤醒轮（零 LLM 调用，有一行 info）。
 6. run 行不显示触发源；`wk:dream` 出现在 dream_state 键清单里属正常。
+7. R-K-9 的投递守卫没有可见痕迹：被跳过的压缩采集不进 `failed/`、`doctor` 不报，脱离进程的 warn 不落日志（计数面要动 `DrainReport` 与 locales 键集，记为后续——终审 M-9）。守卫只管「占位 → 描述」一个方向：压缩时已描述、会话结束时图片缓存已丢且描述不同或失败，仍判改写——前提是缓存丢失，属既有边界（integrations §3.1，终审 M-11）。
+8. 压缩登记还在待发队列时会话结束：新登记整条覆盖、不带压缩位（R-K-11 撤回后）——这次压缩的内容随会话结束的登记照常采集，但不触发唤醒，提炼等下一个定时轮（`schedule_secs`）。
+9. encode 每轮每个 owner 至多提炼 20 段（`ENCODE_BATCH`，全局扫描窗口；定时轮同样）——超出的段不丢（水位只推到已处理的行），但打满批量后没有标记再置，等的是下一轮定时轮或下一次唤醒，而不是「60 秒后的补轮」；R-K-5 / R-K-7 的「轮内处理全部新内容」只在 20 段/owner 以内成立。打满批量时重置标记可以让余段跟上，代价是积压时 dream 从「每轮 20 段」变成「每分钟 20 段」——不在本批，报用户裁。
+10. `schedule_secs ≤ 60` 时唤醒轮恒不出现（每个轮询点距上一轮开轮都不满一分钟），标记总由定时轮在 `schedule_secs` 内取走；分角色部署下 worker 不在时标记留库，回来后首轮定时轮取走。
+11. 时延上界的隐含前提：锚点是采集落库（写标记），不是压缩——前面还有投递一腿（读文件稳定一拍 0.5 秒、图片描述至多 120 秒预算或按 R-K-9 不投递、capture 瞬时失败时 2→60 秒八轮退避、队列里排在别的记录后面）；「13 / 73 秒」都隐含上一轮已跑完——落在仍在跑的一轮里的压缩，这一轮结束后才探测（时延 = 轮剩余 + ≤ 13 秒）。标记唯一会丢的情形是删除已提交而响应没回来，兜底是定时轮。
 
 ## 八、收口记档
 
