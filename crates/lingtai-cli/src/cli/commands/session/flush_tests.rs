@@ -3114,12 +3114,13 @@ fn compact_flag_roundtrips_and_old_records_read_false() {
     assert!(!back.compact, "没有 compact 键的旧记录读回 false");
 }
 
-/// 同一路径重复登记：新登记照常覆盖，但压缩位取或——压缩登记还没投递、
-/// 会话就结束再来登记，不丢唤醒意图。
+/// 同一路径重复登记：新登记整条覆盖旧记录，压缩位取本次登记的——压缩登记
+/// 还没投递、会话就结束时，会话结束这次是照常采集的那一回，不带压缩位。
 #[test]
-fn compact_flag_survives_a_later_plain_registration() {
+fn plain_registration_overwrites_a_pending_compact_one() {
     let tmp = tempfile::tempdir().unwrap();
     let spool = Spool::new(tmp.path().join("spool"));
+    // 先压缩、后普通：取后一次（普通）
     let t = tmp.path().join("a.jsonl");
     std::fs::write(&t, "x").unwrap();
     spool
@@ -3134,7 +3135,10 @@ fn compact_flag_survives_a_later_plain_registration() {
         all[0].1.enqueued_at, "2026-12-16T02:00:00Z",
         "新登记照常覆盖"
     );
-    assert!(all[0].1.compact, "压缩位保留");
+    assert!(
+        !all[0].1.compact,
+        "压缩位取本次登记的，不继承：会话结束这次不带压缩位"
+    );
 
     // 两次都是普通登记：不会无中生有
     let t2 = tmp.path().join("b.jsonl");
@@ -3148,6 +3152,19 @@ fn compact_flag_survives_a_later_plain_registration() {
     let all = spool.pending().unwrap();
     let (_, b) = all.iter().find(|(_, r)| r.transcript_path == t2).unwrap();
     assert!(!b.compact, "普通登记重复仍是普通登记");
+
+    // 先普通、后压缩：取后一次（压缩）
+    let t3 = tmp.path().join("c.jsonl");
+    std::fs::write(&t3, "x").unwrap();
+    spool
+        .enqueue_hook(&rec(&t3, "2026-12-16T01:00:00Z"), false)
+        .unwrap();
+    spool
+        .enqueue_hook(&rec(&t3, "2026-12-16T02:00:00Z"), true)
+        .unwrap();
+    let all = spool.pending().unwrap();
+    let (_, c) = all.iter().find(|(_, r)| r.transcript_path == t3).unwrap();
+    assert!(c.compact, "后一次是压缩登记，就是压缩登记");
 }
 
 // ---- 压缩边界登记的投递 ----
@@ -3221,7 +3238,8 @@ fn one_image_session(
 }
 
 /// 压缩登记有图片没描述成（图片模型报错）就不投递：一个请求都不发、记录移出
-/// 待发、不计送达。占位行换成描述会改变同一段内容，结束那次会被判成改写。
+/// 待发、不计送达，failed/ 里的旧失败提示也留着（这次什么都没送出）。占位行
+/// 换成描述会改变同一段内容，结束那次会被判成改写。
 #[tokio::test]
 async fn compact_record_with_a_failed_image_description_is_not_delivered() {
     use crate::cli::commands::session::ingest::VisionCtx;
@@ -3242,6 +3260,16 @@ async fn compact_record_with_a_failed_image_description_is_not_delivered() {
     let tmp = tempfile::tempdir().unwrap();
     let spool = Spool::new(tmp.path().join("spool"));
     let (t, vcfg, cache, raw) = one_image_session(tmp.path(), vision);
+    // 上一次登记留下的失败提示：这次什么都没送出，它该原样留着（还得由 doctor 报）
+    let mut old = rec(&t, "2026-12-16T01:04:00Z");
+    old.failed_reason = Some("http 404".into());
+    old.failed_at = Some("2026-12-16T01:04:30Z".into());
+    std::fs::create_dir_all(spool.failed_dir()).unwrap();
+    std::fs::write(
+        spool.failed_dir().join(record_name(&t)),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
     spool
         .enqueue_hook(&rec(&t, "2026-12-16T01:05:00Z"), true)
         .unwrap();
@@ -3274,6 +3302,75 @@ async fn compact_record_with_a_failed_image_description_is_not_delivered() {
     assert!(
         !spool.claim_dir().join(record_name(&t)).exists(),
         "认领件已删"
+    );
+    assert!(
+        spool.failed_dir().join(record_name(&t)).exists(),
+        "这次什么都没送出：failed/ 里的旧失败提示原样留着"
+    );
+}
+
+/// 压缩登记还没出队时会话结束再登记：新登记不带压缩位，图片模型报错时照常
+/// 带占位行投递——这是该会话唯一一次采集，不能被压缩守卫丢掉。
+#[tokio::test]
+async fn plain_registration_after_a_pending_compact_one_is_delivered_with_placeholders() {
+    use crate::cli::commands::session::ingest::VisionCtx;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (vision, _) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(vision)
+        .await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let (t, vcfg, cache, raw) = one_image_session(tmp.path(), vision);
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T01:05:00Z"), true)
+        .unwrap();
+    spool
+        .enqueue_hook(&rec(&t, "2026-12-16T01:20:00Z"), false)
+        .unwrap();
+    let stack = VisionStack::new(&VisionCtx {
+        cfg: &vcfg,
+        cache_dir: Some(&cache),
+        raw_dir: Some(&raw),
+    })
+    .unwrap();
+    let rep = drain_with(
+        &spool,
+        &base,
+        None,
+        Some(&stack),
+        Duration::from_secs(10),
+        &mut |_| {},
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.segments, rep.failed, rep.pending),
+        (1, 1, 0, 0),
+        "会话结束的登记照常送达"
+    );
+    let reqs = srv.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1, "队列里只有一条记录，只发一个请求");
+    let payload =
+        serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap()["payload"].clone();
+    assert!(
+        payload.get("compact").is_none(),
+        "会话结束的登记不带压缩键：{payload}"
+    );
+    let content = payload["content"].as_str().unwrap();
+    assert!(
+        content.contains("[图片 sha256="),
+        "没描述成的图留着占位行照常上送：{content}"
     );
 }
 

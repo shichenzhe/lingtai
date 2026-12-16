@@ -196,15 +196,11 @@ impl Spool {
     }
 
     /// 登记一条来自 hook 的待发记录；`compact` = 这次登记是不是压缩边界。
-    /// 同一路径已有待发记录且它是压缩登记时，压缩位保留（没投递就又被
-    /// 登记，不丢唤醒意图）；其余字段照常被新登记覆盖。
+    /// 同一路径已有待发记录时整条被新登记覆盖，压缩位也取本次的——压缩
+    /// 登记还没投递时会话结束，结束这次是照常采集的那一回，不带压缩位。
     pub(crate) fn enqueue_hook(&self, rec: &PendingRecord, compact: bool) -> Result<PathBuf> {
         let mut rec = rec.clone();
-        rec.compact = compact
-            || std::fs::read(self.pending_dir().join(record_name(&rec.transcript_path)))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
-                .is_some_and(|old| old.compact);
+        rec.compact = compact;
         self.enqueue(&rec)
     }
 
@@ -897,13 +893,11 @@ async fn handle(
     };
     // 压缩边界的登记若有图片没描述成就不投递：占位行换成描述会改变同一段
     // 内容，会话结束那次会被判成改写、连带软失效。宁可这次不采（会话结束
-    // 照常）。着落与空会话相同——没发过请求，不计送达。
+    // 照常）。着落与空会话相同——没发过请求，不计送达；failed/ 里的旧失败
+    // 提示也原样留着（这次什么都没送出，它还得由 doctor 报）。
     if rec.compact && undescribed {
         tracing::warn!(session = %rec.session_id, "session flush：压缩边界的登记有图片没描述成，这次不投递（会话结束时照常采集）");
         fs::remove_file(claimed).with_context(|| format!("删 {} 失败", claimed.display()))?;
-        if let Err(e) = ctx.spool.forget_failure(claimed) {
-            tracing::warn!(error = %e, "session flush：清 failed/ 里的旧副本失败");
-        }
         backoff.reset();
         return Ok(Disposition::Delivered(0));
     }
