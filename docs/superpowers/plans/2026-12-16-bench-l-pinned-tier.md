@@ -808,9 +808,10 @@ async fn req(
 }
 
 /// 直落一条 active 行（REST save 落 pending，不进缺省列表的 active 过滤）。
+/// episodic 不受 semantic/procedural 的正文 ≥ 10 字符约束（种子短正文）。
 async fn seed(lt: &Lingtai, body: &str, pinned: bool) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
-        type_: MemoryType::Semantic,
+        type_: MemoryType::Episodic,
         scope: "personal:hjx".into(),
         title: None,
         body: body.into(),
@@ -910,7 +911,7 @@ Expected: 编译失败，`error[E0560]: struct `MemQuery` has no field named `pi
 
 1. `crates/lingtai-store/src/backend/trait_def.rs`：`list_memories_ranged` 与 `count_memories_ranged` 的签名各在 `        exclude_expired: bool,` 之后加一行 `        pinned: Option<bool>,`；`list_memories_ranged` 上方文档里的 `/// （allow 有意）。exclude_expired：true = 滤` 之前插一行 `/// pinned：置顶等值过滤（None = 不过滤），与 status 同栈下推。`。
 2. `crates/lingtai-store/src/sqlite/memories.rs`：`mem_where_clause` 的签名在 `    exclude_expired: bool,` 之后加 `    pinned: Option<bool>,`，函数体里 `MemQuery` 字面量的 `        exclude_expired,` 之后加 `        pinned,`；固有的 `list_memories_ranged`（243 起）与 `count_memories_ranged`（302 起）签名同样在 `exclude_expired: bool,` 之后加 `pinned: Option<bool>,`，它们调用 `mem_where_clause(…)` 的实参在 `exclude_expired,` 之后加 `pinned,`；`mem_where_clause` 的另两个调用点（347 的单行调用在末尾 `false` 之后加 `, None`；374 的多行调用在 `false,` 之后加一行 `None,`）。
-3. `crates/lingtai-store/src/pg/memories.rs`：`pg_where_clause`（1136 起）与固有的 list（299 起）/ count（335 起）做完全对称的改动；`pg_where_clause` 的另三个调用点（382、907、954）在 `false` 之后补 `None`。
+3. `crates/lingtai-store/src/pg/memories.rs`：`pg_where_clause`（1136 起）与固有的 list（299 起）/ count（335 起）做完全对称的改动；`pg_where_clause` 的另三个调用点：382（`distinct_scopes`）与 954（`list_memories_by_source`）在 `false` 之后补 `None`；907 是 `list_memories_inner` 里的调用——固有 list 把参数交给这个 inner 函数、由它调 `pg_where_clause`，所以 inner 的签名在 `exclude_expired: bool,` 之后加一个 `pinned: Option<bool>,` 形参，这一处传 `pinned,`（写死 `None` 会让 PG 臂不认置顶谓词）。
 4. 转发层：`sqlite/backend_bridge.rs` 的两个 `async fn list_memories_ranged` / `count_memories_ranged`（110、903 起）、`pg/backend_bridge.rs` 的两个（66、648 起）、`views.rs` 的两个（189、225 起）：签名在 `exclude_expired` 对应形参之后加 `pinned: Option<bool>`，转发调用在同一位置加 `pinned`。
 5. 其余全部调用点（`crates/` 下，主要在各 crate 的 tests 里）：**在 `exclude_expired` 实参（第 9 个实参，布尔）之后插入 `None`**。逐个补到 `cargo check --workspace --all-targets` 无错——编译器会把每一个缺参的调用点报出来（E0060）；这一位前后的实参类型各异（前 `bool`、后枚举或 `Option<&str>`），插错位置编译不过。
 
