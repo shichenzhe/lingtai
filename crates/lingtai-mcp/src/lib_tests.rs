@@ -355,6 +355,7 @@ mod m76_direct_clamp_tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap()
@@ -854,6 +855,7 @@ mod m78_operator_gate_tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap()
@@ -1290,6 +1292,7 @@ mod m96_reminder_ack_tests {
                 trigger_at: Some("2020-01-01T00:00:00Z".into()),
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -1519,6 +1522,7 @@ mod proposal_auto_review_tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap()

@@ -244,6 +244,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -260,6 +261,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -341,6 +343,7 @@ async fn session_memory(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -838,6 +841,7 @@ async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_type
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -1016,6 +1020,7 @@ async fn direct_source_view_mixed_kinds_return_both_entries() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -2792,6 +2797,7 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let other = lt
         .add(mk_target("personal:other", "异主记忆正文。"))
@@ -2938,6 +2944,7 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let other = lt.add(mk_target("personal:other")).await.unwrap();
     let mine = lt.add(mk_target("personal:op")).await.unwrap();
@@ -2997,6 +3004,7 @@ async fn list_skills_active_procedural_only() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
     let proc_a = lt
         .add(mk(
@@ -3076,6 +3084,7 @@ async fn list_skills_limit_and_scope_filter() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     for (scope, body) in [
         ("personal:default", "本人流程甲的完整正文一二三"),
@@ -3384,6 +3393,7 @@ async fn m96_seed_due(lt: &Lingtai, scope: &str, body: &str) -> lingtai_types::m
         trigger_at: Some("2020-01-01T00:00:00Z".into()),
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -3727,6 +3737,7 @@ async fn list_due_window_scope_ack_semantics() {
         trigger_at: Some("2020-01-01T00:00:00Z".into()),
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let w1 = lt
         .add(mk("personal:default", "两小时前触发的到期事项正文"))
@@ -3848,6 +3859,7 @@ async fn tools_coverage_direct() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let edit_target = lt
         .add(seed(

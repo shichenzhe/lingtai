@@ -107,6 +107,7 @@ async fn seed_neighbor(lt: &Lingtai, body: &str) -> Memory {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -495,6 +496,7 @@ async fn corrected_body_duplicating_an_existing_memory_is_skipped() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();

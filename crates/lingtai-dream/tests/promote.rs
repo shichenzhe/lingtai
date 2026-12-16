@@ -114,6 +114,7 @@ async fn add_semantic_at(
         trigger_at: None,
         fired_at: None,
         occurred_at: occurred_at.map(str::to_string),
+        pinned: None,
     })
     .await
     .unwrap()
@@ -1511,6 +1512,7 @@ async fn editing_original_rejudges_after_decline_memo() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             },
             "alice",
             "编辑救回：从个人偏好改写为团队流程",

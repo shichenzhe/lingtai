@@ -113,6 +113,7 @@ async fn active_episodic_in_scope(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -356,6 +357,7 @@ async fn legacy_pending_proposal_keeps_delayed_reconciliation_path() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -545,6 +547,7 @@ async fn reconciliation_archives_originals_after_approval_and_is_idempotent() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -561,6 +564,7 @@ async fn reconciliation_archives_originals_after_approval_and_is_idempotent() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -689,6 +693,7 @@ async fn no_pointer_episodic_not_eligible() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -803,6 +808,7 @@ async fn scan_zero_returns_all_zero_report_without_side_effects() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -1043,6 +1049,7 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1060,6 +1067,7 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1080,6 +1088,7 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1186,6 +1195,7 @@ async fn upgrade_cross_scene_resolves_new_format_sources_by_session_segment() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -1222,6 +1232,7 @@ async fn upgrade_cross_scene_resolves_new_format_sources_by_session_segment() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -1269,6 +1280,7 @@ async fn two_segment_residual_pointers_skip_gracefully_in_cross_scene() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -1423,6 +1435,7 @@ async fn legacy_pending_cross_scope_proposal_is_not_cleaned() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();

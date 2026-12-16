@@ -192,6 +192,7 @@ async fn upsert_update_branch_not_gated() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -320,6 +321,7 @@ async fn patch_not_gated() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();

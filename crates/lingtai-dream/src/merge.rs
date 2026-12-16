@@ -667,6 +667,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: created_at.into(),
+            pinned: false,
         }
     }
 

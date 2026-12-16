@@ -89,6 +89,7 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1059,6 +1060,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1188,6 +1190,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1498,6 +1501,7 @@ async fn seed_visibility(state: &AppState) -> Vec<(String, String)> {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -1640,6 +1644,7 @@ async fn m10_cross_library_list_row_filtered() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap()
@@ -1777,6 +1782,7 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -1909,6 +1915,7 @@ async fn m13_time_filter_ands_with_row_level_acl() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -2042,6 +2049,7 @@ async fn m96_due_prefix_scope_row_view_filters_subtree_rows() {
         trigger_at: Some("2020-01-01T00:00:00Z".into()),
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let base = state
         .lt

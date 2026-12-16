@@ -1914,6 +1914,7 @@ async fn rest_backend_skill_render_matches_direct_face() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();

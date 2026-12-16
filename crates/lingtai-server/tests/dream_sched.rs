@@ -391,6 +391,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_encode() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -412,6 +413,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_encode() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -566,6 +568,7 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -680,6 +683,7 @@ async fn dream_scheduler_runs_profile_after_merge() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -781,6 +785,7 @@ async fn dream_scheduler_profile_off_skips() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();

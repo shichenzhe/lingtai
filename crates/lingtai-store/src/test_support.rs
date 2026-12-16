@@ -133,6 +133,7 @@ pub fn nm(body: &str) -> NewMemory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 

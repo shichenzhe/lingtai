@@ -87,9 +87,10 @@ use migrations::*;
 /// 两列（与 SQLite `migrate_v25` 语义等价——其 24/25 已被档案面占用）、
 /// v27 = events (kind,at) 复合索引（与 SQLite `migrate_v26` 语义等价）、
 /// v28 = scope_meta 显示名列（与 SQLite `migrate_v27` 语义等价）、
-/// v29 = memories 业务发生时间列（与 SQLite `migrate_v28` 语义等价）。
+/// v29 = memories 业务发生时间列（与 SQLite `migrate_v28` 语义等价）、
+/// v30 = memories 置顶位列（与 SQLite `migrate_v29` 语义等价）。
 /// 各步建表/加列语义见对应 MIGRATE_VN / migrate_vN 文档。
-pub const PG_SCHEMA_VERSION: i64 = 29;
+pub const PG_SCHEMA_VERSION: i64 = 30;
 
 /// serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用

@@ -1159,6 +1159,7 @@ fn parse_items(
             trigger_at: it.trigger_at,
             fired_at: None,
             occurred_at: Some(at.to_string()),
+            pinned: None,
         };
         if let Err(e) = m.validate() {
             // 逐条容错：validate 失败按坏条跳过计（不再拖垮整批）
@@ -1811,6 +1812,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         // 合法 Z 形态 → 纳秒定长串
         let mut m = item();

@@ -605,6 +605,7 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
             .map(|m| m.occurred_at.as_str())
             .min()
             .map(str::to_string),
+        pinned: None,
     };
     m.validate()
         .context("LLM upgrade proposal failed validation")?;
@@ -721,6 +722,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: "2026-11-15T00:00:00.000000000Z".into(),
+            pinned: false,
         }
     }
 

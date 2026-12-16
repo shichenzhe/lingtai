@@ -27,6 +27,7 @@ async fn active(lt: &Lingtai, scope: &str) -> Memory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -55,6 +56,7 @@ fn default_episodic(scope: &str) -> NewMemory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 
@@ -223,6 +225,7 @@ async fn active_of(lt: &Lingtai, type_: MemoryType, scope: &str) -> Memory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()

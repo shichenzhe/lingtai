@@ -357,6 +357,7 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -532,6 +533,7 @@ async fn capture_isolated_by_user_token() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let ma = lt
         .add(mem_of("alice", "alice 旧分支记忆", &"a".repeat(16)))
@@ -559,6 +561,7 @@ async fn capture_isolated_by_user_token() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1662,6 +1665,7 @@ async fn get_memory_asof_reader_gate() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1891,6 +1895,7 @@ async fn list_memories_endpoint_source_prefix_filter() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -2235,6 +2240,7 @@ async fn ui_search_uses_hybrid_vector_recall() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -2252,6 +2258,7 @@ async fn ui_search_uses_hybrid_vector_recall() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -2371,6 +2378,7 @@ async fn rest_search_uses_hybrid_vector_recall() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -2388,6 +2396,7 @@ async fn rest_search_uses_hybrid_vector_recall() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -2449,6 +2458,7 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -2499,6 +2509,7 @@ async fn embed_backfill_force_steps_with_cursor() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -2576,6 +2587,7 @@ async fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_types::m
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -3004,6 +3016,7 @@ async fn patch_and_status_guard_archived_atomically() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let versions_before = lt.versions_of(&id).await.unwrap().len();
     let err = lt
@@ -3107,6 +3120,7 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let a = lt
         .add(mem(
@@ -3424,6 +3438,7 @@ async fn stats_dream_section_stays_six_keys_with_link_events() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -3481,6 +3496,7 @@ async fn seed_m11_corpus(lt: &Arc<Lingtai>) {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -3547,6 +3563,7 @@ async fn seed_m62_types(lt: &Arc<Lingtai>) {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -3638,6 +3655,7 @@ async fn seed_m62_scopes(lt: &Arc<Lingtai>) {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -3990,6 +4008,7 @@ async fn seed_m62_acl(lt: &Arc<Lingtai>) {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -4192,6 +4211,7 @@ async fn lt_seed_a2_sources_row(lt: &Arc<Lingtai>) {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -4226,6 +4246,7 @@ async fn seed_time_rows(lt: &Arc<Lingtai>) -> Vec<(char, String)> {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -4499,6 +4520,7 @@ async fn api_search_explain_rewritten_query_top_level_and_default_shape() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -4571,6 +4593,7 @@ async fn api_search_query_rewrite_default_off_no_rewritten_key() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -4605,6 +4628,7 @@ async fn api_search_query_rewrite_without_chat_degrades_to_200() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -4642,6 +4666,7 @@ async fn api_search_explain_rewritten_time_top_level_and_skip_none() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -5409,6 +5434,7 @@ async fn search_graph_hits_wire_three_states() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -5524,6 +5550,7 @@ async fn search_graph_hits_wire_three_states() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -5737,6 +5764,7 @@ async fn search_graph_hits_storage_error_fails_open() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -6617,6 +6645,7 @@ async fn conflict_restore_with_veto_reason_feeds_stats_vetoed() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -6678,6 +6707,7 @@ async fn seed_m99_tags(lt: &Arc<Lingtai>) -> Vec<String> {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -6858,6 +6888,7 @@ async fn list_memories_endpoint_order_and_total_count_header() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();

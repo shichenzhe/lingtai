@@ -137,6 +137,7 @@ mod tests {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -205,6 +206,7 @@ mod tests {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -274,6 +276,7 @@ mod tests {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             };
             let u1 = lt
                 .add(nm("personal:u1", "u1 的个人记忆正文内容"))

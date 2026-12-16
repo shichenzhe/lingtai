@@ -120,6 +120,7 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -297,6 +298,7 @@ async fn export_jsonl_memory_rows_carry_time_fields() {
             trigger_at: Some("2026-12-20T09:00:00Z".into()),
             fired_at: Some("2026-12-20T09:00:01Z".into()),
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap()

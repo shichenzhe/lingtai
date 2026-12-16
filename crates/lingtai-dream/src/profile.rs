@@ -414,6 +414,7 @@ async fn profile_owner(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     new.validate()
         .context("LLM profile proposal failed validation")?;

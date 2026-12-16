@@ -264,6 +264,7 @@ pub(super) async fn patch_memory(
             trigger_at,
             fired_at,
             occurred_at,
+            pinned: None,
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
@@ -1207,6 +1208,7 @@ pub(super) async fn upsert_by_source(
                         Some(raw) => Some(lingtai_store::backend::normalize_occurred_at(raw)?),
                         None => None,
                     },
+                    pinned: None,
                 };
                 let updated = lt
                     .update(
@@ -1250,6 +1252,7 @@ pub(super) async fn upsert_by_source(
                         trigger_at: req.trigger_at.clone().filter(|s| !s.trim().is_empty()),
                         fired_at: req.fired_at.clone().filter(|s| !s.trim().is_empty()),
                         occurred_at: req.occurred_at.clone(),
+                        pinned: None,
                     })
                     .await?;
                 Ok(UpsertAction::Created(m))
@@ -1541,6 +1544,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: "2026-01-01T00:00:00Z".into(),
+            pinned: false,
         }
     }
 

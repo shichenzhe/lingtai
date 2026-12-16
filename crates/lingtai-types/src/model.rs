@@ -115,6 +115,9 @@ pub struct Memory {
     /// 业务发生时间（RFC3339 UTC Z 定宽串）：这条记忆所述的事发生
     /// （或被得知）的时刻。库里缺值的行读出面回落 `created_at`。
     pub occurred_at: String,
+    /// 置顶位：人显式置顶的常驻记忆——会话启动全文注入；dream 不自动
+    /// 归档，对它的提案不自动应用。
+    pub pinned: bool,
 }
 
 /// 待写入的记忆（id 与时间戳由存储层补充）。
@@ -142,6 +145,9 @@ pub struct NewMemory {
     /// 业务发生时间（RFC3339 串，写入前归一）。`Some` = 设值；`None` =
     /// 缺省——插入取创建时刻、更新保留旧值。
     pub occurred_at: Option<String>,
+    /// 置顶位。`Some` = 显式置值；`None` = 缺省——插入取 false、更新保留
+    /// 现值（整行覆盖的调用点因此不会冲掉置顶）。
+    pub pinned: Option<bool>,
 }
 
 impl Default for NewMemory {
@@ -159,6 +165,7 @@ impl Default for NewMemory {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         }
     }
 }
@@ -684,6 +691,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_))));
     }
@@ -703,6 +711,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_)))); // scope 必须是 personal:<u> / team:<t> / project:<p>，非空
     }
@@ -724,6 +733,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         assert!(base("project:lingtai").validate().is_ok());
         assert!(
@@ -752,6 +762,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         let err = m.validate().unwrap_err();
         assert!(
@@ -784,6 +795,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         assert!(
             base("team:eng,ops")
@@ -819,6 +831,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         assert!(m.validate().is_err()); // 仅接受 0.0..=1.0
     }
@@ -864,6 +877,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         assert!(m.validate().is_ok());
     }
@@ -883,6 +897,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         assert!(matches!(short.validate(), Err(CoreError::Invalid(_))));
 
@@ -899,6 +914,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         assert!(ten.validate().is_ok());
     }

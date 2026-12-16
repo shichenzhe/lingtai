@@ -129,6 +129,7 @@ async fn seed(lt: &Lingtai, scope: &str, body: &str, type_: MemoryType) -> Strin
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -151,6 +152,7 @@ async fn seed_due_fired(lt: &Lingtai, scope: &str) -> String {
             trigger_at: Some("2020-01-01T00:00:00Z".into()),
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -813,6 +815,7 @@ async fn shared_personal_library_hides_transcripts() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();

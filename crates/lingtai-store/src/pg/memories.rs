@@ -10,8 +10,8 @@ impl PgStore {
         let row = sqlx::query(&format!(
             "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
              sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, \
-             fired_at, occurred_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14, $15)
+             fired_at, occurred_at, pinned)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14, $15, $16)
              RETURNING {MEMORY_COLS}"
         ))
         .bind(new_ulid())
@@ -49,6 +49,7 @@ impl PgStore {
                 .map(|dt| dt.with_timezone(&Utc)),
         )
         .bind(occurred_dt(m, now))
+        .bind(m.pinned.unwrap_or(false))
         .fetch_one(&self.pool)
         .await
         .context("insert memory")?;
@@ -160,7 +161,8 @@ impl PgStore {
             "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
              confidence = $5, status = $6, tags = $7, sources = $8, modified_at = $9, \
              expires_at = $10, trigger_at = $11, fired_at = $12, \
-             occurred_at = COALESCE($14::timestamptz, occurred_at) \
+             occurred_at = COALESCE($14::timestamptz, occurred_at), \
+             pinned = COALESCE($15::boolean, pinned) \
              WHERE id = $13 AND NOT (status = 'archived' AND $6::text != 'archived') \
              RETURNING {MEMORY_COLS}"
         ))
@@ -203,6 +205,8 @@ impl PgStore {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc)),
         )
+        // pinned：None（NULL）= 保留现值，Some = 置值
+        .bind(m.pinned)
         .fetch_optional(&mut *tx)
         .await
         .context("guarded update memory")?;
@@ -471,7 +475,8 @@ impl PgStore {
         let row = sqlx::query(&format!(
             "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
              confidence = $5, status = $6, tags = $7, sources = $8, created_at = $9, \
-             modified_at = $10, occurred_at = COALESCE($12::timestamptz, occurred_at) \
+             modified_at = $10, occurred_at = COALESCE($12::timestamptz, occurred_at), \
+             pinned = COALESCE($13::boolean, pinned) \
              WHERE id = $11 RETURNING {MEMORY_COLS}"
         ))
         .bind(MemoryType::from_str(&s.r#type)?.as_str())
@@ -491,6 +496,7 @@ impl PgStore {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc)),
         )
+        .bind(s.pinned)
         .fetch_one(&mut *tx)
         .await
         .context("rollback overwrite memory")?;
@@ -567,6 +573,7 @@ impl PgStore {
             fired_at: None,
             // 发生时间继承目标（提案讲的是同一件事——R-J-13）
             occurred_at: Some(target.occurred_at.clone()),
+            pinned: None,
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -637,6 +644,7 @@ impl PgStore {
             fired_at: None,
             // 发生时间继承目标（提案讲的是同一件事——R-J-13）
             occurred_at: Some(target.occurred_at.clone()),
+            pinned: None,
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -983,11 +991,11 @@ impl PgStore {
 }
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应；v25 起
-/// `trigger_at`/`fired_at`、v29 起 `occurred_at` 列尾——所有 memories
-/// SELECT 统一经 [`MEMORY_COLS`] 单点附带）。
+/// `trigger_at`/`fired_at`、v29 起 `occurred_at`、v30 起 `pinned` 列尾——所有
+/// memories SELECT 统一经 [`MEMORY_COLS`] 单点附带）。
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
-                           trigger_at, fired_at, occurred_at";
+                           trigger_at, fired_at, occurred_at, pinned";
 
 /// 事务内按 id 读取记忆行；不存在返回 None（提案族复用）。
 pub(super) async fn fetch_memory_tx(
@@ -1038,8 +1046,8 @@ async fn insert_memory_tx(
     let row = sqlx::query(&format!(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
          sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, \
-         fired_at, occurred_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14, $15)
+         fired_at, occurred_at, pinned)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14, $15, $16)
          RETURNING {MEMORY_COLS}"
     ))
     .bind(new_ulid())
@@ -1077,6 +1085,7 @@ async fn insert_memory_tx(
             .map(|dt| dt.with_timezone(&Utc)),
     )
     .bind(occurred_dt(m, now))
+    .bind(m.pinned.unwrap_or(false))
     .fetch_one(&mut **tx)
     .await
     .context("insert memory in tx")?;
@@ -1257,5 +1266,8 @@ pub(super) fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory>
             .context("decode memories.occurred_at")?
             .map(|dt| ts_str(&dt))
             .unwrap_or(created_at),
+        pinned: r
+            .try_get::<bool, _>("pinned")
+            .context("decode memories.pinned")?,
     })
 }

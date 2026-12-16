@@ -21,7 +21,8 @@ const MIGRATE_V1: &[&str] = &[
       expires_at TIMESTAMPTZ,
       trigger_at TIMESTAMPTZ,
       fired_at TIMESTAMPTZ,
-      occurred_at TIMESTAMPTZ
+      occurred_at TIMESTAMPTZ,
+      pinned BOOLEAN NOT NULL DEFAULT FALSE
     )",
     "CREATE TABLE IF NOT EXISTS memory_versions (
       id BIGSERIAL PRIMARY KEY,
@@ -553,6 +554,12 @@ const MIGRATE_V28: &[&str] = &["ALTER TABLE scope_meta ADD COLUMN IF NOT EXISTS 
 const MIGRATE_V29: &[&str] =
     &["ALTER TABLE memories ADD COLUMN IF NOT EXISTS occurred_at TIMESTAMPTZ"];
 
+/// v30（与 SQLite `migrate_v29` 语义等价）：memories 加 `pinned BOOLEAN NOT NULL
+/// DEFAULT FALSE`——置顶位。幂等（`ADD COLUMN IF NOT EXISTS`）、纯加列零回填，
+/// 存量行取缺省 FALSE；自愈列探针重放见 [`migrate`]。
+const MIGRATE_V30: &[&str] =
+    &["ALTER TABLE memories ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE"];
+
 /// 四通道可见性视图（与 SQLite 版 [`crate::sqlite`] 的
 /// `VIEW_SCOPE_VISIBLE` 逐通道语义等价）：`v_scope_visible(owner, scope)`
 /// = 「视角用户 owner 可见 scope 行」对的全集——① personal 本人：scope
@@ -661,6 +668,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     baseline.extend(collect(MIGRATE_V27)); // events idx_events_kind_at
     baseline.extend(collect(MIGRATE_V28)); // scope_meta.name
     baseline.extend(collect(MIGRATE_V29)); // memories.occurred_at
+    baseline.extend(collect(MIGRATE_V30)); // memories.pinned
     // —— 索引段（列归一之后——索引引用的列此时必在：旧形态表先补列
     // 再建索引；v1 内不置任何索引，全部索引集中于此，旧版本链的
     // MIGRATE_V10_INDEXES 换代终态两条 + v1 原两条 memories 部分索引）。
@@ -1371,6 +1379,31 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
                         .execute(pool)
                         .await
                         .context("self-heal memories.occurred_at (v29)")?;
+                }
+            }
+        }
+        // v30 自愈：已记账但 memories.pinned 缺列（DBA DROP COLUMN 残态）
+        // → 重放 MIGRATE_V30 补列（语句幂等，探针只驱动日志）；补列取缺省
+        // FALSE。纯结构自愈，行数据不动。
+        if current >= 30 {
+            let has_pinned: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                   SELECT 1 FROM pg_attribute
+                   WHERE attrelid = to_regclass('memories') AND attname = 'pinned')",
+            )
+            .fetch_one(pool)
+            .await
+            .context("check memories.pinned presence")?;
+            if !has_pinned {
+                tracing::info!(
+                    "memories.pinned 列缺失（schema_migrations 已记 v30）：\
+                     自愈补列，行数据不动"
+                );
+                for stmt in MIGRATE_V30 {
+                    sqlx::query(stmt)
+                        .execute(pool)
+                        .await
+                        .context("self-heal memories.pinned (v30)")?;
                 }
             }
         }

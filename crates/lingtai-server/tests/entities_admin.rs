@@ -65,6 +65,7 @@ async fn add_mem(lt: &Lingtai, scope: &str, title: &str) -> String {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
