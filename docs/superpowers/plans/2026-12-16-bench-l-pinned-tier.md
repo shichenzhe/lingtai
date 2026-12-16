@@ -1451,7 +1451,7 @@ async fn profile_update_keeps_pinned() {
 - [ ] **Step 2: 跑新用例，确认失败**
 
 Run: `cargo test -p lingtai-memory --test proposals pinned && cargo test -p lingtai-dream --test merge --test cross_check --test upgrade --test profile pinned`
-Expected: 五个新用例全 FAIL——治理两个在 `assert_pending` 处断言失败（提案被自动应用，返回的是目标行）；merge 在 `merged: 0` 处失败（实际 1）；cross_check 在 `Outcome::Decided(Verdict::NewSuspect {…})` 处失败（实际 `SupersedeOld`）；upgrade 在 `reconciled_archived == 0` 的断言处失败（实际 2）；profile 在 `rows[0].pinned` 处失败（Task 1 已让画像 upsert 传 `None`，这一条此时应当已经通过——它是对 Task 1 的回归守卫；若确实通过，在报告里写明）。
+Expected: 五个新用例全 FAIL——治理两个在 `assert_pending` 处断言失败（提案被自动应用，返回的是目标行）；merge 在 `merged: 0` 处失败（实际 1）；cross_check 在 `Outcome::Decided(Verdict::NewSuspect {…})` 处失败（实际 `SupersedeOld`）；upgrade 在 `reconciled_archived == 1` 处失败（实际 2）；profile 在 `rows[0].pinned` 处失败（Task 1 已让画像 upsert 传 `None`，这一条此时应当已经通过——它是对 Task 1 的回归守卫；若确实通过，在报告里写明）。
 
 - [ ] **Step 3: 治理域门槛与工具说明**
 
