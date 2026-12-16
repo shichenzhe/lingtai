@@ -1,6 +1,6 @@
 # 批 L：置顶记忆档（bench-l-pinned-tier）
 
-> 状态：规格草案，待批 K 收口后实施。基线 = 批 K 尖端 `58674342`（叠在 `bench-k-compact-wake` 上，批 K 推进后本分支随之变基），分支 `bench-l-pinned-tier`，工作树 `/private/tmp/lt-bench-l-wt`。
+> 状态：2026-12-17 开工实施。基线 = 批 K 最终尖端 `ed9add17`（叠在 `bench-k-compact-wake` 上，批 K 未合并——批 K 合并后本批随之合并或变基），分支 `bench-l-pinned-tier`，工作树 `/private/tmp/lt-bench-l-wt`。
 > 来源：letta-code 第二轮对比的两条真差距之二（常驻层的选择权）。姊妹批：批 K（压缩边界联动 dream）；后续批：批 N（WebUI 置顶开关）。
 
 ## 一、事实（开工前核实；行号对 main `741cff77`，批 K 不动这些文件）
@@ -182,7 +182,7 @@ profile="$(lingtai memory profile --scope "personal:${LINGTAI_USER:-default}" --
 | dream | `merge.rs`、`cross_check.rs`、`upgrade.rs` 及各自测试；`profile.rs` 字面量 | 三处豁免；画像 upsert 保留置顶位的用例 |
 | mcp | `lib.rs`（DTO、两处 description）、`direct.rs`（`to_dto`）、`rest.rs`（`profile_fetch` 加参数、`pinned_fetch`、`patch_pinned`）、`lib_tests.rs` | DTO 加键；固有方法三个 |
 | server | `api/memories.rs`（`ListQuery`、PATCH、upsert-by-source）、`api/mod.rs`（`to_dto`）、`api/users.rs`（jsonl）、`tests/` 下受影响的字面量 | 见 §4.2、§4.5 |
-| cli | `args.rs`、`main.rs`、`commands/memories/{mod,pinned,pin,profile}.rs`、`commands/memories/import_mem/{parsers,mod}.rs`、`locales/cli.yml`、`i18n.rs` | 三个动词、画像排除旗标、渲染、导入往返、六条文案与键数 |
+| cli | `args.rs`（测试模块开工前拆到 `args_tests.rs`）、`main.rs`、`commands/memories/{mod,pinned,pin,profile}.rs`、`commands/memories/import_mem/{parsers,mod}.rs`、`locales/cli.yml`、`i18n.rs` | 三个动词、画像排除旗标、渲染、导入往返、六条文案与键数 |
 | hooks | `integrations/claude-code/hooks/session-start.sh`、`commands/install.rs`（模板单源）、`install_tests.rs` | 置顶段、画像段排除旗标；文本锁定与桩运行用例 |
 | 机械涟漪 | `crates/` 下 `NewMemory {` / `Memory {` / `MemoryDto {` 的全量字面量构造点 | 编译器指到哪儿补哪儿：`None` / `false` / `false`；不逐点列进计划 |
 | docs 两语 | `api`、`architecture`、`deployment`、`integrations`、`frozen-contracts`、`testing`、`milestones`、`README` 特性速览、`docs/specs/README.md` | 见 §九 |

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace（rusqlite / sqlx / axum / clap / rmcp），bash hook，cargo test。
 
-**Spec:** `docs/specs/2026-12-16-bench-l-pinned-tier.md`（规则与裁定的权威；计划是它的论证。行号对批 K 尖端 `58674342`，批 L 的分支就叠在它上面。）
+**Spec:** `docs/specs/2026-12-16-bench-l-pinned-tier.md`（规则与裁定的权威；计划是它的论证。行号写计划时对批 K 尖端 `58674342`；2026-12-17 分支变基到批 K 最终尖端 `ed9add17` 后复核过——批 K 后续提交只动到本计划引用的两个代码文件：`crates/lingtai-server/src/api/memories.rs` 在 755 行之后下移（Task 2 的 `694-917` 现为 `694-919`），`crates/lingtai-cli/src/cli/commands/install_tests.rs` 的 755 行之后多了 71 行（本计划引用的 491-549 在它之前，不变）；其余引用的代码文件没变。）
 
 ## Global Constraints
 
@@ -21,6 +21,7 @@
 - 非置顶行为零漂移：`pinned` 为 false 的行，一切读写、导出与会话启动输出与改动前逐字节相同；唯一的加法是 DTO 多一个 `"pinned": false` 键。
 - 机械涟漪规则：编译器指到的字面量构造点，`NewMemory { … }` 补 `pinned: None`，`Memory { … }` 与 `MemoryDto { … }` 补 `pinned: false`；只有任务文本点名的地方才写别的值。
 - 生产文件 < 2000 行；对外 pub trait ≤ 20 方法（`MemoryBackend` 维持 17 个方法）。
+- `args.rs` 的测试模块开工前已拆到 `args_tests.rs`（`#[cfg(test)] #[path = "args_tests.rs"] mod tests;`，仿 `flush.rs`；拆后 809 + 1153 行，是开工前的独立提交，不属于任何任务）——加上本批的三个动词后它才不会撞 2000 行上限；Task 6 新加的参数用例写在 `args_tests.rs`。
 - 面向人的运行时文案双语（`locales/cli.yml` + 键数守卫随动）；hook 面向模型的渲染文本照 `render_profiles` 先例用代码里的中文字面量。
 - 每个任务结束跑 `cargo clippy -p <crate> --all-targets -- -D warnings`（Task 1 另跑 `--workspace`）与 `cargo fmt --all -- --check`。
 - 不要跑 `scripts/test-all.sh`（全量门统一在 Task 9 排队跑）；不要并行跑多个全量。
@@ -37,7 +38,7 @@
 | `crates/lingtai-mcp/src/{lib,direct,rest,lib_tests}.rs` | DTO、`to_dto`、固有方法、工具说明 | 2、3、4、6 |
 | `crates/lingtai-server/src/api/{memories,mod,users}.rs` 及 `tests/` | PATCH、列表参数、upsert、用户导出 | 2、3、5 |
 | `crates/lingtai-memory/src/proposal_review.rs`、`crates/lingtai-dream/src/{merge,cross_check,upgrade,profile}.rs` 及测试 | 治理豁免、dream 豁免 | 4 |
-| `crates/lingtai-cli/src/cli/{args,main,i18n}.rs`、`commands/memories/{mod,pinned,pin}.rs`、`commands/memories/import_mem/*`、`locales/cli.yml` | 三个动词、导入往返 | 5、6 |
+| `crates/lingtai-cli/src/cli/{args,args_tests,main,i18n}.rs`、`commands/memories/{mod,pinned,pin}.rs`、`commands/memories/import_mem/*`、`locales/cli.yml` | 三个动词、导入往返 | 5、6 |
 | `integrations/claude-code/hooks/session-start.sh`、`crates/lingtai-cli/src/cli/commands/install_tests.rs` | 置顶段 | 7 |
 | `docs/*.md`（两语）、`README.md` | 记档 | 8（Task 8 在 Task 1–7 落地、分支变基到批 K 最终尖端之后按最终事实补写：迁移号、用例名、行号此时才定） |
 
@@ -556,7 +557,7 @@ Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出�
 - Modify: `crates/lingtai-store/src/sqlite/memories.rs`（`mem_where_clause` 824-863、`list_memories_ranged` 243 起、`count_memories_ranged` 302 起、`mem_where_clause` 的另两个调用点 347 与 374）、`sqlite/backend_bridge.rs:110-146,903-940`
 - Modify: `crates/lingtai-store/src/pg/memories.rs`（`pg_where_clause` 1136 起、list 299 起、count 335 起、另两个调用点 382 与 907、954）、`pg/backend_bridge.rs:66-85,648-670`
 - Modify: `crates/lingtai-store/src/views.rs:189-245`；`crates/` 下 `list_memories_ranged(` 与 `count_memories_ranged(` 的全部调用点（现有 65 + 13 处，多数在测试里）
-- Modify: `crates/lingtai-server/src/api/memories.rs:694-917`、`api/mod.rs`（`to_dto` 656-679）
+- Modify: `crates/lingtai-server/src/api/memories.rs:694-919`、`api/mod.rs`（`to_dto` 656-679）
 - Modify: `crates/lingtai-mcp/src/lib.rs:61-110`、`direct.rs:317-340`、`lib_tests.rs:213-219`
 - Modify: `crates/lingtai-store/src/dual_tests/pinned.rs`
 - Create: `crates/lingtai-server/tests/pinned.rs`
@@ -1703,7 +1704,7 @@ Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出�
 
 **Files:**
 - Modify: `crates/lingtai-mcp/src/rest.rs`（`profile_fetch` 加第四个参数；`profile_fetch` 之后、`index_view` 之前加两个固有方法）；Test: `crates/lingtai-mcp/tests/rest.rs`
-- Modify: `crates/lingtai-cli/src/cli/args.rs`（`MemoryCommand` 76-94、`ProfileArgs` 之内与之后、tests 模块）、`crates/lingtai-cli/src/main.rs`（`MemoryCommand::Profile` 分发臂 76-78 之后）、`crates/lingtai-cli/src/cli/commands/memories/mod.rs:5-11`、`crates/lingtai-cli/src/cli/commands/memories/profile.rs:32-38`
+- Modify: `crates/lingtai-cli/src/cli/args.rs`（`MemoryCommand` 76-94、`ProfileArgs` 之内与之后；它的测试模块已拆到 `args_tests.rs`，本任务新加的参数用例写在那边）、`crates/lingtai-cli/src/cli/args_tests.rs`（`session_flush_flags_and_config_scope` 用例之后）、`crates/lingtai-cli/src/main.rs`（`MemoryCommand::Profile` 分发臂 76-78 之后）、`crates/lingtai-cli/src/cli/commands/memories/mod.rs:5-11`、`crates/lingtai-cli/src/cli/commands/memories/profile.rs:32-38`
 - Create: `crates/lingtai-cli/src/cli/commands/memories/pin.rs`、`crates/lingtai-cli/src/cli/commands/memories/pinned.rs`
 - Modify: `crates/lingtai-cli/locales/cli.yml`（文件末尾加六键）、`crates/lingtai-cli/src/cli/i18n.rs:114`
 
@@ -1847,76 +1848,76 @@ async fn rest_profile_fetch_excludes_pinned_only_on_request() {
 }
 ```
 
-`crates/lingtai-cli/src/cli/args.rs` 的 tests 模块里 `session_flush_flags_and_config_scope` 用例之后加：
+`crates/lingtai-cli/src/cli/args_tests.rs`（从 `args.rs` 拆出的测试模块）里 `session_flush_flags_and_config_scope` 用例之后加：
 
 ```rust
-    /// `memory pin / unpin / pinned` 的参数形状：id 是位置参数；pinned 的
-    /// 三个数值旗标有缺省（50 条 / 6000 字符），`--usage` 是开关。
-    #[test]
-    fn memory_pin_unpin_pinned_args() {
-        use MemoryCommand::{Pin, Pinned, Unpin};
-        let parse = |a: &[&str]| Cli::try_parse_from(a).unwrap();
-        match parse(&["lingtai", "memory", "pin", "01A", "--config", "/x/lt.toml"]) {
-            Cli {
-                command: Command::Memory { command: Pin(args) },
-            } => {
-                assert_eq!(args.id, "01A");
-                assert_eq!(args.config, Some(std::path::PathBuf::from("/x/lt.toml")));
-            }
-            other => panic!("应解析为 Memory(Pin)，实际 {other:?}"),
+/// `memory pin / unpin / pinned` 的参数形状：id 是位置参数；pinned 的
+/// 三个数值旗标有缺省（50 条 / 6000 字符），`--usage` 是开关。
+#[test]
+fn memory_pin_unpin_pinned_args() {
+    use MemoryCommand::{Pin, Pinned, Unpin};
+    let parse = |a: &[&str]| Cli::try_parse_from(a).unwrap();
+    match parse(&["lingtai", "memory", "pin", "01A", "--config", "/x/lt.toml"]) {
+        Cli {
+            command: Command::Memory { command: Pin(args) },
+        } => {
+            assert_eq!(args.id, "01A");
+            assert_eq!(args.config, Some(std::path::PathBuf::from("/x/lt.toml")));
         }
-        assert!(matches!(
-            parse(&["lingtai", "memory", "unpin", "01B"]),
-            Cli {
-                command: Command::Memory { command: Unpin(_) }
-            }
-        ));
-        let pinned = |a: &[&str]| {
-            let cli = Cli::try_parse_from(["lingtai", "memory", "pinned"].iter().chain(a)).unwrap();
-            match cli {
-                Cli {
-                    command:
-                        Command::Memory {
-                            command: Pinned(args),
-                        },
-                } => args,
-                other => panic!("应解析为 Memory(Pinned)，实际 {other:?}"),
-            }
-        };
-        let args = pinned(&[]);
-        assert_eq!((args.limit, args.max_chars, args.usage), (50, 6000, false));
-        let args = pinned(&[
-            "--scope",
-            "u1",
-            "--limit",
-            "5",
-            "--max-chars",
-            "0",
-            "--usage",
-        ]);
-        assert_eq!(args.scope.as_deref(), Some("u1"));
-        assert_eq!((args.limit, args.max_chars, args.usage), (5, 0, true));
-        assert!(
-            Cli::try_parse_from(["lingtai", "memory", "pin"]).is_err(),
-            "缺 id 应报错"
-        );
+        other => panic!("应解析为 Memory(Pin)，实际 {other:?}"),
     }
-
-    /// `memory profile --exclude-pinned` 是开关，缺省关。
-    #[test]
-    fn memory_profile_exclude_pinned_flag() {
-        let parse = |a: &[&str]| match Cli::try_parse_from(a).unwrap() {
+    assert!(matches!(
+        parse(&["lingtai", "memory", "unpin", "01B"]),
+        Cli {
+            command: Command::Memory { command: Unpin(_) }
+        }
+    ));
+    let pinned = |a: &[&str]| {
+        let cli = Cli::try_parse_from(["lingtai", "memory", "pinned"].iter().chain(a)).unwrap();
+        match cli {
             Cli {
                 command:
                     Command::Memory {
-                        command: MemoryCommand::Profile(args),
+                        command: Pinned(args),
                     },
             } => args,
-            other => panic!("应解析为 Memory(Profile)，实际 {other:?}"),
-        };
-        assert!(!parse(&["lingtai", "memory", "profile"]).exclude_pinned);
-        assert!(parse(&["lingtai", "memory", "profile", "--exclude-pinned"]).exclude_pinned);
-    }
+            other => panic!("应解析为 Memory(Pinned)，实际 {other:?}"),
+        }
+    };
+    let args = pinned(&[]);
+    assert_eq!((args.limit, args.max_chars, args.usage), (50, 6000, false));
+    let args = pinned(&[
+        "--scope",
+        "u1",
+        "--limit",
+        "5",
+        "--max-chars",
+        "0",
+        "--usage",
+    ]);
+    assert_eq!(args.scope.as_deref(), Some("u1"));
+    assert_eq!((args.limit, args.max_chars, args.usage), (5, 0, true));
+    assert!(
+        Cli::try_parse_from(["lingtai", "memory", "pin"]).is_err(),
+        "缺 id 应报错"
+    );
+}
+
+/// `memory profile --exclude-pinned` 是开关，缺省关。
+#[test]
+fn memory_profile_exclude_pinned_flag() {
+    let parse = |a: &[&str]| match Cli::try_parse_from(a).unwrap() {
+        Cli {
+            command:
+                Command::Memory {
+                    command: MemoryCommand::Profile(args),
+                },
+        } => args,
+        other => panic!("应解析为 Memory(Profile)，实际 {other:?}"),
+    };
+    assert!(!parse(&["lingtai", "memory", "profile"]).exclude_pinned);
+    assert!(parse(&["lingtai", "memory", "profile", "--exclude-pinned"]).exclude_pinned);
+}
 ```
 
 - [ ] **Step 2: 跑这两个文件的用例，确认失败**
