@@ -27,7 +27,6 @@ fn test_state(dir: &std::path::Path) -> AppState {
             skills_supply: true,
         },
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
@@ -57,6 +56,20 @@ async fn ingest_events(lt: &Lingtai) -> i64 {
         .count() as i64
 }
 
+/// 读回助手：owner 最近 transcripts 摘要（L0 输入窗口契约已随批 H 退役
+/// ——摄取断言只需摘要投影，session_id/agent/at 三键足够）。
+async fn recent_transcripts(
+    st: &AppState,
+    owner: &str,
+) -> Vec<lingtai_store::backend::TranscriptSummary> {
+    use lingtai_store::backend::TranscriptFilter;
+    let f = TranscriptFilter {
+        owner: Some(owner.into()),
+        ..Default::default()
+    };
+    st.lt.store.list_transcripts(&f, 10, 0).await.unwrap()
+}
+
 #[tokio::test]
 async fn quiet_file_imports_once_advances_watermark_then_silent() {
     let data = tempfile::tempdir().unwrap();
@@ -80,12 +93,7 @@ async fn quiet_file_imports_once_advances_watermark_then_silent() {
     h.abort();
 
     // 段已入库：transcripts 含 s1-w001（agent=claude-code，at 保真）
-    let rows = st
-        .lt
-        .store
-        .recent_session_transcripts("default", 10)
-        .await
-        .unwrap();
+    let rows = recent_transcripts(&st, "default").await;
     let hit = rows.iter().find(|r| r.session_id == "s1-w001");
     let hit = hit.expect("段 s1-w001 应已入库");
     assert_eq!(hit.agent, "claude-code");
@@ -139,12 +147,7 @@ async fn fresh_file_waits_for_quiet() {
     tokio::time::sleep(Duration::from_millis(1600)).await;
     h.abort();
 
-    let rows = st
-        .lt
-        .store
-        .recent_session_transcripts("default", 10)
-        .await
-        .unwrap();
+    let rows = recent_transcripts(&st, "default").await;
     assert!(
         rows.iter().all(|r| r.session_id != "s2-w001"),
         "未静默文件不被采集：{:?}",
@@ -163,12 +166,7 @@ async fn empty_agents_never_spawns() {
     // trivial 任务立即完成（不进循环）
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(h.is_finished(), "agents 空 = 不进入循环");
-    let rows = st
-        .lt
-        .store
-        .recent_session_transcripts("default", 10)
-        .await
-        .unwrap();
+    let rows = recent_transcripts(&st, "default").await;
     assert!(rows.is_empty());
 }
 
@@ -246,12 +244,7 @@ async fn docs_agent_schedules_via_roots() {
     tokio::time::sleep(Duration::from_millis(1600)).await;
     h.abort();
 
-    let rows = st
-        .lt
-        .store
-        .recent_session_transcripts("default", 10)
-        .await
-        .unwrap();
+    let rows = recent_transcripts(&st, "default").await;
     let hit = rows
         .iter()
         .find(|r| r.session_id == "mydocs/a-w001")
@@ -301,12 +294,7 @@ docs = ["{}"]
     tokio::time::sleep(Duration::from_millis(1600)).await;
     h.abort();
 
-    let rows = st
-        .lt
-        .store
-        .recent_session_transcripts("default", 10)
-        .await
-        .unwrap();
+    let rows = recent_transcripts(&st, "default").await;
     assert!(
         rows.iter()
             .any(|r| r.session_id == "mydocs/b-w001" && r.agent == "docs"),

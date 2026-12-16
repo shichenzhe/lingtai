@@ -1,11 +1,14 @@
 //! 实体级（entity pass，spec 2026-11-24 实体图谱，dream 序列
-//! link 之后同轮）：水位驱动的**实体-关系图**生产——LLM 从新记忆抽
+//! profile 之后同轮）：水位驱动的**实体-关系图**生产——LLM 从新记忆抽
 //! 三元组，规范化合并落库（Mem0 方式，lingtai 加溯源）。
 //!
-//! 一轮流程（逐 owner 同构，沿既有逐 owner 水位模式；link pass 形态
-//! 参照——本 pass 输入是**记忆**不是 transcripts，owners 集 = memories
+//! 一轮流程（逐 owner 同构，沿既有逐 owner 水位模式；
+//! 本 pass 输入是**记忆**不是 transcripts，owners 集 = memories
 //! 中 `personal:` 前缀持有者经 [`crate::common::owner_of_scope_str`]
-//! 逆映射，[`DEFAULT_OWNER`] 恒等锚——见 link 模块文档的映射论证，
+//! 逆映射，[`DEFAULT_OWNER`] 恒等锚——不并 `transcript_owners()`：只有
+//! 手工记忆/画像件而无 transcripts 的持有者同样要抽；签名不带
+//! `default_user`，锚取常量，scope `personal:<X>` ↔ owner `X` 恒等双射，
+//! 任意 default_user 配置下逐 scope 隔离不串水位；
 //! `ent:` 键族是本 pass 私有命名空间，无跨 pass 耦合、无旧键迁移）：
 //!
 //! 1. **扫描集** = 本人 scope、status=**active**、`created_at > 水位`的
@@ -17,7 +20,7 @@
 //!    接受边界（与「扫描后编辑内容不重抽」同族的一次性抽取语义，
 //!    spec §2.2 从简起步；modified_at 域重触发递延）。
 //! 2. **抽取**（逐记忆单调用）：title/body 恒脱敏（安全默认——本
-//!    pass 签名无 redact 开关，link 同款保守恒脱敏）+ 截断（title 120 /
+//!    pass 签名无 redact 开关，保守恒脱敏）+ 截断（title 120 /
 //!    body 480）→ [`ENTITY_SYSTEM_PROMPT`]（约束：实体名规范化小写
 //!    〔与 [`normalize_entity_name`] 口径一致〕、predicate ≤4 词短动词/
 //!    介词短语、无关系输出空数组、每记忆实体数上限 8 防爆炸、实体限
@@ -122,7 +125,7 @@ const DISAMBIG_MAX_TOKENS: u32 = 1024;
 /// 同额——超长清单尾部丢弃，头部名优先：判同价值集中在高频近邻名）。
 const MAX_DISAMBIG_EXISTING_CHARS: usize = 480;
 
-/// 单记忆抽取调用的 max_tokens（双数组小对象，远小于 link 批量块）。
+/// 单记忆抽取调用的 max_tokens（双数组小对象）。
 const ENTITY_MAX_TOKENS: u32 = 2048;
 
 /// 每记忆实体数上限（防爆炸：长记忆的实体瀑布——超限条目剔除计数）。
@@ -137,7 +140,7 @@ const MAX_TYPE_CHARS: usize = 40;
 /// 关系谓词截断上限（prompt 约束 ≤4 词，清洗面硬上限防无界长文）。
 const MAX_PREDICATE_CHARS: usize = 64;
 
-/// 抽取输入（title/body）的截断上限（link 成员字段同额：120/480）。
+/// 抽取输入（title/body）的截断上限（120/480）。
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_BODY_CHARS: usize = 480;
 
@@ -151,7 +154,7 @@ pub fn entity_memo_key(owner: &str) -> String {
 
 /// dream_state 判同否决 memo 键（判同二期，内容寻址）：`ea:<owner>:
 /// <hash16>` → 值 = 生效结论 JSON（`{"same":[...],"distinct":[...]}`，
-/// [`disambig_json`]）——命中时整批跳过 LLM 沿结论重放（link 幂等安全）。
+/// [`disambig_json`]）——命中时整批跳过 LLM 沿结论重放（重放安全）。
 /// 沿 promote `pv:` 先例：待判集 + 既有名集不变不重送（hash 失配自动
 /// 解锁重判）；`ea:` 前缀独立命名空间，与既有键族不撞。
 pub fn entity_disambig_memo_key(owner: &str, hash16: &str) -> String {
@@ -224,7 +227,7 @@ struct CleanRelation {
     dst: String,
 }
 
-/// 单轮实体抽取（link 之后同轮）：owners 集各自「扫新 active →
+/// 单轮实体抽取（profile 之后同轮）：owners 集各自「扫新 active →
 /// LLM 抽三元组 → 清洗 → 规范化合并落图 → 推进本人水位并落本人事件」。
 /// 返回**聚合报告**（各 owner 计数之和）；返回 `Err` 仅当 ChatClient 整轮
 /// 不可达（连接错误——含尚未处理的后续 owner，水位不动，下轮重试）或
@@ -250,9 +253,9 @@ pub async fn entity_pass(
         return Ok(total);
     };
 
-    // owners 集 + 记忆全量快照（个人规模全表拉取，link/profile 先例）：
-    // owners = personal 持有者逆映射（恒等锚论证见 link 模块文档——实体
-    // 图谱的输入是记忆不是 transcripts，不并 transcript_owners()）
+    // owners 集 + 记忆全量快照（个人规模全表拉取，profile 先例）：
+    // owners = personal 持有者逆映射（实体图谱的
+    // 输入是记忆不是 transcripts，不并 transcript_owners()）
     let mut owners: BTreeSet<String> = BTreeSet::new();
     let all = lt
         .store
@@ -472,7 +475,7 @@ async fn entity_owner(
     Ok(report)
 }
 
-/// 抽取输入 payload（恒脱敏 + 截断后的受控形态；link 成员字段同款）：
+/// 抽取输入 payload（恒脱敏 + 截断后的受控形态）：
 /// `{"title": ... | null, "body": "..."}`。
 fn extraction_payload(m: &Memory) -> String {
     let title = m.title.as_deref().map(|t| redact_text(t).0);
@@ -521,7 +524,7 @@ enum DisambigOutcome {
 ///
 /// 成本纪律：既有 canonical 名集空（冷启动）→ 零 LLM 直返（same 平凡
 /// 不可能，与现状精确匹配路径零漂移）；memo（`ea:<owner>:<hash16>`，
-/// 待判集+既有名集内容寻址）命中 → 整批跳过 LLM 沿结论重放（link 幂等
+/// 待判集+既有名集内容寻址）命中 → 整批跳过 LLM 沿结论重放（幂等
 /// 安全；结论解析失败当未命中重送——防御）。失败纪律（沿 entity pass
 /// 编码级）：不可达 → `Err`（调用方 bail 整轮，水位不动）；HTTP 4xx/5xx
 /// 与坏 JSON → 计数跳过（待判整批走新建，不丢数据），**不写 memo**
@@ -942,7 +945,7 @@ mod tests {
     #[test]
     fn memo_key_format_owner_namespaced() {
         // M18 逐 owner 模式：ent:o:<owner>；与既有键族
-        //（enc:o:/pf:o:/lk:o:/feedback_cursor/ug:/nm:/mj:/pv:/gv:）不撞
+        //（enc:o:/pf:o:/lk:o:/历史遗留的 feedback_cursor/ug:/nm:/mj:/pv:/gv:）不撞
         assert_eq!(entity_memo_key("default"), "ent:o:default");
         assert_eq!(entity_memo_key("alice"), "ent:o:alice");
         assert_ne!(entity_memo_key("alice"), entity_memo_key("bob"));

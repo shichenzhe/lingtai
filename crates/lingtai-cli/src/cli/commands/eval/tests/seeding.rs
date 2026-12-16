@@ -1,4 +1,4 @@
-//! 预热库复用与播种面（复用判定 / warmup 收敛 / 并发播种 / 复用守卫）。
+//! 预热库复用与播种面（复用判定 / 并发播种 / 复用守卫 / 记忆臂预热提示）。
 use super::*;
 
 /// PG 空库守卫（--pg-dsn，2026-11-25）：pg_dsn 给出且库非空
@@ -190,160 +190,6 @@ fn seed_map_written_after_fresh_run() {
     });
 }
 
-/// 测③（M28 --warmup-secs）：graph 前两轮 10 边、第三轮起 12 → 首查询
-/// 在 12 稳定两个间隔后开始（5 轮 × 8 样本 = 40 GET，10/10/12/12/12——
-/// 若首两轮 10==10 即收敛则只有 16 GET，锁死「防首读伪稳定」语义）；
-/// 边数每轮变化的 mock + 小 budget → timeout 后打分照常。时钟暂停
-/// （start_paused）让 5s 间隔在测试墙钟内瞬时推进。
-#[test]
-fn warmup_converges_on_stable_edges() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let ds = dataset_n(16);
-        let hits: Vec<_> = ds
-            .memories
-            .iter()
-            .map(|m| dto_json(&echo_id(&m.body)))
-            .collect();
-
-        // 收敛路径：10,10,12,12,12 → 第 5 轮（第二个持平间隔）收敛
-        let server = MockServer::start().await;
-        mount_eval_surface(&server, hits.clone(), 0).await;
-        mount_graph_rounds(&server, 8, |round| if round < 2 { 10 } else { 12 }).await;
-        let report = eval_body(
-            &mock_backend(&server),
-            &ds,
-            "synth",
-            &[5],
-            "bm25",
-            0,
-            None,
-            30,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        let reqs = server.received_requests().await.unwrap();
-        assert_eq!(
-            count_requests(&reqs, "GET", "/api/graph"),
-            5 * 8,
-            "5 轮 × 8 样本（r3 首 12，r4/r5 持平两间隔才收敛）"
-        );
-        let first_search = reqs
-            .iter()
-            .position(|r| r.method.as_str() == "GET" && r.url.path() == "/api/search")
-            .unwrap();
-        let last_graph = reqs
-            .iter()
-            .rposition(|r| r.method.as_str() == "GET" && r.url.path() == "/api/graph")
-            .unwrap();
-        assert!(last_graph < first_search, "warmup 全部轮询在首查询前");
-        // 打分不受 warmup 影响（hits = echo ids → 1.0）
-        let r5 = report
-            .subsets
-            .all
-            .recall_by_k
-            .iter()
-            .find(|r| r.k == 5)
-            .unwrap();
-        assert!((r5.recall - 1.0).abs() < 1e-9, "实际 {}", r5.recall);
-        // stderr 摘要行格式（eprintln 走 libtest 捕获——构造函数锁文本）
-        assert_eq!(
-            warmup_summary_line(96, 20, true),
-            "warmup: edges=96 waited=20 (converged)"
-        );
-        assert_eq!(
-            warmup_summary_line(96, 10, false),
-            "warmup: edges=96 waited=10 (timeout)"
-        );
-
-        // 超时路径：边数每轮 +1 永不稳定，budget 11 → r1/r2/r3（0/5/10s）
-        // 后下一轮越界即 timeout，查询照常开跑
-        let server2 = MockServer::start().await;
-        mount_eval_surface(&server2, hits, 0).await;
-        mount_graph_rounds(&server2, 8, |round| 10 + round).await;
-        let report2 = eval_body(
-            &mock_backend(&server2),
-            &ds,
-            "synth",
-            &[5],
-            "bm25",
-            0,
-            None,
-            11,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        let reqs2 = server2.received_requests().await.unwrap();
-        assert_eq!(
-            count_requests(&reqs2, "GET", "/api/graph"),
-            3 * 8,
-            "budget 11：r1(0s)/r2(5s)/r3(10s) 后 10+5>11 → timeout"
-        );
-        let first_search2 = reqs2
-            .iter()
-            .position(|r| r.method.as_str() == "GET" && r.url.path() == "/api/search")
-            .unwrap();
-        let last_graph2 = reqs2
-            .iter()
-            .rposition(|r| r.method.as_str() == "GET" && r.url.path() == "/api/graph")
-            .unwrap();
-        assert!(last_graph2 < first_search2, "timeout 后查询才开跑");
-        assert_eq!(report2.dataset.skipped_queries, 0, "timeout 不中断评测");
-    });
-}
-
-/// 图路实验教训（2026-11-21）：0 边是「产边未开始」不是「稳定」——
-/// LLM 确认大 payload 可达分钟级，若 0 被判 converged 会假收敛跳过
-/// 等待（打分跑在无边库上）。恒 0 + budget 12 → 走满 timeout 路径。
-#[test]
-fn warmup_zero_edges_never_converges() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let ds = dataset_n(16);
-        let hits: Vec<_> = ds
-            .memories
-            .iter()
-            .map(|m| dto_json(&echo_id(&m.body)))
-            .collect();
-        let server = MockServer::start().await;
-        mount_eval_surface(&server, hits, 0).await;
-        mount_graph_rounds(&server, 8, |_round| 0).await; // 恒 0 边
-        let report = eval_body(
-            &mock_backend(&server),
-            &ds,
-            "synth",
-            &[5],
-            "bm25",
-            0,
-            None,
-            12, // budget：r0/r1 各睡 5s 后 r2 判 10+5>12 → timeout
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(report.queries > 0, "timeout 路径照常评测");
-        let reqs = server.received_requests().await.unwrap();
-        assert_eq!(
-            count_requests(&reqs, "GET", "/api/graph"),
-            3 * 8,
-            "恒 0 不收敛：3 轮 × 8 样本后 budget 到顶走 timeout"
-        );
-    });
-}
-
 /// 测④（M28 并发播种）：add 端点按请求体回可区分 id（echo hash）且
 /// 响应延迟随 body 编号交错（350/450/550/650ms——完成序 ≠ 请求序）→
 /// 并发跑后 ids[i] = echo(memories[i].body) 逐位对应（乱序归位锁）。
@@ -402,63 +248,6 @@ fn concurrent_seeding_preserves_order() {
             "首响应完成前应有 ≥5 请求在飞（实际 {}：串行回归恒 1）",
             within.len()
         );
-    });
-}
-
-/// 测⑤（M28 T2 修复：warmup scope 对齐）：graph_edge_total 的每个样本
-/// 请求带 `scope` 参数且与该样本的播种槽位对齐（播种 scope =
-/// `SCOPES[idx % 4]`——缺省无参查询回退 personal:default，四槽语料恒
-/// 空读数）。16 ids → step 2 → 样本位 0,2,…,14 → 期望 scope 逐位核对，
-/// 另锁 hops=1 在参。
-#[test]
-fn warmup_graph_queries_carry_seeded_scope() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/graph"))
-            .respond_with(|_: &MockRequest| {
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "nodes": [],
-                    "edges": [serde_json::json!({}), serde_json::json!({})]
-                }))
-            })
-            .mount(&server)
-            .await;
-        let ids: Vec<String> = (0..16).map(|i| format!("seed-id-{i:02}")).collect();
-        let total = graph_edge_total(&mock_backend(&server), &ids)
-            .await
-            .unwrap();
-        assert_eq!(total, 2 * 8, "8 样本 × 2 边");
-
-        let reqs = server.received_requests().await.unwrap();
-        let graph_reqs: Vec<_> = reqs
-            .iter()
-            .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/graph")
-            .collect();
-        assert_eq!(graph_reqs.len(), 8, "16 ids 均匀 8 样本（step 2）");
-        let seed_at = |s: &str| -> usize {
-            s.strip_prefix("seed-id-")
-                .and_then(|n| n.parse().ok())
-                .expect("seed 形态 seed-id-<idx>")
-        };
-        for r in &graph_reqs {
-            let pairs: Vec<(String, String)> = r
-                .url
-                .query_pairs()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            let get = |k: &str| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.clone());
-            let seed = get("seed").expect("seed 参数在");
-            let scope = get("scope").expect("scope 参数在（槽位对齐）");
-            assert_eq!(get("hops").as_deref(), Some("1"));
-            let idx = seed_at(&seed);
-            assert_eq!(
-                scope,
-                SCOPES[idx % SCOPES.len()],
-                "样本（ids[{idx}]）的 scope 须与其播种槽位一致"
-            );
-        }
     });
 }
 
@@ -583,11 +372,63 @@ fn warmup_reuse_guards_table_driven() {
 }
 
 /// M-1（复用路 --adopt 跳过提示）：格式锁（eprintln 走 libtest 捕获，
-/// 纯函数断言——warmup_summary_line 同款先例）。
+/// 纯函数断言）。
 #[test]
 fn adopt_skip_note_format() {
     assert_eq!(
         adopt_skip_note(3),
         "note: --adopt 3 skipped on prebuilt store (adoption needs fresh run)"
+    );
+}
+
+/// 记忆臂不再有预热等待（`--warmup-secs` 只对管线臂生效）：带 30 秒预算
+/// 跑记忆臂，零 `/api/graph` 请求、打分照常跑完。
+#[test]
+fn memory_arm_warmup_secs_never_polls_graph() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let ds = dataset_n(16);
+        let hits: Vec<_> = ds
+            .memories
+            .iter()
+            .map(|m| dto_json(&echo_id(&m.body)))
+            .collect();
+        let server = MockServer::start().await;
+        mount_eval_surface(&server, hits, 0).await;
+        let report = eval_body(
+            &mock_backend(&server),
+            &ds,
+            "synth",
+            &[5],
+            "bm25",
+            0,
+            None,
+            30,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.dataset.skipped_queries, 0, "打分跑完");
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(
+            count_requests(&reqs, "GET", "/api/graph"),
+            0,
+            "记忆臂不再轮询 /api/graph"
+        );
+    });
+}
+
+/// 记忆臂预热提示的格式锁（eprintln 走 libtest 捕获，纯函数断言——
+/// adopt_skip_note 同款先例）。
+#[test]
+fn warmup_memory_note_format() {
+    assert_eq!(
+        warmup_memory_note(30),
+        "note: --warmup-secs 30 ignored on --sow memory (the encode warmup is pipeline-sow only)"
     );
 }

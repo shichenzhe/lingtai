@@ -1,4 +1,4 @@
-//! backend 契约本体：StoreBackend trait（120 法签名，方法族分档注释随体）。
+//! backend 契约本体：StoreBackend trait（方法签名按方法族分档，注释随体）。
 
 use super::*;
 
@@ -207,7 +207,7 @@ pub trait StoreBackend: Send + Sync {
     /// list_due_triggers`] 的扫描面相对）：已触发未 ack 的行——
     /// `fired_at IS NOT NULL AND trigger_at IS NOT NULL`（ack 双置 NULL
     /// 天然出局）× 窗口内（`fired_at > now - window_secs`，调用方承担
-    /// 缺省语义——mcp `list_due`/CLI `--due-window-secs` 缺省 86400）。
+    /// 缺省语义——调用面缺省传 DUE_WINDOW_UNBOUNDED，即不限）。
     /// `ORDER BY fired_at ASC, id ASC`（最老先呈现——待办队列语义，
     /// 扫描侧「最老先触发」同构；ULID 作并列次序键），至多 `limit` 条
     /// （调用方恒传 [`DUE_CATALOG_LIMIT`]）。**无状态门**（fired 行由
@@ -228,7 +228,7 @@ pub trait StoreBackend: Send + Sync {
     /// by ids 批量取记忆行（图谱查询面用——[`crate::graph`] 的节点
     /// 元数据装配：单查询防 N+1；按 id 升序确定性返回；不在场的 id 静默
     /// 缺席——调用方按 fail-closed 口径处理缺席端点）。空集不触库返回
-    /// 空（零漂移口径与 [`Self::edges_for`] 一致）。
+    /// 空（零漂移口径）。
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>>;
 
     /// by ids 批量取实体行（[`crate::Lingtai::
@@ -347,13 +347,9 @@ pub trait StoreBackend: Send + Sync {
         adjacent: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
-    /// 按 `(owner, machine, session_id)`
-    /// 取该 owner 会话**最新**行——owner 范围唯一索引保证至多一行（重捕获
-    /// = DELETE+INSERT 整体替换，存活行即最新）；查无会话 → `None`。
-    /// 纠错级哈希门控对照的 DAO 底座：audit 抽中新格式
-    /// `lt:t:<machine>:<session_id>:<hash16>` 指针的记忆时取此行，**行内容
-    /// 的哈希 == hash16 才对照**（原文逐字节在场）——不等（Growth/Rewrite
-    /// 后）由调用方优雅跳过，不产生伪矛盾。
+    /// 按 `(owner, machine, session_id)` 取该 owner 会话最新行（owner 范围
+    /// 唯一索引保证至多一行；查无会话 → `None`）——指针解析的底座：
+    /// 行内容哈希 == 指针 hash16 才算原文在场，不等由调用方如实交代。
     async fn latest_transcript_for(
         &self,
         owner: &str,
@@ -483,8 +479,8 @@ pub trait StoreBackend: Send + Sync {
     ///   计入 counts——tombstone 十一键保持冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
-    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（全局游标键如
-    ///   feedback_cursor、历史遗留的 decay_cursor、记忆 id 键族）与
+    ///   / `lk:o:<u>`（存量）/ `ent:o:<u>` 精确）；非 per-owner 族（历史遗留的
+    ///   feedback_cursor / decay_cursor 全局键、记忆 id 键族）与
     ///   owner 迁移前遗留键不清。
     async fn purge_user_data(
         &self,
@@ -492,9 +488,6 @@ pub trait StoreBackend: Send + Sync {
         scope: PurgeScope,
         operator: &str,
     ) -> anyhow::Result<PurgeCounts>;
-
-    /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
-    async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>>;
 
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 `list_memories` 同确定性排序）——升级级（dream
@@ -522,19 +515,6 @@ pub trait StoreBackend: Send + Sync {
     /// 性下与字节前缀等价；非 LIKE 通配——键含文件路径，`%`/`_` 是合法
     /// 文件名字符，LIKE 域会误配）。本口只读不改。
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>>;
-
-    /// L0 会话摘要的输入窗口：**该 owner** 的会话按
-    /// `(machine, session_id)` 去重后 `at` 降序（同分 id 降序定序）取前
-    /// `limit` 条完整转录行（窗口按 owner 过滤——
-    /// L0 是底账视图，按请求者身份取**本人最近 N 会话**，他人行不占窗口
-    /// 名额；owner 口径 = 请求者身份，未鉴权 "default"）。去重在 SQL 内
-    /// 显式做（GROUP BY / DISTINCT ON）——语义不依赖 v2 唯一索引的存量
-    /// 前提；两后端对同一行集给同一顺序。
-    async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
     /// transcripts 列表/检索：过滤栈（[`TranscriptFilter`]
     /// ——等值×4 + `query` 子串 + `at` 闭区间）+ `at DESC, id ASC` 确定性
@@ -567,19 +547,6 @@ pub trait StoreBackend: Send + Sync {
         kinds: &[String],
         days: u32,
     ) -> anyhow::Result<Vec<(String, String, u64)>>;
-
-    /// 读 `gen_cache` 行（v7 表）：按 `cache_key` 精确读；缺行 =
-    /// `None`（缓存未命中）。行是纯缓存（表缺失/行丢失由调用方重算兜底）。
-    async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>>;
-
-    /// `gen_cache` 行 UPSERT（同 `cache_key` 整行覆盖；`updated_at` 由实现
-    /// 侧写为当前 RFC3339 UTC 时间——两后端同形定长纳秒串）。
-    async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()>;
 
     /// 向量行 UPSERT（同 memory_id 整行覆盖）；dim 与 vec 长度不符直接拒绝。
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()>;
@@ -961,7 +928,7 @@ pub trait StoreBackend: Send + Sync {
     async fn list_project_team(&self) -> anyhow::Result<Vec<ProjectTeamRow>>;
 
     /// 归属行 UPSERT：同 `project` 覆盖 `team`；`created_at` 首插定、
-    /// `modified_at` 随每次 UPSERT 刷新（gen_cache 的 updated_at 同语义）。
+    /// `modified_at` 随每次 UPSERT 刷新。
     /// slug / scope 全形校验不在 DAO（serve 写入面收口，同 users 口径）。
     async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()>;
 
@@ -1124,30 +1091,6 @@ pub trait StoreBackend: Send + Sync {
     /// 已消失）。
     async fn delete_user_cascade_guard_last_admin(&self, username: &str) -> anyhow::Result<bool>;
 
-    // ---- memory_edges DAO ----
-
-    /// 邻居边查询：以 `ids` 为种子集，取图距离 ≤ `hops` 的
-    /// **去重边集**（含种子直接触达的种子边），按 `(src_id, dst_id)`
-    /// 升序确定性返回（ULID ASCII 字典序，两后端同形）。递归 CTE 下推
-    /// ——`WITH RECURSIVE` 语法交集内实现（SQLite 动态 IN 占位 / PG
-    /// `= ANY($1)` 文本数组），双后端语义等价（UNION 行级去重消环 +
-    /// `depth < hops` 钳制终止）。`hops ∈ 1..=2`，越界（0 或 >2）明确
-    /// 报错——2 跳钳制是深链爆炸防线；空种子集 → 空集
-    /// （不触库，零漂移）。边是底账事实：两端记忆的逻辑状态
-    /// （conflict/archived/pending）不过滤——浮现与否由检索侧谓词把门。
-    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>>;
-
-    /// 同 src 边集全换（link pass 的批量写口）：单事务内
-    /// 先删**触达 `src_id` 的全部既有边**（`src_id = ? OR dst_id = ?`——
-    /// canonical 存储序下 src 端点可能落在 dst 列，按端点删才是"全换
-    /// 不留旧"的唯一一致语义），再按 [`canonical_edge`] 归一插入新集。
-    /// 幂等：同参重跑结果一致（link pass 重扫安全）。写入校验单事务内
-    /// fail-fast（任一不过整体回滚、零写入）：① [`ensure_edge_input`]
-    /// （weight ∈ (0,1]、无自环、无重复 dst）；② 两端记忆在场且
-    /// **scope 一致**（[`ensure_edge_scopes`]，租户口径——
-    /// 错误文案含两端 scope）。空 `edges` = 清空触达边（全换的空集形态）。
-    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()>;
-
     // ---- entities / entity_relations DAO
     //（v14 两表；三法形态——查询/写入/邻接遍历） ----
 
@@ -1195,17 +1138,15 @@ pub trait StoreBackend: Send + Sync {
 
     /// 实体邻接关系查询：以 `ids` 为种子集，取图距离
     /// ≤ `hops` 的关系子图。**邻接发现按无向**（匹配实体可能居于关系
-    /// 宾语位——只顺方向展开会漏「谁迁到了它」的入边；发现面与
-    /// [`Self::edges_for`] 同构），**返回行保持有向三元组**（方向语义
-    /// 不折叠）。scope 过滤逐步下推（walk 的每一跳都在 scope 内——跨
-    /// scope 实体不可作中介）；递归 CTE 形态与 [`Self::edges_for`]
-    /// 同构（UNION 行级去重消环 + `depth < hops` 钳制终止）；`hops ∈
-    /// 1..=2` 越界明确报错（[`ensure_edge_hops`] 复用——2 跳钳制是深链
+    /// 宾语位——只顺方向展开会漏「谁迁到了它」的入边），**返回行保持
+    /// 有向三元组**（方向语义不折叠）。scope 过滤逐步下推（walk 的每
+    /// 一跳都在 scope 内——跨 scope 实体不可作中介）；递归 CTE 形态
+    /// （UNION 行级去重消环 + `depth < hops` 钳制终止）；`hops ∈ 1..=2`
+    /// 越界明确报错（[`ensure_edge_hops`] 复用——2 跳钳制是深链
     /// 爆炸防线）；空种子集 → 空集（不触库，零漂移）。关系是抽取面
-    /// 底账事实：source_memory 的逻辑状态不过滤（消费面按溯源自行标注
-    /// ——与 memory_edges「边是底账事实」同口径）。按
-    /// `(src_id, dst_id, predicate, source_memory_id)` 升序确定性返回
-    /// （主键全列，两后端同形）。
+    /// 底账事实：source_memory 的逻辑状态不过滤（消费面按溯源自行
+    /// 标注）。按 `(src_id, dst_id, predicate, source_memory_id)` 升序
+    /// 确定性返回（主键全列，两后端同形）。
     async fn relations_from_entities(
         &self,
         scope: &str,

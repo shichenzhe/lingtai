@@ -9,7 +9,7 @@
 //! 按指针隔离（一条坏指针不炸整聚合，聚合整体成功；分类见
 //! [`PointerFailure`]）；403 越权等其余非 2xx 仍硬 Err（doctrine：
 //! 显式呈错优于静默折叠，不吞越权信号）、404 仍 missing entry。聚合外
-//! 通道（get/search/add/capture 与 source_view 的持有记忆行本体获取）
+//! 通道（get/search/add 与 source_view 的持有记忆行本体获取）
 //! 错误约定不变。
 //!
 //! `auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
@@ -26,16 +26,17 @@
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
+use lingtai_identity::ScopeGuard;
 use lingtai_types::model::{HandoffStatus, ProposalPatch};
 
 use crate::{
-    GraphHitDto, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemoryAddRequest,
+    GraphHitDto, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemIdentity, MemoryAddRequest,
     MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse, NOTE_ENDPOINT_404,
-    NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry, SourceViewResponse,
-    TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
+    NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, SourceViewResponse, TranscriptHitDto,
+    memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
-use lingtai_store::backend::Event;
+use lingtai_store::backend::{Event, ScopeView};
 
 /// REST 后端：`base` 指向 lingtai-server 根（如 `http://127.0.0.1:8420`）。
 pub struct RestBackend {
@@ -621,6 +622,11 @@ impl RestBackend {
 
 #[async_trait::async_trait]
 impl MemoryBackend for RestBackend {
+    /// 工具层没有身份，恒回信任态——授权在 serve 的 REST 面按网关令牌判。
+    async fn scope_guard(&self, _identity: Option<&MemIdentity>) -> Result<ScopeGuard> {
+        Ok(ScopeGuard::trusted())
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -651,6 +657,7 @@ impl MemoryBackend for RestBackend {
     /// 到 `/api/search` query——校验/归一在 serve 端（非法 400 →
     /// `SearchError::Http` → 工具层 err_data）。批 11 起 trait 零缺省
     /// 实现（spec §5.2——语义与原缺省体逐字节同）。
+    #[allow(clippy::too_many_arguments)]
     async fn search_as(
         &self,
         query: &str,
@@ -659,6 +666,7 @@ impl MemoryBackend for RestBackend {
         _owner: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        _view: Option<&ScopeView>,
     ) -> Result<MemorySearchResponse> {
         let resp = self
             .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), since, until, 20)
@@ -678,10 +686,15 @@ impl MemoryBackend for RestBackend {
         self.get_graded(id).await.map_err(Into::into)
     }
 
-    /// 中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/
-    /// status/exclude_expired 由端点缺省承担），本面纯转发。scope 仅
-    /// Some 时入 query（None = 自由路径全库，不带段）。
-    async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
+    /// 中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/status/
+    /// exclude_expired 由端点缺省承担），本面纯转发；scope 仅 Some 时入 query
+    /// （None = 自由路径全库，不带段）。`view` 不消费：可见性由 serve 端按令牌叠加。
+    async fn list_skills(
+        &self,
+        scope: Option<&str>,
+        limit: u32,
+        _view: Option<&ScopeView>,
+    ) -> Result<Vec<MemoryDto>> {
         let mut url = self
             .base
             .join("/api/memories")
@@ -709,7 +722,7 @@ impl MemoryBackend for RestBackend {
     }
 
     /// 到期目录中继：GET `/api/due?scope=&window_secs=`（serve
-    /// T7 路由——due 谓词/reader 门/升序在服务端单点；窗口缺省 86400 在
+    /// T7 路由——due 谓词/reader 门/升序在服务端单点；窗口缺省不限在
     /// 两端同值——本面恒传显式值，serve 端缺省仅为裸 REST 调用者保留）。
     /// 响应 `Vec<MemoryDto>` 与 `/api/memories` 同 schema（含
     /// trigger_at/fired_at 读键——`render_due_catalog` 消费 trigger_at）。
@@ -837,66 +850,13 @@ impl MemoryBackend for RestBackend {
         self.propose_deprecate(target_id, reason).await
     }
 
-    /// 反馈信号中继：POST `/api/feedback`，体 = `{"memory_id",
-    /// "signal", "query", "rank", "source"}` 五键（Option→null 键在场
-    /// ——serve 端同 schema；rank/source 为去偏溯源加性键，spec
-    /// 2026-12-08-exposure-signals）。非 2xx 处置同 add（Err 消息携带
-    /// 上游状态码与响应体）；200 体不消费（中继只看状态码）。
-    async fn feedback(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-    ) -> Result<()> {
-        let url = self
-            .base
-            .join("/api/feedback")
-            .context("join /api/feedback")?;
-        let resp = self
-            .http()
-            .post(url)
-            .json(&serde_json::json!({
-                "memory_id": memory_id,
-                "signal": signal,
-                "query": query,
-                "rank": rank,
-                "source": source,
-            }))
-            .send()
-            .await
-            .context("POST /api/feedback")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let (_, body) = read_err(resp).await;
-            bail!("POST /api/feedback failed: {status}: {body}");
-        }
-        Ok(())
-    }
-
-    /// 身份感知检索反馈覆写：rest 形态治理与事件 actor
-    /// 都在服务端（按呈递 token 解析）——显式委托 [`Self::feedback`]。
-    /// 批 11 起 trait 零缺省实现（spec §5.2——语义与原缺省体逐字节同）。
-    async fn feedback_as(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-        _operator: Option<&str>,
-    ) -> Result<()> {
-        self.feedback(memory_id, signal, query, rank, source).await
-    }
-
     /// ack 中继：POST `/api/memories/{id}/ack`（无请求体——
     /// fire 的 `fired_at` 落账由存储层扫描循环独占）。200 体 `{acked: n}`
     /// 逐值回传（幂等 0 直通——两形态同 schema）；非 2xx → Err 消息
     /// 携带上游状态码与响应体（沿 [`Self::propose_deprecate`] 既有口径
     /// ——未知 id 的 404 原样透传，不静默吞为 0）。`operator` 忽略：
     /// serve 端按呈递 token 解析身份（治理门与事件 actor 都在服务端——
-    /// [`Self::feedback`] 中继同款分工）。
+    /// [`Self::propose_edit_as`] 同款分工）。
     async fn ack(&self, id: &str, _operator: Option<&str>) -> Result<u64> {
         let path = format!("/api/memories/{}/ack", encode_path_segment(id));
         let url = self
@@ -1050,7 +1010,7 @@ impl MemoryBackend for RestBackend {
     /// ——scan 位 = 路由 `next`（**原始扫描位**：路由按 kind 过滤后 rows
     /// 是幸存行、next 恒原始批尾，listen 游标据其越过白名单外区；缺键
     /// /null 回退 None，listen 侧 or_else 批尾兜底）。非 2xx → Err 携
-    /// 上游状态码与响应体（沿 feedback 同口径）。
+    /// 上游状态码与响应体（提案中继同口径）。
     async fn list_events_since(
         &self,
         after: Option<&str>,
@@ -1079,38 +1039,6 @@ impl MemoryBackend for RestBackend {
             .context("decode /api/events response")?;
         let scan = decoded.next;
         Ok((decoded.events.into_iter().map(Event::from).collect(), scan))
-    }
-
-    async fn capture(&self, ev: SessionCaptureEvent) -> Result<()> {
-        let url = self
-            .base
-            .join("/api/capture")
-            .context("join /api/capture")?;
-        let resp = self
-            .http()
-            .post(url)
-            .json(&ev)
-            .send()
-            .await
-            .context("POST /api/capture")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let (_, body) = read_err(resp).await;
-            bail!("POST /api/capture failed: {status}: {body}");
-        }
-        Ok(())
-    }
-
-    /// 身份感知 capture 覆写：rest 形态 owner 由 serve 端
-    /// 按呈递 token 解析（客户端不可声明租户，铁则）——显式委托
-    /// [`Self::capture`]。批 11 起 trait 零缺省实现（spec §5.2——语义
-    /// 与原缺省体逐字节同）。
-    async fn capture_with_owner(
-        &self,
-        ev: SessionCaptureEvent,
-        _owner: Option<&str>,
-    ) -> Result<()> {
-        self.capture(ev).await
     }
 
     async fn source(&self, id: &str) -> Result<Option<SourceViewResponse>> {

@@ -286,10 +286,9 @@ pub(super) async fn patch_memory(
     }
 }
 
-/// POST /api/memories/{id}/edit-proposal（spec §5）：{body?, title?,
-/// tags?, confidence?} 至少一项 → 门面 propose_edit → 200 提案 Dto。
-/// 门 = Writer-on-目标scope（沿 PATCH get→denied 顺序）；actor =
-/// guard.actor()，缺失回落 x-lingtai-actor 头（rest 面=传输身份）。
+/// POST /api/memories/{id}/edit-proposal：{body?, title?, tags?, confidence?} 至少一项 →
+/// 门面 propose_edit_reviewed → 200 提案 Dto（个人域 + 自动审开启时同调用内应用并返回
+/// 目标行）。门 = Writer-on-目标scope（沿 PATCH 顺序）；actor = guard.actor() 或 x-lingtai-actor 头。
 #[derive(Deserialize)]
 pub(super) struct EditProposalRequest {
     #[serde(default)]
@@ -334,7 +333,7 @@ pub(super) async fn edit_proposal(
         confidence: req.confidence,
     };
     match lt
-        .propose_edit(&id, &patch, &actor, "edit proposal via REST")
+        .propose_edit_reviewed(&id, &patch, &actor, "edit proposal via REST")
         .await
     {
         Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
@@ -369,7 +368,8 @@ async fn proposal_conflict_response(
     (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
-/// POST /api/memories/{id}/deprecate-proposal：{reason} 必填。
+/// POST /api/memories/{id}/deprecate-proposal：{reason} 必填；个人域 +
+/// 自动审开启时同调用内应用（目标置 conflict）并返回目标行。
 #[derive(Deserialize)]
 pub(super) struct DeprecateProposalRequest {
     #[serde(default)]
@@ -409,7 +409,7 @@ pub(super) async fn deprecate_proposal(
         return d.rest();
     }
     let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
-    match lt.propose_deprecate(&id, &reason, &actor).await {
+    match lt.propose_deprecate_reviewed(&id, &reason, &actor).await {
         Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
         Err(e) => proposal_conflict_response(&st, &id, e).await,
     }
@@ -1295,15 +1295,15 @@ pub(super) async fn index_view(
 // ---- （spec §六）GET /api/due 到期目录（消费闭环的注入数据面）----
 
 /// GET /api/due 入参：`scope`（可选——尾星语法与 `/api/memories` 同
-/// 口径）；`window_secs`（可选，缺省 86400 = 24h——spec §六缺省窗口，
-/// CLI `--due-window-secs` 缺省同值）。
+/// 口径）；`window_secs`（可选，缺省不限——未 ack 不出局；传值则按秒
+/// 窗口，如 86400 = 24h。CLI `--due-window-secs` 缺省同义）。
 #[derive(Deserialize)]
 pub(super) struct DueQuery {
     scope: Option<String>,
     window_secs: Option<u64>,
 }
 
-/// GET /api/due（spec §六）：到期目录——已触发未 ack 行
+/// GET /api/due（spec §六）：到期目录——已触发未 ack 行（缺省不限时间窗）
 /// （[`StoreBackend::list_fired_triggers`]：`fired_at IS NOT NULL AND
 /// fired_at > now-window AND trigger_at IS NOT NULL`——ack 双置 NULL 天然
 /// 出局）的 `MemoryDto` 列表，fired_at 升序（最老先呈现）。消费面 =
@@ -1356,7 +1356,9 @@ pub(super) async fn due_list(
     if let Some(d) = require_scope_reader(&guard, &scope_bases) {
         return d.rest();
     }
-    let window = p.window_secs.unwrap_or(86_400);
+    let window = p
+        .window_secs
+        .unwrap_or(lingtai_store::backend::DUE_WINDOW_UNBOUNDED);
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let view = guard.scope_view();
     let lt = Arc::clone(&st.lt);

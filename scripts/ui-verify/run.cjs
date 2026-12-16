@@ -359,7 +359,7 @@ async function main() {
   // all = 磁盘上的全部套件（漏登记会静默少跑——static_ui 守卫逐个对账）
   const suites = opt.suite === "all" ? ["pages", "oauth", "console"] : [opt.suite];
   if (suites.includes("pages") && spawnSync("sqlite3", ["--version"]).status !== 0) {
-    skip("页面套件要用 sqlite3 命令直插图谱边——请先安装 sqlite3");
+    skip("页面套件要用 sqlite3 命令直插实体图数据——请先安装 sqlite3");
   }
 
   let browser;

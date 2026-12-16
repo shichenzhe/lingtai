@@ -13,7 +13,6 @@ use crate::run::{
     effective_auth_identities, effective_auth_token, rate_limit_log_plan,
     reject_removed_auth_section, warn_open_bind,
 };
-use crate::session_summary;
 use crate::storage::{
     StorageKind, dream_default_scope, dream_owner, guard_lock_line, open_lingtai,
     storage_capability_line, wire_query_rewriter,
@@ -121,9 +120,9 @@ fn default_scope_follows_dream_default_user() {
     assert_eq!(dream_default_scope(&cfg), "personal:accept");
 }
 
-/// M41（Task 3）：direct 面操作者身份同键同源——`dream_owner` 与
-/// [`dream_default_scope`] 均派生 `[dream] default_user`（写点与采集
-/// owner 同一操作者）；缺省 "default" 现状零漂移（M18 起该面恒
+/// M41（Task 3）：direct 面缺省属主同键同源——`dream_owner` 与
+/// [`dream_default_scope`] 均派生 `[dream] default_user`（写点与缺省
+/// 属主同一操作者）；缺省 "default" 现状零漂移（M18 起该面恒
 /// "default"），accept 部署 owner=accept（跨租户对称性）。改内建缺省
 /// 需同步 mcp `DirectBackend::with_defaults` 的同值镜像（M42 构造
 /// 单点，两侧漂移即缺省部署错位）。
@@ -131,7 +130,7 @@ fn default_scope_follows_dream_default_user() {
 fn dream_owner_follows_dream_default_user() {
     // 缺省形态锁
     assert_eq!(dream_owner(&ServeConfig::default()), "default");
-    // default_user="accept" 部署：direct 面 session_capture 的 owner 位
+    // default_user="accept" 部署：direct 面身份门的缺省属主
     let cfg = parse_cfg("[dream]\ndefault_user = \"accept\"\n");
     assert_eq!(dream_owner(&cfg), "accept");
 }
@@ -359,226 +358,6 @@ fn config_reranker_format_default_tei_cohere_overridable_unknown_rejected() {
     );
 }
 
-// ---- M23（spec §12.19）：[storage.postgres] graph_backend 配置面 ----
-
-/// 缺省 relational（零漂移——未配置时行为 = M23 前现状逐字节）；
-/// 显式两合法值可配。
-#[test]
-fn config_graph_backend_defaults_to_relational() {
-    let cfg = parse_cfg("[storage]\nbackend = \"postgres\"\n");
-    assert_eq!(cfg.storage.postgres.graph_backend, "relational");
-    let cfg = parse_cfg(
-        "[storage]\nbackend = \"postgres\"\n[storage.postgres]\ngraph_backend = \"age\"\n",
-    );
-    assert_eq!(cfg.storage.postgres.graph_backend, "age");
-    let cfg = parse_cfg(
-        "[storage]\nbackend = \"postgres\"\n[storage.postgres]\ngraph_backend = \"relational\"\n",
-    );
-    assert_eq!(cfg.storage.postgres.graph_backend, "relational");
-}
-
-/// M24：`[storage.graph]` 段解析（graph_backend 权威键 +
-/// `[storage.graph.neo4j]` 连接参数）；缺省无段 → graph_backend
-/// None（回落 postgres 键，零漂移）+ neo4j 全空。
-#[test]
-fn config_storage_graph_section_parses() {
-    let cfg = parse_cfg(
-        "[storage]\nbackend = \"sqlite\"\n\
-             [storage.graph]\ngraph_backend = \"neo4j\"\n\
-             [storage.graph.neo4j]\nuri = \"neo4j://127.0.0.1:17687\"\n\
-             user = \"neo4j\"\npassword = \"p\"\n",
-    );
-    assert_eq!(cfg.storage.graph.graph_backend.as_deref(), Some("neo4j"));
-    assert_eq!(
-        cfg.storage.graph.neo4j.uri.as_deref(),
-        Some("neo4j://127.0.0.1:17687")
-    );
-    assert_eq!(cfg.storage.graph.neo4j.user.as_deref(), Some("neo4j"));
-    assert_eq!(cfg.storage.graph.neo4j.password.as_deref(), Some("p"));
-    // 缺省：无段 → None / 全空（回落 [storage.postgres] graph_backend）
-    let cfg = parse_cfg("[storage]\nbackend = \"postgres\"\n");
-    assert_eq!(cfg.storage.graph.graph_backend, None);
-    assert_eq!(cfg.storage.graph.neo4j, Neo4jCfg::default());
-}
-
-/// 未知取值启动明确报错（open 链同源收口——不静默回退缺省，R-M23-5
-/// 口径；M24 起 "neo4j" 为合法值，未知例改用 "falkordb"）；错误文案
-/// 指明键/原值/合法域（含 M24 扩域值）。不可达 DSN：parse 先于连接。
-#[tokio::test]
-async fn factory_postgres_unknown_graph_backend_errors_clearly() {
-    let mut cfg = ServeConfig::default();
-    cfg.storage.backend = "postgres".into();
-    cfg.storage.postgres.dsn = Some("postgresql://u:p@127.0.0.1:1/lingtai".into());
-    cfg.storage.postgres.graph_backend = "falkordb".into();
-    let err = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("未知 graph_backend 必须报错，不得回退缺省"),
-        Err(e) => e,
-    };
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("graph_backend") && msg.contains("falkordb"),
-        "错误应指明键与原值：{msg}"
-    );
-    assert!(
-        msg.contains("relational") && msg.contains("age") && msg.contains("neo4j"),
-        "错误应列出全部合法值（M24 扩域）：{msg}"
-    );
-}
-
-/// AGE 主路径 open 链冒烟（M23）：AGE DSN 真容器（15436 三库矩阵）（`LINGTAI_TEST_AGE_DSN`
-/// skip-if-missing 门）——graph_backend="age" 时 open 成功 = 扩展预检
-/// + 专用池 + 图就位 + 钩子注入 + 启动 rebuild 全链过；门面邻域查询
-/// 可用（空库空集）。**注意**：该容器测试库由 lingtai-graph 的
-/// graph_hits 测试串行锁管理——本用例只读（无写入无 truncate），
-/// 并发只读安全；AGE 容器业务表清理由其夹具自理。
-#[tokio::test]
-async fn factory_postgres_age_backend_opens_end_to_end() {
-    let Ok(dsn) = std::env::var("LINGTAI_TEST_AGE_DSN") else {
-        eprintln!("skip-warn: LINGTAI_TEST_AGE_DSN 未设置，AGE open 链冒烟跳过");
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = ServeConfig::default();
-    cfg.storage.backend = "postgres".into();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.postgres.dsn = Some(dsn);
-    // 15436 AGE 库无 pg_search——tantivy 逃生舱（graph 面与 BM25 通道正交）
-    cfg.storage.postgres.bm25_backend = "tantivy".into();
-    cfg.storage.postgres.graph_backend = "age".into();
-    // M25 真用例探活注记（模板，两处同款）：真 PG 用例若尾部
-    // DROP FORCE / 掐断守卫连接——不置 guard_probe_secs = 0 则
-    // 下一拍探活生产闭包 exit(1) 杀掉整个测试进程（闭包不可注入），
-    // 症状是测试进程消失而非断言失败；置 0 = 逃生舱用法，探活
-    // 判定逻辑由 lingtai-memory pg_facade 用例的注入回调回归。本用例尾部虽
-    // 无 DROP，保守同款（探活任务钉守卫连接至进程存续）。
-    cfg.storage.postgres.guard_probe_secs = 0;
-    let (lt, _kind) = open_lingtai(&cfg).await.expect("AGE open 链全通");
-    let sub = lt.graph_neighborhood(&[], 1, None).await.unwrap();
-    assert!(sub.nodes.is_empty(), "空种子空集（门面委托 AGE 后端）");
-}
-
-// ---- M24（spec §12.20）：[storage.graph] 配置面 + neo4j open 分派 ----
-
-/// `LINGTAI_TEST_NEO4J_URI`（neo4j://user:pass@host:port）→ 工厂
-/// 配置形态（uri/user/password 三键拆出）。
-fn neo4j_env_cfg() -> Option<Neo4jCfg> {
-    let uri = std::env::var("LINGTAI_TEST_NEO4J_URI").ok()?;
-    let (scheme, rest) = uri.split_once("://")?;
-    let (userinfo, host) = rest.split_once('@')?;
-    let (user, pass) = userinfo.split_once(':')?;
-    Some(Neo4jCfg {
-        uri: Some(format!("{scheme}://{host}")),
-        user: Some(user.to_string()),
-        password: Some(pass.to_string()),
-    })
-}
-
-/// sqlite + age → 明确报错（AGE 图与业务表同库同事务前提，R-M23-2；
-/// 文案指路 neo4j/relational——配置语义明确铁则）。
-#[tokio::test]
-async fn factory_sqlite_age_rejected_clearly() {
-    let mut cfg = ServeConfig::default();
-    let dir = tempfile::tempdir().unwrap();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.graph.graph_backend = Some("age".into());
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("sqlite + age 必须报错，不得静默组合"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        msg.contains("age") && msg.contains("仅 postgres 存储可用"),
-        "文案指明 age 的存储前提：{msg}"
-    );
-    assert!(
-        msg.contains("neo4j") && msg.contains("relational"),
-        "文案指路合法替代：{msg}"
-    );
-}
-
-/// neo4j 参数缺失：uri/user/password 缺任一 → 启动指名报错（R-M24-2
-/// 三键必填——不静默回落 relational）。
-#[tokio::test]
-async fn factory_neo4j_missing_params_error_names_key() {
-    let dir = tempfile::tempdir().unwrap();
-    // 全缺 → 点名 uri
-    let mut cfg = ServeConfig::default();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.graph.graph_backend = Some("neo4j".into());
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("缺参必须报错，不得静默回落"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        msg.contains("graph_backend") && msg.contains("uri 未配置"),
-        "全缺点名 uri：{msg}"
-    );
-    // 有 uri 缺 user → 点名 user
-    cfg.storage.graph.neo4j.uri = Some("neo4j://127.0.0.1:1".into());
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("缺参必须报错，不得静默回落"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(msg.contains("user 未配置"), "缺 user 点名 user：{msg}");
-    // 有 uri/user 缺 password → 点名 password
-    cfg.storage.graph.neo4j.user = Some("neo4j".into());
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("缺参必须报错，不得静默回落"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        msg.contains("password 未配置"),
-        "缺 password 点名 password：{msg}"
-    );
-}
-
-/// neo4j 连不上（死端口）→ 启动明确报错（R-M24-2：不静默回落
-/// relational）；密码不随错误链泄漏（userinfo 脱敏）。
-#[tokio::test]
-async fn factory_neo4j_unreachable_errors_clearly() {
-    let mut cfg = ServeConfig::default();
-    let dir = tempfile::tempdir().unwrap();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.graph.graph_backend = Some("neo4j".into());
-    cfg.storage.graph.neo4j = Neo4jCfg {
-        uri: Some("neo4j://neo4j:S3cret-pass@127.0.0.1:1".into()),
-        user: Some("neo4j".into()),
-        password: Some("x".into()),
-    };
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("死端口必须报错，不得静默回落 relational"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        msg.contains("graph_backend") && msg.contains("neo4j"),
-        "文案点名配置键与后端：{msg}"
-    );
-    assert!(!msg.contains("S3cret-pass"), "密码不随错误链泄漏：{msg}");
-    assert!(msg.contains("***@127.0.0.1:1"), "脱敏 uri 保留定位：{msg}");
-}
-
-/// **解耦首例端到端**（R-M24-2：sqlite 库 + Neo4j 图合法组合）：
-/// `LINGTAI_TEST_NEO4J_URI` skip-if-missing——open 全链（参数校验 →
-/// attach 探测 → sqlite store → 启动 rebuild → 门面挂载）成功，
-/// 门面邻域查询委托 Neo4j 后端（空库空集）。
-#[tokio::test]
-async fn factory_sqlite_neo4j_opens_end_to_end() {
-    let Some(n4cfg) = neo4j_env_cfg() else {
-        eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，sqlite+neo4j open 链冒烟跳过");
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = ServeConfig::default();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.graph.graph_backend = Some("neo4j".into());
-    cfg.storage.graph.neo4j = n4cfg;
-    let (lt, kind) = open_lingtai(&cfg)
-        .await
-        .expect("sqlite + neo4j open 链全通");
-    assert_eq!(kind, StorageKind::Sqlite, "存储面 sqlite 不因图后端改变");
-    let sub = lt.graph_neighborhood(&[], 1, None).await.unwrap();
-    assert!(sub.nodes.is_empty(), "空种子空集（门面委托 Neo4j 后端）");
-}
-
 // ---- M8-T1：[server] auth_token 配置面 + 生效值校验 ----
 
 /// auth_token 可选：缺省/段缺失 = None（鉴权关闭，现状兼容）；显式给值生效。
@@ -714,21 +493,20 @@ fn effective_auth_token_rejects_unsafe_charset_at_startup() {
 
 // ---- M5-T1：[search] 检索加权配置 ----
 
-/// （M95，spec §3.3）`[mcp]` 节解析：段缺失 = 缺省 `skills_supply: true`
-/// （零漂移——既有部署无此节照常供给）；显式 `false` 生效（企业自审
-/// 场景关 capabilities 广告）。
+/// `[mcp]` 节解析：段缺失 = 缺省 `skills_supply: false`（原生 skills
+/// 通道显式开启）；显式 `true` 生效。
 #[test]
-fn config_mcp_skills_supply_defaults_true_and_overridable() {
-    assert!(ServeConfig::default().mcp.skills_supply, "缺省 true");
+fn config_mcp_skills_supply_defaults_false_and_overridable() {
+    assert!(!ServeConfig::default().mcp.skills_supply, "缺省 false");
     // 段缺失 → 缺省（serde(default)，与既有段语义一致）
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
-    assert!(cfg.mcp.skills_supply, "段缺失 → 缺省 true（零漂移）");
-    // 显式 false 生效
-    let cfg = parse_cfg("[mcp]\nskills_supply = false\n");
-    assert!(!cfg.mcp.skills_supply, "显式 false 生效（企业自审）");
-    // 显式 true 同缺省
+    assert!(!cfg.mcp.skills_supply, "段缺失 → 缺省 false");
+    // 显式 true 生效
     let cfg = parse_cfg("[mcp]\nskills_supply = true\n");
-    assert!(cfg.mcp.skills_supply);
+    assert!(cfg.mcp.skills_supply, "显式 true 生效");
+    // 显式 false 同缺省
+    let cfg = parse_cfg("[mcp]\nskills_supply = false\n");
+    assert!(!cfg.mcp.skills_supply);
 }
 
 /// 缺省 = 校准落定 0.1/0/τ30（M12，spec §12.8-1 矩阵 + 冻结验收的
@@ -743,7 +521,6 @@ fn config_search_defaults_mild_and_overridable() {
     assert_eq!(
         ServeConfig::default().search,
         SearchCfg {
-            exposure_log: true,
             confidence_hint: true,
             rerank_score_min: 0.0,
             recency_weight: 0.1,
@@ -1016,36 +793,6 @@ async fn wire_query_rewriter_double_gate_matrix() {
     assert!(out.rewritten_query.is_none(), "无 chat → 恒关");
 }
 
-// ---- M13-TB：[gen] L0 会话摘要配置 ----
-
-/// 缺省 = l0 开 / 8 会话 / 15 行（spec §12.9-2）；段缺失或部分键 →
-/// 缺省；显式覆盖生效（false = 端点 404 语义）。
-#[test]
-fn config_gen_defaults_and_overrides() {
-    assert_eq!(
-        ServeConfig::default().r#gen,
-        GenCfg {
-            l0: true,
-            l0_sessions: 8,
-            l0_lines: 15
-        },
-        "缺省 = l0 开 + 8 会话 + 15 行"
-    );
-    // 段缺失 → 缺省（serde(default)，与既有段语义一致）
-    let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
-    assert_eq!(cfg.r#gen, GenCfg::default());
-    // 部分键覆盖：未给键取缺省
-    let cfg = parse_cfg("[gen]\nl0_sessions = 12\n");
-    assert!(cfg.r#gen.l0);
-    assert_eq!(cfg.r#gen.l0_sessions, 12);
-    assert_eq!(cfg.r#gen.l0_lines, 15);
-    // 全键显式
-    let cfg = parse_cfg("[gen]\nl0 = false\nl0_sessions = 3\nl0_lines = 7\n");
-    assert!(!cfg.r#gen.l0, "false = 端点 404（R-M13-6）");
-    assert_eq!(cfg.r#gen.l0_sessions, 3);
-    assert_eq!(cfg.r#gen.l0_lines, 7);
-}
-
 // ---- M14（spec §12.10-4）：[dream] invalidate_on_rewrite 两态 ----
 
 /// 缺省 true（缺省行为变化经用户显式批准——铁则例外裁定）；段缺失/
@@ -1061,9 +808,9 @@ fn config_dream_invalidate_on_rewrite_two_states() {
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
     assert!(cfg.dream.invalidate_on_rewrite, "段缺失 → 缺省开");
     // 部分键：本键缺失 → 缺省；其余 dream 键不受扰
-    let cfg = parse_cfg("[dream]\naudit_sample = 5\n");
+    let cfg = parse_cfg("[dream]\nupgrade_scan = 5\n");
     assert!(cfg.dream.invalidate_on_rewrite);
-    assert_eq!(cfg.dream.audit_sample, 5);
+    assert_eq!(cfg.dream.upgrade_scan, 5);
     // 显式关
     let cfg = parse_cfg("[dream]\ninvalidate_on_rewrite = false\n");
     assert!(
@@ -1087,9 +834,9 @@ fn config_dream_audit_on_write_two_states() {
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
     assert!(cfg.dream.audit_on_write, "段缺失 → 缺省开");
     // 部分键：本键缺失 → 缺省；其余 dream 键不受扰
-    let cfg = parse_cfg("[dream]\naudit_sample = 5\n");
+    let cfg = parse_cfg("[dream]\nupgrade_scan = 5\n");
     assert!(cfg.dream.audit_on_write);
-    assert_eq!(cfg.dream.audit_sample, 5);
+    assert_eq!(cfg.dream.upgrade_scan, 5);
     // 显式关
     let cfg = parse_cfg("[dream]\naudit_on_write = false\n");
     assert!(
@@ -1100,8 +847,9 @@ fn config_dream_audit_on_write_two_states() {
 
 // ---- M44（spec §2.2）：[dream] 晋升级五键 ----
 
-/// M44（spec §2.2/§3.2）晋升级配置面：`promote`（缺省 true，false
-/// 整体短路零漂移）/ `promote_scan`（缺省 500，0=关——沿
+/// M44（spec §2.2/§3.2）晋升级配置面：`promote`（缺省 false——总开关
+/// 缺省锁另见 [`dream_promote_defaults_off`]；false 整体短路零漂移）/
+/// `promote_scan`（缺省 500，0=关——沿
 /// `upgrade_scan` 先例）/ `promote_confidence_floor`（L1 低置信
 /// 人审阈，缺省 0.7）/ `generalize_confidence_floor`（L2 人审阈，
 /// 缺省 0.8——team 广播面更宽故更严）/ `promote_dedup_sim`（目标库
@@ -1114,11 +862,12 @@ fn config_dream_audit_on_write_two_states() {
 /// `rrf_k` 先例）。
 #[test]
 fn config_dream_promote_five_keys_defaults_override_clamp_and_nan() {
-    // 缺省形态锁：true/500/0.7/0.8/0.6（spec §2.2 表 + §3.2 的 0.8）
+    // 缺省形态锁：false/500/0.7/0.8/0.6（promote 总开关缺省锁另见
+    // dream_promote_defaults_off；余五键 spec §2.2 表 + §3.2 的 0.8）
     let d = ServeConfig::default().dream;
     assert!(
-        d.promote,
-        "缺省开（无 project ACL 行的部署全程零动作——缺省零漂移由 ACL 门保证，spec §2.1）"
+        !d.promote,
+        "缺省关（显式开才跑）——无 project ACL 行的部署开启后亦全程零动作，spec §2.1"
     );
     assert_eq!(d.promote_scan, 500);
     assert_eq!(d.promote_confidence_floor, 0.7);
@@ -1128,7 +877,7 @@ fn config_dream_promote_five_keys_defaults_override_clamp_and_nan() {
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
     assert_eq!(cfg.dream.promote_floors(), (0.7, 0.8, 0.6));
     assert!(validate_dream_promote_floats(&cfg).is_ok());
-    // 显式覆盖：promote=false（第八 pass 整体短路）+ 非缺省 scan/floors
+    // 显式覆盖：promote=false（第六 pass 整体短路）+ 非缺省 scan/floors
     let cfg = parse_cfg(
         "[dream]\npromote = false\npromote_scan = 100\n\
              promote_confidence_floor = 0.55\ngeneralize_confidence_floor = 0.95\n\
@@ -1168,6 +917,20 @@ fn config_dream_promote_five_keys_defaults_override_clamp_and_nan() {
     assert!(toml::from_str::<ServeConfig>("[dream]\npromote_scan = 1.5\n").is_err());
 }
 
+/// promote 缺省关（显式开才跑）：个人/缺省团队部署每轮 chat 调用
+/// 纯成本而收益兑现不了；其余五键缺省不动（零漂移）。
+#[test]
+fn dream_promote_defaults_off() {
+    let d = DreamCfg::default();
+    assert!(!d.promote, "promote 缺省关（显式开才跑）");
+    // 其余五键缺省不动
+    assert_eq!(d.promote_scan, 500);
+    assert!((d.promote_confidence_floor - 0.7).abs() < f64::EPSILON);
+    assert!((d.generalize_confidence_floor - 0.8).abs() < f64::EPSILON);
+    assert!(d.generalize_require_approval);
+    assert!((d.promote_dedup_sim - 0.6).abs() < f64::EPSILON);
+}
+
 // ---- M46（spec 2026-11-24）：[dream.entity_graph] 两键 ----
 
 /// M46 实体图谱配置面：`enabled`（**缺省 false**——逐记忆 LLM 成本
@@ -1199,9 +962,28 @@ fn config_dream_entity_graph_defaults_override_and_clamp() {
     assert!(toml::from_str::<ServeConfig>("[dream.entity_graph]\nhops = -1\n").is_err());
     assert!(toml::from_str::<ServeConfig>("[dream.entity_graph]\nhops = 1.5\n").is_err());
     // 与 [dream] 平级键互不扰（部分段缺省）
-    let cfg = parse_cfg("[dream]\naudit_sample = 5\n[dream.entity_graph]\nenabled = true\n");
+    let cfg = parse_cfg("[dream]\nupgrade_scan = 5\n[dream.entity_graph]\nenabled = true\n");
     assert!(cfg.dream.entity_graph.enabled);
-    assert_eq!(cfg.dream.audit_sample, 5);
+    assert_eq!(cfg.dream.upgrade_scan, 5);
+}
+
+/// 已退役的两个键不再可解析：存量配置带着它们启动会失败，错误里报出
+/// 键名（不设兼容期）。
+#[test]
+fn retired_audit_keys_are_rejected_with_key_name() {
+    let e = toml::from_str::<ServeConfig>("[dream]\naudit_sample = 5\n").unwrap_err();
+    assert!(e.to_string().contains("audit_sample"), "{e}");
+    let e =
+        toml::from_str::<ServeConfig>("[governance]\naudit_auto_confidence = 0.7\n").unwrap_err();
+    assert!(e.to_string().contains("audit_auto_confidence"), "{e}");
+}
+
+/// 已退役的 `[gen]` 段（L0 会话摘要）不再可解析：存量配置带着它启动
+/// 会失败，错误里报出段名（不设兼容期；L0 会话摘要端点已随段退役）。
+#[test]
+fn retired_gen_section_is_rejected_with_section_name() {
+    let e = toml::from_str::<ServeConfig>("[gen]\nl0 = true\n").unwrap_err();
+    assert!(e.to_string().contains("gen"), "{e}");
 }
 
 // ---- 参考配置件：config.example.toml / config.server.example.toml ----
@@ -1228,13 +1010,12 @@ fn effective_keys(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
-/// 参考配置件全键清单：结构体族中**有具体缺省值**的键（67 具名——
+/// 参考配置件全键清单：结构体族中**有具体缺省值**的键（
 /// `ingest.agents`/`governance.require_approval`/`server.trusted_proxies`
 /// 缺省空数组，不产
 /// dotted path，值层由缺省全等断言覆盖）。缺省 = 不写的能力段
-/// （`[llm.*]`/`[auth.ldap]`/`[auth.oauth]`/`[search.type_weights]`/
-/// `[storage.graph]` 族与可选键如 `server.auth_token`/
-/// `dream.encode_prompt`）以注释示例文档化，不在生效集。结构体族新增
+/// （`[llm.*]`/`[auth.ldap]`/`[auth.oauth]`/`[search.type_weights]` 与可选键如
+/// `server.auth_token`/`dream.encode_prompt`）以注释示例文档化，不在生效集。结构体族新增
 /// 键须同步本清单与两件参考配置——本测试族即守卫（键拼错会被 serde
 /// 静默吞掉〔结构体族不 deny 未知键〕，生效集比对才是「可解析」的
 /// 真守卫；缺省值漂移由缺省全等断言拦截）。
@@ -1252,7 +1033,6 @@ fn reference_config_effective_keys() -> Vec<String> {
         "storage.data_dir",
         "storage.postgres.max_pool",
         "storage.postgres.bm25_backend",
-        "storage.postgres.graph_backend",
         "storage.postgres.guard_probe_secs",
         // [backup]
         "backup.strategy",
@@ -1261,7 +1041,6 @@ fn reference_config_effective_keys() -> Vec<String> {
         // [dream]
         "dream.schedule_secs",
         "dream.default_user",
-        "dream.audit_sample",
         "dream.upgrade_scan",
         "dream.merge_scan",
         "dream.redact",
@@ -1273,20 +1052,10 @@ fn reference_config_effective_keys() -> Vec<String> {
         "dream.promote_confidence_floor",
         "dream.generalize_confidence_floor",
         "dream.promote_dedup_sim",
-        // [dream.link] / [dream.entity_graph] / [dream.feedback]
-        "dream.link.top_n",
-        "dream.link.sim_floor",
+        // [dream.entity_graph]
         "dream.entity_graph.enabled",
         "dream.entity_graph.hops",
-        "dream.feedback.rejected_floor",
-        "dream.feedback.actors_floor",
-        "dream.feedback.window_days",
-        // [gen]
-        "gen.l0",
-        "gen.l0_sessions",
-        "gen.l0_lines",
         // [search]
-        "search.exposure_log",
         "search.confidence_hint",
         "search.rerank_score_min",
         "search.recency_weight",
@@ -1351,8 +1120,6 @@ fn assert_capability_sections_documented(raw: &str) {
         "[llm.reranker]",
         "[llm.vision]",
         "[search.type_weights]",
-        "[storage.graph]",
-        "[storage.graph.neo4j]",
         "[ingest.roots]",
     ] {
         let documented = format!("# {section}");
@@ -1364,7 +1131,7 @@ fn assert_capability_sections_documented(raw: &str) {
 }
 
 /// 参考配置件锁（本地件）：「全部文档化键可解析 + 缺省值与代码缺省
-/// 一致」——生效键集 = 全键清单（80 具名键），整件解析值与
+/// 一致」——生效键集 = 全键清单，整件解析值与
 /// [`ServeConfig::default`] **全等**（复制本件为 config.toml 即得缺省
 /// 行为）。
 #[test]
@@ -1418,7 +1185,7 @@ model = "vlm"
 }
 
 /// 参考配置件锁（PG 模板件）：生效键集 = 全键清单 + `storage.postgres.dsn`
-/// 占位（81 具名键——与本地件同清单，部署差异仅 `storage.backend` 值
+/// 占位（与本地件同清单，部署差异仅 `storage.backend` 值
 ///（"postgres"）与 dsn 两处），其余键生效值与代码缺省全等。
 #[test]
 fn server_example_template_parses() {
@@ -1881,7 +1648,6 @@ async fn factory_pg_backend_integration_env_gated() {
         let app = build_router(AppState {
             lt: Arc::clone(&lt),
             governance: governance::GovernanceGate::default(),
-            session_summary: session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -2586,27 +2352,6 @@ async fn effective_auth_identities_db_backed_two_sources() {
     );
 }
 
-// ---- 反馈隔离级（[dream.feedback]）配置面 ----
-
-/// 段缺失/键缺失 = 缺省（floor 0 = 整级关零漂移；actors 2；window 7d）；
-/// 显式配置完整解析。
-#[test]
-fn dream_feedback_cfg_defaults_and_parses() {
-    assert_eq!(
-        parse_cfg("").dream.feedback,
-        DreamFeedbackCfg {
-            rejected_floor: 0,
-            actors_floor: 2,
-            window_days: 7,
-        }
-    );
-    let cfg =
-        parse_cfg("[dream.feedback]\nrejected_floor = 3\nactors_floor = 4\nwindow_days = 14\n");
-    assert_eq!(cfg.dream.feedback.rejected_floor, 3);
-    assert_eq!(cfg.dream.feedback.actors_floor, 4);
-    assert_eq!(cfg.dream.feedback.window_days, 14);
-}
-
 // ---- 批 15b C2：[search] backfill_secs 嵌入回填调度配置面 ----
 
 /// 缺省 300 开（停机/失败窗口的缺行由周期回填收敛）；0=显式关闭；
@@ -2639,8 +2384,6 @@ fn unknown_keys_are_rejected_in_every_section() {
         "[auth.oauth]",
         "[storage]",
         "[storage.postgres]",
-        "[storage.graph]",
-        "[storage.graph.neo4j]",
         "[backup]",
         "[llm]",
         "[llm.chat]",
@@ -2648,11 +2391,8 @@ fn unknown_keys_are_rejected_in_every_section() {
         "[llm.embedding]",
         "[llm.reranker]",
         "[llm.vision]",
-        "[gen]",
         "[dream]",
-        "[dream.link]",
         "[dream.entity_graph]",
-        "[dream.feedback]",
         "[search]",
         "[search.type_weights]",
         "[governance]",
@@ -2703,6 +2443,47 @@ fn unknown_keys_are_rejected_in_every_section() {
             .unwrap_or_default();
         assert!(
             err.contains(&format!("unknown field `{key}`")),
+            "已退役键应被拒且指名：{src:?}（{key}）→ {err}"
+        );
+    }
+}
+
+/// 已退役的曝光日志与反馈隔离级、软失效全自动三键：配置里残留即解析
+/// 失败并指名键（不设兼容期）。
+#[test]
+fn retired_feedback_keys_are_rejected() {
+    for (src, key) in [
+        ("[search]\nexposure_log = false\n", "exposure_log"),
+        ("[dream.feedback]\nrejected_floor = 3\n", "feedback"),
+        ("[governance]\nauto_invalidate = true\n", "auto_invalidate"),
+    ] {
+        let err = toml::from_str::<ServeConfig>(src).expect_err("退役键应被拒");
+        assert!(
+            err.to_string().contains(&format!("unknown field `{key}`")),
+            "已退役键应被拒且指名：{src:?}（{key}）→ {err}"
+        );
+    }
+}
+
+/// 已退役的记忆图谱配置（图后端回落键、图谱权威段、Neo4j 连接参数、
+/// 链接级参数段）：配置里残留即解析失败并指名键（不设兼容期）。
+#[test]
+fn retired_memory_graph_keys_are_rejected() {
+    for (src, key) in [
+        (
+            "[storage.postgres]\ngraph_backend = \"relational\"\n",
+            "graph_backend",
+        ),
+        ("[storage.graph]\ngraph_backend = \"neo4j\"\n", "graph"),
+        (
+            "[storage.graph.neo4j]\nuri = \"neo4j://127.0.0.1:7687\"\n",
+            "graph",
+        ),
+        ("[dream.link]\ntop_n = 4\n", "link"),
+    ] {
+        let err = toml::from_str::<ServeConfig>(src).expect_err("退役键应被拒");
+        assert!(
+            err.to_string().contains(&format!("unknown field `{key}`")),
             "已退役键应被拒且指名：{src:?}（{key}）→ {err}"
         );
     }

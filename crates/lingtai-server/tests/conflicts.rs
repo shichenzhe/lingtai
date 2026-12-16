@@ -31,7 +31,6 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
-use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, build_router};
 use lingtai_store::backend::StoreBackend;
 use lingtai_types::model::{
@@ -48,7 +47,6 @@ fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
         system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: GenState::default(),
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,

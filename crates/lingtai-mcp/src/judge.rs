@@ -31,8 +31,9 @@ pub trait ConfidenceJudge: Send + Sync {
 /// 前段足以下判，避免长文本的整段 token 开销。
 const JUDGE_INPUT_MAX_CHARS: usize = 4000;
 
-/// 判定调用输出 token 上限（单个小 JSON 对象）。
-const JUDGE_MAX_TOKENS: u32 = 256;
+/// 判定调用输出 token 上限：正文只有一个小 JSON 对象，余量留给思维链
+/// 模型的推理 token——它计入输出上限，挤占后正文被截断、判定失败。
+const JUDGE_MAX_TOKENS: u32 = 4096;
 
 /// 模型判定器：持独立 ChatClient 实例（超时收紧由构造方负责——
 /// AddExtractor 先例）。
@@ -60,6 +61,18 @@ impl ConfidenceJudge for LlmConfidenceJudge {
             )
             .await?;
         parse_score(&raw)
+    }
+}
+
+/// 经共享判定槽求置信度：槽内无判定器 → 缺省分（与无判定器的新增写入
+/// 同语义）；判定器在场取其分，其失败连根因上抛（告警由调用方打）。
+pub(crate) async fn slot_judge(
+    slot: &crate::direct::JudgeSlot,
+    input: &JudgeInput<'_>,
+) -> anyhow::Result<f64> {
+    match crate::direct::slot_take(slot) {
+        Some(judge) => judge.judge(input).await,
+        None => Ok(DEFAULT_ADD_CONFIDENCE),
     }
 }
 

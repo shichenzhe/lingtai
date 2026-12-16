@@ -13,8 +13,9 @@ pub use lingtai_store::backend::{EVENT_MEMORY_ACK, EVENT_MEMORY_DUE};
 /// rewrite 软失效联动的审计事件 kind：payload 带 machine/session 标识与
 /// 截断的 memory_ids + overflow 计数。
 pub const EVENT_MEMORIES_INVALIDATED: &str = "memories.invalidated";
-/// dream 四管道（encode/merge/upgrade/profile）产出自动批准时照落的
-/// 审计事件 kind：payload 带 pipeline / reason（`auto:` 前缀）/ memory_id。
+/// dream 侧（encode / upgrade / profile / promote 与 on-write 横向对账）
+/// 自动批准时照落的审计事件 kind：payload 带 pipeline / reason（`auto:`
+/// 前缀）/ memory_id。
 pub const EVENT_MEMORIES_APPROVED: &str = "memories.approved";
 /// 用户写入面自动审后**仍 pending** 的人审介入信号事件 kind：payload 带
 /// memory_id/scope——added 是「等人审」信号非入库流水，自动批不落。
@@ -29,11 +30,11 @@ pub const EVENT_MEMORY_EDIT_APPLIED: &str = "memory.edit_applied";
 pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
 /// 记忆弃用提案经人批 apply（单事务置状态）的审计事件 kind。
 pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
-/// 检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
+/// 检索反馈信号事件 kind——已退役，仅供读取存量（目录项与审计白名单
+/// 在用）；payload 带 memory_id / signal / query / rank / source。
 pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
-/// 检索曝光事件 kind（spec 2026-12-08-exposure-signals：用户面检索
-/// 每次一条，带 rank 的曝光分母——去偏/FSRS 的燃料）：payload 带
-/// query 与 hits [{memory_id, rank}]（截 20 + overflow）。
+/// 检索曝光事件 kind——已退役，仅供读取存量（目录项与留存白名单在用）；
+/// payload 带 query 与 hits [{memory_id, rank}]（截 20 + overflow）。
 pub const EVENT_MEMORY_EXPOSED: &str = "memory.exposed";
 /// 矛盾记录落表（conflicts 行追加）时照落的事件 kind：payload 带
 /// conflict_id/left/right/kind（right 单侧形态显式 null）。
@@ -42,8 +43,8 @@ pub const EVENT_CONFLICT_OPENED: &str = "conflicts.opened";
 /// payload 带 conflict_id/action/keep/actor；失败仅 warn 不炸响应。
 pub const EVENT_CONFLICT_RESOLVED: &str = "conflicts.resolved";
 /// dream 产出遥测门告警事件 kind（monitor 调度器单点落）：payload 带
-/// rule（encode_zero_yield / encode_llm_error_ewma）与触发读数；
-/// actor = "monitor"。
+/// rule（encode_zero_yield / encode_llm_error_ewma / encode_check_error_ewma）
+/// 与触发读数；actor = "monitor"。
 pub const EVENT_MONITOR_ALERT: &str = "monitor.alert";
 /// events 分级保留自审计事件 kind（events_retention 调度器单点落，
 /// spec 2026-12-08-events-retention）：payload 带 kind/deleted/before；

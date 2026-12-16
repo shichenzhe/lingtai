@@ -52,11 +52,11 @@ pub enum Command {
     /// 向量嵌入回填（REST 调 POST /api/admin/embed-backfill；服务端持有 embedder）
     Embed(EmbedArgs),
     /// skill 目录面——active procedural 记忆的
-    /// `lingtai-<id>：description` 行目录（hooks 会话注入用；与
-    /// skill_list 工具同源）。
+    /// `<id>：description` 行目录（hooks 会话注入用；description
+    /// 与原生 skills 的 frontmatter 同源）。
     Skills(SkillsArgs),
     /// 到期目录面——已触发未 ack 的提醒行
-    /// `lingtai-<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
+    /// `<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
     /// 会话注入用；空结果零输出——hook 契约零噪音）。
     Due(DueArgs),
     /// 交接单域命令组：inbox（发给我的活跃交接单目录——hooks 会话注入用）
@@ -64,11 +64,7 @@ pub enum Command {
         #[command(subcommand)]
         command: HandoffCommand,
     },
-    /// 共享记忆 OKF 文件树拉取（离线检索兜底；--out 缺省 [client]
-    ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
-    Pull(PullArgs),
-    /// 从 active 记忆生成 Agent 规则/产物文件（AGENTS.md / CLAUDE.md /
-    /// Cursor rules / skills / 微调 JSONL；REST 拉取）
+    /// 从 active 记忆生成 Agent 规则文件（AGENTS.md / CLAUDE.md；REST 拉取）
     Generate(GenerateArgs),
     /// 检索质量评测（自起临时 serve，seeded 数据集，recall@k / MRR；
     ///   --dataset-file 外部数据集，公开基准对齐）
@@ -130,8 +126,7 @@ pub enum ConfigCommands {
     Init,
     /// 查看当前配置
     Show,
-    /// 设置配置项（server_url | gateway_bind | default_user | auth_token |
-    ///   shared_cache_dir）
+    /// 设置配置项（server_url | gateway_bind | default_user | auth_token）
     Set { key: String, value: String },
 }
 
@@ -191,12 +186,15 @@ pub struct DoctorArgs {
     pub config: Option<PathBuf>,
 }
 
-/// install 子命令 payload（纯接线动作，不读客户端配置）。
+/// install 子命令 payload（缺省直连形态解析客户端配置；`--gateway` 纯接线动作）。
 #[derive(Debug, Args)]
 pub struct InstallArgs {
     /// 目标客户端（claude-code 全套 / codex / cursor / gemini-cli / opencode）
     #[arg(value_enum)]
     pub target: InstallTarget,
+    /// 写 stdio 网关条目（lingtai local）；缺省写直连 serve /mcp 的远程条目
+    #[arg(long)]
+    pub gateway: bool,
 }
 
 /// uninstall 子命令 payload（纯接线动作，不读客户端配置）。
@@ -374,12 +372,10 @@ pub struct IngestArgs {
 /// generate 子命令 payload。
 #[derive(Debug, Args)]
 pub struct GenerateArgs {
-    /// 生成目标：agents-md | claude-md | cursor-rules | skill-md | finetune-data
+    /// 生成目标：agents-md | claude-md
     #[arg(long, value_enum)]
     pub target: GenerateTarget,
-    /// 输出路径（agents-md / claude-md 是文件，缺省 ./AGENTS.md 与
-    /// ./CLAUDE.md；cursor-rules 是目录，缺省 ./.cursor/rules；skill-md
-    /// 缺省 ./.claude/skills；finetune-data 缺省 ./finetune-data.jsonl）
+    /// 输出路径（两 target 均是文件，缺省 ./AGENTS.md 与 ./CLAUDE.md）
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// scope 过滤（缺省跨全部 scope）
@@ -401,15 +397,6 @@ pub struct GenerateArgs {
     /// to_agent
     #[arg(long)]
     pub agent: Option<String>,
-    /// 每条记忆生成的查询数（仅 finetune-data 生效，缺省 2）
-    #[arg(long)]
-    pub per_memory: Option<usize>,
-    /// 每查询 hard negative 数上限（仅 finetune-data 生效，缺省 7）
-    #[arg(long)]
-    pub negatives: Option<usize>,
-    /// 记忆条数上限（仅 finetune-data 生效，缺省不限）
-    #[arg(long)]
-    pub limit: Option<usize>,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -435,9 +422,13 @@ pub struct DueArgs {
     /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
     #[arg(long)]
     pub scope: Option<String>,
-    /// 到期窗口秒数（缺省 86400 = 24h——窗口外已触发行出局）
-    #[arg(long, default_value_t = 86_400)]
-    pub due_window_secs: u64,
+    /// 到期窗口秒数（缺省不传 = 不限——已触发未 ack 的提醒全部列出；
+    /// 传值则只列窗口内触发的，如 604800 = 近 7 天）
+    #[arg(long)]
+    pub due_window_secs: Option<u64>,
+    /// 最多输出行数（缺省 200；会话启动 hook 传 30）
+    #[arg(long, default_value_t = 200)]
+    pub max_lines: usize,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -479,17 +470,6 @@ pub struct EmbedArgs {
     /// --force 从指定游标续跑（上次中断时提示的游标，如 m:01… / t:01…）
     #[arg(long, requires = "force")]
     pub cursor: Option<String>,
-    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-}
-
-/// pull 子命令 payload。
-#[derive(Debug, Args)]
-pub struct PullArgs {
-    /// 输出根目录
-    #[arg(long)]
-    pub out: Option<PathBuf>,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -571,9 +551,9 @@ pub struct EvalArgs {
     /// 检索命中的 touch_accessed 回写互相污染 recency 底账）
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
-    /// 播种/复用完成后、首查询前的边集收敛等待上限秒数（GET
-    /// /api/graph?seed=&hops=1 轮询，5s 间隔，读数连续两个间隔不变即
-    /// 收敛；0=不等待）
+    /// 播种/复用完成后、首查询前的 encode 收敛等待上限秒数（只对
+    /// --sow pipeline 生效：轮询 dream.encode 累计扫描数至播种段数，5s 间隔；
+    /// 0=不等待）
     #[arg(long, default_value_t = 0)]
     pub warmup_secs: u64,
     /// PG 评测库 DSN：eval 临时 serve 起在
@@ -614,6 +594,15 @@ pub struct EvalArgs {
     /// 生效，缺省关 = 零漂移（零新增检索调用、报告零新键）
     #[arg(long)]
     pub qa_bootstrap_context: bool,
+    /// QA 上下文实体图臂：--qa-judge 的生成上下文在 title+body（与
+    /// transcript 块）之后追加 graph_hits 三元组文本（`实体 -谓词-> 实体`，
+    /// 逐 personal scope 锚定取数——serve 需 `[dream.entity_graph]`
+    /// enabled 且库有实体行）；臂间唯一差异 = 该块之有无；检索打分
+    /// （r@k/MRR）不受影响；报告 qa_judge 块加 context_graph: true 键；
+    /// 仅 --qa-judge 开时生效，缺省关 = 零漂移（零新增 REST 调用、报告
+    /// 零新键）
+    #[arg(long)]
+    pub qa_context_graph: bool,
     /// QA 逐查询分数明细（体积面收窄，opt-in）：报告 qa_judge 块
     /// 加 per_query 数组（元素 {idx, subset, score}——idx 与源数据集
     /// queries 行对齐，事后 join 文本可做任意拆分）；LOCOMO n≈1297 时
@@ -720,17 +709,6 @@ pub enum GenerateTarget {
     /// 装载；仅缺省输出文件名不同）
     #[value(name = "claude-md")]
     ClaudeMd,
-    /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
-    #[value(name = "cursor-rules")]
-    CursorRules,
-    /// skill 目录树（每条 active procedural 记忆一目录 lingtai-<id>/SKILL.md，
-    /// agentskills.io 开放标准，Claude Code 等客户端直接装载）
-    #[value(name = "skill-md")]
-    SkillMd,
-    /// 微调数据集 JSONL（每条 active 记忆 LLM 生成 N 查询 + 检索取 hard
-    /// negatives，FlagEmbedding 格式）
-    #[value(name = "finetune-data")]
-    FinetuneData,
 }
 
 /// install/uninstall 的目标客户端（flag 值是对外契约）。
@@ -1019,9 +997,9 @@ mod tests {
             "lingtai",
             "generate",
             "--target",
-            "cursor-rules",
+            "agents-md",
             "--out",
-            "/tmp/rules",
+            "/tmp/AGENTS.md",
             "--scope",
             "team:eng",
             "--project",
@@ -1040,13 +1018,10 @@ mod tests {
                 project,
                 machine,
                 agent,
-                per_memory: _,
-                negatives: _,
-                limit: _,
                 ..
             }) => {
-                assert!(matches!(target, GenerateTarget::CursorRules));
-                assert_eq!(out, Some(PathBuf::from("/tmp/rules")));
+                assert!(matches!(target, GenerateTarget::AgentsMd));
+                assert_eq!(out, Some(PathBuf::from("/tmp/AGENTS.md")));
                 assert_eq!(scope.as_deref(), Some("team:eng"));
                 // --project 显式 slug 绑定（缺省 basename $PWD 同口径）
                 assert_eq!(project.as_deref(), Some("lingtai"));
@@ -1124,21 +1099,23 @@ mod tests {
                 scope,
                 ..
             }) => {
-                assert_eq!(due_window_secs, 3600, "--due-window-secs 须解析为值");
+                assert_eq!(due_window_secs, Some(3600), "--due-window-secs 须解析为值");
                 assert_eq!(scope.as_deref(), Some("personal:hjx"));
             }
             other => panic!("应解析为 Due，实际 {other:?}"),
         }
-        // 缺省零漂移：窗口 86400（24h）
+        // 缺省：不限窗（未 ack 不出局）+ 至多 200 行
         let cli = Cli::try_parse_from(["lingtai", "due"]).unwrap();
         match cli.command {
             Command::Due(DueArgs {
                 due_window_secs,
                 scope,
+                max_lines,
                 ..
             }) => {
-                assert_eq!(due_window_secs, 86_400, "缺省窗口 24h");
+                assert_eq!(due_window_secs, None, "缺省不限窗");
                 assert_eq!(scope, None);
+                assert_eq!(max_lines, 200);
             }
             other => panic!("应解析为 Due，实际 {other:?}"),
         }
@@ -1192,21 +1169,42 @@ mod tests {
     }
 
     #[test]
-    fn generate_target_skill_md_parses() {
-        // 第三 target skill-md（flag 值是对外契约）——构造 argv → parse → 断言 target
-        let cli = Cli::try_parse_from(["lingtai", "generate", "--target", "skill-md"]).unwrap();
-        match cli.command {
-            Command::Generate(GenerateArgs { target, .. }) => {
-                assert!(matches!(target, GenerateTarget::SkillMd))
-            }
-            other => panic!("应解析为 Generate，实际 {other:?}"),
+    fn generate_target_skill_md_is_rejected() {
+        // skill-md 目标已退役：flag 值不再是合法值域（与不存在的值同样被拒）
+        assert!(Cli::try_parse_from(["lingtai", "generate", "--target", "skill-md"]).is_err());
+    }
+
+    /// `pull` 子命令与 generate 的 cursor-rules / finetune-data 两 target
+    /// 已退役（奥卡姆批 H）：旧脚本当场失败，不静默落到别的行为（与
+    /// skill-md 拒绝测同款）；finetune 三旗标随目标一并退役。
+    #[test]
+    fn removed_pull_and_generate_targets_are_rejected() {
+        let err = Cli::try_parse_from(["lingtai", "pull"]).unwrap_err();
+        assert!(
+            err.to_string().contains("unrecognized subcommand"),
+            "应报未知子命令：{err}"
+        );
+        assert!(
+            Cli::try_parse_from(["lingtai", "generate", "--target", "cursor-rules"]).is_err(),
+            "cursor-rules 目标已退役"
+        );
+        assert!(
+            Cli::try_parse_from(["lingtai", "generate", "--target", "finetune-data"]).is_err(),
+            "finetune-data 目标已退役"
+        );
+        // finetune 专属旗标（--per-memory / --negatives / --limit）随目标退役
+        for flag in ["--per-memory", "--negatives", "--limit"] {
+            assert!(
+                Cli::try_parse_from(["lingtai", "generate", "--target", "agents-md", flag, "2"])
+                    .is_err(),
+                "{flag} 已随 finetune-data 退役，应被拒绝"
+            );
         }
     }
 
     #[test]
     fn generate_target_claude_md_parses() {
-        // 第五 target claude-md（flag 值是对外契约；skill-md 同款先例）——
-        // 构造 argv → parse → 断言 target
+        // claude-md（flag 值是对外契约）——构造 argv → parse → 断言 target
         let cli = Cli::try_parse_from(["lingtai", "generate", "--target", "claude-md"]).unwrap();
         match cli.command {
             Command::Generate(GenerateArgs { target, .. }) => {
@@ -1214,12 +1212,6 @@ mod tests {
             }
             other => panic!("应解析为 Generate，实际 {other:?}"),
         }
-    }
-
-    #[test]
-    fn generate_target_skill_md_rejects_underscore_alias() {
-        // bogus 值仍拒——`skill_md`（下划线形态）不在合法值域
-        assert!(Cli::try_parse_from(["lingtai", "generate", "--target", "skill_md"]).is_err());
     }
 
     #[test]
@@ -1548,6 +1540,7 @@ mod tests {
                 judge_form,
                 qa_context_date,
                 qa_bootstrap_context,
+                qa_context_graph: _,
                 qa_per_query,
                 qa_context_top,
                 qa_context_sweep: _,
@@ -1640,6 +1633,7 @@ mod tests {
                 judge_form: _,
                 qa_context_date,
                 qa_bootstrap_context,
+                qa_context_graph: _,
                 qa_per_query,
                 qa_context_top,
                 qa_context_sweep: _,
@@ -1751,7 +1745,7 @@ mod tests {
             ] {
                 let cli = Cli::try_parse_from(["lingtai", verb, name]).unwrap();
                 match cli.command {
-                    Command::Install(InstallArgs { target }) if !expected_uninstall => {
+                    Command::Install(InstallArgs { target, .. }) if !expected_uninstall => {
                         assert!(
                             matches!(target, w if std::mem::discriminant(&w) == std::mem::discriminant(&which))
                         )

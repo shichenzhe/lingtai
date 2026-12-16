@@ -63,7 +63,6 @@ pub(crate) fn authed_test_app_with_system(
     let state = AppState {
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -154,7 +153,6 @@ pub(crate) fn ldap_test_app_with_throttle(
     let state = AppState {
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -220,7 +218,7 @@ impl Drop for DataDir {
 
 /// 经 `POST /api/users` 建号并取回 token（唯一一次可见，R-M15-1），
 /// payload 携带 `is_admin` 位（M93-T11 上移）。bootstrap 超管凭证
-/// 入参化——各测试文件的 `BOOTSTRAP` 常量值互不相同，沿 session_summary.rs /
+/// 入参化——各测试文件的 `BOOTSTRAP` 常量值互不相同，沿
 /// transcripts.rs 既有三参形态（原 3 参 `create_user_via_api` 七副本、
 /// serve.rs 的 `create_user_token` 内置常量形态与 2 参 is_admin:false
 /// 两副本同归此口）。
@@ -363,4 +361,96 @@ pub(crate) fn log_capture() -> (tracing::dispatcher::DefaultGuard, SharedBuf) {
         .finish();
     let dispatch = tracing::Dispatch::new(sub);
     (tracing::dispatcher::set_default(&dispatch), buf)
+}
+
+/// 读响应体为 UTF-8 文本。
+///
+/// `#[allow(dead_code)]`：同 [`DataDir`] 的 per-binary subset 豁免。
+#[allow(dead_code)]
+pub(crate) async fn text_body(resp: axum::http::Response<axum::body::Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
+}
+
+/// 响应体文本（SSE 的 `data:` 行或直接 JSON）→ 首个含 result 或 error 的
+/// JSON-RPC 消息；非响应行（如前置通知）逐行跳过。
+#[allow(dead_code)]
+pub(crate) fn rpc_message_body(body: &str) -> serde_json::Value {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        return v;
+    }
+    body.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
+        .find(|v| v.get("result").is_some() || v.get("error").is_some())
+        .unwrap_or_else(|| panic!("响应应含 JSON-RPC 消息：{body}"))
+}
+
+/// `/mcp` 响应 → JSON-RPC 消息。
+#[allow(dead_code)]
+pub(crate) async fn rpc_message(resp: axum::http::Response<axum::body::Body>) -> serde_json::Value {
+    rpc_message_body(&text_body(resp).await)
+}
+
+/// tools/call 成功结果 → 工具产物 JSON（`structuredContent` 在场取之，否则
+/// `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
+#[allow(dead_code)]
+pub(crate) fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
+    let result = msg
+        .get("result")
+        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
+    if let Some(sc) = result.get("structuredContent") {
+        return sc.clone();
+    }
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("应有 text content");
+    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
+}
+
+/// 无会话直连请求（2026-07-28 代际）：`_meta` 自报代际，带 rmcp 的成对闸头
+/// （`mcp-protocol-version` / `mcp-method` / `mcp-name`——取 `params.name`，
+/// 没有则取 `params.uri`）与可选的 Authorization。
+#[allow(dead_code)]
+pub(crate) async fn stateless_rpc(
+    app: &axum::Router,
+    auth: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> axum::http::Response<axum::body::Body> {
+    let mut params = params;
+    let mut meta = params
+        .get("_meta")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    meta["io.modelcontextprotocol/protocolVersion"] = serde_json::json!("2026-07-28");
+    meta["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({ "tools": {} });
+    params["_meta"] = meta;
+    let mut b = axum::extract::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(
+            axum::http::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", method);
+    if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
+        b = b.header("mcp-name", name);
+    } else if let Some(uri) = params.get("uri").and_then(|n| n.as_str()) {
+        b = b.header("mcp-name", uri);
+    }
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": method, "params": params
+    })
+    .to_string();
+    if let Some(a) = auth {
+        b = b.header(axum::http::header::AUTHORIZATION, a);
+    }
+    tower::ServiceExt::oneshot(app.clone(), b.body(axum::body::Body::from(body)).unwrap())
+        .await
+        .unwrap()
 }

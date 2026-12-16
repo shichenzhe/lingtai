@@ -1,9 +1,9 @@
-// 统计（AntD 风格静态前端）：指标卡 + 记忆分布 + dream 五管道 + 审计事件流
+// 统计（AntD 风格静态前端）：指标卡 + 记忆分布 + dream 管道 + 审计事件流
 // M116/R8-D：dream 卡扩「近期 runs」段——GET /api/dream/runs 列表（与
 // /api/stats 并行 allSettled，失败整段隐去不拖垮主面）+ 行点展开
 // GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
-// M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」五段
-// （auto_review/feedback/auth/prospective/llm_usage——additive 逐节隐去）。
+// M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」四段
+// （auto_review/auth/prospective/llm_usage——additive 逐节隐去）。
 import { $, api, esc, fmtAt, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, scopeLabel } from "./common.js";
 import { t } from "./i18n.js";
 
@@ -21,7 +21,7 @@ const STATUS_TAG = {
   active: ["green", t("stat.status.active")], pending: ["gold", t("stat.status.pending")],
   conflict: ["red", t("stat.status.conflict")], archived: ["default", t("stat.status.archived")],
 };
-const PASS_NAME = { encode: t("stat.pass.encode"), audit: t("stat.pass.audit"),
+const PASS_NAME = { encode: t("stat.pass.encode"),
   upgrade: t("stat.pass.upgrade"), merge: t("stat.pass.merge") };
 
 // M113/R7-J 三组时序柱图（纯 SVG 零依赖）：30 天日粒度柱、hover
@@ -69,15 +69,15 @@ async function reload() {
 
 // 错误事件判定（实核 lingtai-dream 落库面）：无独立 error kind、payload
 // 无 error 字段——错误以计数键散布在 dream.* 报告事件 payload（encode 六键
-// encode.rs:858-877、audit errors audit_pass.rs:451、entity skipped_invalid
+// encode.rs、写入时校验 check_errors、entity skipped_invalid
 // entity.rs:460、merge/upgrade/profile 族 skipped_llm_error 等）：错误计数键
 // 顶层 + promote l1/l2 嵌套子对象。任一键值 > 0 即计为
 // 错误事件；errorCount = 该 filter 的 length。
 const ERR_PAYLOAD_KEYS = [
   "errors", "skipped_llm_error", "skipped_parse_fail", "on_write_errors",
-  "skipped_bad_item", "add_failed", "fail_capped", "skipped_invalid",
+  "check_errors", "skipped_bad_item", "add_failed", "fail_capped", "skipped_invalid",
 ];
-// 错误事件判定：顶层计数键（encode/audit/entity 族）+ 嵌套子对象
+// 错误事件判定：顶层计数键（encode/entity 族）+ 嵌套子对象
 // （promote l1/l2——嵌套键同清单扫描）
 const payloadErrCount = (p) => {
   if (!p || typeof p !== "object") return 0;
@@ -225,8 +225,8 @@ function render() {
   ].map(([k, n]) => `<tr><td class="strong">${t(`stat.inval.${k}`)}</td>
     <td class="text-body-3">${n ?? 0}</td></tr>`).join("");
 
-  // M118/R8-F：运行面观测五段（/api/stats additive——旧服务端键缺席
-  // 整节隐去；五节全 absent 外卡不渲染；照 dailyCards 外卡+内 grid 形态）
+  // M118/R8-F：运行面观测四段（/api/stats additive——旧服务端键缺席
+  // 整节隐去；四节全 absent 外卡不渲染；照 dailyCards 外卡+内 grid 形态）
   const obsRow = (label, v) => `<tr><td class="strong">${label}</td><td class="text-body-3">${v}</td></tr>`;
   const obsTable = (title, rows) => `
 <div class="lt-card"><div class="lt-card-head"><span>${title}</span></div>
@@ -234,13 +234,7 @@ function render() {
   const obsParts = [];
   if (d.auto_review != null) obsParts.push(obsTable(t("stat.obs.auto_review"),
     obsRow(t("stat.obs.auto_approved"), d.auto_review.auto_approved ?? 0)
-    + obsRow(t("stat.obs.conflict_opened_after"), d.auto_review.conflict_opened_after ?? 0)
-    + obsRow(t("stat.obs.feedback_rejected"), d.auto_review.feedback_rejected ?? 0)));
-  if (d.feedback != null) obsParts.push(obsTable(t("stat.obs.feedback"),
-    obsRow(t("stat.obs.quarantined"), d.feedback.quarantined ?? 0)
-    + obsRow(t("stat.obs.resolved_confirm"), d.feedback.resolved_confirm ?? 0)
-    + obsRow(t("stat.obs.resolved_dismiss"), d.feedback.resolved_dismiss ?? 0)
-    + obsRow(t("stat.obs.rejected_queries"), d.feedback.rejected_queries ?? 0)));
+    + obsRow(t("stat.obs.conflict_opened_after"), d.auto_review.conflict_opened_after ?? 0)));
   if (d.auth != null) obsParts.push(obsTable(t("stat.obs.auth"),
     obsRow(t("stat.obs.invalid_token_5m"), d.auth.invalid_token_5m ?? 0)
     + obsRow(t("stat.obs.anon_throttled"), d.auth.anon_throttled ?? 0)));
@@ -272,7 +266,8 @@ function render() {
   ${statCard(t("stat.card.memories"), m.total ?? 0, statusRow)}
   ${statCard(t("stat.card.transcripts"), d.transcripts ?? 0, t("stat.sub.transcripts"))}
   ${statCard(t("stat.card.vectors"), d.vectors ?? 0, t("stat.sub.vectors"))}
-  ${statCard(t("stat.card.dream"), Object.values(d.dream ?? {}).filter((v) => v != null).length + " / 4", t("stat.sub.dream"))}
+  ${statCard(t("stat.card.dream"), Object.values(d.dream ?? {}).filter((v) => v != null).length
+      + " / " + Object.keys(PASS_NAME).length, t("stat.sub.dream"))}
 </div>
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${t("stat.dist.title")}</span></div>
@@ -331,8 +326,8 @@ ${obsHtml}
 
 function dreamSummary(pass, p) {
   const keys = {
-    encode: ["transcripts_scanned", "memories_created", "skipped_dup", "redacted"],
-    audit: ["checked", "flagged"],
+    encode: ["transcripts_scanned", "memories_created", "skipped_dup", "redacted",
+      "check_pending", "check_errors"],
     upgrade: ["promoted"],
     merge: ["merged"],
   }[pass] ?? [];

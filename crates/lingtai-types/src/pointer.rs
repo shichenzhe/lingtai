@@ -96,8 +96,8 @@ pub enum PointerResolution {
     /// [`content_hash16`] == 指针 hash16，原文逐字节在场）。
     Exact(TranscriptRecord),
     /// 新格式哈希不等（Growth/Rewrite 后最新行已非编码时原文）：如实
-    /// 返回当前行 + 指针哈希，调用方标注「已非编码时原文」（不静默
-    /// 对照；audit 对照语义在此分径为跳过防伪矛盾）。
+    /// 返回当前行 + 指针哈希——展示面据此标注「已非编码时原文」，日期面
+    /// 的调用方（检索排期、横向对账）则与 [`Self::Exact`] 同权取 `at`。
     Changed {
         current: TranscriptRecord,
         pointer_hash: String,
@@ -112,7 +112,7 @@ mod tests {
     use super::*;
 
     /// 测试用 sources 构造（原语签名是 `&[String]`——dream 侧的
-    /// `&Memory` 适配在其 audit.rs 内）。
+    /// `&Memory` 适配在其 common.rs 的 session_hint_of 内）。
     fn srcs(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
     }

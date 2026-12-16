@@ -44,11 +44,11 @@ use pipeline::{
     turn_session_key,
 };
 use qa::{
-    JUDGE_MAX_TOKENS, JUDGE_SYSTEM_PROMPT, QA_CONTEXT_TOP, QA_PROGRESS_EVERY,
-    QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat, bootstrap_context_hits, ensure_qa_answers, judge_user,
-    merge_bootstrap_hits, parse_judge_form, qa_answer_of, qa_chat_cfg, qa_context,
-    qa_context_narrowed_note, qa_context_transcripts, qa_gen_empty_skip_line, qa_generate,
-    qa_progress_line, qa_skip_line,
+    QA_CONTEXT_TOP, QA_PROGRESS_EVERY, QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat,
+    bootstrap_context_hits, ensure_qa_answers, fetch_graph_hits, judge_complete,
+    judge_empty_skip_line, merge_bootstrap_hits, parse_judge_form, qa_answer_of, qa_chat_cfg,
+    qa_context, qa_context_graph_block, qa_context_narrowed_note, qa_context_transcripts,
+    qa_gen_empty_skip_line, qa_generate, qa_progress_line, qa_skip_line,
 };
 use report::{
     DatasetInfo, EvalReport, LatencyMetrics, PerQueryScore, PipelineInfo, QaJudgeMetrics, SubsetQa,
@@ -56,10 +56,10 @@ use report::{
 };
 use seeding::{
     adopt_pipeline_note, adopt_skip_note, fetch_vectors, heterogenize_corpus, load_seed_map,
-    memory_count, save_seed_map, seed_store, transcript_count,
+    memory_count, save_seed_map, seed_store, transcript_count, warmup_memory_note,
 };
-use serve_infra::{free_port, log_tail, serve_toml, shallow_backend, shutdown_child, wait_ready};
-use warmup::{warmup_converge, warmup_encode_converge};
+use serve_infra::{serve_toml, shallow_backend, shutdown_child, spawn_serve};
+use warmup::warmup_encode_converge;
 
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
@@ -82,6 +82,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         judge_form,
         qa_context_date,
         qa_bootstrap_context,
+        qa_context_graph,
         qa_per_query,
         qa_context_top,
         qa_context_sweep,
@@ -187,6 +188,18 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         ensure_qa_answers(&dataset)?;
         let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
         let cfg = qa_chat_cfg(&extra)?;
+        // 判分端点分离（读数仪器面）：LINGTAI_EVAL_JUDGE_TOML 给出
+        // [llm.chat] 段时构造独立 judge 客户端；缺席 = 同主客户端
+        //（零漂移）。坏 TOML 早失败（与主配置同口径）。
+        let judge_extra = std::env::var("LINGTAI_EVAL_JUDGE_TOML").unwrap_or_default();
+        let judge_cfg =
+            if judge_extra.trim().is_empty() {
+                None
+            } else {
+                Some(qa_chat_cfg(&judge_extra).context(
+                    "解析 LINGTAI_EVAL_JUDGE_TOML 失败（判分端点分离——需 [llm.chat] 段）",
+                )?)
+            };
         // 宽上下文臂的超时放宽：200 条证据块的生成时长可远超缺省 60s
         // （lme haystack 单条更长，实测 60s 截断）；--qa-context-top > 50
         // 时挂 300s，缺省 5 不受影响（零漂移）；宽预算臂（
@@ -203,12 +216,23 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         };
         Some(QaChat {
             client,
-            judge_model: cfg.model,
+            judge_model: judge_cfg
+                .as_ref()
+                .map(|c| c.model.clone())
+                .unwrap_or_else(|| cfg.model.clone()),
             judge_form,
             // --qa-context-date：随 QA 链携带（qa 关时旗标闲置无效）
             context_date: qa_context_date,
             // --qa-bootstrap-context：同族随 QA 链携带（qa 关时闲置）
             bootstrap_context: qa_bootstrap_context,
+            // --qa-context-graph：同族随 QA 链携带（qa 关时闲置）
+            context_graph: qa_context_graph,
+            // 判分端点分离（LINGTAI_EVAL_JUDGE_TOML；缺席 = None 沿主客户端）
+            judge_client: judge_cfg
+                .as_ref()
+                .map(lingtai_llm::ChatClient::new)
+                .transpose()
+                .context("构造 judge 分离客户端失败（LINGTAI_EVAL_JUDGE_TOML）")?,
             // --qa-per-query：同族随 QA 链携带（qa 关路径到不了——
             // 依赖校验已拦；构造门按它置 per_query Some/None）
             per_query: qa_per_query,
@@ -325,8 +349,8 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
 /// `--data-dir`：给出且含可解析 seed-map 时复用预热库——**跳过播种
 /// /adopt/异质化三段**（时间戳与 confidence 是 recency/confidence A/B 的
 /// 旋钮面，复用库上重放会漂移；ids 读自 seed-map）；首跑播种后写
-/// seed-map。`--warmup-secs > 0`：播种/复用完成后、首查询前轮询
-/// /api/graph 边集至收敛或上限（见 [`warmup_converge`]）。
+/// seed-map。`--warmup-secs > 0`：管线臂在播种/复用完成后、首查询前
+/// 等 dream encode 累计扫描数到目标（见 [`warmup_encode_converge`]）；记忆臂不等。
 ///
 /// `qa`（`--qa-judge`）：QA-judge 链的 chat 上下文；Some 时先过
 /// [`ensure_qa_answers`] 前置守卫（**有效 answer 为 0** 不跑评测——
@@ -550,15 +574,17 @@ async fn eval_body_sow(
     };
 
     // warmup 收敛等待（--warmup-secs）：复用/播种两路径之后、首查询前。
-    // pipeline 臂换 encode 收敛（dream.encode 段扫描数两间隔持平
-    //——D/H 臂 encode 蒸馏的等待面；memory 臂沿边集收敛零改动）
+    // 只有管线臂等（dream.encode 累计扫描数到目标）；记忆臂没有可等的
+    // 对象——给了预算就明说一句，不静默忽略
     if warmup_secs > 0 {
         match sow {
             SowMode::Pipeline => {
                 let target = pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0);
                 warmup_encode_converge(backend, warmup_secs, target).await?
             }
-            SowMode::Memory => warmup_converge(backend, &ids, warmup_secs).await?,
+            SowMode::Memory => {
+                eprintln!("{}", warmup_memory_note(warmup_secs));
+            }
         }
     }
 
@@ -596,6 +622,9 @@ async fn eval_body_sow(
     // 分母——报告 n 相应减一；stderr 汇总行在循环后；fail-fast 崩整
     // 评测的跑数阻断修复）
     let mut qa_gen_empty = 0usize;
+    // judge 空 content 重试后仍空的跳过计数（判分端点间歇抖动——该问不进
+    // QA 分母，与生成空 content 同口径）
+    let mut qa_judge_empty = 0usize;
     // answerer 生成的 usage 逐题累计（complete_with_usage；judge 沿
     // complete 不计量）——qa=None 时零累计不动（零漂移）
     let mut qa_prompt_tokens = 0u64;
@@ -695,6 +724,14 @@ async fn eval_body_sow(
                     None
                 };
                 let window: &[MemoryDto] = merged.as_deref().unwrap_or(&hits);
+                // --qa-context-graph：逐 personal scope 取 graph_hits
+                //（每查询一次，k-sweep 各 k 复用同一块——臂间唯一差异
+                // = 该块之有无）；失败硬中断（与 bootstrap 路同口径）
+                let graph_block = if chat.context_graph {
+                    qa_context_graph_block(&fetch_graph_hits(backend, &c.query).await?)
+                } else {
+                    String::new()
+                };
                 // k-sweep 臂（spec 2026-12-08-context-sweep）：同一命中集
                 // 只变进上下文条数——sweep 关 = 单值 [context_top] 循环体
                 // 恰为原行为（零漂移）；开 = 主链读数（score/per_query/
@@ -724,12 +761,21 @@ async fn eval_body_sow(
                         chrono::Utc::now(),
                         chat.transcript_ctx_budget,
                     );
-                    let ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
+                    let mut ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
                         (true, true) => String::new(),
                         (true, false) => tr_ctx,
                         (false, true) => mem_ctx,
                         (false, false) => format!("{mem_ctx}\n---\n{tr_ctx}"),
                     };
+                    // graph_hits 独立上下文块追加在末位（非空才接 ---
+                    // 分隔——空块零漂移）
+                    if !graph_block.is_empty() {
+                        if ctx.is_empty() {
+                            ctx = graph_block.clone();
+                        } else {
+                            ctx = format!("{ctx}\n---\n{graph_block}");
+                        }
+                    }
                     // 生成切 complete_with_usage（judge 沿
                     // complete——8-token 判分不进计量口径）；usage 逐题累计进
                     // 报告 qa_judge.token_usage。生成经
@@ -743,15 +789,19 @@ async fn eval_body_sow(
                         qa_prompt_tokens += completion.prompt_tokens;
                         qa_completion_tokens += completion.completion_tokens;
                         let generated = completion.content;
-                        let verdict = chat
-                            .client
-                            .complete(
-                                JUDGE_SYSTEM_PROMPT,
-                                &judge_user(&c.query, gold, &generated),
-                                JUDGE_MAX_TOKENS,
-                            )
+                        // 判分端点分离：LINGTAI_EVAL_JUDGE_TOML 配置时
+                        // judge 走独立客户端（同模型偏差分离），缺席沿主客户端。
+                        // 空正文单次重试，仍空 → 跳过该问判分（计数不炸整评测）
+                        let judge = chat.judge_client.as_ref().unwrap_or(&chat.client);
+                        let Some(verdict) = judge_complete(judge, &c.query, gold, &generated)
                             .await
-                            .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
+                            .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?
+                        else {
+                            if is_base {
+                                qa_judge_empty += 1;
+                            }
+                            continue;
+                        };
                         let (s, parsed) = parse_judge_form(&verdict, chat.judge_form.lenient());
                         // sweep per-k 累计（开才 Some；parse fail 计 0.0 与
                         // 主口径一致——读数不掺假即不删样本）
@@ -894,6 +944,11 @@ async fn eval_body_sow(
     // 不静默缩分母（qa_gen_empty_skip_line）
     if qa.is_some() && qa_gen_empty > 0 {
         eprintln!("{}", qa_gen_empty_skip_line(qa_gen_empty));
+    }
+    // judge 空 content 跳过计数（判分端点间歇抖动，重试后仍空）——
+    // 同款分母透明（judge_empty_skip_line）
+    if qa.is_some() && qa_judge_empty > 0 {
+        eprintln!("{}", judge_empty_skip_line(qa_judge_empty));
     }
     // transcript 通道命中汇总：pipeline 臂的「通道非空」可观测
     // 信号（recall 数字之外的冒烟/消融读数面）；memory 臂恒 0 不出
@@ -1054,6 +1109,7 @@ async fn eval_body_sow(
                     .collect()
             }),
             bootstrap_context: chat.bootstrap_context.then_some(true),
+            context_graph: chat.context_graph.then_some(true),
             // k-sweep 曲线（旗标开才 Some；主链 score 上面只反映首值基线）
             context_sweep: chat.context_sweep.as_ref().map(|_| {
                 report::context_sweep_points(qa_sweep.as_ref().unwrap_or(&Default::default()))
@@ -1099,7 +1155,7 @@ async fn eval_body_sow(
 /// 见 [`ReportOrigin`]）。serve 子进程 = 自身二进制（生产路径零漂移）；
 /// 测试注入见 [`run_eval_with_bin`]。`data_dir`（--data-dir）给出时
 /// 作为 serve 数据目录（跨臂复用预热库，跑完不删）；`warmup_secs` 见
-/// [`warmup_converge`]；`qa`（--qa-judge）见 [`eval_body`]。
+/// [`warmup_encode_converge`]；`qa`（--qa-judge）见 [`eval_body`]。
 #[allow(clippy::too_many_arguments)]
 async fn run_eval(
     dataset: &Dataset,
@@ -1169,34 +1225,15 @@ async fn run_eval_with_bin(
         (None, Some(_)) => work.path().join("data"),
         (None, None) => work.path().join("data"),
     };
-    let port = free_port()?;
     let cfg_path = work.path().join("eval-serve.toml");
     let log_path = work.path().join("serve.log");
-    std::fs::write(&cfg_path, serve_toml(&data_root, port, embedding, pg_dsn))?;
-
-    let mut child = tokio::process::Command::new(bin)
-        .args(["serve", "--config"])
-        .arg(&cfg_path)
-        .stderr(std::fs::File::create(&log_path)?)
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("spawn 临时 serve（{} serve --config …）", bin.display()))?;
-
-    let base =
-        reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).context("拼临时 serve 基地址")?;
-    let backend = RestBackend {
-        base,
-        auth_token: None,
-
-        timeout: None,
-    };
-    if let Err(e) = wait_ready(&backend).await {
-        shutdown_child(&mut child).await;
-        bail!(
-            "临时 serve 未就绪：{e:#}\nserve.log 尾部：\n{}",
-            log_tail(&log_path)
-        );
-    }
+    let (mut child, backend) = spawn_serve(bin, &cfg_path, &log_path, |port| {
+        Ok(std::fs::write(
+            &cfg_path,
+            serve_toml(&data_root, port, embedding, pg_dsn),
+        )?)
+    })
+    .await?;
     let mode = match embedding {
         Some((_, m)) => format!("embedding({m})"),
         None => "bm25".to_string(),

@@ -7,6 +7,9 @@ use crate::source_view::{SOURCE_MAX_CHARS, truncate_content};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::direct::DirectBackend;
+    use lingtai_memory::Lingtai;
+    use std::sync::Arc;
 
     fn srcs(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
@@ -214,126 +217,25 @@ mod tests {
         let v = serde_json::to_value(&dto).unwrap();
         assert_eq!(v["occurred_at"], "", "序列化恒带键");
     }
+
+    /// 构造函数的供给开关缺省关：原生 skills 通道要显式开启。
+    #[test]
+    fn mem_server_new_defaults_skills_supply_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::with_defaults(lt)),
+            "personal:default",
+        );
+        assert!(!srv.skills_supply);
+    }
 }
 
-// ---- 身份/提取器/钳制单点测试 ----
+// ---- 身份提取器与探针测试 ----
 
 #[cfg(test)]
 mod m76_identity_tests {
     use super::*;
-
-    fn id(user: &str, is_super: bool) -> IdentityPart {
-        IdentityPart(Some(MemIdentity {
-            user: user.into(),
-            is_super,
-        }))
-    }
-
-    /// R-M76-3 语义表全矩阵（15 臂 + 第 16 臂）：三身份（非超管
-    /// sub=alice / 超管 / None=自由）× 五 requested 态（缺省 /
-    /// personal:alice / personal:bob / team:eng / project:x）。
-    #[test]
-    fn resolve_scope_matrix() {
-        const DEFAULT: &str = "personal:default";
-        const EXPLICIT: [&str; 4] = ["personal:alice", "personal:bob", "team:eng", "project:x"];
-
-        // ---- 非超管 alice：恒 personal:alice ----
-        let alice = id("alice", false);
-        // 缺省 → 回填本人库；default 一并不看（非超管会话的 default
-        // 不可信——非 personal 形态亦不回填 default）
-        assert_eq!(
-            resolve_scope(None, DEFAULT, &alice).unwrap(),
-            "personal:alice"
-        );
-        assert_eq!(
-            resolve_scope(None, "team:eng", &alice).unwrap(),
-            "personal:alice",
-            "缺省臂不看 default 值"
-        );
-        // 本人库精确 → 原值放行
-        assert_eq!(
-            resolve_scope(Some("personal:alice".into()), DEFAULT, &alice).unwrap(),
-            "personal:alice"
-        );
-        // 他人 personal / team / project → Err：文案含钳制语义、身份与被拒值
-        for v in EXPLICIT.iter().skip(1) {
-            let err = resolve_scope(Some((*v).to_string()), DEFAULT, &alice).unwrap_err();
-            assert!(err.contains("身份钳制"), "钳制语义文案：{err}");
-            assert!(
-                err.contains("alice") && err.contains(v),
-                "身份与被拒值：{err}"
-            );
-        }
-        // 第 16 臂：本人项目库三段 personal:alice:<proj> → 放行原值
-        // （前缀 personal:{sub}: 是本人库，M32 项目打标同款分段）
-        assert_eq!(
-            resolve_scope(Some("personal:alice:lingtai".into()), DEFAULT, &alice).unwrap(),
-            "personal:alice:lingtai"
-        );
-        // 近名负例：personal:alex 非 alice 库（冒号终结前缀防串）
-        assert!(resolve_scope(Some("personal:alex".into()), DEFAULT, &alice).is_err());
-
-        // ---- 超管：五态全自由（requested.unwrap_or(default)——现状）----
-        let super_user = id("root", true);
-        assert_eq!(resolve_scope(None, DEFAULT, &super_user).unwrap(), DEFAULT);
-        for v in EXPLICIT {
-            assert_eq!(
-                resolve_scope(Some(v.into()), DEFAULT, &super_user).unwrap(),
-                v
-            );
-        }
-
-        // ---- None（R-M76-2 无身份=自由）：五态同超管 ----
-        let free = IdentityPart(None);
-        assert_eq!(resolve_scope(None, DEFAULT, &free).unwrap(), DEFAULT);
-        for v in EXPLICIT {
-            assert_eq!(resolve_scope(Some(v.into()), DEFAULT, &free).unwrap(), v);
-        }
-    }
-
-    /// 第 17 臂（T1 审查移交 info 1）：尾星通配——scope 段实际支持尾星
-    /// 前缀语法（M11 R-M11-2；smoke_stdio 既有 `team:eng*` 用法），
-    /// `personal:{sub}*` 是本人库内前缀搜索。恰一枚尾星结尾且**星前
-    /// 部分**满足本人库匹配规则 → 放行原值（本人子树，语义安全）；近名
-    /// 负例 `personal:ale*`（星前非本人库）仍拒——通配虽可前缀命中他人
-    /// 库，钳制按星前判定不放松。超管/None 星形原样自由（现状透传）。
-    #[test]
-    fn resolve_scope_tail_star_arm() {
-        const DEFAULT: &str = "personal:default";
-        let alice = id("alice", false);
-        // 放行：本人库尾星 / 本人项目库尾星 / 本人项目子树尾星
-        //（`personal:alice:*` 星前=personal:alice: 是本人项目前缀）
-        for ok in [
-            "personal:alice*",
-            "personal:alice:lingtai*",
-            "personal:alice:*",
-        ] {
-            assert_eq!(
-                resolve_scope(Some(ok.into()), DEFAULT, &alice).unwrap(),
-                ok,
-                "{ok} 星前=本人前缀 → 原值放行"
-            );
-        }
-        // 近名负例：星前 personal:ale 非本人库
-        let err = resolve_scope(Some("personal:ale*".into()), DEFAULT, &alice).unwrap_err();
-        assert!(err.contains("身份钳制"), "近名尾星须拒：{err}");
-        // 其余拒形：team 星 / 纯星 / 双星（星前含星非本人前缀）/ 中置星
-        for v in ["team:eng*", "*", "personal:alice**", "personal:ali*ce"] {
-            assert!(
-                resolve_scope(Some(v.into()), DEFAULT, &alice).is_err(),
-                "{v} 须拒"
-            );
-        }
-        // 超管/None：星形原样自由（现状透传）
-        assert_eq!(
-            resolve_scope(Some("team:eng*".into()), DEFAULT, &id("root", true)).unwrap(),
-            "team:eng*"
-        );
-        assert_eq!(
-            resolve_scope(Some("personal:bob*".into()), DEFAULT, &IdentityPart(None)).unwrap(),
-            "personal:bob*"
-        );
-    }
 
     /// R-M76-2 容缺提取器——缺席=自由（恒 Ok）的运行时验证：经 duplex
     /// 双流真分发（与 stdio 同构，无 HTTP 面 → extensions 恒无 Parts）
@@ -403,18 +305,11 @@ mod m76_identity_tests {
     }
 }
 
-// ---- 八工具身份接线 direct 集成钳制矩阵 ----
+// ---- 六工具按角色访问的 direct 集成矩阵 ----
 
-/// direct 集成钳制矩阵（brief 法 2）：MemServer + DirectBackend（真实
-/// sqlite 底账）**直调工具方法消费面**（`Parameters` + `IdentityPart`
-/// 手工构造——测「工具签名 → 钳制 → backend → 底账行」完整消费链）。
-/// 法 1（duplex 真分发 + extensions 预插 MemIdentity）不可行系 T1 定案：
-/// `RequestContext` 构造依赖 rmcp `Peer::new`（pub(crate)），带 Parts 的
-/// 请求上下文只能经 HTTP 塔层真请求产生——在场臂真分发由 T3 serve e2e
-/// 盖（auth_mw 插 MemIdentity → /mcp 直连）；缺席臂真分发已由 T1
-/// `identity_part_absent_is_none` + smoke_stdio 三件套盖。矩阵每工具
-/// 至少钳制（非超管越界 → invalid_params「身份钳制」）+ 自由（超管/
-/// 无身份 → 现状行为）两臂。
+/// 按角色访问的 direct 集成矩阵：MemServer + DirectBackend（真实 sqlite 底账）
+/// 直调工具方法，测「工具签名 → 授权判定 → backend → 底账行」整链；拒绝 =
+/// invalid_params「身份无权」，超管与无身份恒放行（真分发由 serve 用例盖）。
 #[cfg(test)]
 mod m76_direct_clamp_tests {
     use super::*;
@@ -445,7 +340,7 @@ mod m76_direct_clamp_tests {
     }
 
     /// 底账直造 active 行（种子不经被测工具面——矩阵的被测对象是工具层
-    /// 钳制，种子走 `lt.add` 单一路径）。
+    /// 授权判定，种子走 `lt.add` 单一路径）。
     async fn seed(lt: &Lingtai, scope: &str, body: &str, sources: Vec<String>) -> Memory {
         lt.add(NewMemory {
             type_: MemoryType::Episodic,
@@ -468,7 +363,7 @@ mod m76_direct_clamp_tests {
     fn add_params(scope: Option<&str>) -> Parameters<MemoryAddParams> {
         Parameters(MemoryAddParams {
             r#type: "episodic".into(),
-            body: "钳制矩阵写入的正文样本。".into(),
+            body: "授权矩阵写入的正文样本。".into(),
             title: None,
             scope: scope.map(Into::into),
             tags: None,
@@ -480,38 +375,36 @@ mod m76_direct_clamp_tests {
         })
     }
 
-    /// 越界拒绝断言共用：invalid_params + 「身份钳制」文案（不静默改写）。
+    /// 授权拒绝断言共用：invalid_params + 「身份无权」文案（不静默改写）。
     /// Ok 型走 `.err()`（免 Debug 约束——rmcp::Json 无 Debug 实现）。
-    fn assert_clamped<T>(res: Result<T, ErrorData>, ctx: &str) {
-        let err = res
-            .err()
-            .unwrap_or_else(|| panic!("{ctx} 须被身份钳制拒绝"));
+    fn assert_denied<T>(res: Result<T, ErrorData>, ctx: &str) {
+        let err = res.err().unwrap_or_else(|| panic!("{ctx} 须被拒绝"));
         assert_eq!(
             err.code,
             ErrorCode::INVALID_PARAMS,
             "{ctx} 须 invalid_params"
         );
         assert!(
-            err.message.contains("身份钳制"),
+            err.message.contains("身份无权"),
             "{ctx} 文案：{}",
             err.message
         );
     }
 
-    /// 矩阵 1（A 分面）：memory_add 非超管显式越界 → invalid_params；缺省
-    /// → 回填本人库 `personal:<sub>`（default 不回填——非超管会话的
-    /// default 不可信）；底账行 scope 落本人库。
+    /// memory_add 按目标 scope 判写权：非超管对没有写权的 scope（未加入的
+    /// 团队库 / 他人个人库）→ invalid_params；缺省 → 落本人库
+    /// `personal:<sub>`（default 不回填——非超管会话的 default 不可信）。
     #[tokio::test]
-    async fn memory_add_identity_clamps_scope() {
+    async fn memory_add_gates_scope_by_role() {
         let (srv, lt, _dir) = server().await;
         let bob = id("bob", false);
-        // 显式越界：team / 他人 personal 两形
-        assert_clamped(
+        // 没有写权的 scope：team / 他人 personal 两形
+        assert_denied(
             srv.memory_add(add_params(Some("team:x")), bob.clone())
                 .await,
             "team scope",
         );
-        assert_clamped(
+        assert_denied(
             srv.memory_add(add_params(Some("personal:alice")), bob.clone())
                 .await,
             "他人 personal scope",
@@ -525,15 +418,21 @@ mod m76_direct_clamp_tests {
         assert_eq!(dto.scope, "personal:bob");
         let row = lt.get(&dto.id).await.unwrap().expect("memory_add 落行");
         assert_eq!(row.scope, "personal:bob", "底账行 scope 落本人库");
-        // 尾星存储拒（T2 审查 Nit-1）：第 17 臂是查询语义——存储面放行
-        // 会落尾星字面 scope 行，行级门 scope_is_own 不认尾星 → 本人后续
-        // get/source/edit/deprecate 全拒的自锁裂缝
-        assert_clamped(
-            srv.memory_add(add_params(Some("personal:bob*")), bob.clone())
-                .await,
-            "通配值存储",
+        // 尾星是查询语义，不落库：放行会落尾星字面 scope 行，本人后续
+        // get/source/edit/deprecate 按行 scope 判角色时对不上（值校验文案，
+        // 与授权拒绝文案分句）
+        let err = srv
+            .memory_add(add_params(Some("personal:bob*")), bob.clone())
+            .await
+            .err()
+            .expect("通配值存储须被拒绝");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("不能以通配值存储"),
+            "通配值存储文案：{}",
+            err.message
         );
-        // 超管尾星存储=现状自由（无自锁面——超管行门不走 scope_is_own）
+        // 超管尾星存储=现状自由（授权门恒放行）
         let sup = id("boss", true);
         let dto = srv
             .memory_add(add_params(Some("personal:boss*")), sup)
@@ -543,11 +442,11 @@ mod m76_direct_clamp_tests {
         assert_eq!(dto.scope, "personal:boss*");
     }
 
-    /// 矩阵 8：memory_search 钳制接线（含第 17 臂尾星）——非超管缺省回填
-    /// `personal:<sub>` 精确过滤；尾星 `personal:<sub>*` 放行（本人子树
-    /// 前缀搜索命中本人+本人项目库）；近名尾星/显式 team → invalid_params。
+    /// memory_search 不传 scope = 跨库检索，行级只留身份可见的行（本人库 +
+    /// 本人项目库，他人库隐身）；尾星 `personal:<sub>*` 同为本人子树前缀；
+    /// 星前没有读权 → invalid_params，有读权的团队库按 scope 过滤不拒绝。
     #[tokio::test]
-    async fn memory_search_clamp_and_tail_star_wiring() {
+    async fn memory_search_reads_visible_rows_by_default() {
         let (srv, lt, _dir) = server().await;
         seed(&lt, "personal:bob", "clampstar 本人库样本", vec![]).await;
         seed(&lt, "personal:bob:proj", "clampstar 本人项目库样本", vec![]).await;
@@ -562,30 +461,33 @@ mod m76_direct_clamp_tests {
                 until: None,
             })
         };
-        // 缺省 → personal:bob 精确（项目库不计——缺省回填语义）
+        // 缺省 → 跨库 + 行级可见性：本人库与本人项目库，他人库隐身
         let out = srv
             .memory_search(search(None), bob.clone())
             .await
             .unwrap()
             .0;
-        assert_eq!(out.hits.len(), 1, "缺省回填 personal:bob 精确过滤");
-        // 尾星（第 17 臂）→ 本人子树前缀（本人 + 本人项目库）
+        assert_eq!(out.hits.len(), 2, "缺省跨库只留本人可见行");
+        // 尾星 → 本人子树前缀（本人 + 本人项目库）
         let out = srv
             .memory_search(search(Some("personal:bob*")), bob.clone())
             .await
             .unwrap()
             .0;
         assert_eq!(out.hits.len(), 2, "尾星前缀命中本人两库");
-        // 近名尾星 / 显式 team → invalid_params
-        assert_clamped(
+        // 星前没有读权 → invalid_params
+        assert_denied(
             srv.memory_search(search(Some("personal:bo*")), bob.clone())
                 .await,
             "近名尾星",
         );
-        assert_clamped(
-            srv.memory_search(search(Some("team:x")), bob).await,
-            "team scope",
-        );
+        // 有读权的团队库（内部档位对已认证用户可读）：过滤成功，无行 = 0 命中
+        let out = srv
+            .memory_search(search(Some("team:x")), bob)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(out.hits.len(), 0, "team scope 可读，库内无行");
     }
 
     /// M99（R4-B1）：memory_search additive 时间键——since/until 作用
@@ -645,81 +547,9 @@ mod m76_direct_clamp_tests {
         assert!(err.message.contains("since/until"), "文案：{}", err.message);
     }
 
-    /// 矩阵 2（D 分面，R-M76-5）：session_capture 非超管身份 → transcripts
-    /// owner 强制 sub（配置 owner 被覆盖）；无身份 → 配置 owner（现状零
-    /// 漂移锚）；超管 → 配置 owner 原样。
-    #[tokio::test]
-    async fn session_capture_owner_forced_to_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-        // 配置 owner=alice（M41 trusted-operator）——非超管会话身份覆盖之
-        let srv = MemServer::new(
-            Arc::new(DirectBackend::new(
-                lt.clone(),
-                "personal:default",
-                "alice",
-                None,
-            )),
-            "personal:default",
-        );
-        let tr = |sid: &str| {
-            Parameters(SessionCaptureParams {
-                kind: "transcript".into(),
-                payload: Some(serde_json::json!({
-                    "machine": "mac-1", "project": "p", "session_id": sid,
-                    "agent": "claude", "content": "钳制矩阵采集正文"
-                })),
-            })
-        };
-        // 非超管 bob → 行 owner=bob（不落配置 owner alice 名下）
-        srv.session_capture(tr("s-1"), id("bob", false))
-            .await
-            .unwrap();
-        assert!(
-            lt.store
-                .latest_transcript_for("bob", "mac-1", "s-1")
-                .await
-                .unwrap()
-                .is_some(),
-            "owner 强制为会话身份 bob"
-        );
-        assert!(
-            lt.store
-                .latest_transcript_for("alice", "mac-1", "s-1")
-                .await
-                .unwrap()
-                .is_none(),
-            "不落配置 owner alice 名下"
-        );
-        // 无身份 → 配置 owner alice（现状零漂移锚）
-        srv.session_capture(tr("s-2"), IdentityPart(None))
-            .await
-            .unwrap();
-        assert!(
-            lt.store
-                .latest_transcript_for("alice", "mac-1", "s-2")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        // 超管 → 配置 owner 原样（自由）
-        srv.session_capture(tr("s-3"), id("root", true))
-            .await
-            .unwrap();
-        assert!(
-            lt.store
-                .latest_transcript_for("alice", "mac-1", "s-3")
-                .await
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    /// 矩阵 3+4（B/C 分面）：memory_get/source_view 非超管取他人记忆 → 拒
-    /// （direct 面 get/source 原无持有行门——B 核实结论：门缺，工具层补；
-    /// C 核实结论：lt:t: 指针 owner 门已在〔解析 owner 取自持有行 scope +
-    /// 行级门 missing 同文案〕，缺的是持有行门，随本钳制收口）。行不在场
-    /// → memory_get Ok(None) 现状（不泄漏在场性）；本人行正常读/聚合。
+    /// memory_get/source_view 按目标行的 scope 判读权：非超管取他人记忆 → 拒
+    /// （direct 面 get/source 原无持有行门，工具层补）；行不在场 → memory_get
+    /// Ok(None)（不泄漏在场性）；本人行正常读/聚合。
     #[tokio::test]
     async fn memory_get_and_source_view_cross_owner_denied() {
         let (srv, lt, _dir) = server().await;
@@ -735,7 +565,7 @@ mod m76_direct_clamp_tests {
         let bob = id("bob", false);
 
         // B 分面：他人行 → 拒；不存在 id → Ok(None)（not-found 契约不变）
-        assert_clamped(
+        assert_denied(
             srv.memory_get(
                 Parameters(MemoryGetParams {
                     id: alice_mem.id.clone(),
@@ -774,7 +604,7 @@ mod m76_direct_clamp_tests {
 
         // C 分面：他人持有行 → 拒（放行即以持有行 scope 反解 owner=alice
         // 域解析 lt:t: 原文——跨租户直读）
-        assert_clamped(
+        assert_denied(
             srv.source_view(
                 Parameters(SourceViewParams {
                     id: alice_mem.id.clone(),
@@ -810,7 +640,7 @@ mod m76_direct_clamp_tests {
             vec![format!("lt:e:{}", alice_mem.id)],
         )
         .await;
-        assert_clamped(
+        assert_denied(
             srv.source_view(Parameters(SourceViewParams { id: crafted.id }), bob)
                 .await,
             "lt:e: 植入他人指针",
@@ -894,14 +724,11 @@ mod m76_direct_clamp_tests {
         );
     }
 
-    /// 矩阵 7（A 分面目标行钳制）：memory_edit/memory_deprecate/memory_feedback
-    /// 三工具非超管 + 他人目标行 → invalid_params「身份钳制」；本人目标
-    /// 行 → 提案落行/反馈落 events 正常（配置 owner 对齐会话身份的部署
-    /// 形态——direct 面 ensure_operator_scope 是配置 owner 自查，与身份
-    /// 门正交；超管/None 对配置 owner 域行为不变，既有 tests/direct.rs
-    /// M51 组照绿承担）。
+    /// memory_edit/memory_deprecate 按目标行的 scope 判写权：非超管对他人的
+    /// 目标行 → invalid_params「身份无权」；本人目标行 → 提案落行正常（配置
+    /// owner 自查门与授权门正交，超管/无身份对配置 owner 域行为不变）。
     #[tokio::test]
-    async fn propose_and_feedback_target_clamps() {
+    async fn propose_target_gates_by_role() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
         // 配置 owner=bob（对齐会话身份——本人目标行的正臂走通两道门）
@@ -918,8 +745,8 @@ mod m76_direct_clamp_tests {
         let mine = seed(&lt, "personal:bob", "bob 目标行。", vec![]).await;
         let bob = id("bob", false);
 
-        // 三工具各一臂：他人目标 → 拒
-        assert_clamped(
+        // 两工具各一臂：他人目标 → 拒
+        assert_denied(
             srv.memory_edit(
                 Parameters(MemoryEditParams {
                     id: alice_mem.id.clone(),
@@ -933,7 +760,7 @@ mod m76_direct_clamp_tests {
             .await,
             "memory_edit 他人目标",
         );
-        assert_clamped(
+        assert_denied(
             srv.memory_deprecate(
                 Parameters(MemoryDeprecateParams {
                     id: alice_mem.id.clone(),
@@ -944,22 +771,8 @@ mod m76_direct_clamp_tests {
             .await,
             "memory_deprecate 他人目标",
         );
-        assert_clamped(
-            srv.memory_feedback(
-                Parameters(MemoryFeedbackParams {
-                    memory_id: alice_mem.id.clone(),
-                    signal: "adopted".into(),
-                    query: None,
-                    rank: None,
-                    source: None,
-                }),
-                bob.clone(),
-            )
-            .await,
-            "memory_feedback 他人目标",
-        );
 
-        // 正臂：本人目标 → 提案 pending + lt:edit: 指针；反馈落 events
+        // 正臂：本人目标 → 提案 pending + lt:edit: 指针
         let prop = srv
             .memory_edit(
                 Parameters(MemoryEditParams {
@@ -969,38 +782,21 @@ mod m76_direct_clamp_tests {
                     tags: None,
                     confidence: None,
                 }),
-                bob.clone(),
+                bob,
             )
             .await
             .unwrap()
             .0;
         assert_eq!(prop.status, "pending");
         assert_eq!(prop.sources, vec![format!("lt:edit:{}", mine.id)]);
-        srv.memory_feedback(
-            Parameters(MemoryFeedbackParams {
-                memory_id: mine.id.clone(),
-                signal: "adopted".into(),
-                query: Some("钳制矩阵查询".into()),
-                rank: None,
-                source: None,
-            }),
-            bob,
-        )
-        .await
-        .unwrap();
+        // actor 身份联动——非超管会话的提案事件 actor = 会话
+        // 用户名 bob（审计可追。四元组 (id, kind, actor, at)——actor 是 .2）
         let events = lt.store.list_recent_events(10).await.unwrap();
-        assert!(
-            events.iter().any(|e| e.1 == "memory.feedback"),
-            "反馈信号落 events：{events:?}"
-        );
-        // M80：actor 身份联动——非超管会话的 feedback 事件 actor = 会话
-        // 用户名 bob（不再是恒 "agent"；审计可追。四元组 (id, kind,
-        // actor, at)——actor 是 .2）
-        let fb_ev = events
+        let prop_ev = events
             .iter()
-            .find(|e| e.1 == "memory.feedback")
-            .expect("feedback 事件在场");
-        assert_eq!(fb_ev.2, "bob", "事件 actor = 会话用户名（M80 联动）");
+            .find(|e| e.1 == "memory.edit_proposed")
+            .expect("提案事件在场");
+        assert_eq!(prop_ev.2, "bob", "事件 actor = 会话用户名（身份联动）");
     }
 }
 
@@ -1009,11 +805,10 @@ mod m76_direct_clamp_tests {
 /// direct 集成矩阵（形态同 [`m76_direct_clamp_tests`]：直调工具方法
 /// 消费面）：F-1 部署形态（配置 owner="default"——`[dream] default_user`
 /// 缺省未与账号对齐）下，非超管会话身份对**本人库**目标行的
-/// memory_edit/memory_deprecate/memory_feedback 三工具可用（此前被
-/// 配置 owner 自查门拒 "outside operator scope"，「被钳制可用」对
-/// 3/8 工具不成立）；他人库仍拒（行级门不变）。现状锚：无
-/// 身份/超管仍按配置 owner 域判（配置门原样零漂移——超管只免身份钳制
-/// 面，operator 门语义不变）。
+/// memory_edit/memory_deprecate 两工具可用（此前被
+/// 配置 owner 自查门拒 "outside operator scope"，本人库目标行不可用）；
+/// 他人库仍拒（按目标行的 scope 判写权）。现状锚：无身份/超管仍按配置
+/// owner 域判（配置门原样零漂移——超管与无身份不经授权门，operator 门不变）。
 #[cfg(test)]
 mod m78_operator_gate_tests {
     use super::*;
@@ -1064,19 +859,17 @@ mod m78_operator_gate_tests {
         .unwrap()
     }
 
-    /// 越界拒绝断言共用（同 m76 形态）：invalid_params + 「身份钳制」
+    /// 授权拒绝断言共用（同 m76 形态）：invalid_params + 「身份无权」
     /// 文案。Ok 型走 `.err()`（免 Debug 约束——rmcp::Json 无 Debug 实现）。
-    fn assert_clamped<T>(res: Result<T, ErrorData>, ctx: &str) {
-        let err = res
-            .err()
-            .unwrap_or_else(|| panic!("{ctx} 须被身份钳制拒绝"));
+    fn assert_denied<T>(res: Result<T, ErrorData>, ctx: &str) {
+        let err = res.err().unwrap_or_else(|| panic!("{ctx} 须被拒绝"));
         assert_eq!(
             err.code,
             ErrorCode::INVALID_PARAMS,
             "{ctx} 须 invalid_params"
         );
         assert!(
-            err.message.contains("身份钳制"),
+            err.message.contains("身份无权"),
             "{ctx} 文案：{}",
             err.message
         );
@@ -1101,18 +894,16 @@ mod m78_operator_gate_tests {
     }
 
     /// F-1 缺口闭合锚（R-M78-2/3）：配置 owner="default" 未对齐部署下，
-    /// 非超管 bob 会话身份对本人库 personal:bob 目标行三工具全 ✓
+    /// 非超管 bob 会话身份对本人库 personal:bob 目标行两工具全 ✓
     /// （operator 门身份感知——effective_owner=会话 bob，不再被配置
-    /// owner 自查门拒）；他人库 personal:alice 三工具全拒（工具层行级
+    /// owner 自查门拒）；他人库 personal:alice 两工具全拒（工具层行级
     /// 门先于 backend，M76 A 分面不变）。
     #[tokio::test]
     async fn operator_gate_identity_aware() {
         let (srv, lt, _dir) = server().await;
-        // 三条本人行：edit/deprecate 各一（提案单开互斥，一目标一行）；
-        // feedback 不产提案，独立行保持清晰
+        // 两条本人行：edit/deprecate 各一（提案单开互斥，一目标一行）
         let edit_row = seed(&lt, "personal:bob", "m78 本人 edit 目标行。").await;
         let dep_row = seed(&lt, "personal:bob", "m78 本人 deprecate 目标行。").await;
-        let fb_row = seed(&lt, "personal:bob", "m78 本人 feedback 目标行。").await;
         let alice_row = seed(&lt, "personal:alice", "m78 他人目标行。").await;
         let bob = id("bob", false);
 
@@ -1133,12 +924,16 @@ mod m78_operator_gate_tests {
             .0;
         assert_eq!(prop.status, "pending");
         assert_eq!(prop.sources, vec![format!("lt:edit:{}", edit_row.id)]);
-        // M80：actor 身份联动——非超管会话的提案 actor = 会话用户名
-        //（审计可追；库行回查取真实落值非 DTO 投影）
         let row = lt.get(&prop.id).await.unwrap().expect("提案行落库");
         assert_eq!(row.body, "m78 身份感知修正正文。");
-        // actor 不在 MemoryDto 面——经 events 流断言（提案落 user 无事件，
-        // 以 feedback 事件 actor 断言联动；此处先锁提案行为面）
+        // actor 身份联动——非超管会话的提案事件 actor = 会话用户名
+        //（审计可追；四元组 (id, kind, actor, at)——actor 是 .2）
+        let events = lt.store.list_recent_events(10).await.unwrap();
+        let prop_ev = events
+            .iter()
+            .find(|e| e.1 == "memory.edit_proposed")
+            .expect("提案事件在场");
+        assert_eq!(prop_ev.2, "bob", "事件 actor = 会话用户名（身份联动）");
 
         // deprecate：本人库提案落行（lt:deprecate: 指针）
         let prop = srv
@@ -1155,27 +950,8 @@ mod m78_operator_gate_tests {
         assert_eq!(prop.status, "pending");
         assert_eq!(prop.sources, vec![format!("lt:deprecate:{}", dep_row.id)]);
 
-        // feedback：本人库反馈落 events
-        srv.memory_feedback(
-            Parameters(MemoryFeedbackParams {
-                memory_id: fb_row.id.clone(),
-                signal: "adopted".into(),
-                query: Some("m78 身份感知查询".into()),
-                rank: None,
-                source: None,
-            }),
-            bob.clone(),
-        )
-        .await
-        .unwrap();
-        let events = lt.store.list_recent_events(10).await.unwrap();
-        assert!(
-            events.iter().any(|e| e.1 == "memory.feedback"),
-            "反馈信号落 events：{events:?}"
-        );
-
-        // 他人库三工具全拒（M76 A 分面行级门——身份钳制文案不变）
-        assert_clamped(
+        // 他人库两工具全拒（工具层按目标行的 scope 判写权）
+        assert_denied(
             srv.memory_edit(
                 Parameters(MemoryEditParams {
                     id: alice_row.id.clone(),
@@ -1189,38 +965,23 @@ mod m78_operator_gate_tests {
             .await,
             "memory_edit 他人目标",
         );
-        assert_clamped(
+        assert_denied(
             srv.memory_deprecate(
                 Parameters(MemoryDeprecateParams {
                     id: alice_row.id.clone(),
                     reason: "越权废弃。".into(),
                 }),
-                bob.clone(),
-            )
-            .await,
-            "memory_deprecate 他人目标",
-        );
-        assert_clamped(
-            srv.memory_feedback(
-                Parameters(MemoryFeedbackParams {
-                    memory_id: alice_row.id.clone(),
-                    signal: "adopted".into(),
-                    query: None,
-                    rank: None,
-                    source: None,
-                }),
                 bob,
             )
             .await,
-            "memory_feedback 他人目标",
+            "memory_deprecate 他人目标",
         );
     }
 
     /// 现状锚（R-M78-4 零漂移）：无身份（None）与超管仍按配置 owner
     /// （"default"）域判——配置域内 personal:default 提案 ✓；域外
-    /// personal:bob 拒（配置门原样 "outside operator scope"）。超管只免
-    /// 身份钳制面（行级门不触发直过），operator 门语义与 None 同（不传
-    /// operator——R-M78-3 超管 → None）。
+    /// personal:bob 拒（配置门原样 "outside operator scope"）。超管与无身份
+    /// 不经授权门，operator 门语义与 None 同（不传 operator——超管 → None）。
     #[tokio::test]
     async fn operator_gate_none_and_super_config_owner_unchanged() {
         let (srv, lt, _dir) = server().await;
@@ -1261,7 +1022,7 @@ mod m78_operator_gate_tests {
             "无身份域外目标",
         );
 
-        // 超管：身份面自由（不经行级钳制），配置 owner 门语义同 None
+        // 超管：授权门恒放行，配置 owner 门语义同 None
         let prop = srv
             .memory_edit(
                 Parameters(MemoryEditParams {
@@ -1294,160 +1055,13 @@ mod m78_operator_gate_tests {
     }
 }
 
-/// skill 面身份钳制 + TTL 镜像语义（身份钳制同款口径在
-/// skill_list/skill_read 两新工具上的接线锁）。
+/// 用户写入面自动审：DirectBackend 接线（governance auto_approve）。
 #[cfg(test)]
-mod m92_skill_clamp_tests {
+mod direct_backend_auto_review_tests {
     use super::*;
     use crate::direct::DirectBackend;
     use lingtai_memory::Lingtai;
-    use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
-    use rmcp::model::ErrorCode;
     use std::sync::Arc;
-
-    fn id(user: &str, is_super: bool) -> IdentityPart {
-        IdentityPart(Some(MemIdentity {
-            user: user.into(),
-            is_super,
-        }))
-    }
-
-    async fn server() -> (MemServer, Arc<Lingtai>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-        let srv = MemServer::new(
-            Arc::new(DirectBackend::with_defaults(lt.clone())),
-            "personal:default",
-        );
-        (srv, lt, dir)
-    }
-
-    /// 底账直造 active procedural 行（种子不经被测工具面——被测对象是
-    /// 工具层钳制与投影，种子走 `lt.add` 单一路径；m76 同款口径）。
-    async fn seed_proc(lt: &Lingtai, scope: &str, body: &str, expires_at: Option<&str>) -> Memory {
-        lt.add(NewMemory {
-            type_: MemoryType::Procedural,
-            scope: scope.to_string(),
-            title: None,
-            body: body.to_string(),
-            confidence: 0.8,
-            status: MemoryStatus::Active,
-            tags: vec![],
-            sources: vec![],
-            expires_at: expires_at.map(String::from),
-            trigger_at: None,
-            fired_at: None,
-            occurred_at: None,
-        })
-        .await
-        .unwrap()
-    }
-
-    fn list_params(scope: Option<&str>) -> Parameters<SkillListParams> {
-        Parameters(SkillListParams {
-            limit: None,
-            scope: scope.map(Into::into),
-        })
-    }
-
-    fn read_params(name: &str) -> Parameters<SkillReadParams> {
-        Parameters(SkillReadParams { name: name.into() })
-    }
-
-    fn assert_clamped<T>(res: Result<T, ErrorData>, ctx: &str) {
-        let err = res
-            .err()
-            .unwrap_or_else(|| panic!("{ctx} 须被身份钳制拒绝"));
-        assert_eq!(
-            err.code,
-            ErrorCode::INVALID_PARAMS,
-            "{ctx} 须 invalid_params"
-        );
-        assert!(
-            err.message.contains("身份钳制"),
-            "{ctx} 文案：{}",
-            err.message
-        );
-    }
-
-    /// 钳制 1（memory_search 同款双径在 skill_list 的接线）：非超管缺省 →
-    /// 回填本人库（目录恰本人行）；显式越界（team/他人库）→ invalid_params。
-    #[tokio::test]
-    async fn skill_list_identity_clamps_scope() {
-        let (srv, lt, _dir) = server().await;
-        seed_proc(&lt, "personal:alice", "alice 的发布流程正文样例。", None).await;
-        let bob_row = seed_proc(&lt, "personal:bob", "bob 的发布流程正文样例。", None).await;
-
-        let bob = id("bob", false);
-        assert_clamped(
-            srv.skill_list(list_params(Some("team:eng")), bob.clone())
-                .await,
-            "team scope",
-        );
-        assert_clamped(
-            srv.skill_list(list_params(Some("personal:alice")), bob.clone())
-                .await,
-            "他人 personal scope",
-        );
-        // 缺省 → 回填 personal:bob：目录恰 bob 本人一行（default_scope
-        // 不回填——非超管会话的 default 不可信，M76 同裁定）
-        let resp = srv.skill_list(list_params(None), bob).await.unwrap().0;
-        assert_eq!(resp.skills.len(), 1, "目录恰本人行");
-        assert_eq!(resp.skills[0].name, format!("lingtai-{}", bob_row.id));
-        assert_eq!(resp.skills[0].scope, "personal:bob");
-    }
-
-    /// 钳制 2（B 分面同款在 skill_read 的接线）：非超管跨库行 →
-    /// invalid_params；本人行 → ok（全前缀名直读成功）。
-    #[tokio::test]
-    async fn skill_read_identity_row_gate() {
-        let (srv, lt, _dir) = server().await;
-        let alice_row = seed_proc(&lt, "personal:alice", "alice 的部署流程正文样例。", None).await;
-        let bob_row = seed_proc(&lt, "personal:bob", "bob 的部署流程正文样例。", None).await;
-
-        assert_clamped(
-            srv.skill_read(read_params(&alice_row.id), id("bob", false))
-                .await,
-            "跨库持有行",
-        );
-        let ok = srv
-            .skill_read(
-                read_params(&format!("lingtai-{}", bob_row.id)),
-                id("bob", false),
-            )
-            .await
-            .unwrap()
-            .0
-            .expect("本人行可读");
-        assert_eq!(ok.name, format!("lingtai-{}", bob_row.id));
-        assert!(
-            ok.content
-                .starts_with(&format!("---\nname: lingtai-{}", bob_row.id)),
-            "content 是 SKILL.md 全文"
-        );
-    }
-
-    /// TTL 镜像：过期 active procedural 行 skill_read → null（get 单条
-    /// 直取不滤过期，本门与目录面缺省隐身〔R-M85-2〕互为镜像）。
-    #[tokio::test]
-    async fn skill_read_expired_row_is_null() {
-        let (srv, lt, _dir) = server().await;
-        let exp = seed_proc(
-            &lt,
-            "personal:default",
-            "已过期的流程正文样例一条。",
-            Some("2020-01-01T00:00:00Z"),
-        )
-        .await;
-        let got = srv
-            .skill_read(read_params(&exp.id), id("default", true))
-            .await
-            .unwrap()
-            .0;
-        assert!(got.is_none(), "过期行不是可用 skill → null");
-    }
-
-    // ---- 用户写入面自动审：DirectBackend 接线（governance auto_approve）----
 
     /// DirectBackend 注入 policy 后 add 走自动审：缺省置信度 0.5 过阈
     /// → Active + memories.approved（actor=auto）；客户端自报 confidence
@@ -1543,19 +1157,16 @@ mod m92_skill_catalog_tests {
     }
 
     #[test]
-    fn skill_catalog_lines_are_name_description_pairs() {
+    fn skill_catalog_lines_are_id_description_pairs() {
         let cat = render_skill_catalog(&[
             dto("01a", Some("发布流程"), "发布前跑 export 校验"),
             dto("01b", None, "部署前先备份再迁移数据"),
         ]);
         let lines: Vec<&str> = cat.lines().collect();
         assert_eq!(lines.len(), 2, "每条 skill 一行：{cat:?}");
-        assert!(
-            lines[0].starts_with("lingtai-01a："),
-            "行首是 skill name：{lines:?}"
-        );
+        assert!(lines[0].starts_with("01a："), "行首是裸记忆 id：{lines:?}");
         assert!(lines[0].contains("发布流程"), "title 优先为 description 源");
-        assert!(lines[1].starts_with("lingtai-01b："));
+        assert!(lines[1].starts_with("01b："));
         assert!(lines[1].contains("部署前先备份"), "body 首行兜底");
         assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
     }
@@ -1595,10 +1206,8 @@ mod m96_due_catalog_tests {
         }
     }
 
-    /// ①渲染格式（brief Step 1）：每条一行
-    /// `lingtai-<id>：<body 首行>（due <trigger_at>）`——body 首行（spec
-    /// §六原文，与 skill 目录的 title 优先不同）、多行 body 截首行、
-    /// 行序保持输入序；末行不带换行（index 视图原文契约同款）。
+    /// 渲染格式：每条一行 `<id>：<body 首行>（due <trigger_at>）`——取 body
+    /// 首行、多行截首行、行序保持输入序；末行不带换行（index 视图原文契约同款）。
     #[test]
     fn due_catalog_lines_are_body_head_with_due_stamp() {
         let cat = render_due_catalog(&[
@@ -1612,18 +1221,17 @@ mod m96_due_catalog_tests {
         let lines: Vec<&str> = cat.lines().collect();
         assert_eq!(lines.len(), 2, "每条提醒一行：{cat:?}");
         assert_eq!(
-            lines[0], "lingtai-01a：十二月五号和小王复盘项目（due 2026-12-05T00:00:00.000000000Z）",
-            "行形态 = name：body 首行（due trigger_at）：{lines:?}"
+            lines[0], "01a：十二月五号和小王复盘项目（due 2026-12-05T00:00:00.000000000Z）",
+            "行形态 = id：body 首行（due trigger_at）：{lines:?}"
         );
         assert_eq!(
-            lines[1], "lingtai-01b：归还图书馆的书（due 2026-12-01T00:00:00.000000000Z）",
+            lines[1], "01b：归还图书馆的书（due 2026-12-01T00:00:00.000000000Z）",
             "行序保持输入序"
         );
         assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
         // 多行 body 截首行：第二行不得泄入
         assert!(!cat.contains("第二行"), "多行 body 截首行：{cat:?}");
-        // title 不进到期目录（spec §六：body 首行——与 skill 目录 title
-        // 优先的口径差异）
+        // title 不进到期目录（取 body 首行——与 skill 目录的 title 优先不同）
         assert!(!cat.contains("标题不进到期目录"), "title 不参与：{cat:?}");
     }
 
@@ -1634,10 +1242,9 @@ mod m96_due_catalog_tests {
     }
 }
 
-/// reminder_ack 身份钳制 + 事件 actor 联动（行级门 +
-/// operator 门 / actor 联动在第十一件工具上的接线锁——直调
-/// 工具方法消费面，形态同 [`m76_direct_clamp_tests`]：wire 真分发无
-/// HTTP 塔层恒无身份，在场臂经 IdentityPart 手工构造）。
+/// reminder_ack 按目标行的 scope 判角色（要 admin）+ 事件 actor 联动在
+/// `reminder_ack` 工具上的接线锁——直调工具方法消费面，形态同
+/// [`m76_direct_clamp_tests`]（在场臂经 IdentityPart 手工构造）。
 #[cfg(test)]
 mod m96_reminder_ack_tests {
     use super::*;
@@ -1700,37 +1307,34 @@ mod m96_reminder_ack_tests {
         Parameters(ReminderAckParams { id: id.into() })
     }
 
-    /// 越界拒绝断言共用（m76 同款形态）：invalid_params + 「身份钳制」文案。
-    fn assert_clamped<T>(res: Result<T, ErrorData>, ctx: &str) {
-        let err = res
-            .err()
-            .unwrap_or_else(|| panic!("{ctx} 须被身份钳制拒绝"));
+    /// 授权拒绝断言共用（m76 同款形态）：invalid_params + 「身份无权」文案。
+    fn assert_denied<T>(res: Result<T, ErrorData>, ctx: &str) {
+        let err = res.err().unwrap_or_else(|| panic!("{ctx} 须被拒绝"));
         assert_eq!(
             err.code,
             ErrorCode::INVALID_PARAMS,
             "{ctx} 须 invalid_params"
         );
         assert!(
-            err.message.contains("身份钳制"),
+            err.message.contains("身份无权"),
             "{ctx} 文案：{}",
             err.message
         );
     }
 
-    /// ⑤ owner 钳制 + ack 事件 actor 联动（R-M96-T4b 核心）：非超管 bob
-    /// 本人库 ack → 归零 + memory.ack 事件 actor=bob（「谁 ack 的」审计
-    /// 可辨——不再是恒系统常量）；他人库 → invalid_params 身份钳制（行
-    /// 不动 fail-closed）；fire 事件 actor 恒 "prospective"（系统行为
-    /// ——与 ack 的人机确认口径分流，不随联动漂移）。
+    /// ack 授权 + 事件 actor 联动：非超管 bob 对本人库（admin）ack → 归零 +
+    /// memory.ack 事件 actor=bob（「谁 ack 的」审计可辨——不再是恒系统常量）；
+    /// 他人库 → invalid_params「身份无权」（行不动 fail-closed）；fire 事件
+    /// actor 恒 "prospective"（系统行为——与 ack 的人机确认口径分流）。
     #[tokio::test]
-    async fn reminder_ack_clamps_owner_and_links_actor() {
+    async fn reminder_ack_gates_by_role_and_links_actor() {
         let (srv, lt, _dir) = server().await;
         let alice_row = seed_due_fired(&lt, "personal:alice", "alice 的到期事项正文。").await;
         let bob_row = seed_due_fired(&lt, "personal:bob", "bob 的到期事项正文。").await;
         let bob = id("bob", false);
 
         // 他人库 → 拒（行不动——fail-closed）
-        assert_clamped(
+        assert_denied(
             srv.reminder_ack(ack_params(&alice_row.id), bob.clone())
                 .await,
             "reminder_ack 他人目标",
@@ -1775,7 +1379,7 @@ mod m96_reminder_ack_tests {
 
     /// 现状锚（M78 operator 门语义同款）：无身份/超管走配置 owner
     /// （"default"）域判——配置域内可用（actor "agent" 缺省）；域外拒
-    /// "outside operator scope"（超管只免身份钳制面，配置门原样）。
+    /// "outside operator scope"（超管与无身份不经授权门，配置门原样）。
     #[tokio::test]
     async fn reminder_ack_none_and_super_config_owner_domain() {
         let (srv, lt, _dir) = server().await;
@@ -1797,7 +1401,7 @@ mod m96_reminder_ack_tests {
         assert_eq!(acks.len(), 1);
         assert_eq!(acks[0].actor, "agent", "无身份缺省 agent");
 
-        // 超管：身份面自由（不经行级钳制），配置 owner 门语义同 None——
+        // 超管：授权门恒放行，配置 owner 门语义同 None——
         // 域外行拒（配置门原样 "outside operator scope"）
         let err = srv
             .reminder_ack(ack_params(&other.id), id("root", true))
@@ -1859,4 +1463,204 @@ fn poll_backoff_resets_to_base_after_success() {
         std::time::Duration::from_secs(2),
         "归位后重新从 2 秒翻起"
     );
+}
+
+/// 提案自动审：DirectBackend 把策略与判定槽装进门面，`propose_*_as`
+/// 经门面 reviewed 单点；owner 门仍在提案之前。
+#[cfg(test)]
+mod proposal_auto_review_tests {
+    use crate::direct::DirectBackend;
+    use crate::{ConfidenceJudge, DEFAULT_ADD_CONFIDENCE, JudgeInput, MemoryBackend};
+    use lingtai_memory::{AutoReviewPolicy, Lingtai};
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch};
+    use std::sync::Arc;
+
+    struct Fixed(f64);
+
+    #[async_trait::async_trait]
+    impl ConfidenceJudge for Fixed {
+        async fn judge(&self, _input: &JudgeInput<'_>) -> anyhow::Result<f64> {
+            Ok(self.0)
+        }
+    }
+
+    struct Failing;
+
+    #[async_trait::async_trait]
+    impl ConfidenceJudge for Failing {
+        async fn judge(&self, _input: &JudgeInput<'_>) -> anyhow::Result<f64> {
+            anyhow::bail!("judge unavailable")
+        }
+    }
+
+    fn backend(lt: &Arc<Lingtai>, min: f64) -> DirectBackend {
+        DirectBackend::new(
+            Arc::clone(lt),
+            "personal:hjx",
+            "hjx",
+            Some(AutoReviewPolicy {
+                min_confidence: min,
+                conflict_floor: None,
+            }),
+        )
+    }
+
+    async fn active(lt: &Lingtai, scope: &str) -> Memory {
+        lt.add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: None,
+            body: "直连面提案自动审的目标行正文，长度足够通过校验".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    fn edit(body: &str) -> ProposalPatch {
+        ProposalPatch {
+            title: None,
+            body: Some(body.into()),
+            tags: None,
+            confidence: None,
+        }
+    }
+
+    #[test]
+    fn default_scores_of_both_crates_agree() {
+        assert_eq!(
+            DEFAULT_ADD_CONFIDENCE,
+            lingtai_memory::DEFAULT_PROPOSAL_CONFIDENCE
+        );
+    }
+
+    /// 策略 + 判定达标：返回目标行（active、正文已改）。
+    #[tokio::test]
+    async fn direct_edit_auto_applies_with_policy_and_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = backend(&lt, 0.8).with_judge(Some(Arc::new(Fixed(0.9))));
+        let t = active(&lt, "personal:hjx").await;
+
+        let out = b
+            .propose_edit_as(
+                &t.id,
+                edit("直连面修正后的记忆正文，长度足够通过校验"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.id, t.id, "自动应用返回目标行");
+        assert_eq!(out.status, "active");
+        assert_eq!(out.body, "直连面修正后的记忆正文，长度足够通过校验");
+    }
+
+    /// 判定失败：留 pending；无判定器：取缺省分（阈值 0.5 达标）。
+    #[tokio::test]
+    async fn direct_edit_pending_on_judge_failure_and_default_score_without_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = backend(&lt, 0.5).with_judge(Some(Arc::new(Failing)));
+        let t = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_edit_as(&t.id, edit("判定器失败的修正正文，长度足够通过校验"), None)
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending");
+        assert_eq!(out.sources, vec![format!("lt:edit:{}", t.id)]);
+
+        let b = backend(&lt, 0.5);
+        let t2 = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_edit_as(
+                &t2.id,
+                edit("无判定器缺省分的修正正文，长度足够通过校验"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.id.clone(), out.status.clone()),
+            (t2.id.clone(), "active".to_string())
+        );
+    }
+
+    /// gate 读的是共享判定槽：构造后往槽里换判定器，后续提案即按新值判。
+    #[tokio::test]
+    async fn gate_reads_the_shared_judge_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = backend(&lt, 0.8);
+        let t = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_edit_as(
+                &t.id,
+                edit("槽内无判定器的修正正文，长度足够通过校验"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending", "无判定器取缺省分 0.5，不过 0.8");
+
+        *b.judge_slot().write().unwrap() = Some(Arc::new(Fixed(0.95)));
+        let t2 = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_edit_as(
+                &t2.id,
+                edit("槽内换判定器后的修正正文，长度足够通过校验"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.id, t2.id, "槽内判定器达标即自动应用");
+    }
+
+    /// deprecate 个人域自动应用（目标置 conflict）；他人库目标仍被
+    /// owner 门拒在提案之前；team 域留 pending；无策略零漂移。
+    #[tokio::test]
+    async fn direct_deprecate_auto_applies_and_gates_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let b = backend(&lt, 0.8);
+        let mine = active(&lt, "personal:hjx").await;
+        let theirs = active(&lt, "personal:bob").await;
+        let team = active(&lt, "team:eng").await;
+
+        let out = b
+            .propose_deprecate_as(&mine.id, "直连面弃用理由，长度足够通过校验", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.id.clone(), out.status.clone()),
+            (mine.id.clone(), "conflict".to_string())
+        );
+
+        let err = b
+            .propose_deprecate_as(&theirs.id, "越权弃用理由，长度足够通过校验", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside operator scope"), "{err}");
+
+        let out = b
+            .propose_deprecate_as(&team.id, "团队库弃用理由，长度足够通过校验", None)
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending");
+
+        let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "hjx", None);
+        let plain = active(&lt, "personal:hjx").await;
+        let out = b
+            .propose_deprecate_as(&plain.id, "无策略弃用理由，长度足够通过校验", None)
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending", "无策略恒 pending（零漂移）");
+    }
 }

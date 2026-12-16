@@ -269,6 +269,10 @@ pub(crate) const JUDGE_SYSTEM_PROMPT: &str = "你是记忆提炼质量的评审�
 {\"gold_verdicts\":[{\"idx\":0,\"status\":\"covered\",\"by\":0}],\
 \"produced_spurious\":[{\"idx\":1,\"reason\":\"一句话理由\"}]}";
 
+/// 判分调用的输出上限：思考模型做判分时先花一两千 token 推理，上限给小了
+/// 正文回空、该 case 按 fail-open 被剔出分母。
+const JUDGE_MAX_TOKENS: u32 = 8192;
+
 // ---- 报告渲染（spec §4.6 双形态：stdout 表格 + JSON） ----
 
 /// 报告行（逐 case 明细）。
@@ -394,7 +398,7 @@ const DRAFT_MAX_TOKENS: u32 = 2048;
 /// warmup 等 encode 收敛 → 按 `lt:t:eval-q:<case>:` source 前缀取产出
 /// → LLM-judge 四态 → 三读数报告（表格 / JSON 双形态）。
 pub(crate) async fn run_eval(gold_file: Option<&std::path::Path>, json_out: bool) -> Result<()> {
-    use super::serve_infra::{free_port, log_tail, serve_toml, shutdown_child, wait_ready};
+    use super::serve_infra::{serve_toml, shutdown_child, spawn_serve};
 
     let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
     // 前置门：dream encode 无 chat 空转——读数必空且误导，早失败带指引
@@ -415,38 +419,20 @@ pub(crate) async fn run_eval(gold_file: Option<&std::path::Path>, json_out: bool
     );
 
     let work = tempfile::tempdir().context("建 eval 工作目录失败")?;
-    let port = free_port()?;
-    // dream 调度调短驱动 encode（EXTRA 已带 [dream] 段时让位——同
-    // serve_toml 的 extra_owns_embedding 语义）
-    let mut toml = serve_toml(&work.path().join("data"), port, None, None);
-    if !extra.contains("[dream]") {
-        toml.push_str("\n[dream]\nschedule_secs = 1\n");
-    }
     let cfg_path = work.path().join("eval-serve.toml");
     let log_path = work.path().join("serve.log");
-    std::fs::write(&cfg_path, &toml)?;
     let bin = std::env::current_exe().context("取当前二进制路径失败")?;
-    let mut child = tokio::process::Command::new(bin)
-        .args(["serve", "--config"])
-        .arg(&cfg_path)
-        .stderr(std::fs::File::create(&log_path)?)
-        .kill_on_drop(true)
-        .spawn()
-        .context("spawn 临时 serve 失败")?;
-    let base =
-        reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).context("拼临时 serve 基地址")?;
-    let backend = lingtai_mcp::RestBackend {
-        base: base.clone(),
-        auth_token: None,
-        timeout: None,
-    };
-    if let Err(e) = wait_ready(&backend).await {
-        shutdown_child(&mut child).await;
-        anyhow::bail!(
-            "临时 serve 未就绪：{e:#}\nserve.log 尾部：\n{}",
-            log_tail(&log_path)
-        );
-    }
+    // dream 调度调短驱动 encode（EXTRA 已带 [dream] 段时让位——同
+    // serve_toml 的 extra_owns_embedding 语义）
+    let (mut child, backend) = spawn_serve(&bin, &cfg_path, &log_path, |port| {
+        let mut toml = serve_toml(&work.path().join("data"), port, None, None);
+        if !extra.contains("[dream]") {
+            toml.push_str("\n[dream]\nschedule_secs = 1\n");
+        }
+        Ok(std::fs::write(&cfg_path, toml)?)
+    })
+    .await?;
+    let base = backend.base.clone();
 
     // 逐 case：播种 → 收敛 → 取产出 → judge。任一步失败即 fail 整臂——
     // 先关 serve 再上抛（kill_on_drop 兜底，显式关保持日志落盘完整）；
@@ -644,7 +630,10 @@ async fn judge_case(
     if produced.is_empty() {
         user.push_str("（无产出）\n");
     }
-    let raw = match chat.complete(JUDGE_SYSTEM_PROMPT, &user, 2048).await {
+    let raw = match chat
+        .complete(JUDGE_SYSTEM_PROMPT, &user, JUDGE_MAX_TOKENS)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             eprintln!(

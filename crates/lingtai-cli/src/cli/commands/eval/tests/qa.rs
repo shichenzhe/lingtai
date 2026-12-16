@@ -1,6 +1,9 @@
 //! QA-judge 链与上下文面（打分链 / context-date / bootstrap 上下文 /
 //! per_query / token 计量）。
 use super::*;
+// 判分三符号显式导入：消费点在本文件（mod.rs 的 use 链对 bin 面是
+// 未使用导入——判分调用已收进 qa::judge_complete）
+use crate::cli::commands::eval::qa::{JUDGE_MAX_TOKENS, JUDGE_SYSTEM_PROMPT};
 
 // ---- M29 Task 1：QA-judge 链（--qa-judge；检索 top-k → chat 生成 → judge 0/1） ----
 
@@ -118,6 +121,10 @@ pub(super) fn qa_chat_opts(
         transcript_render: TranscriptRender::Full,
         // M91 AML 契约臂：测试缺省 16k（宽预算用例就地覆盖本字段）
         transcript_ctx_budget: QA_TRANSCRIPT_CTX_BUDGET_TOKENS,
+        // --qa-context-graph 臂 / 判分端点分离：测试缺省关/None（零漂移；
+        // 用例就地覆盖）
+        context_graph: false,
+        judge_client: None,
     }
 }
 
@@ -1485,6 +1492,7 @@ fn qa_per_query_without_qa_judge_errors() {
         qa_judge: false, // --qa-judge 关
         qa_context_date: false,
         qa_bootstrap_context: false,
+        qa_context_graph: false,
         qa_per_query: true,             // 仅 --qa-per-query
         qa_context_top: None,           // --qa-context-top 未给
         qa_context_sweep: None,         // --qa-context-sweep 未给
@@ -1602,4 +1610,24 @@ fn qa_judge_token_usage_accumulates_and_judge_form_constant() {
         assert_eq!(tu["prompt_tokens"], serde_json::json!(22));
         assert_eq!(tu["completion_tokens"], serde_json::json!(8));
     });
+}
+
+/// graph_hits 块渲染（--qa-context-graph）：逐行 `src -谓词-> dst`、
+/// 块内换行连接、空集空串。
+#[test]
+fn qa_context_graph_block_renders_lines() {
+    use lingtai_mcp::GraphHitDto;
+    let mk = |s: &str, p: &str, d: &str| GraphHitDto {
+        src_name: s.into(),
+        predicate: p.into(),
+        dst_name: d.into(),
+        source_memory_id: "m1".into(),
+        src_status: "active".into(),
+    };
+    let hits = vec![mk("Alice", "joins", "team"), mk("Bob", "reviews", "PR")];
+    assert_eq!(
+        qa_context_graph_block(&hits),
+        "Alice -joins-> team\nBob -reviews-> PR"
+    );
+    assert_eq!(qa_context_graph_block(&[]), "");
 }

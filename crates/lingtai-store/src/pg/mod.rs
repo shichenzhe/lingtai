@@ -38,13 +38,12 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
-    AclRow, AliasRow, EVENT_USER_PURGED, Edge, Entity, ExportBundle, GenCacheRow, KnnFilter,
-    MemoryOrder, NewEdge, PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation,
-    ReplaceKind, Role, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow,
-    TimeRange, TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord,
-    VersionRow, Visibility, canonical_edge, ensure_acl_input, ensure_alias_input,
-    ensure_alias_name, ensure_asof_input, ensure_conflict_input, ensure_edge_hops,
-    ensure_edge_input, ensure_edge_scopes, ensure_entity_input, ensure_handoff_input,
+    AclRow, AliasRow, EVENT_USER_PURGED, Entity, ExportBundle, KnnFilter, MemoryOrder,
+    PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Role,
+    ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
+    TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
+    Visibility, ensure_acl_input, ensure_alias_input, ensure_alias_name, ensure_asof_input,
+    ensure_conflict_input, ensure_edge_hops, ensure_entity_input, ensure_handoff_input,
     ensure_relation_input, ensure_relation_scopes, ensure_scope_input, ensure_user_exists,
     escape_like, normalize_entity_name, purged_actor, valid_username_shape,
 };
@@ -76,7 +75,6 @@ mod transcripts;
 mod triggers;
 mod users_auth;
 mod webhooks;
-pub use entity_graph::EdgeSyncHook;
 #[cfg(test)]
 pub(crate) use migrations::extversion_at_least;
 use migrations::*;
@@ -182,12 +180,6 @@ pub struct PgStore {
     ///（[`StoreBackend::bm25_native`] true）；tantivy 逃生舱回落门面
     /// 本地索引。
     pub(crate) bm25: Bm25Backend,
-    /// AGE 同步钩子槽：`graph_backend = "age"`
-    /// 时 open 链注入 AgeGraph（[`PgStore::set_edge_sync`]），replace_edges
-    /// 事务内提交前调用（表写与图写同生共死）；缺省 None = relational
-    /// 零同步零开销（逐字节零漂移）。Arc<RwLock> 使 PgStore 各 Clone
-    /// 共享同一槽位（与 `_guard` 同共享语义）。
-    pub(crate) edge_sync: Arc<std::sync::RwLock<Option<Arc<dyn EdgeSyncHook>>>>,
 }
 
 /// 首启引导锁的键高位（`"LING"` ASCII，advisory lock 64 位键的高 32 位）；
@@ -198,7 +190,7 @@ const BOOT_ADVISORY_CLASS: i64 = 0x4C49_4E47;
 
 /// 首启引导锁：池外专用连接持 session 级 advisory lock，drop 关闭
 /// 连接即释放（不占业务池配额；不显式 UNLOCK）。消费方 =
-/// [`PgStore`] 的首连引导与 AGE 建图。
+/// [`PgStore`] 的首连引导。
 pub struct BootLock {
     /// 持锁连接：只为随句柄 drop 关闭（= 释放锁）而持有，不执行查询。
     _conn: sqlx::PgConnection,
@@ -528,7 +520,7 @@ impl PgStore {
             if !locked {
                 // 持锁方诊断（best-effort）：pg_stat_activity 可见性受角色权限
                 // 限制，取不到不影响主错误文案（明确报错铁则优先）。
-                // 库过滤（a.datname）：pg_locks 实例级视图，单容器三库矩阵
+                // 库过滤（a.datname）：pg_locks 实例级视图，单容器两库矩阵
                 // 下它库同键守卫行同样可见——不过滤会把非阻塞方的它库
                 // 持锁会话误列进诊断文案。
                 let holders = advisory_holders(&mut guard, SERVE_GUARD_ADVISORY_KEY).await;
@@ -566,7 +558,6 @@ impl PgStore {
             dsn: dsn.to_string(),
             dims,
             bm25,
-            edge_sync: Arc::new(std::sync::RwLock::new(None)),
             event_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -676,8 +667,7 @@ impl PgStore {
     }
 
     /// 测试置零：清全部数据表，RESTART IDENTITY CASCADE。
-    /// memory_edges 入列（边行是测试数据——不清会跨用例残留，
-    /// edges_for 的去重边集断言会被污染）。project_team 入列
+    /// memory_edges 入列（存量边表的清除用例直插边行——不清会跨用例残留）。project_team 入列
     /// （归属映射行同属测试数据——不清会跨用例残留，list 的全量
     /// 断言会被污染）。handoffs 入列（交接单行同属测试数据——
     /// 列表/放行断言同会跨用例残留）；entities / entity_relations 入列
@@ -861,9 +851,7 @@ pub(crate) fn strip_dsn_password(dsn: &str) -> String {
 
 /// 错误/日志用 DSN 脱敏：保留 scheme/user/host/port/dbname 定位信息，密码
 /// 置换 `***`（keyword 形自 `password=` 起截断——保证含空格的引号值也不
-/// 留残片）。
-/// pub 是重构期跨 crate 复用所需（lingtai-graph 侧 AGE 连接面同源脱敏）。
-/// 过渡面——core graph.rs AGE 连接面同源脱敏（批 12+ 收敛）。
+/// 留残片）。调用方只在 crate 内：本模块首连引导两处与 dual_tests 用例。
 #[doc(hidden)]
 pub fn redact_dsn(dsn: &str) -> String {
     if let Some((head, _, tail)) = url_credentials(dsn) {
@@ -901,16 +889,8 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 生产禁用——跨 crate cfg(test) 可见性所需的过渡面（批 12+ 收敛）。
+/// PG 测试串行锁（单测试库实例）：触达同一 PG 实例的测试（dual_tests
+/// 与经 test_support 夹具的跨 crate 用例）先取锁再 TRUNCATE，杜绝并行
+/// 互踩。生产禁用——消费者只在 cfg(test) 与 `test-util` 门控的模块里。
 #[doc(hidden)]
 pub static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// PG 测试串行锁（单测试库实例）：触达同一 PG 实例的全部测试
-/// （dual_tests / lingtai-graph 与 memory 门面用例）先取锁再 TRUNCATE，
-/// 杜绝并行互踩。可见性经 `test-util` feature 门控（本 crate cfg(test)
-/// 与跨 crate dev-dep 测试两形态可编译；release 构建恒关）。生产禁用。
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub fn tests_pg_guard() -> &'static tokio::sync::Mutex<()> {
-    &PG_GUARD
-}

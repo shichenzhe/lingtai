@@ -2,7 +2,7 @@
 # LingTai M35 devpipeline Task 2：devlog 自举落库 + dream 全链跑真。
 # 输入 = Claude Code 会话 jsonl 目录（多 Agent 采集改造：`lingtai session
 # ingest claude-code --path` 落库——切段/脱敏/时间保真 at 由 lingtai-ingest 公共层
-# 施加；原 convert_devlog example 已退役），等 dream 五级消化收敛，产出库
+# 施加；原 convert_devlog example 已退役），等 dream 四级消化收敛，产出库
 # 快照目录（默认 /tmp/lingtai-devlog-pre）。
 #
 # 用法：
@@ -15,7 +15,7 @@
 #   DEVLOG_LLM_URL    omlx 根，缺省 http://127.0.0.1:8002/v1
 #   DEVLOG_LLM_KEY    omlx Bearer 密钥（**必填**——真实密钥不再内置缺省，
 #                     M35 终审 F-4；缺失在探活前 FAIL 指路 export）
-#   DEVLOG_CHAT_MODEL 编码/审计/升格/归并/画像 chat 模型，缺省
+#   DEVLOG_CHAT_MODEL 编码/判别/升格/归并/画像 chat 模型，缺省
 #                     qwen3.8-27b-4bit（非 thinking，无 enable_thinking 键
 #                     ——模板不发送该键；模型名含 Qwen3.6/Thinking 时自动
 #                     追加 enable_thinking = false）
@@ -37,7 +37,7 @@
 #   的 payload.transcripts_scanned **累计 == 总段数**——encode 只在
 #   scanned>0 时落事件，累计即已消费段数（parse_fail/llm_error 也算
 #   已消费：水位推进）；
-#   次门：memories 总量连续 4 轮轮询不变（扫描尽但 audit/merge/profile
+#   次门：memories 总量连续 4 轮轮询不变（扫描尽但 merge/profile
 #   后处理仍在动的早收防护）。
 #   **两门齐过**才算收敛；硬超时兜底（超时可 --resume 续跑）。
 set -euo pipefail
@@ -136,7 +136,6 @@ dims = 1024
 
 [dream]
 schedule_secs = 5
-audit_sample = ${DEVLOG_AUDIT_SAMPLE:-2}
 upgrade_scan = ${DEVLOG_UPGRADE_SCAN:-10}
 merge_scan = ${DEVLOG_MERGE_SCAN:-10}
 profile = true
@@ -190,7 +189,7 @@ echo "  抽样保真核对通过"
 # 直查，与 at 保真硬门同款手法——encode 只在 scanned>0 落事件，累计即
 # 已消费段数；base 见上方基线注释，fresh 跑即 N）；次门：memories 总量
 # 连续 4 轮不变（纯 resume 的全 skipped_dup 轮 memories 不动——主门保
-# 住"扫完"语义，次门防 fresh 跑扫描尽但 audit/merge/profile 后处理仍在
+# 住"扫完"语义，次门防 fresh 跑扫描尽但 merge/profile 后处理仍在
 # 动的早收）。两门齐过才算收敛。
 echo "== 等 dream 消化（主门 encode 累计 scanned >= ${TARGET}〔base=$BASE_SCANNED+N〕；次门 memories 连续 4 轮 $POLL_SECS s 不变；上限 ${TIMEOUT_SECS}s）=="
 start=$(date +%s)

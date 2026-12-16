@@ -168,11 +168,13 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "弃用提案已应用",
         en: "Deprecation applied",
     },
+    // 种类已退役：目录项保留，旧事件仍可按种类筛选
     EventKindInfo {
         kind: lingtai_memory::events::EVENT_MEMORY_FEEDBACK,
         zh: "检索反馈",
         en: "Search feedback",
     },
+    // 种类已退役：目录项保留，旧事件仍可按种类筛选
     EventKindInfo {
         kind: lingtai_memory::events::EVENT_MEMORY_EXPOSED,
         zh: "检索曝光",
@@ -277,6 +279,7 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "会话编码",
         en: "Transcript encoding",
     },
+    // pass 已退役：目录项保留，旧事件靠它取标题
     EventKindInfo {
         kind: lingtai_dream::EVENT_DREAM_AUDIT,
         zh: "质量抽查",
@@ -303,6 +306,7 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "画像归纳",
         en: "Profile synthesis",
     },
+    // pass 已退役：目录项保留，旧事件靠它取标题
     EventKindInfo {
         kind: lingtai_dream::EVENT_DREAM_LINK,
         zh: "记忆关联",
@@ -313,6 +317,7 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "实体抽取",
         en: "Entity extraction",
     },
+    // pass 已退役：目录项保留，旧事件靠它取标题
     EventKindInfo {
         kind: lingtai_dream::EVENT_DREAM_FEEDBACK,
         zh: "反馈学习",

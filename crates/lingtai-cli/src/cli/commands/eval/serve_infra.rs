@@ -3,10 +3,11 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use lingtai_mcp::RestBackend;
 
-/// 空闲端口取号（bind :0 → 取号 → 释放；racy 窗口对单进程评测可接受）。
+/// 空闲端口取号（bind :0 → 取号 → 释放）。取号与子进程绑定之间端口可能被
+/// 别的连接占走，所以只经 [`spawn_serve`] 使用——它会在被占时换号重试。
 pub(super) fn free_port() -> Result<u16> {
     let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     Ok(l.local_addr()?.port())
@@ -114,11 +115,80 @@ pub(super) fn log_tail(path: &std::path::Path) -> String {
     lines[start..].join("\n")
 }
 
-/// 就绪探测：`/api/index` 200（60s 上限）。
-pub(super) async fn wait_ready(backend: &RestBackend) -> Result<()> {
+/// 端口被占的日志信号：strerror 文案 + 两种系统错误码形态（macOS 48 /
+/// Linux 98）——与 locale 无关。
+fn port_taken(tail: &str) -> bool {
+    tail.contains("Address already in use")
+        || tail.contains("os error 48")
+        || tail.contains("os error 98")
+}
+
+/// 起临时 serve 并等就绪：取号 → 落配置 → 拉起子进程 → 探测就绪。子进程
+/// 提前退出即判（不等满探测上限）；端口被占换号重试（最多三次，各次日志尾
+/// 保留进最终报错），其它失败带日志尾上抛。`write_cfg` 按端口写配置。
+pub(super) async fn spawn_serve(
+    bin: &std::path::Path,
+    cfg_path: &std::path::Path,
+    log_path: &std::path::Path,
+    mut write_cfg: impl FnMut(u16) -> Result<()>,
+) -> Result<(tokio::process::Child, RestBackend)> {
+    const ATTEMPTS: u8 = 3;
+    let mut attempt = 0;
+    let mut tails: Vec<String> = Vec::new();
+    loop {
+        attempt += 1;
+        let port = free_port()?;
+        write_cfg(port)?;
+        let mut child = tokio::process::Command::new(bin)
+            .args(["serve", "--config"])
+            .arg(cfg_path)
+            .stderr(std::fs::File::create(log_path)?)
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("spawn 临时 serve（{} serve --config …）", bin.display()))?;
+        let backend = RestBackend {
+            base: reqwest::Url::parse(&format!("http://127.0.0.1:{port}"))
+                .context("拼临时 serve 基地址")?,
+            auth_token: None,
+            timeout: None,
+        };
+        if let Err(e) = wait_ready(&mut child, &backend).await {
+            shutdown_child(&mut child).await;
+            let tail = log_tail(log_path);
+            if port_taken(&tail) && attempt < ATTEMPTS {
+                tails.push(format!(
+                    "--- 第 {attempt} 次（端口 {port} 被占，换号重试）---\n{tail}"
+                ));
+                continue;
+            }
+            let history = if tails.is_empty() {
+                String::new()
+            } else {
+                format!("\n此前各次的日志尾部：\n{}", tails.join("\n"))
+            };
+            bail!(
+                "临时 serve 未就绪（已试 {attempt} 次）：{e:#}\nserve.log 尾部：\n{tail}{history}"
+            );
+        }
+        return Ok((child, backend));
+    }
+}
+
+/// 就绪探测：`/api/index` 200（60s 上限）；子进程提前退出即判。
+pub(super) async fn wait_ready(
+    child: &mut tokio::process::Child,
+    backend: &RestBackend,
+) -> Result<()> {
     for _ in 0..120 {
         if backend.index_view(None, 1).await.is_ok() {
             return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            let how = match status.code() {
+                Some(c) => format!("exit {c}"),
+                None => format!("{status:?}"),
+            };
+            bail!("临时 serve 提前退出（{how}）");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

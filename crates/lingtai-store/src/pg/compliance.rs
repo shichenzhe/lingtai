@@ -184,7 +184,7 @@ impl PgStore {
     ///   计入 counts——tombstone 十一键保持 spec 冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
-    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族与 owner 迁移前
+    ///   / `lk:o:<u>`（存量）/ `ent:o:<u>` 精确）；非 per-owner 族与 owner 迁移前
     ///   遗留键不清（步内注释全列）。
     pub(crate) async fn purge_user_data(
         &self,
@@ -422,11 +422,11 @@ impl PgStore {
                 // 精确 ∪ `:t:<m>:<s>` 会话哈希水位冒号边界前缀——encode
                 // 只按 transcript owner 用户名运行，团队名无 enc 键，冒号
                 // 臂只收本人会话子键）∪ pf:o:<u> / lk:o:<u> / ent:o:<u>
-                // （profile/link/entity 三族现行形态均单键，精确等值——
-                // 不加冒号臂：防名为 "team" 的用户前缀误收
-                // pf:o:team:<name> 等团队命名空间键）。非 per-owner 族
-                // 不清：全局游标键如 feedback_cursor、历史遗留的
-                // decay_cursor、owner 迁移前遗留键
+                // （profile / entity 两族现行、link 族存量（pass 已退役），
+                // 均单键，精确等值——不加冒号臂：防名为 "team" 的用户
+                // 前缀误收 pf:o:team:<name> 等团队命名空间键）。非 per-owner 族
+                // 不清：历史遗留的 feedback_cursor / decay_cursor
+                // 全局键、owner 迁移前遗留键
                 // （encode_watermark / enc:t:<m>:<s> / pf:<u>——全局键
                 // 迁移「留痕不动」）及 ug:/nm:/mj:/pv:/gv: 记忆 id 键族
                 "dream_state" => {

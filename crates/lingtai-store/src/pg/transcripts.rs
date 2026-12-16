@@ -258,35 +258,6 @@ impl PgStore {
             .collect()
     }
 
-    /// L0 会话摘要输入窗口（按 owner 过滤）：该
-    /// owner 的会话 `DISTINCT ON (owner, machine, session_id)` 组内取 `at`
-    /// （同分 id）最大行，外层 `at DESC, id DESC` 定序取前 `limit` 条
-    /// ——与 SQLite 的 WHERE + GROUP BY + MAX 裸列实现同一语义（WHERE
-    /// owner 先行过滤，他人行不占窗口名额）。
-    pub(crate) async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        let rows = sqlx::query(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
-             untrusted FROM (
-               SELECT DISTINCT ON (owner, machine, session_id)
-                 id, machine, project, session_id, agent, content, at, owner, purged_at, untrusted
-               FROM transcripts
-               WHERE owner = $1 AND purged_at IS NULL
-               ORDER BY owner, machine, session_id, at DESC, id DESC
-             ) recent
-             ORDER BY at DESC, id DESC LIMIT $2",
-        )
-        .bind(owner)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("recent session transcripts")?;
-        rows.iter().map(row_to_transcript).collect()
-    }
-
     /// transcripts 列表/检索（trait 文档同语义）：
     /// PG 扩展协议要求占位稠密（引用 `$N` 即须供 ≥N 个绑定值，
     /// `list_memories_inner` 同注记）——SQL 恒引用 `$1..$9`，未用槽以

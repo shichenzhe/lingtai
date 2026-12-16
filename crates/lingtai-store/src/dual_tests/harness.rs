@@ -3,6 +3,6 @@
 //! 再导出壳（dual_tests 各域文件 `use super::harness::*` 形态零改）。
 
 pub(super) use crate::test_support::{
-    harness, new_edge, nm, nm_scope, nt, nt_owner, patch_of, pg_only, pgsearch_only,
-    pgsearch_under_guard,
+    edges_touching, gen_cache_present, harness, nm, nm_scope, nt, nt_owner, patch_of, pg_only,
+    pgsearch_only, pgsearch_under_guard, seed_edge, seed_gen_cache,
 };

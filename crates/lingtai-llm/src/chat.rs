@@ -160,7 +160,7 @@ impl ChatClient {
             Some(c) if !c.is_empty() => Ok(c),
             _ => bail!(
                 "{url} response has empty content — thinking 模型需配 \
-                 enable_thinking = false（[llm.chat]），否则正文留在 \
+                 enable_thinking = false（该客户端所在的配置段）或调大输出上限，否则正文留在 \
                  reasoning_content 而非 content"
             ),
         }
@@ -246,7 +246,7 @@ impl ChatClient {
             Some(c) if !c.is_empty() => c,
             _ => bail!(
                 "{url} response has empty content — thinking 模型需配 \
-                 enable_thinking = false（[llm.chat]），否则正文留在 \
+                 enable_thinking = false（该客户端所在的配置段）或调大输出上限，否则正文留在 \
                  reasoning_content 而非 content"
             ),
         };

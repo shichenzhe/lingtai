@@ -31,7 +31,7 @@
     <rect x="60" y="304" width="560" height="68" rx="10" fill="#E8F0FE" stroke="#4285F4" stroke-width="1.5"/>
     <rect x="78" y="320" width="116" height="36" rx="8" fill="#4285F4"/>
     <text x="136" y="344" font-size="14" font-weight="bold" fill="#FFFFFF" text-anchor="middle">L2 Distillation</text>
-    <text x="202" y="343" font-size="13" fill="#202124">lingtai-dream: nine-pass offline consolidation</text>
+    <text x="202" y="343" font-size="13" fill="#202124">lingtai-dream: six-pass offline consolidation</text>
   </g>
 
   <!-- L1 Services -->

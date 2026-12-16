@@ -28,12 +28,14 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     lingtai_memory::events::EVENT_MEMORIES_ADDED,
     lingtai_memory::events::EVENT_MEMORIES_APPROVED,
     lingtai_memory::events::EVENT_MEMORIES_INVALIDATED,
-    // memory 提案/反馈/曝光/到期域（due/ack 经 events 模块 pub use）
+    // memory 提案/曝光/到期域（due/ack 经 events 模块 pub use）
     lingtai_memory::events::EVENT_MEMORY_EDIT_PROPOSED,
     lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED,
     lingtai_memory::events::EVENT_MEMORY_DEPRECATE_PROPOSED,
     lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED,
+    // 种类已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_memory::events::EVENT_MEMORY_FEEDBACK,
+    // 种类已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_memory::events::EVENT_MEMORY_EXPOSED,
     lingtai_memory::events::EVENT_MEMORY_DUE,
     lingtai_memory::events::EVENT_MEMORY_ACK,
@@ -70,16 +72,21 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     "user.token_issued",
     lingtai_identity::login::USER_EVENT_LOGIN_FAILED,
     lingtai_store::backend::EVENT_USER_PURGED,
-    // dream 域（lingtai-dream 常量：在役九 pass，外加已退役两类的存量事件）
+    // dream 域（lingtai-dream 常量：在役六 pass，外加已退役五类的存量事件）
     lingtai_dream::EVENT_DREAM_ENCODE,
+    // pass 已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_dream::EVENT_DREAM_AUDIT,
     lingtai_dream::EVENT_DREAM_UPGRADE,
     lingtai_dream::EVENT_DREAM_MERGE,
     // pass 已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_dream::EVENT_DREAM_DECAY,
+    // 在役（退役标记只管其下一条；数组顺序原样进 /api/audit 响应的 kinds）
     lingtai_dream::EVENT_DREAM_PROFILE,
+    // pass 已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_dream::EVENT_DREAM_LINK,
+    // 在役
     lingtai_dream::EVENT_DREAM_ENTITY,
+    // pass 已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_dream::EVENT_DREAM_FEEDBACK,
     lingtai_dream::EVENT_DREAM_PROMOTE,
     // pass 已退役：白名单项保留，旧事件仍可按种类筛选

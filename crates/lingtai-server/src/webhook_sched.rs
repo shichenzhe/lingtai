@@ -6,7 +6,8 @@
 //! kind——kind 命名空间对 MCP capture 开放）→ 逐条 POST 外发。
 //!
 //! 投递形态：envelope = Event 全字段 JSON；头 `X-Lingtai-Event` /
-//! `X-Lingtai-Delivery`（投递 ULID，接收方对账去重）/ `X-Lingtai-
+//! `X-Lingtai-Delivery`（投递 ULID，每次投递尝试新铸——重试会换号，
+//! 不是去重键，接收方按信封 `id` 去重）/ `X-Lingtai-
 //! Signature: sha256=<HMAC-SHA256(secret, body)>`（手写 ipad/
 //! opad，不引 subtle 同精神——RFC 4231 向量锁测试）。成功 = HTTP
 //! 2xx；超时 10s；**外部端点保留系统代理**（llm::http 划界注释：外部
@@ -386,8 +387,8 @@ async fn deliver(
     Ok(())
 }
 
-/// 投递 ULID（对账去重键；进程内单调——同毫秒保序
-/// 但独立计数面，不与 events id 混用）。
+/// 投递 ULID（每次投递尝试新铸，重试会换号——不是去重键，接收方按信封
+/// `id` 去重；进程内单调——同毫秒保序，但独立计数面，不与 events id 混用）。
 fn new_delivery_id() -> String {
     static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
     let mut last = LAST.lock().unwrap();

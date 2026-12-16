@@ -46,18 +46,28 @@ async fn chat_first_then(
     first: ResponseTemplate,
     rest: ResponseTemplate,
 ) -> (MockServer, ChatClient) {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/chat/completions"))
-        .respond_with(first)
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
+    let (server, chat) = chat_sequence(vec![first]).await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(rest)
         .mount(&server)
         .await;
+    (server, chat)
+}
+
+/// 按序假 chat：前 `responses.len()` 个请求按挂载序逐条应答，之后的请求
+/// 无人应答。encode 的调用序 = 提炼 → 写入时校验（每条记忆一次）→
+/// 横向对账（每条记忆至多一次），同客户端下按此序排响应。
+async fn chat_sequence(responses: Vec<ResponseTemplate>) -> (MockServer, ChatClient) {
+    let server = MockServer::start().await;
+    for r in responses {
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(r)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
     (server, chat)
 }
@@ -149,6 +159,10 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             on_write_superseded: 0,
             on_write_flagged: 0,
             on_write_errors: 0,
+            check_checked: 0,
+            check_corrected: 0,
+            check_pending: 0,
+            check_errors: 0,
             skipped_bad_item: 0,
             add_failed: 0,
             fail_capped: 0,
@@ -524,6 +538,10 @@ async fn encode_is_idempotent_by_transcript_source() {
             on_write_superseded: 0,
             on_write_flagged: 0,
             on_write_errors: 0,
+            check_checked: 0,
+            check_corrected: 0,
+            check_pending: 0,
+            check_errors: 0,
             skipped_bad_item: 0,
             add_failed: 0,
             fail_capped: 0,
@@ -2395,8 +2413,7 @@ fn embedder_for(base: &str) -> lingtai_search::vector::Embedder {
     .unwrap()
 }
 
-/// 直查 memory_versions 的 reason（M43 落款断言用，沿 audit 测试同款
-/// 只读连接）。
+/// 直查 memory_versions 的 reason（M43 落款断言用，只读连接）。
 fn version_reasons(data_dir: &std::path::Path, memory_id: &str) -> Vec<String> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
     let mut stmt = conn
@@ -2494,8 +2511,9 @@ async fn audit_on_write_false_short_circuits_hook_zero_drift() {
     assert_eq!(payloads[0]["pipeline"], json!("encode"));
 }
 
-/// M43 钩子接线（audit_on_write=true）：encode 每条新记忆入库后同轮横向
-/// 对账——首请求 = encode 提炼（数组），次请求 = 对账裁决（verdict）；
+/// 钩子接线（audit_on_write=true）：encode 每条新记忆入库前先过写入时
+/// 校验、入库后同轮横向对账——请求序 = encode 提炼（数组）→ 写入时
+/// 校验（verdict）→ 对账裁决（verdict）；
 /// supersede 生效：旧条 archived（落款带新条 id）+ memories.approved
 /// 事件（pipeline=audit_on_write）+ 报告计数 on_write_checked/superseded；
 /// dream.encode 事件 payload 带 additive 四键。
@@ -2515,14 +2533,15 @@ async fn audit_on_write_hook_supersedes_contradicting_old() {
     )
     .await;
 
-    let (server, chat) = chat_first_then(
+    let (server, chat) = chat_sequence(vec![
         chat_body(
             r#"[{"title":"选型 npm","body":"本仓库统一用 npm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
         ),
+        chat_body(r#"{"verdict":"consistent","reason":"流水支持"}"#),
         chat_body(
             r#"{"verdict":"supersede","reason":"旧记忆称 pnpm，新记忆纠正为 npm","old":1}"#,
         ),
-    )
+    ])
     .await;
     let rep = encode_pass(
         Arc::clone(&lt),
@@ -2539,10 +2558,11 @@ async fn audit_on_write_hook_supersedes_contradicting_old() {
     assert_eq!(rep.memories_created, 1);
     assert_eq!((rep.on_write_checked, rep.on_write_superseded), (1, 1));
     assert_eq!((rep.on_write_flagged, rep.on_write_errors), (0, 0));
+    assert_eq!(rep.check_checked, 1, "对账之前先过了一次写入时校验");
     assert_eq!(
         server.received_requests().await.expect("captured").len(),
-        2,
-        "encode 一次 + 对账一次"
+        3,
+        "encode 一次 + 校验一次 + 对账一次"
     );
 
     // 新条（唯一 active）：对账后仍 active
@@ -2598,7 +2618,7 @@ async fn audit_on_write_hook_supersedes_contradicting_old() {
 
 /// M43 失败语义（encode 主路优先）：对账调用 HTTP 5xx → on_write_errors
 /// 计数跳过——encode 产出保留、水位照推、旧条不动、无 audit_on_write
-/// 事件（与 audit 整轮 Err 的差异锚：钩子失败不阻断 encode 主路）。
+/// 事件（钩子失败不阻断 encode 主路）。
 #[tokio::test]
 async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
     let dir = tempfile::tempdir().unwrap();
@@ -2615,12 +2635,13 @@ async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
     )
     .await;
 
-    let (server, chat) = chat_first_then(
+    let (server, chat) = chat_sequence(vec![
         chat_body(
             r#"[{"title":"选型 npm","body":"本仓库统一用 npm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
         ),
+        chat_body(r#"{"verdict":"consistent","reason":"流水支持"}"#),
         ResponseTemplate::new(500).set_body_string("cross-check upstream boom"),
-    )
+    ])
     .await;
     let rep = encode_pass(
         Arc::clone(&lt),
@@ -2637,6 +2658,7 @@ async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
     assert_eq!(rep.memories_created, 1, "encode 产出保留（主路优先）");
     assert_eq!(rep.on_write_errors, 1, "对账失败计数跳过");
     assert_eq!((rep.on_write_checked, rep.on_write_superseded), (0, 0));
+    assert_eq!(rep.check_errors, 0, "失败的是对账调用，不是写入时校验");
     assert_eq!(
         watermark(&lt).await.as_deref(),
         Some(t.id.as_str()),
@@ -2652,14 +2674,15 @@ async fn audit_on_write_hook_llm_failure_skips_and_encodes() {
         1,
         "只有 encode 自身事件"
     );
-    assert_eq!(server.received_requests().await.expect("captured").len(), 2);
+    assert_eq!(server.received_requests().await.expect("captured").len(), 3);
 }
 
 /// M82 R-M82-3：audit_on_write 钩子打 chat_audit 端点、encode 总结主路
 /// 打主 chat 端点——两客户端分离的路由证据。种同 scope 近邻旧条（沿
 /// M43 用例搭法：2 维库 + 假 embeddings + NEAR 向量）保证 cross_check
-/// 必然发起 LLM 裁决；主/审计两 mock server 各 expect(1)，且以互异
-/// model 名 + system prompt 形态断言各自收到的是本路请求、互不串。
+/// 必然发起 LLM 裁决；主 mock server 一次（encode 总结）、判别端两次
+/// （写入时校验 + 对账钩子），且以互异 model 名 + system prompt 形态
+/// 断言各自收到的是本路请求、互不串。
 #[tokio::test]
 async fn encode_routes_audit_hook_to_chat_audit_client() {
     let dir = tempfile::tempdir().unwrap();
@@ -2686,12 +2709,13 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
         .expect(1)
         .mount(&main)
         .await;
-    // 审计端点：cross_check 裁决（consistent——Decided 无动作，路由面纯证）
+    // 审计端点：写入时校验与 cross_check 对账各一次（consistent——Decided
+    // 无动作，路由面纯证）
     let audit = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(chat_body(r#"{"verdict":"consistent","reason":"无矛盾"}"#))
-        .expect(1)
+        .expect(2)
         .mount(&audit)
         .await;
 
@@ -2730,6 +2754,7 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
         (1, 0),
         "对账裁决经 audit 客户端成功送达（Decided consistent）"
     );
+    assert_eq!((rep.check_checked, rep.check_errors), (1, 0));
 
     // 主端点恰一次：总结请求（主 model 名 + encode 总结形态——基础常量
     // 逐字在前 + M96 T6 今日锚）
@@ -2744,18 +2769,29 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
     );
     assert!(main_sys.contains("今天是 "), "encode 主路带今日锚");
 
-    // 审计端点恰一次：裁决请求（audit model 名；非 encode 总结形态——
-    // 裁决 prompt 无今日锚，互不串的区分键）
+    // 判别端两次：写入时校验与对账钩子各一次（audit model 名；非
+    // encode 总结形态——裁决 prompt 无今日锚，互不串的区分键）
     let audit_reqs = audit.received_requests().await.expect("captured");
-    assert_eq!(audit_reqs.len(), 1, "对账钩子打 audit 端点");
-    let audit_body: serde_json::Value = audit_reqs[0].body_json().expect("json body");
-    assert_eq!(audit_body["model"], json!("m82-audit-model"));
-    assert!(
-        !audit_body["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("今天是 "),
-        "audit 端点收到的是裁决请求而非 encode 总结（互不串——裁决无锚）"
+    assert_eq!(
+        audit_reqs.len(),
+        2,
+        "写入时校验一次 + 对账钩子一次，都打 audit 端点"
+    );
+    let systems: Vec<String> = audit_reqs
+        .iter()
+        .map(|r| {
+            let body: serde_json::Value = r.body_json().expect("json body");
+            assert_eq!(body["model"], json!("m82-audit-model"));
+            body["messages"][0]["content"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        systems,
+        vec![
+            lingtai_dream::CHECK_SYSTEM_PROMPT.to_string(),
+            lingtai_dream::CROSS_CHECK_SYSTEM_PROMPT.to_string(),
+        ],
+        "先写入时校验、后横向对账；audit 端点收到的是两种裁决请求而非 encode 总结（互不串）"
     );
 
     // consistent 无动作：旧条不动
@@ -2872,7 +2908,7 @@ async fn encode_skips_untrusted_transcripts_watermark_frozen() {
 
 /// A4（M86 T5，spec 2026-11-28）：run 上下文贯穿——set 后 encode 一轮
 /// 的 dream.encode 与 memories.approved（自动批准）事件同带 run_id；
-/// 未 set（CLI 直跑路径语义）与 clear 后无键。九 pass 事件经
+/// 未 set（CLI 直跑路径语义）与 clear 后无键。六 pass 事件经
 /// [`Lingtai::append_event`] 门面单点收编（本测试即锁该接线）。
 #[tokio::test]
 async fn encode_events_carry_run_context() {

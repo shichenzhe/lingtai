@@ -738,27 +738,6 @@ impl SqliteStore {
         Ok(final_target)
     }
 
-    /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
-    /// 纠错级（dream audit）的抽查入口：无水位语义，每轮独立抽样
-    /// （同一条可被连续多轮命中；置 conflict 后自然退出抽样池）。
-    pub(crate) fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MEMORY_COLS} FROM memories
-             WHERE type = ?1 AND status = ?2
-             ORDER BY RANDOM() LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(
-            params![
-                MemoryType::Episodic.as_str(),
-                MemoryStatus::Active.as_str(),
-                n
-            ],
-            row_to_memory,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 list_memories 同确定性排序）。升级级
     /// （dream upgrade）的扫描窗口：无水位、每轮取最近窗口。
@@ -816,7 +795,7 @@ impl SqliteStore {
     }
 
     /// by ids 批量取记忆行（图谱查询面节点元数据装配）：动态 IN
-    /// 占位（[`SqliteStore::edges_for`] 同构），按 id 升序确定性返回；
+    /// 占位，按 id 升序确定性返回；
     /// 不在场的 id 静默缺席（fail-closed 由调用方处理）；空集不触库。
     pub(crate) fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
         if ids.is_empty() {
@@ -830,10 +809,6 @@ impl SqliteStore {
         let rows = stmt.query_map(rusqlite::params_from_iter(ids), row_to_memory)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
-
-    // ---- memory_edges DAO（trait 面 docs 见
-    // [`StoreBackend::edges_for`] 等三法；与 pg.rs 语义等价，dual_tests
-    // 参数化锁定） ----
 }
 
 /// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`

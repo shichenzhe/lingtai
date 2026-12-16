@@ -15,8 +15,8 @@ use lingtai_types::pointer::{
 ///   ——跨 owner 查无行即 Missing），**行内容 [`content_hash16`] ==
 ///   指针 hash16 → [`PointerResolution::Exact`]**（原文逐字节在场）；
 ///   不等（Growth/Rewrite 后）→ [`PointerResolution::Changed`]（如实
-///   返回当前行 + 指针哈希——audit 对照语义在彼处分径为跳过防伪矛盾，
-///   展示面如实交代）；查无行 → [`PointerResolution::Missing`]；
+///   返回当前行 + 指针哈希：展示面交代「已非编码时原文」，日期面的调用方
+///   照常取 `at`）；查无行 → [`PointerResolution::Missing`]；
 /// - **旧格式**（末段 26 位 ULID 行 id）：按 id 回表
 ///   （[`StoreBackend::get_transcript`]），有行 → Exact，无行 → Missing
 ///   （行 id 全局唯一，无需 owner）；
@@ -34,8 +34,7 @@ pub async fn resolve_pointer<S: StoreBackend + ?Sized>(
     owner: &str,
 ) -> anyhow::Result<PointerResolution> {
     if !pointer.starts_with("lt:t:") {
-        // 防呆门：非 transcript 指针不回表（audit 侧经 sources 滤入不会
-        // 到达本形态；MCP/REST 直接传单指针，显式拒绝）
+        // 防呆门：非 transcript 指针不回表（MCP/REST 直接传单指针，显式拒绝）
         return Ok(PointerResolution::Missing);
     }
     if let Some((machine, session, hash)) = content_pointer_of_str(pointer) {
@@ -52,7 +51,7 @@ pub async fn resolve_pointer<S: StoreBackend + ?Sized>(
         );
     }
     // 旧格式 / 残形回落：末段当行 id 回表（残形 id 段照取，查无行优雅
-    // Missing——与 audit resolve_transcript 的回落序一致）
+    // Missing）
     match transcript_id_of_str(pointer) {
         Some(id) => Ok(store
             .get_transcript(id)
@@ -104,9 +103,8 @@ mod tests {
         assert_eq!(r, PointerResolution::Exact(row));
     }
 
-    /// 新格式 Changed（展示语义与 audit 对照语义的分径点）：Growth/
-    /// Rewrite 后最新行内容已非编码时原文——如实返回当前行 + 指针哈希
-    /// （不静默对照、不跳过）。
+    /// 新格式 Changed：Growth/Rewrite 后最新行内容已非编码时原文——
+    /// 如实返回当前行 + 指针哈希（不拿当前行冒充原文、不跳过）。
     #[tokio::test]
     async fn resolve_pointer_changed_when_hash_mismatches() {
         let (store, _v1, _dir) = store_with_row("v1 原文").await;

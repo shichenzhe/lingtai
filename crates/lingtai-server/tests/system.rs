@@ -121,7 +121,6 @@ async fn config_gate_envelope_and_redaction() {
         "llm_vision_api_key",
         "ldap_service_password",
         "postgres_dsn",
-        "neo4j_password",
         "oauth_signing_key",
         "auth_token",
     ] {
@@ -245,7 +244,6 @@ async fn auth_off_trusted_mode_200() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: lingtai_mcp::MemServer {
             backend: Arc::new(lingtai_mcp::DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),

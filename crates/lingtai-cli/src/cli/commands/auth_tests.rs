@@ -45,7 +45,6 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> (String, Arc
                 system_config: Default::default(),
                 lt,
                 governance: lingtai_server::governance::GovernanceGate::default(),
-                session_summary: lingtai_server::session_summary::GenState::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),
@@ -147,9 +146,6 @@ fn all_client_commands_pass_with_token_config() {
         project: None,
         machine: None,
         agent: None,
-        per_memory: None,
-        negatives: None,
-        limit: None,
         config: Some(with_tok.clone()),
     })
     .unwrap();
@@ -205,7 +201,7 @@ fn all_client_commands_rejected_401_without_token() {
     .unwrap_err();
     assert!(e.to_string().contains("401"), "get: {e}");
 
-    // due 命令同链鉴权（缺省窗口 24h——401 面与窗口值无关）
+    // due 命令同链鉴权（缺省不限窗——401 面与窗口值无关）
     let e = memories::view::execute(ViewArgs {
         scope: None,
         max_lines: 10,
@@ -215,7 +211,8 @@ fn all_client_commands_rejected_401_without_token() {
     assert!(e.to_string().contains("401"), "view: {e}");
     let e = due::execute(DueArgs {
         scope: None,
-        due_window_secs: 86_400,
+        due_window_secs: None,
+        max_lines: 200,
         config: Some(no_tok.clone()),
     })
     .unwrap_err();
@@ -228,9 +225,6 @@ fn all_client_commands_rejected_401_without_token() {
         project: None,
         machine: None,
         agent: None,
-        per_memory: None,
-        negatives: None,
-        limit: None,
         config: Some(no_tok.clone()),
     })
     .unwrap_err();

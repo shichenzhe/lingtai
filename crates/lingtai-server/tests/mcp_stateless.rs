@@ -7,8 +7,8 @@
 //! 三臂：
 //! 1. stateless 直连（无 initialize、无 Mcp-Session-Id，`_meta` 携
 //!    2026-07-28 代际信号，tower 据此走 stateless 路径、整个
-//!    http::request::Parts 入 request extensions）→ 工具层身份钳制与
-//!    legacy session 同语义（普通用户恒 personal:<sub>）；
+//!    http::request::Parts 入 request extensions）→ 工具层按角色访问与
+//!    legacy session 同语义（普通用户的可见行即本人库）；
 //! 2. server/discover（MUST，框架由 supported_protocol_versions+get_info
 //!    构成）→ supportedVersions 精确双代际 [2026-07-28, 2025-06-18]
 //!    （2025-11-25 不入列——已裁定）；
@@ -17,7 +17,9 @@
 
 mod common;
 
-use common::{DataDir, create_user};
+use common::{
+    DataDir, create_user, rpc_message, rpc_message_body, stateless_rpc, text_body, tool_payload,
+};
 
 use std::sync::Arc;
 
@@ -94,7 +96,6 @@ fn build_app(
         system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -157,14 +158,6 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
-}
-
-/// 响应体文本（SSE 面断言用）。
-async fn text_body(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
 }
 
 /// 完整授权链拿普通用户 JWT（register → approve〔cookie = 用户静态
@@ -336,104 +329,6 @@ async fn mcp_tools_call(
     last
 }
 
-/// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
-/// `result` 或 `error` 键的首个；工具层 `Err(ErrorData)` 在 rmcp 分发层
-/// 折 JSON-RPC error 对象，两形态都收）。
-fn sse_rpc_json(body: &str) -> serde_json::Value {
-    body.lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
-        .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
-}
-
-/// tools/call 成功结果 → 工具产物 JSON（`structuredContent` 在场取之，
-/// 否则 `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
-fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
-    let result = msg
-        .get("result")
-        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
-    if let Some(sc) = result.get("structuredContent") {
-        return sc.clone();
-    }
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("应有 text content");
-    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
-}
-
-/// stateless 直连请求辅助：无 initialize、无 Mcp-Session-Id，
-/// `_meta` 携 2026-07-28 代际信号（tower 据此走 stateless 路径，
-/// 整个 http::request::Parts 入 request extensions）。
-///
-/// 头面为 rmcp 3.12 对 2026-07-28 代际请求的成对闸（缺任一 → 400）：
-/// - `MCP-Protocol-Version` 与 `_meta.protocolVersion` 必须同值成对；
-/// - 声明版本 >= STANDARD_HEADERS（2026-07-28）还要求 SEP-2243
-///   `Mcp-Method` 路由头（tools/call 另要求 `Mcp-Name` = params.name）。
-async fn stateless_rpc(
-    app: &axum::Router,
-    auth: Option<&str>,
-    method: &str,
-    params: serde_json::Value,
-) -> axum::http::Response<Body> {
-    let mut params = params;
-    let meta = params
-        .get("_meta")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    params["_meta"] = {
-        let mut m = meta;
-        m["io.modelcontextprotocol/protocolVersion"] = serde_json::json!("2026-07-28");
-        m["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({ "tools": {} });
-        m
-    };
-    let body = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": method, "params": params
-    })
-    .to_string();
-    let mut headers = vec![
-        ("content-type".to_string(), "application/json".to_string()),
-        (
-            "accept".to_string(),
-            "application/json, text/event-stream".to_string(),
-        ),
-        ("mcp-protocol-version".to_string(), "2026-07-28".to_string()),
-        ("mcp-method".to_string(), method.to_string()),
-    ];
-    // SEP-2243 Mcp-Name：params.name（tools/call、prompts/get）或
-    // params.uri（resources/read 族——M95 resources/read 需带 URI 本身）
-    // 承载请求名（rmcp mcp_headers.rs NAME_FROM_NAME/NAME_FROM_URI 实证；
-    // 缺值方法如 skills/list、skills/get 不要求该头）。
-    if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
-        headers.push(("mcp-name".to_string(), name.to_string()));
-    } else if let Some(uri) = params.get("uri").and_then(|n| n.as_str()) {
-        headers.push(("mcp-name".to_string(), uri.to_string()));
-    }
-    if let Some(a) = auth {
-        headers.push(("authorization".to_string(), a.to_string()));
-    }
-    req(app, "POST", "/mcp", &headers, &body).await
-}
-
-/// 响应 → JSON-RPC 消息（stateless 简单请求在 json_response=false 缺省下
-/// 走 SSE 体；兼容直接 JSON 体——两种都收，取首个含 result/error 的）。
-///
-/// R-M94-T2-3 加固：原 `find_map(可解析).filter(含 result/error)` 形态在
-/// notification 前置的 SSE 流上会误 panic——首个 data 行是通知（无
-/// result/error）则整个 Option 为 None。改 `mcp_identity.rs::sse_rpc_json`
-/// 同款形态：`.map(解析).find(含 result/error)` 逐行跳过非响应行。
-async fn rpc_message(resp: axum::http::Response<Body>) -> serde_json::Value {
-    let text = text_body(resp).await;
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-        return v;
-    }
-    text.lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
-        .unwrap_or_else(|| panic!("响应应含 JSON-RPC 消息：{text}"))
-}
-
 /// 读 SSE 流直到谓词命中或帧数耗尽（订阅流长开，不可读到底）。
 ///
 /// 帧读逐帧加 10s 超时——谓词永不命中且服务端不发不关时测试不得悬挂
@@ -535,13 +430,13 @@ fn find_subscription_id(v: &serde_json::Value) -> Option<serde_json::Value> {
     }
 }
 
-// ---- 1. stateless 身份链贯穿：钳制与 legacy session 同语义 ----
+// ---- 1. stateless 身份链贯穿：按角色访问与 legacy session 同语义 ----
 
 /// stateless 请求身位贯穿：普通用户（bob）JWT 直发 tools/call memory_search，
-/// 钳制语义与 legacy session 一致（IdentityPart 从 stateless Parts 读得，
-/// 恒钳 personal:bob——播种即 bob 本人，非超管 owner 强制）。
+/// 授权语义与 legacy session 一致（IdentityPart 从 stateless Parts 读得，
+/// 只回本人可见行——播种即 bob 本人，非超管落本人库）。
 #[tokio::test]
-async fn stateless_identity_flows_and_clamps() {
+async fn stateless_identity_reads_visible_rows() {
     let fx = authed_fixture("default");
     let bob_token = create_user(&fx.app, ADMIN_TOKEN, "bob").await;
     let jwt = user_jwt(&fx.app, &bob_token).await;
@@ -553,16 +448,16 @@ async fn stateless_identity_flows_and_clamps() {
         "memory_add",
         serde_json::json!({
             "type": "episodic",
-            "body": format!("{SEED_KW} stateless 钳制播种样本正文")
+            "body": format!("{SEED_KW} stateless 授权播种样本正文")
         }),
     )
     .await;
     assert!(
-        sse_rpc_json(&seed_body).get("error").is_none(),
+        rpc_message_body(&seed_body).get("error").is_none(),
         "bob 播种应成功：{seed_body}"
     );
     // R-B15-1：wire 播种恒 pending 默认不可检索——本人批转 active
-    let seed_id = tool_payload(&sse_rpc_json(&seed_body))["id"]
+    let seed_id = tool_payload(&rpc_message_body(&seed_body))["id"]
         .as_str()
         .expect("播种响应含 id")
         .to_string();
@@ -603,7 +498,7 @@ async fn stateless_identity_flows_and_clamps() {
         assert_eq!(
             h["scope"],
             serde_json::json!("personal:bob"),
-            "stateless 路径 scope 钳制须与 legacy session 同语义（恒 personal:bob）"
+            "stateless 路径授权语义须与 legacy session 一致（命中恒 personal:bob）"
         );
     }
 }
@@ -775,7 +670,7 @@ async fn seed_row(
 }
 
 /// skills/list：active procedural 全量投影（frontmatter name/description
-/// 与 M92 skill_list 工具同源；episodic 与 TTL 过期行排除）。
+/// 与 SKILL.md 同源；episodic 与 TTL 过期行排除）。
 #[tokio::test]
 async fn skills_list_projects_active_procedural() {
     let fx = authed_fixture("default");
@@ -849,11 +744,10 @@ async fn skills_list_projects_active_procedural() {
     assert!(!names.contains(&format!("lingtai-{expired_id}").as_str()));
 }
 
-/// 身份钳制：bob 的 skills/list 只见 personal:bob（与 skill_list 工具同
-/// 语义——resolve_scope 单点）；admin（超管）见全域（双径自由路径 None
-/// 透传 = 无 scope 过滤）。
+/// 按角色访问：bob 的 skills/list 只列本人可见行（personal:bob；default 库
+/// 是他人库，不在可见视图内）；admin（超管）见全域（无视图 = 无行级过滤）。
 #[tokio::test]
-async fn skills_face_clamps_to_personal_bob() {
+async fn skills_face_lists_visible_rows_only() {
     let fx = authed_fixture("default");
     let bob_token = create_user(&fx.app, ADMIN_TOKEN, "bob").await;
     let jwt = user_jwt(&fx.app, &bob_token).await;
@@ -889,7 +783,7 @@ async fn skills_face_clamps_to_personal_bob() {
     assert_eq!(
         skills.len(),
         1,
-        "bob 供给面恰见本人一条（default 库行被钳制排除）：{skills:?}"
+        "bob 供给面恰见本人一条（default 库是他人库，不可见）：{skills:?}"
     );
     assert_eq!(
         skills[0]["frontmatter"]["name"],
@@ -1060,8 +954,7 @@ async fn skills_supply_empty_face() {
     );
 }
 
-/// resources/read 与 render_skill_md 逐字节同源（gen 落盘 / skill_read 工具
-/// 之外的**第三消费通道**锚——同 MemoryDto 重算逐字节相等）。
+/// resources/read 与 render_skill_md 逐字节同源（同一 MemoryDto 重算逐字节相等）。
 #[tokio::test]
 async fn resources_read_returns_render_skill_md_bytes() {
     let fx = authed_fixture("default");
@@ -1101,7 +994,7 @@ async fn resources_read_returns_render_skill_md_bytes() {
     assert_eq!(
         c["text"],
         serde_json::json!(render_skill_md(&dto)),
-        "resources/read 文本与 render_skill_md 逐字节相等（三通道同源）"
+        "resources/read 文本与 render_skill_md 逐字节相等（渲染单源）"
     );
 }
 
@@ -1756,7 +1649,7 @@ async fn subscription_per_uri_receives_resource_updated_on_invalidated_batch() {
 
 /// （M95 终审 F-2）listen 身份链闭合 + 供给面可见性门：bob JWT 订阅
 /// （resourcesListChanged 承诺）→ admin 播种 personal:default 的 approved
-/// 事件（对 bob 不可见——supply_scope 钳 personal:bob）→ 流上无
+/// 事件（对 bob 不可见——行级可见性视图不含他人库）→ 流上无
 /// list_changed 帧；再播种 bob 的 personal:bob approved 事件 → 收到帧。
 /// 锁的是「订阅者的通知面 = 本人供给面」——无身份链时 listen 对全域
 /// 四 kind 事件照发（跨租户可见性泄露面）。
@@ -1878,7 +1771,6 @@ fn build_app_on(lt: &Arc<Lingtai>, backend: Arc<dyn MemoryBackend>) -> axum::Rou
         system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),

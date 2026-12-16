@@ -95,6 +95,15 @@ pub(super) struct QaChat {
     /// 形态等价——40 段全文 ≈ 112k tokens）。只动 QA 上下文窗，
     /// 检索打分（r@k/MRR）不受影响。
     pub(super) transcript_ctx_budget: usize,
+    /// `--qa-context-graph`：开 = QA 生成上下文在 hits/transcript 块后
+    /// 追加 graph_hits 三元组文本（[`fetch_graph_hits`] 逐 personal
+    /// scope 取数 + [`qa_context_graph_block`] 渲染）；关 = 零新增
+    /// REST 调用，零漂移。
+    pub(super) context_graph: bool,
+    /// 判分端点分离（读数仪器面）：`LINGTAI_EVAL_JUDGE_TOML` 给出时 =
+    /// 独立 judge 客户端（生成沿主客户端——同模型偏差分离）；缺席 =
+    /// None，judge 沿主客户端（零漂移）。
+    pub(super) judge_client: Option<lingtai_llm::ChatClient>,
 }
 
 /// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
@@ -291,6 +300,41 @@ pub(super) fn qa_gen_empty_skip_line(n: usize) -> String {
     format!("qa-judge: {n} queries skipped (empty content after retry)")
 }
 
+/// judge 调用 + 空 content 单次重试（判分端点间歇性空正文——重试一次；
+/// 仍空 → `Ok(None)` 该问跳过判分，调用方计数不炸整评测）。非空 content
+/// 失败原样上抛（配置性失败不静默——与 [`qa_generate`] 同口径）。
+pub(super) async fn judge_complete(
+    client: &lingtai_llm::ChatClient,
+    question: &str,
+    gold: &str,
+    candidate: &str,
+) -> Result<Option<String>> {
+    let user = judge_user(question, gold, candidate);
+    match client
+        .complete(JUDGE_SYSTEM_PROMPT, &user, JUDGE_MAX_TOKENS)
+        .await
+    {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_empty_content_err(&e) => {
+            match client
+                .complete(JUDGE_SYSTEM_PROMPT, &user, JUDGE_MAX_TOKENS)
+                .await
+            {
+                Ok(v) => Ok(Some(v)),
+                Err(e2) if is_empty_content_err(&e2) => Ok(None),
+                Err(e2) => Err(e2),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// judge 空 content 重试后仍空的跳过计数行（stderr 汇总；qa_gen_empty_skip_line
+/// 同款先例——分母透明不静默缩）。
+pub(super) fn judge_empty_skip_line(n: usize) -> String {
+    format!("qa-judge: {n} queries skipped (judge empty content after retry)")
+}
+
 /// QA 生成调用 + 空 content 单问重试（d-prod 实测：特定 query
 /// 稳定触发 omlx thinking 空正文——fail-fast 一次即崩整评测，两次跑数
 /// 同位置挂）。空 content → 原样重试 1 次（同 prompt 同参数）：重试
@@ -327,8 +371,7 @@ pub(super) async fn qa_generate(
 }
 
 /// QA-judge 进度行（每 [`QA_PROGRESS_EVERY`] 查询 eprintln；stdout 是
-/// 数据通道，进度走 stderr——纯函数化供测试锁，warmup_summary_line
-/// 同款先例）。
+/// 数据通道，进度走 stderr——纯函数化供测试锁）。
 pub(super) fn qa_progress_line(done: usize, total: usize) -> String {
     format!("qa-judge: {done}/{total} done")
 }
@@ -382,4 +425,68 @@ pub(super) fn qa_context_transcripts(
         blocks.push(block);
     }
     blocks.join("\n---\n")
+}
+
+/// graph_hits 取数响应的 eval 侧视图（只取 additive `graph_hits` 键；
+/// 键缺席 = 空集——`[dream.entity_graph]` 关 / scope 无锚 / 无匹配 /
+/// 存储错丢块四形态同形，`serde(default)` 容忍）。
+#[derive(serde::Deserialize)]
+struct GraphOnlyResponse {
+    #[serde(default)]
+    graph_hits: Vec<lingtai_mcp::GraphHitDto>,
+}
+
+/// graph_hits 取数的锚定 scope 集：synth 语料的两个 personal 槽 +
+/// `personal:default`（transcripts 蒸馏记忆的落点——pipeline 臂/外部
+/// 数据集库的实体图在缺省 scope；synth 库该 scope 恒空，多取一路无害）。
+/// team scope 恒空图不取。
+const GRAPH_SCOPES: [&str; 3] = ["personal:eval", "personal:beta", "personal:default"];
+
+/// `--qa-context-graph` 的 graph_hits 取数：逐 personal scope 锚定
+/// （graph_hits 的锚定单点只认精确 personal scope）。limit=1：hits 与
+/// 本臂无关（图块只消费 additive 键），最小化检索开销。失败硬中断：与
+/// QA 链 chat 失败同口径（eval 自起 serve，静默吞掉反而掩盖回归）。只进
+/// QA 生成链，不进检索打分。
+pub(super) async fn fetch_graph_hits(
+    backend: &RestBackend,
+    query: &str,
+) -> Result<Vec<lingtai_mcp::GraphHitDto>> {
+    let client = lingtai_llm::http::lingtai_client()
+        .build()
+        .context("构造 graph_hits 取数客户端")?;
+    let mut all = Vec::new();
+    for scope in GRAPH_SCOPES {
+        let mut url = backend
+            .base
+            .join("/api/search")
+            .context("join /api/search")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("q", query);
+            q.append_pair("scope", scope);
+            q.append_pair("limit", "1");
+        }
+        let resp: GraphOnlyResponse = client
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("graph_hits 取数失败（scope {scope:?}, query {query:?}）"))?
+            .error_for_status()
+            .with_context(|| format!("graph_hits 取数非 2xx（scope {scope:?}）"))?
+            .json()
+            .await
+            .with_context(|| format!("graph_hits 取数解码失败（scope {scope:?}）"))?;
+        all.extend(resp.graph_hits);
+    }
+    Ok(all)
+}
+
+/// graph_hits 块渲染（纯函数供测试锁）：`实体 -谓词-> 实体` 逐行，
+/// 块内换行连接——独立上下文块的证据形态（不融合不重排，与 serve 面
+/// graph_hits 的独立块语义一致）。
+pub(super) fn qa_context_graph_block(hits: &[lingtai_mcp::GraphHitDto]) -> String {
+    hits.iter()
+        .map(|g| format!("{} -{}-> {}", g.src_name, g.predicate, g.dst_name))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

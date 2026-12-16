@@ -137,11 +137,10 @@ CREATE TABLE IF NOT EXISTS scope_acl (
 );
 ";
 
-/// v7 迁移：服务端生成物缓存表——L0 会话摘要
-/// `/api/l0` 的指纹缓存（payload = 响应载荷 JSON，fingerprint = 输入指纹，
-/// 命中直接返回不触 LLM）。纯缓存语义：表缺失自愈重建空表、行丢失由
-/// 下一请求重算补齐（scope_acl 自愈同教义——表是结构，行是数据）。
-/// `IF NOT EXISTS` 幂等。
+/// v7 迁移：服务端生成物缓存表——原 L0 会话摘要端点的指纹缓存
+/// （L0 已随批 H 退役：表**停写不删**——建表与迁移账原样保留让新库与
+/// 旧库同形，purge 级联的 owner 键清退仍对存量行生效；整表 DROP 记
+/// 欠账）。`IF NOT EXISTS` 幂等。
 const MIGRATE_V7: &str = "
 CREATE TABLE IF NOT EXISTS gen_cache (
   cache_key   TEXT PRIMARY KEY,
@@ -247,10 +246,10 @@ fn v10_indexes_missing(conn: &Connection) -> anyhow::Result<bool> {
 
 /// v11 迁移（与 PG `MIGRATE_V11` 语义等价）：
 /// memory↔memory 无向边表——`(src_id, dst_id)` 主键（**canonical 存储
-/// 序：字典序小者为 src**，`canonical_edge` 归一后写入，防 A→B/B→A
+/// 序：字典序小者为 src**，存量行按此序写入，防 A→B/B→A
 /// 双向重复）、weight CHECK（`> 0 AND <= 1`，库级兜住 DAO 之外的
-/// 直写）、`idx_edges_dst` dst 侧索引（seed 双向命中走索引，PK 吃
-/// src 侧）。纯增量表：缺省世界无边数据，既有路径零查询变化（零漂移）。
+/// 直写）、`idx_edges_dst` dst 侧索引（存量表停写不删，索引随表
+/// 保留）。
 /// `IF NOT EXISTS` 幂等（迁移链步与自愈重放共用）。
 const MIGRATE_V11: &str = "
 CREATE TABLE IF NOT EXISTS memory_edges (
@@ -493,12 +492,13 @@ CREATE TABLE IF NOT EXISTS webhooks (
 /// v22 迁移的 conflicts 建表步（与 PG
 /// `MIGRATE_V22` 建表语句语义等价）：矛盾裁决队列底座——`kind` 两源
 /// 枚举（on_write_suspect = cross_check 新条嫌疑 / audit_unverifiable =
-/// audit pass 不可验证）；`status` 三态（open → resolved/dismissed，
-/// 单次裁决终态）；`left_id`/`right_id` 记矛盾对（on_write：左旧右新；
-/// unverifiable：左 = 记忆 id，右 NULL）；`evidence` 存脱敏后的 LLM
-/// 裁决理由摘要（redact 通道）；裁决人/时刻/结论留审计面。CHECK 枚举
-/// 兜库级（DAO 之外的直写拒收）。纯增量表 + 零回填；`IF NOT EXISTS` 幂等（迁移链步与自愈重放共用；单语句
-/// 原子，v18/v19 同房式无须事务包裹）。
+/// 抽查 pass 的不可验证；该 pass 已退役，此类不再产生）；`status` 三态
+/// （open → resolved/dismissed，单次裁决终态）；`left_id`/`right_id` 记
+/// 矛盾对（on_write：左旧右新；unverifiable：左 = 记忆 id，右 NULL）；
+/// `evidence` 存脱敏后的 LLM 裁决理由摘要（redact 通道）；裁决人/时刻/
+/// 结论留审计面。CHECK 枚举兜库级（DAO 之外的直写拒收）。纯增量表 +
+/// 零回填；`IF NOT EXISTS` 幂等（迁移链步与自愈重放共用；单语句原子，
+/// v18/v19 同房式无须事务包裹）。
 const MIGRATE_V22_CONFLICTS: &str = "
 CREATE TABLE IF NOT EXISTS conflicts (
   id          TEXT PRIMARY KEY,
@@ -833,14 +833,9 @@ impl SqliteStore {
                 conn.execute_batch(MIGRATE_V6)
                     .context("self-heal recreate scope_acl")?;
             }
-            if !table_exists(&conn, "gen_cache")? {
-                tracing::info!(
-                    "gen_cache 表缺失（user_version=7 已记账）：自愈补建空缓存表，\
-                     既有缓存行不恢复（纯缓存——下一请求重算补齐）"
-                );
-                conn.execute_batch(MIGRATE_V7)
-                    .context("self-heal recreate gen_cache")?;
-            }
+            // gen_cache（v7）自愈已随 L0 退役移除（批 H）：表停写不删，
+            // 缺表不再补建——purge 级联对该表按「表在场才清」的存量形态
+            // 运行（新库基线仍建空表）。
             if !table_exists(&conn, "users")? {
                 tracing::info!(
                     "users 表缺失（user_version=8 已记账）：自愈补建空账号表，\
@@ -864,7 +859,7 @@ impl SqliteStore {
             if !table_exists(&conn, "memory_edges")? {
                 tracing::info!(
                     "memory_edges 表缺失（user_version=11 已记账）：自愈补建空边表，\
-                     既有边不恢复、link pass 重扫可重建"
+                     既有边不恢复（记忆边图谱已退役，不再有新写入）"
                 );
                 conn.execute_batch("BEGIN")?;
                 let heal = || -> anyhow::Result<()> {

@@ -111,7 +111,7 @@ mod tests {
             count += 1;
         }
         // 精确计数（fix round I-1 收紧：防漏译过半仍绿；加键须同步改此数）
-        assert_eq!(count, 83, "cli.yml 键数应为 83，实际 {count}");
+        assert_eq!(count, 77, "cli.yml 键数应为 77，实际 {count}");
     }
 
     /// miss 回落链：未知键不 panic、返回键本身（t! 无匹配的回落语义）。
@@ -125,13 +125,13 @@ mod tests {
     fn ct_lookup_and_interpolate() {
         assert_eq!(ct("fmt.no_data"), "没有数据");
         assert_eq!(
-            ctf("pull.done", &[("n", "3"), ("path", "/tmp/x")]),
-            "pull：3 条共享记忆 → /tmp/x"
+            ctf("gen.generated", &[("path", "/tmp/AGENTS.md"), ("n", "3")]),
+            "已生成 /tmp/AGENTS.md（3 条 active 记忆）"
         );
         // 未提供的占位符保持字面
         assert_eq!(
-            ctf("pull.done", &[("n", "3")]),
-            "pull：3 条共享记忆 → %{path}"
+            ctf("gen.generated", &[("n", "3")]),
+            "已生成 %{path}（3 条 active 记忆）"
         );
         // fix round I-1 防回归锚：M82 vision 后缀的逗号是 ASCII + 空格
         // （基线 ingest.rs `", 图片描述 {}/失败 {}"`——全角逗号即字节漂移）

@@ -25,7 +25,7 @@
 #                             顺序比较，M16 R-M16-3 口径）
 # M16（spec §12.12-7，R-M16-2 修订）：段 B 的 PG 目标环境切 pgsearch 容器
 #       （PG 服务端带 pg_search + pgvector；**2026-11-24 布局修订**：目标为
-#       lingtai-pg17-all @15436——单容器三库矩阵的 pg_search 主路径库
+#       lingtai-pg17-all @15436——单容器两库矩阵的 pg_search 主路径库
 #       lingtai_test），serve 配置不写
 #       bm25_backend 键（缺省配置 = 真实缺省 pg_search 主路径——验收的就是
 #       缺省行为）；tantivy 逃生舱路径（无 pg_search 的 PG）由 cargo 测试矩阵

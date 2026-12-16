@@ -93,8 +93,9 @@ const MIGRATE_V6: &str = "CREATE TABLE IF NOT EXISTS scope_acl (
       PRIMARY KEY (scope, \"user\")
     )";
 
-/// v7：服务端生成物缓存表（L0 会话摘要的指纹
-/// 缓存）——与 SQLite MIGRATE_V7 同形（updated_at 两后端同为 RFC3339
+/// v7：服务端生成物缓存表（原 L0 会话摘要的指纹缓存）——L0 已随批 H
+/// 退役：表**停写不删**（与 SQLite MIGRATE_V7 同形，建表与迁移账原样
+/// 保留让新库与旧库同形；updated_at 两后端同为 RFC3339
 /// TEXT，字符串由实现侧生成，不用 timestamptz：行形状跨后端一致）。
 /// `IF NOT EXISTS` 幂等。
 const MIGRATE_V7: &str = "CREATE TABLE IF NOT EXISTS gen_cache (
@@ -176,11 +177,10 @@ const MIGRATE_V10_INDEXES: &[&str] = &[
 
 /// v11（与 SQLite `MIGRATE_V11` 语义等价）：
 /// memory↔memory 无向边表——`(src_id, dst_id)` 主键（**canonical 存储
-/// 序：字典序小者为 src**，`canonical_edge` 归一后写入，防双向重复）、
+/// 序：字典序小者为 src**，存量行按此序写入，防双向重复）、
 /// weight CHECK（`> 0 AND <= 1`，库级兜住 DAO 之外的直写）、
-/// `idx_edges_dst` dst 侧索引（seed 双向命中走索引，PK 吃 src 侧）。
-/// `created_at` TIMESTAMPTZ（读回经 [`Edge`] 归一 `DateTime<Utc>`，
-/// 两后端语义等价）。纯增量表：缺省世界无边数据零查询变化（零漂移）。
+/// `idx_edges_dst` dst 侧索引（存量表停写不删，索引随表保留）。
+/// `created_at` TIMESTAMPTZ（两后端语义等价）。
 /// `IF NOT EXISTS` 幂等（迁移链步与自愈重放共用，见 [`migrate`]）。
 const MIGRATE_V11: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS memory_edges (
@@ -924,28 +924,9 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
                 .context("self-heal recreate scope_acl")?;
         }
     }
-    // gen_cache 自愈：`schema_migrations` 已记 v7
-    // 但 `gen_cache` 缺失（DROP 后重启）→ info 日志 + 补建**空表**。行是
-    // 缓存数据、丢失不恢复——下一请求指纹未命中即重算补齐（缓存语义，
-    // 比 scope_acl 更轻：重算即自愈，无任何按需重配）。
-    if current >= 7 {
-        let present: Option<String> = sqlx::query("SELECT to_regclass('gen_cache')::text")
-            .fetch_one(pool)
-            .await
-            .context("check gen_cache presence")?
-            .try_get(0)
-            .context("check gen_cache presence")?;
-        if present.is_none() {
-            tracing::info!(
-                "gen_cache 表缺失（schema_migrations 已记 v7）：自愈补建空缓存表，\
-                 既有缓存行不恢复（纯缓存——下一请求重算补齐）"
-            );
-            sqlx::query(MIGRATE_V7)
-                .execute(pool)
-                .await
-                .context("self-heal recreate gen_cache")?;
-        }
-    }
+    // gen_cache（v7）自愈已随 L0 退役移除（批 H）：表停写不删，缺表不再
+    // 补建——purge 级联对该表按「表在场才清」的存量形态运行（新库基线
+    // 仍建空表）。
     // users 自愈：`schema_migrations` 已记 v8 但
     // `users` 缺失（DROP 后重启）→ info 日志 + 补建**空表**。账号行不恢复
     // （身份数据自证不能——空表后由 bootstrap 超管经 POST /api/users 重建，
@@ -1027,8 +1008,8 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
     // `schema_migrations` 已记 v11 但 `memory_edges` 缺失（DROP 后重启）
     // → info 日志 + **单事务**重放 v11（表 + 索引同事务提交——
     // 分条 autocommit 中断会让下次 connect 的表探针见在场即跳过、
-    // 索引永不补建）。边数据不恢复：link pass 幂等全换可重扫重建（表是
-    // 结构，边是可再生产物）。
+    // 索引永不补建）。边数据不恢复（表是结构，记忆边图谱已退役、
+    // 不再有新写入）。
     if current >= 11 {
         let present: Option<String> = sqlx::query("SELECT to_regclass('memory_edges')::text")
             .fetch_one(pool)
@@ -1039,7 +1020,7 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
         if present.is_none() {
             tracing::info!(
                 "memory_edges 表缺失（schema_migrations 已记 v11）：单事务自愈补建\
-                 空边表，既有边不恢复、link pass 重扫可重建"
+                 空边表，既有边不恢复（记忆边图谱已退役，不再有新写入）"
             );
             let mut tx = pool
                 .begin()

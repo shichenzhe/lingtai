@@ -48,7 +48,7 @@
   <!-- ===== 右半：矛盾流 ===== -->
   <g>
     <rect x="550" y="84" width="200" height="68" rx="10" fill="#F3E8FD" stroke="#A142F4" stroke-width="1.5"/>
-    <text x="650" y="108" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">dream audit</text>
+    <text x="650" y="108" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">横向对账</text>
     <text x="650" y="128" font-size="10.5" fill="#5F6368" text-anchor="middle">检测矛盾</text>
     <text x="650" y="144" font-size="10" fill="#5F6368" text-anchor="middle">encode 内挂钩子</text>
   </g>

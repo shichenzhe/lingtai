@@ -24,9 +24,6 @@ pub struct ServeConfig {
     pub search: SearchCfg,
     /// 写入门禁（spec §12.8-3；整段可缺省 = 空列表 = 现状直通）。
     pub governance: governance::GovernanceCfg,
-    /// 生成物配置（spec §12.9-2；整段可缺省 = 缺省值）。
-    /// 字段名 `r#gen`（`gen` 是 Rust 2024 保留字）；TOML 节名 `gen`。
-    pub r#gen: GenCfg,
     /// 增量采集配置（`[ingest]`，spec 2026-11-23 §7；整段可缺省 = 缺省值）。
     pub ingest: IngestCfg,
     /// webhook 投递调度参数（`[webhook]`，spec 2026-11-27；整段可
@@ -128,9 +125,10 @@ pub struct MonitorCfg {
     pub scan_secs: u64,
     /// Rule A：per-owner 连续零产出轮数阈值（≥1，消费侧钳）。
     pub zero_rounds: u32,
-    /// Rule B：EWMA 平滑系数；(0,1]，NaN/±inf 启动校验拒。
+    /// 规则 B、C 共用的 EWMA 平滑系数；(0,1]，NaN/±inf 启动校验拒。
     pub ewma_alpha: f64,
-    /// Rule B：llm 错误率 EWMA 告警上限；[0,1]，NaN/±inf 启动校验拒。
+    /// 规则 B、C 的 EWMA 告警上限（编码调用错误率、写入时校验失败率）；
+    /// [0,1]，NaN/±inf 启动校验拒。
     pub error_ratio_max: f64,
     /// 同 (rule, owner) 告警冷却（小时）；进程内存，重启重置。
     pub cooldown_hours: u64,
@@ -149,13 +147,9 @@ impl Default for MonitorCfg {
     }
 }
 
-/// events 分级保留配置（`[events_retention]`，spec
-/// 2026-12-08-events-retention；Kafka log compaction / S3 lifecycle
-/// 同构）：**白名单制**——仅清 `retire_days` 显式列入的 kind（未列入
-/// 含未来新增事件常量默认永久，审计底账安全边）；`retire_days` 值 0 =
-/// 该 kind 不清。**缺省开**：零配置单机 SQLite 文件无界增长是缺省痛点，
-/// 缺省白名单 `{"memory.exposed": 30}`（exposed 明细在分母聚合后价值
-/// 衰减）；`enabled = false` = 显式关闭（不进循环）。
+/// events 分级保留配置（`[events_retention]`）：白名单制——仅清 `retire_days` 显式列入的
+/// kind（未列入默认永久，审计底账安全边；值 0 = 不清）。缺省白名单只有 `memory.exposed`
+/// 30 天一项：该事件已退役、无新写入，缺省项只为把存量排空（`enabled = false` 不进循环）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventsRetentionCfg {
@@ -287,20 +281,12 @@ impl Default for WebhookCfg {
 }
 
 /// MCP 面配置（`[mcp]`，spec §3.3；整段可缺省 = 缺省值）。
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpCfg {
-    /// skills 供给开关：false 关闭 capabilities 广告、四个供给方法答
-    /// method_not_found（企业自审场景）。
+    /// 原生 skills 通道开关（缺省关）：true 广告 skills / resources
+    /// 能力位并供给四个方法；false 不广告、四方法答 method_not_found。
     pub skills_supply: bool,
-}
-
-impl Default for McpCfg {
-    fn default() -> Self {
-        Self {
-            skills_supply: true,
-        }
-    }
 }
 
 /// `[auth]` 段（窄结构）：仅允许 `ldap`（含
@@ -326,7 +312,7 @@ pub struct AuthSection {
 #[serde(default, deny_unknown_fields)]
 pub struct LlmCfg {
     pub chat: Option<ChatCfg>,
-    /// 判别/抽取小模型：缺省 None → 判别 pass 走主
+    /// 判别/抽取小模型：缺省 None → 判别类调用走主
     /// chat（零漂移）；dream_sched 建 fallback。
     #[serde(default)]
     pub chat_small: Option<ChatCfg>,
@@ -339,59 +325,28 @@ pub struct LlmCfg {
     pub vision: Option<ChatCfg>,
 }
 
-/// 生成物配置（`[gen]`，spec §12.9-2；整段可缺省 = 缺省值，
-/// 见 [`GenCfg::default`]）。当前消费方是会话摘要端点
-/// `GET /api/l0`（运行态装配见 [`session_summary::GenState`]）。
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct GenCfg {
-    /// L0 会话摘要端点开关：false = `GET /api/l0` 404（配置性
-    /// 关停 = 能力不存在——端点不撒谎，`lingtai generate` 侧降级省段）。
-    /// **缺省 true**。
-    pub l0: bool,
-    /// L0 输入窗口：最近会话数 N（钳 ≥1；不足 N 返回现有全部）。
-    /// **缺省 8**。
-    pub l0_sessions: usize,
-    /// L0 产出行数上限（system prompt 注入 + 服务端行数钳制）。
-    /// **缺省 15**。
-    pub l0_lines: usize,
-}
-
-impl Default for GenCfg {
-    fn default() -> Self {
-        Self {
-            l0: true,
-            l0_sessions: 8,
-            l0_lines: 15,
-        }
-    }
-}
-
 /// dream 离线固化配置（`[dream]`，可选）。编码级接
 /// `schedule_secs`（逐 owner：owners = transcripts DISTINCT owner，
 /// 各自 `enc:o:<owner>` 水位，落库 scope 经 `scope_of_owner(owner,
 /// default_user)` 映射）；
-/// 纠错级接 `audit_sample`
-/// （每轮 encode 后同轮随机抽查的 active episodic 条数，0 = 关闭）；
 /// 升级级接 `upgrade_scan`（每轮同轮扫描的最近 active
 /// episodic 窗口条数，0 = 关闭升级级含批准对账）；归并级接
 /// `merge_scan`（每轮同轮扫描的最近 active 记忆窗口条数，0 = 关闭
 /// 归并级）；接 `redact`（LLM 管道敏感信息双重过滤，输入侧
-/// +产出 body；纯规则级不接；false = 直通）。接 `profile`
+/// +产出 body；false = 直通）。接 `profile`
 /// （画像级开关，缺省开——逐 owner：各 owner 聚合
 /// `scope_of_owner(owner)` 库的 user/feedback 型 active 记忆归纳画像，
 /// 见 lingtai-dream profile 模块）。接
 /// `invalidate_on_rewrite`（会话回退软失效联动开关，缺省开——false =
-/// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。接 `link`
-///（链接级第七位参数，见 [`LinkCfg`]——整段缺省时链接级照跑缺省参数）。
-/// 接 `audit_on_write`（on-write 横向对账开关，缺省开——encode
-/// 每条新记忆入库后的同 scope 矛盾裁决，见 lingtai-dream cross_check）。
+/// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。接 `audit_on_write`
+///（encode 写入时检查的开关，缺省开——入库前逐条纵向校验、入库后的
+/// 同 scope 横向对账，见 lingtai-dream write_check / cross_check）。
 /// 接晋升级五键（spec §2.2：`promote`/`promote_scan`/
 /// `promote_confidence_floor`/`generalize_confidence_floor`/
 /// `promote_dedup_sim`——晋升级的总开关/扫描窗/L1、L2 人审阈与
-/// 前置查重下限，见字段注；缺省开的零漂移由 ACL 资格门保证——无
-/// project ACL 行的部署晋升级全程零动作，spec §2.1）。接
-/// `entity_graph`（实体图谱段 [`EntityGraphCfg`]——link 之后同轮的
+/// 前置查重下限，见字段注；**缺省关**显式开，开启后的零漂移由 ACL
+/// 资格门保证——无 project ACL 行的部署晋升级全程零动作，spec §2.1）。接
+/// `entity_graph`（实体图谱段 [`EntityGraphCfg`]——profile 之后同轮的
 /// 三元组抽取 pass；**缺省关**：逐记忆 LLM 调用的成本闸门须显式开启）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -399,22 +354,20 @@ pub struct DreamCfg {
     /// 调度间隔（秒）；钳 ≥1。
     pub schedule_secs: u64,
     /// owner=="default" 的 dream 落库映射用户（`scope_of_owner`）：
-    /// 未鉴权/单 token 部署的 transcripts 恒落 owner "default"，其编码落点、
-    /// audit 指针反解（`owner_of_scope` 为本映射之逆）、画像级聚合库三处
-    /// 同源消费本键——映射为 `personal:<default_user>`（**改前行为保持**，
+    /// 未鉴权/单 token 部署的 transcripts 恒落 owner "default"，其编码落点与
+    /// 画像级聚合库同源消费本键（画像级按 `owner_of_scope_str` 反解）——
+    /// 映射为 `personal:<default_user>`（**改前行为保持**，
     /// 配置过非 "default" 值的存量部署落点零漂移）；具名 owner
     /// 恒落 `personal:<owner>` 不受此键影响。水位键恒按原始 owner 命名
     /// 空间（`enc:o:<owner>` / `pf:o:<owner>`），映射只作用于落库 scope
     /// 与反解。缺省 "default"。
     pub default_user: String,
-    /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
-    pub audit_sample: usize,
     /// 升级级每轮扫描的最近 active episodic 窗口条数（无水位；0 = 关闭
     /// 升级级，含批准对账）。
     pub upgrade_scan: usize,
     /// 归并级每轮扫描的最近 active 记忆窗口条数（无水位；0 = 关闭归并级）。
     pub merge_scan: usize,
-    /// LLM 五级管道敏感信息脱敏：true = 送 LLM 的
+    /// LLM 管道敏感信息脱敏：true = 送 LLM 的
     /// transcript/记忆文本与产出的 memory body 双重过滤（命中计报告
     /// `redacted`）；false = 直通。**缺省 true**（安全默认）。
     pub redact: bool,
@@ -431,19 +384,16 @@ pub struct DreamCfg {
     /// 在案——spec §12.10-4 铁则例外裁定；既有测试与七脚本不覆盖
     /// Rewrite 重报场景，零漂移照绿为证）。
     pub invalidate_on_rewrite: bool,
-    /// on-write 横向对账开关（spec 薄弱点②）：true = encode 每条
-    /// 新记忆入库后同轮横向对账（同 scope 近邻检索 → 智能门 → LLM 矛盾
-    /// 裁决——supersede 旧条归档 + `memories.approved`
-    /// pipeline=audit_on_write 事件 / new_suspect 新条 conflict 进
-    /// /review 安全阀，见 lingtai-dream cross_check 模块）；false = 钩子
-    /// 整体短路（encode 路径逐字节零漂移）。**缺省 true**（有意
-    /// 行为变更，用户授权链：薄弱点②推进——台账记翻案锚与成本 caveat）。
+    /// encode 写入时检查开关（缺省 true）：入库前纵向校验（有据与不可证
+    /// 照写、相反有更正换正文、无更正留 pending）+ 入库后同轮横向对账
+    /// （见 lingtai-dream cross_check 模块文档）；false = 两道检查整体短路。
     pub audit_on_write: bool,
-    /// 晋升级总开关（spec §2.2）：true = link 之后同轮跑
+    /// 晋升级总开关（spec §2.2）：true = entity 之后同轮跑
     /// [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 + L2
     /// project→team 泛化，收尾 pass）；false = 整体短路零漂移。
-    /// **缺省 true**——缺省零漂移由 ACL 资格门保证：无 project ACL 行的
-    /// 单用户/无鉴权部署 promote 全程零动作（spec §2.1 论证）。
+    /// **缺省 false**——个人/缺省团队部署每轮 chat 调用纯成本而收益
+    /// 兑现不了，显式开才跑；开启后零漂移由 ACL 资格门保证：无
+    /// project ACL 行的单用户/无鉴权部署 promote 全程零动作（spec §2.1）。
     pub promote: bool,
     /// 晋升级每轮候选上限（spec §2.2；沿 `upgrade_scan` 先例——
     /// 无水位、每轮取最近 active 记忆窗口）。**缺省 500**；0 = 关闭
@@ -471,10 +421,6 @@ pub struct DreamCfg {
     /// → deduped 跳过（不重写等价内容）。**缺省 0.6**；消费时钳 [0,1]，
     /// NaN 启动校验报错。
     pub promote_dedup_sim: f64,
-    /// 链接级参数（spec §12.17）：`[dream.link]` 两键
-    /// （[`LinkCfg`]）——整段缺省时链接级**照跑缺省参数**（行为可关的
-    /// 语义在参数自身：top_n=0 关闭；降级铁则见 LinkCfg 字段注）。
-    pub link: LinkCfg,
     /// encode 级 system prompt 覆盖：**缺省 None =
     /// 现行生产常量逐字零漂移**（缺省铁则）；配置值（空白串按缺省处理）
     /// 经调度器透传 [`lingtai_dream::encode_pass`] 的 prompt 选择点。
@@ -484,69 +430,14 @@ pub struct DreamCfg {
     /// EXTRA_TOML 与报告，config.example 仅注释示例（零生效键铁则）。
     pub encode_prompt: Option<String>,
     /// 实体图谱参数（spec 2026-11-24）：`[dream.entity_graph]` 两键
-    /// （[`EntityGraphCfg`]）——link 之后同轮的三元组抽取 pass。
+    /// （[`EntityGraphCfg`]）——profile 之后同轮的三元组抽取 pass。
     /// **缺省关**（enabled=false）：实体抽取逐记忆一次 LLM 调用，
-    /// 成本闸门须显式开启（对照：promote 缺省开靠 ACL 门零漂移——
+    /// 成本闸门须显式开启（对照：promote 开启后靠 ACL 门零漂移——
     /// 本 pass 无等价资格门，缺省开即对全部水位后新 active 记忆收费）。
     pub entity_graph: EntityGraphCfg,
-    /// 反馈隔离级（`[dream.feedback]` 子段）：消费端检索负反馈达阈 →
-    /// conflict 隔离入人审队列。缺省 `rejected_floor=0` 整级关
-    /// （零漂移——负反馈止于观测的现状即缺省态）。
-    pub feedback: DreamFeedbackCfg,
 }
 
-/// `[dream.feedback]`（反馈隔离级）：`rejected_floor` 是主开关——
-/// 0 = 整级关闭；distinct actors 去重计数防单点围剿；新鲜窗防陈年
-/// 信号翻案。语义详见 `lingtai_dream::feedback`。
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DreamFeedbackCfg {
-    /// 窗口内 rejected 的 distinct actors 达阈计数（去重后）。
-    /// **0 = 整级关闭**（缺省）。
-    pub rejected_floor: u32,
-    /// distinct actors 下限（防单点围剿）。缺省 2。
-    pub actors_floor: u32,
-    /// 信号新鲜度窗（天）。缺省 7。
-    pub window_days: u64,
-}
-
-impl Default for DreamFeedbackCfg {
-    fn default() -> Self {
-        Self {
-            rejected_floor: 0,
-            actors_floor: 2,
-            window_days: 7,
-        }
-    }
-}
-
-/// `[dream.link]`（spec §12.17）：dream 第七位链接级的
-/// 两阶段产边参数（候选 = 纯规则 knn，确认 = LLM 增强或降级规则边）。
-/// 降级铁则：无 `[llm.chat]` → 候选降级规则边（weight 恒 0.5、reason
-/// `rule:knn`）；无 `[llm.embedding]` → 链接级整体 skip（单次 warn，
-/// 零写入零报错）；`top_n = 0` → 关闭链接级（零漂移面与
-/// `audit_sample = 0` 同语义）。
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LinkCfg {
-    /// 每条水位后新记忆取的 knn 候选邻居数（自身命中占一槽后取前 N）。
-    /// **缺省 8**；0 = 关闭链接级。
-    pub top_n: usize,
-    /// 候选余弦下限：低于此分的近邻不成候选（纯规则分阈，无 LLM 参与
-    /// 候选生成——「候选必须便宜且确定」）。**缺省 0.35**。
-    pub sim_floor: f64,
-}
-
-impl Default for LinkCfg {
-    fn default() -> Self {
-        Self {
-            top_n: 8,
-            sim_floor: 0.35,
-        }
-    }
-}
-
-/// `[dream.entity_graph]`（spec 2026-11-24 实体图谱）：link 之后
+/// `[dream.entity_graph]`（spec 2026-11-24 实体图谱）：profile 之后
 /// 同轮的三元组抽取 pass 参数。**缺省关**——实体抽取逐记忆一次 LLM
 /// 调用，无 promote 式 ACL 等价资格门兜底，缺省开即对全部水位后新
 /// active 记忆收费，故成本闸门须显式开启；开启后无 `[llm.chat]` 时
@@ -554,7 +445,7 @@ impl Default for LinkCfg {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EntityGraphCfg {
-    /// 实体图谱总开关：true = link 之后同轮跑
+    /// 实体图谱总开关：true = profile 之后同轮跑
     /// [`lingtai_dream::entity_pass`]（水位后新 active 记忆的 LLM 三元组
     /// 抽取 + 规范化合并落 entities/entity_relations 两表）；false = 整体
     /// skip（`skipped_reason = "disabled"`，零写入零 LLM 零报错——安静
@@ -645,37 +536,6 @@ pub struct StorageCfg {
     pub data_dir: String,
     /// PG 参数（仅 `backend = "postgres"` 时消费）。
     pub postgres: PostgresCfg,
-    /// 图谱面配置（spec §12.20，`[storage.graph]`）：图后端与
-    /// **存储后端解耦首例**（sqlite 库 + neo4j 图合法组合）。
-    pub graph: GraphCfg,
-}
-
-/// 图谱面配置（spec §12.20，`[storage.graph]`）。
-///
-/// `graph_backend` 键语义：**None = 未配置** → 回落 `[storage.postgres]
-/// graph_backend`（既有键，既有 PG 部署零漂移）；**Some** → 覆盖之
-/// （解耦面的权威键，两键同设以本键为准——文档与错误文案同口径）。
-/// 取值域同 [`lingtai_graph::GraphBackendKind::parse`]：
-/// `"relational"` | `"age"`（仅 postgres 存储——同库同事务前提）|
-/// `"neo4j"`（任意存储；连接参数见 [`Neo4jCfg`]）。
-#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct GraphCfg {
-    pub graph_backend: Option<String>,
-    pub neo4j: Neo4jCfg,
-}
-
-/// Neo4j 连接参数（`[storage.graph.neo4j]`）：`graph_backend =
-/// "neo4j"` 时 uri/user/password **三键必填**——缺任一启动明确报错指名
-/// 缺键（配置语义明确铁则）；连不上启动明确报错不静默回落。
-/// uri 形态 `neo4j://host:port`（bolt 端口缺省 7687；userinfo 里的
-/// 凭据不被解析——认证走 user/password 两键）。
-#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Neo4jCfg {
-    pub uri: Option<String>,
-    pub user: Option<String>,
-    pub password: Option<String>,
 }
 
 /// PG 部署参数（`[storage.postgres]`；模板见 config.server.example.toml）。
@@ -694,15 +554,6 @@ pub struct PostgresCfg {
     /// 不建索引）。未知取值启动报错（serve/cli 两入口同源经
     /// [`lingtai_store::pg::Bm25Backend::parse`] 收口，不静默回退）。
     pub bm25_backend: String,
-    /// 图谱查询面后端（spec §12.19；本键为回落键——权威键是
-    /// `[storage.graph] graph_backend`，见 [`GraphCfg`]）：`"relational"`
-    /// （缺省——既有递归 CTE，零漂移）| `"age"`（Apache AGE openCypher
-    /// 镜像：扩展在场 + 显式开启，缺席启动明确报错不静默回落——
-    /// ）| `"neo4j"`（跨服务镜像，参数在
-    /// `[storage.graph.neo4j]`）。未知取值启动报错（serve/cli 两入口
-    /// 同源经 [`lingtai_graph::GraphBackendKind::parse`] 收口）。
-    /// SQLite 部署经 `[storage.graph]` 键选图后端（本键不消费）。
-    pub graph_backend: String,
     /// 守卫连接 split-brain 探活周期秒（spec §12.21）：缺省 30——
     /// serve 启动 spawn 周期任务，经守卫连接自身跑 advisory lock 持有
     /// 自检（[`lingtai_store::pg::PgStore::spawn_guard_probe`]），探针
@@ -829,11 +680,6 @@ pub struct TypeWeightsCfg {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchCfg {
-    /// 检索曝光记档开关（spec 2026-12-08-exposure-signals）：true =
-    /// 用户面检索（REST /api/search 与 MCP memory_search）每次落一条
-    /// `memory.exposed` 事件（带 rank 的曝光分母——去偏/FSRS 燃料）；
-    /// **缺省 true**，false = no-op（events 增速的运维逃生舱）。
-    pub exposure_log: bool,
     /// 检索低置信元信号总开关（spec 2026-12-08-confidence-hint）：
     /// true = thin（返回 < 3）时响应附 `retrieval` additive 键；false =
     /// 恒缺席。缺省 true。
@@ -941,7 +787,6 @@ pub struct SearchCfg {
 impl Default for SearchCfg {
     fn default() -> Self {
         Self {
-            exposure_log: true,
             confidence_hint: true,
             rerank_score_min: 0.0,
             recency_weight: 0.1,
@@ -1107,9 +952,6 @@ impl Default for StorageCfg {
             backend: "sqlite".into(),
             data_dir: "./data".into(),
             postgres: PostgresCfg::default(),
-            // graph 段缺省空（graph_backend None → 回落 postgres 键，
-            // 缺省 relational 零漂移）
-            graph: GraphCfg::default(),
         }
     }
 }
@@ -1122,9 +964,6 @@ impl Default for PostgresCfg {
             // PG 形态缺省 pg_search（内置 BM25）；
             // "tantivy" 为显式逃生舱。
             bm25_backend: "pg_search".into(),
-            // 缺省 relational（既有递归 CTE 行为，
-            // 逐字节零漂移）；"age" 为显式开启（扩展缺席启动报错）。
-            graph_backend: "relational".into(),
             // 缺省 30s 开启；
             // 0 = 逃生舱关闭（不探活）。
             guard_probe_secs: 30,
@@ -1147,29 +986,24 @@ impl Default for DreamCfg {
         Self {
             schedule_secs: 3600,
             default_user: "default".into(),
-            audit_sample: 20,
             upgrade_scan: 2000,
             merge_scan: 1000,
             redact: true,
             profile: true,
             invalidate_on_rewrite: true,
             audit_on_write: true,
-            // 晋升级缺省开 + 500/0.7/0.8/0.6
-            promote: true,
+            // 晋升级缺省关（个人/缺省团队部署零收益纯成本，显式开）+ 500/0.7/0.8/0.6
+            promote: false,
             promote_scan: 500,
             promote_confidence_floor: 0.7,
             generalize_confidence_floor: 0.8,
             generalize_require_approval: true,
             promote_dedup_sim: 0.6,
-            link: LinkCfg::default(),
             // encode prompt 覆盖缺省 None——生产常量零漂移
             encode_prompt: None,
             // 实体图谱缺省关（enabled=false，
             // 成本闸门显式开启）+ hops=1
             entity_graph: EntityGraphCfg::default(),
-            // 反馈隔离级缺省关（rejected_floor=0 整级零漂移——负反馈
-            // 信号止于观测的现状即缺省态）
-            feedback: DreamFeedbackCfg::default(),
         }
     }
 }

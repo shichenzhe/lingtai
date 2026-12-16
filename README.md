@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 
 ### Memory core
 
-- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — nine passes, rollback-able, fully audited
+- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — six passes, rollback-able, fully audited
 - **Hybrid retrieval**: keyword and semantic roads fused, with optional rerank and query rewrite (results below)
 - **Memory TTL**: every memory may carry an expiry; expired rows vanish, data stays reversible
 - **Prospective memory**: commitments may carry a due trigger — a background scan fires reminders that surface in the session-start injection (TTL's mirror: due-point surfacing vs expiry-point vanishing)
@@ -21,11 +21,10 @@ English | [简体中文](README.zh-CN.md)
 
 ### Governance
 
-- **Human gatekeeping**: agent edits and deprecations always await human review; pipeline output auto-lands but rolls back via version chains
+- **Human gatekeeping**: agent edits and deprecations follow the same auto-review policy as new writes in personal libraries (applied in the call, rollback via version chains); team/project libraries still await human review; pipeline output auto-lands but rolls back via version chains
 - **Conflict adjudication**: detected memory conflicts queue up for human resolution
 - **Poisoning defense**: four independent layers — unapproved writes stay invisible to retrieval, on-write contradiction checks flag suspect rows for human review, provenance pointers trace every memory to its source, and untrusted capture skips distillation entirely ([defense matrix](docs/architecture.md#84-the-memory-poisoning-defense-matrix))
 - **Data rights (GDPR)**: dual-format export, layered erasure
-- **Retrieval feedback**: per-hit adopted/rejected signals feed back into ranking
 
 ### Graph & collaboration
 
@@ -114,17 +113,17 @@ lingtai memory search "config preference"   # zero-config serve auto-approves wr
 lingtai memory get <ULID>                   # ULID from memory add's last line / the search table's id column
 ```
 
-Open `http://127.0.0.1:8420/` for the Web UI — `/` redirects to the `/app` static workbench (search, memories, review, stats, graph, admin pages; vanilla JS over REST, no build step). The workbench ships inside the binary: its static assets are embedded at build time, and a `static/` directory in the working directory (or the source tree) takes precedence at runtime. Persist client addressing to skip the per-shell export: `lingtai config set server_url http://127.0.0.1:8420`. Full REST / MCP / CLI reference → **docs/api.md**; configuration → **docs/configuration.md**; the team PG template and deployment topologies → **docs/deployment.md**.
+Open `http://127.0.0.1:8420/` for the Web UI — `/` redirects to the `/app` static workbench (search, memories, review, stats, entities, admin pages; vanilla JS over REST, no build step). The workbench ships inside the binary: its static assets are embedded at build time, and a `static/` directory in the working directory (or the source tree) takes precedence at runtime. Persist client addressing to skip the per-shell export: `lingtai config set server_url http://127.0.0.1:8420`. Full REST / MCP / CLI reference → **docs/api.md**; configuration → **docs/configuration.md**; the team PG template and deployment topologies → **docs/deployment.md**.
 
 ### 3. Connect Claude Code
 
 Integration assets live in `integrations/claude-code/` (three hook scripts + settings template + memory spec):
 
-1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into the project (or `~/.claude/settings.json`); point `env.LINGTAI_URL` at the serve address.
+1. **MCP**: copy the `mcpServers.lingtai` block from `settings.example.json` into the project (or `~/.claude/settings.json`); point `url` at the serve address (`…/mcp`), and with auth on make sure `LINGTAI_TOKEN` is visible in the session environment (delete the `headers` block when auth is off).
 2. **Hooks**: replace `/path/to` in the three hook commands with the actual path of this repository; optional env: `LINGTAI_USER` (index scope) / `LINGTAI_URL` / `LINGTAI_TOKEN` (credentials when serve runs with auth enabled).
 3. **Memory spec**: merge `CLAUDE-memory.md` into the project `CLAUDE.md` (iron rules such as retrieve-before-answer, and semantic memories requiring validation in two independent scenarios).
 
-All three steps in one line: `lingtai install claude-code` (also `codex` / `cursor` / `gemini-cli` / `opencode`; symmetric `lingtai uninstall`; what gets written → **docs/integrations.md** §2.2). Connection forms for other MCP clients (stdio gateway / http endpoint) are in the same doc.
+All three steps in one line: `lingtai install claude-code` (also `codex` / `cursor` / `gemini-cli` / `opencode`; symmetric `lingtai uninstall`; what gets written → **docs/integrations.md** §2.2). Connection forms for other MCP clients (http endpoint by default / stdio gateway) are in the same doc.
 
 ## Documentation
 
@@ -134,10 +133,10 @@ Authority order: the docs/ section (code prevails) > this README; `docs/archive/
 |---|---|
 | README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
-| docs/api.md | Interface panorama: REST 82 route entries / MCP 14 tools + skills supply face / Web UI: the `/app` workbench (22 pages) / CLI 16 top-level subcommands + provenance pointers |
+| docs/api.md | Interface panorama: REST 78 route entries / MCP 10 tools + optional native skills face / Web UI: the `/app` workbench (21 pages) / CLI 15 top-level subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
-| docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration / graph engine |
-| docs/integrations.md | Client access + ingestion matrix (13 registered names: 10 Agent session adapters + the docs channel + 2 stubs) + third-party import + Claude Code deep integration + offline cache |
+| docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration |
+| docs/integrations.md | Client access + ingestion matrix (13 registered names: 10 Agent session adapters + the docs channel + 2 stubs) + third-party import + Claude Code deep integration |
 | docs/testing.md | Testing system / container matrix / pitfalls / acceptance / full eval readings |
 | docs/frozen-contracts.md | Contract surface of the restructure era + design rulings that survive on merit |
 | docs/milestones.md | Milestone index: what landed per milestone / batch and where (commit, merge, spec) |
@@ -153,7 +152,7 @@ scripts/test-all.sh   # standard entry, four fail-fast stages: workspace tests (
                       # log at target/test-all.log; the trailing `== test-all EXIT rc=N ==` line is the completion marker
 ```
 
-PG / LDAP real-database cases depend on the container matrix (`lingtai-pg17-all` @15436 + `lingtai-openldap-test` @1389; Neo4j @17687 is opt-in via `LINGTAI_TEST_NEO4J_URI`). Through `scripts/test-all.sh` the DSNs are always injected, so **a container that is down fails loudly instead of degrading to sqlite** — grep the log for `skip-warn` to confirm nothing was skipped. Silent skipping (cases drop to sqlite, test count unchanged) happens only under bare `cargo test` with the variables unset. Pitfalls and acceptance details → **docs/testing.md**.
+PG / LDAP real-database cases depend on the container matrix (`lingtai-pg17-all` @15436 + `lingtai-openldap-test` @1389). Through `scripts/test-all.sh` the DSNs are always injected, so **a container that is down fails loudly instead of degrading to sqlite** — grep the log for `skip-warn` to confirm nothing was skipped. Silent skipping (cases drop to sqlite, test count unchanged) happens only under bare `cargo test` with the variables unset. Pitfalls and acceptance details → **docs/testing.md**.
 
 ## License
 

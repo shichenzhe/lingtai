@@ -45,45 +45,6 @@ fn memories_by_source_matches_prefix_elements() {
 }
 
 #[test]
-fn random_active_episodic_filters_type_status_and_limit() {
-    // 纠错级抽查入口：只抽 active episodic，LIMIT 生效，0 → 空
-    let s = tmp_store();
-    let mut a1 = nm("active episodic 甲");
-    a1.status = MemoryStatus::Active;
-    let a1 = s.add_memory(&a1).unwrap();
-    let mut a2 = nm("active episodic 乙");
-    a2.status = MemoryStatus::Active;
-    let a2 = s.add_memory(&a2).unwrap();
-    let _pending = s
-        .add_memory(&nm("pending episodic（默认状态，不可抽中）"))
-        .unwrap();
-    let mut conflict = nm("conflict episodic");
-    conflict.status = MemoryStatus::Conflict;
-    s.add_memory(&conflict).unwrap();
-    let mut sem = nm("active semantic 语义记忆至少十个字符");
-    sem.type_ = MemoryType::Semantic;
-    sem.status = MemoryStatus::Active;
-    s.add_memory(&sem).unwrap();
-
-    assert!(s.random_active_episodic(0).unwrap().is_empty(), "n=0 → 空");
-    let one = s.random_active_episodic(1).unwrap();
-    assert_eq!(one.len(), 1, "LIMIT n 生效");
-    let eligible = [a1.id.clone(), a2.id.clone()];
-    assert!(eligible.contains(&one[0].id));
-    let all = s.random_active_episodic(10).unwrap();
-    assert_eq!(
-        all.len(),
-        2,
-        "只抽 active episodic（pending/conflict/semantic 排除）"
-    );
-    assert!(
-        all.iter()
-            .all(|m| m.type_ == MemoryType::Episodic && m.status == MemoryStatus::Active)
-    );
-    assert!(all.iter().any(|m| m.id == a1.id) && all.iter().any(|m| m.id == a2.id));
-}
-
-#[test]
 fn recent_active_episodic_orders_by_modified_desc_and_limits() {
     // 升级级扫描窗口：只收 active episodic，modified_at DESC（最近
     // 优先）+ id ASC 确定性排序，LIMIT 生效，0 → 空

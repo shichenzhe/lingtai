@@ -8,8 +8,8 @@
 //!   404 + 两档 counts（memories/full）+ 幂等重跑全 0 + **索引探针**
 //!   （sqlite+tantivy：purge 前能搜到的 u1 记忆 purge 后不命中、他人照旧
 //!   ——多 id 集 ≥2 批量删，T3 移交；幂等重跑覆盖索引一致性，选此注明）；
-//! - T2 移交：匿名化后 M52 feedback summary 计数不变（feedback 落在幸存
-//!   共享记忆上——payload.memory_id 保留故）；
+//! - T2 移交：匿名化对 feedback 事件只改写 actor（payload.memory_id
+//!   保留——事件落在幸存共享记忆上，计数面无感）；
 //! - e2e：真 `run(cfg)` 起服——多用户装配 → 落数据 → 超管 export 核对 →
 //!   purge full → 404 复验/残留断言/tombstone 在场（tests/serve.rs
 //!   spawn_run_serve 惯例）。
@@ -24,9 +24,8 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
-use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, ServeConfig, build_router, run};
-use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript};
 use std::path::Path;
 use tower::ServiceExt;
 
@@ -42,7 +41,6 @@ fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
         system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: GenState::default(),
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
@@ -540,7 +538,6 @@ async fn export_single_token_trusted_full_library() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: GenState::default(),
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
@@ -718,12 +715,13 @@ async fn purge_admin_gate_and_404_and_noauth_trusted() {
 }
 
 /// memories 档行为 + 索引探针（T3 移交：≥2 条批量删 + 幂等重跑覆盖索引
-/// 一致性——选幂等重跑形态断言并注明）+ T2 移交（feedback summary 不变）。
+/// 一致性——选幂等重跑形态断言并注明）+ T2 移交（feedback 事件 actor
+/// 改写、payload 不动）。
 #[tokio::test]
 async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
+    let _u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
     let _u2 = create_user_token(&app, BOOTSTRAP, "u2").await;
 
     // u1 personal ×3（两条 active 带独有关键词供索引探针）+ 共享 + 他人
@@ -787,22 +785,18 @@ async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
         .await
         .unwrap();
 
-    // T2 移交前置：u1 对**幸存共享记忆**落一条 feedback（计数不变断言用）
-    let (s, body) = json_req(
-        &app,
-        "POST",
-        "/api/feedback",
-        Some(&u1),
-        &format!(r#"{{"memory_id":"{team_id}","signal":"adopted"}}"#),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "feedback 落库应 200：{body}");
-    let (_, summary_before) =
-        json_req(&app, "GET", "/api/feedback/summary", Some(BOOTSTRAP), "").await;
-    assert_eq!(
-        summary_before["total"], 1,
-        "前置：一条 adopted：{summary_before}"
-    );
+    // T2 移交前置：u1 对**幸存共享记忆**落一条 feedback 事件（采集面已
+    // 退役——直写底账播种；actor = human:u1 供匿名化改写断言）
+    lt.store
+        .append_event(&NewEvent {
+            kind: lingtai_memory::events::EVENT_MEMORY_FEEDBACK.into(),
+            actor: "human:u1".into(),
+            payload: serde_json::json!({
+                "memory_id": team_id, "signal": "adopted"
+            }),
+        })
+        .await
+        .unwrap();
 
     // 索引探针前置：purge 前能搜到（sqlite+tantivy 形态）
     let (_, pre_a) = json_req(&app, "GET", "/api/search?q=capybara", Some(BOOTSTRAP), "").await;
@@ -891,15 +885,21 @@ async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
         "他人记忆照旧命中"
     );
 
-    // T2 移交：匿名化后 feedback summary 计数不变（memory 幸存共享 scope、
-    // payload.memory_id 保留——聚合按 memory_id 回查计数，actor 改写无感）
-    let (_, summary_after) =
-        json_req(&app, "GET", "/api/feedback/summary", Some(BOOTSTRAP), "").await;
-    assert_eq!(
-        summary_after["total"], 1,
-        "匿名化不破坏 M52 计数：{summary_after}"
+    // T2 移交：匿名化只改写 feedback 事件 actor、payload.memory_id 保留
+    //（事件幸存在共享记忆上——回读底账断言，聚合面已随反馈线退役）
+    let fb_after = lt
+        .store
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_FEEDBACK, 10)
+        .await
+        .unwrap();
+    assert_eq!(fb_after.len(), 1, "feedback 事件幸存：{fb_after:?}");
+    assert!(
+        fb_after[0].actor.starts_with("human:purged:"),
+        "actor 应被匿名化改写：{}",
+        fb_after[0].actor
     );
-    assert_eq!(summary_after["memories"][0]["memory_id"], team_id);
+    assert_eq!(fb_after[0].payload["memory_id"], team_id);
+    assert_eq!(fb_after[0].payload["signal"], "adopted");
 
     // 幂等重跑：200 全 0 + 索引一致性复验（T3 移交选定形态——重复 delete
     // 同空 id 集 no-op 由幂等重跑覆盖）

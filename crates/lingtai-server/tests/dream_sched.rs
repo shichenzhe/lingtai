@@ -29,7 +29,6 @@ fn test_state_with_dims(dir: &std::path::Path, dims: usize) -> AppState {
         system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -66,11 +65,10 @@ async fn upsert_transcript(lt: &Lingtai) -> String {
 
 #[test]
 fn dream_config_defaults_and_parse() {
-    // 无 [dream] 段 → 默认 3600 / "default" / 20 / 2000 / 1000
+    // 无 [dream] 段 → 默认 3600 / "default" / 2000 / 1000
     let cfg: ServeConfig = toml::from_str("").unwrap();
     assert_eq!(cfg.dream.schedule_secs, 3600);
     assert_eq!(cfg.dream.default_user, "default");
-    assert_eq!(cfg.dream.audit_sample, 20);
     assert_eq!(cfg.dream.upgrade_scan, 2000);
     assert_eq!(cfg.dream.merge_scan, 1000);
     assert!(cfg.dream.profile, "画像级缺省开（M12）");
@@ -81,7 +79,6 @@ fn dream_config_defaults_and_parse() {
         toml::from_str("[dream]\nschedule_secs = 5\ndefault_user = \"hjx\"\n").unwrap();
     assert_eq!(cfg.dream.schedule_secs, 5);
     assert_eq!(cfg.dream.default_user, "hjx");
-    assert_eq!(cfg.dream.audit_sample, 20);
     assert_eq!(cfg.dream.upgrade_scan, 2000);
     assert_eq!(cfg.dream.merge_scan, 1000);
     assert!(cfg.dream.profile);
@@ -94,22 +91,9 @@ fn dream_config_defaults_and_parse() {
     let cfg: ServeConfig = toml::from_str("[dream]\nmerge_scan = 7\n").unwrap();
     assert_eq!(cfg.dream.merge_scan, 7);
 
-    // 画像级开关（M12-TB）：profile = false 关第六级
+    // 画像级开关（M12-TB）：profile = false 关画像级
     let cfg: ServeConfig = toml::from_str("[dream]\nprofile = false\n").unwrap();
     assert!(!cfg.dream.profile);
-
-    // 链接级参数（M21，第七位）：整段缺省 = 照跑缺省参数 8/0.35；
-    // [dream.link] 两键可独立覆盖
-    let cfg: ServeConfig = toml::from_str("[dream]\nprofile = false\n").unwrap();
-    assert_eq!((cfg.dream.link.top_n, cfg.dream.link.sim_floor), (8, 0.35));
-    let cfg: ServeConfig = toml::from_str("[dream.link]\ntop_n = 5\nsim_floor = 0.6\n").unwrap();
-    assert_eq!((cfg.dream.link.top_n, cfg.dream.link.sim_floor), (5, 0.6));
-    let cfg: ServeConfig = toml::from_str("[dream.link]\ntop_n = 0\n").unwrap();
-    assert_eq!(
-        cfg.dream.link.top_n, 0,
-        "0 = 关闭链接级（缺省 sim_floor 不变）"
-    );
-    assert_eq!(cfg.dream.link.sim_floor, 0.35);
 
     // M35 终审 F-1：schedule_secs = 0 = 关闭调度——配置层原样解析
     //（不在此钳制，由调度器识别）
@@ -195,7 +179,7 @@ async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
     let _ = upsert_transcript(&state.lt).await; // 有待编码内容，但无 chat → 必须安静跳过
 
     let mut cfg = ServeConfig::default();
-    cfg.dream.schedule_secs = 1; // 无 chat：LLM 五级静默跳过，循环存活（规则级照常、不刷屏）
+    cfg.dream.schedule_secs = 1; // 无 chat：LLM 四级静默跳过，循环存活（entity / promote 在 pass 内自跳过、不刷屏）
     let task = spawn_dream_scheduler(state.clone(), &cfg);
 
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -212,48 +196,38 @@ async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
     task.abort();
 }
 
+/// 调度器同轮：encode 每条候选记忆入库前过写入时校验——判别模型判
+/// 相反而给不出更正的记忆留 pending（不自动批准），并落 memories.added
+/// （actor=dream，等人审信号）。
 #[tokio::test]
-async fn dream_scheduler_runs_audit_after_encode_same_tick() {
+async fn dream_scheduler_checks_memory_before_write_same_tick() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
-    let t_id = upsert_transcript(&state.lt).await; // 编码级有活干（LLM 回 verdict JSON → parse_fail，不产新记忆）
+    let _ = upsert_transcript(&state.lt).await;
 
-    // 一条 active episodic，sources 指向该 transcript → 纠错级样本
-    let m = state
-        .lt
-        .add(lingtai_types::model::NewMemory {
-            type_: lingtai_types::model::MemoryType::Episodic,
-            scope: "personal:default".into(),
-            title: Some("选型".into()),
-            body: "统一用 pnpm 管理依赖。".into(),
-            confidence: 0.8,
-            status: lingtai_types::model::MemoryStatus::Active,
-            tags: vec![],
-            sources: vec![format!("lt:t:mac-1:2026-11-15:{t_id}")],
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-            occurred_at: None,
-        })
-        .await
-        .unwrap();
-
-    // 同一 mock 服务：encode 收到 verdict JSON → parse_fail（水位照推）；
-    // audit 收到 contradictory（无 correction）→ M30 三分支仲裁（spec §B2）
-    // 分支②作废旧条（证明 encode 后同轮跑了 audit）——不产新条
+    // 同一 mock 服务按序应答：encode 收到一条记忆；写入时校验收到
+    // 相反（无更正）→ 该条留 pending
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "choices": [{"message": {"role": "assistant",
-                "content": "{\"verdict\":\"contradictory\",\"reason\":\"流水显示用 npm\"}"}}]
+                "content": "[{\"title\":\"选型 pnpm\",\"body\":\"统一用 pnpm 管理依赖。\",\"type\":\"episodic\"}]"}}]
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant",
+                "content": "{\"verdict\":\"contradictory\",\"reason\":\"流水相反，给不出更正\"}"}}]
         })))
         .mount(&server)
         .await;
 
     let mut cfg = ServeConfig::default();
     cfg.dream.schedule_secs = 1;
-    cfg.dream.audit_sample = 5;
     cfg.llm.chat = Some(ChatCfg {
         base_url: server.uri(),
         model: "test-chat-model".into(),
@@ -263,64 +237,104 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = state
+    let held = 'wait: loop {
+        let pending = state
             .lt
             .store
-            .get_memory(&m.id)
+            .list_memories(
+                None,
+                Some(&lingtai_types::model::MemoryStatus::Pending),
+                None,
+                None,
+                None,
+                10,
+                0,
+            )
             .await
-            .unwrap()
-            .unwrap()
-            .status;
-        if status == lingtai_types::model::MemoryStatus::Archived {
-            break;
+            .unwrap();
+        if let Some(m) = pending.first() {
+            break 'wait m.id.clone();
         }
         assert!(
             Instant::now() < deadline,
-            "10s 内纠错级应作废矛盾记忆（M30 分支② archived，encode 后同轮执行 audit）"
+            "10s 内判相反而无更正的记忆应留 pending"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    // M30 分支②：无 correction 不产新条——全库仍只此一条
+    };
+    // 库里只此一条、状态 pending；没有自动批准事件
     let all = state
         .lt
         .store
         .list_memories(None, None, None, None, None, 10, 0)
         .await
         .unwrap();
-    assert_eq!(all.len(), 1, "无 correction 的仲裁不产新条");
-    // dream.audit 事件随轮落库（状态翻转与事件落库之间有毫秒级间隙：轮询等待）
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, lingtai_types::model::MemoryStatus::Pending);
+    assert!(
+        state
+            .lt
+            .store
+            .list_events_by_kind(lingtai_memory::events::EVENT_MEMORIES_APPROVED, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "pending 不自动批准"
+    );
+    // memories.added 随轮落库（入库与事件落库之间有毫秒级间隙：轮询等待）
     let ev_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let landed = state
             .lt
             .store
-            .list_recent_events(10)
+            .list_events_by_kind(lingtai_memory::events::EVENT_MEMORIES_ADDED, 10)
             .await
             .unwrap()
             .iter()
-            .any(|(_, kind, actor, _)| {
-                kind == lingtai_dream::EVENT_DREAM_AUDIT && actor == "dream"
-            });
+            .any(|ev| ev.actor == "dream" && ev.payload["memory_id"] == json!(held));
         if landed {
             break;
         }
         assert!(
             Instant::now() < ev_deadline,
-            "10s 内调度轮应落 dream.audit 事件"
+            "10s 内调度轮应落 memories.added 事件"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // 轮报告随轮落库：pending 记在 check_pending 上（是写入时校验留的）
+    let report_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reports = state
+            .lt
+            .store
+            .list_events_by_kind(lingtai_dream::EVENT_DREAM_ENCODE, 10)
+            .await
+            .unwrap();
+        if reports
+            .iter()
+            .any(|ev| ev.payload["check_pending"] == json!(1))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < report_deadline,
+            "10s 内轮报告应记 check_pending = 1，实得 {:?}",
+            reports
+                .iter()
+                .map(|ev| ev.payload.clone())
+                .collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     task.abort();
 }
 
-/// M5-T2（M30 修订）：调度器同轮跑升级级——audit 后 upgrade_scan 窗口
+/// M5-T2（M30 修订）：调度器同轮跑升级级——编码后 upgrade_scan 窗口
 /// 聚类（2 维向量余弦路径），跨 session 相似簇 → LLM upgrade=true →
 /// M30: 政策——upgrade 自动生效（spec §B1，推翻 M5「升级永不自动生效」）：
 /// semantic 提议直接 active + 同轮对账归档簇原件，dream.upgrade 事件
 /// 随轮落。
 #[tokio::test]
-async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
+async fn dream_scheduler_runs_upgrade_and_reconciles_after_encode() {
     use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 
     let dir = tempfile::tempdir().unwrap();
@@ -404,7 +418,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
         .unwrap();
 
     // 假 chat：encode 消费 transcripts 会先撞上非数组回执（parse_fail、
-    // 水位照推，无新记忆）；audit 关闭（sample=0）；upgrade 收到
+    // 水位照推，无新记忆）；upgrade 收到
     // upgrade=true → M30 自动批准提议（active）
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -418,7 +432,6 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
 
     let mut cfg = ServeConfig::default();
     cfg.dream.schedule_secs = 1;
-    cfg.dream.audit_sample = 0;
     cfg.llm.chat = Some(ChatCfg {
         base_url: server.uri(),
         model: "test-chat-model".into(),
@@ -558,8 +571,8 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
         mems.push(m);
     }
 
-    // 假 chat：无 transcripts（encode 空转）、audit 关闭（sample=0）、
-    // upgrade 窗口内成员无 lt:t: 指针（不触 LLM）；merge 收到
+    // 假 chat：无 transcripts（encode 空转）、upgrade 窗口内成员无
+    // lt:t: 指针（不触 LLM）；merge 收到
     // equivalent=true → M30: 政策——merge 等价即并（spec §B1），早入者
     // 自动归档
     let server = MockServer::start().await;
@@ -574,7 +587,6 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
 
     let mut cfg = ServeConfig::default();
     cfg.dream.schedule_secs = 1;
-    cfg.dream.audit_sample = 0;
     cfg.llm.chat = Some(ChatCfg {
         base_url: server.uri(),
         model: "test-chat-model".into(),
@@ -635,11 +647,11 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
     task.abort();
 }
 
-/// M12-TB：调度器同轮跑画像级（第六级，merge 后）——聚合 personal:default
+/// M12-TB：调度器同轮跑画像级（merge 后）——聚合 personal:default
 /// 的 user/feedback active 记忆 → LLM 归纳 → active user 型画像
 /// （M30 自动批准；source=lt:profile:default）落库，dream.profile 事件
 /// 随轮落。造数只有 user/feedback 各一条（不同 type 不同组）：encode 无
-/// transcripts、audit 无 episodic 样本、upgrade 窗口无 episodic、merge
+/// transcripts、upgrade 窗口无 episodic、merge
 /// 组内单成员——唯一触 LLM 的就是画像级。
 #[tokio::test]
 async fn dream_scheduler_runs_profile_after_merge() {
@@ -942,9 +954,8 @@ async fn dream_scheduler_encode_log_carries_parse_retried() {
 
     let mut cfg = ServeConfig::default();
     cfg.dream.schedule_secs = 1;
-    // 只开编码级（audit/upgrade/merge/profile 全关——本测只锁
-    // encode 日志行，其余级每 tick 的空扫描只添并行负载）
-    cfg.dream.audit_sample = 0;
+    // 只开编码级（upgrade/merge/profile 全关——本测只锁 encode 日志行，
+    // 其余级每 tick 的空扫描只添并行负载）
     cfg.dream.upgrade_scan = 0;
     cfg.dream.merge_scan = 0;
     cfg.dream.profile = false;

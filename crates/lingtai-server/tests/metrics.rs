@@ -27,7 +27,6 @@ fn state(lt: Arc<Lingtai>, metrics: bool) -> AppState {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:m98".into(),

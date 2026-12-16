@@ -1,5 +1,5 @@
-//! M76 Task 3 集成测试：serve 直连 `/mcp` 的身份贯穿钳制矩阵（R-M76-4
-//! e2e 面——T1/T2 的工具层钳制在此经真实 HTTP 塔层验证：auth_mw 双插
+//! serve 直连 `/mcp` 的身份贯穿与按角色访问集成测试（工具层授权判定
+//! 在此经真实 HTTP 塔层验证：auth_mw 双插
 //! `MemIdentity` 进 request extensions → rmcp StreamableHttpService 会话
 //! → `IdentityPart` 提取器读得 Some）。oneshot 驱动真实 router；sqlite
 //! 临时库；身份形态 = bootstrap 超管 + users 表 DB 源 + MCP OAuth（JWT
@@ -7,14 +7,14 @@
 //! 惯例，不 import 其它测试文件）。
 //!
 //! 七臂矩阵：
-//! 1. 普通用户 JWT → memory_search 缺省钳制本人库（身份贯穿主证据——
-//!    无身份则自由全量，双命中对照见臂内断言）；
-//! 2. 旧通道非超管静态 token → 同钳制（M9-T4 门退役后的新行为——
-//!    从 403 变可用被钳制）；
+//! 1. 普通用户 JWT → memory_search 缺省 = 本人可见行（行级可见性——bob
+//!    没有团队授权，恰是本人库；无身份则自由全量，双命中对照见臂内断言）；
+//! 2. 旧通道非超管静态 token → 同口径（「非超管一律 403」的旧门已退役
+//!    ——从 403 变可用、按角色访问）；
 //! 3. 超管 token → 跨 scope 搜索自由（现状对照）；
 //! 4. 无鉴权 router → 全工具自由（零漂移锚）；
-//! 5. 普通用户 session_capture → transcripts owner 强制会话 sub（配置
-//!    owner 被覆盖；超管对照臂走配置 owner）；
+//! 5. 无身份 /mcp 会话的写面属主回落配置 owner（`[dream] default_user`
+//!    装配的 `DirectBackend.owner`——memory_edit 配置域内放行、域外拒）；
 //! 6. （M78）普通用户 memory_edit 本人库目标行提案成功——M51 配置 owner
 //!    自查门身份感知（F-1 缺口闭合：default_user 未对齐不再阻断）；
 //! 7. 交接单三件 wire 级身份贯穿（静态 token 经塔层取身份：无关人不可
@@ -23,9 +23,8 @@
 
 mod common;
 
-use common::{DataDir, create_user};
+use common::{DataDir, create_user, rpc_message_body, text_body, tool_payload};
 
-use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -37,7 +36,7 @@ use lingtai_server::auth::AuthIdentities;
 use lingtai_server::ldap::MockVerifier;
 use lingtai_server::oauth::{OAuthCfg, OAuthState};
 use lingtai_server::{AppState, LdapCfg, build_router, build_router_with_identities};
-use lingtai_types::model::NewHandoff;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewHandoff, NewMemory};
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（cookie/bearer 呈递即超管 "default"）。
@@ -50,7 +49,7 @@ const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 /// 注册用回调（MCP 本地回环形态：http + 127.0.0.1 + 任意端口）。
 const REDIRECT_URI: &str = "http://127.0.0.1:8931/callback";
-/// 播种检索共用关键字（两库正文同含——查询双命中，钳制臂只回本人；
+/// 播种检索共用关键字（两库正文同含——查询双命中，授权臂只回本人可见行；
 /// ASCII 词嵌中文正文，jieba 分词与 oauth_flow 的 m76clamp 同形态）。
 const SEED_KW: &str = "m76idnt";
 
@@ -62,8 +61,8 @@ struct Fixture {
 
 /// 装配（生产形态 AppState + db_backed 身份表开 ldap login 放行位 +
 /// Mock 验证器——复制 tests/oauth_flow.rs 的 build_app，差异两处：
-/// `backend_owner` 参数化 DirectBackend 配置 owner（臂 5 钳制覆盖的
-/// 对照面）；`authed = false` 走无鉴权 router（臂 4 零漂移锚）。
+/// `backend_owner` 参数化 DirectBackend 配置 owner（臂 5 属主回落的
+/// 观察面）；`authed = false` 走无鉴权 router（臂 4 零漂移锚）。
 fn build_app(
     lt: &Arc<Lingtai>,
     backend_owner: &str,
@@ -90,7 +89,6 @@ fn build_app(
         system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -157,14 +155,6 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
-}
-
-/// 响应体文本（SSE 面断言用）。
-async fn text_body(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
 }
 
 /// 完整授权链拿普通用户 JWT（register → approve〔cookie = 用户静态
@@ -336,32 +326,6 @@ async fn mcp_tools_call(
     last
 }
 
-/// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
-/// `result` 或 `error` 键的首个；工具层 `Err(ErrorData)` 在 rmcp 分发层
-/// 折 JSON-RPC error 对象，两形态都收）。
-fn sse_rpc_json(body: &str) -> serde_json::Value {
-    body.lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
-        .find(|v| v.get("result").is_some() || v.get("error").is_some())
-        .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
-}
-
-/// tools/call 成功结果 → 工具产物 JSON（`structuredContent` 在场取之，
-/// 否则 `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
-fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
-    let result = msg
-        .get("result")
-        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
-    if let Some(sc) = result.get("structuredContent") {
-        return sc.clone();
-    }
-    let text = result["content"][0]["text"]
-        .as_str()
-        .expect("应有 text content");
-    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
-}
-
 /// 超管经 MCP memory_add 播种一行（scope 显式——自由臂放行原值）。
 async fn seed_via_mcp(app: &axum::Router, scope: &str) {
     let body = mcp_tools_call(
@@ -374,12 +338,12 @@ async fn seed_via_mcp(app: &axum::Router, scope: &str) {
         }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
     let scope_got = tool_payload(&msg)["scope"].clone();
     assert_eq!(scope_got, serde_json::json!(scope), "播种落点如实");
     // R-B15-1：memory_add 恒 pending 默认不可检索——种子批转 active
-    // （经 REST status 面，超管 token；用例断言身份钳制非可见性）
+    // （经 REST status 面，超管 token；用例断言的是授权门，不是 pending 可见性）
     let mid = tool_payload(&msg)["id"]
         .as_str()
         .expect("播种响应含 id")
@@ -413,37 +377,19 @@ async fn search_hits(
         args["scope"] = serde_json::json!(s);
     }
     let body = mcp_tools_call(app, auth, "memory_search", args).await;
-    tool_payload(&sse_rpc_json(&body))["hits"]
+    tool_payload(&rpc_message_body(&body))["hits"]
         .as_array()
         .cloned()
         .expect("memory_search 应有 hits")
 }
 
-/// 只读直查 transcripts 行的 owner 位（machine+session 定位；缺行 →
-/// None）——形态复制 tests/serve.rs 的 transcript_owner。
-fn transcript_owner(data_dir: &Path, machine: &str, session_id: &str) -> Option<String> {
-    let conn = rusqlite::Connection::open_with_flags(
-        data_dir.join("lingtai.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    match conn.query_row(
-        "SELECT owner FROM transcripts WHERE machine = ?1 AND session_id = ?2",
-        [machine, session_id],
-        |r| r.get(0),
-    ) {
-        Ok(o) => Some(o),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => panic!("transcripts owner 查询失败：{e}"),
-    }
-}
-
 // ---- 1. 普通用户 JWT：身份贯穿主证据 ----
 
-/// 普通用户 JWT 直连 /mcp：initialize 200（M9-T4 门退役）+ memory_search
-/// scope 缺省 → 恒命中 personal:bob 库（双用户播种对照——本人+他人各
-/// 一行同命中查询，钳制只回本人）。本测即 T1/T2 递延的「在场臂真
-/// 分发」验证：身份若未贯穿（MemIdentity 缺席=自由），同查询会双命中
+/// 普通用户 JWT 直连 /mcp：initialize 200（「非超管一律 403」的旧门已退役）
+/// + memory_search
+/// scope 缺省 → 只命中 personal:bob 库（双用户播种对照——本人+他人各
+/// 一行同命中查询，行级可见性只留本人可见行）。本测即「在场臂真分发」
+/// 的验证：身份若未贯穿（MemIdentity 缺席=自由），同查询会双命中
 /// ——单命中且 scope=personal:bob 是 auth_mw → 塔层 → IdentityPart 全链
 /// 读得 Some 的行为级证据。
 #[tokio::test]
@@ -454,23 +400,23 @@ async fn normal_jwt_identity_flows_to_tools() {
     seed_via_mcp(&fxt.app, "personal:bob").await;
     seed_via_mcp(&fxt.app, "personal:carol").await;
 
-    // 门退役 + 身份贯穿：缺省查询只回本人库一行
+    // 门退役 + 身份贯穿：缺省查询只回本人可见行
     let hits = search_hits(&fxt.app, Some(&format!("Bearer {jwt}")), None).await;
     assert_eq!(
         hits.len(),
         1,
-        "缺省 scope 钳制 personal:bob——他人库不得命中"
+        "缺省 scope = 本人可见行（bob 没有团队授权，恰是本人库）——他人库不得命中"
     );
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:bob"));
 }
 
-// ---- 2. 旧通道非超管静态 token：同钳制（新行为）----
+// ---- 2. 旧通道非超管静态 token：同口径（新行为）----
 
-/// 旧通道（Bearer 静态 token）非超管直连 /mcp：M9-T4 门退役后从 403
-/// 变可用被钳制——memory_search 缺省只回本人库；scope=team:x → JSON-RPC
-/// error invalid_params 文案含「身份钳制」。
+/// 旧通道（Bearer 静态 token）非超管直连 /mcp：「非超管一律 403」的旧门
+/// 已退役——从 403 变可用、按角色访问——memory_search 缺省只回本人可见行；scope 指向
+/// 没有读权的他人库 → JSON-RPC error invalid_params 文案含「身份无权」。
 #[tokio::test]
-async fn old_channel_normal_token_clamped() {
+async fn old_channel_normal_token_gated_by_role() {
     let fxt = authed_fixture("default");
     let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
     seed_via_mcp(&fxt.app, "personal:bob").await;
@@ -478,28 +424,28 @@ async fn old_channel_normal_token_clamped() {
     let auth = format!("Bearer {bob_token}");
 
     let hits = search_hits(&fxt.app, Some(&auth), None).await;
-    assert_eq!(hits.len(), 1, "旧通道缺省 scope 同钳制 personal:bob");
+    assert_eq!(hits.len(), 1, "旧通道缺省 scope 同口径：本人可见行");
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:bob"));
 
     let body = mcp_tools_call(
         &fxt.app,
         Some(&auth),
         "memory_search",
-        serde_json::json!({ "query": SEED_KW, "scope": "team:x" }),
+        serde_json::json!({ "query": SEED_KW, "scope": "personal:carol" }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert_eq!(
         msg["error"]["code"],
         serde_json::json!(-32602),
-        "越界 scope 须 invalid_params：{msg}"
+        "无读权的 scope 须 invalid_params：{msg}"
     );
     assert!(
         msg["error"]["message"]
             .as_str()
             .expect("error 应有 message")
-            .contains("身份钳制"),
-        "钳制文案锚：{msg}"
+            .contains("身份无权"),
+        "拒绝文案锚：{msg}"
     );
 }
 
@@ -520,7 +466,7 @@ async fn super_token_free() {
     assert_eq!(hits.len(), 1, "超管跨 scope 搜索自由");
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:carol"));
 
-    // 缺省透传 None → 无过滤：双库全量（与钳制臂的 1 命中成对照）
+    // 缺省透传 None → 无过滤：双库全量（与授权臂的 1 命中成对照）
     let hits = search_hits(&fxt.app, Some(&auth), None).await;
     assert_eq!(hits.len(), 2, "超管缺省无过滤全量（现状）");
 }
@@ -529,8 +475,7 @@ async fn super_token_free() {
 
 /// 无鉴权 router：extensions 恒无身份 → 工具层缺席=自由（R-M76-2 的
 /// None 臂）——memory_add 跨 scope 直落（无身份门）；memory_search 缺省无
-/// 过滤全量；session_capture transcript owner = 配置 owner（"default"——
-/// 现状零漂移）。
+/// 过滤全量。
 #[tokio::test]
 async fn no_auth_router_free() {
     let fxt = plain_fixture();
@@ -546,7 +491,7 @@ async fn no_auth_router_free() {
         }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(
         msg.get("error").is_none(),
         "无鉴权 memory_add 应自由：{msg}"
@@ -579,97 +524,83 @@ async fn no_auth_router_free() {
     // memory_search 缺省 → 无过滤全量
     let hits = search_hits(&fxt.app, None, None).await;
     assert_eq!(hits.len(), 2, "无鉴权缺省无过滤全量（零漂移锚）");
-
-    // session_capture → owner = 配置 owner（default）——身份缺席不强制
-    let body = mcp_tools_call(
-        &fxt.app,
-        None,
-        "session_capture",
-        serde_json::json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": "m76-noauth", "project": "lingtai",
-                "session_id": "s-noauth", "agent": "claude-code",
-                "content": "无鉴权臂 capture 样本"
-            }
-        }),
-    )
-    .await;
-    let msg = sse_rpc_json(&body);
-    assert!(
-        msg.get("error").is_none(),
-        "无鉴权 session_capture 应自由：{msg}"
-    );
-    assert_eq!(
-        transcript_owner(fxt._dir.path(), "m76-noauth", "s-noauth").as_deref(),
-        Some("default"),
-        "无身份 → owner = 配置 default（现状零漂移）"
-    );
 }
 
-// ---- 5. session_capture owner 强制（D 分面 e2e）----
+// ---- 5. 无身份写面属主回落配置 owner（DirectBackend.owner 装配）----
 
-/// 普通用户 session_capture（payload 夹带外来 owner 字段——客户端不可声明
-/// 租户，M18 铁则）→ transcripts owner 强制会话 sub（bob），配置 owner
-/// （alice——部署声明的 trusted-operator）被覆盖；超管对照臂 → 配置
-/// owner 原样（R-M76-5 现状零漂移）。
+/// 底账直造 active episodic 目标行（种子不经被测工具面）。
+async fn seed_active_row(lt: &Lingtai, scope: &str) -> lingtai_types::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: scope.to_string(),
+        title: None,
+        body: format!("{SEED_KW} {scope} owner 回落目标行"),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+    })
+    .await
+    .unwrap()
+}
+
+/// 同形复刻例（真起服接线锚在 tests/serve.rs 的 run_wiring 组）：配置
+/// owner=alice 的 `DirectBackend` 装配 + 无身份 `/mcp` 会话调 `memory_edit`
+/// ——`personal:alice` 放行、`personal:bob` 拒（身份门回落语义本身）。
 #[tokio::test]
-async fn capture_owner_forced_e2e() {
-    let fxt = authed_fixture("alice");
-    let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
+async fn no_identity_memory_edit_falls_back_to_configured_owner() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, "alice", false, false);
 
-    // bob（非超管）：owner 强制 bob（配置 alice + payload 外来 owner 双双
-    // 被覆盖/忽略）
+    let alice_row = seed_active_row(&lt, "personal:alice").await;
+    let bob_row = seed_active_row(&lt, "personal:bob").await;
+
+    // 配置域内（personal:alice）：无身份提案放行（pending + lt:edit: 指针）
     let body = mcp_tools_call(
-        &fxt.app,
-        Some(&format!("Bearer {bob_token}")),
-        "session_capture",
-        serde_json::json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": "m76-capture", "project": "lingtai",
-                "session_id": "s-bob", "agent": "claude-code",
-                "content": "bob 会话流水样本",
-                "owner": "alice"
-            }
-        }),
+        &app,
+        None,
+        "memory_edit",
+        serde_json::json!({ "id": alice_row.id, "body": "配置域内修正正文。" }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(
         msg.get("error").is_none(),
-        "非超管 session_capture 应可用：{msg}"
+        "配置域内目标行应放行（属主回落配置 owner=alice）：{msg}"
     );
+    let prop = tool_payload(&msg);
+    assert_eq!(prop["status"], serde_json::json!("pending"));
     assert_eq!(
-        transcript_owner(fxt._dir.path(), "m76-capture", "s-bob").as_deref(),
-        Some("bob"),
-        "非超管 capture owner 强制会话 sub（配置 alice 被覆盖）"
+        prop["sources"],
+        serde_json::json!([format!("lt:edit:{}", alice_row.id)]),
+        "提案经 lt:edit: 指针锚定目标行"
     );
 
-    // 超管对照：owner = 配置 alice 原样（不强制）
+    // 配置域外（personal:bob）：无身份提案拒 "outside operator scope"
     let body = mcp_tools_call(
-        &fxt.app,
-        Some(&format!("Bearer {ADMIN_TOKEN}")),
-        "session_capture",
-        serde_json::json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": "m76-capture", "project": "lingtai",
-                "session_id": "s-super", "agent": "claude-code",
-                "content": "超管会话流水样本"
-            }
-        }),
+        &app,
+        None,
+        "memory_edit",
+        serde_json::json!({ "id": bob_row.id, "body": "配置域外修正正文。" }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
-    assert!(
-        msg.get("error").is_none(),
-        "超管 session_capture 应自由：{msg}"
-    );
+    let msg = rpc_message_body(&body);
     assert_eq!(
-        transcript_owner(fxt._dir.path(), "m76-capture", "s-super").as_deref(),
-        Some("alice"),
-        "超管 capture owner = 配置 alice（现状零漂移）"
+        msg["error"]["code"],
+        serde_json::json!(-32602),
+        "配置域外目标行须 invalid_params：{msg}"
+    );
+    assert!(
+        msg["error"]["message"]
+            .as_str()
+            .expect("error 应有 message")
+            .contains("outside operator scope"),
+        "配置 owner 门文案锚：{msg}"
     );
 }
 
@@ -698,7 +629,7 @@ async fn normal_user_memory_edit_own_row_proposes() {
         }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
     let target_id = tool_payload(&msg)["id"]
         .as_str()
@@ -733,7 +664,7 @@ async fn normal_user_memory_edit_own_row_proposes() {
         serde_json::json!({ "id": target_id, "body": "M78 身份感知提案正文。" }),
     )
     .await;
-    let msg = sse_rpc_json(&body);
+    let msg = rpc_message_body(&body);
     assert!(
         msg.get("error").is_none(),
         "非超管本人库 memory_edit 应可用：{msg}"
@@ -761,7 +692,7 @@ async fn handoff_tools_wire_identity_and_trust_mode_me() {
         name: &str,
         arguments: serde_json::Value,
     ) -> serde_json::Value {
-        sse_rpc_json(&mcp_tools_call(app, auth, name, arguments).await)
+        rpc_message_body(&mcp_tools_call(app, auth, name, arguments).await)
     }
 
     fn error_message(msg: &serde_json::Value) -> &str {

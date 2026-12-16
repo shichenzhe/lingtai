@@ -79,7 +79,7 @@ fn extract_user_prompt(body: &str) -> String {
 /// 解析 LLM 输出 → 产物数组（纯函数便于测试；[`AddExtractor::extract`]
 /// 容错矩阵的落点）。
 fn parse_facts(raw: &str, max_items: usize) -> anyhow::Result<Vec<ExtractedFact>> {
-    // LLM 可能裹 ```json 围栏——剥围栏后解析（audit verdict 同款宽容）
+    // LLM 可能裹 ```json 围栏——剥围栏后解析（判决输出同款宽容）
     let trimmed = raw.trim();
     let unfenced = strip_code_fence(trimmed);
     let arr: Value = serde_json::from_str(unfenced)

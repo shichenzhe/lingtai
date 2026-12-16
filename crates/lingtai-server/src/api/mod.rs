@@ -7,7 +7,8 @@
 //! 失败仅 warn 不阻断）；
 //! capture 的 kind="transcript" 分流按 (owner, machine, session_id) upsert
 //! （upsert 键含 owner——owner = 呈递 token 解析出的用户名，未鉴权/
-//! 单 token 恒 "default"，请求体 owner 字段忽略）——同 owner 同
+//! 单 token 恒 "default"；请求体 owner 字段只在特权请求显式声明时
+//! 采信，其余忽略）——同 owner 同
 //! 会话重传全量只留最新一行（服务端去重），其余 kind 落 events 不变
 //! （actor 参数化：有身份记 `human:<user>`，无鉴权沿用 "agent"）；
 //! search 走 `Lingtai::hybrid_search`（向量召回 + RRF + 条件 rerank；
@@ -30,9 +31,6 @@
 //! capture/embed-backfill（无 scope 的系统级写）= 本人 `personal:<user>`
 //! 的 writer。actor 审计：有身份模式 versions/events 记
 //! `human:<user>`，`x-lingtai-actor` 头仅在无鉴权模式生效。
-//! `GET /api/l0`（会话摘要，[`crate::session_summary`]）——已认证全局门
-//! （stats 同款 reader+）；数据面按请求者身份（owner）过滤
-//! ——本人的最近会话窗口，见 [`crate::session_summary`] 模块注释。
 //! （spec §A4-1）`GET /api/transcripts/{id}` T0 回溯读端点——
 //! `:id` 双语义（ULID 行 id 直读 / URL 编码 `lt:t:` 指针串经
 //! [`resolve_pointer`] 展示语义解析），owner 门沿身份链口径（他人行
@@ -73,7 +71,6 @@ mod team_project;
 mod transcripts;
 mod users;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Extension;
@@ -83,10 +80,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use lingtai_graph::SubGraph;
 use lingtai_mcp::MemoryDto;
 use lingtai_memory::Lingtai;
-use lingtai_store::backend::{Role, ScopeView};
+use lingtai_store::backend::Role;
 use lingtai_types::model::{CoreError, Memory};
 
 use crate::AppState;
@@ -103,7 +99,7 @@ use dream::{dream_run_detail, dream_runs_list, stats};
 use entities::{entity_alias_add, entity_alias_delete, entity_detail, entity_list};
 use events::events_list;
 use export::export_download;
-use graph::{entity_graph_view, graph_view};
+use graph::entity_graph_view;
 use handoffs::{
     handoff_accept, handoff_cancel, handoff_create, handoff_decline, handoff_detail, handoff_done,
     handoff_list, handoff_redirect,
@@ -170,9 +166,6 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // 无 scope 行级视图），渲染在 mcp render_due_catalog 客户端单源。
         .route("/api/due", get(due_list))
         .route("/api/admin/embed-backfill", post(embed_backfill))
-        // （spec §12.19）图谱邻域查询面（additive——既有路由
-        // 与 MCP wire 零触碰；消费方 /app/graph 静态页）
-        .route("/api/graph", get(graph_view))
         // 实体图谱邻域查询面（REST-only——MCP wire 冻结不变；
         // seed=实体名 + degree 装配，spec 2026-11-28-lingtai-m89-entity-graph）
         .route("/api/graph/entities", get(entity_graph_view))
@@ -194,9 +187,6 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // 统一早退，不做逐 scope 判定）。
         .route("/api/events", get(events_list))
         .route("/api/events/kinds", get(audit::event_kinds_list))
-        // 会话摘要端点（已认证全局门——stats
-        // 同款 reader+；`[gen] l0 = false` 时处理器内出 404）
-        .route("/api/l0", get(crate::session_summary::view))
         // （spec §A4-1）T0 回溯读端点——`:id` 双语义（ULID 行 id 直读
         // / URL 编码 `lt:t:` 指针串，owner 门身份链口径）；与
         // 列表端点 `/api/transcripts`（摘要 + 过滤栈）共存（静态段与参数
@@ -331,9 +321,6 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
             crate::auth::public_path("/api/auth/login"),
             post(crate::login::login_rest),
         )
-        // （spec §2）反馈面子路由（/api/feedback + summary）——进 api
-        // 子路由树，storage 头中间件与既有 /api/* 同覆盖
-        .merge(crate::feedback::routes())
         // （spec §3）webhook 订阅管理面四路由（users 族管理门）——
         // 同覆盖 storage 头；第五路由 replay（游标回拨补历史）
         .merge(crate::webhooks::routes())
@@ -418,7 +405,7 @@ fn rusqlite_conv_core_error(e: &anyhow::Error) -> Option<&CoreError> {
 }
 
 /// 构造请求授权门：无鉴权态信任放行；有身份取一次 ACL 快照
-/// （快照读失败按既有 500 面出）。feedback.rs 同消费（pub(crate)）。
+/// （快照读失败按既有 500 面出）。
 pub(crate) async fn guard_of(
     st: &Arc<AppState>,
     auth: Option<Extension<AuthContext>>,
@@ -463,7 +450,6 @@ fn system_write_denied(guard: &ScopeGuard) -> Option<crate::auth::Denial> {
 /// `x-lingtai-actor` 头 → actor；缺省 "human:anonymous"。仅
 /// **无鉴权模式**消费本函数（显示名）；有身份模式 actor 以 token 解析
 /// 为准（[`ScopeGuard::actor`] → `human:<user>`），头被忽略——防伪造。
-/// feedback.rs 同消费（pub(crate)）。
 pub(crate) fn actor_of(headers: &HeaderMap) -> String {
     headers
         .get("x-lingtai-actor")
@@ -472,28 +458,15 @@ pub(crate) fn actor_of(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "human:anonymous".into())
 }
 
-/// /api/graph 与 /graph 共用的 hops 参数解析：缺省 1；`0`/越界（>2）
-/// → `Err(文案)`（调用方出 400——与 core `ensure_graph_hops` 同域的
-/// handler 侧预检，报错文案走各自面的错误形态）。
+/// 实体图谱邻域查询的 hops 参数解析：缺省 1；`0`/越界（>2）→
+/// `Err(文案)`（调用方出 400——与存储契约 `relations_from_entities`
+/// 的 hops 域同口径的 handler 侧预检）。
 pub(crate) fn resolve_graph_hops(raw: Option<u32>) -> Result<u32, String> {
     match raw {
         None => Ok(1),
         Some(h) if (1..=2).contains(&h) => Ok(h),
         Some(h) => Err(format!("parameter `hops` must be 1 or 2; got {h}")),
     }
-}
-
-/// 行级可见第二道（防御纵深）：图后端已在 `only_scope`
-/// 上收口（scope 不符节点剔除、其边不外泄——core `apply_only_scope`），
-/// handler 层再过一遍 [`ScopeView`] 行级视图——与图路融合后的
-/// fail-closed 谓词同构：不可见节点剔除，其边随之不外泄。当前参数面下
-/// （scope 级 Reader 门先行通过）两道语义重叠，本道防的是**面间漂移**
-/// （scope 形态扩展/后端替换时查询面不裸奔）。UI 的 /graph 页共用。
-pub(crate) fn apply_graph_row_visibility(sub: &mut SubGraph, view: &ScopeView) {
-    sub.nodes.retain(|n| view.is_visible(&n.scope));
-    let visible: HashSet<&str> = sub.nodes.iter().map(|n| n.id.as_str()).collect();
-    sub.edges
-        .retain(|e| visible.contains(e.src_id.as_str()) && visible.contains(e.dst_id.as_str()));
 }
 
 /// `events_tail` 条数（计划 JSON 定 20）。
@@ -511,9 +484,10 @@ const DREAM_EVENT_KINDS: [&str; 6] = [
     lingtai_dream::EVENT_DREAM_QUALITY,
 ];
 
-/// 六键里 pass 已退役的两类：键保留、恒 null，**不回放**——回放会让存量
+/// 六键里 pass 已退役的三类：键保留、恒 null，**不回放**——回放会让存量
 /// 部署永远显示退役前的最后一份报告。
-const DREAM_RETIRED_KINDS: [&str; 2] = [
+const DREAM_RETIRED_KINDS: [&str; 3] = [
+    lingtai_dream::EVENT_DREAM_AUDIT,
     lingtai_dream::EVENT_DREAM_DECAY,
     lingtai_dream::EVENT_DREAM_QUALITY,
 ];
@@ -542,12 +516,12 @@ pub(crate) struct DailyCounts {
 /// daily 窗宽（R7-J）：30 天零日补齐，days 轴 = 今日往前含今日。
 const DAILY_DAYS: u32 = 30;
 
-/// 一次组装统计视图：`stats_counts` 单查询聚合 + dream 段在役四类最新
-/// payload 回放（退役两类恒 null）+ 最近 20 条事件 + 三组按日计数
+/// 一次组装统计视图：`stats_counts` 单查询聚合 + dream 段在役三类最新
+/// payload 回放（退役三类恒 null）+ 最近 20 条事件 + 三组按日计数
 /// （30 天零日补齐）。
 pub(crate) async fn stats_view(lt: &Lingtai) -> anyhow::Result<StatsView> {
     let counts = lt.store.stats_counts().await?;
-    // 只回放在役的四类；退役两类不进查询，落段时取不到即 null
+    // 只回放在役的三类；退役三类不进查询，落段时取不到即 null
     let replayed: Vec<&str> = DREAM_EVENT_KINDS
         .iter()
         .copied()

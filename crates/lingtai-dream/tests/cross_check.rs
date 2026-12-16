@@ -9,8 +9,8 @@
 //! 无 embedder 部署）零 LLM 调用 ⑤`audit_on_write=false` 钩子短路的
 //! encode 集成面在 tests/encode.rs（零漂移锁）⑥失败分类（对账 chat
 //! HTTP 5xx / 整轮不可达 / 坏 JSON / old 序号越界 → 计数跳过不阻断；
-//! **查询嵌入 5xx → RetrievalError**——检索前提失败，与 audit 整轮
-//! Err 的差异锚）。另锁：近邻排除新条自身、knn 限同 scope（异 scope
+//! **查询嵌入 5xx → RetrievalError**——检索前提失败）。另锁：近邻排除
+//! 新条自身、knn 限同 scope（异 scope
 //! 向量恒等也不串检）、查询向量 embed_text 同域、请求形状（prompt
 //! 逐字 + user JSON）。
 //! ③ 扩展——new_suspect 追加落 conflicts
@@ -199,7 +199,7 @@ fn legacy_pointer(t: &lingtai_types::model::TranscriptRecord) -> String {
 }
 
 /// 直查 memory_versions（version_no, actor, reason）：archived/conflict
-/// 落款断言用（沿 audit 测试同款只读连接，路径按 open 约定
+/// 落款断言用（只读连接，路径按 open 约定
 /// `<data_dir>/lingtai.db`）。
 fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String, String)> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
@@ -215,7 +215,7 @@ fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String,
         .unwrap()
 }
 
-/// 直查 events 表的 memories.approved payload（沿 audit/encode 测试同款；
+/// 直查 events 表的 memories.approved payload（沿 encode 测试同款；
 /// list_recent_events 不回 payload，需逐条 payload 断言）。
 fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
@@ -833,7 +833,7 @@ async fn pending_crowd_does_not_push_active_out_of_recall_window() {
 }
 
 /// ④ 智能门——无 embedder 部署（无 `[llm.embedding]`）→ `Outcome::Gated`
-/// 返回（与 link 级「无 embedder 整级 skip」同语义）：近邻向量在场也不
+/// 返回（无查询向量源即 Gated）：近邻向量在场也不
 /// 检索（无查询向量源），零 LLM 调用零写入。
 #[tokio::test]
 async fn no_embedder_gates_without_llm_call() {
@@ -849,7 +849,7 @@ async fn no_embedder_gates_without_llm_call() {
     assert_eq!(
         outcome,
         Outcome::Gated,
-        "无 embedder → Gated（检索前提缺席，与 link 级整级 skip 同语义）"
+        "无 embedder → Gated（检索前提缺席）"
     );
     assert!(
         server.received_requests().await.unwrap().is_empty(),
@@ -901,8 +901,8 @@ async fn embed_http_5xx_counts_retrieval_error() {
 }
 
 /// ⑥ 失败分类——对账 LLM 面：HTTP 5xx → LlmError 计数跳过（不 Err、
-/// 不动记忆）；ChatClient 不可达 → 同 skip（与 audit 整轮 Err 的差异锚
-/// ——钩子在 encode 主路内，整轮 Err 会丢 encode 产出）；坏 JSON →
+/// 不动记忆）；ChatClient 不可达 → 同 skip（钩子在 encode 主路内，整轮
+/// Err 会丢 encode 产出）；坏 JSON →
 /// ParseFail；supersede 缺 old / old 序号越界 → ParseFail 不动作。
 #[tokio::test]
 async fn failure_classes_skip_without_blocking_or_actions() {
@@ -968,8 +968,8 @@ async fn failure_classes_skip_without_blocking_or_actions() {
 }
 
 /// unverifiable：依据不足 → 不动作（仅计数——横向对账的"诚实不裁"，
-/// conflict 安全阀保留给 new_suspect；conflicts 表同不落——那是 audit
-/// 纵向对账 unverifiable 分支的矛盾面，横向两造俱在不占裁决队列）。
+/// conflict 安全阀保留给 new_suspect；conflicts 表同不落——横向两造
+/// 俱在，不占裁决队列）。
 #[tokio::test]
 async fn unverifiable_takes_no_action() {
     let dir = tempfile::tempdir().unwrap();

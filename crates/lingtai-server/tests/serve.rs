@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{DataDir, SharedBuf, authed_test_app, create_user_via_api};
+use common::{DataDir, SharedBuf, authed_test_app, create_user_via_api, tool_payload};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,7 +37,6 @@ fn test_state(dir: &Path) -> AppState {
         system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -1017,13 +1016,11 @@ fn llm_log_path_chat_only() {
 #[test]
 fn llm_log_path_none_configured() {
     let out = capture_llm_log(&llm_cfg(false, false));
-    // 无 chat 只关 LLM 五级；链接级降级纯规则边（需嵌入器）
+    // 无 chat 只关 LLM 四级
     assert!(
-        out.contains("dream LLM 五级将跳过：未配置 llm.chat"),
+        out.contains("dream LLM 四级将跳过：未配置 llm.chat"),
         "{out}"
     );
-    assert!(out.contains("链接级降级纯规则边"), "{out}");
-    assert!(out.contains("需嵌入器"), "{out}");
     assert!(out.contains("向量召回关闭：未配置 llm.embedding"), "{out}");
     assert!(!out.contains("ready"), "{out}");
 }
@@ -2083,7 +2080,6 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
         system_config: Default::default(),
         lt: lt.clone(),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -2961,7 +2957,6 @@ async fn patch_and_status_guard_archived_atomically() {
         system_config: Default::default(),
         lt: lt.clone(),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -3215,10 +3210,17 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         ))
         .await
         .unwrap();
+    lt.store
+        .append_event(&dream_ev(
+            lingtai_dream::EVENT_DREAM_AUDIT,
+            serde_json::json!({"checked": 20, "superseded": 1, "coexist": 0, "unverifiable": 0}),
+        ))
+        .await
+        .unwrap();
 
-    // 自动批质量三键语料（additive auto_review 段）：reason 前缀
+    // 自动批质量两键语料（additive auto_review 段）：reason 前缀
     // `auto:confidence` 才计入（dream 管道的 `auto: encode` 等不混入）；
-    // 01AUTO 被矛盾打开 + 被负反馈，01AUTO2 无任何后续信号（早于 probes
+    // 01AUTO 被矛盾打开，01AUTO2 无任何后续信号（早于 probes
     // ——不抢 events_tail 头部）
     lt.store
         .append_event(&NewEvent {
@@ -3254,84 +3256,8 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         })
         .await
         .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
-            actor: "human:hjx".into(),
-            payload: serde_json::json!({"memory_id": "01AUTO", "signal": "rejected"}),
-        })
-        .await
-        .unwrap();
-    // 反馈隔离回流语料（additive feedback 段）：一条 trigger=feedback 的
-    // opened（left=01FB）+ 一条无 trigger 的 opened（audit 面，不计）+
-    // 一条 resolved（confirm 01FB）+ rejected 带 query（两条同 query 去重
-    // 一条 + 一条 null query 不计）
-    lt.store
-        .append_event(&NewEvent {
-            kind: "conflicts.opened".into(),
-            actor: "dream".into(),
-            payload: serde_json::json!({
-                "conflict_id": "cf01", "left": "01FB", "right": null,
-                "kind": "audit_unverifiable", "trigger": "feedback"
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "conflicts.opened".into(),
-            actor: "dream".into(),
-            payload: serde_json::json!({
-                "conflict_id": "cf02", "left": "01AUDIT", "right": null,
-                "kind": "audit_unverifiable"
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "conflicts.resolved".into(),
-            actor: "human:hjx".into(),
-            payload: serde_json::json!({
-                "conflict_id": "cf01", "action": "confirm", "keep": null
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
-            actor: "human:alice".into(),
-            payload: serde_json::json!({
-                "memory_id": "01FB", "signal": "rejected", "query": "部署流程怎么走"
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
-            actor: "human:bob".into(),
-            payload: serde_json::json!({
-                "memory_id": "01FB", "signal": "rejected", "query": "部署流程怎么走"
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
-            actor: "human:carol".into(),
-            payload: serde_json::json!({
-                "memory_id": "01OTHER", "signal": "rejected", "query": null
-            }),
-        })
-        .await
-        .unwrap();
     // 失效摘要语料（additive invalidation 段，M101 A5-4/C4）：dream 三落款
-    // 前缀各一 + 非 dream actor 同前缀不混入 + veto 否决恢复一；
-    // 01FB2 同时是 feedback 段 quarantined 扩口径（invalidated 两源合计）的
-    // 第二源语料
+    // 前缀各一 + 非 dream actor 同前缀不混入 + veto 否决恢复一
     lt.store
         .append_event(&NewEvent {
             kind: "memories.invalidated".into(),
@@ -3430,7 +3356,12 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         v["dream"]["decay"]
     );
     assert!(v["dream"]["quality"].is_null());
-    assert!(v["dream"]["audit"].is_null());
+    // audit 已退役：存量事件仍在表里，同样不再回放
+    assert!(
+        v["dream"]["audit"].is_null(),
+        "退役键不得回放存量事件：{}",
+        v["dream"]["audit"]
+    );
     assert!(v["dream"]["upgrade"].is_null());
     assert!(v["dream"]["merge"].is_null());
     // events_tail：截 20、最新在前、每项只 kind/actor/at 三键
@@ -3446,29 +3377,14 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
             "events_tail 每项只 kind/actor/at 三键"
         );
     }
-    // auto_review 三键（additive 段）：扫描窗内用户面自动批 2（reason
+    // auto_review 两键（additive 段）：扫描窗内用户面自动批 2（reason
     // auto:confidence 前缀；dream 的 auto: encode 不混入）；01AUTO 被矛盾
-    // 打开 + 被负反馈，01AUTO2 无后续信号
+    // 打开，01AUTO2 无后续信号
     assert_eq!(
         v["auto_review"],
         serde_json::json!({
             "auto_approved": 2,
             "conflict_opened_after": 1,
-            "feedback_rejected": 1,
-        })
-    );
-    // feedback 段（additive）：反馈隔离回流四键——quarantined 两源合计
-    // （trigger=feedback 的 opened 01FB ∪ invalidated actor=dream 落款
-    // 前缀的 01FB2；audit 面 opened 与人工 actor 均不计）；
-    // resolved_confirm/dismiss 按 conflict_id 关联；rejected_queries 为
-    // rejected 信号的 distinct query 数（null 不计，同 query 去重）
-    assert_eq!(
-        v["feedback"],
-        serde_json::json!({
-            "quarantined": 2,
-            "resolved_confirm": 1,
-            "resolved_dismiss": 0,
-            "rejected_queries": 1,
         })
     );
     // invalidation 段（additive，M101 A5-4/C4）：dream 三落款分列各 1
@@ -3487,10 +3403,9 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
     );
 }
 /// （M21 冻结面）`dream.link` 事件进事件流但不进 stats 聚合：/api/stats
-/// 的 dream 段恒六键（encode/audit/upgrade/merge/decay/quality——quality
-/// 为 2026-12-08 分层质量审计 additive 键；decay / quality 已退役、恒
-/// null）——link 报告经 events_tail/事件查询面可见，stats 面零触碰
-/// （R-M21-4 冻结铁则）。
+/// 的 dream 段恒六键（encode/audit/upgrade/merge/decay/quality——
+/// audit / decay / quality 已退役、恒 null）——link 报告经
+/// events_tail/事件查询面可见，stats 面零触碰（R-M21-4 冻结铁则）。
 #[tokio::test]
 async fn stats_dream_section_stays_six_keys_with_link_events() {
     let dir = DataDir::new();
@@ -4822,12 +4737,14 @@ async fn api_search_explain_rewritten_time_top_level_and_skip_none() {
 
 // ---- M42（Task 1，R-M42-1）：serve run() 接线行为级锚 ----
 //
-// M41 终审 F-2 补漏：run() 内 `owner: dream_owner(&cfg)` 与
-// `default_scope = dream_default_scope(&cfg)` 两行接线此前无行为级防线
-// （既有防线是 lib.rs helper 单测 + local.rs 集成测**手工复刻**接线——
-// 删接线行无任何测试红）。本组用真 `run(cfg)` 起服（tokio::spawn + 轮询
-// /api/index 就绪，bin_e2e 就绪探测同款）→ /mcp 三步会话直连工具，
-// 锚住两行接线的端到端行为。
+// M41 终审 F-2 补漏：run() 内 `default_scope = dream_default_scope(&cfg)` 与
+// `owner: dream_owner(&cfg)` 两行接线此前无行为级防线（既有防线是 lib.rs
+// helper 单测 + local.rs 集成测**手工复刻**接线——删接线行无任何测试红）。
+// 本组用真 `run(cfg)` 起服（tokio::spawn + 轮询 /api/index 就绪，bin_e2e
+// 就绪探测同款）→ /mcp 三步会话直连工具，锚住两行接线的端到端行为
+// （default_scope 行：memory_add 缺省落点；owner 行：无身份 memory_edit
+// 属主回落）；tests/mcp_identity.rs 另有同形复刻例（手工装配属主）锁
+// 身份门回落语义本身。
 
 /// 真 `run(cfg)` 起服：随机端口（bind :0 取号后释放，racy 窗口对测试
 /// 可接受——bin_e2e 先例）+ sqlite 临时目录 + 可选 `[dream]
@@ -4947,57 +4864,53 @@ async fn mcp_tools_call(base: &str, name: &str, arguments: serde_json::Value) ->
         .unwrap()
 }
 
-/// 只读直查 transcripts 行的 owner 位（machine+session 定位；缺行 →
-/// None）。与 [`count`] 同款只读连接形态。
-fn transcript_owner(data_dir: &Path, machine: &str, session_id: &str) -> Option<String> {
-    let conn = rusqlite::Connection::open_with_flags(
-        data_dir.join("lingtai.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    match conn.query_row(
-        "SELECT owner FROM transcripts WHERE machine = ?1 AND session_id = ?2",
-        [machine, session_id],
-        |r| r.get(0),
-    ) {
-        Ok(o) => Some(o),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => panic!("transcripts owner 查询失败：{e}"),
-    }
+/// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
+/// `result` 或 `error` 键的首行；形态同 tests/mcp_identity.rs 的同名助手）。
+fn sse_rpc_json(body: &str) -> serde_json::Value {
+    body.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
+        .find(|v| v.get("result").is_some() || v.get("error").is_some())
+        .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
 }
 
-/// 锚形态（R-M42-1）：`[dream] default_user = "accept"` 部署 → 真
-/// `run()` 组装的 /mcp 直连 `session_capture` transcript **owner 位** =
-/// accept（default 名下无行——跨租户对称性）；同键第二锚：`memory_add`
-/// 无 scope 落 `personal:accept`（`dream_default_scope` 接线行——M41
-/// 终审 F-2 的两行接线在此一并锚住）。删 run() 任一接线行（退化为
-/// pre-M41 硬编码 "default"/"personal:default"）→ 本测必红。
-#[tokio::test]
-async fn run_wiring_session_capture_owner_follows_dream_default_user() {
-    let (base, dir) = spawn_run_serve(Some("accept")).await;
-
-    // 锚一（F-2 owner 行）：transcript owner 位 = 配置操作者 accept
+/// 经真起服面播种一条 active episodic（/mcp memory_add 显式 scope → REST
+/// status 翻 active——提案校验链要求目标 active），返回行 id。
+async fn seed_active_via_run_serve(base: &str, scope: &str) -> String {
     let body = mcp_tools_call(
-        &base,
-        "session_capture",
+        base,
+        "memory_add",
         serde_json::json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": "serve-m42t1", "project": "lingtai",
-                "session_id": "s-anchor", "agent": "claude-code",
-                "content": "accept 部署操作者的会话流水（M42 run() 接线锚）"
-            }
+            "type": "episodic", "scope": scope,
+            "body": format!("owner 接线锚目标行：{scope}")
         }),
     )
     .await;
-    assert!(body.contains("ok"), "session_capture 应成功：{body}");
-    assert_eq!(
-        transcript_owner(dir.path(), "serve-m42t1", "s-anchor").as_deref(),
-        Some("accept"),
-        "transcript owner 位 = 配置操作者 accept（run() dream_owner 接线）"
-    );
+    let msg = sse_rpc_json(&body);
+    assert!(msg.get("error").is_none(), "播种应成功：{msg}");
+    let id = tool_payload(&msg)["id"]
+        .as_str()
+        .expect("播种响应含 id")
+        .to_string();
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/memories/{id}/status"))
+        .header("content-type", "application/json")
+        .body(r#"{"status":"active","reason":"seed"}"#.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "播种行翻 active：{id}");
+    id
+}
 
-    // 锚二（F-2 default_scope 行）：memory_add 无 scope → personal:accept
+/// 锚形态（R-M42-1）：`[dream] default_user = "accept"` 部署 → 真
+/// `run()` 组装的 /mcp 直连面下 `memory_add` 无 scope 落
+/// `personal:accept`（`dream_default_scope` 接线行）。删 run() 该接线行
+/// （退化为 pre-M41 硬编码 "personal:default"）→ 本测必红。
+#[tokio::test]
+async fn run_wiring_memory_add_default_scope_follows_dream_default_user() {
+    let (base, _dir) = spawn_run_serve(Some("accept")).await;
+
     let body = mcp_tools_call(
         &base,
         "memory_add",
@@ -5017,32 +4930,11 @@ async fn run_wiring_session_capture_owner_follows_dream_default_user() {
     );
 }
 
-/// 现状锁形态：`default_user` 缺省（"default"）→ session_capture owner 位 =
-/// default、memory_add 无 scope 落 personal:default（M41 接线前行为逐字节
-/// 不变——缺省部署零漂移）。
+/// 现状锁形态：`default_user` 缺省（"default"）→ memory_add 无 scope 落
+/// personal:default（M41 接线前行为逐字节不变——缺省部署零漂移）。
 #[tokio::test]
-async fn run_wiring_session_capture_owner_defaults_to_default() {
-    let (base, dir) = spawn_run_serve(None).await;
-
-    let body = mcp_tools_call(
-        &base,
-        "session_capture",
-        serde_json::json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": "serve-m42t1", "project": "lingtai",
-                "session_id": "s-default", "agent": "claude-code",
-                "content": "缺省部署操作者的会话流水（M42 run() 现状锁）"
-            }
-        }),
-    )
-    .await;
-    assert!(body.contains("ok"), "session_capture 应成功：{body}");
-    assert_eq!(
-        transcript_owner(dir.path(), "serve-m42t1", "s-default").as_deref(),
-        Some("default"),
-        "缺省 owner=default（现状锁：未配 default_user 的部署行为不变）"
-    );
+async fn run_wiring_memory_add_default_scope_defaults_to_default() {
+    let (base, _dir) = spawn_run_serve(None).await;
 
     let body = mcp_tools_call(
         &base,
@@ -5061,6 +4953,88 @@ async fn run_wiring_session_capture_owner_defaults_to_default() {
         !body.contains("personal:accept"),
         "缺省部署不得漂到 personal:accept：{body}"
     );
+}
+
+/// 锚形态：`[dream] default_user = "accept"` 部署的真 `run()` 起服下，
+/// 无身份 /mcp 会话调 `memory_edit`——`personal:accept` 目标行放行并同
+/// 调用自动应用（无鉴权缺省自动审），`personal:bob` 目标行拒（owner 接线行）。
+#[tokio::test]
+async fn run_wiring_direct_owner_follows_dream_default_user() {
+    let (base, _dir) = spawn_run_serve(Some("accept")).await;
+    let accept_id = seed_active_via_run_serve(&base, "personal:accept").await;
+    let bob_id = seed_active_via_run_serve(&base, "personal:bob").await;
+
+    // 正臂：配置属主本人库目标行 → 同调用自动应用（返回目标行）
+    let body = mcp_tools_call(
+        &base,
+        "memory_edit",
+        serde_json::json!({ "id": accept_id, "body": "owner 接线锚正臂修正正文。" }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert!(
+        msg.get("error").is_none(),
+        "本人库目标行应放行（属主 = dream_owner 接线）：{msg}"
+    );
+    let applied = tool_payload(&msg);
+    assert_eq!(
+        applied["id"],
+        serde_json::json!(accept_id),
+        "本人库提案同调用内自动应用，返回目标行：{applied}"
+    );
+    assert_eq!(applied["status"], serde_json::json!("active"));
+    assert_eq!(
+        applied["body"],
+        serde_json::json!("owner 接线锚正臂修正正文。")
+    );
+
+    // 负臂：他人库目标行 → invalid_params「outside operator scope」
+    let body = mcp_tools_call(
+        &base,
+        "memory_edit",
+        serde_json::json!({ "id": bob_id, "body": "owner 接线锚负臂修正正文。" }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert_eq!(
+        msg["error"]["code"],
+        serde_json::json!(-32602),
+        "他人库目标行须 invalid_params：{msg}"
+    );
+    assert!(
+        msg["error"]["message"]
+            .as_str()
+            .expect("error 应有 message")
+            .contains("outside operator scope"),
+        "配置 owner 门文案锚：{msg}"
+    );
+}
+
+/// 现状锁形态：`default_user` 缺省（"default"）→ 无身份 memory_edit 在
+/// `personal:default` 域内放行并自动应用（缺省部署属主回落）。
+#[tokio::test]
+async fn run_wiring_direct_owner_defaults_to_default() {
+    let (base, _dir) = spawn_run_serve(None).await;
+    let mine = seed_active_via_run_serve(&base, "personal:default").await;
+
+    let body = mcp_tools_call(
+        &base,
+        "memory_edit",
+        serde_json::json!({ "id": mine, "body": "owner 缺省形态锁修正正文。" }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert!(
+        msg.get("error").is_none(),
+        "缺省属主域内应放行（owner=default 现状）：{msg}"
+    );
+    let applied = tool_payload(&msg);
+    assert_eq!(
+        applied["id"],
+        serde_json::json!(mine),
+        "缺省部署的个人库提案同调用内自动应用：{applied}"
+    );
+    assert_eq!(applied["status"], serde_json::json!("active"));
 }
 
 /// 登录限流接线锚的起服配置：`[auth.ldap]`（地址指向不存在的端口——用例
@@ -5463,7 +5437,6 @@ async fn search_graph_hits_wire_three_states() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -5627,7 +5600,6 @@ async fn search_transcript_hits_wire_three_states() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -5794,7 +5766,6 @@ async fn search_graph_hits_storage_error_fails_open() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -5882,7 +5853,6 @@ fn rate_limited_app(
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -6169,7 +6139,6 @@ fn anon_limited_app_with(
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -6541,7 +6510,6 @@ async fn me_endpoints_serve_token_owner_only() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),

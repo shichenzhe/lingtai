@@ -16,9 +16,9 @@ pub fn scope_of_owner(owner: &str, default_user: &str) -> String {
 }
 
 /// [`scope_of_owner`] 的逆：`personal:<user>[:<project>]` strip 前缀后取
-/// **首段** user（三段子 scope 取首段——取整段会让 audit 哈希门控查错
-/// owner 全体退化 skip）；首段 == default_user → owner "default"，否则自
-/// 映射；非 personal scope（team: 等）/ 空首段 → None。
+/// **首段** user（三段子 scope 取首段——取整段会把它当成另一个 owner）；
+/// 首段 == default_user → owner "default"，否则自映射；非 personal scope
+/// （team: 等）/ 空首段 → None。
 pub fn owner_of_scope_str(scope: &str, default_user: &str) -> Option<String> {
     let user = scope
         .strip_prefix("personal:")?
@@ -30,6 +30,14 @@ pub fn owner_of_scope_str(scope: &str, default_user: &str) -> Option<String> {
     } else {
         Some(user.to_string())
     }
+}
+
+/// 从 sources 的首个 `lt:t:` 指针直取 session_id（新格式专用）：
+/// `lt:t:<machine>:<session_id>:<hash16>` 的倒数第二段；旧格式 → None
+/// （session 归属须经 transcript_id_of 回表，由调用方处理）。
+pub(crate) fn session_hint_of(m: &lingtai_types::model::Memory) -> Option<String> {
+    lingtai_types::pointer::content_pointer_of(&m.sources)
+        .map(|(_, session, _)| session.to_string())
 }
 
 /// 从 LLM 原始输出中提取 JSON 载荷：取首个 `[`/`{` 到末个 `]`/`}` 的
@@ -60,7 +68,7 @@ pub(crate) fn is_unreachable(e: &anyhow::Error) -> bool {
 /// `(pass, direction)` 记 token counter（进程内总账在 llm 层
 /// complete_with_usage 内自动记账，无需本层重复）；返回 content——与
 /// `complete` 同形态，调用点下游零改动；usage 缺失端 0 计（容错内建）。
-/// `pass` 值 = `PASS_ORDER` 常量族（含 `cross_check`）。
+/// `pass` 值 = `PASS_ORDER` 常量族（含 `cross_check` 与写入时校验 `check`）。
 pub async fn complete_metered(
     chat: &lingtai_llm::ChatClient,
     pass: &'static str,
@@ -130,12 +138,73 @@ mod tests {
         );
         // 非 personal / 空段 → None
         assert_eq!(owner_of_scope_str("team:eng", "default"), None);
+        assert_eq!(
+            owner_of_scope_str("personalish:alice", "default"),
+            None,
+            "前缀须精确为 personal:"
+        );
         assert_eq!(owner_of_scope_str("personal:", "default"), None);
         assert_eq!(
             owner_of_scope_str("personal::proj", "default"),
             None,
             "空首段 → None"
         );
+    }
+
+    fn mem_with_sources(sources: &[&str]) -> lingtai_types::model::Memory {
+        lingtai_types::model::Memory {
+            id: "01jdz0aaaaaaaaaaaaaaaaaaaaaa".into(),
+            type_: lingtai_types::model::MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("t".into()),
+            body: "正文".into(),
+            confidence: 0.8,
+            status: lingtai_types::model::MemoryStatus::Active,
+            tags: vec![],
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            created_at: "2026-11-15T00:00:00.000000000Z".into(),
+            modified_at: "2026-11-15T00:00:00.000000000Z".into(),
+            last_accessed_at: None,
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: "2026-11-15T00:00:00.000000000Z".into(),
+        }
+    }
+
+    /// session 直取只对新格式（末段 hash16）生效；旧格式（末段 26 位
+    /// ULID）→ None（归属走 id 回表）；两代判别无交集。
+    #[test]
+    fn session_hint_only_resolves_new_content_addressed_format() {
+        // 新格式：session_id 直取倒数第二段
+        let m = mem_with_sources(&["lt:t:mac-1:m5-accept-s1:0123456789abcdef"]);
+        assert_eq!(session_hint_of(&m).as_deref(), Some("m5-accept-s1"));
+        let m = mem_with_sources(&["lt:file:x.md", "lt:t:mac-1:s-2:abcdef0123456789"]);
+        assert_eq!(
+            session_hint_of(&m).as_deref(),
+            Some("s-2"),
+            "跨过非 lt:t: 前导"
+        );
+        // 旧格式：末段 26 位 ULID → None（回表路径）
+        let legacy = mem_with_sources(&["lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"]);
+        assert_eq!(session_hint_of(&legacy), None);
+        // 无指针 / 空段 → None
+        assert_eq!(session_hint_of(&mem_with_sources(&["lt:file:x.md"])), None);
+        assert_eq!(session_hint_of(&mem_with_sources(&[])), None);
+        assert_eq!(
+            session_hint_of(&mem_with_sources(&["lt:t:mac-1::0123456789abcdef"])),
+            None
+        );
+    }
+
+    /// 二段残形 `lt:t:<非空段>:<hash16>`（漏 session 段，machine 段整个
+    /// 缺失）与空 machine 三段形都优雅 None，不下溢 panic。
+    #[test]
+    fn session_hint_rejects_residual_shapes() {
+        let residual = mem_with_sources(&["lt:t:onlyseg:0123456789abcdef"]);
+        assert_eq!(session_hint_of(&residual), None, "session 直取同 None");
+        let empty_machine = mem_with_sources(&["lt:t::s-9:0123456789abcdef"]);
+        assert_eq!(session_hint_of(&empty_machine), None);
     }
 
     #[test]

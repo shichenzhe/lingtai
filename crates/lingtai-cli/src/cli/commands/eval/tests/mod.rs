@@ -9,7 +9,7 @@ use lingtai_search::timeannot::TranscriptRender;
 use super::dataset::{LEX_TOPICS, PARA_TEMPLATES, split_sizes};
 use super::pipeline::{parse_eval_ts, pipeline_turn_ts};
 use super::qa::{QA_GEN_MAX_TOKENS, QA_SYSTEM_PROMPT, qa_gen_retry_note};
-use super::warmup::{graph_edge_total, warmup_encode_summary_line, warmup_summary_line};
+use super::warmup::warmup_encode_summary_line;
 
 use crate::cli::args::EvalDatasetFormat;
 
@@ -18,6 +18,7 @@ mod loader;
 mod pipeline;
 mod qa;
 mod seeding;
+mod serve_spawn;
 mod serve_toml;
 mod synth;
 mod wire_e2e;
@@ -145,7 +146,7 @@ async fn gen_users(server: &MockServer) -> Vec<String> {
 /// 初始存量（`memory_total`——空库守卫/库实况校验的测面）+ 本 serve
 /// 已受理的 POST add 数——首跑播种后读数随库增长，复用跑读到与
 /// seed-map 指纹一致的实况（静态读数会同时满足不了守卫要 0 与复用
-/// 校验要 N）。graph 端点按用例另挂（测③/⑤）。
+/// 校验要 N）。
 async fn mount_eval_surface(server: &MockServer, hits: Vec<serde_json::Value>, memory_total: u64) {
     let store = Arc::new(AtomicUsize::new(memory_total as usize));
     Mock::given(method("POST"))
@@ -186,28 +187,6 @@ async fn mount_eval_surface(server: &MockServer, hits: Vec<serde_json::Value>, m
                     "memories": { "total": store.load(Ordering::SeqCst) }
                 }))
             }
-        })
-        .mount(server)
-        .await;
-}
-
-/// /api/graph 有状态 mock：请求计数 / `samples_per_round` = 轮次，
-/// 每轮各样本响应的 edges 数组长度 = `edges_of(round)`。
-async fn mount_graph_rounds<F>(server: &MockServer, samples_per_round: usize, edges_of: F)
-where
-    F: Fn(usize) -> usize + Send + Sync + 'static,
-{
-    let counter = Arc::new(AtomicUsize::new(0));
-    let edges_of = Arc::new(edges_of);
-    Mock::given(method("GET"))
-        .and(path("/api/graph"))
-        .respond_with(move |_: &MockRequest| {
-            let round = counter.fetch_add(1, Ordering::SeqCst) / samples_per_round;
-            let n = edges_of(round);
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "nodes": [],
-                "edges": (0..n).map(|_| serde_json::json!({})).collect::<Vec<_>>()
-            }))
         })
         .mount(server)
         .await;

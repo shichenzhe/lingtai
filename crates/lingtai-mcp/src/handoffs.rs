@@ -309,7 +309,7 @@ mod handoff_identity_tests {
         Parameters(HandoffIdParams { id: id.into() })
     }
 
-    /// 拒绝断言共用（m76 钳制矩阵同款形态）：invalid_params + 文案子串。
+    /// 拒绝断言共用（与 lib_tests 的拒绝断言同款形态）：invalid_params + 文案子串。
     fn assert_invalid<T>(res: Result<T, ErrorData>, want: &str, ctx: &str) {
         let err = res.err().unwrap_or_else(|| panic!("{ctx} 须被拒"));
         assert_eq!(

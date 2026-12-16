@@ -221,8 +221,6 @@ pub(crate) struct HotAttach {
     pub gov: crate::governance::GovernanceCfg,
     /// `[search] query_rewrite` 开关快照（同上）。
     pub query_rewrite: bool,
-    /// l0 生成 chat 槽（GenState 持有的同一条）。
-    pub gen_chat: crate::session_summary::ChatSlot,
     /// 写入面 extractor/judge 双槽（DirectBackend 持有的同一条）。
     pub write: WriteSlots,
     /// dream 双客户端槽（调度器持有的同一条）。
@@ -245,7 +243,6 @@ pub struct HotSlots {
     dims: usize,
     gov: crate::governance::GovernanceCfg,
     query_rewrite: bool,
-    gen_chat: crate::session_summary::ChatSlot,
     write: WriteSlots,
     dream: crate::dream_sched::DreamChatsSlot,
     vision: crate::ingest_sched::VisionSlot,
@@ -272,7 +269,6 @@ impl HotAttach {
                 dims,
                 gov: self.gov,
                 query_rewrite: self.query_rewrite,
-                gen_chat: self.gen_chat,
                 write: self.write,
                 dream: self.dream,
                 vision: self.vision,
@@ -296,8 +292,6 @@ impl HotSlots {
                 self.query_rewrite,
                 &llm,
             ));
-        *self.gen_chat.write().unwrap_or_else(|e| e.into_inner()) =
-            crate::session_summary::build_chat(&llm);
         *self.dream.write().unwrap_or_else(|e| e.into_inner()) =
             crate::dream_sched::DreamChats::build(&llm);
         *self.write.0.write().unwrap_or_else(|e| e.into_inner()) =
@@ -358,7 +352,7 @@ impl HotSlots {
     }
 }
 
-/// 测试装配便利：本 app 的 l0 chat 槽 + 哑写入面/dream/vision 槽
+/// 测试装配便利：哑写入面/dream/vision 槽
 ///（governance 关闭时写入面刷新恒 None，哑槽等价）；文件基线取存量
 ///（`init_with_ephemeral_key` 后 = 空基线）。
 pub fn attach_hot_for_test(st: &AppState) {
@@ -378,7 +372,6 @@ pub fn attach_hot_for_test_with_dream(st: &AppState, dream: crate::dream_sched::
     HotAttach {
         gov: crate::governance::GovernanceCfg::default(),
         query_rewrite: false,
-        gen_chat: st.session_summary.chat.clone(),
         write: (
             Arc::new(std::sync::RwLock::new(None)),
             Arc::new(std::sync::RwLock::new(None)),

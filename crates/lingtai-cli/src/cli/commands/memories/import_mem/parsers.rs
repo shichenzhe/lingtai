@@ -667,8 +667,8 @@ fn rule_title(body: &str, description: Option<&str>, path: &Path) -> String {
         .unwrap_or_else(|| stem_of(path))
 }
 
-/// description 截断为 title 的上限（chars）——generate 侧 skill_description
-/// 的 300 字同口径（截断哲学：description 才截断）。
+/// description 截断为 title 的上限（chars）——目录行与供给面共用的
+/// skill_description 的 300 字同口径（截断哲学：description 才截断）。
 const DESCRIPTION_TITLE_MAX_CHARS: usize = 300;
 
 /// 合法记忆类型判定（lingtai-types 单一事实源：episodic|semantic|
@@ -892,7 +892,7 @@ created: 2026-11-27T00:00:00Z\nmodified: 2026-11-27T01:00:00Z\n---\n\n\
 
     #[test]
     fn cursor_rules_globs_array_and_split_forms() {
-        // 数组形（generate render_cursor_rule 往返 + 官方 .mdc 形）
+        // 数组形（generate 曾产出的往返形 + 官方 .mdc 形——导入侧照读）
         let array_form = "---\ndescription: \"Rust 规则\"\n\
 globs: [\"**/*.rs\", \"Cargo.toml\"]\n---\n\n# Rust 约定\n\n正文\n";
         let es = parse_cursor_rules(Path::new(".cursor/rules/rust.mdc"), array_form).unwrap();
@@ -920,7 +920,7 @@ globs: [\"**/*.rs\", \"Cargo.toml\"]\n---\n\n# Rust 约定\n\n正文\n";
         let long_desc = "D".repeat(305);
         let md = format!("---\ndescription: {long_desc}\n---\n\n正文\n");
         let es = parse_cursor_rules(Path::new("r.mdc"), &md).unwrap();
-        // 300 字 + 省略号（generate skill_description 同口径）
+        // 300 字 + 省略号（skill_description 同口径）
         assert_eq!(es[0].title.chars().count(), 301);
         assert!(es[0].title.starts_with('D'));
         assert!(es[0].title.ends_with('…'));

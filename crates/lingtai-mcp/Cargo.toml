@@ -37,7 +37,7 @@ tokio.workspace = true
 schemars.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
-# skill_read 的 TTL 过期行门（读面隐身同口径）
+# 供给面的 TTL 过期行门（读面隐身同口径）
 # TranscriptHitDto 渲染转换的相对时间锚（chrono 为 workspace
 # 依赖树底层既有——core/serve 同栈）。chrono 是 workspace 既有依赖
 # （core 全量在用），非新第三方。

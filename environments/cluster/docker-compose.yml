@@ -1,6 +1,6 @@
 # 集群栈——nginx + api ×2 + worker ×1 + PG17 三合一
 # (pg_search + vector + AGE;与测试矩阵同镜像 lingtai-pg17-all——
-#  第三方浮动 tag 会随上游换代断栈;Neo4j 可选 profile)
+#  第三方浮动 tag 会随上游换代断栈)
 x-lingtai-base: &lingtai-base      # YAML 扩展字段(x- 前缀顶层键不被当服务拉起):同镜像同配置,role 是唯一分叉
   build:
     context: ../..
@@ -81,14 +81,6 @@ services:
       lingtai-api-2:
         condition: service_healthy
     restart: always
-
-  neo4j:                            # 可选:图引擎镜像(--profile graph)
-    image: neo4j:5
-    profiles: ["graph"]
-    environment:
-      NEO4J_AUTH: neo4j/lingtai-graph
-    ports:
-      - "7474:7474"
 
 volumes:
   db-data:

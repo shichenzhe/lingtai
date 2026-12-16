@@ -1,4 +1,4 @@
-//! stats 与 gen_cache/dream_state 双后端等价用例。
+//! stats 与 dream_state 双后端等价用例。
 
 use std::sync::Arc;
 
@@ -153,45 +153,6 @@ async fn dream_state_prefix_listing_equivalent_across_backends() {
         b.delete_dream_state("ingest:claude-code:/r/a.jsonl")
             .await
             .unwrap();
-    }
-}
-
-/// gen_cache DAO 双后端等价：缺行 None → set → get 整行 → 同 key
-/// UPSERT 覆盖 → updated_at RFC3339 可解析。
-#[tokio::test]
-async fn gen_cache_roundtrip_equivalent_across_backends() {
-    let h = harness().await;
-    for (name, b) in &h.cases {
-        assert!(
-            b.get_gen_cache("l0:s=8:l=15").await.unwrap().is_none(),
-            "[{name}] 缺行应 None"
-        );
-        b.set_gen_cache("l0:s=8:l=15", r#"{"summary":"摘要"}"#, "fp-1")
-            .await
-            .unwrap();
-        let row = b.get_gen_cache("l0:s=8:l=15").await.unwrap().unwrap();
-        assert_eq!(
-            row.payload, r#"{"summary":"摘要"}"#,
-            "[{name}] payload 原样"
-        );
-        assert_eq!(row.fingerprint, "fp-1", "[{name}] fingerprint");
-        chrono::DateTime::parse_from_rfc3339(&row.updated_at)
-            .unwrap_or_else(|e| panic!("[{name}] updated_at 应 RFC3339：{e}"));
-        // 同 key UPSERT 覆盖（整行）
-        b.set_gen_cache("l0:s=8:l=15", r#"{"summary":"新摘要"}"#, "fp-2")
-            .await
-            .unwrap();
-        let row = b.get_gen_cache("l0:s=8:l=15").await.unwrap().unwrap();
-        assert_eq!(
-            row.payload, r#"{"summary":"新摘要"}"#,
-            "[{name}] 覆盖 payload"
-        );
-        assert_eq!(row.fingerprint, "fp-2", "[{name}] 覆盖 fingerprint");
-        // 其它 key 互不干扰
-        assert!(
-            b.get_gen_cache("l0:s=8:l=30").await.unwrap().is_none(),
-            "[{name}] key 精确匹配"
-        );
     }
 }
 

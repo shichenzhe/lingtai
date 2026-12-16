@@ -55,9 +55,11 @@ fn main() -> anyhow::Result<()> {
             let c = config::settings::resolve_client(config.as_deref())?;
             cli::commands::doctor::execute(&c.server_url, c.effective_auth_token())?
         }
-        Command::Install(InstallArgs { target }) => cli::commands::install::execute(target, false)?,
+        Command::Install(InstallArgs { target, gateway }) => {
+            cli::commands::install::execute(target, false, gateway)?
+        }
         Command::Uninstall(UninstallArgs { target }) => {
-            cli::commands::install::execute(target, true)?
+            cli::commands::install::execute(target, true, false)?
         }
         Command::Memory {
             command: MemoryCommand::Add(args),
@@ -108,7 +110,6 @@ fn main() -> anyhow::Result<()> {
         Command::Handoff {
             command: HandoffCommand::Inbox(args),
         } => cli::commands::handoff::execute(args)?,
-        Command::Pull(args) => cli::commands::pull::execute(args)?,
         Command::Generate(args) => cli::commands::generate::execute(args)?,
         Command::Eval(args) => cli::commands::eval::execute(args)?,
     }

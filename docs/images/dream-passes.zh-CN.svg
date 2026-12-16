@@ -8,7 +8,7 @@
   <rect x="0" y="0" width="1136" height="490" fill="#FFFFFF"/>
 
   <!-- 图题 -->
-  <text x="568" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">dream 离线提炼：九级 pass</text>
+  <text x="568" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">dream 离线提炼：六级 pass</text>
 
   <!-- 入口：transcripts -->
   <g>
@@ -22,43 +22,34 @@
   <!-- encode -->
   <g>
     <rect x="249" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="315" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">encode</text>
-    <text x="315" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">转写→episodic</text>
-    <text x="315" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">内挂 cross_check 钩子</text>
+    <text x="315" y="107" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">encode</text>
+    <text x="315" y="122" font-size="10.5" fill="#5F6368" text-anchor="middle">转写→episodic</text>
+    <text x="315" y="137" font-size="10.5" fill="#5F6368" text-anchor="middle">写入时校验 +</text>
+    <text x="315" y="152" font-size="10.5" fill="#5F6368" text-anchor="middle">cross_check 钩子</text>
   </g>
 
   <line x1="383" y1="122" x2="401" y2="122" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
-  <!-- audit -->
+  <!-- upgrade -->
   <g>
     <rect x="405" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="471" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">audit</text>
-    <text x="471" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">episodic→conflicts</text>
-    <text x="471" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">矛盾审计入队待裁</text>
+    <text x="471" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">upgrade</text>
+    <text x="471" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">event→semantic</text>
+    <text x="471" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">事件升格语义记忆</text>
   </g>
 
   <line x1="539" y1="122" x2="557" y2="122" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
-  <!-- upgrade -->
-  <g>
-    <rect x="561" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="627" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">upgrade</text>
-    <text x="627" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">event→semantic</text>
-    <text x="627" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">事件升格语义记忆</text>
-  </g>
-
-  <line x1="695" y1="122" x2="713" y2="122" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
-
   <!-- merge -->
   <g>
-    <rect x="717" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="783" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">merge</text>
-    <text x="783" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">semantic→semantic</text>
-    <text x="783" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">同义记忆合并</text>
+    <rect x="561" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="627" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">merge</text>
+    <text x="627" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">semantic→semantic</text>
+    <text x="627" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">同义记忆合并</text>
   </g>
 
   <!-- 蛇形转折：merge → profile -->
-  <path d="M 783 164 V 192 H 1029 V 214" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 627 164 V 192 H 1029 V 214" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <!-- profile -->
   <g>
@@ -68,27 +59,7 @@
     <text x="1029" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">用户画像沉淀</text>
   </g>
 
-  <line x1="961" y1="262" x2="904" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
-
-  <!-- feedback -->
-  <g>
-    <rect x="768" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="834" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">feedback</text>
-    <text x="834" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">signals→quarantine</text>
-    <text x="834" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">负反馈达阈隔离待审</text>
-  </g>
-
-  <line x1="766" y1="262" x2="709" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
-
-  <!-- link -->
-  <g>
-    <rect x="573" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="639" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">link</text>
-    <text x="639" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→edges</text>
-    <text x="639" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">记忆关联边</text>
-  </g>
-
-  <line x1="571" y1="262" x2="514" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="961" y1="262" x2="514" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <!-- entity -->
   <g>
@@ -122,5 +93,5 @@
   <text x="568" y="376" font-size="12.5" fill="#202124" text-anchor="middle">LLM 产出经自动批准生效；安全网 = 版本链可回滚 + events 审计</text>
 
   <rect x="228" y="404" width="680" height="42" rx="9" fill="#F1F3F4"/>
-  <text x="568" y="430" font-size="12.5" fill="#202124" text-anchor="middle">判别类 pass 可经 [llm.chat_small] 路由小模型</text>
+  <text x="568" y="430" font-size="12.5" fill="#202124" text-anchor="middle">判别类调用可经 [llm.chat_small] 路由小模型</text>
 </svg>

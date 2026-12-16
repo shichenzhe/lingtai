@@ -10,11 +10,10 @@ use lingtai_types::model::{
 };
 
 use crate::backend::{
-    AclRow, AliasRow, Edge, Entity, Event, ExportBundle, GenCacheRow, KnnFilter, MemFilter,
-    MemoryOrder, NewEdge, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow,
-    ScopeView, SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord,
-    TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility,
-    WebhookRecord,
+    AclRow, AliasRow, Entity, Event, ExportBundle, KnnFilter, MemFilter, MemoryOrder,
+    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow, ScopeView, SearchHit,
+    StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
+    TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility, WebhookRecord,
 };
 
 /// Clone = 共享同一后端 Arc 的廉价句柄（检索域 fire-and-forget 任务
@@ -302,10 +301,6 @@ impl MemoriesRef<'_> {
         self.inner.memory_ids_after(after_id, limit).await
     }
 
-    pub async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        self.inner.random_active_episodic(n).await
-    }
-
     pub async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         self.inner.recent_active_episodic(limit).await
     }
@@ -387,14 +382,6 @@ impl TranscriptsRef<'_> {
         offset: u32,
     ) -> anyhow::Result<Vec<TranscriptSummary>> {
         self.inner.list_transcripts(filter, limit, offset).await
-    }
-
-    pub async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        self.inner.recent_session_transcripts(owner, limit).await
     }
 
     pub async fn unprocessed_transcripts(
@@ -924,14 +911,6 @@ impl EntitiesRef<'_> {
         self.inner.relations_from_entities(scope, ids, hops).await
     }
 
-    pub async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
-        self.inner.replace_edges(src_id, edges).await
-    }
-
-    pub async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
-        self.inner.edges_for(ids, hops).await
-    }
-
     pub async fn link_entity_alias(
         &self,
         canonical_id: &str,
@@ -1042,21 +1021,6 @@ impl DreamStateRef<'_> {
         prefix: &str,
     ) -> anyhow::Result<Vec<(String, String)>> {
         self.inner.list_dream_state_prefix(prefix).await
-    }
-
-    pub async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
-        self.inner.get_gen_cache(cache_key).await
-    }
-
-    pub async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .set_gen_cache(cache_key, payload, fingerprint)
-            .await
     }
 }
 

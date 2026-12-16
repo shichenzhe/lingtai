@@ -288,11 +288,10 @@ module.exports = async (ctx) => {
     const hit = await page.evaluate(() => document.querySelector(".lt-hit .lt-scope").textContent.trim());
     check("检索命中行：范围显示友好标签", hit === "团队演示团队", hit);
 
-    // 自由输入范围的位置给建议清单（datalist）：检索 / 实体 / 图谱
+    // 自由输入范围的位置给建议清单（datalist）：检索 / 实体
     for (const [url, sel] of [
       ["/app/search", 'input[name="scope"]'],
       ["/app/entities", 'input[name="scope"]'],
-      [`/app/graph?seed=${teamMem}`, 'input[name="scope"]'],
     ]) {
       await page.goto(base + url);
       await page.waitForSelector(sel);

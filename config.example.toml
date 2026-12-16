@@ -3,8 +3,8 @@
 #
 # 参考配置惯例：每个键都在本文件出现——有具体缺省值的键以缺省值生效
 # （复制本文件为 config.toml 直接 `lingtai serve --config config.toml`
-# 即得缺省行为，零改动零惊喜）；缺省 = 不写的能力段（LLM/LDAP/OAuth/
-# 图谱权威键等）以注释示例文档化（放开注释即启用）。生效键集与缺省值
+# 即得缺省行为，零改动零惊喜）；缺省 = 不写的能力段（LLM/LDAP/OAuth
+# 等）以注释示例文档化（放开注释即启用）。生效键集与缺省值
 # 由 crates/lingtai-server/src/config/tests.rs 的 example_config_* 测试
 # 锁定（结构体族新增键须同步本文件与该测试清单）。全键语义详表见
 # docs/configuration.md；安全姿态见 docs/architecture.md §9.3。
@@ -126,30 +126,11 @@ bm25_backend = "pg_search"  # BM25 通道："pg_search"（缺省：BM25 内置 P
                             # 'pg_search'）| "tantivy"（逃生舱：无法安装
                             # pg_search 的环境沿用本地 tantivy，不探测扩展
                             # 不建索引）；未知值启动报错
-graph_backend = "relational"  # 图谱查询面图引擎（回落键——权威键是
-                            # [storage.graph] graph_backend，未设回落本键）：
-                            # "relational"（缺省：递归 CTE 封装）| "age"
-                            #（Apache AGE openCypher 镜像，仅 postgres 存储
-                            # ——扩展缺席启动报错不静默回落）| "neo4j"（跨
-                            # 服务镜像，参数在 [storage.graph.neo4j]）；未知
-                            # 值启动报错
 guard_probe_secs = 30       # 守卫连接 split-brain 探活周期秒：周期经守卫
                             # 连接自检 advisory lock 持有，失联/失锁 →
                             # error + exit(1) fail-closed（宁可停服不可双写；
                             # 成功静默零日志）；api 角色不持守卫连接、本键
                             # 不生效；0 = 关闭逃生舱（风险由部署侧自查承担）
-
-# 图谱面权威段（能力段——缺省不写 = 回落 [storage.postgres]
-# graph_backend；与存储后端正交：sqlite 库 + neo4j 图合法组合，sqlite +
-# age 启动拒绝〔AGE 依赖同库 PG〕）。取值语义同上回落键。
-# [storage.graph]
-# graph_backend = "neo4j"
-# [storage.graph.neo4j]     # graph_backend = "neo4j" 时三键必填——缺任一
-#                           # 启动指名报错；连不上明确报错不静默回落
-# uri = "neo4j://127.0.0.1:7687"   # bolt 端口缺省 7687（uri userinfo 凭据
-#                                 # 不解析——认证走 user/password 两键）
-# user = "neo4j"
-# password = "change-me"
 
 [backup]
 strategy = "snapshot"       # 备份策略（当前仅 "snapshot"：sqlite 拷贝 .db /
@@ -179,8 +160,9 @@ keep = 24                   # 快照保留数（滚动清理只留最新 N）
 #                          # 关思考模式提速）；缺省不发送该键，未配键的
 #                          # 既有部署请求形状不变
 
-# [llm.chat_small]         # 判别/抽取小模型：audit/entity/link/merge/promote
-# base_url = "http://127.0.0.1:11434/v1"  # 等判别类 pass 走此端点；encode
+# [llm.chat_small]         # 判别/抽取小模型：写入时校验/横向对账/
+                            # entity/merge/promote
+# base_url = "http://127.0.0.1:11434/v1"  # 等判别类调用走此端点；encode
 # model = "qwen2.5:7b"     # 总结/upgrade/profile 仍走主 [llm.chat]；缺省
 # api_key = "sk-..."      # 不写 = 全部走主模型（现状零漂移）
 # enable_thinking = false  # 可选：思考模式开关透传（同 [llm.chat] 键）
@@ -219,13 +201,12 @@ keep = 24                   # 快照保留数（滚动清理只留最新 N）
 schedule_secs = 3600       # dream 调度间隔（秒；钳 ≥1）；0 = 关闭调度（不进
                             # 循环，启动单次 info）
 default_user = "default"    # owner=="default"（未鉴权/单 token 部署的恒定
-                            # owner）的 dream 落库映射用户：encode 落点 /
-                            # audit 指针反解 / profile 聚合库三处同源映射
-                            # personal:<default_user>；具名 owner 恒落
-                            # personal:<owner> 不受本键影响；serve 缺省写点
-                            #（无 scope 的 memory_add/REST 回填）同源消费
-audit_sample = 20           # 纠错级每轮随机抽查的 active episodic 条数（无
-                            # 水位，每轮独立抽样；0 = 关闭纠错级）
+                            # owner）的 dream 落库映射用户：encode 落点与
+                            # profile 聚合库两处同源映射
+                            # personal:<default_user>（聚合库按 scope 反解）；
+                            # 具名 owner 恒落 personal:<owner> 不受本键影响；
+                            # serve 缺省写点（无 scope 的 memory_add/REST
+                            # 回填）同源消费
 upgrade_scan = 2000         # 升级级每轮扫描的最近 active episodic 窗口条数
                             #（无水位；0 = 关闭升级级，含批准对账）
 merge_scan = 1000           # 归并级每轮扫描的最近 active 记忆窗口条数（等价
@@ -241,17 +222,21 @@ invalidate_on_rewrite = true  # 会话回退软失效联动：Rewrite 重捕获�
                             # 分叉/改写）后旧 source 记忆批量置 conflict
                             #（软失效不删除，版本链留快照可回滚）；false =
                             # 三态判定仍返回但不联动
-audit_on_write = true      # on-write 横向对账：encode 每条新记忆入库后同
-                            # scope 矛盾裁决（近邻检索 + 智能门 + LLM）：
+audit_on_write = true      # encode 写入时检查（两道，共用本开关）：
+                            # ① 纵向校验——每条候选记忆入库前对照源段原文
+                            # 裁决一次（每条 +1 次判别调用）：有据照写；
+                            # 相反且给得出更正 → 换正文；相反无更正 → 留
+                            # pending 人审（不可证不拦）；② 横向对账——入库后
+                            # 同 scope 矛盾裁决（近邻检索 + 智能门 + LLM）：
                             # supersede = 旧条归档 + memories.approved 审计，
-                            # new_suspect = 新条置 conflict 进人审（不拒
-                            # 新）；失败计数跳过不阻断 encode 主路；false =
-                            # 钩子整体短路。开启成本 caveat：每条新记忆
-                            # +1 次检索、门过后 +1 次 LLM 调用
-promote = true              # 晋升级总开关（L1 personal→project 晋升 + L2
-                            # project→team 泛化，link 之后同轮）；false =
-                            # 整体短路；缺省开的零动作由 ACL 资格门保证
-                            #（无 project ACL 行的部署晋升级全程零动作）
+                            # new_suspect = 新条置 conflict 进人审。检查失败
+                            # 放行、计数跳过，不阻断 encode 主路；false = 两道
+                            # 一并短路
+promote = false             # 晋升级总开关（L1 personal→project 晋升 + L2
+                            # project→team 泛化，entity 之后同轮）；false =
+                            # 整体短路；缺省关（奥卡姆批 H）——收益兑现前提
+                            #（project/team 映射 + ACL + chat 模型）在个人与
+                            # 缺省团队部署普遍不成立，要用的显式设 true
 promote_scan = 500          # 晋升级每轮候选上限（无水位、取最近 active 记忆
                             # 窗口；0 = 关闭晋升级）
 promote_confidence_floor = 0.7  # L1 晋升低置信人审阈值：LLM 判 worth 而
@@ -275,17 +260,9 @@ promote_dedup_sim = 0.6    # 目标库前置查重相似度下限（L1/L2 共用
 #                          # 跑数（LINGTAI_EVAL_EXTRA_TOML），生产部署不建议
 #                          # 配置
 
-[dream.link]
-top_n = 8                  # 链接级每条水位后新记忆取的 knn 候选邻居数（自身
-                            # 命中占一槽后取前 N；0 = 关闭链接级）；无
-                            # [llm.chat] 候选降级规则边、无 [llm.embedding]
-                            # 链接级整体 skip（单次 warn 零写入）
-sim_floor = 0.35            # 候选余弦下限：低于此分的近邻不成候选（纯规则
-                            # 分阈，无 LLM 参与候选生成）
-
 [dream.entity_graph]
 enabled = false             # 实体图谱总开关（三元组抽取 + 规范化合并落
-                            # entities/entity_relations 两表，link 之后同轮）。
+                            # entities/entity_relations 两表，profile 之后同轮）。
                             # 缺省关 = 成本闸门（逐记忆一次 LLM 调用）须显式
                             # 开启；关闭态不消费水位（重新启用从上次水位
                             # 续扫不丢存量）；无 [llm.chat] 时 pass 内部自
@@ -293,15 +270,6 @@ enabled = false             # 实体图谱总开关（三元组抽取 + 规范�
 hops = 1                    # 实体邻接遍历跳数上限（以命中实体为种子取图距离
                             # ≤ hops 的关系子图）；消费时钳 1..=2（深链爆炸
                             # 防线：0 → 1、>2 → 2）
-
-[dream.feedback]
-rejected_floor = 0          # 反馈隔离级主开关：窗口内 rejected 的 distinct
-                            # actors 达阈计数 → Active 行置 conflict 入人审
-                            # 队列（检索即隐、resolve dismiss 即恢复；去重
-                            # 计数防单点围剿）；0 = 整级关闭（缺省——负反馈
-                            # 止于观测的现状）
-actors_floor = 2            # distinct actors 下限（防单点围剿：单 actor 不隔离）
-window_days = 7             # 信号新鲜度窗（天，窗外不计——防陈年信号翻案）
 
 [governance]
 require_approval = []       # 要求审批的 scope 模式列表（前缀匹配语义与检索
@@ -318,7 +286,7 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # 非 procedural 写入自动批 active，显式配置优先）：
 # auto_approve_min_confidence = 0.8    # 主开关：落 pending 后
 #                          # confidence ≥ 阈值自动批 active（procedural 恒
-#                          # 豁免——SKILL.md 投影直达执行面；版本链可回滚 +
+#                          # 豁免——经 hook 目录直达 Agent 执行面；版本链可回滚 +
 #                          # memories.approved 审计）。阈值比较的是系统判定
 #                          # 的置信度——请求里自报的 confidence 不采信；
 #                          # 无判定器时置信度取缺省 0.5，判定失败留 pending
@@ -327,15 +295,7 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 #                          # 判定失败不自动批准（留在待审）
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（配套旋钮）：同 scope BM25
 #                          # top-5 任一分数 ≥ 此值 → 留人审（分数未归一，校准走
-#                          # /api/stats auto_review 质量三键回流）
-# dream 全自动失效（M101，缺省 false = feedback 隔离落 conflict 进人审——
-# 现状零漂移）：true 时直通 Archived（落款前缀不变，否决抑制照常生效），
-# 校准走 /api/stats invalidation 段（by_* + vetoed）
-# auto_invalidate = false
-# audit pass contradictory 置信门槛（M101，缺省不写 = 裁决按面值采信）：
-# LLM 裁决 contradictory 但 confidence 缺失或 < θ → 降级 unverifiable
-# 进人审（安全阀优先于自动归档；需 [llm.*] 在场）
-# audit_auto_confidence = 0.6
+#                          # /api/stats auto_review 质量两键回流）
 # 写入面原子化抽取（M102，缺省 false = 零漂移）：true 且 [llm.chat]
 # 在场时 memory_add 长文本经 LLM 拆 N 条原子事实（拆分非覆盖，产物全走
 # pending/auto-approve 门；解析失败/事实 <2 条回退原文单条 fail-open；
@@ -345,22 +305,7 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # extract_min_chars = 200
 # extract_max_items = 8
 
-[gen]
-l0 = true                   # 会话摘要端点开关（GET /api/l0）：false = 404
-                            #（配置性关停 = 能力不存在——端点不撒谎；lingtai
-                            # gen 侧降级省段）
-l0_sessions = 8             # 输入窗口：最近会话数 N（钳 ≥1；不足 N 返回现有
-                            # 全部）。依赖 [llm.chat]，结果按输入指纹缓存
-                            #（gen_cache 表，命中不触 LLM）
-l0_lines = 15               # 产出行数上限（system prompt 约束 + 服务端行数
-                            # 钳制）
-
 [search]
-exposure_log = true           # 检索曝光记档（spec 2026-12-08-exposure-signals）：
-                             # 用户面检索（REST /api/search 与 MCP
-                             # memory_search）每次落一条 memory.exposed 事件
-                             #（带 rank 的曝光分母——去偏/FSRS 燃料）；false =
-                             # no-op（events 增速的运维逃生舱）
 confidence_hint = true       # 检索低置信元信号（spec 2026-12-08-confidence-hint）：
                              # thin（返回 < 3）时响应附 retrieval 键；false = 恒缺席
 rerank_score_min = 0.0        # rerank 分数门阈值：精排 top 分 < 此值 → hint 加
@@ -482,11 +427,13 @@ interval_secs = 3600        # 清理循环间隔（秒；钳 ≥60——清理�
                             # 频次过高无收益）
 
 [mcp]
-skills_supply = true        # skills 供给开关：active procedural 记忆投影为
-                            # skills/resources 面供客户端发现加载；false =
-                            # 关闭 skills/resources capability 广告，四个供给
-                            # 方法直接请求也答 method_not_found（企业自审场景
-                            # 的来源管控——客户端只见工具面）
+skills_supply = false       # 原生 MCP skills 通道
+                            # （io.modelcontextprotocol/skills）：缺省关。想让
+                            # Claude Code / OpenCode 把 active procedural 记忆
+                            # 当原生技能装载时设 true（true = 广告
+                            # skills/resources 能力位并供给 skills/list、
+                            # skills/get、resources/list、resources/read；
+                            # false = 四方法答 method_not_found）
 
 [prospective]
 scan_secs = 60              # 到期触发扫描间隔（秒；钳 ≥30）：trigger_at 到期
@@ -496,14 +443,14 @@ scan_secs = 60              # 到期触发扫描间隔（秒；钳 ≥30）：tr
 
 [monitor]
 enabled = true              # dream 产出遥测门（SPC 收窄版）：纯消费 events 表
-                            # dream.encode 事件，两固定阈值规则越限 →
+                            # dream.encode 事件，三固定阈值规则越限 →
                             # monitor.alert 告警事件 + warn 日志（webhook 订阅
                             # 空 kinds 或 monitor.* 自动收到）；稳态零事件零日志
 scan_secs = 600             # 评估间隔（秒；钳 ≥60）；0 = 显式关闭
 zero_rounds = 2             # Rule A：per-owner 连续零产出轮阈值（有输入、零
                             # 产出、非全 dup 跳过——M106 形态签名）
-ewma_alpha = 0.3            # Rule B：EWMA 平滑系数（(0,1]；NaN/越界启动拒）
-error_ratio_max = 0.8       # Rule B：llm 错误率 EWMA 告警上限（[0,1]）
+ewma_alpha = 0.3            # Rule B、C：EWMA 平滑系数（(0,1]；NaN/越界启动拒）
+error_ratio_max = 0.8       # Rule B、C：编码调用错误率与写入时校验失败率的 EWMA 告警上限（[0,1]）
 cooldown_hours = 24         # 同 (rule, owner) 告警冷却（进程内存，重启重置）
 [events_retention]
 enabled = true              # events 分级保留（白名单制）：仅清 retire_days
@@ -513,6 +460,6 @@ enabled = true              # events 分级保留（白名单制）：仅清 ret
 interval_secs = 86400       # 清理循环间隔（秒；钳 ≥600——治理日批非紧急面）
 
 [events_retention.retire_days]
-"memory.exposed" = 30       # 高频遥测类：检索曝光明细（分母聚合后价值衰减）
-                            # → 30 天窗口；0 = 该 kind 不清。扩白名单加行即得
+"memory.exposed" = 30       # 检索曝光已退役，无新写入；缺省项只为排空存量
+                            #（30 天窗口；0 = 该 kind 不清）。扩白名单加行即得
                             # （如 "memory.due" = 90——到期触发历史，审计价值低）

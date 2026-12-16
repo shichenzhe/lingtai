@@ -98,13 +98,13 @@ QA 面复用同一批旗标与注入（§1.3）。
 - `--k`——recall@k 列表。有效域 **1..=1000**：越界值**滤除**（非钳制——越界 k 丢弃不折边界），全滤空报错；上限 1000 为深召回读数（R@200+）与宽 QA 上下文臂（`--k` 抬检索 limit）而设。`--json`——机读输出；`--seed` / `--adopt`——播种控制。
 - `--embedding-url` / `--embedding-model`——把向量路指向嵌入端点。
 - `--pg-dsn <DSN>`——临时 serve 起在 PG 后端（`[storage.postgres] dsn`；BM25 缺省走 pg_search 主路径，`max_pool = 2`）；与 `--data-dir` 互斥。每次评测要求**空库**（非空即报错——多臂对比每臂独立 database）；advisory lock 按库隔离，同实例其他库上的 lingtai serve 不冲突——只是不得与评测共用同一个库。
-- `--sow memory|pipeline`（缺省 `memory` = 零漂移）——播种形态：`pipeline` 把语料当会话重放（生产切段器 → 显式事件时间 `POST /api/transcripts`；段↔轮覆盖成为 gold 事实源，打分口径见 §2.1 的 M91 块；T/D/H 三臂只差 `LINGTAI_EVAL_EXTRA_TOML`）。
+- `--sow memory|pipeline`（缺省 `memory` = 零漂移）——播种形态：`pipeline` 把语料当会话重放（生产切段器 → 显式事件时间 `POST /api/transcripts`；段↔轮覆盖成为 gold 事实源，打分口径见 §2.1 的 M91 块；T/D/H 三臂只差 `LINGTAI_EVAL_EXTRA_TOML`）。2026-12-15 起 encode 的写入时校验缺省开：判相反且给不出更正的候选落 pending、退出可见集——复现校验上线前的读数，在 `LINGTAI_EVAL_EXTRA_TOML` 已有的 `[dream]` 段里加 `audit_on_write = false`（保留其 `schedule_secs`——播种臂的短调度只来自 extra）。
 - `LINGTAI_EVAL_EXTRA_TOML`——注入任意配置段；A/B 权重/rrf_k/type_weights 与 QA judge 所需 `[llm.chat]` 段的官方途径。当它自带 `[llm.embedding]` 段时，该段优先于 `--embedding-url`/`--embedding-model` 参数段——直接文本拼接会产生 duplicate-key TOML 解析错。`dims`/`query_prefix` 只能经此通道注入。`--sow pipeline` 时 eval 侧另读其 `[search] transcript_enabled` 自动选打分轨（T/H = 段打分，D = 指针回溯，见 §2.1）。
 
 ### 1.5 执行效率规则
 
 - `--data-dir <PATH>`——预热库跨臂复用。目录含 `eval-seed-map.json` 语料指纹，双守卫明确报错。**铁律：多臂每臂 `cp -r` 副本**——检索命中触发 `touch_accessed` 回写，共享路径会互相污染 recency 记录。
-- `--warmup-secs <N>`——memory 播种臂：图边集收敛等待，8 样本轮询 `/api/graph`，连续两间隔三读数持平即收敛；配 `[llm.chat]` 让 link pass 产边后才有意义。`--sow pipeline` 臂换 encode 目标制：轮询 `GET /api/dream/runs` 全量累计 `dream.encode` 的 `transcripts_scanned` 至播种段数——确定性目标而非间隔持平（stats 的逐轮读数在 LLM 轮在飞期间恒持平会伪收敛；§2.1 消融实测发现）。
+- `--warmup-secs <N>`——播种/复用完成后、首查询前，**管线播种**臂等 encode 目标：轮询 `GET /api/dream/runs` 全量累计 `dream.encode` 的 `transcripts_scanned` 至播种段数——确定性目标而非间隔持平（stats 的逐轮读数在 LLM 轮在飞期间恒持平会伪收敛；§2.1 消融实测发现）。记忆播种臂没有预热等待：它原有的图边集轮询已随记忆边图谱于 2026-12-14 退役，带了这个旗标只在 stderr 打一行提示。
 - 播种/异质化并发 8，**打分保持串行**——recency 回写时序是跨臂可比性前提。
 - LLM 臂提速另见 `[llm.chat] enable_thinking`。
 
@@ -117,11 +117,13 @@ lingtai eval --encode-quality            # 金标内嵌于二进制
 lingtai eval --encode-quality --encode-gold-file ./my-gold.json   # 覆盖语料（消融对照）
 ```
 
-- **执行链**：自起临时 serve 且 dream 调度调短（`schedule_secs = 1`；`LINGTAI_EVAL_EXTRA_TOML` 已带 `[dream]` 段时让位），逐金标 case 播种为 transcript（`machine = "eval-q"`、`session_id = case id`），等 `dream.encode` 累计扫描数收敛（与 `--sow pipeline` 同一 warmup），按 `lt:t:eval-q:<case>:` source 前缀取该 case 的 active 记忆，交 LLM judge 对照金标判分。
+- **执行链**：自起临时 serve 且 dream 调度调短（`schedule_secs = 1`；`LINGTAI_EVAL_EXTRA_TOML` 已带 `[dream]` 段时评测臂不再自己追加——这一段必须自带 `schedule_secs = 1`，否则调度停在缺省间隔、每个 case 都等超时、产出全空），逐金标 case 播种为 transcript（`machine = "eval-q"`、`session_id = case id`），等 `dream.encode` 累计扫描数收敛（与 `--sow pipeline` 同一 warmup），按 `lt:t:eval-q:<case>:` source 前缀取该 case 的 active 记忆，交 LLM judge 对照金标判分。
 - **三读数**（case 级宏平均；`None` = 分母为零，非 0 分）：`gold_recall` = Σ(covered + 0.5·partial)/Σgold；`precision` = Σ(covered + 0.5·partial)/Σproduced（produced = 0 的 case 不进分母）；`empty_case_pass` = 期望空 case（纯闲聊）中实际零产出的比率。judge 失败 fail-open：该 case 计 `judge_error`、剔出三指标分母、单列计数。
 - **judge 防自相矛盾**：金标 idx 去重（重复条目不 double-count）；同一产出既被金标引用又被判 spurious 时按金标覆盖优先（precision 保守方向）。
+- **判分输出额度**：判分调用的输出上限是 `JUDGE_MAX_TOKENS = 8192`（2026-12-15 从字面量 2048 提高）。思考模型做判分时先花大约 800–2900 个 token 推理再出判决 JSON；2048 下探针 20 次调用里 4 次被截断、正文回空，被截断的 case 按 fail-open 退出分母，`precision` 随之在两遍之间跳。带 `judge_errors > 0` 的读数（批 F 行为门的第一遍：每遍 3–5 / 19）在 `precision` 上与之后的不可比；不带思考的判分模型不受影响。
 - **金标语料**：`crates/lingtai-cli/src/cli/commands/eval/encode_gold.json`，19 条七类（工程决策 / 用户偏好 / 时间约束 / 多主题 / 闲聊空 gold / 已撤销最终态 / 敏感信息 redact）。分布由测试锁。**维护只走人工 PR**：`lingtai eval --draft-gold <transcript.txt>` 起草（LLM 草标到 stdout）、人工修正确认后并入——建库 LLM 不进读数链。
 - **不进 CI**：与 QA judge 同规——真 LLM 读数人工记录于此、不设门禁。
+- **写入时校验（2026-12-15 起缺省开，奥卡姆批 F）**：评测臂自起的临时 serve 跑的是生产调度器，encode 每条候选记忆入库前对照源段原文裁决一次——判相反且给不出更正的候选落 pending、从取数面消失（评测臂只取 `status=active`），换了更正的候选正文是更正，每条候选多一次打 `chat_small` 的判别调用。下面的读数取自校验上线之前；复现它们须经 `LINGTAI_EVAL_EXTRA_TOML` 注入 `[dream]\nschedule_secs = 1\naudit_on_write = false`。量「某一个开关」的增量也靠同一注入：评测臂的 serve 缺省把其余 dream pass 全开（升级 / 归并 / 画像各按缺省窗口；晋升自 2026-12-16 起缺省关——奥卡姆批 H——不受控的臂不再跑它，实验经 `LINGTAI_EVAL_EXTRA_TOML` 显式关它则幂等无害）、调度 1 秒一轮，不显式关掉就会一起跑；注入的 TOML 一旦带了 `[dream]` 段，`schedule_secs = 1` 也必须在里面（评测臂不再自己补，缺了它调度不会在 case 的预算内触发、产出全空）。写入时校验自身的开 / 关对照记在 §2 的批 F 行为门（2026-12-15）。
 - **首跑读数**（2026-12-06，本地 Qwen3.6-35B-A3B-4bit 兼作 encode 与 judge，`enable_thinking = false`）：`gold_recall=0.889 precision=0.667 empty_case_pass=3/3 judge_errors=0`（19/19 判分）。发现：两个 sensitive 类 case **零产出**——encode 对含明文凭据的 transcript 整段丢弃，非密钥事实（限流、备份策略）连带损失（观察项，留待后续 encode 批）；闲聊噪声抑制 3/3；spurious（6/24）多为多主题/决策类的复述型拆分。
 - **脱敏认知编码（2026-12-07 修订）**：根因复核反转了先前的机制表述——管线**早已全链替换式**（ingest scrub / 输入侧先脱敏后截断 / 产出侧替换），真因是 encode **模型见到 `[REDACTED:*]` 标记放弃整段**。修复经控制实验矩阵收敛为**三件套**（同 case 同模型各 3 采样）：仅 system 增补段 0、仅 user 说明前缀 0/3、双路说明 2/3、user 说明 + 标记内联自解释 2/3、**三件齐 3/3**。终形态：(1) 标记自解释——`[REDACTED:<类>（此处原为敏感信息，已由系统脱敏移除）]`（`redacted_marker` 单点模板）；(2) system 面脱敏增补段（随 redact 旗标门）；(3) user 消息条件说明前缀（仅段内实际含标记时）。终验（四发）：`gold_recall=0.944`（+5.5pp——sensitive 首次出活，`secret-api-key-noise` PROD=2/COV=1/MISS=0）、`precision=0.607`、`empty_case_pass=3/3`；另一 sensitive case（`secret-db-password-redact`）仍 PROD=0（概率残留——模型对密码类段更易放弃；已知边界记档）。安全面双核：产出记忆零凭据回显、零标记复述。
 - **quality audit 行为门读数（2026-12-09；记在本臂旁）**——**历史读数（该 pass 已于奥卡姆批 A 退役）**：dream `quality` pass 的判定 prompt 上真模型（Qwen3.6-35B-A3B-4bit；sqlite 临时库，`quality_sample = 5`；五型各 2 条种子，含设计好的 stale/trivial 面）——10/10 采样且可解析（`errors=0`、`skipped_parse_fail=0`），trivial 检出 2/2 零误报，stale 检出 0/2（保守方向漏报——已知边界：没有底账可对照时 stale 本就是弱判据）。
@@ -420,6 +422,19 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 统计诚实：n=218，点估计为正不构成强显著（+7 题 ≈ 0.94σ）；生成与判分同模型（§1.3 同模型局限）；强化路径（多 seed / 异模型 judge / 分 subset 归因）仍开放。
 
+### 2.5bis 实体图谱读数做实（奥卡姆批 I，2026-12-16）
+
+批 I「entity 读数做实」三面读数（评测批、产品代码零改动——唯一代码是 eval 侧 `--qa-context-graph` 臂与 `LINGTAI_EVAL_JUDGE_TOML` 判分端点分离；spec `docs/specs/2026-12-16-occam-i-entity-readings.md`，数字全取自脚本输出）：
+
+**仪器**：生成/抽取 `new-api-my/glm-5.4`、判分 `new-api-my/glm-4.7`（跨版本分离——代理清单内跨家族不可得：思考模型在 8-token 判分预算下正文恒空）；检索**纯 BM25**（代理无 embedding 路由——与 §2.5 混合形态的仪器差异，绝对值更低）。语料 LoCoMo 5 会话（3342 轮）`--sow pipeline` 播种，**评测专用域适配 `[dream] encode_prompt`** 蒸馏（生产 coding-Agent 契约在生活方式语料上结构性低蒸馏——批 J M91 教训；首跑用生产契约英译撞 0.0888 地板〔170 段仅 113 条记忆〕，域适配版 1346 条复现批 J 密度）。母库 1347 记忆 / 1173 实体（R-I-9 覆盖洞的仪器侧 scope 手术归一）；题集 1120 确定性子采样 600（RNG42 分类保比例）；母库副本 × 双臂 × 3 重跑，graph 臂唯一差异 = 上下文追加 graph_hits 三元组块。
+
+- **I-A 抽取质量（模型人审）**：实体 57/60 = **95.0%**、关系 108/113 = **95.6%**（度数 20/20/20 分层 + predicate 保比例、盲序、逐条对照源记忆全文；佐证：中文母库 98.3%/99.1%、直译母库 100%/99.1% 三库一致）。错误面：类型错 3（游戏→技术、狗→其他、avatar→模块）、关系曲解 5（家庭活动归个人、经历→位于、写「关于」≠「撰写」、猜测实化、研究≠创作）。
+- **I-B 双臂增益**：三轮臂差 **+15.70 / -1.11 / +18.31pp（均值 +10.96pp）**。预登记线①（逐重跑全同号且均值 ≥+3.2pp）**按字面不过**——q2 轮反号，该轮 control 基线异常高（0.4507 vs 0.2394/0.2356；判分端点直测稳定，摆动在生成端：temperature 0.2 × 代理不稳定 × partial 判 0 严判口径）；预登记线②（B 类找回 ≥2 条全 miss 题）**6 题 multi-hop 三重跑 control 全 0 → graph 全 1，远超线**——两线过其一，**增益成立（R-I-14）**。附加：三轮皆 0→1 共 23 题 vs 三轮皆 1→0 仅 1 题；multi-hop 分层三轮全正 +24.6/+26.3/+31.8pp、cat3 全正 +19.2/+20.8/+23.1pp；cat2（时序）≈0——图块无日期面，机理自洽。机理画像（图块重放）：字面供给 gold 是少数（q1 翻正题 8/69），主体是三元组并列呈现对聚合型查询（枚举散落事实）的组织辅助。
+- **I-C 成本**：entity 抽取 = prompt 789,498 + completion 127,912 tokens（1347 条记忆首扫单进程）≈ **68.3 万 tokens/千条记忆**；497 条 `memories.approved` 逐记忆写入事件。encode 面 tokens 与判同级②占比因收样时序缺陷丢失（metrics 进程内计数器、母库两阶段两进程、收样只在末程）——记仪器欠账，encode 成本外推引 §2.6（模型不同记差异）。
+- **预登记判定矩阵（R-I-1）落裁定**：I-A ≥80% 且 I-B 过线 → **entity 保留可选（缺省关），读数入档「价值成立、显式开」**；退役不触发。
+- **产品级发现（R-I-9，对后续批次的权重不亚于读数）**：entity 图谱对 transcripts 主路径**结构性不可见**——蒸馏记忆落 `personal:<owner>:<project>` 子 scope 而 entity 扫描是精确基 scope 匹配（entity.rs:318-324），生产面经 hooks/ingest 的蒸馏记忆永远进不了实体图。本批以仪器侧 scope 手术绕过；**上述读数代表「覆盖洞修复后」的上界**，生产实际收益在洞修复前到不了此读数。修复属产品代码变更，交总账裁定。
+- 重跑方差警示（复跑本仪器者）：代理生成端下 control 基线自身在重跑间摆 ±21pp（0.24 → 0.45 → 0.24）；轮内 ~25 分钟窗口的配对臂差吸收一部分（q2 反号即残余）。本仪器上的双臂结论应立在「配对臂差 + 稳定找回集」上，永不立在单轮绝对分上。
+
 ### 2.6 occurred_at 行为门（2026-12-13）
 
 批 J（`occurred_at`，业务发生时间）的三道真模型行为门，设计与通过线见 `docs/specs/2026-12-13-occam-j-occurred-at.md` §五。下面的数字全部取自脚本输出。
@@ -528,7 +543,7 @@ B-3——查询改写出时间窗的 253 题（`none 1733 / abs 246 / rel 7`；�
 
 带日期命中的占比：探针 top-5 命中的去重记忆行 940 条，其中发生时间 ≠ 创建时间的 940 条。
 
-**行为门 C——工具描述驱动的 Agent 行为**。无头 `claude -p`，只挂 `lingtai` 这一个 MCP 服务（`--setting-sources "" --strict-mcp-config --tools "" --allowedTools mcp__lingtai`，`--max-budget-usd 0.5`），每个场景五份采样。每份采样的 `system/init` 事件都核过：只挂 `lingtai`、十四件工具、没有 skills 与 slash commands。工具描述里不带示例值，所以 C1 只有在 Agent 自己带上发生时间时才会过。
+**行为门 C——工具描述驱动的 Agent 行为**。无头 `claude -p`，只挂 `lingtai` 这一个 MCP 服务（`--setting-sources "" --strict-mcp-config --tools "" --allowedTools mcp__lingtai`，`--max-budget-usd 0.5`），每个场景五份采样。每份采样的 `system/init` 事件都核过：只挂 `lingtai`、十四件工具（测量时的件数——其中两件已于 2026-12-13 随反馈线退役，现行件数见 [api.zh-CN.md](api.zh-CN.md) §3）、没有 skills 与 slash commands。工具描述里不带示例值，所以 C1 只有在 Agent 自己带上发生时间时才会过。
 
 | 场景 | 通过线 | 读数 | 判定 |
 |---|---|---|---|
@@ -668,12 +683,95 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 **变异核验**（终版代码上 22 个变异；逐变异日志在本机临时目录，不入库）。17 个被用例杀掉：`CacheDirectory` 的契约（WORM 与其错误变体、其它 IO 错误、改名换成拷贝、失败不清临时文件、已有也覆盖新建、没有也只打开、撞名直接报错、不设属主读写权限、撞名时删掉别人的残件）、接线（任一索引接回 `MmapDirectory`）、重建开头的 `delete_all_documents` + 提交（任一索引）、打开失败后的清目录（任一索引），以及把首稿的错原样做回去（截段文件时连 `.managed.json` 一起截——哨兵断言报「走错自愈路径」）。一个靠失败加挂起暴露：不走临时文件直接写目标会让 17 条用例失败、一条空转（靠执行器的超时兜住）。四个按设计存活：收尾不 flush（预期等价）、空操作对照、把那个错做回去并去掉哨兵断言（双重变异，证明抓它的正是这条断言）、`sync_directory` 加回去（本机每次提交多 3–5 毫秒，落在负载噪声里——唯一不是对照的存活者）。
 
 **注意。** 只在 macOS 上实测，那里逐文件 `F_FULLFSYNC` 是主要成本；Linux 与 Windows 未实测。检索延迟没有超出机器噪声的变化（标准仪器上 p50 16.2 → 18.6 ms）。首笔代码提交的说明把刷写次数说少了（「七八个文件」），给 `open_or_create` 写的理由也是错的；两处都在账本的「落地差异与改判」里更正。
+### 2.9 写入时校验行为门（2026-12-15）
+
+批 F（encode 的写入时校验，取代抽查 pass）的三道真模型行为门，设计与通过线见 `docs/specs/2026-12-15-occam-f-write-time-check.md` §五。下面的数字全部取自脚本对运行产物的输出（驱动脚本留在会话本机，不入库）。
+
+**仪器。**
+
+- 模型：本机 omlx `Qwen3.6-35B-A3B-4bit`（编码；配置了 `enable_thinking = false`，端点照常推理——见文末的注意事项）；判别模型 F-B-1 与 F-B-2 用 `glm-5.4`，F-B-3 用 `glm-5.3-flash`。
+- 语料：测量用的 75 段会话，分两片（s1 = 36 段、s3 = 39 段）。每次 encode 都在一个空的私有 serve 上跑，四个计数取自这一次运行的 `dream.encode` 事件。
+- 跑了两遍，通过线与遍数不变。第一遍用 `c603c733` 的发布版二进制——整分支终审的修复之前（事件上没有留痕键、校验块还内联在 `encode.rs` 里、评测判分的输出上限还是 2048）；第二遍用最终代码尖端 `09b5c027` 的发布版二进制。
+
+**F-B-1 端到端残余率。** 每次 encode 之后，把这次运行库里的 active episodic 记忆全部交给旧冻结二进制的抽查 pass 复判一轮（同一判别模型、同一 prompt）。通过线：复判里相反与不可证合计不超过复判条数的 3%；`check_errors / check_checked ≤ 5%`。
+
+| 遍 | 片 | 段 | 创建 | 校验 | 更正 | 留审 | errors | 编码秒 | 复判 | 拦 | 残余（线 3%）| errors / checked（线 5%） |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `g2s1` | 36 | 136 | 135 | 5 | 0 | 1 | 755 | 122 | 1 | 0.82% | 0.74% |
+| 1 | `g2s3` | 39 | 166 | 165 | 7 | 0 | 1 | 914 | 154 | 2 | 1.30% | 0.61% |
+| 1 | 两片合计——**PASS** | 75 | 302 | 300 | 12 | 0 | 2 | 1669 | 276 | 3 | **1.09%** | **0.67%** |
+| 2 | `h2s1` | 36 | 127 | 127 | 3 | 0 | 0 | 815 | 112 | 1 | 0.89% | 0.00% |
+| 2 | `h2s3` | 39 | 160 | 158 | 4 | 0 | 2 | 3274 | 145 | 0 | 0.00% | 1.27% |
+| 2 | 两片合计——**PASS** | 75 | 287 | 285 | 7 | 0 | 2 | 4089 | 257 | 1 | **0.39%** | **0.70%** |
+
+第 1 遍：**PASS**——残余 1.09%（复判 276 条里拦 3：相反 1、不可证 2；线 3%）；errors / checked 0.67%（300 条里 2 条；线 5%）；编码调用丢失 0 次；每片都核过「复判 + 跳过 = active episodic」（合计跳过 0 条）。
+
+第 2 遍：**PASS**——残余 0.39%（复判 257 条里拦 1：相反 1、不可证 0；线 3%）；errors / checked 0.70%（285 条里 2 条；线 5%）；编码调用丢失 0 次；每片都核过「复判 + 跳过 = active episodic」（合计跳过 0 条）。
+
+**F-B-2 `lingtai eval --encode-quality`，校验开对关。** 19 个 case、18 条金标，每次运行同一个编码模型，两臂都关掉其余四个 dream 管道。通过线：校验开的时候 `gold_recall` 比关低不超过 5 个百分点、`precision` 低不超过 2 个百分点；同一配置两遍之间的差当噪声尺子。
+
+| 遍 | 臂 | 秒 | gold_recall（%） | precision（%） | 金标 / 产出 | judge_errors | 臂内：创建 / 校验 / 更正 / 留审 / errors |
+|---|---|---|---|---|---|---|---|
+| 1 | off `b2-off-1` | 214 | 100.00 | 115.38 | 18 / 19 | 3 | 19 / 0 / 0 / 0 / 0 |
+| 1 | on `b2-on-1` | 264 | 100.00 | 92.31 | 18 / 23 | 5 | 23 / 23 / 0 / 0 / 0 |
+| 1 | off `b2-off-2` | 212 | 100.00 | 86.67 | 18 / 23 | 4 | 23 / 0 / 0 / 0 / 0 |
+| 1 | on `b2-on-2` | 244 | 100.00 | 92.86 | 18 / 22 | 4 | 22 / 22 / 0 / 0 / 0 |
+| 2 | off `f2-off-1` | 226 | 97.22 | 79.55 | 18 / 22 | 0 | 22 / 0 / 0 / 0 / 0 |
+| 2 | on `f2-on-1` | 316 | 100.00 | 72.00 | 18 / 25 | 0 | 25 / 25 / 0 / 0 / 0 |
+| 2 | off `f2-off-2` | 220 | 100.00 | 81.82 | 18 / 22 | 0 | 22 / 0 / 0 / 0 / 0 |
+| 2 | on `f2-on-2` | 300 | 97.22 | 79.55 | 18 / 22 | 0 | 22 / 22 / 1 / 0 / 0 |
+
+第 1 遍——**按字面 FAIL**：gold_recall 关 100.00 / 100.00、开 100.00 / 100.00（开 − 关 +0.00 个百分点，线 5）；precision 关 115.38 / 86.67、开 92.31 / 92.86（开 − 关 −8.44 个百分点，线 2）；噪声尺子：关臂两遍之差 28.72、开臂两遍之差 0.55 个百分点；产出条数 19 / 23 / 23 / 22；judge_errors 3 / 5 / 4 / 4。各遍里等 encode 收敛而超时的 case 数（标签 收敛数/超时数）：第一遍没有落盘。机制读数——开臂两遍合计 45 / 45 / 0 / 0 / 0（创建 / 校验 / 更正 / 留审 / errors）。
+
+第 2 遍——**按字面 FAIL**：gold_recall 关 97.22 / 100.00、开 100.00 / 97.22（开 − 关 +0.00 个百分点，线 5）；precision 关 79.55 / 81.82、开 72.00 / 79.55（开 − 关 −4.91 个百分点，线 2）；噪声尺子：关臂两遍之差 2.27、开臂两遍之差 7.55 个百分点；产出条数 22 / 25 / 22 / 22；judge_errors 0 / 0 / 0 / 0。各遍里等 encode 收敛而超时的 case 数（标签 收敛数/超时数）：f2-off-1 19/0 / f2-on-1 19/0 / f2-off-2 19/0 / f2-on-2 19/0。机制读数——开臂两遍合计 47 / 47 / 1 / 0 / 0（创建 / 校验 / 更正 / 留审 / errors）。
+
+这两遍怎么读。gold_recall 两遍都没有少（开 − 关 +0.00 与 +0.00 个百分点）。precision 两次都低过 2 个百分点的线（−8.44 与 −4.91 个百分点），机制读数指向同一个解释：校验在这份语料上没有拦下任何一条——两遍的开臂合计校验 92 条，留审 0、失败 0、更正 1——评测只数 active 条目，更正过的与调用失败后照写的都照常入库，只有留审会让条目不进产出，而这些运行里一条也没留审：校验没有改变任何一次运行的产出条数，precision 的差就在这里：第二遍四遍的金标覆盖（整条覆盖加半条）都在 17.5–18.0 之间，校验开的一次运行产出 25 条、其余三遍是 22 条。两臂各两遍、每次产出二十来条，一条产出就是约 4–5 个百分点：把第二遍的四遍任意分成两组，3 种分法里有 2 种的组间差不小于观测到的差——这个设计分辨不了这个量级。第一遍的数字同样不能照面值读：判分上限 2048 下每遍有 3–5 个 case 回空正文、被剔出分母。按预定线记 FAIL；这道门的去留由用户裁定（规格 §八）。
+
+**F-B-3 判别模型换 `glm-5.3-flash`（只记读数，不设通过线）。** 语料与编码模型同 F-B-1，只换判别模型（glm-5.4 的行就是 F-B-1 的 encode 运行）。
+
+| 遍 | 判别 | 片 | 段 | 创建 | 校验 | 更正 | 留审 | errors | 编码秒 | 判别输出 token |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | glm-5.4 | `g2s1` | 36 | 136 | 135 | 5 | 0 | 1 | 755 | 19723 |
+| 1 | glm-5.4 | `g2s3` | 39 | 166 | 165 | 7 | 0 | 1 | 914 | 28537 |
+| 1 | glm-5.4 | 两片合计 | 75 | 302 | 300 | 12 | 0 | 2（0.66%） | 1669 | 48260（每次约 160） |
+| 1 | glm-5.3-flash | `g3s1` | 36 | 130 | 129 | 5 | 0 | 1 | 1688 | 105845 |
+| 1 | glm-5.3-flash | `g3s3` | 39 | 166 | 161 | 7 | 0 | 5 | 2054 | 124507 |
+| 1 | glm-5.3-flash | 两片合计 | 75 | 296 | 290 | 12 | 0 | 6（2.03%） | 3742 | 230352（每次约 778） |
+| 2 | glm-5.4 | `h2s1` | 36 | 127 | 127 | 3 | 0 | 0 | 815 | 20295 |
+| 2 | glm-5.4 | `h2s3` | 39 | 160 | 158 | 4 | 0 | 2 | 3274 | 24868 |
+| 2 | glm-5.4 | 两片合计 | 75 | 287 | 285 | 7 | 0 | 2（0.70%） | 4089 | 45163（每次约 157） |
+| 2 | glm-5.3-flash | `h3s1` | 36 | 137 | 135 | 4 | 0 | 2 | 1734 | 97382 |
+| 2 | glm-5.3-flash | `h3s3` | 39 | 165 | 162 | 5 | 0 | 3 | 2292 | 123791 |
+| 2 | glm-5.3-flash | 两片合计 | 75 | 302 | 297 | 9 | 0 | 5（1.66%） | 4026 | 221173（每次约 732） |
+
+整轮编码耗时，flash 对 glm-5.4：第一遍两片各 2.236 / 2.247、两片合计 2.242；第二遍的耗时不报（两臂不在同一个时间窗，见下文）。判别输出 token 总量：4.77 倍 / 4.90 倍（第一遍 / 第二遍）。更正条数，glm-5.4 对 flash：12 对 12、7 对 9（第一遍、第二遍）。
+
+失败原因（日志去色后按原因计数）。第一遍——glm-5.4：`g2s1`: 校验失败 判决值不认识 ×1；`g2s3`: 校验失败 判决值不认识 ×1；flash：`g3s1`: 校验失败 超时 ×1，编码失败 空正文 ×1；`g3s3`: 校验失败 空正文 ×4，校验失败 超时 ×1（编码调用回空正文意味着那一段的提炼丢了——水位线照推）。第二遍——glm-5.4：`h2s3`: 校验失败 判决值不认识 ×1，校验失败 超时 ×1；flash：`h3s1`: 校验失败 空正文 ×1，校验失败 超时 ×1；`h3s3`: 校验失败 空正文 ×1，校验失败 超时 ×2。
+
+更正条数：flash 两遍 12 / 9，glm-5.4 两遍 12 / 7。调用失败：flash 6 / 5 条（占 checked + errors 的 2.03% / 1.66%），glm-5.4 2 / 2 条（0.66% / 0.70%）。每次判别的输出 token：flash 是 glm-5.4 的 4.87 / 4.65 倍。整轮耗时只报第一遍：两片各 2.24 / 2.25 倍、合计 2.24 倍；第二遍不比——glm-5.4 那一遍的 h2s3 有一轮是在机器装 Xcode 期间跑的（74 条用了 2792 秒，第一遍同一片最慢的一轮 492 秒），flash 两片又与它不在同一个时间窗。两个判决器更正的不是同一批原稿：两片上 flash 更正的原稿里各有 0 / 0 条与 glm-5.4 更正的原稿相近（文本相似度 ≥ 0.8）——两臂出自各自的编码遍，更正条数只能按数量比。两遍的更正条数相近，读数不支持「弱判别模型检出更低」；条数相近不等于检出相当——两边没有在同一批原稿上比过。读数里确定的差别是 flash 的调用失败更多、每次判别的输出 token 更多。
+
+**注意事项。**
+
+- 本机端点不认任何关思考的写法（试了六种）：其中 2 种把 1024 的输出额度用完、正文为空，其余 4 种正文只有 52 个字符，而每次都先产出 1405–3662 字符的推理。这里的读数都是在「编码模型在推理」的状态下取的。它也是思考模型做判分 / 判决要留足输出额度的原因（批 E 的 `JUDGE_MAX_TOKENS`、本批写入时校验的 4096 与评测判分的 8192——§1.6），也是编码调用偶发回空或超时的原因。
+- F-B-2 的仪器在两遍之间换过：第一遍判分的输出上限是字面量 2048（回空正文），第二遍是 `JUDGE_MAX_TOKENS = 8192`。两遍的 precision 不可直接比（§1.6）。同一批 case 的探针：上限 2048 时 15 次调用 4 次回空，8192 时 0 次（跑完的调用在 2048 下用到 1277–2048 个输出 token，8192 下 1162–2911）。
+- 19 个 case、18 条金标，粒度很粗：一条金标是 5.56 个百分点的召回，所以「召回低不超过 5 个百分点」等于一条金标都不能丢；在这个分母量级上多一条产出 precision 就动好几个百分点——关臂的两遍之差就是这个量级。
+- 判别模型偶尔把 verdict 写成中文（`"一致"`）：解析成不认识的判决，条目照写，这次调用计进 `check_errors`。
+- `LINGTAI_EVAL_EXTRA_TOML` 一旦带 `[dream]` 段，评测臂就不再自己追加 `schedule_secs = 1`——这一段必须自带它，否则每个 case 等超时、产出全空（§1.6）。
+
+### 2.10 MCP 面团队权限行为门（2026-12-15）
+
+奥卡姆批 G（`/mcp` 直连面从本人库钳制改为 REST 同款角色模型；最终尖端 `dff5b365`）的三道门；通过线先于任何读数预登记在 SDD 账本：
+
+- **G1 两面一致**（确定性，真 serve）：同一身份经直连 `/mcp` 的 `memory_search` 与经 REST `/api/search` 的命中 id 集合相同——四个用户 × 缺省与显式 scope 共 63 项，0 项未过；他人个人库的行从不出现。记录项（不设门）：改前二进制的直连面对 `personal:bob*` 会命中 `personal:bob2` 的行——改前既有的两面不一致，改后由行级可见谓词收口。
+- **G2 角色矩阵**（确定性）：reader / writer / admin 在团队库上各按其角色行事、private 团队对非成员关闭——18 项，0 项未过；超管与无鉴权部署与改前二进制逐字节相同（4 项）；团队 admin 的提醒确认 PASS。
+- **G3 真客户端核实**：无头 Claude Code 持普通用户令牌直连 `/mcp`——只写在团队库里的事实 3 / 3 找到（三次都经不带 scope 的跨库 `memory_search`）；往只有读权的团队库写一条 3 / 3 被拒（文案为「身份无权」），全库底账零新增。读数出自 `b1ffea6e` 的发布版——其后唯一的生产改动是 `memory_get` 的取快照顺序（无行为差）；G1 / G2 在最终尖端的二进制上重跑 PASS。
+- 同一尖端上的全量门：**2349 / 101 个测试目标 / 0 失败**（批 F 的 2337 / 100 净增 12——`tests/mcp_team_access.rs` 6 例 + `access_tests.rs` 8 例 − 删掉的 2 个 resolve_scope 用例——测试目标 +1）；验收 ALL PASS。单元级角色矩阵在 `crates/lingtai-mcp/src/access_tests.rs`（8 例），wire 级族在 `tests/mcp_team_access.rs`（6 例；§4.2）。
 
 ## 3. 全量测试标准
 
 ### 3.1 标准与入口
 
-全量标准：**2440 个测试通过 / 103 个测试目标**（校准于 2026-12-14，BM25 大小写折叠批与 SQLite 索引提交批一同落到 main 的合并点——与索引提交批分支尖端的 2440 / 103 相同，那一点的树与合并结果逐字节相同；它又在 2428 / 103（大小写折叠批的分支尖端）之上多 12 个用例，而那一点又在 2421 / 103（登录限流遗留项批的合并点）之上多 7 个用例，再往前是 2407 / 102（登录失败限流批合并点）之上多 14 个用例与 1 个目标；再往前是 2026-12-13 的 2362 / 101（occurred_at 批合并点）与 2339 / 100（会话结束 hook 批在 main 上的合并点——该批收口记档写 2371 / 102，是量在它自己的分支上、早于批 A 退役两个 dream 测试文件），再往前是 2026-12-05 的 1944 / 82——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
+全量标准：**2319 个测试通过 / 98 个测试目标**（校准于 2026-12-16，奥卡姆批 H（promote 降可选、generate 收缩、pull 与 L0 退役）的最终尖端 `b3f07fa0`——较上一校准净减 42 例、测试目标 −3〔三个删除的服务端测试文件〕；上一校准是批 D′（install 缺省直连）最终尖端 `23037c46` 的 2361 / 101（净增 12 个 install 用例、目标数不变），再往前是批 G（MCP 面团队权限）的 2349 / 101、批 F（写入时校验取代抽查 pass）的 2337 / 100；批 E 的代码尖端 `e021c2d2` 读 2342 / 100——本批净减 5 个用例（测试属性行删 34、增 29），测试目标数不变（`tests/audit_pass.rs` 换成了 `tests/write_check.rs`）；再往前，批 E 的合并点 `13626030`（2026-12-14）读 2319 / 100——主干 `6aef3cf2` 合进批 D 尖端 `69bba22a`；三处读数对账恰好相抵：主干在登录限流遗留项批合并点读 2421 / 103、批 D 代码尖端读 2305 / 99、共同基数 2407 / 102，2421 + 2305 − 2407 = 2319、103 + 99 − 102 = 100；批 E 在合并点之上净增 23 个用例（2319 → 2342，测试目标数不变）。奥卡姆批次线之前，依次是 2026-12-13 的 2362 / 101（occurred_at 批合并点）与 2339 / 100（会话结束 hook 批在 main 上的合并点——该批收口记档写 2371 / 102，是量在它自己的分支上、早于批 A 退役两个 dream 测试文件），再往前是 2026-12-05 的 1944 / 82——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
 
 标准入口 `scripts/test-all.sh` 四段：
 
@@ -695,18 +793,17 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 
 ### 3.3 特性族清单
 
-**代表性摘录，非穷尽**——完整覆盖面以 `test-all` 输出为准；每里程碑新增的测试族记入 SDD 账本（§6）。早期五族保留原貌：
+**代表性摘录，非穷尽**——完整覆盖面以 `test-all` 输出为准；每里程碑新增的测试族记入 SDD 账本（§6）。早期五族中四族保留原貌；反馈族已于 2026-12-13 退役，替换为其防复活锁：
 
 - **提案族**——PG 真库参数化双后端矩阵同载：
   - propose 校验链：缺目标 / 目标非 active / 提案嵌套提案 / 单开提案互斥 / 成功形态逐字段；
   - apply 单事务——edit：版本链快照+全量改写+提案归档；deprecate：目标置 conflict；
   - 驳回零副作用；
   - 目标 archived 双拒（propose 与 apply 均拒）。
-- **反馈族**：
-  - core 门面——枚举校验 / 缺目标 NotFound / 事件行形态：kind、payload 键含缺省 null 的 `query`、actor；
-  - serve 路由族——采集门与错误码矩阵、reader 门 403、无鉴权 actor 回落 `x-lingtai-actor`、summary 聚合正确性：计票 / 净负排序 / 时间窗 / scope 前缀 / limit 截断 / 可见性过滤；
-  - MCP wire——tools/list 第八件在列（总数现锁十四件，含 `reminder_ack` 与 `handoff_*` 三件）、direct 面 owner 门三态带事件回读、rest 中继 wiremock 契约锁定；
-  - 事件写入本身走既有双后端 `append_event` 公共路径——无新 SQL 面。
+- **反馈面退役锁（原「反馈族」——反馈线已于 2026-12-13 退役，采集 / 聚合 / 隔离的用例随之删除；留下的是防复活锁）**：
+  - serve `tests/retired_feedback.rs`——检索不落 `memory.exposed` 事件；两条退役 REST 路由带凭证答路由层 404（空响应体），凭响应体与应用层「目标不存在」的 404 区分；`/api/stats` 无 `feedback` 段、无 `auto_review.feedback_rejected`，`invalidation.by_feedback` 作为历史读数保留；
+  - MCP wire——`tools/list` 在三个 wire 文件（direct / rest / smoke_stdio）里都锁十个名字；未知工具名答错误而非 panic（smoke_stdio）；
+  - 配置——`crates/lingtai-server/src/config/tests.rs` 的 `retired_feedback_keys_are_rejected`：三个退役键各令 TOML 解析失败并指名键。
 - **transcripts 检索族**：
   - store 层双后端等价矩阵——sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + PG 参数化同名断言组：等值×4 过滤矩阵单独与组合；q 子串命中/不命中含 `%`/`_`/`\` 字面转义与 ASCII 大小写不敏感；时间窗闭区间两界；`at DESC, id ASC` 并列确定性；limit/offset 翻页窗口完整性；摘要投影 excerpt 200 截断/字符数语义含中文；空集。
   - serve 路由族 `tests/transcripts_list.rs` 十例——超管全量列表+过滤栈；无鉴权全量+owner 入参可用；q 大小写不敏感+% 字面；普通用户 owner 硬门入参无视；空串参数与非法 RFC3339 → 400；limit 钳 1/100+offset 窗口；裸数组摘要投影不出 content；既有行 id 下钻零回归；`X-Total-Count` 头按整条过滤栈计数、不随 limit 变。
@@ -728,7 +825,8 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 - **被拒登录的日志留痕**（`tests/login_refusal_log.rs`，1 例，特意单独成文件）——用例断言捕获到的 tracing 输出，而 tracing 的 callsite 兴趣缓存是进程级的：`log_capture` 建订阅器时会全量重算一次，但此后某日志点若先在没有 subscriber 的线程上求值，就被钉成 never 直到下一次重算，与会走到同一日志点的用例放在同一个二进制里并行跑时约 20 次里红 1 次。单独跑：同一个错口令请求先被验证器拒绝 10 次（mock 验证器编排 10 次凭据错），再被拒 100 次——第 1、10、100 次各一行 WARN，其余 97 次各一行 debug，不落审计行，验证器的调用记录仍停在 10（被拒不外呼）。
 - **匿名限流与 `run()` 接线锚**（`tests/serve.rs`）——匿名限流里与失败登录限流对应的两条：多条 `X-Forwarded-For` 头行当一行读、IPv6 按 /64 计；`run()` 的两条接线锚（此前没有自动化用例把登录配置变成策略，只有真进程冒烟看得出来）：真 `run(cfg)` 起服，受信代理之后账号阈值 2 / 地址阈值 3——同一账号换着地址连打第三次被拒、同一地址换着账号连打第四次被拒，阈值没接过去或两个键接反都会红；受信代理名单交给地址维度（自填的转发地址就是键）。
 - **记忆 TTL 族**——`expires_at` 读面动态隐身（列表/检索缺省滤、`include_expired` 可见、get 直取）。
-- **stateless MCP 族**（`tests/mcp_stateless.rs`，21 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实 filter ack，以及读失败时的轮询退避（逐跳翻倍到 60 秒、读成功归位——事件读与供给面读两臂）。后续扩族 skills 供给面：`skills/list` 投影（仅 active procedural、TTL 过期排除）、非超管钳 `personal:<sub>`、`resources/read` 与 `render_skill_md` 逐字节同源、`skills_supply = false` 隐身 capability、`skills/get` 三臂（条目 + digest 交叉验证 / 不在供给面 -32602 / 隐藏 capability -32601）、SEP-2243 wire 闸负路径（缺 `mcp-method` 头 → 400 -32020）、stateless 超管自由 scope 臂；订阅三臂点亮通知——记忆变化收 `resourcesListChanged`、per-URI `resourceUpdated`（含 invalidated 批量数组形态与无虚诺副断言）。另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
+- **stateless MCP 族**（`tests/mcp_stateless.rs`，21 例）——2026-07-28 无会话身份链带工具层按角色授权；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实 filter ack，以及读失败时的轮询退避（逐跳翻倍到 60 秒、读成功归位——事件读与供给面读两臂）。后续扩族 skills 供给面：`skills/list` 投影（仅 active procedural、TTL 过期排除）、非超管只见本人可见行（本人库；他人库不在内）、`resources/read` 与 `render_skill_md` 逐字节同源、`skills_supply = false` 隐身 capability、`skills/get` 三臂（条目 + digest 交叉验证 / 不在供给面 -32602 / 隐藏 capability -32601）、SEP-2243 wire 闸负路径（缺 `mcp-method` 头 → 400 -32020）、stateless 超管自由 scope 臂；订阅三臂点亮通知——记忆变化收 `resourcesListChanged`、per-URI `resourceUpdated`（含 invalidated 批量数组形态与无虚诺副断言）。另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
+- **MCP 团队权限族**（`tests/mcp_team_access.rs`，6 例）——真 router 上的角色模型：reader / writer / admin 在团队库上各按其角色行事、private 团队对非成员关闭、每种授权下检索与 REST `/api/search` 一致、技能供给面跟随可见性、他人个人库的会话原文条目回 missing、特权部署不变；单元级矩阵在 `crates/lingtai-mcp/src/access_tests.rs`（8 例）。
 - **向量回填族**——缺行回填按 id 游标分页取段行，只取可入索引的活行（不可信段与 PDF 分块键段不补；已有向量不覆盖）；采集联动与回填共用同一个「只写活段行」的段向量写入口（`transcript_upsert_vec_live`，双后端——手里的旧记录不会造出占位行）；强制重嵌先记忆后会话段、各按 id 升序、带游标续跑到尾恰好不重不漏（lingtai-memory 的 `tests/backfill_matrix.rs` 同一断言集跑 SQLite 与 PG 两臂，编排细节用例留在 `hybrid.rs`）；REST 分步面与命令行驱动（旧服务端识别、`--cursor` 续跑）各有用例。
 - **BM25 大小写折叠族**——对齐的 SQLite 半边，分词器层：`jieba_tokens_fold_case_on_both_sides` 在混合语料上锁折叠后的词项、指向原文的字节偏移与位置序列；`fold_case_is_per_char_like_lower_caser` 把折叠算法钉在 pg_search 的 `LowerCaser`（`ΟΛΟΣ` → `ολοσ`，不施词尾 sigma 规则；`İstanbul STRASSE ẞ` → `i̇stanbul strasse ß`）。tantivy 面的行为：`search_is_case_insensitive_and_highlights_original_text` 在只有大写形态的语料上跑 `macOS` / `Macos` / `MACOS` / `macos` 与 `K8S` / `k8s`，断言 snippet 仍高亮原文（`<b>GitHub</b> <b>Actions</b>`），DSL 叶词与短语面同样折叠（`title:MACOS`、`"GITHUB actions"`），外加 `title:前端` 空臂；`transcript_search_is_case_insensitive` 覆盖段通道。跨后端面在真 PG 矩阵上：`pgsearch_bm25_case_insensitive_matches_sqlite_tantivy`（只有大写形态的语料，含 `Café` / `École` / `Straße`，`STRASSE` 在逐字符折叠下保持冷门）与 `transcript_search_case_insensitive_across_backends`（段通道，带具名阴性对照——`GitLab`、另一 owner 的会话）。
 - **落盘索引缓存族**——`CacheDirectory` 的契约层（lingtai-search 的 `cache_directory` 用例）：WORM 与其 `FileAlreadyExists` 变体（`open_write_refuses_to_overwrite_an_existing_file`）、其它 IO 错误按 IO 错误报（`open_write_wraps_other_io_errors_without_calling_them_already_exists`）、经临时文件原子替换且不留残件、失败即清（`atomic_write_replaces_content_and_leaves_no_temp_file`、`atomic_write_failure_removes_its_temp_file`）、撞上上一轮崩溃留下的残件就跳过且不删（`atomic_write_steps_over_stale_temp_files_and_leaves_them_alone`）、与上游一致的属主读写权限（`atomic_write_keeps_the_owner_only_file_mode`）、逐字节读回、删与存在性、写者锁跨两个句柄互斥；`open_or_create_reopens_the_existing_index_and_a_rebuild_retires_the_old_segments` 钉住「已有则打开、没有才新建」与「重建后旧段被回收」。接线：`on_disk_indexes_are_opened_on_the_cache_directory`——两个落盘索引都开在 `CacheDirectory` 上；接回 `MmapDirectory` 时功能用例全过、只表现为变慢，所以按目录类型钉。断电恢复（lingtai-memory 的 `tests/hybrid.rs`）：`open_rebuilds_both_indexes_left_incomplete_by_a_crash` 在两个索引上各跑四种残缺形态，哨兵文件钉住各形态实际走的自愈路径（§2.8）。
@@ -744,9 +842,9 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 
 - **全量**（`test-all`）：`== test-all ALL PASS ==` / `EXIT rc=0`——65 suites / 1913 passed / 0 failed（`--all-targets` workspace + examples），clippy `-D warnings` 与 `fmt --check` 干净；共享三库矩阵真跑（skip-warn 仅既有两条：pg_search 缺失分支不可复现 / rerank URL 未设）。本轮无需 §3.4 的专用库绕道（共享库与本二进制 schema 相符，并行线升库的故事未复现）。
 - **accept-m3**（`LINGTAI_ACCEPT_PG_DSN` 挂 15436）：`ALL PASS` rc=0——工具链门禁（fmt + clippy）先过；段 A sqlite 核心链；段 B PG 核心链（独立库 `lingtai_accept_<pid>`）+ `.dump` 快照非空 + 灾备冒烟（dump → 全新库 restore → connect → bm25 命中核心链 id）；段 C 逐字段等价（3 条 body/confidence/scope/sources/status/tags/title/type 全对 + scope 列表 4 条归一化集合一致 + transcript 通道 2 段命中、两后端 `session_id` 集合一致）。注意：该脚本对 `LINGTAI_ACCEPT_PG_DSN` **无内置缺省**——未设时段 B/C 静默 SKIP 仍报 ALL PASS（按设计不 FAIL 形态），验收真跑必须显式 export。
-- **真 serve 冒烟**（release 构建，专用 /tmp 数据目录 + 独立端口，bootstrap token 鉴权）：REST save 播种一条 procedural 记忆（落 pending）→ status 面批准入供给面；stateless `skills/list`（stateless wire 闸三头 `accept` + `mcp-protocol-version` + `mcp-method: skills/list`，`_meta` 携协议版本 + clientCapabilities）应答 SSE 体，`result` 恰一个 Skill 条目——URI `skill://lingtai-<id>/SKILL.md`、frontmatter name/description、`resources[0]` 携 sha256 `digest` 与字节数；缓存提示实测恰为 `ttlMs: 0` / `cacheScope: "private"`（即下方 O-3 记档的实测读数）；`resources/read`（`mcp-name` 头携 URI，SEP-2243）应答 SKILL.md 全文 `text/markdown`——frontmatter 两键 + 正文 + 来源 footer，与 gen 落盘逐字节同源；`GET /api/events` 应答 `{events, next}`（新库空批——冒烟锁路由面与形状；带数据臂由 webhook 族测试锁）；`lingtai doctor` rc=0。
+- **真 serve 冒烟**（release 构建，专用 /tmp 数据目录 + 独立端口，bootstrap token 鉴权；配置里显式 `[mcp] skills_supply = true`——原生 skills 面 2026-12-14 起缺省关，奥卡姆批 D，下面的 stateless `skills/list` 只在显式开启时可用）：REST save 播种一条 procedural 记忆（落 pending）→ status 面批准入供给面；stateless `skills/list`（stateless wire 闸三头 `accept` + `mcp-protocol-version` + `mcp-method: skills/list`，`_meta` 携协议版本 + clientCapabilities）应答 SSE 体，`result` 恰一个 Skill 条目——URI `skill://lingtai-<id>/SKILL.md`、frontmatter name/description、`resources[0]` 携 sha256 `digest` 与字节数；缓存提示实测恰为 `ttlMs: 0` / `cacheScope: "private"`（即下方 O-3 记档的实测读数）；`resources/read`（`mcp-name` 头携 URI，SEP-2243）应答 SKILL.md 全文 `text/markdown`——frontmatter 两键 + 正文 + 来源 footer，与当时的 `generate --target skill-md` 落盘产物逐字节同源（该目标已于 2026-12-14 退役）；`GET /api/events` 应答 `{events, next}`（新库空批——冒烟锁路由面与形状；带数据臂由 webhook 族测试锁）；`lingtai doctor` rc=0。
 - **O-3 值向分歧记档**：spec §2.2 期望 skills 列表面 `ttlMs` 长 + `cacheScope: "public"`（工具列表静态可缓存）；实测 rmcp 框架自动填最保守值 `ttlMs: 0` / `cacheScope: "private"`（`fill_missing_cache_hints`，handler/server.rs:320；`DiscoverResult::from_server_info` 同式）。协议合规无缺（2026-07-28 只要求键在场）；缓存优化静默降级——显式 `with_ttl_ms` 调优留后续增量（ListSkillsResult 构造器已备 with_ttl_ms）。
-- **Claude Code 实连**（手工步骤，不入自动断言）：`lingtai install` 配置 → 新会话 → skills 面出现 `lingtai:lingtai-<id>` 逐个审批（per-version 锁）→ skills 触发行为。留待下一次真会话人工验证（wire 面本身已由 mcp_stateless 族的 skills/订阅臂锁定）。
+- **Claude Code 实连**（手工步骤，不入自动断言）：手写指向 serve `/mcp` 的 http 形态 `mcpServers.lingtai` 条目（`lingtai install` 注册的是 `lingtai local` 网关，不带这一面）→ 新会话 → skills 面出现 `lingtai:lingtai-<id>` 逐个审批（per-version 锁；Manual / `acceptEdits` 模式下——缺省的 auto 模式不弹审批直接装载，见 integrations.zh-CN.md §3.4）→ skills 触发行为。须显式设 `[mcp] skills_supply = true`——原生 skills 面 2026-12-14 起缺省关（奥卡姆批 D）；`lingtai:lingtai-<id>` 这个技能名形态不变。留待下一次真会话人工验证（wire 面本身已由 mcp_stateless 族的 skills/订阅臂锁定）。
 - **终审修复波**（单提交）：`GET /api/events` 限四 kind + payload 白名单投影（终审；跨租户泄露面收敛——feedback `query` 与管道元数据不出路由，`next` 恒原始批批末、游标推进覆盖全事件）；MCP listen 闭合身份链（订阅者供给面可见性门 + accepted 空短路 + 提取面限四 kind，`listen_supplies_visible_events_only` 臂锁定）；spec §3.5 限额钳制用例补齐（三臂：101 播种钳最新 100 / 超限 SKILL.md 跳过 / 空供给面）。
 
 ### 3.6 批 14 测试精简记档（2026-12-05）
@@ -775,10 +873,10 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 
 当初支撑归档的 cargo 覆盖：
 
-- dream 专测 10 文件（九个 pass；文件为各 pass 套件加 cross_check / redact）；
-- MCP 测试 4 文件（wire 三件 direct/rest/smoke_stdio + 置信度判定集成 `judge`）；
+- dream 专测 9 文件（六个 pass；文件为各 pass 套件加 cross_check / redact / write_check）；
+- MCP 测试 5 文件（wire 三件 direct/rest/smoke_stdio + 置信度判定集成 `judge` + 交接单工具双形态 wire 件 `handoffs`）；
 - `tests/{handoffs,project_team}.rs`；
-- cli real-serve e2e——auth_tests/doctor/embed/pull/local/list-active 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；仅在 `LINGTAI_TEST_PGSEARCH_DSN` 未设时 skip-warn 跳过——已设时（经 `test-all.sh` 恒如此）容器未起是响亮红。会话结束 hook 的待发队列另有 `session_flush_e2e.rs`（真二进制：登记即唤起脱离的后台投递、待发封顶、空队列不起投递进程、hook 脚本行为、真 hook 脚本 + 真 serve 的端到端、`--drain --config` 读到 `[llm.vision]` 时的图片描述接线（最小 HTTP 应答器当视觉端点与 serve）；同文件用例串行——新构建二进制的首次执行检查会拖慢进程创建）。
+- cli real-serve e2e——auth_tests/doctor/embed/local/list-active 系列（pull 系列已于 2026-12-16 随子命令退役——奥卡姆批 H）；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独活；仅在 `LINGTAI_TEST_PGSEARCH_DSN` 未设时 skip-warn 跳过——已设时（经 `test-all.sh` 恒如此）容器未起是响亮红。会话结束 hook 的待发队列另有 `session_flush_e2e.rs`（真二进制：登记即唤起脱离的后台投递、待发封顶、空队列不起投递进程、hook 脚本行为、真 hook 脚本 + 真 serve 的端到端、`--drain --config` 读到 `[llm.vision]` 时的图片描述接线（最小 HTTP 应答器当视觉端点与 serve）；同文件用例串行——新构建二进制的首次执行检查会拖慢进程创建）。
 
 **已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e）退出日常验证面——归档脚本已删（解冻裁定），复跑考古靠 git 历史。管理面 UI 已不在缺口内：管理控制台套件对真 serve 做浏览器级验证（§4.3）。
 
@@ -798,13 +896,13 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 ```
 
 - **两种交付形态，缺省都跑**：*源码树形态*——二进制从源码树读 `static/`；*发布形态替身*——同一二进制套 `sandbox-exec`，把源码树 `static/` 设为不可读，于是每个页面与资产只能来自构建期内嵌的副本。脚本先证明沙箱屏蔽生效（否则「发布形态」会静默退化成源码树形态）。替身依赖 macOS；其他平台只跑源码树形态。改过 `static/` 后要带 `--build`——替身验证的是内嵌副本，二进制过期会在字节比对上失败并给出提示。
-- **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、记忆图谱页（跳数成环、标签截断、按跳数强调、边悬停浮层、换种子、旧响应竞态、空态与 404 态）、导出页（附件、403 横幅、页内校验）、既有页面渲染回归、bootstrap 超管的个人设置页（无档案形态：停在原页、说明替代表单、令牌空表、英文——不设 4xx 白名单）、鉴权关闭形态（服务重启为不写 `auth_token`：侧栏摘掉「个人设置」入口，直开 `/app/profile` 停在原页显示说明——`/api/me/profile` 按契约仍答 401，仅在这一段放行；同事姓名表的消费页〔会话、交接单，列表与详情〕同样停在原页——`/api/me/peers` 按契约仍答 401，工作台不得经 `api()` 去取），工作台时间显示（绝对时间按浏览器时区：浏览器钉在 UTC+8、喂固定的接口载荷，读数不依赖本机时区——共享 `fmtAt` 对 8 种输入形态的输出，加用户清单 / 交接单 / 会话底账三处的渲染）。
+- **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、退役页 `/app/graph` 答 404、实体页图区（cytoscape，两节点一关系）、记忆详情页无图谱入口、导出页（附件、403 横幅、页内校验）、既有页面渲染回归、bootstrap 超管的个人设置页（无档案形态：停在原页、说明替代表单、令牌空表、英文——不设 4xx 白名单）、鉴权关闭形态（服务重启为不写 `auth_token`：侧栏摘掉「个人设置」入口，直开 `/app/profile` 停在原页显示说明——`/api/me/profile` 按契约仍答 401，仅在这一段放行；同事姓名表的消费页〔会话、交接单，列表与详情〕同样停在原页——`/api/me/peers` 按契约仍答 401，工作台不得经 `api()` 去取），工作台时间显示（绝对时间按浏览器时区：浏览器钉在 UTC+8、喂固定的接口载荷，读数不依赖本机时区——共享 `fmtAt` 对 8 种输入形态的输出，加用户清单 / 交接单 / 会话底账三处的渲染）。
 - **OAuth 套件**（`scripts/ui-verify/suite-oauth.cjs`）：授权流端到端——`/oauth/authorize` 的 303、同意页展示信息端点的拒绝面、带注入载荷的 client 名只以文本渲染、同意 → 回调 `code` → 换令牌、拒绝 → `access_denied`、普通用户无超管警示、失效或缺失参数（出错不出表单）、英文、无 JS 提示、bootstrap 两条配方（同样不设 4xx 白名单：有效凭据的 `/api/me/profile` 必须答 200）。
 - **管理控制台套件**（`scripts/ui-verify/suite-console.cjs`，`--suite console`）——对真 `serve` 验管理控制台：表单弹框走标准壳（宽 520 px——在用户表单与交接单新建弹框上断言——标题左上无图标、关闭按钮右上、底栏「关闭 / 保存」、行内校验一次标出**全部**未过字段），确认框另有一组断言（图标 + 标题、底栏「取消 + 具体动词」；其 416 px 宽度未断言；点过确定后重开按 Esc 不得误确认），各处范围标签友好显示（`personal:default` → 用户姓名、`team:x` → 团队名称），会话底账的所有者列与交接单的收发人显示姓名而非用户名（用户名进悬停提示；姓名只取调用者本来读得到的来源——本人档案、超管的在册用户清单、同队同事姓名表 `/api/me/peers`（非超管也看得到同队同事的姓名）与可见范围名——不新增暴露），会话底账的清单行一律可点：超管点他人的行能读到原文，读门三态（超管读他人行 200、本人读本人行 200、第三方读他人行 404），记忆详情页的溯源指针链接带范围所有者并能打开会话详情（本人范围与他人的个人范围各一条），记忆写入面（无置信度输入；落库置信度由系统判定），团队与项目（`team:` / `project:` 前缀定死、名称必填且唯一，重名行内报错 + 服务端 409 `field`、成员批量添加 / 移除、编辑信息时代码不可改、项目一对一归属与未归属入口、删除守卫点名阻塞项），团队页回归段（单一面板无残留骨架无重复 id、未归属视图只有一个可用的「新建项目」入口、项目表操作列在 1280 / 1024 宽下钉住可见〔长名称与长备注〕、900 / 600 / 390 宽无横向溢出、相对时间、可见性天花板报错按界面语言显示并点名阻塞项目〔客户端预检 + 服务端 409 兜底〕、勾选与搜索不丢焦点、网址记团队与页签且切换与刷新后保持、切团队清掉陈旧横幅、有记忆的项目直接拒绝不出确认框、首次使用空态、非超管空态、加载失败可重试、快速连点丢弃先发后到的成员响应），事件订阅（事件类型为 `/api/events/kinds` 上的可搜索多选），审计浏览（类型中文标题、分类 + 类型两级筛选、条件不中英混排），导出的范围勾选，模型接入设置页（`/app/settings`：槽位页签——五页签带来源标签、一次只显示当前页、当前页签记在网址里且直达 / 刷新 / 改锚点都落到对应页、切走再切回不丢未保存的输入；密钥脱敏、留空即沿用、对不可达端点的测试连接、清除覆盖回配置文件；重排槽的接口形态下拉——TEI 下不出模型名、Cohere 形态带模型名与密钥打通假端点、形态随保存入库并在刷新后回填、切回 TEI 后表单与请求都不带模型名），以及交接单新建弹框。
 - **证据欠账——置信度判定提示词**：写入面判定器（`[governance] judge_confidence`）目前只有接线测试覆盖（判定器在场 / 缺席 / 失败 → 缺省分与不自动批准）。**提示词与给分语义未经真模型验证**——依赖自动批准之前，须在目标模型上跑多采样矩阵并回填于此（CLAUDE.md 的行为门）。
 - **开跑前先做脚本语法门**（`scripts/ui-verify/syntax-check.cjs`）：`static/js` 与套件脚本逐个 `node --check`，有语法错误直接退出码 2 并点名文件与出错行，不进构建。带 `import` 的 `.js` 是复制成 `.mjs` 再查的——`node --check` 对这类文件不报错（恒回 0），直接查等于没查。
 - **何时跑**：动过 `static/` 下任何文件、`ui.rs` / `auth.rs` 的 `/app`、`/static`、`/login` 路由，或 OAuth 授权流之后。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
-- **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插图谱边）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
+- **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插实体图谱数据）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
 
 ## 5. 测试容器矩阵与环境陷阱
 
@@ -812,12 +910,10 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 
 colima dev profile 上：
 
-- **PG17 三合一实例** `lingtai-pg17-all` @127.0.0.1:15436（age 1.7.0-rc0 + pg_search 0.27.0 + vector 0.8.7；compose 定义 `environments/pg17-all/`）以 database 隔离承载三路 PG 测试矩阵：
+- **PG17 三合一实例** `lingtai-pg17-all` @127.0.0.1:15436（age 1.7.0-rc0 + pg_search 0.27.0 + vector 0.8.7——AGE 扩展随镜像在场，2026-12-14 起已没有用例使用；compose 定义 `environments/pg17-all/`）以 database 隔离承载两路 PG 测试矩阵：
   - `lingtai_test`——pg_search 主路径
   - `lingtai_tantivy`——逃生舱夹具
-  - `lingtai_age`——AGE 图
 - 实例级引导（`lingtai_ro` 仅 CONNECT 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做。
-- **Neo4j 容器** @17687（独立容器，承载三图实现等价矩阵；**2026-12-02 起不属常驻矩阵**——其 URI 不再内置缺省，未 export `LINGTAI_TEST_NEO4J_URI` 时 Neo4j 用例 skip-warn，仅真跑图矩阵时才起容器）。
 - **openLDAP 测试容器** `lingtai-openldap-test` @127.0.0.1:1389（镜像 `osixia/openldap:2.6.15`，明文、无卷——`down` 即完整重置；定义与起停步骤见 `environments/ldap/`）。**非常驻**：跑真库前起、跑完 down。
 - `LINGTAI_ACCEPT_PG_DSN`（验收，指向 15436）。
 - PATH 前置 `/opt/homebrew/opt/libpq/bin`；机器级步骤见项目记忆 lingtai-pg-test-env。
@@ -826,23 +922,21 @@ colima dev profile 上：
 
 - `LINGTAI_TEST_PG_DSN` → `/lingtai_tantivy`（tantivy 逃生舱路径）
 - `LINGTAI_TEST_PGSEARCH_DSN` → `/lingtai_test`（pg_search 主路径）
-- `LINGTAI_TEST_AGE_DSN` → `/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）
 - `LINGTAI_TEST_LDAP_URL` → `ldap://127.0.0.1:1389`（openLDAP 测试容器，见 §5.1）
-- `LINGTAI_TEST_NEO4J_URI` @17687——**2026-12-02 起不再内置缺省**：未设即 skip-warn 跳过 Neo4j 用例；要跑真图矩阵须显式 export（并起容器）。
 - `LINGTAI_TEST_RERANK_URL`——同样不内置：设了才跑 lingtai-llm 的 reranker 真端点 round-trip，可选 `LINGTAI_TEST_RERANK_FORMAT`（`tei`，缺省，或 `cohere`）、`LINGTAI_TEST_RERANK_API_KEY` 与 `LINGTAI_TEST_RERANK_MODEL`；未设该用例 skip-warn。
 
 ### 5.3 陷阱（改动与排查前先核对）
 
-- 静默降级只发生在环境变量未设时——即裸 `cargo test`：PG/AGE/LDAP 用例 skip-warn（只跑 sqlite，测试数不变），全绿 ≠ 双后端真跑了。经 `scripts/test-all.sh` 跑时三路 DSN 与 LDAP URL 恒被注入并 export，容器未起是**响亮红**——真红而非降级（PG/AGE 报「已设但连接失败」panic；LDAP 用例因连不上服务器而断言失败）。Neo4j 是例外：其 URI 缺省不注入，这类用例两种跑法下都是 skip-warn（见 §5.2）。跑前 `docker --context colima-dev ps` 确认容器活着。
-- **从日志识别降级**：`grep -c 'skip-warn:' target/test-all.log`——段 1、段 2 带 `--show-output` 跑，就是为了让通过用例的 skip-warn 行落进日志。经 `test-all.sh` 跑时，点名 `LINGTAI_TEST_PG_DSN` / `LINGTAI_TEST_PGSEARCH_DSN` / `LINGTAI_TEST_AGE_DSN` / `LINGTAI_TEST_LDAP_URL` 的 skip-warn 不应出现；剩下的应当只有设计内的门控（未注入 URI 的 Neo4j、未设的 rerank URL、缺 pg_dump/pg_restore 客户端等）。
+- 静默降级只发生在环境变量未设时——即裸 `cargo test`：PG/LDAP 用例 skip-warn（只跑 sqlite，测试数不变），全绿 ≠ 双后端真跑了。经 `scripts/test-all.sh` 跑时两路 DSN 与 LDAP URL 恒被注入并 export，容器未起是**响亮红**——真红而非降级（PG 报「已设但连接失败」panic；LDAP 用例因连不上服务器而断言失败）。跑前 `docker --context colima-dev ps` 确认容器活着。
+- **从日志识别降级**：`grep -c 'skip-warn:' target/test-all.log`——段 1、段 2 带 `--show-output` 跑，就是为了让通过用例的 skip-warn 行落进日志。经 `test-all.sh` 跑时，点名 `LINGTAI_TEST_PG_DSN` / `LINGTAI_TEST_PGSEARCH_DSN` / `LINGTAI_TEST_LDAP_URL` 的 skip-warn 不应出现；剩下的应当只有设计内的门控（未设的 rerank URL、缺 pg_dump/pg_restore 客户端等）。
 - openLDAP 容器**非常驻**，而门控只看环境变量：`test-all.sh` 恒 export `LINGTAI_TEST_LDAP_URL`，所以跑前 LDAP 容器必须先起，否则依赖容器的 LDAP 用例（`ldap_real` 四例中的三例——死端口那例不需要容器——加 `ldap_login_container_e2e`）响亮红。起：`docker --context colima-dev compose -f environments/ldap/docker-compose.yml up -d`（等 `healthy`）；跑完 `… down`（完整重置）。
 - 全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——**全量应排队执行，勿并行**。
-- **全量红但失败用例单跑绿 → 环境态假红，按序查两个根因**：① **并行线 schema 撞库**（最常见）——共享测试库被并行开发线的更新 schema 升级，报错形态为 connect 即拒 + 「库由更新版本的 LingTai 创建（schema_migrations 最大版本=N），当前程序仅支持 schema v<N」；对策 = **建专用副本库 + DSN env 覆盖跑**（AGE 副本须 `CREATE EXTENSION age` + `create_graph`），勿降级共享库——并行线在用。② 守卫锁滞留窗（40+ 分钟）——清 `lingtai%` 库 idle 后端（`pg_terminate_backend`）后等窗或重跑。
+- **全量红但失败用例单跑绿 → 环境态假红，按序查两个根因**：① **并行线 schema 撞库**（最常见）——共享测试库被并行开发线的更新 schema 升级，报错形态为 connect 即拒 + 「库由更新版本的 LingTai 创建（schema_migrations 最大版本=N），当前程序仅支持 schema v<N」；对策 = **建专用副本库 + DSN env 覆盖跑**，勿降级共享库——并行线在用。② 守卫锁滞留窗（40+ 分钟）——清 `lingtai%` 库 idle 后端（`pg_terminate_backend`）后等窗或重跑。
 - 本机 8420 已有 serve 在跑时，doctor / auth 类 serve e2e 用例假红（401 形态）——跑全量前先停本机 serve。
 - 中断重跑前先清 `lingtai%` 库的 idle 客户端后端（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。
 - PG 测试夹具的字段序是有意为之：`Harness` / `PgCase` 必须 store 在前、guard 在后（`crates/lingtai-store/src/test_support.rs`）。struct 字段按声明序 drop，池（守卫会话的持有者）先于 `PG_GUARD` 释放，半开连接的滞后窗口被推出互斥区外；解构出来的局部变量则逆序 drop——原先的 tuple 返回形态因此换成了 `PgCase` struct。勿改回 tuple 解构。
-- eval `wire_e2e` 的临时 serve 端口按设计有竞态（`serve_infra.rs` 的 `free_port`：bind `:0` 取号、释放、再绑）——宿主高负载会放大窗口，那里红了而单跑绿即瞬态，非代码红。
-- 首连引导锁的三条真库用例（lingtai-store `dual_tests/pg_connect.rs`、lingtai-graph 的 AGE 并发建图）各建**独立临时库**（`lingtai_test_boot_*` / `lingtai_test_ageboot_*`，带进程号，跑完 `DROP DATABASE … WITH (FORCE)`），不碰共享测试库；并发用例清一色走不持守卫锁的连接形态（守卫键是固定常量，取锁会与同库并行用例互斥）。引导锁等锁窗口在用例里显式传参，不要用 `LINGTAI_TEST_BOOT_LOCK_WAIT_MS` 全局改——它会连带缩小并行用例的窗口。
+- eval `wire_e2e` 的临时 serve 取号（`serve_infra.rs` 的 `free_port`：bind `:0` 取号、释放、再绑）与子进程绑定之间，端口可能被别的连接占走——起服统一走 `spawn_serve`：日志显示端口被占就换号重试（最多三次），子进程提前退出即判、不盲等就绪上限；三次都被占或别的启动失败会带着 `serve.log` 尾部报错，那种红按报错排查，不当瞬态处理。
+- 首连引导锁的两条真库用例（lingtai-store `dual_tests/pg_connect.rs`）不写共享测试库：并发首连那一条每轮建**独立临时库**（`lingtai_test_boot_<轮次>_<进程号>`，跑完 `DROP DATABASE … WITH (FORCE)`），等锁超时那一条只在指向 DSN 库的普通连接上持有咨询锁；并发用例清一色走不持守卫锁的连接形态（守卫键是固定常量，取锁会与同库并行用例互斥）。引导锁等锁窗口在用例里显式传参，不要用 `LINGTAI_TEST_BOOT_LOCK_WAIT_MS` 全局改——它会连带缩小并行用例的窗口。
 - 集群双进程 e2e（`bin_e2e.rs` 的 `cluster_roles_two_process_e2e`）同样不碰共享测试库：自建自清固定库名 `lingtai_test_m49e` 的独立库（两头都 `DROP … WITH (FORCE)`，上轮失败残留下次运行开头清场）。
 - PG 单写者守卫锁按 **database** 互斥（advisory lock 的键空间是库级的——PG17 实测：同实例的另一个库仍能取得同一 key），所以与 test-all 相斥的是连到**同一批测试库**的 lingtai serve / 评测。即便如此，全量跑期间也不要在同一 15436 实例上并行跑 PG 多臂评测——实证相撞，确切机理未定位（评测走 sqlite 副本不冲突）。
 - plain `cargo test --workspace` 不执行 example 单测（只编译）——全量标准必须 `--all-targets`。

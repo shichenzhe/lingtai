@@ -7,8 +7,9 @@
 //!（排除 401 干扰，锁死「路由不存在」本身）防复活；行为等价面由各
 //! REST 测试（memories / transcripts / handoffs / webhooks / users /
 //! teams / acl / acl_matrix / export）+ static_ui 冒烟（静态资产在位）
-//! 承载：图谱两页对应 `/app/graph` 与 `/app/entities`，导出页对应
-//! `/app/export`（数据面 `GET /api/export`）。
+//! 承载：实体图谱页对应 `/app/entities`，导出页对应
+//! `/app/export`（数据面 `GET /api/export`）；已退役的 `GET /api/graph`
+//! 与 `/app/graph` 由 tests/retired_memory_graph.rs 锁。
 
 mod common;
 

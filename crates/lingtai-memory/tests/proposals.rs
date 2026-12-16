@@ -150,3 +150,540 @@ async fn set_status_routes_proposal_approval() {
         "批准后生效的提案十个字"
     );
 }
+
+// ---- 提案自动审（个人域 × 自动审策略）：propose_*_reviewed 判定矩阵 ----
+
+use lingtai_memory::proposal_review::{ProposalReviewVerdict, verdict};
+use lingtai_memory::{ProposalGate, ProposalJudge, ProposalJudgeInput};
+
+struct FixedJudge(f64);
+
+#[async_trait::async_trait]
+impl ProposalJudge for FixedJudge {
+    async fn judge(&self, _input: &ProposalJudgeInput<'_>) -> anyhow::Result<f64> {
+        Ok(self.0)
+    }
+}
+
+struct FailingJudge;
+
+#[async_trait::async_trait]
+impl ProposalJudge for FailingJudge {
+    async fn judge(&self, _input: &ProposalJudgeInput<'_>) -> anyhow::Result<f64> {
+        anyhow::bail!("judge unavailable")
+    }
+}
+
+/// 告警捕获缓冲（mcp / serve 测试同款 fmt writer）。
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn review_policy(min: f64) -> lingtai_memory::AutoReviewPolicy {
+    lingtai_memory::AutoReviewPolicy {
+        min_confidence: min,
+        conflict_floor: None,
+    }
+}
+
+fn review_gate(min: f64, score: f64) -> Option<ProposalGate> {
+    Some(ProposalGate {
+        policy: review_policy(min),
+        judge: Some(std::sync::Arc::new(FixedJudge(score))),
+    })
+}
+
+async fn active_of(lt: &Lingtai, type_: MemoryType, scope: &str) -> Memory {
+    lt.add(NewMemory {
+        type_,
+        scope: scope.into(),
+        title: None,
+        body: "提案自动审的目标行正文，长度足够通过校验".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+    })
+    .await
+    .unwrap()
+}
+
+async fn events(lt: &Lingtai, kind: &str) -> Vec<(String, serde_json::Value)> {
+    lt.store
+        .list_events_by_kind(kind, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.actor, e.payload))
+        .collect()
+}
+
+/// 断言「留 pending」：返回的是提案行、目标行零改动、无 applied 事件。
+async fn assert_pending(lt: &Lingtai, out: &Memory, target: &Memory, prefix: &str) {
+    assert_ne!(out.id, target.id, "返回提案行而非目标行");
+    assert_eq!(out.status, MemoryStatus::Pending);
+    assert_eq!(
+        out.sources,
+        vec![format!("{prefix}{}", target.id)],
+        "提案经指针锚定目标行"
+    );
+    let fresh = lt.get(&target.id).await.unwrap().unwrap();
+    assert_eq!(fresh.status, MemoryStatus::Active, "目标行不动");
+    assert_eq!(fresh.body, target.body, "目标正文不动");
+    assert!(events(lt, "memory.edit_applied").await.is_empty());
+    assert!(events(lt, "memory.deprecate_applied").await.is_empty());
+}
+
+#[test]
+fn review_verdict_matrix() {
+    let p = review_policy(0.8);
+    assert_eq!(
+        verdict(ProposalKind::Edit, &p, Some(0.8)),
+        ProposalReviewVerdict::Apply("auto:confidence>=0.8".into())
+    );
+    assert_eq!(
+        verdict(ProposalKind::Edit, &p, Some(0.79)),
+        ProposalReviewVerdict::KeepPending
+    );
+    assert_eq!(
+        verdict(ProposalKind::Edit, &p, None),
+        ProposalReviewVerdict::KeepPending,
+        "判定失败留 pending"
+    );
+    assert_eq!(
+        verdict(ProposalKind::Deprecate, &p, None),
+        ProposalReviewVerdict::Apply("auto:deprecate".into())
+    );
+}
+
+#[tokio::test]
+async fn reviewed_edit_auto_applies_in_personal_scope_above_threshold() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(review_gate(0.8, 0.9));
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+
+    let out = lt
+        .propose_edit_reviewed(
+            &t.id,
+            &patch("修正后的记忆正文：发布前统一跑全量门再合并"),
+            "human:hjx",
+            "t",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.id, t.id, "自动应用返回目标行");
+    assert_eq!(out.status, MemoryStatus::Active);
+    assert_eq!(out.body, "修正后的记忆正文：发布前统一跑全量门再合并");
+    let vs = lt.versions_of(&t.id).await.unwrap();
+    assert_eq!(vs.last().unwrap().1, "auto", "版本链 actor=auto（可回滚）");
+
+    let proposed = events(&lt, "memory.edit_proposed").await;
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(proposed[0].0, "human:hjx", "提案事件记提出者");
+    let applied = events(&lt, "memory.edit_applied").await;
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].0, "auto", "应用事件 actor=auto");
+    assert_eq!(applied[0].1["target_id"], t.id);
+    let proposal = lt
+        .get(applied[0].1["proposal_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proposal.status, MemoryStatus::Archived, "提案行归档");
+}
+
+#[tokio::test]
+async fn reviewed_edit_stays_pending_below_threshold() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(review_gate(0.8, 0.3));
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+
+    let out = lt
+        .propose_edit_reviewed(
+            &t.id,
+            &patch("低置信的修正正文，长度足够通过校验"),
+            "a",
+            "t",
+        )
+        .await
+        .unwrap();
+
+    assert_pending(&lt, &out, &t, "lt:edit:").await;
+    assert_eq!(events(&lt, "memory.edit_proposed").await.len(), 1);
+}
+
+#[tokio::test]
+async fn reviewed_edit_stays_pending_when_judge_fails() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(Some(ProposalGate {
+        policy: review_policy(0.5),
+        judge: Some(std::sync::Arc::new(FailingJudge)),
+    }));
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+
+    // 告警捕获：线程局部默认 subscriber（直调在本线程 poll，warn 必经
+    // 捕获面；不装全局，免全套件并行串扰）
+    let buf = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(sub));
+    let out = lt
+        .propose_edit_reviewed(
+            &t.id,
+            &patch("判定器失败的修正正文，长度足够通过校验"),
+            "a",
+            "t",
+        )
+        .await
+        .unwrap();
+
+    assert_pending(&lt, &out, &t, "lt:edit:").await;
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("proposal judge failed"),
+        "判定失败留 warn 痕迹（与低置信留审可区分）：{log}"
+    );
+}
+
+#[tokio::test]
+async fn reviewed_edit_stays_pending_outside_personal_scope_and_for_procedural() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(review_gate(0.5, 0.99));
+    let team = active_of(&lt, MemoryType::Semantic, "team:eng").await;
+    let proc = active_of(&lt, MemoryType::Procedural, "personal:hjx").await;
+
+    let out = lt
+        .propose_edit_reviewed(
+            &team.id,
+            &patch("团队库的修正正文，长度足够通过校验"),
+            "a",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &team, "lt:edit:").await;
+
+    let out = lt
+        .propose_edit_reviewed(
+            &proc.id,
+            &patch("流程记忆的修正正文，长度足够通过校验"),
+            "a",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &proc, "lt:edit:").await;
+}
+
+#[tokio::test]
+async fn reviewed_edit_without_gate_or_without_judge() {
+    // 未装 gate：恒 pending（既有装配零漂移）
+    let dir = tempdir();
+    let lt1 = lt(&dir);
+    let t = active_of(&lt1, MemoryType::Semantic, "personal:hjx").await;
+    let out = lt1
+        .propose_edit_reviewed(
+            &t.id,
+            &patch("未装自动审的修正正文，长度足够通过校验"),
+            "a",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_pending(&lt1, &out, &t, "lt:edit:").await;
+
+    // 装了 gate 但无判定器：取缺省分 0.5——阈值 0.5 达标应用、阈值 0.8 不达标
+    //（两场景各自独立实例：达标场景会落 applied 事件，同实例会污染
+    // pending 场景的「无 applied 事件」断言）
+    let dir2 = tempdir();
+    let lt2 = lt(&dir2);
+    lt2.set_proposal_gate(Some(ProposalGate {
+        policy: review_policy(0.5),
+        judge: None,
+    }));
+    let t2 = active_of(&lt2, MemoryType::Semantic, "personal:hjx").await;
+    let out = lt2
+        .propose_edit_reviewed(
+            &t2.id,
+            &patch("无判定器缺省分的修正正文，长度足够通过校验"),
+            "a",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (out.id.clone(), out.status.clone()),
+        (t2.id.clone(), MemoryStatus::Active)
+    );
+
+    let dir3 = tempdir();
+    let lt3 = lt(&dir3);
+    lt3.set_proposal_gate(Some(ProposalGate {
+        policy: review_policy(0.8),
+        judge: None,
+    }));
+    let t3 = active_of(&lt3, MemoryType::Semantic, "personal:hjx").await;
+    let out = lt3
+        .propose_edit_reviewed(
+            &t3.id,
+            &patch("无判定器不过阈值的修正正文，长度足够通过校验"),
+            "a",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_pending(&lt3, &out, &t3, "lt:edit:").await;
+
+    // 清空 gate 回到恒 pending（lt3 此前装着不过阈值的 gate）
+    lt3.set_proposal_gate(None);
+    let t4 = active_of(&lt3, MemoryType::Semantic, "personal:hjx").await;
+    let out = lt3
+        .propose_edit_reviewed(
+            &t4.id,
+            &patch("清空自动审后的修正正文，长度足够通过校验"),
+            "a",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_pending(&lt3, &out, &t4, "lt:edit:").await;
+}
+
+#[tokio::test]
+async fn reviewed_deprecate_auto_applies_in_personal_scope() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    // deprecate 不看判定分：判定器恒失败也照常应用
+    lt.set_proposal_gate(Some(ProposalGate {
+        policy: review_policy(0.8),
+        judge: Some(std::sync::Arc::new(FailingJudge)),
+    }));
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+
+    let out = lt
+        .propose_deprecate_reviewed(&t.id, "已被新结论取代，长度足够通过校验", "human:hjx")
+        .await
+        .unwrap();
+
+    assert_eq!(out.id, t.id, "自动应用返回目标行");
+    assert_eq!(out.status, MemoryStatus::Conflict);
+    let proposed = events(&lt, "memory.deprecate_proposed").await;
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(proposed[0].0, "human:hjx");
+    let applied = events(&lt, "memory.deprecate_applied").await;
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].0, "auto");
+    assert_eq!(applied[0].1["target_id"], t.id);
+}
+
+#[tokio::test]
+async fn reviewed_deprecate_stays_pending_outside_personal_scope_and_for_procedural() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(review_gate(0.5, 0.99));
+    let team = active_of(&lt, MemoryType::Semantic, "team:eng").await;
+    let proc = active_of(&lt, MemoryType::Procedural, "personal:hjx").await;
+
+    let out = lt
+        .propose_deprecate_reviewed(&team.id, "团队库的弃用理由，长度足够通过校验", "a")
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &team, "lt:deprecate:").await;
+
+    let out = lt
+        .propose_deprecate_reviewed(&proc.id, "流程记忆的弃用理由，长度足够通过校验", "a")
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &proc, "lt:deprecate:").await;
+}
+
+// ---- 双后端矩阵：同一组场景在 sqlite 与 PG 上逐后端等价 ----
+
+use lingtai_store::test_support::harness;
+
+/// 提案自动审决策矩阵按后端参数化（`LINGTAI_TEST_PG_DSN` 未设时只跑
+/// sqlite）。留 pending 的场景先跑——`assert_pending` 断言的是全库无
+/// applied 事件；应用的场景后跑。
+#[tokio::test]
+async fn reviewed_proposals_matrix_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        eprintln!("reviewed proposals matrix on backend {name}");
+        let dir = tempdir();
+        let lt = Lingtai::open_with_backend(dir.path(), std::sync::Arc::clone(b))
+            .await
+            .unwrap();
+        let failing_gate = |min: f64| {
+            Some(ProposalGate {
+                policy: review_policy(min),
+                judge: Some(std::sync::Arc::new(FailingJudge)),
+            })
+        };
+
+        // —— 留 pending 的场景（先跑）——
+        lt.set_proposal_gate(None);
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：未装自动审的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(Some(ProposalGate {
+            policy: review_policy(0.8),
+            judge: None,
+        }));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：无判定器取缺省分的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(review_gate(0.8, 0.3));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：低于阈值的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(failing_gate(0.5));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：判定失败的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        // 域外：team / project / procedural——判定分再高也留 pending，deprecate 同
+        lt.set_proposal_gate(review_gate(0.5, 0.99));
+        for scope in ["team:eng", "project:demo"] {
+            let t = active_of(&lt, MemoryType::Semantic, scope).await;
+            let out = lt
+                .propose_edit_reviewed(&t.id, &patch("矩阵：域外库的修正正文，长度足够"), "a", "t")
+                .await
+                .unwrap();
+            assert_pending(&lt, &out, &t, "lt:edit:").await;
+            let t = active_of(&lt, MemoryType::Semantic, scope).await;
+            let out = lt
+                .propose_deprecate_reviewed(&t.id, "矩阵：域外库的弃用理由，长度足够", "a")
+                .await
+                .unwrap();
+            assert_pending(&lt, &out, &t, "lt:deprecate:").await;
+        }
+        let t = active_of(&lt, MemoryType::Procedural, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：流程记忆的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+        let t = active_of(&lt, MemoryType::Procedural, "personal:hjx").await;
+        let out = lt
+            .propose_deprecate_reviewed(&t.id, "矩阵：流程记忆的弃用理由，长度足够", "a")
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:deprecate:").await;
+
+        // —— 应用的场景（后跑）——
+        lt.set_proposal_gate(review_gate(0.8, 0.9));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：达标应用的修正正文，长度足够"),
+                "human:hjx",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.id, t.id, "{name}：edit 自动应用返回目标行");
+        assert_eq!(out.status, MemoryStatus::Active, "{name}");
+        assert_eq!(out.body, "矩阵：达标应用的修正正文，长度足够", "{name}");
+        let applied = events(&lt, "memory.edit_applied").await;
+        assert_eq!(applied.len(), 1, "{name}");
+        assert_eq!(applied[0].0, "auto", "{name}：应用事件 actor=auto");
+        assert_eq!(applied[0].1["target_id"], t.id, "{name}");
+        assert!(
+            events(&lt, "memory.edit_proposed")
+                .await
+                .iter()
+                .any(|(actor, payload)| actor == "human:hjx" && payload["target_id"] == t.id),
+            "{name}：提案事件记提出者"
+        );
+        assert_eq!(
+            lt.versions_of(&t.id).await.unwrap().last().unwrap().1,
+            "auto",
+            "{name}：版本链 actor=auto"
+        );
+
+        // deprecate 不看判定分：判定器恒失败也照常应用
+        lt.set_proposal_gate(failing_gate(0.8));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_deprecate_reviewed(
+                &t.id,
+                "矩阵：被新结论取代的弃用理由，长度足够",
+                "human:hjx",
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.id, t.id, "{name}：deprecate 自动应用返回目标行");
+        assert_eq!(out.status, MemoryStatus::Conflict, "{name}");
+        let applied = events(&lt, "memory.deprecate_applied").await;
+        assert_eq!(applied.len(), 1, "{name}");
+        assert_eq!(applied[0].0, "auto", "{name}：应用事件 actor=auto");
+    }
+}

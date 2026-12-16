@@ -45,7 +45,7 @@
 //! 失败分类沿编码级（encode.rs）：单簇失败（HTTP 4xx/5xx、JSON 解析/
 //! 校验失败）→ 计数跳过；ChatClient 不可达（连接错误）→ 整轮 `Err`
 //! （无水位，下轮重扫最近窗口）；`scan=0` → 全零报告（升级级整体关闭，
-//! 含对账，与 `audit_sample=0` 同语义）。
+//! 含对账）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -57,13 +57,11 @@ use lingtai_memory::Lingtai;
 use lingtai_memory::events::EVENT_MEMORIES_APPROVED;
 use lingtai_search::index::MemFilter;
 use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
-// 指针解析原语在 lingtai-store tpointer_store（dream audit 的 &Memory 形态退役，
-// 入参改 sources 切片——行为零漂移）
+// 指针解析原语在 lingtai_types::pointer（入参 sources 切片）
 use lingtai_search::vector::cosine;
 use lingtai_types::pointer::transcript_id_of;
 
-use crate::audit_pass::session_hint_of;
-use crate::common::{is_unreachable, search_text, strip_code_fence};
+use crate::common::{is_unreachable, search_text, session_hint_of, strip_code_fence};
 
 /// 升级级 system prompt（中文常量；输出形状 brief 指定，勿改动措辞）。
 pub const UPGRADE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆升格器。给你一组来自不同会话的相似 episodic 记忆，判断它们是否在不同场景重复印证了同一条可长期复用的规则性经验。
@@ -77,7 +75,7 @@ const COSINE_THRESHOLD: f32 = 0.80;
 /// 否由 LLM 兜底裁决。
 const BM25_MUTUAL_TOP: usize = 5;
 const BM25_MUTUAL_MIN_SCORE: f32 = 0.5;
-/// 升级级单簇裁决的 max_tokens（一个裁决对象 + 标题/正文/标签，与纠错级同额）。
+/// 升级级单簇裁决的 max_tokens（一个裁决对象 + 标题/正文/标签）。
 const UPGRADE_MAX_TOKENS: u32 = 1024;
 /// 升级提议的固定 confidence（brief 指定 0.6）。（spec §B1）
 /// 起为遥测字段——不做批准门，沿 0.6 标记升格产出置信档。

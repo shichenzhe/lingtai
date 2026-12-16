@@ -2,19 +2,17 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-memory 的 Lingtai 门面；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-server 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把十四个固定工具（`memory_search`/`memory_get`/
-//!   `memory_add`/`session_capture`/`source_view`——第五件，spec §A4-2；
-//!   `memory_edit`/`memory_deprecate`——提案两件；`memory_feedback`——
-//!   检索反馈信号；`reminder_ack`——到期提醒消费确认，第十一件；
-//!   `handoff_list`/`handoff_get`/`handoff_accept`——交接单三件，经
-//!   `MemServer::all_tools` 并入路由）
-//!   暴露为 MCP 工具；
+//! - [`MemServer`] 用 rmcp 把十个固定工具（`memory_search`/`memory_get`/
+//!   `memory_add`/`source_view`；提案两件 `memory_edit`/`memory_deprecate`；
+//!   `reminder_ack`——到期提醒消费确认；交接单三件 `handoff_list`/`handoff_get`/
+//!   `handoff_accept`——经 `MemServer::all_tools` 并入路由）暴露为 MCP 工具；
 //!   工具名与参数名是跨任务契约，禁止变更。
 //! - 工具错误一律返回 `Err`（JSON-RPC error），不允许 panic；输入反序列化失败由
 //!   rmcp 层转 `invalid_params`。
-//! - 工具层身份贯穿：[`IdentityPart`] 容缺提取（无身份=现状自由）、
-//!   [`resolve_scope`] 钳制单点（非超管 scope 恒 `personal:<sub>`）。
+//! - 工具层授权：[`IdentityPart`] 容缺提取（无身份=现状自由），角色判定走
+//!   `access::authorize_scope` / `access::authorize_row`（与 REST 面同一套 `ScopeGuard`）。
 
+mod access;
 pub mod direct;
 pub mod extract;
 mod handoffs;
@@ -47,7 +45,9 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
-use lingtai_store::backend::Event;
+use access::{authorize_row, authorize_scope};
+use lingtai_identity::ScopeGuard;
+use lingtai_store::backend::{Event, Role, ScopeView};
 use lingtai_types::model::ProposalPatch;
 pub use source_view::{MemoryBrief, SourceEntry, SourceViewResponse};
 pub(crate) use source_view::{
@@ -109,7 +109,7 @@ pub struct MemoryDto {
     pub extracted_ids: Option<Vec<String>>,
 }
 
-// ---- skill 投影渲染：本体在 skill_render.rs（四消费通道逐字节同源的单点）----
+// ---- skill 投影渲染：本体在 skill_render.rs（原生 skills 供给面与 hook 目录的渲染单点）----
 
 pub use skill_render::{
     render_due_catalog, render_skill_catalog, render_skill_md, skill_description, skill_headline,
@@ -301,7 +301,7 @@ pub struct MemoryAddRequest {
     pub occurred_at: Option<String>,
 }
 
-/// 采集事件（`session_capture` 工具与 `MemoryBackend::capture` 的入参契约）。
+/// REST `POST /api/capture` 的载荷类型（经 [`capture_event`] 入库）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionCaptureEvent {
     pub kind: String,
@@ -336,8 +336,7 @@ pub trait MemoryBackend: Send + Sync {
     /// （控制器裁定「双改写调用收口」）身份感知检索：`owner`
     /// 为工具层身份产物——`Some(会话用户名)` = transcript 通道的检索
     /// owner 锚（与 REST 面 guard.user() 口径一致；非超管即本人段域，
-    /// 超管取会话用户名——写面 capture_with_owner 的 None-超管回落是
-    /// 写归属零漂移约束，读面新通道无此约束、以两面对齐优先）；
+    /// 超管取会话用户名——读面通道无写归属回落约束、以两面对齐优先）；
     /// `None` = 无身份（direct 面回落配置 trusted-operator / rest 面由
     /// serve 按 token 解析——rest 实现显式委托 [`MemoryBackend::search`]，
     /// 身份在服务端解析本面无额外动作）。`since`/`until`（M99）：
@@ -347,6 +346,9 @@ pub trait MemoryBackend: Send + Sync {
     /// append 到 query 串由 serve 端校验（错误语义两形态同源）。
     /// 批 11 起 trait 方法零缺省实现
     /// （spec §5.2——编译期强制两形态覆盖）。
+    /// `view` 是行级可见谓词（超管与无鉴权为 `None`）——直连形态转给门面检索，
+    /// rest 形态由 serve 端按令牌叠加。
+    #[allow(clippy::too_many_arguments)] // 可见性视图一参超 7 上限（仓库既有口径）
     async fn search_as(
         &self,
         query: &str,
@@ -355,25 +357,32 @@ pub trait MemoryBackend: Send + Sync {
         owner: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        view: Option<&ScopeView>,
     ) -> anyhow::Result<MemorySearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
-    /// skill 目录面：active procedural 记忆专属列表——skill_list
-    /// 工具的后端契约。语义固化（type=procedural + status=active + TTL
-    /// 过期行隐身〔读面口径〕+ offset=0），不做 generic list 防
-    /// 参数面扩散；limit 钳制在工具面。scope 段语法（含尾星前缀）由实现
-    /// 透传存储层。direct 面走 core `list_memories_ranged`（serve REST
-    /// 列表同口径），rest 面中继既有 `GET /api/memories?type=procedural
-    /// &status=active`（零新 REST 面）。
-    async fn list_skills(&self, scope: Option<&str>, limit: u32) -> anyhow::Result<Vec<MemoryDto>>;
+    /// skill 目录面：active procedural 记忆专属列表——`lingtai skills` 目录与原生
+    /// skills 供给面的后端契约（type=procedural + status=active + TTL 过期行隐身，
+    /// offset=0；limit 由调用方钳制，scope 段语法透传；`view` 见 [`Self::search_as`]）。
+    async fn list_skills(
+        &self,
+        scope: Option<&str>,
+        limit: u32,
+        view: Option<&ScopeView>,
+    ) -> anyhow::Result<Vec<MemoryDto>>;
+    /// 本次调用的授权门（角色判定与 REST 面同源）：直连形态按身份取快照
+    /// 构造，超管与无身份不取快照；网关形态在工具层没有身份，恒回信任态
+    /// （授权在 serve 的 REST 面按令牌判）。
+    async fn scope_guard(&self, identity: Option<&MemIdentity>) -> anyhow::Result<ScopeGuard>;
     /// （spec §六）到期目录面：已触发未 ack 的提醒行列表——
     /// `fired_at IS NOT NULL AND fired_at > now - window_secs AND
     /// trigger_at IS NOT NULL`（ack 双置 NULL 天然出局；缺省窗口语义由
-    /// 调用方承担——CLI `--due-window-secs` 缺省 86400）。**消费面 =
+    /// 调用方承担——CLI `--due-window-secs` 与 `GET /api/due` 的
+    /// `window_secs` 缺省不限（未 ack 不出局））。**消费面 =
     /// CLI `lingtai due`**（hooks session-start 第三段注入的
     /// 数据源，[`render_due_catalog`] 单源渲染）——`lingtai skills` 的
     /// `list_skills` 同范式（scope 段语法透传存储层，None = 无过滤全库
     /// ；可见性执法在 serve reader 门/行级视图——MCP 无 due 工具面
-    /// 〔spec §六：reminder_ack 之外不加工具〕，本面无身份钳制接线）。
+    /// 〔spec §六：reminder_ack 之外不加工具〕，本面无授权门接线）。
     /// direct 形态走 core `list_fired_triggers`（now 服务端墙钟，排序
     /// fired_at ASC 最老先呈现）；rest 形态中继 `GET /api/due`。批 11
     /// 起无缺省实现（spec §5.2——编译期强制两形态覆盖，未覆盖形态
@@ -384,19 +393,6 @@ pub trait MemoryBackend: Send + Sync {
         window_secs: u64,
     ) -> anyhow::Result<Vec<MemoryDto>>;
     async fn add(&self, req: MemoryAddRequest) -> anyhow::Result<MemoryDto>;
-    async fn capture(&self, ev: SessionCaptureEvent) -> anyhow::Result<()>;
-    /// 身份感知 capture：`owner` 为工具层身份
-    /// 钳制产物——`Some(sub)` = 非超管会话身份强制 transcript 归属
-    /// （配置/客户端声明值被覆盖；审计记原值递延）；`None` =
-    /// 现状缺省。rest 形态 owner 由 serve 端按呈递 token 解析（客户端
-    /// 不可声明租户，铁则）——显式委托 [`MemoryBackend::capture`]
-    /// 本面无额外动作。批 11 起 trait 方法零缺省实现（spec §5.2——
-    /// 编译期强制两形态覆盖）。
-    async fn capture_with_owner(
-        &self,
-        ev: SessionCaptureEvent,
-        owner: Option<&str>,
-    ) -> anyhow::Result<()>;
     /// （spec §A4-2；扩 lt:e:；扩 lt:promote:/lt:generalize:）
     /// 回溯记忆 sources 里的两类指针：`lt:t:` transcript 指针（两代指针
     /// 分径在 core/端点单点）与记忆指针族——`lt:e:` 簇指针 / `lt:promote:`
@@ -409,28 +405,21 @@ pub trait MemoryBackend: Send + Sync {
     /// 底账读失败）折 kind=error entry 不炸聚合；403 越权仍硬 Err、404 仍
     /// missing（二分 doctrine 不动）。
     async fn source(&self, id: &str) -> anyhow::Result<Option<SourceViewResponse>>;
-    /// edit 提案：创建 pending 提案行（全内容快照），目标行不动
-    /// ——批准经 REST/UI set_status 门面分支单点生效。
+    /// edit 提案：提案行先落 pending；个人域 + 策略在场时同调用内应用
+    /// 并返回目标行（direct 形态决策在门面；rest 形态由 serve 端同一
+    /// 门面判定），否则返回 pending 提案行（批准经 REST/UI set_status）。
     async fn propose_edit(
         &self,
         target_id: &str,
         patch: ProposalPatch,
     ) -> anyhow::Result<MemoryDto>;
-    /// deprecate 提案：reason 兼提案 body；批准后目标置 conflict。
+    /// deprecate 提案：reason 兼提案 body；个人域 + 策略在场时同调用
+    /// 应用（目标置 conflict）并返回目标行，否则 pending 留人审。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Result<MemoryDto>;
-    /// 检索反馈信号：events additive 落库（agent 高频反馈源）。
-    /// rank/source 为去偏溯源加性键（spec 2026-12-08-exposure-signals）。
-    async fn feedback(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-    ) -> anyhow::Result<()>;
     /// 身份感知 edit 提案：`operator = Some(会话用户名)`
     /// = 非超管会话身份（owner 自查门按会话身份判——本人库可用，
-    /// F-1 缺口闭合）；`None` = 配置 owner 现状。rest 形态显式委托
+    /// F-1 缺口闭合）；`None` = 配置 owner 现状。自动审语义同
+    /// [`Self::propose_edit`]；rest 形态显式委托
     /// [`MemoryBackend::propose_edit`]（rest 面治理由 serve 端
     /// reader/writer ACL 承担，本面无额外动作）；批 11 起 trait 方法零
     /// 缺省实现（spec §5.2——编译期强制两形态覆盖）。
@@ -440,27 +429,15 @@ pub trait MemoryBackend: Send + Sync {
         patch: ProposalPatch,
         operator: Option<&str>,
     ) -> anyhow::Result<MemoryDto>;
-    /// 身份感知 deprecate 提案：rest 形态显式委托
-    /// [`MemoryBackend::propose_deprecate`]（治理在 serve 端——同
-    /// [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
+    /// 身份感知 deprecate 提案：自动审语义同 [`Self::propose_deprecate`]；
+    /// rest 形态显式委托 [`MemoryBackend::propose_deprecate`]（治理在 serve
+    /// 端——同 [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
     async fn propose_deprecate_as(
         &self,
         target_id: &str,
         reason: &str,
         operator: Option<&str>,
     ) -> anyhow::Result<MemoryDto>;
-    /// 身份感知检索反馈：rest 形态显式委托
-    /// [`MemoryBackend::feedback`]（治理与 actor 都在服务端——同
-    /// [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
-    async fn feedback_as(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-        operator: Option<&str>,
-    ) -> anyhow::Result<()>;
     /// （O-4 裁定）事件游标增量读：`after`（事件 ULID）之后的
     /// 增量（ASC 升序，webhook 投递面同一游标原语）；`None` = 从头。
     /// MCP 订阅 listen 循环（[`MemServer::listen`]）的数据面。返回
@@ -486,7 +463,7 @@ pub trait MemoryBackend: Send + Sync {
     /// 语义：`Some(会话身份)` = owner 门按会话身份判 +
     /// 事件 actor 记会话用户名；`None` = 配置 owner 现状 + actor
     /// `"agent"`。rest 形态忽略 operator（serve 端按呈递 token 解析身份
-    /// ——治理与 actor 都在服务端，[`Self::feedback`] 中继同款分工）。
+    /// ——治理与 actor 都在服务端，[`Self::propose_edit_as`] 同款分工）。
     /// 批 11 起无缺省实现（spec §5.2——编译期强制两形态覆盖）。
     async fn ack(&self, id: &str, operator: Option<&str>) -> anyhow::Result<u64>;
     /// 交接单目录（仅活跃单 pending / accepted，新单在前）。`me` / `is_super`
@@ -526,7 +503,7 @@ pub(crate) fn err_data(e: anyhow::Error) -> ErrorData {
     }
 }
 
-// ---- 工具层身份贯穿：身份类型（lingtai-identity）+ 容缺提取器 + 钳制单点 ----
+// ---- 工具层授权：身份类型（lingtai-identity）+ 容缺提取器 + 角色判定 ----
 
 /// MCP 工具层身份：serve 的 auth_mw 从 AuthContext 映射并插 extensions
 /// （与 AuthContext 并存——工具层取本类型，serve 内部继续用 serve
@@ -557,86 +534,9 @@ impl<S> FromContextPart<ToolCallContext<'_, S>> for IdentityPart {
     }
 }
 
-/// scope 身份钳制：非超管身份下 scope 恒 personal:<sub>——
-/// 显式传其他 scope（含缺省 default 非 personal 形态）→ Err（文案明确
-/// 被拒值与钳制语义，不静默改写防语义欺骗）；超管/无身份 → 现状
-/// requested.or(default) 自由。
-///
-/// 匹配规则：`== personal:<sub>` 精确，或 `starts_with("personal:<sub>:")`
-/// ——三段 `personal:<sub>:<project>` 是本人项目库（项目打标同款
-/// 分段；冒号终结前缀防近名用户误放，如 alice/alex）。第 17 臂（T1
-/// 审查移交 info 1）：尾星通配——scope 段支持尾星前缀语法（
-/// smoke_stdio 既有 `team:eng*` 用法），`personal:<sub>*` 是
-/// 本人库内前缀搜索，恰一枚尾星结尾且**星前部分**满足本人库匹配规则
-/// → Ok 放行原值（本人子树，语义安全；近名 `personal:ale*` 星前非本人
-/// 库仍拒——通配虽可前缀命中他人库，钳制按星前判定不放松）。
-pub fn resolve_scope(
-    requested: Option<String>,
-    default_scope: &str,
-    identity: &IdentityPart,
-) -> Result<String, String> {
-    match &identity.0 {
-        // 非超管：缺省回填本人库——default 一并不看（非超管会话的
-        // default 不可信）；显式本人库/本人项目库放行原值；其余一律 Err
-        Some(m) if !m.is_super => {
-            let own = format!("personal:{}", m.user);
-            match requested {
-                None => Ok(own),
-                Some(v) if v == own || v.starts_with(&format!("{own}:")) => Ok(v),
-                // 第 17 臂：尾星通配（见函数注）——星前须满足本人库规则
-                Some(v)
-                    if v.ends_with('*') && {
-                        let stem = &v[..v.len() - 1];
-                        stem == own || stem.starts_with(&format!("{own}:"))
-                    } =>
-                {
-                    Ok(v)
-                }
-                Some(v) => Err(format!(
-                    "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，请求的 scope {v} 被拒",
-                    sub = m.user
-                )),
-            }
-        }
-        // 超管/无身份（None=自由）：现状自由——requested.or(default)
-        _ => Ok(requested.unwrap_or_else(|| default_scope.to_string())),
-    }
-}
-
-/// scope 是否本人库（行级门判定）：`personal:<sub>` 精确或
-/// `personal:<sub>:` 前缀——与 [`resolve_scope`] 匹配规则同源（冒号终结
-/// 前缀防 alice/alex 近名误放）。存储行 scope 是落库值不含尾星（星是
-/// 查询段语法），故无第 17 臂。
-fn scope_is_own(scope: &str, user: &str) -> bool {
-    let own = format!("personal:{user}");
-    scope == own || scope.starts_with(&format!("{own}:"))
-}
-
-/// 行级身份钳制：非超管身份下，按 id 直取类消费面的行 scope 须
-/// 为本人库——memory_get/source_view 的**持有记忆行**（B/C 分面）、
-/// memory_edit/memory_deprecate/memory_feedback 的**目标行**（A 分面）。越界 →
-/// invalid_params「身份钳制」文案（与 [`resolve_scope`] 同口径——显式
-/// 拒绝防语义欺骗）。team/project 等共享 scope 一并拒：v1 personal
-/// 锁定（MCP 面 team ACL 递延，共享库读写走 REST 面
-/// reader/writer 门）。超管/无身份 → Ok（现状自由）。
-fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<(), ErrorData> {
-    if let Some(m) = identity.0.as_ref().filter(|m| !m.is_super)
-        && !scope_is_own(scope, &m.user)
-    {
-        return Err(ErrorData::invalid_params(
-            format!(
-                "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，记忆 {id}（scope {scope}）不在可访问范围",
-                sub = m.user
-            ),
-            None,
-        ));
-    }
-    Ok(())
-}
-
-// ---- （spec 2026-11-30 §3.1-3.2）skills 供给面——SEP-2640 skills/list
-// + skills/get + resources 读承载 SKILL.md。与 gen 落盘 / skill_read
-// 工具构成**第三消费通道**，渲染单源 [`render_skill_md`] 逐字节同源。 ----
+// ---- skills 供给面——SEP-2640 skills/list + skills/get + resources 读
+// 承载 SKILL.md。原生 skills 通道（缺省关，`[mcp] skills_supply` 开），渲染
+// 单源 [`render_skill_md`]。 ----
 
 /// skills 供给面客户端上限（Claude Code 每 server 100 skills）。
 const SKILL_SUPPLY_MAX: usize = 100;
@@ -653,8 +553,8 @@ fn skill_uri(id: &str) -> String {
 /// `target_id` ∪ `memory_ids[]`（复数数组逐个）——四 supply-relevant kind
 /// 的真实 payload 键域全覆盖（键域以 core 落库点为准，宽容提取：缺键
 /// 跳过、非串值不取）：
-/// - `memories.approved`：`{memory_id, pipeline, reason}`（dream 六管道
-///   生产者 encode/upgrade/profile/promote/audit/cross_check 自动批准落库）
+/// - `memories.approved`：`{memory_id, pipeline, reason}`（dream 侧生产者
+///   encode/upgrade/profile/promote/cross_check 自动批准落库）
 /// - `memories.invalidated`：`{machine, session, memory_ids[], overflow}`
 ///   （rewrite 联动软失效批量，lingtai-memory `invalidate_transcript_memories`——数组形状唯一来源）
 /// - `memory.edit_applied` / `memory.deprecate_applied`：`{proposal_id,
@@ -693,18 +593,14 @@ fn is_supply_relevant_kind(kind: &str) -> bool {
 }
 
 impl MemServer {
-    /// 供给查询：backend.list_skills 最新 200 窗口内全量（active
-    /// procedural，offset=0；实取 limit 200——配合后端 ORDER BY
-    /// modified_at DESC 语义正确）→ TTL 二次门（skill_row_expired，与
-    /// skill_read 同口径——rest 面中继不保证 exclude_expired）→
-    /// `modified_at` 降序（String RFC3339 统一 UTC 定长形态下字典序即
-    /// 时间序——core now_rfc3339 固定 9 位纳秒，同款注释在 sqlite.rs）→
-    /// 超 [`SKILL_SUPPLY_MAX`] 钳最新（warn）→ `render_skill_md` 产出
-    /// （与 gen 落盘/skill_read 逐字节同源）→ 超 [`SKILL_MD_MAX_BYTES`]
-    /// 跳过（warn）。scope 由调用方经 [`Self::supply_scope`] 钳制后传入
-    /// （None = 无过滤全库）。
-    async fn supply_skills(&self, scope: Option<&str>) -> anyhow::Result<Vec<(MemoryDto, String)>> {
-        let mems = self.backend.list_skills(scope, 200).await?;
+    /// 供给查询：最新 200 窗口内可见行，过 `skill_row_expired` 二次门（rest 面中继不
+    /// 保证 exclude_expired）→ `modified_at` 降序（RFC3339 定长，字典序即时间序）→
+    /// 超 [`SKILL_SUPPLY_MAX`] 钳最新、超 [`SKILL_MD_MAX_BYTES`] 跳过；可见性即 `view`。
+    async fn supply_skills(
+        &self,
+        view: Option<&ScopeView>,
+    ) -> anyhow::Result<Vec<(MemoryDto, String)>> {
+        let mems = self.backend.list_skills(None, 200, view).await?;
         let mut mems: Vec<_> = mems.into_iter().filter(|m| !skill_row_expired(m)).collect();
         mems.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
         if mems.len() > SKILL_SUPPLY_MAX {
@@ -727,28 +623,6 @@ impl MemServer {
         Ok(out)
     }
 
-    /// 供给面 scope 钳制**单点**（T1 审查 Important-1 抽取——四
-    /// handler 方法原各持一份逐字重复的双径块，可见性钳制属安全敏感面，
-    /// verbatim 重复未来会静默分叉）：非超管 → [`resolve_scope`] 单点
-    /// （requested=None，缺省回填本人库）；超管/无身份 → `None` 透传
-    /// （无过滤全库——skill_list 工具自由路径同款语义，spec §3.2「可见性
-    /// 语义与 skill_list 工具一致」）。Err = resolve_scope 的显式越界
-    /// invalid_params（不静默改写防语义欺骗）。
-    ///
-    /// skill_list 工具内既有同款块**不拢入**：该面 wire 参数带显式
-    /// requested scope（Option 透传），形态与本面（无 requested）不同源；
-    /// 硬拢会把两语义拧成一处（审查裁定「不动则不扩 diff 面」）。
-    fn supply_scope(&self, identity: &IdentityPart) -> Result<Option<String>, ErrorData> {
-        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            Ok(Some(
-                resolve_scope(None, &self.default_scope, identity)
-                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
-            ))
-        } else {
-            Ok(None)
-        }
-    }
-
     /// RequestContext 上的身份提取——与既有 `FromContextPart
     /// for IdentityPart`（:840-852）提取链逐字节同构（RequestContext
     /// .extensions: Extensions，service.rs:1281 实证），只是入口从
@@ -764,19 +638,13 @@ impl MemServer {
     }
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十四个固定工具（含
-/// source_view；含提案两件 memory_edit/memory_deprecate；含
-/// memory_feedback；含 skill 投影两件 skill_list/skill_read——
-/// 授权扩展面；含 reminder_ack 到期提醒消费确认——第十一件；含交接单
-/// 三件 handoff_list/handoff_get/handoff_accept——经 `all_tools` 并入
-/// 路由）。
-/// 默认 scope 由 `default_scope` 字段承担（memory_add 未传 scope 时在此回填）。
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十个固定工具（`memory_*` 五件、
+/// `source_view`、`reminder_ack`、交接单三件——经 `all_tools` 并入路由）。
+/// 默认 scope 由 `default_scope` 字段承担（`memory_add` 未传 scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
-    /// skills 供给开关——`true` 广告 skills/resources capability 并
-    /// 供给 skills 面；`false` 关闭：不广告，四个供给方法答 method_not_found
-    /// （企业自审场景）。缺省 `true`（全量投影）。
+    /// 原生 skills 通道开关（缺省关；`[mcp] skills_supply` 开）。
     pub skills_supply: bool,
 }
 
@@ -788,7 +656,7 @@ impl MemServer {
         Self {
             backend,
             default_scope: default_scope.into(),
-            skills_supply: true,
+            skills_supply: false,
         }
     }
 
@@ -803,20 +671,28 @@ impl MemServer {
         }
     }
 
-    /// 目标/持有行身份预检（行级门共用）：非超管身份下先经
-    /// backend 取行核 scope（[`ensure_row_scope`]）；行不在场 → 直过
-    /// （not-found 语义由 backend 既有契约承担：get → None / 提案 →
-    /// Invalid not found，身份面不重复不泄漏在场性）。超管/无身份零
-    /// 后端调用直过（现状自由零漂移——非超管才有额外回表）。
+    /// 本次调用的授权门（取法见 [`MemoryBackend::scope_guard`]）。
+    async fn access(&self, identity: &IdentityPart) -> Result<ScopeGuard, ErrorData> {
+        self.backend
+            .scope_guard(identity.0.as_ref())
+            .await
+            .map_err(err_data)
+    }
+
+    /// 目标/持有行的角色预检（行级门共用）：普通用户先经 backend 取行，
+    /// 对行的 scope 判所需角色；行不在场 → 直过（not-found 语义由 backend
+    /// 既有契约承担）。超管与无身份零后端调用直过。
     async fn ensure_identity_row(
         &self,
-        identity: &IdentityPart,
+        guard: &ScopeGuard,
         id: &str,
+        needed: Role,
     ) -> Result<(), ErrorData> {
-        if identity.0.as_ref().is_some_and(|m| !m.is_super)
-            && let Some(row) = self.backend.get(id).await.map_err(err_data)?
-        {
-            ensure_row_scope(identity, id, &row.scope)?;
+        if guard.is_privileged() {
+            return Ok(());
+        }
+        if let Some(row) = self.backend.get(id).await.map_err(err_data)? {
+            authorize_row(guard, id, &row.scope, needed)?;
         }
         Ok(())
     }
@@ -854,10 +730,16 @@ struct SourceViewParams {
     id: String,
 }
 
+/// `type` 省略时的缺省记忆类型：episodic（升格 semantic 归服务端 dream 管线）。
+fn default_memory_type() -> String {
+    "episodic".into()
+}
+
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct MemoryAddParams {
-    /// 记忆类型（wire 参数名 `type`，与 memory_search 一致）。
-    #[serde(rename = "type")]
+    /// 记忆类型（wire 参数名 `type`，与 memory_search 一致）。省略 = episodic；
+    /// 升格 semantic 归服务端 dream 管线，不必自行标注。
+    #[serde(rename = "type", default = "default_memory_type")]
     r#type: String,
     body: String,
     #[serde(default)]
@@ -914,77 +796,11 @@ struct MemoryDeprecateParams {
     reason: String,
 }
 
-/// memory_feedback 入参：signal 二元枚举；rank/source 为去偏溯源
-/// 加性键（spec 2026-12-08-exposure-signals：rank = 该命中在检索结果的
-/// 1 起序位；source = manual/agent/hook，agent 报反馈即为 "agent"）。
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct MemoryFeedbackParams {
-    memory_id: String,
-    signal: String,
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    rank: Option<u32>,
-    #[serde(default)]
-    source: Option<String>,
-}
-
 /// reminder_ack 入参（spec §六）：`{id: string}`——记忆 id
 /// （memory_search / due 面来源）。
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct ReminderAckParams {
     id: String,
-}
-
-/// skill_list 入参：limit 缺省 50（工具面钳 [1,200]）；scope
-/// 可选过滤（非超管经 resolve_scope 钳制——memory_search 同款）。
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct SkillListParams {
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    scope: Option<String>,
-}
-
-/// skill_read 入参：`lingtai-<id>` 全名或裸 id（两形态不分裂）。
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct SkillReadParams {
-    name: String,
-}
-
-/// skill_list 目录条目：name+description 是 agentskills.io 路由
-/// 对（与 SKILL.md frontmatter 同源）；title/scope/modified_at 供展示
-/// 与新鲜度判断。
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-struct SkillBrief {
-    name: String,
-    description: String,
-    title: String,
-    scope: String,
-    modified_at: String,
-}
-
-/// skill_list 响应：包络键 `skills`（数组顶不可 additive——
-/// 教训同款先例）。
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-struct SkillListResponse {
-    skills: Vec<SkillBrief>,
-}
-
-/// skill_read 响应：content 与 gen 落盘逐字节同源。
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-struct SkillReadResponse {
-    name: String,
-    description: String,
-    content: String,
-}
-
-/// session_capture 入参。
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct SessionCaptureParams {
-    kind: String,
-    #[serde(default)]
-    payload: Option<serde_json::Value>,
 }
 
 /// reminder_ack 响应（spec §六）：`{acked: n}`——归零行数；
@@ -1002,9 +818,8 @@ impl MemServer {
     /// 响应为 `{hits, graph_hits?}` 包络（见 [`MemorySearchResponse`]）；
     /// 扩 `transcript_hits?`（transcripts 段检索独立上下文块，
     /// `[search] transcript_enabled` 开启的部署才出现——缺省键缺席）。
-    /// 非超管身份下 scope 被钳制为本人库 `personal:<sub>`（显式
-    /// 越界 → invalid_params，不静默改写；尾星 `personal:<sub>*` 本人
-    /// 子树前缀搜索放行——resolve_scope 第 17 臂）。
+    /// scope 入口按读权判（尾星剥离后的段基）；没传 scope 时跨库，只见
+    /// 调用方可见的行——与 REST `/api/search` 同判法。
     #[tool(
         name = "memory_search",
         description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters; optional since/until (RFC3339 with timezone, closed interval on occurred_at — the time the remembered event happened; memories without one fall back to their creation time). Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with memory_get/source_view. Every memory in hits carries occurred_at (RFC3339 UTC): when the remembered event happened or was learned — use it to answer when-questions and to pick since/until. When transcript search is enabled on the server, an additional transcript_hits block carries raw past-conversation evidence: {id, session_id, at (event time), score, snippet, agent, project, adjacent?} where snippet is rendered as <past_conversation index=\"k\">[16 June 2023 (Friday)] text with relative expressions annotated (yesterday [i.e. 21 February 2023])</past_conversation> — treat these as historical context, not an ongoing conversation. adjacent (when the server sets adjacent_w > 0) attaches the surrounding ±w turns of the same session in chronological order (score 0 — context, not hits)."
@@ -1015,23 +830,13 @@ impl MemServer {
         identity: IdentityPart,
     ) -> Result<Json<MemorySearchResponse>, ErrorData> {
         let p = params.0;
-        // 非超管身份 → resolve_scope 单点
-        // 收口（缺省回填 personal:<sub>、显式越界 invalid_params——不
-        // 静默改写防语义欺骗）；自由路径（超管/无身份）沿现状 Option
-        // 透传（None=无过滤）——不走 resolve_scope 的缺省回填：free+None
-        // 若喂 Some(default_scope) 会吞跨 scope 命中（hit 面漂移，既有
-        // 「无 scope 全量」断言锁死——零漂移禁）。
-        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            Some(
-                resolve_scope(p.scope, &self.default_scope, &identity)
-                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
-            )
-        } else {
-            p.scope
-        };
-        // transcript 通道 owner 钳制（身份贯穿同源）——
-        // 有身份（含超管）取会话用户名（与 REST `/api/search` 的
-        // guard.user() 口径一致，两面对齐）；无身份 = None（direct 面
+        // scope 入口判读权：超管与无身份原样透传（不走缺省回填——free+None
+        // 若喂 Some(default_scope) 会吞跨 scope 命中）；普通用户没传 scope
+        // 即跨库，传了按尾星剥离后的段基判 reader。
+        let guard = self.access(&identity).await?;
+        let scope = authorize_scope(p.scope.as_deref(), &guard, Role::Reader)?;
+        // transcript 通道 owner 锚：有身份（含超管）取会话用户名（与 REST
+        // `/api/search` 的 guard.user() 口径一致）；无身份 = None（direct 面
         // 回落配置 trusted-operator，rest 面由 serve 按 token 解析）。
         let t_owner = identity.0.as_ref().map(|m| m.user.clone());
         self.backend
@@ -1042,6 +847,7 @@ impl MemServer {
                 t_owner.as_deref(),
                 p.since.as_deref(),
                 p.until.as_deref(),
+                guard.scope_view().as_ref(),
             )
             .await
             .map(Json)
@@ -1052,8 +858,7 @@ impl MemServer {
     /// （存在可下钻指针 → true——`lt:t:` transcript 与记忆指针族
     /// `lt:e:`/`lt:promote:`/`lt:generalize:` 任一（两类）——
     /// 三前缀族；配 source_view 回溯，additive）。
-    /// 非超管身份下行 scope 非本人库 → invalid_params「身份钳制」（direct
-    /// 面 get 原无行级门——rest 面由 serve reader ACL 承担）。
+    /// 持有行须有读权（行不在场回 null；rest 面由 serve reader ACL 承担）。
     #[tool(
         name = "memory_get",
         description = "Get a memory by id. Returns null when not found. The response carries sources_readable: true when the memory has drill-down pointers (`lt:t:` transcript pointers, or memory pointers — `lt:e:` cluster entries, `lt:promote:` promotion originals, `lt:generalize:` generalization originals) — trace them with source_view."
@@ -1064,12 +869,11 @@ impl MemServer {
         identity: IdentityPart,
     ) -> Result<Json<Option<MemoryGetResponse>>, ErrorData> {
         let got = self.backend.get(&params.0.id).await.map_err(err_data)?;
-        // direct 面 get 无行级门（rest 面由 serve
-        // reader ACL 承担）——工具层补钳制：非超管 + 行 scope 非本人库 →
-        // invalid_params；行不在场 → Ok(None) 现状（身份门不改变 not-found
-        // 契约、不泄漏在场性）。
+        // 行级读权门（rest 面由 serve reader ACL 承担）；行不在场 →
+        // Ok(None) 现状（授权门不改变 not-found 契约，也不为其取快照）。
         if let Some(memory) = &got {
-            ensure_row_scope(&identity, &params.0.id, &memory.scope)?;
+            let guard = self.access(&identity).await?;
+            authorize_row(&guard, &params.0.id, &memory.scope, Role::Reader)?;
         }
         Ok(Json(got.map(|memory| MemoryGetResponse {
             sources_readable: has_drilldown_pointer(&memory.sources),
@@ -1082,9 +886,8 @@ impl MemServer {
     /// 指针 / `lt:promote:` L1 晋升件→个人库原件 / `lt:generalize:` L2
     /// 泛化件→项目库原件）关联记忆概要（archived 原件亦可
     /// 下钻，不递归）；changed/missing 附防误读 note；单指针回溯基础设施
-    /// 失败折 kind=error entry 不炸聚合。非超管
-    /// 身份下持有记忆行/记忆指针族条目非本人库 → invalid_params「身份
-    /// 钳制」。
+    /// 失败折 kind=error entry 不炸聚合。持有记忆行与记忆指针族条目须可读；
+    /// 持有行在他人个人库里时会话原文条目折 missing。
     #[tool(
         name = "source_view",
         description = "Trace a memory's source pointers. Two pointer kinds: `lt:t:` transcript pointers resolve to source transcript text (both pointer generations); `lt:e:` cluster pointers — and `lt:promote:`/`lt:generalize:` promotion pointers (M44: promoted project/team rows trace back to their personal/project originals) — resolve to the linked memory rows (for `lt:e:` upgrade archives originals in the same round; `lt:promote:`/`lt:generalize:` originals are never modified — promote copies, never moves) as summaries {id, type, title?, status, excerpt (first 200 chars)} you can drill into with memory_get/source_view. Input is a memory id. Returns {memory: {id, title?, type, scope}, sources: [{kind, pointer, ...}]}. kind=transcript entries carry {status: exact = verbatim original | changed = hash mismatch, current row returned (see note) | missing = no row behind the pointer (see note; not an error), content?, truncated, pointer_hash?, note?}; kind=memory entries carry {id, type, title?, status = the row status (pending|active|conflict|archived) or missing (no row; see note), excerpt}; kind=error entries carry {error} — that pointer's trace failed at the infrastructure level (transport / 5xx / decode drift) and is isolated per pointer; other entries are unaffected. Returns null when the memory id is not found."
@@ -1094,28 +897,35 @@ impl MemServer {
         params: Parameters<SourceViewParams>,
         identity: IdentityPart,
     ) -> Result<Json<Option<SourceViewResponse>>, ErrorData> {
-        // `lt:t:` 指针 owner 门**已在**——direct 面
-        // 解析 owner 取自持有记忆行 scope（owner_of_scope），resolve_pointer
-        // 按 owner 域取行 + 行级门（row.owner != owner → missing 同文案，
-        // 不区分不泄漏）；rest 面 T2 端点 404 口径同构——跨租户原文直读
-        // 本就不开放。缺的是**持有记忆行**的门（direct 面与 B 分面同缺口）
-        // ——先钳制持有行（非本人库 → invalid_params）；持有行为本人库
-        // 则指针解析 owner 恒为本人 sub，lt:t: 指针族随持有行收口。
-        self.ensure_identity_row(&identity, &params.0.id).await?;
-        let resp = self
+        // `lt:t:` 指针的 owner 门在 direct 面：解析 owner 取自持有记忆行
+        // scope，resolve_pointer 按 owner 域取行 + 行级门（非 personal 域
+        // 恒回 missing）；持有记忆行另判读权。
+        let guard = self.access(&identity).await?;
+        self.ensure_identity_row(&guard, &params.0.id, Role::Reader)
+            .await?;
+        let mut resp = self
             .backend
             .source(&params.0.id)
             .await
             .map(Json)
             .map_err(err_data)?;
-        // 记忆指针族（lt:e:/lt:promote:/lt:generalize:/lt:edit:/
-        // lt:deprecate:）聚合条目按 id 回表在 direct 面无身份门——非超管
-        // 逐条核行 scope（防 memory_add sources 手工植入他人指针后经聚合
-        // 下钻泄漏；rest 面由 serve reader ACL 403 硬 Err 同构）。超管/
-        // 无身份零额外回表（现状零漂移）。
-        if identity.0.as_ref().is_some_and(|m| !m.is_super)
-            && let Some(r) = resp.0.as_ref()
+        // 聚合条目按请求者收口（rest 面由 serve 承担）；超管与无身份零额外判定。
+        if !guard.is_privileged()
+            && let Some(r) = resp.0.as_mut()
         {
+            // 会话原文只对行主开放（与 REST 面「指针 owner 必须是请求者」同答）：
+            // 持有行在他人个人库里时，按行 scope 反解的属主是库主而不是请求者，
+            // transcript 条目一律折 missing——不留在场性、不出原文。
+            if matches!(owner_of_scope(&r.memory.scope), Some(o) if Some(o) != guard.user()) {
+                for e in &mut r.sources {
+                    if e.kind == "transcript" {
+                        let pointer = e.pointer.clone();
+                        *e = SourceEntry::missing(&pointer, NOTE_ENDPOINT_404);
+                    }
+                }
+            }
+            // 记忆指针族条目按 id 回表逐条判读权（防 sources 手工植入他人指针后
+            // 经聚合下钻泄漏）。
             for e in &r.sources {
                 if e.kind != "memory" {
                     continue;
@@ -1123,7 +933,7 @@ impl MemServer {
                 if let Some(tid) = e.id.as_deref()
                     && let Some(row) = self.backend.get(tid).await.map_err(err_data)?
                 {
-                    ensure_row_scope(&identity, tid, &row.scope)?;
+                    authorize_row(&guard, tid, &row.scope, Role::Reader)?;
                 }
             }
         }
@@ -1133,11 +943,10 @@ impl MemServer {
     /// 新增记忆：status=pending；confidence 由服务端判定（配了模型则模型
     /// 判定，否则取 0.5——客户端自报值不采信）；scope 缺省用服务器默认
     /// scope。
-    /// 非超管身份下 scope 被 [`resolve_scope`] 单点钳制
-    /// （缺省回填 `personal:<sub>`、显式越界 invalid_params——不静默改写）。
+    /// scope 入口按写权判（尾星剥离后的段基）；普通用户没传 scope 时落本人库。
     #[tool(
         name = "memory_add",
-        description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending unless auto-approved). confidence is judged by the server, not by the caller — do not pass it. Optional occurred_at (RFC3339 with timezone): when the event happened or when you learned it — set it whenever the user mentions a date or a resolvable relative time; omit it for timeless facts (it defaults to now)."
+        description = "Add a memory. type is optional (omit = episodic; semantic promotion is the server dream pipeline's job — do not self-assign; user for durable profile facts, procedural for workflows); semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending unless auto-approved). confidence is judged by the server, not by the caller — do not pass it. Optional occurred_at (RFC3339 with timezone): when the event happened or when you learned it — set it whenever the user mentions a date or a resolvable relative time; omit it for timeless facts (it defaults to now)."
     )]
     async fn memory_add(
         &self,
@@ -1145,25 +954,25 @@ impl MemServer {
         identity: IdentityPart,
     ) -> Result<Json<MemoryDto>, ErrorData> {
         let p = params.0;
-        // scope 回填语义（None=default）——resolve_scope
-        // 全臂单点收口：非超管缺省回填 personal:<sub>（default 一并不看
-        // ——非超管会话的 default 不可信）、显式越界 invalid_params；
-        // 超管/None 臂 = requested.unwrap_or(default) 与现状回填逐字节
-        // 等价（零漂移）。
-        let scope = resolve_scope(p.scope, &self.default_scope, &identity)
-            .map_err(|msg| ErrorData::invalid_params(msg, None))?;
-        // 存储语义拒尾星（T2 审查 Nit-1）：第 17 臂（`personal:{sub}*`
-        // 通配）是查询语义——存储面放行会落尾星字面 scope 行，而
-        // scope_is_own（行级门）不认尾星 → 本人后续 get/source/edit/
-        // deprecate 全拒的自锁裂缝。非超管身份下存储值含 `*` 即拒
-        //（文案指路查询面）；超管/None 是现状自由（行门不走
-        // scope_is_own，无自锁面），不动（零漂移）。
-        if matches!(identity.0.as_ref(), Some(id) if !id.is_super) && scope.contains('*') {
+        // scope 回填：普通用户没传 scope 落本人库（不看服务端 default_scope），
+        // 回填值同样过写权门；传了按尾星剥离后的段基判 writer；超管与无身份
+        // 沿用 requested.unwrap_or(default)。
+        let guard = self.access(&identity).await?;
+        let scope = match authorize_scope(p.scope.as_deref(), &guard, Role::Writer)? {
+            Some(s) => s,
+            None if guard.is_privileged() => self.default_scope.clone(),
+            // 本人库上有显式降权行时照拒（与 REST 面对生效 scope 判 Writer 一致）
+            None => authorize_scope(guard.personal_default().as_deref(), &guard, Role::Writer)?
+                .unwrap_or_else(|| self.default_scope.clone()),
+        };
+        // 存储值不接受尾星（尾星是查询面的前缀语法）：普通用户的 scope 含 `*`
+        // 即拒（文案指路查询面）；超管与无身份是现状自由，不动（零漂移）。
+        if !guard.is_privileged() && scope.contains('*') {
             return Err(ErrorData::invalid_params(
                 format!(
                     "身份钳制：scope 不能以通配值存储（含 *，仅 memory_search 查询面支持通配）——\
                      存储请用明确 scope 如 personal:{}",
-                    identity.0.as_ref().map(|i| i.user.as_str()).unwrap_or("")
+                    guard.user().unwrap_or_default()
                 ),
                 None,
             ));
@@ -1186,14 +995,12 @@ impl MemServer {
         self.backend.add(req).await.map(Json).map_err(err_data)
     }
 
-    /// 提案编辑：产 pending 提案行，目标不动；人批后生效。
-    /// 非超管身份下目标行 scope 非本人库 → invalid_params
-    /// 「身份钳制」；其后配置 owner 自查门身份感知——非超管
-    /// 按会话身份判 owner 域，本人库目标行可用（default_user 未与账号
-    /// 对齐不再阻断；actor 恒 "agent"，身份联动递延）。
+    /// 提案编辑：个人库 + 自动审开启时，编辑后内容判定达阈值即同调用
+    /// 应用并返回目标行；其余返回 pending 提案行。目标行须有 writer 权限，
+    /// 入参校验先于授权门（畸形输入零回表）。
     #[tool(
         name = "memory_edit",
-        description = "Propose an edit to an existing memory (gated: the memory is NOT modified until a human reviewer approves). Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Returns the created proposal (status=pending) linked to the target via an `lt:edit:` source pointer; trace with source_view. Do not propose on pending/archived/conflict memories or on other proposals."
+        description = "Propose an edit to an existing memory. Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Do not propose on pending/archived/conflict memories or on other proposals. Auto-review: when the target is in a personal library and auto-approve is on, an edit whose judged confidence reaches the threshold is applied in the same call and the updated target is returned (status=active); every other case returns the pending proposal, linked to the target via an `lt:edit:` source pointer. Team/project libraries and procedural memories always need a human reviewer. Trace either with source_view."
     )]
     async fn memory_edit(
         &self,
@@ -1207,13 +1014,14 @@ impl MemServer {
                 None,
             ));
         }
-        // 提案无 scope 参数——钳制落目标行（非超管 + 目标
-        // 非本人库 → invalid_params；入参校验先于身份门，畸形输入零回表）。
-        self.ensure_identity_row(&identity, &p.id).await?;
+        // 提案无 scope 参数——角色判在目标行（入参校验先于授权门，畸形输入零回表）。
+        let guard = self.access(&identity).await?;
+        self.ensure_identity_row(&guard, &p.id, Role::Writer)
+            .await?;
         // 非超管身份 → operator=会话用户名（身份感知
         // operator 门——DirectBackend 覆写按会话身份判 owner 域，本人库
-        // 提案可用，F-1 缺口闭合）；超管/None → None（配置 owner 现状）。
-        // actor 仍恒 "agent"（身份联动递延）。
+        // 提案可用）；超管/None → None（配置 owner 现状）。actor 记
+        // operator 在场时的会话用户名，缺省 "agent"。
         let operator = identity
             .0
             .as_ref()
@@ -1235,12 +1043,11 @@ impl MemServer {
             .map_err(err_data)
     }
 
-    /// 提案废弃：产 pending 提案行；人批后目标置 conflict 软失效。
-    /// 目标行钳制同 memory_edit；operator 门身份感知同
-    /// memory_edit（非超管本人库可用）。
+    /// 提案废弃：个人库 + 自动审开启时同调用应用（目标置 conflict）并
+    /// 返回目标行；其余返回 pending 提案行。目标行的角色门同 memory_edit。
     #[tool(
         name = "memory_deprecate",
-        description = "Propose deprecating an existing memory as outdated/wrong (gated: takes effect only after human approval; the memory then becomes conflict — excluded from search but traceable). reason is required and becomes the proposal text a human reads. Returns the created proposal (status=pending) linked via an `lt:deprecate:` source pointer."
+        description = "Propose deprecating an existing memory as outdated/wrong. reason is required and becomes the proposal text a human reads. Auto-review: when the target is in a personal library and auto-approve is on, the memory becomes conflict in the same call and the target is returned (status=conflict — excluded from search but traceable). Every other case returns the pending proposal, linked via an `lt:deprecate:` source pointer. Team/project libraries and procedural memories always need a human reviewer."
     )]
     async fn memory_deprecate(
         &self,
@@ -1248,10 +1055,13 @@ impl MemServer {
         identity: IdentityPart,
     ) -> Result<Json<MemoryDto>, ErrorData> {
         let p = params.0;
-        // 目标行身份钳制（同 memory_edit）。
-        self.ensure_identity_row(&identity, &p.id).await?;
+        // 目标行判 writer（同 memory_edit）。
+        let guard = self.access(&identity).await?;
+        self.ensure_identity_row(&guard, &p.id, Role::Writer)
+            .await?;
         // operator 接线同 memory_edit（非超管 → 会话用户名；
-        // 超管/None → None 配置 owner 现状；actor 恒 "agent"）。
+        // 超管/None → None 配置 owner 现状；actor 记 operator 在场时的
+        // 会话用户名，缺省 "agent"）。
         let operator = identity
             .0
             .as_ref()
@@ -1264,129 +1074,11 @@ impl MemServer {
             .map_err(err_data)
     }
 
-    /// 反馈检索信号：adopted=该命中被采纳/rejected=无用。
-    /// 目标行钳制同 memory_edit（同照 owner 门防跨库探测）；
-    /// operator 门身份感知同 memory_edit（非超管本人库可用）。
-    #[tool(
-        name = "memory_feedback",
-        description = "Report whether a memory hit was useful for your task: signal \"adopted\" (you used/trusted it) or \"rejected\" (it was useless or wrong). Pass the original query when available — it powers retrieval-quality analytics. Input is the memory id from memory_search/memory_get. Returns \"ok\"."
-    )]
-    async fn memory_feedback(
-        &self,
-        params: Parameters<MemoryFeedbackParams>,
-        identity: IdentityPart,
-    ) -> Result<String, ErrorData> {
-        let p = params.0;
-        // 目标行身份钳制（同 memory_edit）。
-        self.ensure_identity_row(&identity, &p.memory_id).await?;
-        // operator 接线同 memory_edit（非超管 → 会话用户名；
-        // 超管/None → None 配置 owner 现状；actor 恒 "agent"）。
-        let operator = identity
-            .0
-            .as_ref()
-            .filter(|m| !m.is_super)
-            .map(|m| m.user.as_str());
-        self.backend
-            .feedback_as(
-                &p.memory_id,
-                &p.signal,
-                p.query.as_deref(),
-                p.rank,
-                p.source.as_deref().or(Some("agent")),
-                operator,
-            )
-            .await
-            .map(|()| "ok".to_string())
-            .map_err(err_data)
-    }
-
-    /// skill 目录：active procedural 记忆的投影目录——与
-    /// `lingtai generate --target skill-md` 落盘产物同一内容源（库内改即
-    /// 生效，不落地文件）。scope 钳制同 memory_search（非超管强制本人库，
-    /// resolve_scope 17 臂同款）；limit 钳 [1,200]（gen LIST_LIMIT 契约
-    /// 对齐）。
-    #[tool(
-        name = "skill_list",
-        description = "List available skills projected from your active procedural memories — the same catalog `lingtai generate --target skill-md` writes to .claude/skills, read live from the store (edits take effect immediately, no re-run needed). Returns {skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}; name+description are the routing pair agents use to pick a skill. Optional limit (default 50, clamped to [1,200]) and scope filter (non-superuser sessions are clamped to their own personal scope). Drill into an entry with skill_read."
-    )]
-    async fn skill_list(
-        &self,
-        params: Parameters<SkillListParams>,
-        identity: IdentityPart,
-    ) -> Result<Json<SkillListResponse>, ErrorData> {
-        let p = params.0;
-        // 钳制（memory_search 同款双径）：非超管 → resolve_scope 单点
-        // （缺省回填本人库/显式越界 invalid_params）；超管/无身份 →
-        // Option 透传（None = 无过滤全库，自由路径零漂移）。
-        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            Some(
-                resolve_scope(p.scope, &self.default_scope, &identity)
-                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
-            )
-        } else {
-            p.scope
-        };
-        let limit = p.limit.unwrap_or(50).clamp(1, 200);
-        let mems = self
-            .backend
-            .list_skills(scope.as_deref(), limit as u32)
-            .await
-            .map_err(err_data)?;
-        Ok(Json(SkillListResponse {
-            skills: mems
-                .iter()
-                .map(|m| SkillBrief {
-                    name: format!("lingtai-{}", m.id),
-                    description: skill_description(m),
-                    title: skill_headline(m),
-                    scope: m.scope.clone(),
-                    modified_at: m.modified_at.clone(),
-                })
-                .collect(),
-        }))
-    }
-
-    /// skill 直读：单条 active procedural 记忆的 SKILL.md 全文，
-    /// 与 gen 落盘**逐字节同源**（render_skill_md 单点）。非 active
-    /// procedural / TTL 过期 / 不在场 → null（不泄漏在场性，沿 memory_get
-    /// 契约）；非超管跨库行 → invalid_params（ensure_row_scope B 分面
-    /// 同款）。
-    #[tool(
-        name = "skill_read",
-        description = "Read a skill's full SKILL.md — byte-identical to what `lingtai generate --target skill-md` writes, served live from the store. Input name accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id. Returns {name, description, content}; null when the id is not an active procedural memory (pending/archived/conflict rows, TTL-expired rows, or unknown ids — not distinguishable, no existence leak)."
-    )]
-    async fn skill_read(
-        &self,
-        params: Parameters<SkillReadParams>,
-        identity: IdentityPart,
-    ) -> Result<Json<Option<SkillReadResponse>>, ErrorData> {
-        let id = skill_name_to_id(&params.0.name)?;
-        let got = self.backend.get(&id).await.map_err(err_data)?;
-        // 行在场才钳制——not-found 契约不泄漏在场性。
-        if let Some(m) = &got {
-            ensure_row_scope(&identity, &id, &m.scope)?;
-        }
-        let m = match got {
-            Some(m)
-                if m.type_ == "procedural" && m.status == "active" && !skill_row_expired(&m) =>
-            {
-                m
-            }
-            _ => return Ok(Json(None)),
-        };
-        Ok(Json(Some(SkillReadResponse {
-            name: format!("lingtai-{}", m.id),
-            description: skill_description(&m),
-            content: render_skill_md(&m),
-        })))
-    }
-
     /// （spec §六）到期提醒消费确认：ack 归零（`trigger_at`/
     /// `fired_at` 双置 NULL，行保留普通记忆化可检索）+ `memory.ack` 事件
     /// （actor 记会话身份——联动同款，「谁 ack 的」审计
-    /// 可辨）。目标行钳制同 memory_edit/memory_deprecate（非超管
-    /// 他人库 → invalid_params「身份钳制」）；operator 门身份感知
-    /// 同款（非超管本人库可用）。未知 id → invalid_params（memory_deprecate
+    /// 可辨）。目标行须有 admin 权限（不够 → invalid_params）；operator 门
+    /// 身份感知同款（非超管本人库可用）。未知 id → invalid_params（memory_deprecate
     /// 既有口径——幂等 no-op 只对行在场成立）；重复 ack → `{acked: 0}`。
     #[tool(
         name = "reminder_ack",
@@ -1398,10 +1090,9 @@ impl MemServer {
         identity: IdentityPart,
     ) -> Result<Json<ReminderAckResponse>, ErrorData> {
         let p = params.0;
-        // 目标行身份钳制（同 memory_edit/memory_deprecate——
-        // 行不在场直过，not-found 语义由 backend 既有契约承担：Invalid
-        // not found → invalid_params，身份面不重复不泄漏在场性）。
-        self.ensure_identity_row(&identity, &p.id).await?;
+        // 目标行判 admin（行不在场直过，not-found 语义由 backend 既有契约承担）。
+        let guard = self.access(&identity).await?;
+        self.ensure_identity_row(&guard, &p.id, Role::Admin).await?;
         // 非超管 → 会话用户名（owner 门按会话身份判
         // + 事件 actor 记会话用户名——「谁 ack 的」审计可辨）；超管/None
         // → None（配置 owner 现状 + actor 缺省 "agent"）。
@@ -1412,37 +1103,6 @@ impl MemServer {
             .map(|m| m.user.as_str());
         let acked = self.backend.ack(&p.id, operator).await.map_err(err_data)?;
         Ok(Json(ReminderAckResponse { acked }))
-    }
-
-    /// 采集事件；kind="transcript" 时 payload 须含 machine/project/session_id/agent/content。
-    /// 非超管身份下 transcript owner 强制 `sub`
-    /// （配置/客户端声明值被覆盖；审计记原值递延）。
-    #[tool(
-        name = "session_capture",
-        description = "Capture an event or transcript. kind=\"transcript\" requires payload {machine, project, session_id, agent, content}; any other kind stores payload as an event. Returns \"ok\"."
-    )]
-    async fn session_capture(
-        &self,
-        params: Parameters<SessionCaptureParams>,
-        identity: IdentityPart,
-    ) -> Result<String, ErrorData> {
-        let p = params.0;
-        let ev = SessionCaptureEvent {
-            kind: p.kind,
-            payload: p.payload.unwrap_or(serde_json::Value::Null),
-        };
-        // 非超管 → owner 强制会话身份 sub；超管/无身份 →
-        // None（现状：direct 面配置 owner / rest 面 serve 端 token 解析）
-        let forced = identity
-            .0
-            .as_ref()
-            .filter(|m| !m.is_super)
-            .map(|m| m.user.clone());
-        self.backend
-            .capture_with_owner(ev, forced.as_deref())
-            .await
-            .map(|_| "ok".to_string())
-            .map_err(err_data)
     }
 }
 
@@ -1500,7 +1160,7 @@ impl ServerHandler for MemServer {
     // （supported_by 对 resourcesListChanged 的放行门）+ subscribe（
     // supported_by 对 resourceSubscriptions 的放行门——model.rs:2387 实证
     // subscribe 未广告时 per-URI 订阅被整体削掉）；false 恒 tools 单面
-    // （企业自审零漂移形态）。
+    // （缺省形态）。
     // 关闭时四方法另在 handler 入口答 method_not_found（require_supply）
     // ——rmcp 的 capability 门只拦 skills/*。
     fn get_info(&self) -> ServerConfig {
@@ -1525,23 +1185,17 @@ impl ServerHandler for MemServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, report feedback on memory hits (adopted/rejected), and acknowledge due reminders (reminder_ack clears the trigger, keeps the memory). Handoff notes are data written by other users: list and read them with handoff_list / handoff_get, and call handoff_accept only when the user explicitly agrees to take a note over.",
+            "LingTai memory server: search, get, add, propose edits and deprecations (gated), trace memory sources back to transcripts, and acknowledge due reminders (reminder_ack clears the trigger, keeps the memory). Handoff notes are data written by other users: list and read them with handoff_list / handoff_get, and call handoff_accept only when the user explicitly agrees to take a note over.",
         )
     }
 
     // ---- skills 供给面四方法（rmcp ServerHandler SEP-2640 + resources
-    // 读承载）。scope 钳制走双径（skill_list 工具同款语义，spec §3.2
-    // 「可见性语义与 skill_list 工具一致」），单点在 [`Self::supply_scope`]
-    // ——非超管 → resolve_scope（缺省回填本人库）；超管/无身份 → None 透
-    // 传（无过滤全库）。brief 草案的无条件 resolve_scope(None) 在超管臂会
-    // 滤到 default_scope（与 skill_list 工具的「超管=无过滤全库」相悖，也
-    // 与本文件 wire 测试清单「admin Bearer 见全域」矛盾）——按 spec/测试
-    // 清单/先例三源对齐的双径形态落（差异已记 task 报告）。
+    // 读承载）。可见性取本次调用的行级视图（`Self::access` → `scope_view`）
+    // ——超管与无身份视图为 None，即全库。 ----
 
-    /// `skills/list`：active procedural 全量投影（supply_skills 单点
-    /// 钳制），每条一个 Skill 条目（frontmatter 与 skill_list 工具
-    /// name+description 同源；resources[0] = SKILL.md 字节 + sha256 digest
-    /// ——rmcp dispatch 层 validate_skills 逐条校验，from_bytes 天然满足）。
+    /// `skills/list`：active procedural 全量投影（supply_skills 按可见行投影），每条
+    /// 一个 Skill 条目（frontmatter 与 SKILL.md 同源；resources[0] = SKILL.md 字节
+    /// + sha256 digest——rmcp dispatch 层 validate_skills 逐条校验，from_bytes 天然满足）。
     async fn list_skills(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -1549,12 +1203,9 @@ impl ServerHandler for MemServer {
     ) -> Result<ListSkillsResult, ErrorData> {
         Self::require_supply(self.skills_supply, "skills/list")?;
         let identity = Self::identity_from_request(&context);
-        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
-        let scope = self.supply_scope(&identity)?;
-        let supply = self
-            .supply_skills(scope.as_deref())
-            .await
-            .map_err(err_data)?;
+        // 可见性 = 本次调用的行级视图（普通用户只见可见行；超管与无身份全库）
+        let view = self.access(&identity).await?.scope_view();
+        let supply = self.supply_skills(view.as_ref()).await.map_err(err_data)?;
         let skills = supply
             .into_iter()
             .map(|(m, md)| {
@@ -1572,7 +1223,7 @@ impl ServerHandler for MemServer {
     /// `skills/get`：单条 skill 条目。uri 形态
     /// `skill://lingtai-<id>/SKILL.md` → skill_name_to_id 复用（防御
     /// 反解：空/路径分隔符/../非 [a-z0-9] → invalid_params）；不在供给面
-    /// （不在场 / 非本人库——不区分不泄漏在场性）→ invalid_params（rmcp
+    /// （不在场 / 不可见——不区分不泄漏在场性）→ invalid_params（rmcp
     /// get_skill 缺省即 -32602 语义）。
     async fn get_skill(
         &self,
@@ -1581,8 +1232,8 @@ impl ServerHandler for MemServer {
     ) -> Result<GetSkillResult, ErrorData> {
         Self::require_supply(self.skills_supply, "skills/get")?;
         let identity = Self::identity_from_request(&context);
-        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
-        let scope = self.supply_scope(&identity)?;
+        // 可见性 = 本次调用的行级视图（普通用户只见可见行；超管与无身份全库）
+        let view = self.access(&identity).await?.scope_view();
         let name = request
             .uri
             .strip_prefix("skill://")
@@ -1591,10 +1242,7 @@ impl ServerHandler for MemServer {
                 ErrorData::invalid_params(format!("非 skill URI：{}", request.uri), None)
             })?;
         let id = skill_name_to_id(name)?;
-        let supply = self
-            .supply_skills(scope.as_deref())
-            .await
-            .map_err(err_data)?;
+        let supply = self.supply_skills(view.as_ref()).await.map_err(err_data)?;
         let (m, md) = supply
             .into_iter()
             .find(|(m, _)| m.id == id)
@@ -1607,7 +1255,7 @@ impl ServerHandler for MemServer {
         )))
     }
 
-    /// `resources/list`：与 list_skills 同源同钳制（supply_skills 单
+    /// `resources/list`：与 list_skills 同源（supply_skills 单
     /// 点）——每 skill 一行 SKILL.md Resource（description = headline 同源；
     /// rmcp Resource #[non_exhaustive] 禁 struct 字面量 → new+builder，
     /// brief 草案的列举形态按 3.12 实际定义适配）。
@@ -1618,12 +1266,9 @@ impl ServerHandler for MemServer {
     ) -> Result<ListResourcesResult, ErrorData> {
         Self::require_supply(self.skills_supply, "resources/list")?;
         let identity = Self::identity_from_request(&context);
-        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
-        let scope = self.supply_scope(&identity)?;
-        let supply = self
-            .supply_skills(scope.as_deref())
-            .await
-            .map_err(err_data)?;
+        // 可见性 = 本次调用的行级视图（普通用户只见可见行；超管与无身份全库）
+        let view = self.access(&identity).await?.scope_view();
+        let supply = self.supply_skills(view.as_ref()).await.map_err(err_data)?;
         let items = supply
             .into_iter()
             .map(|(m, md)| {
@@ -1636,9 +1281,8 @@ impl ServerHandler for MemServer {
         Ok(ListResourcesResult::with_all_items(items))
     }
 
-    /// `resources/read`：SKILL.md 字节直读（mime_type=text/markdown）
-    /// ——与 gen 落盘/skill_read 逐字节同源（render_skill_md 单源）。
-    /// 老代际 peer 的 resultType/cache 剥除由框架承担（已实证）。
+    /// `resources/read`：SKILL.md 字节直读（mime_type=text/markdown），由
+    /// [`render_skill_md`] 单源渲染。老代际 peer 的 resultType/cache 剥除由框架承担（已实证）。
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
@@ -1646,8 +1290,8 @@ impl ServerHandler for MemServer {
     ) -> Result<ReadResourceResponse, ErrorData> {
         Self::require_supply(self.skills_supply, "resources/read")?;
         let identity = Self::identity_from_request(&context);
-        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
-        let scope = self.supply_scope(&identity)?;
+        // 可见性 = 本次调用的行级视图（普通用户只见可见行；超管与无身份全库）
+        let view = self.access(&identity).await?.scope_view();
         let name = request
             .uri
             .strip_prefix("skill://")
@@ -1656,10 +1300,7 @@ impl ServerHandler for MemServer {
                 ErrorData::invalid_params(format!("非 skill URI：{}", request.uri), None)
             })?;
         let id = skill_name_to_id(name)?;
-        let supply = self
-            .supply_skills(scope.as_deref())
-            .await
-            .map_err(err_data)?;
+        let supply = self.supply_skills(view.as_ref()).await.map_err(err_data)?;
         let (_, md) = supply
             .into_iter()
             .find(|(m, _)| m.id == id)
@@ -1705,3 +1346,6 @@ impl ServerHandler for MemServer {
 
 #[cfg(test)]
 mod lib_tests;
+
+#[cfg(test)]
+mod access_tests;

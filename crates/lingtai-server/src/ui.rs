@@ -169,7 +169,6 @@ const SHELL_TITLE_KEYS: &[(&str, &str)] = &[
     ("授权 · 灵台", "shell.title.oauth_consent"),
     ("登录 · 灵台", "shell.title.login"),
     ("实体 · 灵台", "shell.title.entities"),
-    ("记忆图谱 · 灵台", "shell.title.graph"),
     ("记忆详情 · 灵台", "shell.title.memories_detail"),
     ("会话详情 · 灵台", "shell.title.transcripts_detail"),
     ("交接单详情 · 灵台", "shell.title.handoffs_detail"),
@@ -293,7 +292,8 @@ mod tests {
     }
 
     /// 内嵌资产表须覆盖 static/ 下每个文件且字节一致——发布二进制离开
-    /// 源码树后，工作台页面与资产全靠这张表兜底（磁盘缺文件时）。
+    /// 源码树后，工作台页面与资产全靠这张表兜底（磁盘缺文件时）；反向
+    /// 亦查：表内路径须都还在磁盘上（防已删文件留在陈旧的构建产物里）。
     #[test]
     fn embedded_assets_cover_static_tree() {
         let mut files = Vec::new();
@@ -320,5 +320,13 @@ mod tests {
             );
         }
         assert!(embedded_asset("no/such.file").is_none());
+        // 反向：上面只查「磁盘 ⊆ 内嵌」——磁盘已删的文件若留在陈旧的
+        // 构建产物里，表内多出的条目只有这一查能拦
+        for (rel, _) in embedded::ASSETS {
+            assert!(
+                std::path::Path::new("static").join(rel).exists(),
+                "{rel} 在内嵌表里但 static/ 下已不存在（构建产物陈旧）"
+            );
+        }
     }
 }

@@ -67,7 +67,7 @@
   <g>
     <rect x="760" y="340" width="180" height="64" rx="10" fill="#EDF2F7" stroke="#5B7C99" stroke-width="1.5"/>
     <text x="850" y="363" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">memory_edges</text>
-    <text x="850" y="384" font-size="10" fill="#5F6368" text-anchor="middle">link edges (src · dst)</text>
+    <text x="850" y="384" font-size="9" fill="#5F6368" text-anchor="middle">legacy edges (src · dst; no longer written)</text>
   </g>
 
   <!-- webhooks -->

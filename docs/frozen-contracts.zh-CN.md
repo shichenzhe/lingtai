@@ -21,11 +21,18 @@
    变更；REST 路径/MCP wire/配置键/持久键逐字节不变）；CLI 命令名以批 13 落地的为准。
 4. **预告性 wire 更正**（仅描述文本——工具名与参数形状不动）：2026-12-10——
    `skill_list` / `skill_read` 描述指向真实 CLI 命令 `lingtai generate --target
-   skill-md`，替换豁免项 EX-4 保留的已退役词位 `lingtai gen`（architecture.zh-CN.md §10）。
+   skill-md`，替换豁免项 EX-4 保留的已退役词位 `lingtai gen`（architecture.zh-CN.md §10）——
+   两个工具与该目标已于 2026-12-14 退役（见第 8 条）。
 
 5. **预告性 additive 键与一处语义变更**（2026-12-13，`occurred_at` 批）：additive 键——`MemoryDto.occurred_at`（恒在）、`memory_add` / REST save / PATCH / upsert-by-source 的 `occurred_at`、版本快照第 13 键、镜像导出的 `occurred_at:`。形状不变的语义变更——`since` / `until` 改按业务发生时间（`occurred_at`，缺值行回落 `created_at`）过滤，此前是 `created_at`；`memory_search` / `memory_add` 的描述随改（仅文本）。
 
 6. **预告性的登录面 additive 应答**（2026-12-13，失败登录限流批）：账号或客户端地址维度在窗内到阈值后，`POST /api/auth/login` 答 429 + `Retry-After` + `{error, retry_after_secs}`（缺省 15 分钟内 10 / 30 次，配了 `[auth.ldap]` 即生效；`0` = 该维度关）——既有端点上的新状态码，此前只处理 401/403/404/503 的客户端须把 429 当作稍后重试；表单面仍答 303。additive 审计形态：`user.login_failed` 新增 `reason:"invalid_credentials"` 的 payload（`username`、`ip`、`face`、`blocked_by`）。
+
+7. **`GET /api/graph` 与 `/app/graph` 页摘除、三处配置与一个密钥位删除**（2026-12-14，奥卡姆批 C）：记忆边图谱（dream link pass、`memory_edges` 读写链、Apache AGE / Neo4j 查询投影）一步退役，同样不设弃用期、MCP wire 零变更——第 3 条的原则（wire 面只以预告性破坏变更、绝不静默漂移）并没有「摘除一条路由」的条款，故在此记为受认可的偏离，与下方批 B 的 MCP 破例同类。实体图谱路由不动：`GET /api/graph/entities` 路径不改（改名是纯涟漪），行为不变。同批删除三处配置——键 `storage.postgres.graph_backend`、`[storage.graph]`（含 `neo4j` 子表）与 `[dream.link]`——存量配置残留即启动失败并指名该键；**两份样例配置都带着 `graph_backend = "relational"` 与一段生效的 `[dream.link]`**。`/api/system/config` 的 `auth.secrets` 去掉 `neo4j_password` 位（照旧只回已配置布尔）。替代路径：记忆与记忆的邻接不再是产品面——实体图谱由 `GET /api/graph/entities`、`/app/entities` 与 `graph_hits` 块承载。`memory_edges` 表留在 schema 里停写不删；整表移除记欠账。记档：`docs/specs/2026-12-14-occam-c-memory-graph-retire.md`。
+
+8. **CLI 目标 `lingtai generate --target skill-md`、MCP 工具 `skill_list` 与 `skill_read` 退役，`[mcp] skills_supply` 缺省翻关**（2026-12-14，奥卡姆批 D）：procedural 记忆到 Agent 的通道收成「会话启动 hook 的 Skill 目录 + `memory_get` 读全文」一条，原生 MCP skills（`io.modelcontextprotocol/skills`）改为显式开启。MCP 工具十二件收到十件——调用 `skill_list` / `skill_read` 得到工具不存在；`--target skill-md` 被 clap 拒绝；缺省能力位不再广告 skills / resources / list_changed / subscribe，四个供给方法答 `method_not_found`，显式 `skills_supply = true` 即恢复。会话启动 hook 的两个目录块（Skill 目录、到期提醒）行首改为裸记忆 id，`lingtai skills` 与 `lingtai due` 的输出随之不再带 `lingtai-` 前缀。此前落盘的 `.claude/skills/lingtai-*` 目录不再有工具清理，已安装的 hook 副本在重跑 `lingtai install claude-code` 之前仍指向已删工具。替代路径与升级须知：`docs/integrations.md` §3.4、`docs/deployment.md` 的升级小节。记档：`docs/specs/2026-12-14-occam-d-skill-channels.md`。
+9. **两处配置删除、dream 抽查 pass 退役**（2026-12-15，奥卡姆批 F）：`[dream] audit_sample` 与 `[governance] audit_auto_confidence` 删除——存量配置残留即启动失败并指名该键（``unknown field `audit_sample` ``）。本批之前两份样例配置的 `audit_sample = 20` 都是生效行，照样例配出来的部署升级都会撞上（`audit_auto_confidence` 在两份里都是注释行）。抽查 pass 的判决器改到写入之前：encode 每条候选记忆入库前对照源段原文裁决一次（写入时校验），「相反且无更正」的候选落 pending 并落 `memories.added` 事件——该 kind 此前在 dream 侧没有生产者；`dream.encode` payload 新增 additive 四键（`check_checked` / `check_corrected` / `check_pending` / `check_errors`）。两种被处置的候选另在事件 payload 上新增 additive 键：换成更正的候选，其 `memories.approved` 行带 `check` / `check_reason` / `draft_body`；留审的候选，其 `memories.added` 行带 `check` / `check_reason`。`monitor.alert` 多一种规则取值 `encode_check_error_ewma`。`/api/stats` 的 dream 段仍恒六键（`audit` 自此恒为 `null`——设计裁定第 2 条）。REST 路径与 MCP wire 形状零变更；指标标签 `pass="audit"` 不再产生（由 `pass="check"` 取代），订阅了 `dream.audit` 的 webhook 不再触发。记档：`docs/specs/2026-12-15-occam-f-write-time-check.md`。
+10. **一批四处通告式破坏**（2026-12-16，奥卡姆批 H）：（a）`lingtai generate` 的 target 收到 `agents-md | claude-md` 两值——`--target cursor-rules` 与 `--target finetune-data` clap 拒绝（沿第 8 条 `skill-md` 先例）；`docs/recipes/finetune-bge-m3.md` 配方随管线移除（`memory import` 的 `.mdc` 读取面不动）。（b）`lingtai pull` 子命令移除——clap 拒绝；`client.shared_cache_dir` 键随之删除，客户端配置残留即加载失败并指名该键。（c）`GET /api/l0` 路由卸载（路由层 404），`[gen]` 段（`gen.l0` / `gen.l0_sessions` / `gen.l0_lines`）删除——服务端配置残留即启动失败并指名段名（**本批之前两份样例配置都带该段**）；`session_summary` 模块、`gen_cache` 读写契约与 `pass="l0"` 指标族随路由一并移除；`gen_cache` 表留 schema 不写（沿第 7 条 `memory_edges` 先例）。（d）`[dream] promote` 缺省翻 `false`——不失败，但缺省部署升级后不再自动晋升；`dream.promote = true` 一行开回，阶段短路但循环照跑。MCP `memory_add` 描述为纯文本变化：`type` 改可选、缺省 `episodic`（schema additive——显式 `type` 照旧可解析，无 wire 破坏）。升级须知见 deployment 文档的升级小节。记档：`docs/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`。
 
 ## 凭价值存续的设计裁定（勿轻易推翻）
 
@@ -40,10 +47,9 @@
 
    两臂同伤、与权重无关——第三路 RRF 本身污染排序。据此，`[search]` 的
    `graph_weight` / `edge_weight_floor` 键、explain 的 `graph_rank` 键与
-   `rrf_add_road` 均不存在。边层保留为共享设施（`memory_edges` 表、dream
-   link pass、`GET /api/graph`、AGE/Neo4j 投影、实体图谱）。
+   `rrf_add_road` 均不存在。记忆边层已于 2026-12-14 退役（`memory_edges` 表停写不删）；实体图谱是唯一的图面。
    `graph_hits` 刻意在**排序之外**消费图。
-2. **`/api/stats` dream 段恒六键**（encode / audit / upgrade / merge / decay / quality——保留为稳定消费面；原 accept-m7 五键锁自此承接，2026-12-08 additive 扩入 `quality` 键）。奥卡姆批 A（2026-12）起 `decay` 与 `quality` 已退役：两键保留在段内、恒为 `null`（不再从 events 回放）。
+2. **`/api/stats` dream 段恒六键**（encode / audit / upgrade / merge / decay / quality——保留为稳定消费面；原 accept-m7 五键锁自此承接，2026-12-08 additive 扩入 `quality` 键）。奥卡姆批 A（2026-12）起 `decay` 与 `quality` 已退役：两键保留在段内、恒为 `null`（不再从 events 回放）。2026-12-15（奥卡姆批 F）起 `audit` 同入此列——键保留、恒为 `null`、不回放。
 3. **基线语义**（原 accept-m1）：save 返回 ULID（stdout 末行）；REST save /
    MCP `memory_add` 先落 pending，到达 active 只有三条路：(a) 人工批准；
    (b) 自动审政策——显式 `[governance] auto_approve_min_confidence`，或
@@ -57,7 +63,7 @@
 ## 已记录的 MCP wire 破例
 
 MCP wire 铁则是「工具签名与参数形状不变；新能力走 additive 键」。以下是
-对它的已记录偏离——仅此两处受认可：
+对它的已记录偏离——本节三处，另加记在上方门槛清单第 8 条的一处（2026-12-14 批 D 摘除两件工具，与批 B 同种）：
 
 - **`memory_search` 返回包络**：结构化输出原为裸 `Vec<MemoryDto>` 数组。数组
   顶层无法 additive 挂键，故包络对象化为 `{hits, graph_hits?,
@@ -65,3 +71,4 @@ MCP wire 铁则是「工具签名与参数形状不变；新能力走 additive �
   hits 条目形状不动；旧索引式消费者按 `.hits` 适配。
 - **`memory_search` 参数 `since` / `until`**（可选，M99 加入；RFC3339 带时区，
   业务发生时间 `occurred_at` 闭区间——缺值行回落 `created_at`，2026-12-13 前为 `created_at`，与 REST `/api/search` 同语义）。
+- **MCP 工具十四件收到十二件、REST 路由减两条**（2026-12-13，奥卡姆批 B）：`memory_feedback`、`session_capture` 两个工具与 `POST /api/feedback`、`GET /api/feedback/summary` 两条路由一次摘除，不设弃用期。上方铁则——「工具签名与参数形状不变；新能力走 additive 键」——规定的是既有工具如何演进，并没有「摘除工具或路由」这一种变动，故在此记为受认可的破例。替代路径：发现记忆有误或过时走 `memory_edit` / `memory_deprecate`（门禁提案，人工审批；批 E 起个人库提案改走与新增写入相同的自动审）；会话原文采集走 REST `POST /api/capture`（`lingtai session ingest` 与会话结束 hook 都经此投递）。同批 `/api/stats` 去掉 additive 的 `feedback` 段与 `auto_review.feedback_rejected`（`invalidation.by_feedback` 保留为历史读数——它回溯的是历史事件）；三个配置键 `[dream.feedback]`、`search.exposure_log`、`governance.auto_invalidate` 删除——存量配置残留即启动失败并报出键名。记档：`docs/specs/2026-12-13-occam-b-feedback-retire.md`。

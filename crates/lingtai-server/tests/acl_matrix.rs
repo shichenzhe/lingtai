@@ -13,8 +13,7 @@
 //! `POST /api/users` 建号（token 服务端生成一次性取回），旧
 //! `AuthIdentities::multi` 静态表退役——断言面不变。
 
-// M48 两个矩阵用例复用公共夹具（tests/common/mod.rs `authed_test_app`——
-// graph.rs 同款消费）。
+// 两个矩阵用例复用公共夹具（tests/common/mod.rs `authed_test_app`）。
 mod common;
 
 use common::{DataDir, create_user_via_api};
@@ -31,7 +30,7 @@ use lingtai_server::auth::AuthIdentities;
 use lingtai_server::{
     AppState, build_router, build_router_with_auth, build_router_with_identities,
 };
-use lingtai_store::backend::{NewEdge, Role, Visibility};
+use lingtai_store::backend::{Role, Visibility};
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use tower::ServiceExt;
 
@@ -60,7 +59,6 @@ async fn seeded_state(dir: &Path) -> AppState {
         system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "team:x".into(),
@@ -725,15 +723,9 @@ async fn matrix_m48_member_subtree_inheritance() {
     }
 }
 
-/// M48 private 收紧 × 显式行开缝 × 超管旁路 × 无鉴权零漂移 × graph 面档位
-/// （spec §2.1 第 5 层 + R-M9-6 行 > 档位）。造数：project:x 记忆两条
-/// （px 主体 + px2 邻居）+ 档位 project:x=private + 显式行
-/// (project:x, carol, reader)；team:open 锚点 + 可见邻居各一条（internal
-/// 对照）；漂移边 锚点–px 直插（绕过写入校验——graph 行级 fail-closed 面）。
-/// 断言：非成员 dave 列表/检索均不见（空集非 403）；carol 显式行开缝可见
-/// 且 role 恰 Reader（写 403 as writer）；超管恒可见恒 Admin；无鉴权态全
-/// 可见（零漂移）；graph 面 /api/graph 邻域不含 private 后节点
-/// （graph_api_acl_denied_and_row_level_fail_closed 同款口径加档位断言）。
+/// private 收紧 × 显式行开缝 × 超管旁路 × 无鉴权零漂移：project:x 两条
+/// （px 主体 + px2 邻居）配 private 档位与显式行 (carol, reader)，team:open
+/// 锚点作 internal 对照；非成员不见、开缝者恰 Reader、超管恒见。
 #[tokio::test]
 async fn matrix_m48_private_tightening_and_row_override() {
     let dir = DataDir::new();
@@ -769,53 +761,6 @@ async fn matrix_m48_private_tightening_and_row_override() {
         MemoryStatus::Active,
     )
     .await;
-    let a = seed_mem(
-        &lt,
-        "team:open",
-        "戊锚开放邻居正文，内容互异以稳定词法",
-        MemoryStatus::Active,
-    )
-    .await;
-    // 同 scope 合法边 px–px2（px 邻域含 px2——carol/超管 graph 对照）
-    lt.store
-        .replace_edges(
-            &px,
-            &[NewEdge {
-                dst_id: px2.clone(),
-                weight: 0.6,
-                reason: "rule:knn".into(),
-            }],
-        )
-        .await
-        .unwrap();
-    // 合法边 s–a（先换边集后插漂移边——replace_edges 清触达 src 全部边）
-    lt.store
-        .replace_edges(
-            &s,
-            &[NewEdge {
-                dst_id: a.clone(),
-                weight: 0.8,
-                reason: "rule:knn".into(),
-            }],
-        )
-        .await
-        .unwrap();
-    // 漂移边 s–px 直插（graph_api_acl_denied_and_row_level_fail_closed 同款：
-    // 绕过 ensure_edge_scopes——行级 fail-closed 面的真实威胁形态）
-    {
-        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
-        let (x, y) = if s < px {
-            (s.clone(), px.clone())
-        } else {
-            (px.clone(), s.clone())
-        };
-        conn.execute(
-            "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) \
-             VALUES (?1, ?2, 0.9, 'drift:cross-scope', '2026-01-01T00:00:00Z')",
-            rusqlite::params![x, y],
-        )
-        .unwrap();
-    }
 
     let carol = create_user_via_api(&app, BOOTSTRAP, "carol", false).await;
     let dave = create_user_via_api(&app, BOOTSTRAP, "dave", false).await;
@@ -930,7 +875,6 @@ async fn matrix_m48_private_tightening_and_row_override() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),
@@ -950,100 +894,6 @@ async fn matrix_m48_private_tightening_and_row_override() {
     assert!(
         body.contains(&px) && body.contains(&px2) && body.contains(&s),
         "无鉴权态全可见（现状零漂移）"
-    );
-
-    // graph 面（apply_graph_row_visibility 吃同一视图）：private 后
-    // /api/graph 邻域不含 project:x 节点——scope 门 + 行级第二道加档位断言
-    // dave：scope 级 private 403（档位门先行）
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/api/graph?seed={px}&scope=project:x"),
-        &auth(&dave),
-        "",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(
-        body_string(resp)
-            .await
-            .contains("forbidden for scope project:x as reader"),
-        "graph scope 门同口径 403"
-    );
-    // dave：team:open 邻域——漂移边在库，px 节点与其边不得外泄（逐边核）
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/api/graph?seed={s}&scope=team:open"),
-        &auth(&dave),
-        "",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let node_ids: Vec<String> = v["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(
-        node_ids.contains(&s) && node_ids.contains(&a),
-        "锚点邻域照常（种子 + 可见邻居）：{node_ids:?}"
-    );
-    assert!(!node_ids.contains(&px), "private 节点不外泄（行级第二道）");
-    for e in v["edges"].as_array().unwrap() {
-        let (src, dst) = (
-            e["src"].as_str().unwrap().to_string(),
-            e["dst"].as_str().unwrap().to_string(),
-        );
-        assert!(src != px && dst != px, "不可见节点的边不外泄：{src}–{dst}");
-    }
-    // carol：显式行开缝——project:x 邻域 200 含 px/px2
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/api/graph?seed={px}&scope=project:x"),
-        &auth(&carol),
-        "",
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "显式行开缝：graph reader 门通"
-    );
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let node_ids: Vec<String> = v["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(
-        node_ids.contains(&px) && node_ids.contains(&px2),
-        "开缝后邻域含主体与邻居：{node_ids:?}"
-    );
-    // 超管：旁路恒通
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/api/graph?seed={px}&scope=project:x"),
-        &auth(BOOTSTRAP),
-        "",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let node_ids: Vec<String> = v["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(
-        node_ids.contains(&px) && node_ids.contains(&px2),
-        "超管邻域全见"
     );
 }
 
@@ -1351,7 +1201,6 @@ async fn actor_header_still_effective_in_no_auth_mode() {
         system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
@@ -1552,18 +1401,17 @@ async fn missing_memory_keeps_404_and_empty_versions() {
     assert_eq!(body_string(resp).await, "[]");
 }
 
-// ---- M9-T4 门退役（M76 R-M76-4）：直挂 /mcp 普通用户可用被钳制 ----
+// ---- 直挂 /mcp 普通用户可用、按角色访问 ----
 
 /// streamable-http initialize 的协议形状请求体（与 accept-m8/auth.rs 同形）。
 const MCP_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
 
-/// 多用户模式：直挂 `/mcp` 普通用户 initialize 照常 200 建会话（M76
-/// R-M76-4——M9-T4 的「非超管一律 403」门退役：工具层身份钳制
-/// 〔lingtai-mcp resolve_scope/owner/行级门〕护持下 scope 恒
-/// `personal:<sub>`，直连不再需要超管身份；原门的存在理由——rmcp 会话
-/// 层不逐请求携带身份、scope 客户端声明可越权——已被 M76 身份贯穿
-/// 根除）；superadmin 照旧 200；坏 token 仍 401（token 门在最外层，
-/// 先于一切身份语义）。
+/// 多用户模式：直挂 `/mcp` 普通用户 initialize 照常 200 建会话（「非超管
+/// 一律 403」的旧门已退役：工具层按角色授权——lingtai-mcp 的 scope 入口与
+/// 目标行判定，角色与 REST 面同一套——直连不再需要超管身份；原门的存在
+/// 理由——rmcp 会话层不逐请求携带身份、scope 客户端声明可越权——已被
+/// 身份贯穿根除）；
+/// superadmin 照旧 200；坏 token 仍 401（token 门在最外层，先于一切身份语义）。
 #[tokio::test]
 async fn mcp_direct_mount_allows_non_super_in_multi_user_mode() {
     let dir = DataDir::new();
@@ -1578,12 +1426,12 @@ async fn mcp_direct_mount_allows_non_super_in_multi_user_mode() {
         ]
     };
 
-    // bob（普通 token）initialize → 200（M9-T4 门退役——被钳制的可用）
+    // bob（普通 token）initialize → 200（旧门已退役——按角色访问的可用）
     let resp = req(&app, "POST", "/mcp", &mcp_headers(&ids.bob), MCP_INIT).await;
     assert_eq!(
         resp.status(),
         StatusCode::OK,
-        "多用户模式非超管直挂 /mcp 应可用（M76 钳制护持）"
+        "多用户模式非超管直挂 /mcp 应可用（工具层按角色授权护持）"
     );
 
     // root（超管）initialize → 200（会话可建）

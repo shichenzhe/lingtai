@@ -413,11 +413,6 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.purge_user_data(&username, scope, &operator)).await
     }
 
-    async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        let store = self.clone();
-        on_blocking_pool(move || store.random_active_episodic(n)).await
-    }
-
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
         on_blocking_pool(move || store.recent_active_episodic(limit)).await
@@ -436,18 +431,6 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.set_dream_state(&key, &value)).await
     }
 
-    /// L0 输入窗口（trait 面；按 owner 过滤）：同步实现
-    /// [`SqliteStore::recent_session_transcripts`] 的语义契约。
-    async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        let store = self.clone();
-        let owner = owner.to_string();
-        on_blocking_pool(move || store.recent_session_transcripts(&owner, limit)).await
-    }
-
     /// transcripts 列表/检索：同步实现
     /// [`SqliteStore::list_transcripts`] 的语义契约。
     async fn list_transcripts(
@@ -459,25 +442,6 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let filter = filter.clone();
         on_blocking_pool(move || store.list_transcripts(&filter, limit, offset)).await
-    }
-
-    async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
-        let store = self.clone();
-        let cache_key = cache_key.to_string();
-        on_blocking_pool(move || store.get_gen_cache(&cache_key)).await
-    }
-
-    async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()> {
-        let store = self.clone();
-        let cache_key = cache_key.to_string();
-        let payload = payload.to_string();
-        let fingerprint = fingerprint.to_string();
-        on_blocking_pool(move || store.set_gen_cache(&cache_key, &payload, &fingerprint)).await
     }
 
     async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
@@ -1233,20 +1197,6 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let ids = ids.to_vec();
         on_blocking_pool(move || store.memories_by_ids(&ids)).await
-    }
-
-    // ---- memory_edges 三法桥接 ----
-
-    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
-        let store = self.clone();
-        let ids = ids.to_vec();
-        on_blocking_pool(move || store.edges_for(&ids, hops)).await
-    }
-    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
-        let store = self.clone();
-        let src_id = src_id.to_string();
-        let edges = edges.to_vec();
-        on_blocking_pool(move || store.replace_edges(&src_id, &edges)).await
     }
 
     // ---- 实体图谱四法桥接 ----

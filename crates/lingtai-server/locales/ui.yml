@@ -67,9 +67,6 @@ shell.title.users_detail:
 shell.title.entities:
   zh: '实体 · 灵台'
   en: 'Entities · LingTai'
-shell.title.graph:
-  zh: '记忆图谱 · 灵台'
-  en: 'Memory graph · LingTai'
 shell.title.export:
   zh: '导出 · 灵台'
   en: 'Export · LingTai'

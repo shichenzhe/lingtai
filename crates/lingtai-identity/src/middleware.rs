@@ -174,9 +174,8 @@ pub trait AuthStep: Send + Sync {
 }
 
 /// 双插身份（三通道/JWT 两命中通道共用的单点）：MemIdentity（MCP 工具层
-/// 钳制锚——lingtai-mcp re-export 本类型，extensions 顺流进 rmcp 会话）
-/// 与 AuthContext（serve 内部消费）。插入序：先 MemIdentity 后
-/// AuthContext。
+/// 授权的身份——lingtai-mcp re-export 本类型，extensions 顺流进 rmcp 会话）
+/// 与 AuthContext（serve 内部消费）。插入序：先 MemIdentity 后 AuthContext。
 pub fn inject_identity(ext: &mut axum::http::Extensions, user: &str, is_super: bool) {
     ext.insert(MemIdentity {
         user: user.to_string(),

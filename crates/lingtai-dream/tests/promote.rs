@@ -180,7 +180,7 @@ fn approved_payloads(data_dir: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// 直查 events 表的 dream.promote payload（link 测试同款只读直查）。
+/// 直查 events 表的 dream.promote payload（只读直查）。
 fn dream_promote_payloads(data_dir: &Path) -> Vec<serde_json::Value> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
     let mut stmt = conn

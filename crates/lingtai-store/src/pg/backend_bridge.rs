@@ -263,10 +263,6 @@ impl StoreBackend for PgStore {
         self.purge_user_data(username, scope, operator).await
     }
 
-    async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        self.random_active_episodic(n).await
-    }
-
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         self.recent_active_episodic(limit).await
     }
@@ -279,16 +275,6 @@ impl StoreBackend for PgStore {
         self.set_dream_state(key, value).await
     }
 
-    // ---- L0 输入窗口 + gen_cache DAO（v7 表；与 SQLite 等价） ----
-
-    async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        self.recent_session_transcripts(owner, limit).await
-    }
-
     async fn list_transcripts(
         &self,
         filter: &TranscriptFilter,
@@ -296,19 +282,6 @@ impl StoreBackend for PgStore {
         offset: u32,
     ) -> anyhow::Result<Vec<TranscriptSummary>> {
         self.list_transcripts(filter, limit, offset).await
-    }
-
-    async fn get_gen_cache(&self, cache_key: &str) -> anyhow::Result<Option<GenCacheRow>> {
-        self.get_gen_cache(cache_key).await
-    }
-
-    async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()> {
-        self.set_gen_cache(cache_key, payload, fingerprint).await
     }
 
     async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
@@ -447,20 +420,8 @@ impl StoreBackend for PgStore {
         self.delete_user_cascade_guard_last_admin(username).await
     }
 
-    // ---- memory_edges DAO（trait 面
-    // docs 见 [`StoreBackend::edges_for`] 等三法；与 sqlite.rs 语义等价，
-    // dual_tests 参数化锁定） ----
-
-    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
-        self.edges_for(ids, hops).await
-    }
-
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
         self.memories_by_ids(ids).await
-    }
-
-    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
-        self.replace_edges(src_id, edges).await
     }
 
     // ---- 实体图谱：entities / entity_relations

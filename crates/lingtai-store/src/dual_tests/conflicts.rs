@@ -6,9 +6,9 @@ use lingtai_types::model::{ConflictKind, ConflictStatus, MemoryStatus, NewConfli
 /// conflicts 三法双后端等价：insert（服务端
 /// 生成 id/created_at、初态 open、入参校验空白拒 Invalid）→ list
 /// （owner 过滤 / status 过滤 / limit / 全量、`created_at DESC, id ASC`
-/// 确定性序）→ get（命中同形 / 未命中 None）。行为面由 dream 两分支
-/// 集成测试（tests/cross_check.rs、tests/audit_pass.rs）锁定；本用例锁
-/// DAO 语义两后端逐测试等价。
+/// 确定性序）→ get（命中同形 / 未命中 None）。行为面由 dream 写入侧集成测试
+/// （tests/cross_check.rs）锁定——`audit_unverifiable` 一类自抽查 pass 退役
+/// 后没有生产者，存量行照读；本用例锁 DAO 语义两后端逐测试等价。
 #[tokio::test]
 async fn conflicts_dao_three_methods_dual() {
     let h = harness().await;

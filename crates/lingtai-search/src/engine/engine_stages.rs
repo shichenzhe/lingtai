@@ -307,13 +307,12 @@ impl SearchEngine {
         // 检索图路已废弃（2026-11-25 A/B 判负）：
         // graph_weight 0.1/0.3 同伤 MRR -19.4%（弱共识邻居挤强命中，
         // 与召回窗扩大判负同模式），spec §12.17/12.18 条款废止。RRF
-        // 回归两路（BM25+向量）融合；edges_for 本体保留（/api/graph
-        // 与图投影三实现消费）。
+        // 回归两路（BM25+向量）融合。
 
-        // RRF 快照（加权前；explain 分解用——图路开时含图路贡献，
+        // RRF 快照（加权前；explain 分解用——即两路 BM25+向量融合分，
         // 恒等式 final = rrf × (1 + recency_boost? + confidence_w) ×
         // type_w（type 项入分解——此前缺项是两轮改造的已知
-        // 限制，本批收口）；缺省图路关时与两路快照逐位一致）
+        // 限制，本批收口）；与两路快照逐位一致）
         let rrf_by_id: HashMap<String, f32> = if plan.explain {
             entries.iter().map(|(id, s)| (id.clone(), *s)).collect()
         } else {

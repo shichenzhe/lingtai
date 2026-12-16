@@ -27,7 +27,6 @@ use crate::monitor_sched;
 use crate::oauth;
 use crate::rate_limit;
 use crate::retention_sched;
-use crate::session_summary;
 use crate::storage::{
     dream_default_scope, dream_owner, log_storage_capabilities, open_lingtai, wire_query_rewriter,
 };
@@ -42,7 +41,7 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
             tracing::info!(model = %c.model, base_url = %c.base_url, "llm.chat ready");
         }
         None => {
-            tracing::warn!("dream LLM 五级将跳过：未配置 llm.chat（链接级降级纯规则边、需嵌入器）")
+            tracing::warn!("dream LLM 四级将跳过：未配置 llm.chat")
         }
     }
     match &cfg.llm.embedding {
@@ -316,8 +315,8 @@ pub(crate) fn build_rate_limiter(
 
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// ）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
-/// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过，循环照常
-/// 运行——规则级各走各的降级）。
+/// dream 调度器（未配置 llm.chat 时 LLM 四级单次 warn 后跳过，循环照常
+/// 运行——entity / promote 在 pass 内自跳过，热加载需要循环在场）。
 /// 优雅退出：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
 /// （`SHUTDOWN_DRAIN_SECS` 超时后放弃等待强退——runtime 收尾切断连接）；
 /// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。排空期内第二个
@@ -341,7 +340,6 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     crate::llm_settings::HotAttach {
         gov: cfg.governance.clone(),
         query_rewrite: cfg.search.query_rewrite,
-        gen_chat: state.session_summary.chat.clone(),
         write: write_slots,
         dream: std::sync::Arc::clone(&dream_slot),
         vision: std::sync::Arc::clone(&vision_slot),
@@ -510,13 +508,9 @@ fn wire(
     // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
     wire_query_rewriter(&lt, &cfg);
     // （spec §12.10-4）Rewrite 软失效联动开关注入 core 门面——capture
-    // 两面（REST /api/capture 与 MCP session_capture 直连）同经
-    // Lingtai::capture_transcript 消费；缺省 true（零注入即缺省开）
-    lt.set_invalidate_on_rewrite(cfg.dream.invalidate_on_rewrite);
-    // 检索曝光记档开关注入（spec 2026-12-08-exposure-signals）：两
-    // 采集点（REST /api/search 与 MCP memory_search）经门面单点消费；
+    // 面（REST /api/capture）同经 Lingtai::capture_transcript 消费；
     // 缺省 true（零注入即缺省开）
-    lt.set_exposure_log(cfg.search.exposure_log);
+    lt.set_invalidate_on_rewrite(cfg.dream.invalidate_on_rewrite);
     if !cfg.dream.invalidate_on_rewrite {
         tracing::info!(
             "M14 rewrite soft-invalidation disabled ([dream] invalidate_on_rewrite = false): \
@@ -546,11 +540,12 @@ fn wire(
     // ——直连 /mcp 与 REST /api/memories 回填同源，与 encode 落点对齐；
     // 缺省 "default" → personal:default 现状零漂移）
     let default_scope = dream_default_scope(&cfg);
-    // direct 面操作者身份——session_capture 的 transcript
-    // owner 接同键 [dream] default_user（与 default_scope 同源单真相：
-    // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
-    // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
-    // 零漂移（该面恒 "default"）。构造走
+    // direct 面缺省属主——身份门的回落属主（`propose_edit_as` /
+    // `propose_deprecate_as` 在无会话身份时回落到它；transcript 检索
+    // 通道的 owner 锚同源），接同键 [dream] default_user（与
+    // default_scope 同源单真相：写点 personal:<default_user> 与缺省
+    // 属主 <default_user> 必属同一操作者）；缺省 "default" 现状
+    // 零漂移。构造走
     // DirectBackend::new 显式全参（终审 F-3 构造收口）；auto_review 按
     // [governance] auto_approve 构建，无鉴权形态缺省注入 min=0.5
     // （R-B15-2，显式配置优先）。
@@ -682,7 +677,6 @@ fn wire(
     let state = AppState {
         lt,
         governance,
-        session_summary: session_summary::GenState::build(&cfg.r#gen, &cfg.llm),
         mcp: MemServer {
             backend,
             default_scope,
@@ -727,7 +721,8 @@ async fn serve_loop(
         // spawn 内自短路；缺省 60 开——无到期行零事件零日志）
         due_sched::spawn_due_scheduler(state.clone(), &cfg.prospective);
         // dream 产出遥测门同块（spec 2026-12-07-monitor-sched：纯消费
-        // events 表 encode 事件，零产出签名 + llm 错误率 EWMA →
+        // events 表 encode 事件，零产出签名 + 编码调用错误率 EWMA +
+        // 写入时校验失败率 EWMA →
         // monitor.alert；enabled=false/scan_secs=0 在 spawn 内自短路）
         monitor_sched::spawn_monitor_scheduler(state.clone(), &cfg.monitor);
         // events 分级保留调度器同块（spec 2026-12-08-events-retention：

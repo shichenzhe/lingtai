@@ -1147,9 +1147,6 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
-    async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
-        lingtai_store::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
-    }
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         lingtai_store::backend::StoreBackend::recent_active_episodic(self.inner.as_ref(), limit)
             .await
@@ -1189,18 +1186,6 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
-    async fn recent_session_transcripts(
-        &self,
-        owner: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        lingtai_store::backend::StoreBackend::recent_session_transcripts(
-            self.inner.as_ref(),
-            owner,
-            limit,
-        )
-        .await
-    }
     // M53：trait 扩口（编译期强制补齐）——转发即可（本 mock 只注入
     // touch/list 两类失败）
     async fn list_transcripts(
@@ -1214,26 +1199,6 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             filter,
             limit,
             offset,
-        )
-        .await
-    }
-    async fn get_gen_cache(
-        &self,
-        cache_key: &str,
-    ) -> anyhow::Result<Option<lingtai_store::backend::GenCacheRow>> {
-        lingtai_store::backend::StoreBackend::get_gen_cache(self.inner.as_ref(), cache_key).await
-    }
-    async fn set_gen_cache(
-        &self,
-        cache_key: &str,
-        payload: &str,
-        fingerprint: &str,
-    ) -> anyhow::Result<()> {
-        lingtai_store::backend::StoreBackend::set_gen_cache(
-            self.inner.as_ref(),
-            cache_key,
-            payload,
-            fingerprint,
         )
         .await
     }
@@ -1504,26 +1469,9 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
-    // M21：trait 扩口（编译期强制补齐）——转发即可，边语义由内层
-    // sqlite 后端承担（本 mock 只注入 touch/list 两类失败）
-    async fn edges_for(
-        &self,
-        ids: &[String],
-        hops: u32,
-    ) -> anyhow::Result<Vec<lingtai_store::backend::Edge>> {
-        lingtai_store::backend::StoreBackend::edges_for(self.inner.as_ref(), ids, hops).await
-    }
     // M23：trait 扩口（图谱面节点元数据批查）——转发即可
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
         lingtai_store::backend::StoreBackend::memories_by_ids(self.inner.as_ref(), ids).await
-    }
-    async fn replace_edges(
-        &self,
-        src_id: &str,
-        edges: &[lingtai_store::backend::NewEdge],
-    ) -> anyhow::Result<()> {
-        lingtai_store::backend::StoreBackend::replace_edges(self.inner.as_ref(), src_id, edges)
-            .await
     }
     // M46：trait 扩口（编译期强制补齐）——转发即可，实体图谱语义由
     // 内层 sqlite 后端承担

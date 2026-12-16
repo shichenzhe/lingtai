@@ -701,14 +701,6 @@ tr.kbd-selected td { background: var(--ant-primary-bg); }
 .lt-seg.user .bubble { background: var(--ant-primary-bg, var(--bg-inset)); }
 .lt-seg.agent .bubble { background: var(--ant-bg-raised, var(--bg-raised)); }
 .lt-seg.plain .bubble { background: transparent; border-style: dashed; color: var(--ant-text-3, var(--fg-muted)); }
-/* 记忆图谱：悬停浮层（节点元数据 / 边 reason） */
-.gph-tip {
-  position: absolute; z-index: 5; display: none; pointer-events: none;
-  max-width: 320px; padding: 5px 8px; font-size: 12px; line-height: 1.5;
-  color: var(--ant-text); background: var(--ant-bg-elevated);
-  border: 1px solid var(--ant-border); border-radius: 6px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, .12); overflow-wrap: anywhere;
-}
 /* 登录提示态（未配 LDAP：/login 303 落 /app/login?notice=token）——指引
    多段，卡片放宽 */
 .lt-login.lt-notice-mode { max-width: 560px; }

@@ -213,22 +213,10 @@ pub struct StatsCounts {
     pub vectors: u64,
 }
 
-/// `gen_cache` 行（v7 表）：服务端生成物缓存（当前唯一消费方是
-/// L0 会话摘要 `/api/l0`）。`payload` 为调用方自定义的 JSON 载荷字符串，
-/// `fingerprint` 为输入指纹（缓存命中判据），`updated_at` 为 RFC3339 写入
-/// 时间（审计参考，不参与命中判定）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GenCacheRow {
-    pub payload: String,
-    pub fingerprint: String,
-    pub updated_at: String,
-}
-
 /// events 行（观测面）：完整事件行的读取形态——
 /// [`StoreBackend::list_recent_events`] 只回 `(id, kind, actor, at)` 四元组
 /// （不含 payload），`/review` 自动批准段需要 payload 里的 memory_id/
-/// pipeline/reason，故本结构按行整读（沿 [`Edge`]/[`GenCacheRow`] 的
-/// 读行结构先例）。`at` 为 RFC3339 UTC 串（PG 侧经 `ts_str` 归一同形态）；
+/// pipeline/reason，故本结构按行整读。`at` 为 RFC3339 UTC 串（PG 侧经 `ts_str` 归一同形态）；
 /// `payload` 为解析后的 JSON 值（TEXT/JSONB 落库形态由各后端解码）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -388,38 +376,12 @@ pub struct TranscriptSummary {
     pub untrusted: bool,
 }
 
-/// `memory_edges` 行：memory↔memory 的
-/// **无类型加权无向边**——`(src_id, dst_id)` 主键按 canonical 存储序
-/// （字典序小者为 src，[`canonical_edge`]——防 A→B/B→A 双向重复，任意
-/// 查询面对称）；`weight ∈ (0,1]` 关联强度（产边方给定：LLM 确认值或
-/// 规则降级恒 0.5）；`reason` 记产边依据（规则候选来源/LLM 判定摘录，
-/// 审计可解释）。类型化边（SIMILAR/EVOLVES/RELATES）递延——加 `kind`
-/// 列 additive 远期可补。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Edge {
-    pub src_id: String,
-    pub dst_id: String,
-    pub weight: f64,
-    pub reason: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// [`StoreBackend::replace_edges`] 的写入入参：dst 侧端点 + 权重
-/// 与依据（src 由方法签名携带；实际落库前经 [`canonical_edge`] 归一到
-/// canonical 存储序）。
-#[derive(Debug, Clone, PartialEq)]
-pub struct NewEdge {
-    pub dst_id: String,
-    pub weight: f64,
-    pub reason: String,
-}
-
 // ---- 实体图谱：实体-关系图行形态与校验 ----
 
 /// `entities` 行：实体-关系图的**节点**——人/项目/
 /// 技术/模块/决策主题等抽取面名词。`name` 为**规范化形态**（大小写
 /// 折叠，[`normalize_entity_name`]）——存储即归一、查询同归一（写入与
-/// 匹配两侧共用同一判定源，[`canonical_edge`] 同式）；`type` 可空
+/// 匹配两侧共用同一判定源）；`type` 可空
 /// （抽取 prompt 不保证分类，None = 未分类）；`(scope, name)` 唯一
 /// ——同 scope 同规范化名至多一行（幂等合并的库级不变量，scope
 /// 纪律：跨 scope 同名是不同实体行）。
@@ -449,8 +411,7 @@ pub struct AliasRow {
 }
 
 /// `entity_relations` 行：**有向**类型化三元组
-/// `subject → predicate → object`。**不做 canonical 方向折叠**（与
-/// [`Edge`] 的无向 canonical 存储序有意相左——关系语义携带方向载荷，
+/// `subject → predicate → object`。**不做 canonical 方向折叠**（关系语义携带方向载荷，
 /// 「A 迁移到 B」与「B 迁移到 A」是两条不同事实）；
 /// `(src_id, dst_id, predicate, source_memory_id)` 主键——同源同谓同对
 /// 幂等（重复抽取不重复建边）；`source_memory_id` **溯源**（lingtai

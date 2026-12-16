@@ -2,125 +2,6 @@
 use super::*;
 
 impl PgStore {
-    /// 邻居边查询：递归 CTE 下推（`WITH RECURSIVE`，与 SQLite 同语法
-    /// 交集——双后端等价；seed 侧种子集 `= ANY($1)` 文本数组，
-    /// 与 SQLite 的动态 IN 占位对应）。walk 递归项从走行边的**两侧端点**
-    /// （`IN (w.a, w.b)`）接续扩展——canonical 存储序不保证种子端落 a
-    /// 列，只从单侧展开会在「种子=字典序大端」时漏掉真正 1 跳邻居的挂边
-    /// （T1 评审 Important-1；大端种子用例锁定）。hops 已归一 1..=2
-    /// （u32 字面内插，无注入面）；空种子集不触库（零漂移）。TIMESTAMPTZ
-    /// 读回原生 `DateTime<Utc>`。
-    pub(crate) async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
-        ensure_edge_hops(hops).map_err(anyhow::Error::new)?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let sql = format!(
-            "WITH RECURSIVE seed(a, b) AS (
-               SELECT src_id, dst_id FROM memory_edges
-               WHERE src_id = ANY($1) OR dst_id = ANY($1)
-             ), walk(a, b, depth) AS (
-               SELECT a, b, 1 FROM seed
-               UNION
-               SELECT e.src_id, e.dst_id, w.depth + 1
-               FROM memory_edges e JOIN walk w
-                 ON e.src_id IN (w.a, w.b) OR e.dst_id IN (w.a, w.b)
-               WHERE w.depth < {hops}
-             )
-             SELECT DISTINCT me.src_id, me.dst_id, me.weight, me.reason, me.created_at
-             FROM walk JOIN memory_edges me ON me.src_id = walk.a AND me.dst_id = walk.b
-             ORDER BY me.src_id, me.dst_id"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(ids.to_vec())
-            .fetch_all(&self.pool)
-            .await
-            .context("edges_for (recursive walk)")?;
-        rows.iter()
-            .map(|r| {
-                Ok(Edge {
-                    src_id: r.try_get(0).context("decode edge src_id")?,
-                    dst_id: r.try_get(1).context("decode edge dst_id")?,
-                    weight: r.try_get(2).context("decode edge weight")?,
-                    reason: r.try_get(3).context("decode edge reason")?,
-                    created_at: r.try_get(4).context("decode edge created_at")?,
-                })
-            })
-            .collect()
-    }
-
-    /// 同 src 边集全换：单事务内 scope 校验 → 按端点删旧（canonical 序下
-    /// src 可能落在 dst 列）→ canonical 归一插入新集（幂等；校验不过整批
-    /// 回滚）。并发注记（T1 评审 Minor-2）：READ COMMITTED 下 scope 预取
-    /// 是逐语句快照、边表无 FK——并发物理删端点记忆理论上可穿窗留下悬
-    /// 空边；现实风险≈0（全库无生产 DELETE 路径 + serve 单写者守卫）。
-    pub(crate) async fn replace_edges(
-        &self,
-        src_id: &str,
-        edges: &[NewEdge],
-    ) -> anyhow::Result<()> {
-        ensure_edge_input(src_id, edges).map_err(anyhow::Error::new)?;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("begin tx for replace_edges")?;
-        // 端点 scope 预取（单条 ANY 查询防 N+1；与后续写入同事务提交，
-        // 校验失败整批回滚——READ COMMITTED 逐语句快照的并发边界见方法注记）
-        let mut endpoints: Vec<String> = Vec::with_capacity(edges.len() + 1);
-        endpoints.push(src_id.to_string());
-        endpoints.extend(edges.iter().map(|e| e.dst_id.clone()));
-        let rows = sqlx::query("SELECT id, scope FROM memories WHERE id = ANY($1)")
-            .bind(&endpoints)
-            .fetch_all(&mut *tx)
-            .await
-            .context("fetch edge endpoint scopes")?;
-        let mut scopes = std::collections::HashMap::with_capacity(endpoints.len());
-        for r in &rows {
-            let id: String = r.try_get(0).context("decode endpoint id")?;
-            let scope: String = r.try_get(1).context("decode endpoint scope")?;
-            scopes.insert(id, scope);
-        }
-        ensure_edge_scopes(src_id, edges, |id| scopes.get(id).cloned())
-            .map_err(anyhow::Error::new)?;
-        sqlx::query("DELETE FROM memory_edges WHERE src_id = $1 OR dst_id = $1")
-            .bind(src_id)
-            .execute(&mut *tx)
-            .await
-            .context("delete touching edges (replace_edges)")?;
-        for e in edges {
-            let (s, d) = canonical_edge(src_id, &e.dst_id);
-            sqlx::query(
-                "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at)
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(s)
-            .bind(d)
-            .bind(e.weight)
-            .bind(&e.reason)
-            .bind(Utc::now())
-            .execute(&mut *tx)
-            .await
-            .context("insert edge (replace_edges)")?;
-        }
-        // AGE 模式下的图同步——提交前在同一
-        // 事务连接上内嵌执行（表写与图写原子：钩子失败整批回滚，图不残留
-        // 半写）。缺省（relational）槽位 None——零额外语句零漂移。锁守卫
-        // 克隆后即释放（不跨 await 持锁，门面 embedder 同款纪律）。
-        let hook = self
-            .edge_sync
-            .read()
-            .expect("edge_sync lock poisoned")
-            .clone();
-        if let Some(hook) = hook {
-            hook.after_replace_edges(&mut tx, src_id, edges)
-                .await
-                .context("AGE graph sync in replace_edges tx")?;
-        }
-        tx.commit().await.context("commit replace_edges")?;
-        Ok(())
-    }
-
     /// 实体 UPSERT：归一（[`normalize_entity_name`]）→ 校验 →
     /// 单语句 UPSERT + `RETURNING id`（conflict 分支返回**既有行 id**；
     /// type NULL 填充单调：既有 NULL 采纳新值、已有值不覆盖——
@@ -154,7 +35,7 @@ impl PgStore {
     }
 
     /// scope 内实体查询：`names = None` → 全量；`Some` → 归一后
-    /// `= ANY($2)` 文本数组匹配（[`Self::edges_for`] 种子集同构；入参名
+    /// `= ANY($2)` 文本数组匹配（入参名
     /// 与写入同归一）；空名集 → 空集（不触库）。`name COLLATE "C"` 升序
     /// （与 SQLite BINARY 序对齐——`list_acl` 先例：PG 缺省排序随库
     /// locale 走，非 ASCII 名两后端会分歧），id 作确定性次序。
@@ -218,8 +99,8 @@ impl PgStore {
     }
 
     /// 关系写入：单事务内三方 scope 校验（实体两端 + 溯源记忆——
-    /// READ COMMITTED 逐语句快照的并发边界与 [`Self::replace_edges`]
-    /// 同口径：全库无生产 DELETE 路径 + serve 单写者守卫）→ INSERT
+    /// READ COMMITTED 逐语句快照的并发边界：全库无生产 DELETE 路径 + serve
+    /// 单写者守卫）→ INSERT
     /// ON CONFLICT 四元主键 DO NOTHING（同源同谓同对幂等——重复抽取
     /// 不重复建边）。校验不过整批回滚零写入。
     pub(crate) async fn insert_relation(
@@ -286,8 +167,7 @@ impl PgStore {
         Ok(())
     }
 
-    /// 实体邻接关系查询：递归 CTE 下推（[`Self::edges_for`] 同构
-    /// ——seed `= ANY($1)` 双侧、walk 两侧端点扩展、`depth < hops` 钳制
+    /// 实体邻接关系查询：递归 CTE 下推（seed `= ANY($1)` 双侧、walk 两侧端点扩展、`depth < hops` 钳制
     /// 终止、末端 JOIN 回表 DISTINCT 去重）。差异面：① scope 过滤**逐步
     /// 下推**（三处 `$2`——跨 scope 实体不可作中介）；② 行负载含
     /// predicate / source_memory_id / scope，四元主键全列排序（predicate
@@ -606,29 +486,4 @@ impl PgStore {
             created_at: r.try_get(5).context("decode relation created_at")?,
         })
     }
-
-    /// 注入 AGE 同步钩子（open 链
-    /// `graph_backend = "age"` 分支——AgeGraph 的 [`EdgeSyncHook`] 实现挂入）。
-    /// 此后 replace_edges 的事务内、提交前追加图同步（同一事务提交/回滚）。
-    /// 所有 Clone 句柄共享同一槽位。
-    pub fn set_edge_sync(&self, hook: Arc<dyn EdgeSyncHook>) {
-        *self.edge_sync.write().expect("edge_sync lock poisoned") = Some(hook);
-    }
-}
-
-/// 边写 AGE 同步钩子：`graph_backend =
-/// "age"` 时由 open 链注入（[`PgStore::set_edge_sync`]），在
-/// [`StoreBackend::replace_edges`] 的事务连接上、提交前调用——**表写与
-/// 图写同事务**（同库成立；AGE 图表与 memory_edges 同在 lingtai 库），
-/// 钩子失败整批回滚（图不残留半写）。缺省不注入 = relational 零同步。
-#[async_trait::async_trait]
-pub trait EdgeSyncHook: Send + Sync {
-    /// `edges` 为本批全换后的新边集（canonical 归一前的入参原样——
-    /// 钩子内自行 [`canonical_edge`]）；空批 = 纯删形态。
-    async fn after_replace_edges(
-        &self,
-        conn: &mut sqlx::PgConnection,
-        src_id: &str,
-        edges: &[NewEdge],
-    ) -> anyhow::Result<()>;
 }

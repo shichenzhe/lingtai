@@ -65,8 +65,8 @@ mod tests {
             count += 1;
         }
         assert!(
-            count >= 34,
-            "ui.yml 键数异常（23 条壳页 title + 11 条登录文案 = 34），实际 {count}"
+            count >= 33,
+            "ui.yml 键数异常（22 条壳页 title + 11 条登录文案 = 33），实际 {count}"
         );
     }
 

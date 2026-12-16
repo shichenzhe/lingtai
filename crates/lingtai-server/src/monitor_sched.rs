@@ -1,7 +1,8 @@
 //! dream 产出遥测门调度器（spec 2026-12-07-monitor-sched）：纯消费
-//! events 表的 `dream.encode` 事件 → 两固定阈值规则评估 → `monitor.alert`
-//! 告警事件 + warn 日志。**SPC 收窄版**：单 EWMA + 固定阈值，无自动调参
-//! （跨域借鉴 A 桶裁决：复杂异常检测 = 告警疲劳）。
+//! events 表的 `dream.encode` 事件 → 三固定阈值规则评估（零产出签名 /
+//! 编码调用错误率 / 写入时校验失败率）→ `monitor.alert` 告警事件 + warn
+//! 日志。**SPC 收窄版**：单 EWMA + 固定阈值，无自动调参（跨域借鉴 A 桶
+//! 裁决：复杂异常检测 = 告警疲劳）。
 //!
 //! 与 dream 解耦独立 tick（dream 挂掉时监控才要报警，内联轮末 = 同归于尽）；
 //! 稳态安静（due/retention 同口径）：无越界零事件零日志。
@@ -20,9 +21,10 @@ use crate::{AppState, MonitorCfg};
 
 /// 单轮读取的 encode 事件窗（覆盖 per-owner streak 与 EWMA 窗足够）。
 const READ_WINDOW: u32 = 64;
-/// Rule B 的 EWMA 样本窗（最近 N 条 encode 事件，owner 混合 = 全局面）。
+/// 比率类规则（B、C）的 EWMA 样本窗（最近 N 个进样本的 encode 事件，
+/// owner 混合 = 全局面）。
 const EWMA_WINDOW: usize = 20;
-/// Rule B 最小样本数（少于此不判——单轮噪声不足以告警）。
+/// 比率类规则（B、C）的最小样本数（少于此不判——单轮噪声不足以告警）。
 const EWMA_MIN_SAMPLE: usize = 3;
 /// 告警事件 actor（沿 human:/dream/prospective 系统身份惯例）。
 const ACTOR: &str = "monitor";
@@ -64,7 +66,7 @@ pub fn spawn_monitor_scheduler(state: AppState, cfg: &MonitorCfg) -> tokio::task
         move || {
             tracing::info!(
                 interval_secs = interval,
-                "monitor scheduler started（dream 产出遥测：零产出签名 + llm 错误率 EWMA → monitor.alert）"
+                "monitor scheduler started（dream 产出遥测：零产出签名 + 编码调用错误率 EWMA + 写入时校验失败率 EWMA → monitor.alert）"
             );
             Some((state, cfg, Cooldowns::default()))
         },
@@ -135,7 +137,7 @@ pub async fn monitor_round(
     }
 
     // Rule B：全局 llm 错误率 EWMA 漂移（LLM 端健康面）
-    if let Some((ratio, n)) = ewma_error_ratio(&evs, cfg.ewma_alpha)
+    if let Some((ratio, n)) = ewma_of(&evs, cfg.ewma_alpha, encode_error_ratio_of)
         && n >= EWMA_MIN_SAMPLE
         && ratio > cfg.error_ratio_max
     {
@@ -161,6 +163,40 @@ pub async fn monitor_round(
                 ratio,
                 window = n,
                 "monitor: encode llm 错误率 EWMA 越限（阈值 {}）——LLM 端健康疑似劣化，已落 monitor.alert",
+                cfg.error_ratio_max
+            );
+        }
+    }
+
+    // Rule C：全局写入时校验失败率 EWMA 漂移（判别端健康面）——判别端
+    // 长期不可达或输出不可解析时 encode 照常写库（校验放行），只有
+    // 这个比率看得出校验已名存实亡
+    if let Some((ratio, n)) = ewma_of(&evs, cfg.ewma_alpha, check_error_ratio_of)
+        && n >= EWMA_MIN_SAMPLE
+        && ratio > cfg.error_ratio_max
+    {
+        let key = "encode_check_error_ewma|*".to_string();
+        if cd.ready(&key, now) {
+            state
+                .lt
+                .append_event(NewEvent {
+                    kind: EVENT_MONITOR_ALERT.to_string(),
+                    actor: ACTOR.to_string(),
+                    payload: serde_json::json!({
+                        "rule": "encode_check_error_ewma",
+                        "value": ratio,
+                        "threshold": cfg.error_ratio_max,
+                        "window": n,
+                        "alpha": cfg.ewma_alpha,
+                    }),
+                })
+                .await?;
+            cd.stamp(key, now, cooldown);
+            fired += 1;
+            tracing::warn!(
+                ratio,
+                window = n,
+                "monitor: encode 写入时校验失败率 EWMA 越限（阈值 {}）——判别端疑似失效、候选记忆未校验即入库，已落 monitor.alert",
                 cfg.error_ratio_max
             );
         }
@@ -238,21 +274,18 @@ fn zero_yield_owners(evs: &[Event], k: usize) -> Vec<(String, usize, ZeroRound)>
         .collect()
 }
 
-/// Rule B 比率：每事件 `skipped_llm_error / transcripts_scanned`（scanned=0
-/// 防御跳过），最近 EWMA_WINDOW 条按 oldest→newest 折叠 EWMA。
-/// 返回 (ewma 值, 参与样本数)。
-fn ewma_error_ratio(evs_newest_first: &[Event], alpha: f64) -> Option<(f64, usize)> {
+/// 比率类规则的 EWMA（规则 B 与 C 共用）：`ratio_of` 给出单事件的比率样本
+/// （`None` = 不进样本），最近 EWMA_WINDOW 个样本按 oldest→newest 折叠——
+/// 不进样本的事件不占名额，零候选的轮挤不掉带样本的轮。返回 (ewma 值, 样本数)。
+fn ewma_of(
+    evs_newest_first: &[Event],
+    alpha: f64,
+    ratio_of: impl Fn(&Value) -> Option<f64>,
+) -> Option<(f64, usize)> {
     let mut ratios: Vec<f64> = evs_newest_first
         .iter()
+        .filter_map(|e| ratio_of(&e.payload))
         .take(EWMA_WINDOW)
-        .filter_map(|e| {
-            let scanned = u64_of(&e.payload, "transcripts_scanned");
-            if scanned > 0 {
-                Some(u64_of(&e.payload, "skipped_llm_error") as f64 / scanned as f64)
-            } else {
-                None
-            }
-        })
         .collect();
     if ratios.is_empty() {
         return None;
@@ -263,6 +296,22 @@ fn ewma_error_ratio(evs_newest_first: &[Event], alpha: f64) -> Option<(f64, usiz
         ewma = alpha * x + (1.0 - alpha) * ewma;
     }
     Some((ewma, ratios.len()))
+}
+
+/// Rule B 样本：`skipped_llm_error / transcripts_scanned`（scanned=0
+/// 防御跳过）。
+fn encode_error_ratio_of(p: &Value) -> Option<f64> {
+    let scanned = u64_of(p, "transcripts_scanned");
+    (scanned > 0).then(|| u64_of(p, "skipped_llm_error") as f64 / scanned as f64)
+}
+
+/// Rule C 样本：`check_errors / (check_checked + check_errors)`——本轮
+/// 没有候选、校验关闭、写入时校验上线前的存量事件都是 0 / 0，不进
+/// 样本。
+fn check_error_ratio_of(p: &Value) -> Option<f64> {
+    let checked = u64_of(p, "check_checked");
+    let errors = u64_of(p, "check_errors");
+    (checked + errors > 0).then(|| errors as f64 / (checked + errors) as f64)
 }
 
 #[cfg(test)]
@@ -277,6 +326,10 @@ mod tests {
             payload,
             at: "2026-12-07T00:00:00Z".to_string(),
         }
+    }
+
+    fn enc_payload_checked(checked: u64, errors: u64) -> Value {
+        serde_json::json!({"check_checked": checked, "check_errors": errors})
     }
 
     fn enc_payload(owner: &str, scanned: u64, created: u64, dup: u64, llm_err: u64) -> Value {
@@ -350,7 +403,7 @@ mod tests {
             ev("02", enc_payload("a", 1, 0, 0, 0)), // ratio 0.0（最新）
             ev("01", enc_payload("a", 1, 0, 0, 1)), // ratio 1.0（最旧）
         ];
-        let (v, n) = ewma_error_ratio(&evs, 0.5).unwrap();
+        let (v, n) = ewma_of(&evs, 0.5, encode_error_ratio_of).unwrap();
         assert_eq!(n, 2);
         assert!((v - 0.5).abs() < 1e-12);
         // 窗截断：21 条全 0 错误 + 第 22 条（最旧）错误率 1.0 被 20 条
@@ -359,9 +412,49 @@ mod tests {
             .map(|i| ev(&format!("{i:02}"), enc_payload("a", 2, 1, 0, 0)))
             .collect();
         evs.push(ev("99", enc_payload("a", 1, 0, 0, 1)));
-        let (v, n) = ewma_error_ratio(&evs, 0.3).unwrap();
+        let (v, n) = ewma_of(&evs, 0.3, encode_error_ratio_of).unwrap();
         assert_eq!(n, 20);
         assert_eq!(v, 0.0);
+        // 同一折叠给规则 C 用：熔断后的轮（1.0）在前、健康轮（0.0）在后
+        let evs = vec![
+            ev("02", enc_payload_checked(5, 0)),
+            ev("01", enc_payload_checked(0, 5)),
+        ];
+        let (v, n) = ewma_of(&evs, 0.5, check_error_ratio_of).unwrap();
+        assert_eq!(n, 2);
+        assert!((v - 0.5).abs() < 1e-12);
+    }
+
+    /// 样本窗数的是进样本的事件：规则 C 不进样本的零候选轮不占名额。
+    #[test]
+    fn ewma_window_counts_sampled_events_only() {
+        // 最旧三条进样本（0、1、1），其后 25 条零候选轮
+        let mut evs: Vec<Event> = (0..25)
+            .map(|i| ev(&format!("{i:02}"), enc_payload_checked(0, 0)))
+            .collect();
+        evs.push(ev("98", enc_payload_checked(0, 5)));
+        evs.push(ev("97", enc_payload_checked(0, 5)));
+        evs.push(ev("96", enc_payload_checked(5, 0)));
+        let (v, n) = ewma_of(&evs, 0.5, check_error_ratio_of).unwrap();
+        assert_eq!(n, 3);
+        assert!((v - 0.75).abs() < 1e-12, "{v}");
+    }
+
+    /// Rule C 样本：`check_errors / (check_checked + check_errors)`；本轮
+    /// 无候选、校验关闭、存量事件缺键都是 0 / 0，不进样本。
+    #[test]
+    fn check_error_ratio_branches() {
+        let p = |checked: u64, errors: u64| serde_json::json!({"check_checked": checked, "check_errors": errors});
+        assert_eq!(check_error_ratio_of(&p(3, 1)), Some(0.25));
+        // 熔断打开后的轮：无有效判决、条条计 errors
+        assert_eq!(check_error_ratio_of(&p(0, 5)), Some(1.0));
+        // 校验关闭 / 本轮无候选：分母 0
+        assert_eq!(check_error_ratio_of(&p(0, 0)), None);
+        // 存量事件缺键
+        assert_eq!(
+            check_error_ratio_of(&serde_json::json!({"owner": "a"})),
+            None
+        );
     }
 
     /// 冷却：stamp 后未到期不可再发、到期恢复。

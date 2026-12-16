@@ -26,12 +26,12 @@ use std::time::Duration;
 /// `cancelled()` 打断，断连不受影响。
 ///
 /// 身份链闭合 + 供给面可见性门：
-/// - 起手读请求身位走 [`MemServer::supply_scope`] 钳制单点（与 skills/list
-///   四方法同口径——原实现不读身份，任何 authed 客户端都收全域四
-///   kind 通知，跨租户可见性泄露面）；
+/// - 可见性门每批按订阅者身份取授权门（与 skills/list 四方法同口径——
+///   不读身份的话任何 authed 客户端都收全域四 kind 通知，跨租户
+///   可见性泄露面）；
 /// - 无承诺位且无 per-URI 订阅 → 短路只等取消（终审 Minor-2：轮询
 ///   纯空转形态收口）；
-/// - 提取面限四 kind（终审 Minor-4：feedback 等非内容事件的
+/// - 提取面限四 kind（终审 Minor-4：非内容事件的
 ///   memory_id 不再触发通知——游标推进按批末 scan 位覆盖全事件，
 ///   不漏位，见下方 F-2b 块）；
 /// - 每批惰性取订阅者供给面（[`Self::supply_skills`]）作可见性门：
@@ -55,13 +55,9 @@ use std::time::Duration;
 ///   帧重复通知；list_changed 是边沿触发语义，重发零信息量，批末至
 ///   多一帧。
 pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Result<(), ErrorData> {
-    // 身份链闭合：listen 原先不读请求身位——订阅者
-    // 的可见性面悬空。supply_scope 钳制单点（非超管恒钳本人库/超管
-    // 与无身份 None 透传，与 skills/list 四方法同口径）；requested
-    // 恒 None，Err 形态不可达，直 ? 透传（返回值本就是 ErrorData，
-    // 无需再包一层 invalid_params）。
+    // 订阅者的身份：可见性门每批按它重取授权门（与 skills/list 四方法
+    // 同口径——普通用户只见可见行，超管与无身份全库）。
     let identity = MemServer::identity_from_request(context.request_context());
-    let scope = srv.supply_scope(&identity)?;
     // accepted filter 两个承诺面（ack 时刻固定——rmcp establish 单次
     // 协商；sink 侧按同集闸门双保险一致）。clone 出循环外持有；
     // list_changed 承诺位用于 Minor-4 预闸（per-URI-only 订阅者不产
@@ -129,7 +125,7 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                     }
                 };
                 // 批内提取：提取面限四 kind（Minor-4
-                // ——feedback 等非内容事件的 memory_id 不再触发通知）
+                // ——非内容事件的 memory_id 不再触发通知）
                 // ；游标推进见批末 scan 位赋值（覆盖全事件，不漏位）。
                 let mut extracted: Vec<String> = Vec::new();
                 for ev in &evs {
@@ -152,8 +148,17 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                 let mut list_changed = false;
                 let mut updated: Vec<String> = Vec::new();
                 if !extracted.is_empty() {
+                    // 授权门每批重取：成员或档位变更后最迟下一跳生效
+                    let view = match srv.access(&identity).await {
+                        Ok(guard) => guard.scope_view(),
+                        Err(e) => {
+                            backoff.fail();
+                            tracing::warn!(error = %e, delay_secs = backoff.delay().as_secs(), "订阅批授权门读失败：本跳跳过");
+                            continue;
+                        }
+                    };
                     let face: std::collections::HashSet<String> =
-                        match srv.supply_skills(scope.as_deref()).await {
+                        match srv.supply_skills(view.as_ref()).await {
                             Ok(supply) => supply.into_iter().map(|(m, _)| m.id).collect(),
                             Err(e) => {
                                 backoff.fail();

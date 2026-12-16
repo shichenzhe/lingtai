@@ -14,10 +14,10 @@ use super::{error_response, stats_view};
 
 // ---- dream runs 只读观测端点（spec 2026-11-28）----
 
-/// 每 run 聚合的事件预算（列表路由取回窗口 = limit × 本值）：一轮 ≤
-/// 九个 dream.* kind 各一（多 owner 轮 encode 逐 owner 分事件），16
-/// 覆盖常规轮；超预算的深 run 在窗口内截尾（按 run_id 聚合不分裂，
-/// 尾段 pass 缺席——低频形态，记 T5 报告）。
+/// 每 run 聚合的事件预算（列表路由取回窗口 = limit × 本值）：一轮里
+/// 每个 dream.* kind 至多每 owner 一条（encode / profile / entity 逐
+/// owner 分事件），16 覆盖常规轮；超预算的深 run 在窗口内截尾（按
+/// run_id 聚合不分裂，尾段 pass 缺席——低频形态，记 T5 报告）。
 const DREAM_RUN_EVENT_BUDGET: u32 = 16;
 
 /// 明细路由的单 run 取回上限（run 事件数为个位数量级，防御性上限）。
@@ -118,20 +118,18 @@ pub(super) async fn dream_run_detail(
 
 // ---- 只读统计端点 GET /api/stats（wire 唯一授权扩展，既有契约不动） ----
 
-/// 自动批质量三键扫描窗（每 kind 最近 N 条事件——聚合口径，非全表）。
+/// 自动批质量两键扫描窗（每 kind 最近 N 条事件——聚合口径，非全表）。
 const AUTO_REVIEW_SCAN: u32 = 2000;
 
-/// 自动批质量三键（governance auto_approve 观测面，`/api/stats` additive
+/// 自动批质量两键（governance auto_approve 观测面，`/api/stats` additive
 /// 段 `auto_review`）：扫描窗内——
 /// - `auto_approved`：`memories.approved` 且 payload.reason 以
 ///   **`auto:confidence`** 前缀（用户面自动审签名；dream 管道的
 ///   `auto: encode` 等同前缀族不混入）的 memory_id 去重数；
 /// - `conflict_opened_after`：其中被 `conflicts.opened` 指涉（payload
-///   left/right 命中）的 opened 事件数；
-/// - `feedback_rejected`：其中被 `memory.feedback` signal=rejected 指涉
-///   的事件数。
+///   left/right 命中）的 opened 事件数。
 ///
-/// 后两者即精度回流信号（阈值/floor 校准依据；口径是「已被证据推翻」
+/// 后者即精度回流信号（阈值/floor 校准依据；口径是「已被证据推翻」
 /// 而非「一定正确」——无后续信号 ≠ 无问题）。事件读失败照 stats 既有
 /// 口径透传 500（聚合面不做静默降级）。
 async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
@@ -171,38 +169,11 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
         });
         conflict += hit as u64;
     }
-    let mut rejected = 0u64;
-    for ev in lt
-        .store
-        .list_events_by_kind(
-            lingtai_memory::events::EVENT_MEMORY_FEEDBACK,
-            AUTO_REVIEW_SCAN,
-        )
-        .await?
-    {
-        let hit = ev
-            .payload
-            .get("memory_id")
-            .and_then(|v| v.as_str())
-            .map(|s| ids.contains(s))
-            .unwrap_or(false)
-            && ev.payload.get("signal").and_then(|v| v.as_str()) == Some("rejected");
-        rejected += hit as u64;
-    }
     Ok(serde_json::json!({
         "auto_approved": ids.len(),
         "conflict_opened_after": conflict,
-        "feedback_rejected": rejected,
     }))
 }
-
-/// GET /api/stats：只读统计——memories 总数与 by_type/by_status 分布、
-/// transcripts / vectors 计数、dream 五级最新报告（events 回放，该级从未
-/// 落事件 → null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
-/// 跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
-/// reader 可见，README 治理节注明；中间件 401 已拒未认证）。
-/// 反馈隔离回流段扫描窗（与 [`AUTO_REVIEW_SCAN`] 同口径独立常量）。
-const FEEDBACK_SCAN: u32 = 2000;
 
 /// 失效摘要段扫描窗（同口径独立常量）。
 const INVALIDATION_SCAN: u32 = 2000;
@@ -210,9 +181,10 @@ const INVALIDATION_SCAN: u32 = 2000;
 /// 失效摘要段（`/api/stats` additive `invalidation` 段，M101 A5-4/C4
 /// 「审 100 条没人干，看一条异常率摘要有人干」）：扫 dream 自动失效的
 /// 质量观测面——分列计数 = `memories.invalidated` 且 actor=="dream" 按
-/// reason 落款前缀归类（前缀与版本链抑制判定同源单点）；`vetoed` =
-/// `memories.approved` reason `veto:` 前缀（人工否决恢复可观测——
-/// 异常率的分母校正项）。
+/// reason 落款前缀归类（decay / feedback / audit 前缀都已无生产者，分列
+/// 只计历史事件——字面量按规格保留）；
+/// `vetoed` = `memories.approved` reason `veto:` 前缀（人工否决恢复可
+/// 观测——异常率的分母校正项）。
 async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
     let (mut by_decay, mut by_feedback, mut by_audit) = (0u64, 0u64, 0u64);
     for ev in lt
@@ -229,6 +201,8 @@ async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value>
         let Some(r) = ev.payload.get("reason").and_then(|v| v.as_str()) else {
             continue;
         };
+        // decay / feedback / audit 前缀都已无生产者（pass 先后退役），
+        // 分列只计历史事件，字面量按规格保留
         if r.starts_with("decay candidate: ") {
             by_decay += 1;
         } else if r.starts_with("feedback quarantine: ") {
@@ -262,110 +236,16 @@ async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value>
     }))
 }
 
-/// 反馈隔离回流段（`/api/stats` additive `feedback` 段，反馈隔离级的
-/// 精度回流面）：扫描窗内——
-/// - `quarantined`：`conflicts.opened` 带 `trigger:"feedback"` additive
-///   键的 left memory_id **去重数**（audit 面同名 kind 不带键，不混入）；
-/// - `resolved_confirm` / `resolved_dismiss`：上述行的
-///   `conflicts.resolved` 按 `conflict_id` 关联的裁决去向（confirm =
-///   维持移除 / dismiss = 恢复）——dismiss 占比即隔离误伤率的代理
-///   观测（校准 rejected_floor/actors_floor 的依据）；
-/// - `rejected_queries`：`memory.feedback` rejected 信号的 distinct
-///   query 数（query 级问题的零 wire 观测面——query 维度问题在此
-///   聚合可见）。
-async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
-    use std::collections::{HashMap, HashSet};
-    let mut fb_conflicts: HashMap<String, ()> = HashMap::new();
-    let mut quarantined_ids: HashSet<String> = HashSet::new();
-    for ev in lt
-        .store
-        .list_events_by_kind(lingtai_memory::events::EVENT_CONFLICT_OPENED, FEEDBACK_SCAN)
-        .await?
-    {
-        if ev.payload.get("trigger").and_then(|v| v.as_str()) != Some("feedback") {
-            continue;
-        }
-        if let Some(cid) = ev.payload.get("conflict_id").and_then(|v| v.as_str()) {
-            fb_conflicts.insert(cid.to_string(), ());
-        }
-        if let Some(l) = ev.payload.get("left").and_then(|v| v.as_str()) {
-            quarantined_ids.insert(l.to_string());
-        }
-    }
-    // 全自动轮（M101 A5-1）不发 opened 事件——经 memories.invalidated
-    // 单点事件按 reason 落款并入（两源合计，memory_id 去重防双计）。
-    for ev in lt
-        .store
-        .list_events_by_kind(
-            lingtai_memory::events::EVENT_MEMORIES_INVALIDATED,
-            FEEDBACK_SCAN,
-        )
-        .await?
-    {
-        if ev.actor != "dream" {
-            continue;
-        }
-        let is_fb = ev
-            .payload
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .is_some_and(|r| r.starts_with("feedback quarantine: "));
-        if is_fb && let Some(id) = ev.payload.get("memory_id").and_then(|v| v.as_str()) {
-            quarantined_ids.insert(id.to_string());
-        }
-    }
-    let (mut confirm, mut dismiss) = (0u64, 0u64);
-    for ev in lt
-        .store
-        .list_events_by_kind(
-            lingtai_memory::events::EVENT_CONFLICT_RESOLVED,
-            FEEDBACK_SCAN,
-        )
-        .await?
-    {
-        let Some(cid) = ev.payload.get("conflict_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !fb_conflicts.contains_key(cid) {
-            continue;
-        }
-        match ev.payload.get("action").and_then(|v| v.as_str()) {
-            Some("confirm") => confirm += 1,
-            Some("dismiss") => dismiss += 1,
-            _ => {}
-        }
-    }
-    let mut queries: HashSet<String> = HashSet::new();
-    for ev in lt
-        .store
-        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_FEEDBACK, FEEDBACK_SCAN)
-        .await?
-    {
-        if ev.payload.get("signal").and_then(|v| v.as_str()) != Some("rejected") {
-            continue;
-        }
-        if let Some(q) = ev
-            .payload
-            .get("query")
-            .and_then(|v| v.as_str())
-            .filter(|q| !q.is_empty())
-        {
-            queries.insert(q.to_string());
-        }
-    }
-    Ok(serde_json::json!({
-        "quarantined": quarantined_ids.len(),
-        "resolved_confirm": confirm,
-        "resolved_dismiss": dismiss,
-        "rejected_queries": queries.len(),
-    }))
-}
-
+/// GET /api/stats：只读统计——memories 总数与 by_type/by_status 分布、
+/// transcripts / vectors 计数、dream 六键（现役 pass 的最新报告 events
+/// 回放，该级从未落事件 → null；退役键恒 null）、events_tail 最近 20 条
+/// `{kind, actor, at}`（最新在前）。
+/// 跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
+/// reader 可见，README 治理节注明；中间件 401 已拒未认证）。
 pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
     let combined = async {
         let v = stats_view(&st.lt).await?;
         let auto_review = auto_review_segment(&st.lt).await?;
-        let feedback = feedback_segment(&st.lt).await?;
         let mut invalidation = invalidation_segment(&st.lt).await?;
         // conflict_open 直接取现成 by_status 分布键（零扫描）
         let conflict_open = v
@@ -382,11 +262,11 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
         // 六键不动（accept-m7 冻结断言）。
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let (pending, fired_24h) = st.lt.store.prospective_stats(&now).await?;
-        anyhow::Ok((v, auto_review, feedback, invalidation, pending, fired_24h))
+        anyhow::Ok((v, auto_review, invalidation, pending, fired_24h))
     }
     .await;
     match combined {
-        Ok((v, auto_review, feedback, invalidation, pending, fired_24h)) => {
+        Ok((v, auto_review, invalidation, pending, fired_24h)) => {
             // （M98）LLM 用量进程内快照——additive 段消费
             let (llm_calls, llm_prompt, llm_completion) = lingtai_llm::LlmMeter::snapshot();
             let dist = |pairs: &[(String, u64)]| -> serde_json::Value {
@@ -431,7 +311,6 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     "dream": dream,
                     "events_tail": tail,
                     "auto_review": auto_review,
-                    "feedback": feedback,
                     // （M101 A5-4/C4）additive 失效摘要段：dream 自动失效
                     // 分列 + 人工否决计数；conflict_open = 现成 by_status 键
                     "invalidation": invalidation,

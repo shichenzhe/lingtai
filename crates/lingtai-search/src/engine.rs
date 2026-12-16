@@ -192,8 +192,8 @@ type SearchOutcome = (
 /// QPP 降级保留半边）：confident 时 None（wire 键缺席零漂移）。
 /// reasons：`thin`（返回命中 < 3，Google "no great matches" 先例）/
 /// `rerank_score`（精排跑过且 top 分 < 阈值——RAG 生产成熟形态；精排分
-/// 跨后端可比）。suggestion 固定引导换问法或走 /api/graph（关系类问题
-/// graph_hits +3.2pp 已证）。
+/// 跨后端可比）。suggestion 是稳定 wire 值，引导换问法或走实体图谱
+/// （`/api/graph/entities`，关系类问题 graph_hits +3.2pp 已证）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub struct LowConfidenceHint {
     pub hint: String,
@@ -464,8 +464,8 @@ impl SearchEngine {
         *self.embedder.write().unwrap() = e;
     }
 
-    /// 嵌入器是否在场（link pass 的候选源门控：无 embedder → 链接级
-    /// 整体 skip——降级铁则）。presence-only 探查（读快照不克隆），
+    /// 嵌入器是否在场（无 embedder → 向量路整体 skip——降级铁则）。
+    /// presence-only 探查（读快照不克隆），
     /// 与检索路的 embedder 判定同槽同源。
     pub fn has_embedder(&self) -> bool {
         self.embedder.read().unwrap().is_some()
@@ -718,8 +718,8 @@ impl SearchEngine {
     /// 现场嵌入一段文本返回查询向量：dream cross_check
     /// 对账近邻检索的查询路——`text` 须为 [`Self::embed_text`] 形态
     /// （与库内存量向量同域，knn 余弦才有意义）。embedder 为 `None`
-    /// 时 `Ok(None)`（调用方门控跳过——与 link 级「无 embedder 整级
-    /// skip」同语义）；嵌入调用失败返回 `Err`（检索前提失败）。
+    /// 时 `Ok(None)`（调用方门控跳过——embedder 缺席即整级
+    /// skip）；嵌入调用失败返回 `Err`（检索前提失败）。
     pub async fn embed_query(&self, text: &str) -> anyhow::Result<Option<Vec<f32>>> {
         let embedder = self.embedder.read().unwrap().clone();
         let Some(embedder) = embedder else {

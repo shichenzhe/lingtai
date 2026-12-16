@@ -35,8 +35,7 @@ pub(crate) use kinds::PROSPECTIVE_ACTOR;
 pub(crate) use search_contract::snapshot_tmp_path;
 pub(crate) use validators::{
     ensure_acl_input, ensure_alias_input, ensure_alias_name, ensure_asof_input,
-    ensure_conflict_input, ensure_edge_hops, ensure_edge_input, ensure_edge_scopes,
-    ensure_entity_input, ensure_handoff_input, ensure_relation_input, ensure_relation_scopes,
-    ensure_scope_input, ensure_user_exists, parse_due_now, parse_segment_session_id,
-    retention_cutoff, valid_username_shape,
+    ensure_conflict_input, ensure_edge_hops, ensure_entity_input, ensure_handoff_input,
+    ensure_relation_input, ensure_relation_scopes, ensure_scope_input, ensure_user_exists,
+    parse_due_now, parse_segment_session_id, retention_cutoff, valid_username_shape,
 };

@@ -12,7 +12,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 - A first-time reader building a mental model: read §1–§3 in order, then jump to the question you care about — §4 identity and access, §5 write paths, §6 retrieval, §7 dream distillation, §8 governance.
 - A contributor changing behavior: treat §2 (overall shape), §3 (data model), and §5 (write surfaces) as the load-bearing map, and check §10 before assuming something is missing rather than deliberately bounded.
-- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (82 REST route entries / 14 MCP tools / 16 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
+- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (78 REST route entries / 10 MCP tools / 15 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
 
 ---
 
@@ -33,12 +33,12 @@ The architecture rests on four principles (established at kickoff, derived from 
 |---|---|
 | Crates | 12 (`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`) + 1 integration directory |
 | Core tables | 19 (migrations v1..v28, PG chain v1..v29 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
-| REST | 82 route entries (102 method handlers) |
-| Web UI | the `/app` static workbench (22 pages; JS modules over REST, no build chain) |
-| MCP | 14 tools (wire frozen) + skills supply face (SEP-2640) |
-| CLI | 16 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
-| Dream pipeline | nine passes (9 pass functions incl. the cross_check hook built into encode) |
-| Graph engine | 3 implementations (Relational / AGE / Neo4j) |
+| REST | 78 route entries (98 method handlers) |
+| Web UI | the `/app` static workbench (21 pages; JS modules over REST, no build chain) |
+| MCP | 10 tools (wire frozen) + optional native skills face (off by default) |
+| CLI | 15 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
+| Dream pipeline | six passes (6 pass functions; encode carries two write-time checks — the write-time check and the cross_check hook — neither is a pass slot) |
+| Graph | `entities` / `entity_relations` tables, adjacency walk, `graph_hits` pipeline (the memory-edge graph is retired) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
 
 ## 2. Overall Shape
@@ -49,9 +49,9 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 
 - **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store`: the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. The two backends' query faces converge on single-sourced construction: the `list_memories` WHERE clause is built once by the dialect IR (`query_ir.rs` — a `Dialect` trait carrying every WHERE difference between the backends across its eleven methods: placeholder form, text/int/timestamptz cast resolution, boolean literals, empty-stack anchor, TTL-now and time-bound binding forms, the tags multi-value traversal forms (`tags_source` / `tags_elem`); row mapping/execution/paging stay per backend), the four-channel visibility predicate is a database view (`v_scope_visible`, created and self-healed on both engines, equivalence-locked against the frozen inline template — §4.7), the purge cascade's table order is one shared list (`purge_ir.rs`), and the SQLite migration ladder is folded to the same two-phase shape as PG (§3.2). The same IR also builds the audit-browse WHERE (`build_events_where`: kind IN → actor equality → an `at` range — a half-open `[since, until)`, unlike the memories' closed interval on the business event time `occurred_at` (rows without one fall back to `created_at`; §3.4)). The shared `lingtai-types` kernel is driver-free (CoreError carries `Db(String)`; driver errors convert to text at the store edge). Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
 - **L1 — the service (`lingtai-server`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the static Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / transcripts-retention / events-retention / webhook delivery / prospective due scan / monitor telemetry / embed backfill). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
-- **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer through 11 implemented adapters (10 Agent formats + the docs channel) plus 2 registered stubs. Dream outputs are auto-approved with a rollback-able safety net.
-- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP fourteen-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). Beyond the tool surface, the MCP **skills supply face** — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
-- **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/app/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge — plus the tiered events-retention scheduler (whitelist-only pruning of high-frequency telemetry kinds such as `memory.exposed`, self-audited as `events.pruned`; unlisted kinds including every future event constant stay forever — the audit-ledger safety edge; the GDPR anonymization UPDATE in §8.3 remains the sole other mutation face).
+- **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries (each candidate memory checked against its source transcript before it is stored), upgrade to semantic, merge equivalents, build profiles, extract entities, promote to shared scopes. Ingest adapters feed the raw layer through 11 implemented adapters (10 Agent formats + the docs channel) plus 2 registered stubs. Dream outputs are auto-approved with a rollback-able safety net.
+- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP ten-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the optional per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). Beyond the tool surface, the optional native MCP **skills supply face** — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, off by default; §6.7), with resource subscription notifications lit through `subscriptions/listen` when it is on.
+- **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/app/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge — plus the tiered events-retention scheduler (whitelist-only pruning of the event kinds listed in `[events_retention]` — the default whitelist holds only the retired `memory.exposed` at 30 days, to drain its stock — self-audited as `events.pruned`; unlisted kinds including every future event constant stay forever — the audit-ledger safety edge; the GDPR anonymization UPDATE in §8.3 remains the sole other mutation face).
 
 ### 2.2 Workspace Topology
 
@@ -118,13 +118,15 @@ lingtai/
 │   │                    #   no_proxy; the external [llm.*] endpoints stay out)
 │   ├── lingtai-memory   # memory-write domain (the search/graph/llm deps —
 │   │                    #   the topmost core-domain crate) —
-│   │   ├── events.rs    #   events-table audit constants single-sourced (15
-│   │   │                #   event kinds — 13 defined here + memory.ack /
-│   │   │                #   memory.due re-exported from lingtai-store — + 3
-│   │   │                #   auxiliaries RETENTION_ACTOR / INVALIDATE_ACTOR /
+│   │   ├── events.rs    #   events-table audit constants single-sourced (event
+│   │   │                #   kinds defined here, plus memory.ack / memory.due
+│   │   │                #   re-exported from lingtai-store — + 3 auxiliaries
+│   │   │                #   RETENTION_ACTOR / INVALIDATE_ACTOR /
 │   │   │                #   INVALIDATE_EVENT_IDS_MAX; values byte-identical,
-│   │   │                #   legacy *_EVENT_KIND unified under the EVENT_* prefix)
-│   │   ├── service.rs   #   MemoryService — 20 method bodies (18 pub incl.
+│   │   │                #   legacy *_EVENT_KIND unified under the EVENT_* prefix;
+│   │   │                #   memory.feedback / memory.exposed are the retired feedback
+│   │   │                #   line's kinds, kept for reading stock)
+│   │   ├── service.rs   #   MemoryService — 18 method bodies (16 pub incl.
 │   │   │                #   new + the 2 private audit helpers; borrows the
 │   │   │                #   facade-held run_context / invalidate-on-rewrite
 │   │   │                #   slots per call)
@@ -140,7 +142,7 @@ lingtai/
 │   │   │                #   services are built per call via
 │   │   │                #   mem_svc()/ledger_svc() — no Arc cycles
 │   │   └── facade.rs    #   the Lingtai composite facade: open/open_with_dims/
-│   │                    #   open_with_backend assembly + assemble + the 57 pub
+│   │                    #   open_with_backend assembly + assemble + the pub
 │   │                    #   method family + the WriteHooks/LedgerHooks impls +
 │   │                    #   snapshot/index_view; held by server/mcp/dream in
 │   │                    #   production and by cli test fixtures
@@ -174,25 +176,16 @@ lingtai/
 │   │   │                #   recency pure functions
 │   │   └── timeannot.rs #   TranscriptRender + deterministic time-notation
 │   │                    #   primitives (no LLM, no IO)
-│   ├── lingtai-graph    # graph domain (depends on types+store, the Lingtai
-│   │                    #   facade keeps one-line delegations; dev-deps =
-│   │                    #   tempfile / serde_json / lingtai-store test-util) —
-│   │   ├── lib.rs       #   GraphBackend, its own trait (not a StoreBackend
-│   │   │                #   extension), three implementations:
-│   │   │                #   RelationalGraph (recursive-CTE semantics reused
-│   │   │                #   via edges_for) / AgeGraph (openCypher mirror,
-│   │   │                #   same-transaction sync hook) / Neo4jGraph (bolt
-│   │   │                #   native parameter binding + EdgeMirrorHook
-│   │   │                #   eventually-consistent mirror)
-│   │   ├── service.rs   #   GraphService — the graph's three facade slots
-│   │   │                #   (graph backend / edge mirror / entity-graph
-│   │   │                #   query, merged into one facade slot) + 9 methods
-│   │   │                #   (the 3 setters + replace_edges /
-│   │   │                #   graph_neighborhood / entity_neighborhood /
-│   │   │                #   entity_graph_enabled / entity_graph_hops /
-│   │   │                #   search_graph_hits; one-line delegations off the
-│   │   │                #   Lingtai facade, setters injected by the serve
-│   │   │                #   open chain)
+│   ├── lingtai-graph    # graph domain (depends on store; the Lingtai facade
+│   │                    #   keeps one-line delegations; dev-deps = tempfile /
+│   │                    #   serde_json / lingtai-types / tokio / async-trait) —
+│   │   ├── lib.rs       #   module declarations + re-exports only (the
+│   │   │                #   memory-edge GraphBackend adapter layer is retired)
+│   │   ├── service.rs   #   GraphService — the entity-graph query slot
+│   │   │                #   (enabled / hops) + search_graph_hits /
+│   │   │                #   entity_neighborhood + the TTL filter; one-line
+│   │   │                #   delegations off the Lingtai facade, the setter
+│   │   │                #   injected by the serve open chain)
 │   │   └── hits.rs      #   graph_hits consumption primitives: the GraphHit
 │   │                    #   family + graph_hits_anchor + the
 │   │                    #   search_graph_hits pipeline — one shared source
@@ -204,7 +197,7 @@ lingtai/
 │   │                    #   relation is the crate doc's one figure (quoted
 │   │                    #   in §4.1) —
 │   │   ├── context.rs      #   AuthContext (the in-server consumption identity) +
-│   │   │                #   MemIdentity (the MCP tool-layer clamping anchor —
+│   │   │                #   MemIdentity (the MCP tool-layer identity —
 │   │   │                #   defined here, re-exported by lingtai-mcp; the
 │   │   │                #   middleware double-inserts both)
 │   │   ├── credentials.rs  #   credential primitives: 32-byte random token
@@ -255,46 +248,44 @@ lingtai/
 │   │                    #   JPEG q85 / fail-open throughout) + the docs channel's
 │   │                    #   PDF text extraction (pdf-extract, pinned =0.7.12) and
 │   │                    #   ruzstd (deepseek-harness multi-frame zstd decoding)
-│   ├── lingtai-dream    # L2 offline distillation, nine passes: encode (with the built-in
-│   │                    #   cross_check on-write hook) / audit / upgrade / merge / profile /
-│   │                    #   feedback / link / entity / promote (lib.rs: PASS_ORDER = the
-│   │                    #   execution-order single source; per-pass files encode / audit_pass /
-│   │                    #   upgrade / merge / profile / feedback / link / entity / promote +
+│   ├── lingtai-dream    # L2 offline distillation, six passes: encode (with the built-in
+│   │                    #   cross_check on-write hook + the write-time check) / upgrade /
+│   │                    #   merge / profile / entity / promote (lib.rs: PASS_ORDER = the
+│   │                    #   execution-order single source; per-pass files encode / upgrade /
+│   │                    #   merge / profile / entity / promote +
+│   │                    #   write_check (encode's write-time check, not a pass) +
 │   │                    #   cross_check (the hook) + redact (the shared pattern library) +
 │   │                    #   common (the owner↔scope mapping and LLM-output helpers); enc:o:
-│   │                    #   ug: nm: mj: pf:o: lk:o: ent:o: pv: gv: lt:e: lt:profile:
+│   │                    #   ug: nm: mj: pf:o: ent:o: pv: gv: lt:e: lt:profile:
 │   │                    #   lt:promote: lt:generalize: - the pointer and watermark keys)
 │   ├── lingtai-mcp      # MCP dual transport: DirectBackend (stdio) / RestBackend (http);
-│   │                    #   the fourteen tools memory_search/memory_get/memory_add/session_capture/
-│   │                    #   source_view/memory_edit/memory_deprecate/memory_feedback
-│   │                    #   (memory_edit/memory_deprecate go through the gated proposal form;
-│   │                    #   memory_feedback carries retrieval feedback signals)
-│   │                    #   + skill_list/skill_read (in-store skill channel — active
-│   │                    #   procedural memories projected as SKILL.md, byte-identical to
-│   │                    #   generate skill-md output, renderer single-sourced here)
+│   │                    #   the ten tools memory_search/memory_get/memory_add/source_view/
+│   │                    #   memory_edit/memory_deprecate (the latter two go through the gated
+│   │                    #   proposal form)
 │   │                    #   + reminder_ack (prospective due-reminder consumption ack —
 │   │                    #   clears trigger_at/fired_at, keeps the row, idempotent)
 │   │                    #   + handoff_list/handoff_get/handoff_accept (handoff notes — list /
 │   │                    #   full read / idempotent recipient accept)
-│   │                    #   + skills supply face (SEP-2640 skills/list / skills/get /
+│   │                    #   + optional skills supply face (SEP-2640 skills/list / skills/get /
 │   │                    #   resources list+read serving SKILL.md from the DB —
-│   │                    #   [mcp] skills_supply gates; resource subscription notifications)
-│   │                    #   + tool-layer identity clamping (MemIdentity — defined in
-│   │                    #   lingtai-identity, re-exported here / resolve_scope /
-│   │                    #   row-level gate); extract.rs (write-face atomic
+│   │                    #   [mcp] skills_supply gates, off by default; resource
+│   │                    #   subscription notifications)
+│   │                    #   + tool-layer authorization (MemIdentity — defined in
+│   │                    #   lingtai-identity, re-exported here); access.rs (authorize_scope /
+│   │                    #   authorize_row — role checks through ScopeGuard); extract.rs (write-face atomic
 │   │                    #   extraction), judge.rs (write-face confidence judge),
 │   │                    #   source_view.rs (the source_view pointer family —
 │   │                    #   resolution / truncation / aggregated response, one
 │   │                    #   source shared by direct and rest), skill_render.rs (the
-│   │                    #   skill projection renderer — one source for gen output,
-│   │                    #   the skill_read tool, the skills supply face and hook
-│   │                    #   injection), subscription.rs (the subscriptions/listen
+│   │                    #   skill projection renderer — one source for the skills
+│   │                    #   supply face and the hook's skill and due catalogs),
+│   │                    #   subscription.rs (the subscriptions/listen
 │   │                    #   polling loop, read-failure backoff)
 │   ├── lingtai-server    # axum: REST + /mcp streamable-http + static workbench UI + auth (the
 │   │                    #   auth domain's implementation homed in lingtai-identity;
 │   │                    #   serve keeps the composition-root assembly
 │   │                    #   face + the REST/UI login transport shells) + backup
-│   │                    #   scheduling + dream_sched (nine passes; discriminative/
+│   │                    #   scheduling + dream_sched (six passes; discriminative/
 │   │                    #   generative dual-client routing via [llm.chat_small]) +
 │   │                    #   ingest_sched (incremental capture; [llm.vision] -> docs image
 │   │                    #   description + session image backfill, cache under
@@ -305,9 +296,7 @@ lingtai/
 │   │                    #   /api/system/settings/llm + /test; the kv document
 │   │                    #   settings:llm sealed with AES-256-GCM under
 │   │                    #   [security] secrets_key; hot reload; event settings.updated)
-│   │                    #   + the /metrics route + governance
-│   │                    #   + session_summary (the L0 face — the route /api/l0
-│   │                    #   and the config keys keep their l0 names);
+│   │                    #   + the /metrics route + governance;
 │   │                    #   src/api/ split per
 │   │                    #   domain (mod.rs = router + cross-domain helpers; the
 │   │                    #   seventeen domain files
@@ -327,7 +316,7 @@ lingtai/
 │   │                    #   worker holding the scheduler (guard demotion: one scheduler
 │   │                    #   holder per database; api holds no lock and coexists with a
 │   │                    #   lock-holding worker)
-│   └── lingtai-cli      # the lingtai binary (16 top-level subcommands + 3 config
+│   └── lingtai-cli      # the lingtai binary (15 top-level subcommands + 3 config
 │                        #   subcommands)
 ├── integrations/claude-code/   # hooks: session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
@@ -364,8 +353,9 @@ lingtai/
 > (YAGNI).
 > - The serve crate's three startup log lines carry the **lingtai-server** name (changed
 > with the crate's rename — announced breakage; REST paths, MCP wire, config keys, and
-> persisted keys are byte-identical), and the L0 module is `session_summary.rs` while the
-> route `/api/l0`, the `[gen] l0*` keys, and the `l0:o=` cache prefix keep their names.
+> persisted keys are byte-identical). The L0 summary face that used to live here
+> (`session_summary.rs`, `GET /api/l0`, the `[gen] l0*` keys) was retired on 2026-12-16
+> (Occam batch H).
 
 ### 2.3 Runtime Modes and Ports
 
@@ -373,7 +363,7 @@ lingtai/
 |---|---|---|---|
 | Standalone serve | `lingtai serve` | default SQLite (`data_dir`) | Full-featured, runs on one machine |
 | Team serve | `lingtai serve --config server.toml` | `[storage] backend="postgres"` | The trio: fact tables + pgvector + pg_search BM25; pg_dump backups |
-| Local gateway | `lingtai local` | pure REST client | **8421** serves streamable-http MCP (RestBackend, same surface as stdio); the local MCP access point for Agent clients; performs no storage |
+| Local gateway | `lingtai local` | pure REST client | **8421** serves streamable-http MCP (RestBackend, same surface as stdio); an optional local access point for stdio-only Agent clients (client wiring defaults to direct `/mcp` entries); performs no storage |
 
 serve defaults to port **8420**; the local gateway to **8421**.
 
@@ -389,11 +379,7 @@ serve defaults to port **8420**; the local gateway to **8421**.
   - **the on-disk tantivy indexes are caches, not data**: `<data_dir>/index/` and `<data_dir>/transcripts-index/` are rebuilt from the ledger (the memories / transcripts tables) on every open, so they are opened through `CacheDirectory` (`crates/lingtai-search/src/cache_directory.rs`) — a tantivy `Directory` that delegates reads, deletes, locks and change watching to `MmapDirectory` and skips only the disk syncs (upstream syncs every segment file at terminate and replaces `meta.json` / `.managed.json` through a synced temp file — thirteen file syncs for a one-document commit (six segment files each synced at terminate, six `.managed.json` rewrites, one `meta.json` replacement), plus a directory sync whenever garbage collection removed files; on macOS each is an `F_FULLFSYNC`). The ledger stays durable per write (SQLite WAL with the default `synchronous`); the commit cadence is unchanged — every write still commits before it returns and is searchable at once. After a power loss the two directories may be incomplete and startup heals them: a broken `meta.json` / `.managed.json` fails the open and the existing wipe-and-retry rebuilds the directory, damaged segment files are retired by the rebuild's leading `delete_all_documents` before any query can read them ([testing.md](testing.md) §2.8). They belong to no backup set and need not be migrated. Measured 2026-12-14 on macOS, SQLite form, serial `POST /api/memories`: 125 ms → 12 ms per add on a machine shared with another session's builds, 126–129 ms → 6 ms in a quieter window (Linux / Windows not measured; readings in [testing.md](testing.md) §2.8). Before 2026-12-14 every index commit was flushed to disk;
   - the query-side tantivy **whitespace chunking** semantics stay as-is (dodging QueryParser phrase semantics — whole natural-language sentences would zero-hit).
 - **axum + static workbench**: the Web UI is vanilla JS modules over REST with no frontend build chain (one vendored library, cytoscape); Rust renders no workbench page — dynamic text is escaped at every interpolation client-side, and the permission gate lives on the REST face. Absolute times are rendered in the browser's timezone through one shared `fmtAt` (server stamps are always UTC; a zone-less stamp is read as UTC).
-- **Graph-engine adapter**: the `GraphBackend` trait has three implementations —
-  - default Relational (recursive CTE, zero dependencies on both backends);
-  - Apache AGE (same-database, same-transaction strongly-consistent mirror on PG);
-  - Neo4j (neo4rs bolt native parameter binding, cross-service eventually-consistent mirror).
-- The memory_edges table is always the source of truth; graph engines only mirror the query/display surface — retrieval fusion is untouched. See [docs/deployment.md](deployment.md) for details.
+- **Entity graph without a graph database**: the entity graph (`entities` / `entity_relations`, produced by the dream `entity` pass) is walked on the relational tables by recursive CTE and served by `GET /api/graph/entities`, `/api/entities*`, the `/app/entities` page, and the `graph_hits` context block. The memory-edge graph that used to sit here — `memory_edges` writes, the dream link pass, `GET /api/graph`, and the Apache AGE / Neo4j query projections — was retired on 2026-12-14 (Occam batch C); the `memory_edges` table stays in the schema, unwritten.
 - **tokio fully async**; rusqlite isolated via `on_blocking_pool`.
 - **pdf-extract pinned `=0.7.12`** (the docs channel's PDF text extraction): deliberate — under 0.x semver a minor bump is a breaking change, so the pin is not to be normalized back to `^0.7`.
 - **ring 0.17**: the AEAD primitive behind the model-access settings seal (§9.3) — the whole settings document is sealed with AES-256-GCM (12-byte random nonce) under a key HKDF-derived (SHA-256, domain-separated) from the `[security] secrets_key` master key; the JWT / token primitives elsewhere stay hand-written, no SDK.
@@ -410,7 +396,7 @@ The two human-facing surfaces are bilingual (Chinese/English); the Agent-facing 
 
 - Both defaults equal the previous posture, so the default paths are zero-drift (the Web UI was Chinese; CLI prose was mostly Chinese). `RUST_LOG` diagnostic logging stays English on both faces.
 - Everything on the wire is the lowercase string `zh` / `en`; inputs are normalized before matching (`ZH`, `zh-CN` → zh), and unknown values fall back silently to the face default — never an error. `Accept-Language` parsing honors q values (RFC 7231: bare entries weigh q=1.0, first entry wins ties). Pure-JS pages auto-detect from `navigator.language` (browser side) while the server-rendered entries read `Accept-Language` — same priority shape, different detection source.
-- Dictionary layout: Web UI **page content** lives in `static/js/i18n.js` — a hand-written JS dictionary (1022 keys per language, zero new JS dependencies) with `t()` and `{name}` interpolation; the **server-rendered pieces** (the shell `<title>` / `<html lang>` swap and the login form / error copy) live in `lingtai-server/locales/ui.yml` (32 keys); CLI output lives in `lingtai-cli/locales/cli.yml` (72 keys). Key-set guards lock zh/en parity on all three dictionaries.
+- Dictionary layout: Web UI **page content** lives in `static/js/i18n.js` — a hand-written JS dictionary (zero new JS dependencies) with `t()` and `{name}` interpolation; the **server-rendered pieces** (the shell `<title>` / `<html lang>` swap and the login form / error copy) live in `lingtai-server/locales/ui.yml`; CLI output lives in `lingtai-cli/locales/cli.yml`. Key-set guards on all three dictionaries lock zh/en parity and the key count.
 - **rust-i18n 4** carries the two Rust-side YAML dictionaries — `_version: 2` one-file bilingual form, compile-time embedded, miss → zh fallback → the key itself; interpolation is `%{name}` (the JS side's `{name}` coexists, each documented at its call site). The two consumers differ in shape, each matching its concurrency model: serve is per-request multilingual, so every lookup passes the locale explicitly (`t!(key, locale = …)` — no global `set_locale`, which concurrent requests would trample); the CLI is process-level single-language, so the entry point resolves once (`--lang` / `LT_LANG` / default) and calls `rust_i18n::set_locale` globally. The `Lang` enum and the negotiation primitives (normalization, Accept-Language q parsing) are single-sourced in `lingtai-types::i18n` — rust-i18n itself does no negotiating.
 
 ## 3. Data Model (What Is Stored)
@@ -429,10 +415,10 @@ Inventory first, DDL after. Vector storage and the PG full-text index are delibe
 | 4 | `events` | The append-only audit stream |
 | 5 | `scope_acl` | Explicit per-scope ACL rows (reader/writer/admin) |
 | 6 | `dream_state` | KV store for dream watermarks and dedup memos |
-| 7 | `gen_cache` | Server-side generated-artifact cache (currently L0 only) |
+| 7 | `gen_cache` | Server-side generated-artifact cache (legacy — no longer read or written since the L0 face was retired on 2026-12-16; the table is kept, not dropped) |
 | 8 | `users` | User accounts (super-admin flag, soft-disable) |
 | 9 | `user_tokens` | Multi-token credentials (hash-only, per-token label and optional TTL) |
-| 10 | `memory_edges` | memory↔memory undirected edges (the memory-graph substrate) |
+| 10 | `memory_edges` | memory↔memory undirected edges (legacy — no longer written since the memory-edge graph was retired on 2026-12-14; the table is kept, not dropped) |
 | 11 | `project_team` | project→team ownership mapping (promote L2's resolution source) |
 | 12 | `handoffs` | Cross-user handoff notes (the session-handoff channel's ledger) |
 | 13 | `entities` | Entity-graph nodes (normalized names) |
@@ -511,12 +497,14 @@ dream_state (                     -- v3: KV watermark/memo table (sqlite TEXT kv
   --   encoding-hash watermark (content-addressed dedup),
   --   enc:fail:<owner>:<rowid> per-row fail counter (capped at 3),
   --   pf:o:<owner> (incl. pf:o:team:<name>) profile watermark,
-  --   lk:o:<owner> link watermark, ent:o:<owner> entity watermark,
+  --   lk:o:<owner> link watermark (legacy — the link pass is retired),
+  --   ent:o:<owner> entity watermark,
   --   ea:<owner>:<hash16> same-judgment veto memo (content-addressed over the
   --   pending-names x canonical-set product - an unchanged set is not re-sent to
   --   the LLM), nm:/mj: merge memos (the mj:<early>:<late> value carries the
   --   generation count + member modified_at watermark), ug:<cluster hash> upgrade veto,
-  --   pv:/gv: promotion/generalization vetoes, feedback_cursor,
+  --   pv:/gv: promotion/generalization vetoes, feedback_cursor (a legacy
+  --   key — the retired feedback pass's cursor; no longer written),
   --   ingest:<agent>:<path> incremental-capture watermark (reused by ingest_sched),
   --   ingest:docs:<abs> docs-channel watermark,
   --   oauth:client:{id} OAuth dynamic-registration records,
@@ -524,10 +512,10 @@ dream_state (                     -- v3: KV watermark/memo table (sqlite TEXT kv
   --   webhook:att:/next:/dead: delivery retry / backoff / dead-letter state,
   --   settings:llm the Web-UI model-access overrides document (§9.3);
   --   the legacy encode_watermark is read-only migration residue.
-  -- (audit has no watermark - each round samples independently at random)
 );
-gen_cache (                       -- v7: server-side generated-artifact cache (currently L0 only)
-  cache_key TEXT PRIMARY KEY,     -- server-constant-derived (key shape in §9), no user input face
+gen_cache (                       -- v7: server-side generated-artifact cache (retired 2026-12-16
+                                  -- with the L0 face; table kept, nothing reads or writes it)
+  cache_key TEXT PRIMARY KEY,     -- server-constant-derived (the L0 key shape), no user input face
   payload TEXT NOT NULL,          -- redacted, line-clamped summary JSON
   fingerprint TEXT NOT NULL,      -- FNV-1a 64: hash of the selected N rows' (id,content) + N
   updated_at TEXT NOT NULL
@@ -559,7 +547,8 @@ user_tokens (                     -- v16: multiple coexisting tokens (one per ma
                                   --   filters null-or-future
   -- idx_user_tokens_username(username): the auth JOIN and per-user revocation
 );
-memory_edges (                    -- v11: memory↔memory undirected edges (canonical storage order)
+memory_edges (                    -- v11: memory↔memory undirected edges (canonical storage order;
+                                  --   no longer written since 2026-12-14 — kept, not dropped)
   src_id TEXT NOT NULL,           -- both endpoint ids sorted lexicographically before the
                                   --   write, the smaller becomes src (guards duplicate
                                   --   bidirectional edges)
@@ -659,9 +648,13 @@ conflicts (                       -- v22: the conflict adjudication queue
   id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('on_write_suspect','audit_unverifiable')),
-                                  -- three sources: the encode-embedded audit hook's new-entry
-                                  --   suspicion / the audit_pass's unverifiable fallback / the
-                                  --   feedback pass's quarantine (§8.2)
+                                  -- kinds: on_write_suspect = the encode-embedded cross-check
+                                  --   hook's new-entry suspicion (the only current producer);
+                                  --   audit_unverifiable = the audit pass's unverifiable
+                                  --   fallback until its retirement (2026-12-15; the retired
+                                  --   feedback pass's quarantine rows stay as stock) — no
+                                  --   producer for that kind any more, stock rows stay
+                                  --   readable (§8.2)
   left_id TEXT NOT NULL, right_id TEXT,  -- the suspect pair (on_write: left old, right new;
                                   --   unverifiable: left = memory id, right NULL)
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
@@ -719,9 +712,9 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 **Self-healing doctrine** — at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild (data is not recovered). The transaction shape is backend-dependent: on PG every multi-statement replay (a table together with its indexes) is one transaction; on SQLite only v11/v13/v14 are wrapped in an explicit BEGIN/COMMIT at the probe (v5/v10/v16 hold a transaction inside their step function, and the single-statement rebuilds need none):
 
 - v4/v5 vector tables (`memory_vectors` + HNSW on PG, `mem_vec` on SQLite): a probe-missing table is rebuilt **empty** — vectors are a rebuildable cache, `lingtai embed` refills them.
-- v6 scope_acl / v7 gen_cache / v12 project_team: a probe-missing table is rebuilt empty by one idempotent statement — ACL rows and project→team mappings are not recovered (re-grant / re-map); gen_cache recomputes on the next request.
+- v6 scope_acl / v12 project_team: a probe-missing table is rebuilt empty by one idempotent statement — ACL rows and project→team mappings are not recovered (re-grant / re-map). The v7 gen_cache self-heal block was removed with the L0 face (2026-12-16): the table is retired, nothing reads or writes it.
 - v8 users: only an **empty table** is rebuilt — account rows are not recovered; the super-admin recreates accounts via `POST /api/users` / UI `/app/users`.
-- v11 memory_edges (+ `idx_edges_dst`): table and index replay together; an emptied edge table is rebuilt by the link pass rescan.
+- v11 memory_edges (+ `idx_edges_dst`): table and index replay together; a **dropped** edge table is recreated empty — stock rows are not recovered, and nothing writes new ones (the link pass is retired).
 - v13 handoffs (+ its dual indexes): table and indexes replay together; handoff notes are not recovered — lost active notes void the release, and recipients request a new note.
 - v14 entities / entity_relations: existing entities and relations are not recovered — they re-accumulate only from newly extracted memories (the entity watermark is already past, the v18 alias case below).
 - v15 team_members/scope_meta: membership/tier rows are not recovered — re-grant / fall back to the default internal (a lost tier row falling back to internal is a drift toward openness, an acceptable self-heal semantic).
@@ -742,9 +735,9 @@ Version guards are two-directional: `user_version > SCHEMA_VERSION` (a newer lib
 
 ![Memory lifecycle and state machine](images/memory-lifecycle.svg)
 
-The machine in one sentence: new writes land **pending** and reach active only through human approval (the gated upsert-by-source branch aside — §5); dream outputs enter active directly; from active, the audit-unverifiable fallback and feedback quarantines push entries to **conflict** for human adjudication, merge/upgrade reconciliations archive the superseded original, and human archive is the terminal move — every transition leaves a version-chain snapshot, so any past state is rollback-reachable.
+The machine in one sentence: new writes land **pending** and reach active only through human approval (the gated upsert-by-source branch aside — §5); dream outputs enter active directly (a candidate that encode's write-time check holds pending aside); from active, the Rewrite soft-invalidation linkage pushes old-source entries to **conflict** for human adjudication (the on-write cross-check's new_suspect lands its row in **conflict** at write time), merge/upgrade reconciliations archive the superseded original, and human archive is the terminal move — every transition leaves a version-chain snapshot, so any past state is rollback-reachable.
 
-- **Effectiveness semantics for machine writes**: REST save / MCP `memory_add` land pending first (active only via human approval or the auto-review policy, §7.3); dream pipeline outputs are auto-approved straight to active; the upsert-by-source new-source branch remains the only other write surface landing active directly (panorama in §5, the require_approval gate in §5.2).
+- **Effectiveness semantics for machine writes**: REST save / MCP `memory_add` land pending first (active only via human approval or the auto-review policy, §7.3); dream pipeline outputs are auto-approved straight to active (the write-time check's pending holds aside — §7.4); the upsert-by-source new-source branch remains the only other write surface landing active directly (panorama in §5, the require_approval gate in §5.2).
 - Every edit (PATCH), status flip (status), and rollback (rollback) appends a memory_versions snapshot; actor records the identity (`human:<user>` for people, `dream` / `monitor` / `retention` / `webhook` / `ingest` / `capture` / `prospective` for the system writers, `anonymous` for a rejected credential). The snapshot is a 13-key JSON object (the 12 previous keys plus `occurred_at` — when the remembered event happened; pre-column snapshots carry 12 and read back with the `created_at` fallback).
 - **As-of reads**: the additive REST parameter `GET /api/memories/{id}?at=<RFC3339, timezone mandatory>` rebuilds **the row's form at time T** from the chain —
   - the first snapshot with `at > T` fetched directly (no replay; the snapshot-N "state before the N-th change" invariant survives rollback, so as-of crosses rollbacks correctly);
@@ -776,7 +769,7 @@ The `since`/`until` query parameters (memory list and search) normalize into a *
 | upsert-by-source (house mirror import) | update branch: absent = kept; create branch: absent = creation time |
 | dream encode | the session row's `at` |
 | dream upgrade | the earliest member of the cluster |
-| dream promote (copy / generalize), audit correction rows, `memory_edit` / `memory_deprecate` proposal rows | inherited from the source memory (they describe the same event) |
+| dream promote (copy / generalize), `memory_edit` / `memory_deprecate` proposal rows | inherited from the source memory (they describe the same event) |
 | dream profile | not set |
 | export / mirror import | frontmatter `occurred_at:` written only when the event time differs from `created_at` |
 
@@ -793,7 +786,7 @@ The `since`/`until` query parameters (memory list and search) normalize into a *
 
 ## 4. Identity and Access (How You Get In: the Gate)
 
-Access control has two halves: **who you are** (authentication — five progressive forms, §4.1–§4.5) and **what you can see** (the scope namespaces, the row-level filter predicate, and the ACL/tier management surface — §4.6–§4.8). Four login forms stack progressively; an OAuth authorization layer rides on top and issues a fifth credential channel. Each step up is opt-in — the previous world keeps its behavior byte-for-byte. The figure carries the gate chain from an incoming request through the credential channels down to the tool-layer clamp on `/mcp`:
+Access control has two halves: **who you are** (authentication — five progressive forms, §4.1–§4.5) and **what you can see** (the scope namespaces, the row-level filter predicate, and the ACL/tier management surface — §4.6–§4.8). Four login forms stack progressively; an OAuth authorization layer rides on top and issues a fifth credential channel. Each step up is opt-in — the previous world keeps its behavior byte-for-byte. The figure carries the gate chain from an incoming request through the credential channels down to the tool-layer authorization on `/mcp`:
 
 ![Identity and authentication gate chain](images/identity-gate.svg)
 
@@ -858,17 +851,17 @@ REST `POST /api/auth/login` / Web UI `/login` form / CLI `lingtai login` over RE
 - Disabling/deleting the last super-admin row is rejected by a single conditional statement (409; enable is the exception and is always allowed; PATCH demoting the last super-admin including oneself → 409, same single-statement lock).
 - Twelve `user.*` audit event kinds — created/token_reset/disabled/enabled/deleted/role_changed/token_revoked carry the target username (+ role_changed adds is_admin, token_revoked adds the row id); the login pair ldap_login/token_issued carries username + machine label (never a password), and token_issued additionally carries `expires_in_secs` (the clamped effective value) when a login TTL was requested (absent for permanent tokens). Three more kinds: `user.profile_updated` (the self-service `/api/me` PATCH and the super-admin face share the kind — the `actor` field distinguishes who acted; payload mirrors the request), `user.login_failed` (two payload shapes — the throttled invalid-token audit and one row per checked wrong-password login, posture above), and `user.purged` (the per-user erasure tombstone, §8.3).
 
-### 4.4 /mcp Direct Connection and Tool-Layer Identity Clamping
+### 4.4 /mcp Direct Connection and Tool-Layer Authorization
 
-The historical super-admin-only direct-connection gate is retired — tool-layer identity propagation (auth_mw injects MemIdentity, extracted to the tools through rmcp extensions) plus the **scope/owner/row-level three-level clamp** holds the line:
+The historical super-admin-only direct-connection gate is retired — tool-layer identity propagation (auth_mw injects MemIdentity, extracted to the tools through rmcp extensions) plus **role-based tool-layer authorization** (the REST face's `ScopeGuard`: ACL rows → team membership → personal ownership → tier) holds the line:
 
-- For a non-super-admin, scope is always `personal:<sub>` (an explicitly out-of-bounds scope → tool error invalid_params, the "identity clamp" message — never silently rewritten), session_capture owner is forced to the session sub, and the by-id direct-fetch tools sit behind a row-level gate sealing cross-library fetches.
-- A normal user's credentials (JWT/static token/cookie) connecting directly are **usable under clamping** — the old super-admin-bypass hole is closed at the tool layer; super-admin direct connection stays free; no-auth stays fully open (zero drift).
-- Normal-user Agents may still go through the local gateway (8421, REST identity holding that user's token — the full form for team/project shared-library reads/writes) or REST.
-- Identity-aware self-check gates: the configured-owner self-check behind `memory_edit`/`memory_deprecate`/`memory_feedback` judges a non-super-admin session by the session identity (proposals/feedback on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner.
-- Event actor linkage: proposal/feedback/ack/capture events from a non-super direct session carry the **bare session username** as actor (`operator.unwrap_or("agent")` — the REST face writes `human:<user>`); no-identity/gateway sessions keep the "agent" status quo.
+- For a non-super-admin, each tool is judged by the role its REST counterpart needs: a scope entry (the star-stripped base) and a by-id tool's target row, each against the tool's required role — a denial is a tool error `invalid_params` starting with `身份无权` and naming the missing role, never silently rewritten. Without a scope `memory_search` covers every row the session can see and `memory_add` lands in the caller's own `personal:<sub>` (per-tool roles in [docs/api.md](api.md) §3).
+- A normal user's credentials (JWT/static token/cookie) connecting directly are **usable, permissions = that account's roles** — team/project libraries are read and written by ACL rows, team membership, and the scope's tier exactly as on REST; super-admin direct connection stays free; no-auth stays fully open (zero drift).
+- Normal-user Agents may also go through the local gateway (8421, the per-machine stdio gateway — REST identity holding that user's token) or REST; the direct connection is no longer the personal-library-only form.
+- Identity-aware self-check gates: the configured-owner self-check behind `memory_edit`/`memory_deprecate`/`reminder_ack` judges a non-super-admin session by the session identity (proposals on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner. The configured owner (`DirectBackend.owner`) has exactly two read sites left: the identity self-check shared by `memory_edit` / `memory_deprecate` / `reminder_ack`, and the owner anchor `search_as` hands to the transcripts segment channel.
+- Event actor linkage: proposal/ack events from a non-super direct session carry the **bare session username** as actor (`operator.unwrap_or("agent")` — the REST face writes `human:<user>`); no-identity/gateway sessions keep the "agent" status quo.
 - Handoff tools (handoff_list / handoff_get / handoff_accept) sit on their own gate: visibility = sender / recipient / super-admin; handoff_accept is recipient-only (super-admin included); a non-super-admin's list narrows to the session identity; no identity = trust mode, where "me" is the constant DEFAULT_OWNER ("default" — the same value as the REST no-auth branch, independent of the configured owner) and listing behaves as super-admin.
-- Deferred: fine-grained team/project ACLs on the MCP face.
+- Landed 2026-12-15: the MCP face shares the REST authorization model for team/project libraries (ACL rows, team membership, tier), so the local gateway is no longer the only route to them (record in `docs/specs/2026-12-15-occam-g-mcp-team-access.md`).
 
 ### 4.5 The OAuth Authorization Layer
 
@@ -876,9 +869,9 @@ OAuth is **not a fifth login mode** — it is an authorization layer stacked on 
 
 - `[auth.oauth]` present enables the built-in lightweight AS — authorization code + **PKCE S256** (plain rejected) + public-client dynamic registration (persisted in dream_state kv under `oauth:client:{id}` — no new tables) + a consent page in the static workbench (`/app/oauth/consent`: a logged-in `GET /oauth/authorize` answers 303 with the query string carried over; the page reads its display info from the login-required `GET /api/oauth/consent`, which re-runs the validation chain, and posts allow/deny back as a form — the identity crate emits JSON and redirects only, no HTML) (the LDAP form mode is the browser flow's full support face — a bootstrap-token-only mode has no form; that OAuth browser-flow broken link is a known deferred boundary).
 - `POST /oauth/token` issues a **JWT HS256, 60min default** (`token_ttl_secs`; a value below 60 fails startup), its `super` claim following the authorizing identity's level; `Bearer <JWT>` is a **fifth credential channel** injecting AuthContext (is_super from the super claim, full REST ACL). Refresh tokens: the token endpoint's second grant branch (see [docs/deployment.md](deployment.md)). Refresh records are stored under the SHA-256 of the token — a database dump or backup holds no usable long-lived credential — and rotate **atomically**: taking the old record is one statement that returns and deletes it, so of concurrent requests presenting the same refresh token exactly one is granted new tokens and the rest get `invalid_grant`. Refresh is the layer's **revocation point**: it re-checks the granting account's current state first — a disabled or deleted account is refused with 400 `invalid_grant` and its refresh token burned (re-enabling does not revive it), and the rotated access token's `super` claim follows the account's **current** `is_admin` rather than the level at authorization time; the bootstrap super admin `default` (a config identity with no users row) refreshes as before. Known boundary: an access JWT already issued is self-contained and stays valid until its own expiry (at most `token_ttl_secs` — the JWT channel resolves from claims with no per-request lookup — `verify_jwt` checks only the signature, the `alg` whitelist (HS256) and `exp`; `iss` / `aud` are written but not checked), and `reset-token` rotates users-table tokens only, leaving OAuth refresh records untouched — disable the account to cut an OAuth client off.
-- Direct-connection semantics: a normal-user JWT connects directly usable under clamping (see §4.4), a super-admin JWT stays free (the "eliminating the long-term-token distribution face for MCP clients" benefit preserved).
+- Direct-connection semantics: a normal-user JWT connects directly with that account's roles (see §4.4), a super-admin JWT stays free (the "eliminating the long-term-token distribution face for MCP clients" benefit preserved).
 - Prerequisites: `[server] auth_token` present (auth off + the section present fails startup); the whole section absent = every OAuth face 404 / JWT channel inert (zero drift); `issuer` is derived from the Host header (a reverse proxy must pass Host through).
-- A credential-less /mcp 401 carries a `WWW-Authenticate` resource_metadata discovery anchor. Fine-grained scope clamping stays deferred.
+- A credential-less /mcp 401 carries a `WWW-Authenticate` resource_metadata discovery anchor. Tool-layer authorization follows the account's roles (§4.4).
 - Further boundaries: refresh rotation is a kv get → delete → issue sequence (not atomic); Client ID Metadata Documents (CIMD) is not implemented — dynamic registration stays, to be revisited only when a mainstream MCP client ships CIMD-only support.
 
 The wire flow in one sentence (carried by the gate-chain figure above): an unauthenticated `GET /mcp` answers 401 with the resource_metadata anchor → `/.well-known/oauth-protected-resource` points at this server's AS → `/.well-known/oauth-authorization-server` publishes the metadata → `POST /oauth/register` (first contact) persists a client_id → the browser `GET /oauth/authorize` round-trip (login + consent) returns a code → `POST /oauth/token` (code+verifier) issues the JWT → `GET /mcp` with `Bearer <JWT>` opens the MCP session.
@@ -959,7 +952,7 @@ The membership & tier management surface (all additive, all super-admin, the sam
 
 - **Permission gates**: three 403 faces — `"teams"` (the member face) / `"scope-meta"` (the tier face) / `"projects"` (the project-entity face), reusing the `management_denied` base, 403 bodies same-source (`{"error":"forbidden for scope <face> as admin"}`).
 - **UI**: the `/app/teams` page — team list + project list (with an *unassigned projects* entry), create / edit-info / delete for both entities, batch add (a searchable multi-select, deduplicated) and batch remove of members, inline role edits, tier setting, and the ceiling-409 detail display; the write paths are the REST `/api/teams*` / `/api/projects*` / `/api/scope-meta*` endpoints (same validation, no bypass face), with the 409 detail shown inline.
-- **Audit event family**: `team.member_added` / `team.member_removed` / `team.member_role_changed` / `scope_meta.visibility_changed` (minimal payloads: target team/user/visibility; failures warn only and never block the main operation); project_team writes emit their own `project.team.set` / `project.team.delete`; the entity face adds `team.created/updated/deleted` and `project.created/updated/deleted` (payload = display name, visibility, and for projects the owning team). The frozen `/api/stats` five keys are untouched (new kinds replay via events/events_tail only).
+- **Audit event family**: `team.member_added` / `team.member_removed` / `team.member_role_changed` / `scope_meta.visibility_changed` (minimal payloads: target team/user/visibility; failures warn only and never block the main operation); project_team writes emit their own `project.team.set` / `project.team.delete`; the entity face adds `team.created/updated/deleted` and `project.created/updated/deleted` (payload = display name, visibility, and for projects the owning team). The frozen `/api/stats` six keys are untouched (new kinds replay via events/events_tail only).
 
 **The ceiling's four collection points (GitLab-style monotonicity).**
 
@@ -978,7 +971,7 @@ Boundaries: an unmapped project sets tiers freely (no ceiling); `personal:*` is 
 
 ## 5. Write Paths and Effectiveness (How You Get In: the Road)
 
-Three entry paths govern how anything becomes effective, and the figure carries them: **human/agent faces land pending first** (REST save, MCP `memory_add` — they reach active only through human approval or the auto-review policy, §7.3); **the dream pipeline auto-approves straight to active** (§7.3); **agents editing existing memories go through the proposal gate** (§8.2 — the target row stays untouched until a human applies the proposal). The safety net underneath all three is the rollback-able version chain plus the replayable events audit.
+Three entry paths govern how anything becomes effective, and the figure carries them: **human/agent faces land pending first** (REST save, MCP `memory_add` — they reach active only through human approval or the auto-review policy, §7.3); **the dream pipeline auto-approves straight to active** (§7.3); **agents editing existing memories go through the proposal gate** (§8.2 — in a personal library under the auto-review policy the proposal is applied in the same call with actor `auto`; otherwise the target row stays untouched until a human applies the proposal). The safety net underneath all three is the rollback-able version chain plus the replayable events audit.
 
 ![Write paths and landing states](images/write-paths.svg)
 
@@ -988,17 +981,17 @@ Three entry paths govern how anything becomes effective, and the figure carries 
 |---|---|
 | REST `POST /api/memories` (save) | **Pending** first (the review contract; the auto-review policy below may then approve it); the stored confidence is **system-judged** (`[governance] judge_confidence`, default on — one LLM call per write; a client-supplied `confidence` is ignored); with `[governance] extract_on_add` on, a qualifying long body is first split into N atomic facts that land pending individually — the raw body row is not stored (the response's first row + additive `extracted_ids` represent the batch; failure/<2 facts falls back to the raw single entry) |
 | MCP `memory_add` (direct / gateway) | **Pending** first (the same extraction as the REST row above — one `DirectBackend::add` single point serves both faces); then the auto-review policy (§7.3) — an explicit `[governance] auto_approve_min_confidence`, or, **when the auth chain is not mounted and the key is unset**, a default-injected AutoReviewPolicy min=0.5: a non-procedural row whose system-judged confidence clears the bar auto-approves to active (a client-supplied `confidence` is ignored; with no judge model the confidence is the default 0.5; procedural is always exempt; a failed judge call stays pending) |
-| dream encode/upgrade/profile/audit output + promote L1 + L2 generalization under `generalize_require_approval = false` | **Directly active** (the auto-approval policy — the dream pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge; L2 generalization under the default `generalize_require_approval = true` lands **pending** for human review instead — §7.4) |
+| dream encode/upgrade/profile output + promote L1 + L2 generalization under `generalize_require_approval = false` | **Directly active** (the auto-approval policy — the dream pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge; L2 generalization under the default `generalize_require_approval = true` lands **pending** for human review instead — §7.4; encode's write-time check likewise holds a contradictory-without-correction candidate **pending**) |
 | dream entity pass | Produces **entities/entity_relations/entity_aliases three-table rows** (not memory writes; the disambiguation step additionally lands alias rows, source=`dream.entity`; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
-| The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review. **Source-asymmetry gate**: a dream-sourced new entry may not directly archive a human-curated old one (sources without dream pointers) — the supersede downgrades to new_suspect (human review); read failure of the old entry fails safe into review |
+| The cross_check hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review. **Source-asymmetry gate**: a dream-sourced new entry may not directly archive a human-curated old one (sources without dream pointers) — the supersede downgrades to new_suspect (human review); read failure of the old entry fails safe into review |
 | REST `POST /api/memories/upsert-by-source` **new-source branch** | **Lands active by default** (machine-source mtime arbitration for imports — the only user-facing write that reaches active with neither a human nor the auto-review policy); a new source matching a `require_approval` prefix lands pending (see below) |
 | The same endpoint's update branch / `PATCH` (edit existing) | Keeps the old state (edits are rollback-able via the version chain, no gate) |
-| MCP `memory_edit` / `memory_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
+| MCP `memory_edit` / `memory_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — in a personal library with the auto-review policy on, the proposal is applied in the same call through the facade's reviewed single point (an edit needs the judged confidence to reach the threshold, a deprecate has none; actor `auto`) and the target row is returned; every other proposal stays pending — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
 | `POST /{id}/status` / rollback | Human adjudication actions themselves |
 | UI forms | The memories page's create form lands **pending** through the REST save path above (no confidence input — system-judged); every other form edits / adjudicates / rolls back |
-| `POST /api/capture` / MCP `session_capture` | transcripts/events (not memory writes); both go through the Lingtai facade's `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
+| `POST /api/capture` | transcripts/events (not memory writes); goes through the Lingtai facade's `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; the callers are `lingtai session ingest`, the session-end hook drainer, and hand-built requests — the serve-side ingest scheduler enters the same facade method in-process; REST always 204) |
 
-**Standing semantic revisions**: (1) the **default retrieval visible set is active only** — pending exits the default recall of all four retrieval roads (tantivy / pg_search / PG KNN / MCP+REST passthrough); explicit `status=pending` queries remain for the review/CLI management faces; the due-fire gate already carried `status='active'` on both backends. (2) L2 generalization (`[dream] generalize_require_approval`, default true) lands **pending** for human review — the team-wide trust boundary gets a human gate (pending skips the on-write cross-check; `false` restores the confidence route). (3) Batch adjudication: `POST /api/memories/status-batch` (≤100 ids, per-item results). (4) promote judge/share same-view: full text to the judge, redacted full text lands (no truncation split). (5) link verdicts anchor by chunk-local `idx` echo — positional alignment retired.
+**Standing semantic revisions**: (1) the **default retrieval visible set is active only** — pending exits the default recall of all four retrieval roads (tantivy / pg_search / PG KNN / MCP+REST passthrough); explicit `status=pending` queries remain for the review/CLI management faces; the due-fire gate already carried `status='active'` on both backends. (2) L2 generalization (`[dream] generalize_require_approval`, default true) lands **pending** for human review — the team-wide trust boundary gets a human gate (pending skips the on-write cross-check; `false` restores the confidence route). (3) Batch adjudication: `POST /api/memories/status-batch` (≤100 ids, per-item results). (4) promote judge/share same-view: full text to the judge, redacted full text lands (no truncation split). (5) (historical — the link pass was retired on 2026-12-14) link verdicts anchor by chunk-local `idx` echo — positional alignment retired.
 
 ### 5.2 The require_approval Write Gate
 
@@ -1014,7 +1007,7 @@ require_approval = ["team:*"]   # scope prefix list; default empty = status-quo 
 
 ## 6. Retrieval (How It Is Read)
 
-Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 (the L0 rolling summary) and §6.5 (the generate artifacts) are the read faces Agent clients actually consume; §6.6 covers the transcript retrieval channel — the raw-session layer's own hybrid search, off by default.
+Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 records the retired L0 rolling-summary layer; §6.5 (the generate artifacts) is the read face Agent clients actually consume; §6.6 covers the transcript retrieval channel — the raw-session layer's own hybrid search, off by default.
 
 ![Hybrid retrieval pipeline](images/retrieval-pipeline.svg)
 
@@ -1072,7 +1065,7 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
   - Backfilled at the two facade choke points: the fusion road assembles from the by-id candidate metadata, zero extra queries; the pure-BM25 degraded road batch-fetches `memories_by_ids` ≤limit after truncation, failure warns and leaves empty — availability-side degradation.
   - The tantivy / pg_search engine roads construct it empty for the facade to fill (both tracks equivalent); the sync-contract face and dream's `bm25_search` keep sources permanently empty (no provenance consumer there).
   - REST/MCP consumer faces still return MemoryDto (which has carried `sources` all along) — this field closes the core-struct completeness gap so direct SearchHit consumers need no second `source_view`/per-id get (conclusion-level citation, the Honcho form).
-- **The edge layer today**: `memory_edges`, the dream link pass, `/api/graph`, and the AGE/Neo4j projections are unaffected shared infrastructure — retrieval carries no graph ranking road; storage and the explicit query surfaces were never touched.
+- **The edge layer today**: the memory-edge graph — `memory_edges` writes, the dream link pass, `GET /api/graph`, and the AGE/Neo4j projections — was retired on 2026-12-14 with no ranking road ever returning; retrieval carries no graph ranking road, and the `memory_edges` table stays, unwritten.
 
 ### 6.2 Parameters and Calibrated Defaults
 
@@ -1091,7 +1084,6 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
 | `hybrid_recall` | `30` | the two roads' recall slots |
 | `query_rewrite` | `false` | LLM query-rewrite switch |
 | `query_rewrite_roads` | `"bm25"` | roads the rewrite feeds (bm25 / both) |
-| `exposure_log` | `true` | user-facing retrieval (REST `/api/search` / MCP `memory_search`) logs one `memory.exposed` event per query, ranks attached (the exposure denominator — debias / FSRS fuel); `false` = no-op (the ops escape hatch against events growth) |
 | `confidence_hint` | `true` | low-confidence meta-signal switch — a thin result (fewer than 3 hits) attaches the additive `retrieval` key (§6.1); `false` = always absent |
 | `rerank_score_min` | `0.0` | rerank score gate behind the hint's `rerank_score` reason (rerank ran and the top score is below it → reason attached); `0.0` = gate off — tei/cohere score domains differ, calibrate per deployment |
 | `backfill_secs` | `300` | embed backfill scheduler interval (§2.1 L1 — converges rows missing vectors; no-op without an embedder); 0 = off; clamped ≥60 |
@@ -1116,36 +1108,26 @@ Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark 
 - MCP `memory_search` takes the same `since` / `until` (additive since M99, same semantics as REST; an illegal value answers the `invalid_params` tool error).
 - The LLM rewrite's `TIME:` line resolves against the **server's local-time now** — there is no user-timezone concept; on MCP the rewritten window applies silently (no `rewritten_query` / `rewritten_time` pass-through, §6.1).
 
-### 6.4 The L0 Session Summary Layer
+### 6.4 The L0 Session Summary Layer (retired)
 
-The **rolling summary of recent sessions** that has not been reviewed — the bottommost context layer of generate output (clearly distinguished from the review layer):
-
-- `GET /api/l0` (an authenticated global gate, reader+; `[gen] l0=false` → 404): returns `{summary, sessions, generated_at, cached}`.
-- Input: **owner-based scoping** — the window filters by the requester's identity (owner = the token's username; no-auth mode is always `"default"`; unrelated to the `[dream] default_user` config — L0 is a ledger view, not a memory-store view), taking the requester's own most recent `l0_sessions=8` sessions — deduped by (owner, machine, session_id), at descending; other people's rows neither enter the window nor occupy slots; zero own rows returns the empty-summary shape.
-- Pipeline: input redact → a Chinese system prompt (constant) → the LLM ≤ `l0_lines=15` lines → the output redacted again + the line count clamped. Budgets: the input is truncated at 24,000 chars (character boundary) before the call; the output budget is `max_tokens = lines × 128` clamped to [1024, 4096] (15 lines → 1920).
-- Cache (the gen_cache table): fingerprint = the FNV-1a hash of the selected N rows' (id,content) + N (re-capturing the same session changes the fingerprint and triggers a recompute; at does not participate — immune to clock perturbation); on a hit it replays directly without touching the LLM.
-- On LLM failure the endpoint **reports 503 honestly** (three paths: chat unconfigured / upstream error / empty output); the generate side drops the segment and does not block.
-- cache_key is server-side constant-derived (`l0:o=<owner>:s=8:l=15`); query-parameter injection is fully ignored; POST is 405.
+The L0 rolling-summary layer — `session_summary.rs`, the `GET /api/l0` route, the `[gen] l0*` config keys, and the gen_cache read/write — was retired on 2026-12-16 (Occam batch H): it was generate's internal acceleration segment with no independent consumer (the front end never called it). The `gen_cache` table stays in the schema, unwritten. Record in `docs/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`.
 
 ### 6.5 Generated Artifacts (`lingtai generate`)
 
-CLI generate pulls and generates over REST — one sedimentation, multi-client distribution: agents-md for generic Agent clients, claude-md for Claude Code's natively-loaded project instructions, cursor-rules for Cursor, skill-md for Claude Code and the agentskills.io-compatible ecosystem, finetune-data for embedding-model training. Output defaults: agents-md `./AGENTS.md`; claude-md `./CLAUDE.md`; cursor-rules `./.cursor/rules/`; skill-md `./.claude/skills`; finetune-data `./finetune-data.jsonl`.
+CLI generate pulls and generates over REST — one sedimentation, multi-client distribution: agents-md for generic Agent clients, claude-md for Claude Code's natively-loaded project instructions. Output defaults: agents-md `./AGENTS.md`; claude-md `./CLAUDE.md`.
 
-- **agents-md**: meta info + a `## Recent Session Summary (L0 · unreviewed)` section (when L0 is available) + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections**:
+- **agents-md**: meta info + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections**:
   - `--project <slug>` pulls `scope=project:<slug>` semantic/procedural and appends a project-shared section (defaulting to the basename of $PWD; the session ledger's `project` column takes the basename of the session's first message `cwd` — the same value when the session starts in the project root);
   - **a `## Active handoff notes addressed to me` section**: pulls `GET /api/handoffs?direction=in&status=pending,accepted` (the inbox) and filters by the **injection routing keys** — a note is injected only when `to_machine` is NULL or == `--machine` and `to_agent` is NULL or == `--agent` (NULL = unrestricted; `--machine`/`--agent` default to None = unrestricted routing, **no implicit hostname probing** — hostname drift would break routing reproducibility);
   - each note lists the from-workstation annotation / the note's id / its status (pending or accepted) / a four-field note summary / the docs roster / the count of drill-down-able sessions.
-- **claude-md** (back-injection): byte-identical rendering to agents-md (same sections, same best-effort L0/project/handoff pulls — locked by a byte-equality test on the section content), but the file-level write is **marker-section merge** semantics:
+- **claude-md** (back-injection): byte-identical rendering to agents-md (same sections, same best-effort project/handoff pulls — locked by a byte-equality test on the section content), but the file-level write is **marker-section merge** semantics:
   - generate converges exactly one `<!-- lingtai:memories -->…<!-- /lingtai:memories -->` section and never touches anything outside it — CLAUDE.md's ecological slot is a human-and-agent co-written file, so user-authored content is preserved verbatim;
   - the same convergence algorithm as install's memory-spec section in `~/.claude/CLAUDE.md`, deliberately different marker names so install and generate never strip each other's section;
   - agents-md keeps whole-file overwrite (its slot is a pure generated artifact, the round-trip design).
-- **cursor-rules**: one `.cursor/rules/` file per active memory (no L0/project-share/handoff sections; those requests are not even sent).
-- **skill-md**: each active **procedural** memory becomes one skill directory `<out>/lingtai-<id>/SKILL.md` (semantic does not enter the skill surface — it is "what", not "how"); frontmatter carries exactly the agentskills.io open standard's two required keys `name` (`lingtai-<id>`) / `description` (headline capped at 300 chars, YAML-quote-escaped against injection).
-  - Governance fully reuses the memory flows: active-only (approval = the existing pending→active gate), content revision = the proposal flow, versioning = memory_versions.
-  - Clean-then-build — stale `lingtai-` prefixed directories are recycled before writing, so the tree is always a snapshot of the current active set (rerun generate to re-sync; snapshot, not a subscription); known boundaries and Claude Code wiring forms in [docs/api.md](api.md) §5 and [docs/integrations.md](integrations.md) §3.
-- **finetune-data** (the embedding-selection data pipeline): `lingtai generate --target finetune-data` exports a FlagEmbedding-format training JSONL from active memories (LLM-generated queries via `LINGTAI_FINETUNE_CHAT_TOML` — defaults `--per-memory 2` queries per memory — + retrieval-mined hard negatives, default `--negatives 7`); the training itself is external — recipe in [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md).
+- **skill-md**: retired on 2026-12-14 (Occam batch D) — the file channel's content fully overlapped the procedure sections above; procedural memories reach agents through the session-start hook's skill catalog + `memory_get` (§6.7). Record in `docs/specs/2026-12-14-occam-d-skill-channels.md`.
+- **cursor-rules / finetune-data**: retired on 2026-12-16 (Occam batch H) — cursor-rules' output duplicated the user's hand-written `.cursor/rules/` tree, and finetune-data was a data-engineering export, not a memory face (the recipe was removed with it; the reverse read side of `.cursor/rules/*.mdc` lives on in `memory import`). Record in `docs/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`.
 - **Zero-drift hard assertions**: with no active notes, the agents-md output is byte-for-byte unchanged; with generate parameters defaulted, the existing behavior is byte-for-byte unchanged (frozen compatibility threshold).
-- Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live; gen_cache is L0-only.
+- Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live.
 
 ### 6.6 The transcript retrieval channel
 
@@ -1159,47 +1141,45 @@ The raw-session layer as a **first-class retrieval citizen** (Zep episode / Lett
 - Write face: `POST /api/transcripts` (api.md §1.4) is the additive REST write entry (eval pipeline and bootstrap forms); owner is identity-resolved, never client-declared.
 - **Purged segments never surface as hits**: when a segment row is tombstoned (retention cleanup, the docs orphan cleanup) it leaves the index in the same step — vector row and index document together (facade `deindex_transcript` / `tombstone_transcript_sessions`). The read side has its own guard for leftovers (a failed deindex, or vector rows left before the fix): `transcript_knn` filters `purged_at IS NULL` on both backends, and the channel drops rows that come back purged instead of emitting an empty-snippet hit. Leftover vector rows are harmless but not reclaimed (no self-heal).
 
-### 6.7 The MCP skills supply face
+### 6.7 Skill distribution to Agents (hook catalog + `memory_get`; the optional MCP skills supply face)
 
-The procedural-memory skill distribution gains a third consumption channel: **DB supply over the MCP Skills extension (SEP-2640)** — every active procedural memory is projected live as an MCP skill served through `skills/list` / `skills/get` / `resources/list` / `resources/read`, no landing directory involved (method semantics in [docs/api.md](api.md) §3.1; gate key `[mcp] skills_supply`, default true). The channels of one `render_skill_md` single source: generate `skill-md` output (files) / the `skill_read` tool / **the MCP skills supply face** — byte-identical across the three (the hooks' `lingtai skills` injection rides the same renderer too). Supply semantics: identity clamping via the `supply_scope` single point (`skill_list` semantics), caps at the newest 100 skills and skips SKILL.md over 100KB — both fixed constants, api.md §3.1.
+Procedural memories reach Agents over two channels. The default one is **the session-start hook's skill catalog plus `memory_get`**: `lingtai skills` renders the active procedural memories live from the DB as a catalog — one `<id>：<description>` line per memory, the row head being the bare memory id `memory_get` takes — the Claude Code session-start hook injects it capped at 30 lines, and the Agent reads a chosen skill's full text with `memory_get` (finding more with `memory_search` and `type=procedural`); clients without the hook reach procedural memories through the procedure sections of the generate rule files (§6.5) and retrieval. The second is **DB supply over the MCP Skills extension (`io.modelcontextprotocol/skills`, SEP-2640)** — an optional, explicitly enabled channel: every active procedural memory is projected live as an MCP skill served through `skills/list` / `skills/get` / `resources/list` / `resources/read`, no landing directory involved (method semantics in [docs/api.md](api.md) §3.1; gate key `[mcp] skills_supply`, off by default — its client coverage is Claude Code's public beta and OpenCode's experimental toggle, which is why it is not the default). Its supply semantics: visibility follows the caller's row-level visible set — the same role model as REST (api.md §3.1); it caps at the newest 100 skills and skips SKILL.md over 100KB — both fixed constants, api.md §3.1. `skill_render.rs` is the single rendering point for both — the supply face's SKILL.md (`render_skill_md`) and the hook's skill and due catalogs. The file form `generate --target skill-md` and the two tools `skill_list` / `skill_read` were retired on 2026-12-14; the record is in `docs/specs/2026-12-14-occam-d-skill-channels.md`.
 
-- **Why DB supply, not rmcp's SkillCatalog** (spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3.1, three reasons): the directory-tree form cannot do per-owner filtering (MemIdentity — every client would share one global snapshot); a landing tree is a **second fact source** (violates the serve-is-the-sole-write-point doctrine); a directory snapshot + explicit reload carries a staleness window — DB supply is always live (an edit reaches the next list with no reload step).
-- **The event subscription channel** (built on the `subscriptions/listen` base): the listen loop (`subscription.rs`) cursor-polls `list_events_since` (1s tick — the same primitive the webhook delivery face and `GET /api/events` consume; a failed read, cursor or supply face, backs the tick off 1→2→4…→60 s and the next successful read returns it to 1 s) and maps the four supply-relevant event kinds — `memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied` (dream pipelines, rewrite linkage, and the proposal flow applies) — to notifications: `notifications/resources/list_changed` for list-shape changes (batch-deduped, edge-triggered) and per-URI `notifications/resources/updated` for clients who subscribed to a skill URI (`resourceSubscriptions` opt-in; the event payload's memory ids — `memory_id` ∪ `target_id` ∪ `memory_ids[]` — map back to `skill://lingtai-<id>/SKILL.md`). Notifications gate on the subscriber's own supply face (the listen loop opens with the supply-scope identity chain, extraction is limited to the four kinds, and an event's extracted ids must intersect the subscriber's `supply_skills` face before any frame is sent; an accepted filter with neither promise nor per-URI subscriptions short-circuits to cancel-wait). Advisory semantics — no delivery guarantee; a missed push recovers by re-listing or re-subscribing (deliberately a different path from the webhook face's retry machinery). The cursor-polling implementation is the recorded O-4 ruling.
+- **Why DB supply, not rmcp's SkillCatalog** (spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3.1, three reasons): the directory-tree form cannot do per-caller visibility filtering (MemIdentity — every client would share one global snapshot); a landing tree is a **second fact source** (violates the serve-is-the-sole-write-point doctrine); a directory snapshot + explicit reload carries a staleness window — DB supply is always live (an edit reaches the next list with no reload step).
+- **The event subscription channel** (built on the `subscriptions/listen` base): the listen loop (`subscription.rs`) cursor-polls `list_events_since` (1s tick — the same primitive the webhook delivery face and `GET /api/events` consume; a failed read, cursor or supply face, backs the tick off 1→2→4…→60 s and the next successful read returns it to 1 s) and maps the four supply-relevant event kinds — `memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied` (dream pipelines, rewrite linkage, and the proposal flow applies) — to notifications: `notifications/resources/list_changed` for list-shape changes (batch-deduped, edge-triggered) and per-URI `notifications/resources/updated` for clients who subscribed to a skill URI (`resourceSubscriptions` opt-in; the event payload's memory ids — `memory_id` ∪ `target_id` ∪ `memory_ids[]` — map back to `skill://lingtai-<id>/SKILL.md`). Notifications gate on the subscriber's own supply face (the listen loop takes the authorization guard per batch by the subscriber's identity, extraction is limited to the four kinds, and an event's extracted ids must intersect the subscriber's `supply_skills` face before any frame is sent; an accepted filter with neither promise nor per-URI subscriptions short-circuits to cancel-wait). Advisory semantics — no delivery guarantee; a missed push recovers by re-listing or re-subscribing (deliberately a different path from the webhook face's retry machinery). The cursor-polling implementation is the recorded O-4 ruling.
 
 ## 7. Dream Distillation and Evolution (How It Grows)
 
-dream (`lingtai-dream`) turns raw sessions into layered memory offline: nine passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, untrusted isolation, and prospective triggers.
+dream (`lingtai-dream`) turns raw sessions into layered memory offline: six passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, untrusted isolation, and prospective triggers.
 
-![Dream nine-pass flow](images/dream-passes.svg)
+![Dream six-pass flow](images/dream-passes.svg)
 
 ### 7.1 Scheduling and Round Identity
 
-- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → feedback → link → entity → promote (9 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven — the order has exactly one consumption point).
-- Without `[llm.chat]`, LLM-level stages auto-skip every tick (one startup warn, not a flood) while the scheduler loop keeps running: the rule-only feedback pass runs as usual, and link without chat degrades to rule edges when an embedder is present (it skips without one). The loop staying alive is what lets models configured later from the settings page take effect without a restart.
-- **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — link always redacts LLM input regardless of this switch (conservative bias); promote's judgment input goes through this switch (redacted, **not truncated** — the judge sees the redacted full text; the 120/480 truncation applies only to the link / entity inputs). Replaced markers are **self-explaining** (`[REDACTED:<class>（此处原为敏感信息，已由系统脱敏移除）]`, single `redacted_marker` template) and encode pairs them with a redact addendum on the system face plus a conditional user-message note — the three-piece set that stops the encode model from abandoning redacted segments wholesale (experiment matrix and readings in testing.md §1.6).
+- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → upgrade → merge → profile → entity → promote (6 pass functions; encode carries the write-time check and the cross_check hook; promote is gated off by default since 2026-12-16 — the loop itself keeps running). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven — the order has exactly one consumption point).
+- Without `[llm.chat]`, LLM-level stages auto-skip every tick (one startup warn, not a flood) while the scheduler loop keeps running. The loop staying alive is what lets models configured later from the settings page take effect without a restart.
+- **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — promote's judgment input goes through this switch (redacted, **not truncated** — the judge sees the redacted full text; the 120/480 truncation applies only to the entity inputs). Replaced markers are **self-explaining** (`[REDACTED:<class>（此处原为敏感信息，已由系统脱敏移除）]`, single `redacted_marker` template) and encode pairs them with a redact addendum on the system face plus a conditional user-message note — the three-piece set that stops the encode model from abandoning redacted segments wholesale (experiment matrix and readings in testing.md §1.6).
 - **Run identity (`run_id`)**: the scheduler mints a lowercase ULID at each round's head and sets it as the facade's run context —
-  - every event the round's passes write through `Lingtai::append_event` (dream.* reports plus in-pass conflicts.opened / memories.approved) carries the same additive `run_id` payload key — one round = one run, rounds naturally isolated;
+  - every event the round's passes write through `Lingtai::append_event` (dream.* reports plus in-pass conflicts.opened / memories.approved / memories.added) carries the same additive `run_id` payload key — one round = one run, rounds naturally isolated;
   - the context clears at the round's tail: events outside a scheduler round (REST/MCP user faces, login/ingest/retention/webhook schedulers, manual adjudication) and the CLI direct-run path carry no run key, byte-identical with history;
   - the read face is `GET /api/dream/runs` (+ `/{id}` detail) — events grouped by run_id into run rows (no synthetic runs for pre-run_id history).
 
 ### 7.2 LLM Routing — Small vs Main (`[llm.chat_small]`)
 
-`dream_sched` builds a two-client `DreamChats` (discriminative/extraction vs generative tiering, the Graphiti convention — discriminative passes are short-verdict calls that a cheap model serves; the passes that author memory bodies keep the main model's quality).
+`dream_sched` builds a two-client `DreamChats` (discriminative/extraction vs generative tiering, the Graphiti convention — discriminative calls are short-verdict calls that a cheap model serves; the passes that author memory bodies keep the main model's quality). Not every discriminative call is indifferent to the model behind it: on a weak judge the write-time check fails more of its calls and the encode round runs slower (a thinking model as the judge spends most of its output budget on reasoning) — readings in the batch-F behavior gates (2026-12-15), testing.md §2; the cross_check hook shares the slot and the mechanism but was not measured on its own (inference).
 
-- Invariant: **small is Some iff main is Some** — unconfigured, or configured but invalid (single warn), small falls back to the main client's same Arc instance (zero drift: not configuring it is byte-identical); both None without `[llm.chat]` — the LLM-level dream stages stay off while the rule-only stages keep running.
+- Invariant: **small is Some iff main is Some** — unconfigured, or configured but invalid (single warn), small falls back to the main client's same Arc instance (zero drift: not configuring it is byte-identical); both None without `[llm.chat]` — the LLM-level dream stages stay off.
 
 | pass | client |
 |---|---|
 | encode — summarization body | main `[llm.chat]` |
-| encode → **cross_check** hook (on-write contradiction adjudication) | small `[llm.chat_small]` |
-| audit (sampling cross-check) | small |
+| encode → **write-time check** (each candidate memory vs its source transcript) | small `[llm.chat_small]` |
+| encode → **cross_check** hook (on-write contradiction adjudication) | small |
 | upgrade (semantic distillation) | main |
 | merge (equivalence adjudication) | small |
 | profile (user/portrait summarization) | main |
-| link — LLM confirm stage (no chat → rule edges) | small |
 | entity (triple extraction + disambiguation) | small |
 | promote (L1/L2 eligibility judgment) | small |
-| feedback | no LLM (pure rules) |
 
 The scheduler-started info log carries the additive `chat_small` field (whether explicitly configured); retrieval-side consumers of `[llm.chat]` (query rewrite, L0) are untouched by this split.
 
@@ -1207,11 +1187,11 @@ The scheduler-started info log carries the additive `chat_small` field (whether 
 
 The four pipelines' outputs take effect **with zero human touch**:
 
-- encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/app/review` page's "Auto-approved (dream)" section replays the latest 20);
-- merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches;
-- human quality control narrows to the unverifiable fallback and feedback-quarantined rows (the feedback pass's trigger=feedback conflicts); the `/app/review` queue = unverifiable + feedback quarantines + legacy unadjudicated rows. **The full-auto opt-in**: `[governance] auto_invalidate = true` routes the feedback-quarantine flag straight to Archived (endorsement prefixes unchanged — see §7.4). The veto loop: restoring such a row to active is a human veto (the review page signs it `veto:review`); suppression is keyed on the **endorsement prefix** — a version chain already carrying a `feedback quarantine: ` entry means "proposed once", and the pass skips the row entirely (the feedback pass's own `already_proposed` semantics), so the veto sticks even though the restored row re-enters the active scan pool with its rejection signals intact; the veto counter and per-source split stay observable in stats `invalidation`;
+- encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/app/review` page's "Auto-approved (dream)" section replays the latest 20). One exception inside encode: the write-time check holds a contradictory-without-correction candidate **pending** instead — it lands `memories.added`, not `memories.approved` (§7.4); a candidate whose body the check corrected lands active, and its `memories.approved` payload carries the verdict and the replaced draft (§7.4);
+- merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced);
+- the review queue's current source is the on-write cross-check's `on_write_suspect`; the `audit_unverifiable` class has no producer any more (its stock — landed by the audit pass until its 2026-12-15 retirement, earlier by the retired feedback pass's quarantine — stays in the queue and follows the current adjudication flow). The veto signature still applies to that stock: restoring such a row to active is a human veto (the review page signs it `veto:review`); the veto counter and per-source split stay observable in stats `invalidation`;
 - confidence becomes a telemetry field **populated by the write-face judge** (`[governance] judge_confidence`, default on — one LLM call scores each user write; without a judge the default 0.5 applies, and a failed call withholds auto-approval for that row); REST save / MCP memory_add land **pending first** — they reach active only through (a) human approval, (b) the auto-review policy: an explicit `[governance] auto_approve_min_confidence`, or — when the auth chain is not mounted (an unauthenticated deployment) and the key is unset — a default-injected min=0.5 (without a judge model the confidence is the default 0.5, so non-procedural writes auto-approve with reason `auto:confidence>=0.5`; procedural is exempt; a failed judge call stays pending), or (c) the dream pipelines' auto-approval.
-- Auto-review details: the policy runs after the row has landed pending (`add_reviewed`); an optional `[governance] auto_approve_conflict_floor` holds the row for review when a same-scope Active BM25 top-5 hit (self excluded) scores ≥ floor — the pre-check fails open on a retrieval failure; a row left pending lands `memories.added`, an auto-approved one `memories.approved` (actor `auto`, reason `auto:confidence>=<min>`); the `extract_on_add` split entries each walk the same pending/auto-approve gate.
+- Auto-review details: the policy runs after the row has landed pending (`add_reviewed`); an optional `[governance] auto_approve_conflict_floor` holds the row for review when a same-scope Active BM25 top-5 hit (self excluded) scores ≥ floor — the pre-check fails open on a retrieval failure; a row left pending lands `memories.added`, an auto-approved one `memories.approved` (actor `auto`, reason `auto:confidence>=<min>`); the `extract_on_add` split entries each walk the same pending/auto-approve gate. The same policy also reviews edit / deprecate proposals on personal libraries: an applied proposal lands `memory.edit_applied` / `memory.deprecate_applied` with actor `auto` (never `memories.approved`).
 
 ### 7.4 The Pass Catalog
 
@@ -1219,35 +1199,27 @@ Summary first; per-pass detail after. All watermarks/memos live in the dream_sta
 
 | pass | one-line role | idempotency instrument |
 |---|---|---|
-| encode (+ cross_check hook) | transcripts → active memories, per owner (episodic by default; user / feedback only when the model's self-reported type passes the whitelist) | `enc:o:` cursors + content-addressed hashes |
-| audit | random-sample cross-check against the ledger | none (independent sampling) |
+| encode (+ write-time check + cross_check hook) | transcripts → active memories, per owner (episodic by default; user / feedback only when the model's self-reported type passes the whitelist) | `enc:o:` cursors + content-addressed hashes |
 | upgrade | episodic → semantic distillation | `lt:e:` pointers + `ug:` memo |
 | merge | equivalent-pair merge | `nm:`/`mj:` memos (the `mj:` value carries the generation + watermark) |
 | profile | per-owner (∪ team) portrait summarization | `pf:o:` watermark |
-| feedback | retrieval-rejection quarantine: distinct-actor rejected signals within the window reach the floor → set conflict (auto_invalidate → Archived, no conflicts row), land in the human adjudication queue (retrieval-hidden; resolve dismiss restores; a chain-signed veto sticks) | `feedback_cursor` + status filter (conflict rows leave the Active set) + already-proposed chain scan |
-| link | memory↔memory edge production | `lk:o:` watermark + no-vector barrier |
 | entity | triple extraction + three-level same-judgment | `ent:o:` watermark + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memos + triple dedup |
 
-Tunable parameters and defaults of the nine passes (kill switches in §7.7):
+Tunable parameters and defaults of the six passes (kill switches in §7.7):
 
 | Parameter | Default | Role |
 |---|---|---|
 | `[dream] schedule_secs` | `3600` | scheduling period (seconds; 0 = the dream scheduler off) |
 | `[dream] redact` | `true` | double redaction of LLM input and output |
-| `[dream] audit_on_write` | `true` | the encode-embedded audit hook switch |
-| `[dream] audit_sample` | `20` | audit's per-round sample size |
+| `[dream] audit_on_write` | `true` | the switch for both write-time checks inside encode (the write-time check + the cross_check hook) |
 | `[dream] upgrade_scan` | `2000` | upgrade's per-round window of the latest active episodic entries (0 = the upgrade stage off) |
 | `[dream] merge_scan` | `1000` | merge's per-round window of the latest active memories (0 = the merge stage off) |
 | `[dream] default_user` | `"default"` | the owner the ownerless world is named after (owner `default` maps to `personal:<default_user>`) |
 | `[dream] encode_prompt` | unset | operator override of the encode system prompt (unset = the built-in production constant, byte-identical) |
-| `[dream] profile` / `[dream] promote` | `true` | stage switches (`false` skips the stage) |
+| `[dream] profile` | `true` | stage switch (`false` skips the stage) |
+| `[dream] promote` | `false` | stage switch — **off by default since 2026-12-16** (Occam batch H): the pass's payoff assumes project/team mapping + ACL + a chat model in place, which default deployments lack; teams that want it set `true` explicitly (the loop keeps running with the stage short-circuited) |
 | `[dream] invalidate_on_rewrite` | `true` | on a transcript Rewrite, soft-invalidate the old-source memories to conflict (§5.1) |
-| `[dream.feedback] rejected_floor` | `0` (off) | feedback-quarantine master switch: distinct-actor rejected count floor within the window |
-| `[dream.feedback] actors_floor` | `2` | anti-brigading distinct-actor floor |
-| `[dream.feedback] window_days` | `7` | signal freshness window |
-| `[dream.link] top_n` | `8` | knn rule-candidate neighbor count |
-| `[dream.link] sim_floor` | `0.35` | rule-edge cosine floor |
 | `[dream] promote_scan` | `500` | promotion scan window |
 | `[dream] promote_confidence_floor` | `0.7` | L1 promotion confidence floor |
 | `[dream] generalize_confidence_floor` | `0.8` | L2 generalization confidence floor (stricter than L1) |
@@ -1268,24 +1240,28 @@ Tunable parameters and defaults of the nine passes (kill switches in §7.7):
   - a same-hash hit skips + the `memories_by_source` double check;
   - the hash watermark advances only when encoding succeeds (including empty output).
 - **Lossy-row cap**: a transcript row whose round is lossy (whole-output parse failure / partially bad items / partial add failures) counts up under `enc:fail:<owner>:<rowid>`; a parse failure is retried **once** inside the round (counted `parse_retried`), and at `ENCODE_FAIL_CAP = 3` consecutive lossy rounds the watermark is advanced past the row (`fail_capped`, error log) — a bad row cannot block the queue forever; a fully successful round resets the count.
-- **Prospective addendum**: the system prompt always appends the prospective addendum (`ENCODE_PROSPECTIVE_ADDENDUM`, an independent constant — the base prompt stays byte-identical) plus a dynamic today-anchor line `今天是 YYYY-MM-DD（周X）。` at the **final position** (the anchor is the prompt's last line, adjacent to the user turn; a stable prefix + a daily-varying last line is cache-friendly) — future commitments/plans/appointments voiced in the session surface as memory rows carrying `trigger_at` (RFC3339, normalized; the products land direct-active and enter the scan surface). **fail-open**: a relative time that cannot be reliably converted drops the field but keeps the row, counting `trigger_dropped` (report/event/log, never silent — better a missed reminder than a wrong date). Known boundary (UTC discipline): the anchor is stamped in **UTC** (the system-wide time rule — `trigger_at` stores UTC Z, no per-user timezone exists); for UTC+8 users, encode rounds in the local 00:00–08:00 window anchor to the previous calendar day, so a "tomorrow"-type commitment can land a day off — the product is a legal-but-shifted RFC3339 that fail-open (which only catches unparseable shapes) cannot intercept.
+- **Prospective addendum**: the system prompt always appends the prospective addendum (`ENCODE_PROSPECTIVE_ADDENDUM`, an independent constant — the base prompt stays byte-identical) plus a dynamic today-anchor line `今天是 YYYY-MM-DD（周X）。` at the **final position** (the anchor is the prompt's last line, adjacent to the user turn; a stable prefix + a daily-varying last line is cache-friendly) — future commitments/plans/appointments voiced in the session surface as memory rows carrying `trigger_at` (RFC3339, normalized; the products land direct-active and enter the scan surface). **fail-open**: a relative time that cannot be reliably converted drops the field but keeps the row, counting `trigger_dropped` (report/event/log, never silent — better a missed reminder than a wrong date). A write-time check's correction drops the draft `trigger_at` the same way (the corrected statement is not necessarily the commitment the reminder was set for). Known boundary (UTC discipline): the anchor is stamped in **UTC** (the system-wide time rule — `trigger_at` stores UTC Z, no per-user timezone exists); for UTC+8 users, encode rounds in the local 00:00–08:00 window anchor to the previous calendar day, so a "tomorrow"-type commitment can land a day off — the product is a legal-but-shifted RFC3339 that fail-open (which only catches unparseable shapes) cannot intercept.
 
-**cross_check (on-write audit hook, inside encode).**
+**cross_check (the on-write cross-check hook, inside encode).**
 
-- After each new memory from encode lands: same-scope near neighbors (**N=5, pure vector knn** — same scope, Active status, the new entry itself removed) clear a similarity gate (top-1 cosine ≥ 0.35, otherwise zero LLM calls) and go to LLM contradiction adjudication — supersede → the new replaces the old (new entry active + old entry archived) / new_suspect → conflict into /review; failures skip without blocking the encode main road; without an embedder the hook is **gated** (no query-vector source — the link pass's whole-pass-skip semantic), not degraded to BM25.
+- After each new memory from encode lands: same-scope near neighbors (**N=5, pure vector knn** — same scope, Active status, the new entry itself removed) clear a similarity gate (top-1 cosine ≥ 0.35, otherwise zero LLM calls) and go to LLM contradiction adjudication — supersede → the new replaces the old (new entry active + old entry archived) / new_suspect → conflict into /review; failures skip without blocking the encode main road; without an embedder the hook is **gated** (no query-vector source — a whole-pass skip), not degraded to BM25.
 - **Same-slot supersession doctrine**: the supersede verdict carries two hard constraints — the prompt's same-slot doctrine (supersession only when the same subject's **same attribute slot** gets its old value replaced; same subject across different slots → coexist) plus a code-level **temporal inversion guard** (both `event_date`s present and the old later than the new → downgrade to new_suspect for human review; single-direction block — missing/ordered dates pass; the productionized equivalent of StaleBench's earlier-year filter). A **source-asymmetry gate** rides the same downgrade: a dream-sourced new entry may not directly archive a human-curated old one (old sources without dream pointers) — supersede downgrades to new_suspect for human review, and a failed read of the old entry fails safe the same way. `event_date` = the date face of the transcript row resolved from the first `lt:t:` pointer in sources (missing pointer / unresolvable owner / Missing / read failure → null, never falling back to row time); it rides the existing payload (`new_memory.event_date` + `neighbors[].event_date`) at zero extra LLM cost.
 - No watermark; `[dream] audit_on_write` defaults on.
 
-**audit** — the sampling cross-check.
+**Write-time check (inside encode).**
 
-- Each round randomly samples `audit_sample=20` active episodic entries and cross-checks them against the ledger for correction (the hallucination defense line — the only proactive quality-control surface since auto-approval).
-- Two pointer generations take separate paths: the old format looks rows up by row id; the new format goes through **hash gating** —
-  - the owner is reverse-derived from the memory's scope, the latest row of that owner's session is taken, and the cross-check happens only when the row content hash == the pointer's hash16 (the original text present byte-for-byte);
-  - on mismatch or a missing row it skips gracefully and counts `skipped_no_transcript` (guarding against fabricated contradictions); new-format pointers on non-personal scopes count `skipped_non_personal`.
-- **Three-branch arbitration**: contradictory+correction → the new replaces the old; contradictory without correction → void the old entry (no new entry produced); coexist → both stay active untouched; unverifiable → conflict fallback into /review. The `conflicts` counter splits into the three keys `superseded`/`coexist`/`unverifiable`.
-- **Veto suppression**: a row whose version chain already carries an `audit: unverifiable` endorsement (it entered review and a human restored it) is not re-queued — counted `unverifiable`, skipped (audit has no watermark and resamples independently every round, so without the prefix scan a restored row would keep re-entering the queue). A tombstoned transcript is never used as the cross-check source — it degrades to the no-transcript path like the hash gate (feeding blanked content to the LLM would fabricate contradictions).
-- **Contradictory confidence floor**: with `[governance] audit_auto_confidence = θ` set, an LLM verdict of contradictory whose `confidence` is missing or `< θ` degrades to the unverifiable path (human review) instead of auto-applying — the safety valve fires before auto-archival (missing-field tolerance = degrade to review, the conservative direction); unset = verdicts taken at face value, byte-for-byte zero drift. The verdict parse carries the additive `confidence` key.
-- No watermark: each round `random_active_episodic` (`ORDER BY RANDOM()`) samples independently (entries whose state changed naturally exit the sampling pool).
+- What it is: before each candidate memory is stored (after the item-level dedup gate), encode judges it once against the same source segment the encoder just read — already redacted and truncated to 24k chars, the exact input the summarizer saw. Each candidate is checked exactly once; there is no after-the-fact sampling. The judgment input (memory × source text) is content-hash addressed and immutable from the moment of writing, so one write-time verdict is final.
+- The judge: the retired audit pass's prompt verbatim (`CHECK_SYSTEM_PROMPT`); output cap 4096; metric `lingtai_dream_llm_tokens_total{pass="check"}`; routed to the small client (`chat_small`).
+- Four dispositions:
+  - **consistent / coexist / unverifiable** → written active as drafted (unverifiable does not block — it misfired too often in measurement to serve as a blocking basis);
+  - **contradictory with a correction** → the body is replaced by the correction (redacted, surrounding whitespace trimmed), the title is dropped (the original title may be wrong the same way; the correction is self-contained), the draft's reminder time (`trigger_at`) is dropped with it (the correction is a different statement — the draft's time may not hold for it), the corrected row passes the item-level dedup gate once more, and the row lands active — its `memories.approved` payload carries additive `check: "corrected"`, `check_reason` (the verdict's reason) and `draft_body` (the replaced draft), both redacted;
+  - **contradictory without a correction** → held **pending**: it lands `memories.added` (actor `dream`, payload `{memory_id, scope, check, check_reason}` — the verdict's reason rides along), no `memories.approved`, no background embed, no cross-check; a held prospective row keeps its `trigger_at` and fires only after approval (the due scan reads active rows only);
+  - **failed call or unparseable output** → written active, counted `check_errors`.
+- Fail-open and the breaker: the check is a gain, not a correctness precondition — a failed or unparseable call always admits the row; after 5 consecutive failures the rest of the round skips checking (each such item still counted `check_errors`), so an unreachable endpoint costs at most a few timeouts per round. The breaker bounds failed calls only, not slow-but-healthy ones: a judge endpoint that answers late stretches a round by up to `candidates × 60 s` (no dedicated timeout or per-round budget yet — §10). A judge endpoint that stays broken trips the monitor's `encode_check_error_ewma` rule (§9.4).
+- Switch: `[dream] audit_on_write` (default `true`) governs both write-time checks — this one and the cross_check hook; `false` short-circuits both.
+- Report: the `dream.encode` payload carries four additive keys — `check_checked` (verdicts obtained), `check_corrected` (bodies replaced by corrections), `check_pending` (contradictory-without-correction holds), `check_errors` (no verdict obtained) — all four count landed rows only (a corrected candidate that the follow-up duplicate check skips is counted nowhere).
+- Recall is limited: of five memories the calibration judged unsupported or contradictory, the judge's first pass caught one — the misses are mostly "partially contradictory" (the core fact holds, one element is reversed); raising recall takes a judge-prompt change or repeated samples.
+- Provenance: since 2026-12-15 this replaces the audit pass's per-round random sampling (measurements in [docs/specs/2026-12-15-occam-f-measurement.md](specs/2026-12-15-occam-f-measurement.md)); the encode stage's token volume is roughly 2.2–3.4× what it was.
 
 **upgrade** — episodic → semantic distillation.
 
@@ -1305,32 +1281,19 @@ Tunable parameters and defaults of the nine passes (kill switches in §7.7):
 - Output: LLM summarization in Chinese → an **active user-type profile** upserted under the single key `lt:profile:<that ledger's user segment>` (auto-approved; no-op when content is unchanged; the same id's version chain is rollback-able — the update branch emits no approved event; one `dream.profile` event per owner).
 - Idempotency: `pf:o:<owner>` input watermark (max modified_at — status flips advance the watermark too); team owners go straight into the `pf:o:team:<name>` namespace; the memo is written only after the summarization settles (failed rounds retry).
 
-**feedback** — retrieval-rejection quarantine.
-
-- Input: the `memory.feedback` events (signal `rejected`) consumed incrementally behind the `feedback_cursor` dream_state key (value = the last consumed event id; ≤1000 events per round); only signals inside `window_days=7` count, aggregated per memory as a set of distinct actors.
-- Quarantine rule: `rejected_floor > 0` is the master switch (default `0` = the whole stage off, zero cost), and the distinct-actor count must reach **both** `rejected_floor` and `actors_floor=2`; only Active rows are quarantined (conflict rows have already left the Active set).
-- Action: the row flips to conflict with the endorsement prefix `feedback quarantine: ` (with `[governance] auto_invalidate` it goes straight to Archived and no conflicts row is written); otherwise a `conflicts` row is appended (kind `audit_unverifiable`, left = the memory id) plus `conflicts.opened` carrying the additive `trigger: "feedback"` — the third conflicts source in §8.2. A version chain already carrying the prefix is skipped whole, so a human veto sticks (§7.3's veto loop).
-- Report: `dream.feedback {scanned, quarantined}`, landed only when something was quarantined; a ledger read/write failure leaves the cursor untouched and the same batch is rescanned next tick.
-
-**link** — memory-edge production.
-
-- memory↔memory undirected edge production (the edge source for the memory-graph surface — consumed by `/api/graph` and the graph-engine projections): two stages — knn rule candidates (top_n=8, cosine ≥ sim_floor=0.35; seeds are the owner's own new memories in the two-segment base scope — any status — and candidates are knn'd in that same scope with status Active or Pending) → with `[llm.chat]` present an LLM judges related/weight/reason; when absent, on blocked failures, or on illegal entries it degrades to rule edges (weight fixed at 0.5, reason `rule:knn`); no embedder → the whole pass skips.
-- Canonical order + `replace_edges` full-swap per touched endpoint for idempotency; cross-scope refused; one `dream.link` event per owner.
-- Idempotency: `lk:o:<owner>` per-owner watermark (the first scan is a full sweep); **no-vector barrier** — the watermark only advances up to the first vectorless new memory (guarding against encode's same-tick embedding race causing permanent skips); rows above the barrier are rescanned every round (ops: run the embed backfill first — the link pass needs vectors).
-
-**entity** (eighth position, same round after link).
+**entity** (fifth position, same round after profile).
 
 - For each new active memory in an owner's two-segment `personal:<owner>` base scope — **the only scan set**: team / project scopes always hold an empty graph and three-segment project sub-scopes stay outside it (the coverage boundary in §7.5/§10) — the LLM extracts "entity-predicate-entity" triples → entity names normalized (case folding) + **three-level same-judgment**:
   - (1) exact hit on the scope's canonical names reuses the id → (2) exact hit on an alias (entity_aliases) resolves to its canonical id → (3) the unresolved remainder goes through **one batched conservative LLM disambiguation** ("same" only when clearly the same real-world object);
   - a `same` verdict lands the new name as an alias row (source=`dream.entity`; **the canonical name is never rewritten**, preserving the UNIQUE(scope,name) merge invariant and id stability);
   - `distinct` / a failed or unparseable disambiguation call falls back to creating a new entity (counted and skipped, the watermark not rolled back; an unreachable chat aborts the whole round instead).
-- **Input is always redacted and truncated**: title / body go through redact regardless of the `[dream] redact` switch, then truncate at 120 / 480 chars (the link pass's member-field budgets) — the same 120/480 limits appear only on these two passes' LLM inputs.
+- **Input is always redacted and truncated**: title / body go through redact regardless of the `[dream] redact` switch, then truncate at 120 / 480 chars (the entity pass's own budgets — these 120/480 limits appear on no other pass's LLM input).
 - Relations merge into entities/entity_relations (**every relation carries source_memory_id provenance** — Mem0 lacks this, a LingTai differentiator; directed triples do not fold direction; scope discipline as everywhere else — invisible across scopes).
-- Asynchronous graph production does not block the add main road (Mem0 extracts synchronously at add time — the dream async form shares the encode/link philosophy). Without chat the whole pass skips — there is no rule-degradation channel (a single warn).
+- Asynchronous graph production does not block the add main road (Mem0 extracts synchronously at add time — the dream async form shares the encode philosophy). Without chat the whole pass skips — there is no rule-degradation channel (a single warn).
 - `[dream.entity_graph] enabled` defaults **false** (a cost gate — one LLM call per memory; the default is revisited once readings land); self-skips inside the pass without chat; event `dream.entity` (payload carries the additive `aliases_linked`/`disambiguated` counters; the mis-merge observability boundary is recorded in §10).
 - Idempotency: `ent:o:<owner>` watermark (the first sweep backfills the stock at full — the watermark starts from zero); re-extracting the same memory does not duplicate entities (UNIQUE(scope,name) idempotent merge); the disambiguation veto memo `ea:<owner>:<hash16>` (an unchanged (pending-names × canonical-set) content hash is not resubmitted to the LLM; cost converges: disambiguation runs only on exact-miss names, so a rich alias library reaches a steady state of zero judgment LLM calls).
 
-**promote** (ninth position, same-round finale after entity).
+**promote** (sixth position, same-round finale after entity) — **off by default since 2026-12-16** (Occam batch H): `[dream] promote = false` short-circuits the stage (the round still runs; `promote = true` re-enables it explicitly).
 
 - **L1 personal→project promotion + L2 project→team generalization (immediately following in the same round)**: a near window (`promote_scan=500`, no watermark) of active three-segment personal semantic/procedural entries.
 - Each through "eligibility gate → triple dedup defense → LLM judgment":
@@ -1351,30 +1314,31 @@ Vector retrieval answers "what is similar to X" — but the relational questions
 
 The dream entity pass fills that gap: it extracts "entity-predicate-entity" triples from memories (every relation carrying its `source_memory_id` provenance), and retrieval hits attach `graph_hits` as an independent context block — the linearized text of the matched entities' 1-2 hop relation subgraph — so an Agent can bring the whole relation network into the prompt without multi-round retrieval.
 
-- Division of labor with the memory-edge graph (the `memory_edges` table + graph-engine adapter): memory edges answer "which memories are similar"; the entity graph answers "what relation network surrounds the entities".
+- No division of labor with a memory-edge graph: `memory_edges` (memory↔memory similarity edges) was retired on 2026-12-14 — the entity graph alone answers "what relation network surrounds the entities".
 - The dream side runs **three-level same-judgment** (alias/disambiguation — see the entity pass above) and the query side (`search_graph_hits`) matches tokens against the candidate name set = **canonical names ∪ aliases** (an alias hit resolves to its canonical id into the seed — the `graph_hits` wire is unchanged, aliases are consumed inside the matching process; the alias pull is fail-open).
 - The entity graph also has a **direct REST read face**: `GET /api/graph/entities?seed=<name>&hops=1|2&scope=` returns the seeded neighborhood with in-subgraph undirected `degree` per node and directed triples with provenance (REST-only, MCP wire untouched; a ledger-fact gauge — no status filtering, unlike graph_hits which annotates `src_status` for the retrieval block).
-- **Coverage boundary**: the dream pass scans only two-segment `personal:<owner>` base scopes, so team / project ledgers hold an empty graph and three-segment project sub-scopes are not extracted (§10). On the query side `graph_hits` needs two more conditions: the request's scope must be an **exact** `personal:` scope — a scope-less search or a trailing-star prefix search anchors on nothing and returns an empty block — and `[dream.entity_graph] enabled` must be on (default off).
+- **Coverage boundary**: the dream pass scans only two-segment `personal:<owner>` base scopes, so team / project ledgers hold an empty graph and three-segment project sub-scopes are not extracted (§10) — and since transcripts-distilled memories land in exactly those sub-scopes, the production distillation main path is structurally invisible to the graph (the batch I finding, §7.6). On the query side `graph_hits` needs two more conditions: the request's scope must be an **exact** `personal:` scope — a scope-less search or a trailing-star prefix search anchors on nothing and returns an empty block — and `[dream.entity_graph] enabled` must be on (default off).
 
 ### 7.6 Empirical Contrast (QA-judge)
 
 On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations), the two-arm QA-judge reading turns the story into data — the control arm (retrieval top-5 body text as context) scored 0.5275, the graph arm (the same hits plus the `graph_hits` triple text in context) 0.5596 — **+3.2pp (relative +6.1%)**, with `graph_hits` covering 211/218 queries (96.3%).
 
 - Read against retrieval's lack of a graph road (§6.1): stuffing the graph **into** ranking (a third RRF road) measured **-19.4% MRR**, a negative gain; placing the graph **outside** ranking (an independent context block) measures +3.2pp on QA — the graph's value is consumed outside ranking.
-- Honesty notes: n=218, a positive point estimate is not strong significance (+7 questions ≈ 0.94σ); generation and judging share one model (self-eval bias — the known QA-judge limitation, see [docs/testing.md](testing.md)); strengthening paths (multi-seed runs / a different-model judge / per-subset attribution) remain open.
+- Honesty notes: n=218, a positive point estimate is not strong significance (+7 questions ≈ 0.9σ); generation and judging share one model (self-eval bias — the known QA-judge limitation, see [docs/testing.md](testing.md)); strengthening paths (multi-seed runs / a different-model judge / per-subset attribution) remain open.
+
+**The strengthening path was run (Occam batch I, 2026-12-16)** — all three open items above: 3 reruns, a split judge endpoint, per-subset attribution. On LoCoMo (domain-adapted mother, 1347 memories / 1173 entities, pure BM25, 600 questions) the arm deltas came in **+15.70 / -1.11 / +18.31pp (mean +10.96pp)**, with the pre-registered B-class recovery line passing outright: **6 multi-hop questions scored 0 across all three control reruns and 1 across all three graph reruns**. Per-subset: multi-hop +24.6~+31.8pp and cat3 +19.2~+23.1pp (all positive across reruns — aggregation queries are where the triple block pays), cat2 (temporal) ~0 (the block carries no date face). Extraction quality audited at 95.0% (entities) / 95.6% (relations). Full instrument, mechanism profile, and the sign-flip rerun caveat: [docs/testing.md](testing.md) §2.11. One boundary these readings sharpened: they were taken **after an instrument-side scope surgery** that made distilled memories visible to the entity scan — in production the transcripts main path lands in `personal:<owner>:<project>` sub-scopes which the exact base-scope scan never picks up (the R-I-9 coverage hole; §10), so the readings stand as the upper bound of what the graph delivers once that hole is closed.
 
 ### 7.7 Stats and Kill Switches
 
-- The dream segment of `/api/stats` always carries exactly six keys (encode/audit/upgrade/merge/decay/quality — frozen; `decay` and `quality` are retired and stay `null`, no longer replayed from events), the four live ones each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution; the full set is replayable via events_tail/the events table).
-- `dream.profile`, `dream.link`, `dream.entity`, `dream.promote` are visible via events_tail (outside the frozen stats six keys).
-- The additive top-level `prospective` segment `{pending, fired_24h}` (semantics in §7.8) sits outside the frozen dream segment — the auto_review/feedback additive-segment precedent.
-- Two more additive segments: top-level `invalidation` — the dream auto-invalidation quality loop: the most recent 2000 scan events with `actor=="dream"` split by endorsement prefix (`by_decay` (historical only — the pass is retired) / `by_feedback` / `by_audit`, `auto_invalidated` = the sum) + `vetoed` (human vetoes, scanned off the `veto:`-prefixed restore reasons) + `conflict_open` (reused from `memories_by_status`); top-level `auth` — `{invalid_token_5m, anon_throttled}`, in-memory process-lifetime counters read off the auth-fail throttle and the anonymous rate limiter (§4.1/§8.1).
-- Write-surface observation, two more additive top-level segments: `auto_review` — `{auto_approved, conflict_opened_after, feedback_rejected}`, each over the latest 2000 events per kind (auto-approvals = the distinct ids of `memories.approved` rows whose reason carries the `auto:confidence` prefix; then how many of those were later cited by a `conflicts.opened` or by a `memory.feedback` rejected signal — the precision feedback for threshold/floor calibration, read as "already contradicted by evidence", not "certainly right"); `feedback` — `{quarantined, resolved_confirm, resolved_dismiss, rejected_queries}`, the quarantine → adjudication outcome loop of the feedback pass.
+- The dream segment of `/api/stats` always carries exactly six keys (encode/audit/upgrade/merge/decay/quality — frozen; `audit`, `decay` and `quality` are retired and stay `null`, no longer replayed from events), the three live ones each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution; the full set is replayable via events_tail/the events table).
+- `dream.profile`, `dream.entity`, `dream.promote` are visible via events_tail (outside the frozen stats six keys).
+- The additive top-level `prospective` segment `{pending, fired_24h}` (semantics in §7.8) sits outside the frozen dream segment — the auto_review additive-segment precedent.
+- Two more additive segments: top-level `invalidation` — the dream auto-invalidation quality loop: the most recent 2000 scan events with `actor=="dream"` split by endorsement prefix (`by_decay` / `by_feedback` / `by_audit` — all three historical only, their passes retired, so the numbers reflect stock events; `auto_invalidated` = the sum) + `vetoed` (human vetoes, scanned off the `veto:`-prefixed restore reasons) + `conflict_open` (reused from `memories_by_status`); top-level `auth` — `{invalid_token_5m, anon_throttled}`, in-memory process-lifetime counters read off the auth-fail throttle and the anonymous rate limiter (§4.1/§8.1).
+- Write-surface observation, one more additive top-level segment: `auto_review` — `{auto_approved, conflict_opened_after}`, each over the latest 2000 events of its kind (auto-approvals = the distinct ids of `memories.approved` rows whose reason carries the `auto:confidence` prefix; then how many of those were later cited by a `conflicts.opened` — the precision signal for threshold calibration, read as "already contradicted by evidence", not "certainly right").
 - Kill switches:
-  - `[dream] profile = false` skips the profile stage; `audit_sample`/`upgrade_scan`/`merge_scan` at 0 disables the corresponding stage; `[dream.feedback] rejected_floor = 0` (the default) keeps the feedback stage off;
-  - `[dream.link] top_n = 0` disables the link stage; `promote = false` or `promote_scan = 0` disables the promote stage;
+  - `[dream] profile = false` skips the profile stage; `upgrade_scan`/`merge_scan` at 0 disables the corresponding stage;
+  - `promote = false` or `promote_scan = 0` disables the promote stage;
   - `[dream.entity_graph] enabled = false` (the default) short-circuits the whole stage — re-enabling resumes from the last watermark without losing stock;
-  - governance knobs: `[governance] auto_invalidate` (default false) and `audit_auto_confidence` (default unset) keep every pass in its human-review posture — off = zero drift;
   - the three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.
 
 ### 7.8 Retention, TTL, Untrusted Isolation, and Prospective Triggers
@@ -1392,7 +1356,7 @@ The lifecycle boundaries of what enters and leaves the ledger (the column-level 
 **Events tiered retention (the v26 `idx_events_kind_at` index; PG v27).**
 
 - The events table is append-only with exactly two controlled mutations (§3.1 / §8.1): the purge anonymization UPDATE and this whitelist DELETE. `[events_retention]` is **whitelist-based**: only the kinds listed in `retire_days` (kind → days; a value of 0 = this kind is not pruned) are ever deleted — kinds absent from the map, including future event constants, are kept forever.
-- Default: `enabled = true`, `interval_secs = 86400` (clamped ≥600), `retire_days = {"memory.exposed": 30}` — the zero-config single-machine SQLite file's unbounded growth is the default pain point, and exposure detail loses its value once aggregated into denominators. Per kind, rows with `at` older than the window are deleted (`WHERE kind = ? AND at < ?`, the composite index's predicate); an `events.pruned` event (`{kind, deleted, before, retire_days}`, actor `retention`) lands **only for a kind that actually deleted something** — steady state is silent. `enabled = false` = the loop is not spawned; the first tick is immediate, so stock already past the window is cleared on startup.
+- Default: `enabled = true`, `interval_secs = 86400` (clamped ≥600), `retire_days = {"memory.exposed": 30}` — the default whitelist holds only this one item: the exposure event is retired and no longer written, so the default entry exists to drain the stock (an upgraded library empties out within about 30 days; a deployment that overrides `retire_days` replaces the whole map and its stock is not auto-drained — the status quo). Per kind, rows with `at` older than the window are deleted (`WHERE kind = ? AND at < ?`, the composite index's predicate); an `events.pruned` event (`{kind, deleted, before, retire_days}`, actor `retention`) lands **only for a kind that actually deleted something** — steady state is silent. `enabled = false` = the loop is not spawned; the first tick is immediate, so stock already past the window is cleared on startup.
 
 **Memory TTL (v21).**
 
@@ -1412,33 +1376,27 @@ The lifecycle boundaries of what enters and leaves the ledger (the column-level 
 
 - **Write faces** (all normalized to UTC at the same single point as `expires_at`; invalid → 400/`invalid_params`; a past time is legal = fires on the next scan — a feature, not an error): the REST save body key, the MCP `memory_add` additive key, the PATCH edit face (passing a value re-arms — `fired_at` resets to null, a new trigger cycle), the upsert update branch (three-state: passed → set, absent → keep, empty string → treated as absent). Rows still land **pending** — pending rows do not fire; approval enters the scan surface. Export/import carries both fields (the TTL gauge).
 - **The scheduler** (`due_sched.rs`, scheduler-holding roles; `[prospective] scan_secs` default 60 (clamped ≥30), 0 = off — the section absent means the default takes effect, the dream-scheduler default-on precedent) scans `trigger_at <= now AND fired_at IS NULL AND status='active'` (the partial index) in ≤200-row batches oldest-first. **fire = one transaction** (`fired_at = now` + the `memory.due` event, actor = the constant `"prospective"`, payload `{memory_id, body, trigger_at, scope}` — the full payload rides the webhook/listen consumption faces); one-shot by the `fired_at` dedup key (repeat scans never refire); the first tick is immediate (backfill: rows that came due during downtime fire on startup). **The row itself is untouched** — never deleted, never demoted, retrieval-unaffected.
-- **Consumption**: three faces share the event/listing stream — webhooks (pull-cursor delivery, full payload), `GET /api/events` (kind-whitelisted, id-key projection), and the hooks session-start due injection (`lingtai due` over `GET /api/due`, 24h window — fired-not-yet-acked rows, oldest first). The encode NL extraction (§7.4's addendum) is the fourth, supply-side face: future commitments voiced in sessions grow `trigger_at` organically.
+- **Consumption**: three faces share the event/listing stream — webhooks (pull-cursor delivery, full payload), `GET /api/events` (kind-whitelisted, id-key projection), and the hooks session-start due injection (`lingtai due` over `GET /api/due`, no time-window limit — fired rows stay listed until acked, oldest first; the hook injects at most 30 of them (a closing line reports how many are cut off), and a webhook recipe can wake a headless agent — docs/recipes/due-reminder-webhook.md). The encode NL extraction (§7.4's addendum) is the fourth, supply-side face: future commitments voiced in sessions grow `trigger_at` organically.
 - **ack** (the consumption confirmation): `POST /api/memories/{id}/ack` / MCP `reminder_ack` null both fields in one transaction — "this is handled": the row stays an ordinary searchable memory, naturally leaving every due listing (the predicate requires the fields present), and a `memory.ack` event lands (payload `{memory_id}`, actor = the acking identity — the due→ack pair is queryable as an observation loop). **Idempotent**: an ack on a trigger-less row is a no-op `200 {acked: 0}`. No third column — ack = both fields null is the whole state.
 - **stats**: the additive top-level `prospective` segment `{pending, fired_24h}` (§7.7; the dream six keys untouched) — the "configured but nothing happens" triage.
 - **Deferred**: cron recurrence (one-shot first; periodic items are the calendar's domain) and due-row retrieval weighting/top-pinning (the ranking-face "add signal" family carries a six-straight-negative record — retrieval stays untouched).
 
 ## 8. Governance (How It Is Governed)
 
-Governance stacks on the write paths: the append-only events audit with its feedback signals (§8.1), the two human adjudication flows — conflict resolution and the agent proposal gate (§8.2, carried by the figure) — and the per-user export/erasure lifecycle (§8.3) — with §8.4 collecting the same stack into a memory-poisoning defense matrix.
+Governance stacks on the write paths: the append-only events audit (§8.1), the two adjudication flows — conflict resolution and the agent proposal gate (by a human, or by the personal-library auto-review — §8.2, carried by the figure) — and the per-user export/erasure lifecycle (§8.3) — with §8.4 collecting the same stack into a memory-poisoning defense matrix.
 
 ![Governance flows: conflict adjudication and the proposal gate](images/governance-flows.svg)
 
-### 8.1 Audit and Feedback Signals
+### 8.1 Events Audit
 
 The events table is append-only — with exactly two controlled mutations, the purge anonymization UPDATE (§8.3) and the tiered-retention whitelist DELETE (§7.8): dream passes, review actions, ACL changes, gate interceptions, user lifecycle and login events — all fully recorded (kind/actor/payload/at); consumed by `/api/stats` and the UI `/app/stats`, `/app/review`.
 
 - The user face carries the twelve `user.*` kinds (enumerated with their payload keys in §4.3; tokens themselves never appear in any payload). **The failed-login audit posture**: a 401 answer to a request that *did* carry a token lands a `user.login_failed` audit event — throttled to at most one per token fingerprint per 5-min window (`payload {reason:"invalid_token", count, token_fingerprint}`; the fingerprint is sha256-prefix, never the token; repeats ride the `count` field, the live window total reads out in stats `auth.invalid_token_5m`) — brute-force *visibility* without brute-force event flood. Since the failed-login throttle landed, the same kind also carries one row per **checked wrong-password login** (`reason:"invalid_credentials"`, payload `{username, ip, face, blocked_by}` — §4.2), so no login face's wrong-credential answer is event-less any more; attempts refused by the throttle (429) leave no row. Deep inspection still belongs to the LDAP server (§4.2).
-- **The status events**: `memories.approved` / `memories.invalidated` are emitted by `Lingtai::set_status` — whatever the caller (REST status face, the UI buttons, dream's conflict/arbitration flips), the audit row lands at that choke point with `{memory_id, reason, confidence}` — but not there alone: the dream passes append `memories.approved` directly when their products land active (encode / upgrade / profile / promote L1 and L2 / audit / cross_check), and the capture Rewrite linkage in `ledger.rs` appends its own `memories.invalidated` row (`{machine, session, memory_ids, overflow}`, §5.1). The stats invalidation breakdown keys off the `actor` ("dream" vs human) and the reason's endorsement prefixes rather than separate event kinds.
+- **The status events**: `memories.approved` / `memories.invalidated` are emitted by `Lingtai::set_status` — whatever the caller (REST status face, the UI buttons, dream's conflict/arbitration flips), the audit row lands at that choke point with `{memory_id, reason, confidence}` — but not there alone: the dream passes append `memories.approved` directly when their products land active (encode / upgrade / profile / promote L1 and L2 / cross_check; a candidate that encode's write-time check holds pending lands `memories.added` instead — §7.4 — and a candidate whose body its write-time check corrected carries the verdict and the replaced draft on the `memories.approved` row — §7.4), and the capture Rewrite linkage in `ledger.rs` appends its own `memories.invalidated` row (`{machine, session, memory_ids, overflow}`, §5.1). The stats invalidation breakdown keys off the `actor` ("dream" vs human) and the reason's endorsement prefixes rather than separate event kinds.
 - The two recorded exceptions: the purge path's anonymization rewrite (§8.3 — an UPDATE; idempotent, other kinds' payloads untouched) and the tiered-retention whitelist DELETE (§7.8 — only kinds listed in `[events_retention] retire_days`, with an `events.pruned` self-audit per productive kind); every other kind and every other path holds the append-only contract untouched.
 - The tenth kind `user.purged` is the purge tombstone (§8.3); the eleventh/twelfth are `user.profile_updated` / `user.login_failed` (§4.3).
 
-**The feedback signal flow.**
-
-- Retrieval quality closes its loop on the events stream — collection is `POST /api/feedback` / MCP `memory_feedback`, landing **additively** as `memory.feedback` event rows (payload `{memory_id, signal: adopted|rejected, query?}` — zero migrations, the `/api/stats` five-key freeze untouched).
-- The drill-down is `GET /api/feedback/summary` (per-memory net-negative-first aggregation).
-- The weight-consuming side is deliberately deferred to phase two: decay/merge do not read feedback weights yet — with zero collected signal stock, wiring decay to feedback is meaningless (accumulate first); the phase-two sketch is a `feedback_net = adopted − rejected` decay-factor input alongside `last_accessed_at`/`confidence`. What has shipped on the consuming side is rejection-only: the feedback pass's quarantine (§7.4) and the stats `feedback` segment (§7.7).
-- **Constraints on that shelved half** (`feedback_net`-weighted decay / FSRS): `adopted` must **not** multiply a weight directly — raw adoption counts carry popularity bias (the rich get richer), position bias, and the sparseness of explicit feedback; it needs debiasing (per-position exposure denominators — the reason `memory.exposed` carries ranks), exploration, and a small starting weight. `feedback_net = adopted − rejected` is the safe low-configuration form. (The decay / quality passes are retired — this item and the one above stay as history.)
-- **Exposure ledger + provenance keys (spec 2026-12-08-exposure-signals)**: every user-facing search (REST `/api/search`, MCP `memory_search`; dream's knn paths untouched) appends one `memory.exposed` event `{query, hits: [{memory_id, rank}] top-20 + overflow, total}` — the rank-carrying exposure **denominator** that position-bias debiasing needs (`last_accessed_at` carries volume but no position). Feedback events gained additive `rank`/`source` ("manual"|"agent"|"hook") keys — the **numerator** provenance for later per-source weighting. The automation boundary is deliberate (the citation-faithfulness ruling): the automatic face records exposure only; adoption stays explicit. `[search] exposure_log = false` is the ops escape hatch. Mind the window: exposure events are pruned 30 days back by default (§7.8's tiered retention) — denominators have to be aggregated while the detail still exists.
+**The retired retrieval feedback line.** The retrieval feedback line — signal collection over REST and MCP, the search exposure log, and the dream feedback-quarantine pass — was retired on 2026-12-13; its three event kinds (`memory.feedback` / `memory.exposed` / `dream.feedback`) stay readable as history (the constants, kind-catalog entries, and audit-whitelist entries are kept) — see `docs/specs/2026-12-13-occam-b-feedback-retire.md`.
 
 ### 8.2 Conflict Adjudication and the Proposal Flow
 
@@ -1446,15 +1404,15 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 
 **The conflict adjudication flow.**
 
-- Sources: the dream side's three suspicion branches land rows — the on-write hook's new_suspect (`on_write_suspect`, old-left/new-right pair), the audit_pass's unverifiable fallback (`audit_unverifiable`, left = the memory id, right null), and the feedback pass's quarantine (the same `audit_unverifiable` shape, its `conflicts.opened` carrying the additive `trigger: "feedback"`) — each setting the target(s) to conflict **and** appending a `conflicts.opened` audit event as the conflicts row lands.
+- Sources: the queue's current producer is the on-write cross-check hook's new_suspect (`on_write_suspect`, old-left/new-right pair) — it sets the target(s) to conflict **and** appends a `conflicts.opened` audit event as the conflicts row lands. The `audit_unverifiable` kind (left = the memory id, right null) was landed by the audit pass until its retirement (2026-12-15) and, until its own 2026-12-13 retirement, by the feedback pass's quarantine (its `conflicts.opened` events carry the additive `trigger: "feedback"` marker); no producer remains for that kind, and the stock rows stay adjudicable under the current flow.
 - The queue = `GET /api/conflicts` (owner-gated, with the explicit-other-owner 403 tightening); human adjudication is the terminal single point `Lingtai::resolve_conflict` (REST `POST /api/conflicts/{id}/resolve`), a four-branch state machine: two-sided confirm keeps one side (conflict→active restored) and archives the other through the version-chain snapshot (reason-signed, rollback-able); one-sided confirm restores the target; dismiss restores both present sides as a false positive; the row goes resolved/dismissed one-shot (re-adjudication 409).
-- **The veto signature**: the other restore road — the status face flipping a conflict row back to active (`POST /{id}/status`) — is the human-veto channel for dream auto-invalidations: the review page signs it `reason = "veto:review"`, and the reason lands verbatim in the `memories.approved` event and the version-chain snapshot. The stats `invalidation.vetoed` counter scans exactly this prefix; dream-side suppression (§7.3) reads the endorsement prefix already on the chain, so a vetoed row is never re-proposed.
+- **The veto signature**: the other restore road — the status face flipping a conflict row back to active (`POST /{id}/status`) — is the human-veto channel for dream auto-invalidations: the review page signs it `reason = "veto:review"`, and the reason lands verbatim in the `memories.approved` event and the version-chain snapshot. The stats `invalidation.vetoed` counter scans exactly this prefix. No dream producer re-queues such a row any more — the `audit_unverifiable` kind has no producer (§7.3).
 - Memory migration + row terminal state commit in one DAO transaction, the search index syncs per migrated row (conflict/archived immediately invisible to retrieval), and `conflicts.resolved` audits the terminal (warn-not-fail).
 - The version chain is the safety net throughout — every abandon is a snapshot, every restore is a flip, nothing is ever deleted.
 
 **The gated self-edit form (agents edit by proposal).**
 
-- Approval flows through the single adjudication face (`POST /{id}/status` / the UI status button, Admin gate unchanged), where the Lingtai facade detects a proposal row and applies it in **one transaction** (edit: version-chain snapshot then full-content rewrite + re-embed; deprecate: target to conflict — "outdated but traceable"; the proposal row archives in the same transaction; rejection archives the proposal row only, the target untouched).
+- Approval reaches the same facade apply branch by two doors — human (`POST /{id}/status` / the UI status button, Admin gate unchanged) and automatic (personal-library edit / deprecate proposals under the auto-review policy, applied in the same call with actor `auto`) — where the Lingtai facade detects a proposal row and applies it in **one transaction** (edit: version-chain snapshot then full-content rewrite + re-embed; deprecate: target to conflict — "outdated but traceable"; the proposal row archives in the same transaction; rejection archives the proposal row only, the target untouched).
 - At most one open proposal per target (edit/deprecate alike); audit events `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` record the proposal lifecycle without memory bodies.
 - Trust boundary (declared): on the direct face, team/project-scope targets are proposable by the operator (the trusted-operator doctrine — the approval gate stays Admin); personal targets carry an owner self-check mirroring source_view.
 
@@ -1467,7 +1425,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
   - **shared assets survive** (project/team scopes stay even when user-authored — promoted content is a team asset);
   - the events audit stream is **never deleted by the purge, only anonymized** — `actor` and the whitelisted `user.*` payload usernames (the `username` of wrong-password `user.login_failed` rows included; rows of that kind without the key are skipped) rewrite to `human:purged:<sha256(username)[..8]>` (same person = same stamp, irreversible, distinguishable); on those wrong-password rows the `ip` key — the only `user.*` payload key carrying a client address — is deleted. The match is by **the username that was attempted**: purging user A touches the rows whose `username` is A, whoever sent them — an attacker's row that guessed A loses its address too, while a row that carries A's own address under a mistyped username (`aalice`) keeps it (the audit row records no account for the sender — its actor is `anonymous` — so there is nothing to match A's addresses by);
 - This anonymization UPDATE is **the sole UPDATE face on the append-only events table** (the only other controlled mutation is §7.8's tiered-retention DELETE), recorded as such in §3.1/§8.1 (GDPR Art.30 makes the processing record an obligation — deleting audit would violate it). Surviving shared-scope version-chain actors are anonymized likewise.
-- Both tiers also clear the user's **owner-keyed cache family**, not counted in the tombstone: the L0 summaries under the `gen_cache` prefix `l0:o=<u>:` and the per-owner `dream_state` keys (`enc:o:<u>` ∪ its `:t:<machine>:<session>` session sub-keys, `pf:o:<u>` / `lk:o:<u>` / `ent:o:<u>`). Global keys (`feedback_cursor`, legacy `decay_cursor`, the pre-migration leftovers) and the memory-id memo families (`ug:`/`nm:`/`mj:`/`pv:`/`gv:`) are left alone.
+- Both tiers also clear the user's **owner-keyed cache family**, not counted in the tombstone: the L0 summaries under the `gen_cache` prefix `l0:o=<u>:` (the table itself is retired — the delete statement stays for the residual rows of pre-retirement databases) and the per-owner `dream_state` keys (`enc:o:<u>` ∪ its `:t:<machine>:<session>` session sub-keys, `pf:o:<u>` / `lk:o:<u>` / `ent:o:<u>`). Global keys (the legacy `feedback_cursor` / `decay_cursor` cursors, the pre-migration leftovers) and the memory-id memo families (`ug:`/`nm:`/`mj:`/`pv:`/`gv:`) are left alone.
 - A `user.purged` **tombstone** event lands in the same transaction (actor = the operating super admin; payload = scope + eleven counts + username_purged) — the erasure's own evidence.
 - purge is idempotent (empty-set rerun = all-zero counts + one more tombstone) and **orthogonal to account deletion** (it never touches users/user_tokens rows — "reset" semantics; offboarding end state = purge + the existing `DELETE /api/users/{u}`; runbook in [docs/deployment.md](deployment.md) §6).
 - Known boundary: pointers in surviving rows may dangle after a purge — the tolerance envelope is recorded in §10.
@@ -1479,7 +1437,7 @@ Memory poisoning — adversarial content entering the store through documents, s
 | Defense direction (industry) | LingTai mechanism | Where |
 |---|---|---|
 | Human-in-the-loop checkpoints | The write gate: REST save / MCP `memory_add` land **pending** first (the auto-review policy of §7.3 aside — a confidence-gated machine approval, on by default in unauthenticated deployments, not a human one); agent self-edits ride the proposal gate. With the default-visible set Active-only, pending rows are invisible to retrieval — content that stays below the bar cannot leak through the read face before a human passes it; what is auto-approved is held by the three layers below. | §5.2, §7.3, §8.2 |
-| Anomaly detection over writes | On-write cross-check five-verdict adjudication — a new row contradicting better-trusted neighbors is `new_suspect`: it lands **conflict** and enters `/app/review`, not the visible set. The audit pass's confidence floor auto-holds weak rows below the review threshold, and the veto signature suppresses dream re-proposals of human-rejected invalidations. | §8.2, §7 |
+| Anomaly detection over writes | Encode's write-time check first adjudicates each candidate against its source transcript — contradictory with a correction swaps the corrected body in, contradictory without one holds the row **pending** (invisible until a human approves it; a held row skips what follows) — then, for the rows that passed, the on-write cross-check five-verdict adjudication: a new row contradicting better-trusted neighbors is `new_suspect`, landing **conflict** and entering `/app/review`, not the visible set. | §8.2, §7 |
 | Provenance verification | Every distilled memory carries the pointer family back to its source (`lt:t:`/`lt:e:`); the events audit is append-only (who / which pipeline / when — purge anonymizes rather than removes); scope ACL filters rows at read time, and tenant identity is server-resolved from the token, never client-claimed. | §8.1, §7, §4.7 |
 | Untrusted-source isolation (LingTai-specific) | The capture face's optional `untrusted` payload key: the row lands, reads, and keeps its `lt:t:` provenance exactly as normal — but the dream encode gate excludes `untrusted = 1` rows in SQL pushdown, so scraped/pasted external context can never enter the distilled layer. | §7.8 |
 | Cryptographic signing | **Not implemented, by ruling** — a known boundary. The threat model does not support application-layer signing here: an attacker able to tamper with the store can equally exfiltrate or tamper with any signing key stored alongside it; the real remedy belongs to the external-key domain (KMS / full-disk encryption), the same ruling logic as encryption-at-rest (deployment §5). The events audit + version chain remain the tamper-*evidence* layer: any mutation is reconstructible and rollback-able. | this section (the ruling above) |
@@ -1490,7 +1448,7 @@ The composite claim is the defense: no single mechanism stands alone — pending
 
 ### 9.1 Deployment Forms
 
-Two serve forms plus the per-machine gateway (modes and ports in §2.3; the full matrix with provisioning, runbooks, and the graph-engine axis is [docs/deployment.md](deployment.md)): standalone `lingtai serve` on default SQLite; team serve on the PostgreSQL trio (fact tables + pgvector + pg_search BM25) with cluster roles — stateless `role=api` replicas ×N plus the single lock-holding `worker` (one scheduler holder per database); `lingtai local` as the per-machine MCP gateway.
+Two serve forms plus the per-machine gateway (modes and ports in §2.3; the full matrix with provisioning and runbooks is [docs/deployment.md](deployment.md)): standalone `lingtai serve` on default SQLite; team serve on the PostgreSQL trio (fact tables + pgvector + pg_search BM25) with cluster roles — stateless `role=api` replicas ×N plus the single lock-holding `worker` (one scheduler holder per database); `lingtai local` as the per-machine MCP gateway.
 
 ![Deployment topologies](images/deployment-topologies.svg)
 
@@ -1531,7 +1489,7 @@ The serve process exposes runtime metrics as a Prometheus text endpoint — `GET
 Metric families (all process-lifetime counters/histograms; scrape-side `rate()` handles restart resets):
 
 - `lingtai_http_requests_total` (`method`/`route`/`status`) + `lingtai_http_request_duration_seconds` (`route`) — the outermost middleware observes every response including 401/404; the `route` label is the **route template** (`/api/memories/{id}`), never a concrete id (cardinality guard; unmatched/fallback reads `unmatched`);
-- `lingtai_dream_llm_tokens_total` (`pass`/`direction`) — prompt/completion token tally per pass, recorded at the `complete_metered` call sites (all dream passes + `cross_check`; `l0` and `query_rewrite` self-record through `complete_with_usage`). Four sites call the unmetered `complete` and are not in this family: encode's parse-retry call, the write-surface extractor, the confidence judge, and the model-settings probe;
+- `lingtai_dream_llm_tokens_total` (`pass`/`direction`) — prompt/completion token tally per pass, recorded at the `complete_metered` call sites (all dream passes + `cross_check` + the write-time check (`pass="check"`); `l0` and `query_rewrite` self-record through `complete_with_usage`). Four sites call the unmetered `complete` and are not in this family: encode's parse-retry call, the write-surface extractor, the confidence judge, and the model-settings probe;
 - `lingtai_dream_pass_duration_seconds` (`pass`) — per-pass wall time in the dream scheduler loop;
 - `lingtai_search_duration_seconds` — the hybrid retrieval inner path;
 - `lingtai_scheduler_ticks_total` (`scheduler`) — the shared tick-loop skeleton (`spawn_tick_loop`) counts each scheduler's wake;
@@ -1539,17 +1497,18 @@ Metric families (all process-lifetime counters/histograms; scrape-side `rate()` 
 
 The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an in-process AtomicU64 ledger whose sole write point is `complete_with_usage` — the macro face (dimensioned, `/metrics`) and the snapshot face (dimensionless, `llm_usage` with `approximate`/`reset` declarations) complement each other; neither lands in events/DB.
 
-**Dream output telemetry gate (`[monitor]`)**: an independent scheduler consuming the events table (not a metric family; default on, `scan_secs = 600` clamped ≥60 — `enabled = false` or `scan_secs = 0` means the loop is not spawned): each tick evaluates recent `dream.encode` events against two fixed-threshold rules — the per-owner zero-yield streak (`scanned>0 && created==0 && dup<scanned`; the M106 signature where the LLM "succeeds" with empty output) and a global EWMA of the llm-error ratio (window 20, min sample 3) — appending `monitor.alert` events (actor `monitor`) with a 24h per-(rule, owner) cooldown; silent in steady state; webhook subscribers receive alerts through the existing kind matching (empty kinds or `monitor.*`). Deliberately not a `/metrics` family nor a stats segment: an alert is an audit fact (events-table replay), not a counter. Keys and defaults in [configuration.md](configuration.md) §17.
+**Dream output telemetry gate (`[monitor]`)**: an independent scheduler consuming the events table (not a metric family; default on, `scan_secs = 600` clamped ≥60 — `enabled = false` or `scan_secs = 0` means the loop is not spawned): each tick evaluates recent `dream.encode` events against three fixed-threshold rules — the per-owner zero-yield streak (`scanned>0 && created==0 && dup<scanned`; the M106 signature where the LLM "succeeds" with empty output), a global EWMA of the encode llm-error ratio (`skipped_llm_error / transcripts_scanned`) and a global EWMA of the write-time check's failure ratio (`check_errors / (check_checked + check_errors)` — rounds with no candidates, the check switched off, or events from before the check contribute no sample; rule id `encode_check_error_ewma`), the two EWMA rules sharing a window of the 20 most recent sampled events (events that contribute no sample take no slot), min sample 3 and the `error_ratio_max` ceiling — appending `monitor.alert` events (actor `monitor`) with a 24h per-(rule, owner) cooldown; silent in steady state; webhook subscribers receive alerts through the existing kind matching (empty kinds or `monitor.*`). Deliberately not a `/metrics` family nor a stats segment: an alert is an audit fact (events-table replay), not a counter. Keys and defaults in [configuration.md](configuration.md) §17.
 
 ## 10. Known Boundaries and Long-Term Roadmap
 
 **Known boundaries** (each locked by tests or documentation; changes must clear the corresponding threshold):
 
-- **Retrieval and ranking**: over-fetch truncation semantics (§6.1 — under extreme score ties, in-window items may still be truncated); the sub-µs time sliding window (§6.3); other reranker shapes are not in the pipeline (the tei/cohere dual forms are in); the redact miss surface (§9.3); the L0 owner-based scoping and its "unreviewed" positioning (§6.4).
+- **Retrieval and ranking**: over-fetch truncation semantics (§6.1 — under extreme score ties, in-window items may still be truncated); the sub-µs time sliding window (§6.3); other reranker shapes are not in the pipeline (the tei/cohere dual forms are in); the redact miss surface (§9.3).
+- **the write-time check's judge endpoint** (§7.4): the breaker bounds failed calls only — a slow-but-healthy judge stretches an encode round by up to `candidates × 60 s` (no dedicated timeout or per-round budget yet); recall is limited (of five calibration-judged bad memories the first pass caught one); a held row's verdict is on its `memories.added` event, not yet on the review page; a held prospective row keeps its `trigger_at` and fires only after approval. The trace keys carry text (a corrected row's replaced draft and the verdict's reason): `/api/events` projects them out (id keys only), `/api/audit` and webhook deliveries see the full payload, and like `memory.due`'s body they are not cleaned up by per-user erasure.
 - **transcripts tenant isolation**:
-  - **default_user name collision** — when configured to a named owner's same-name value, both land in `personal:alice`; audit reverse-derivation always takes default; the profile's single key is later-write-overwrites (the version chain keeps the trail, rollback-able);
-  - **the /mcp shared default tenant** — narrowed by tool-layer clamping: a non-super-admin direct-mount session's captures are owner-clamped to the session sub and land in that user's ledger; only super-admin/no-auth direct-mount sessions (carrying no clamping identity) keep landing captures in default, with their rewrite linkage hitting across ledgers at full breadth (the collision surface = the super-admin/no-auth face).
-- **docs ingestion orphan cleanup** (serve scheduler only; semantics in [docs/integrations.md](integrations.md) §6.4): the diff domain is restricted to roots successfully scanned this round — a root removed from config, a scan failure, or the root directory itself being absent (mount flap / network drive / wholesale deletion are indistinguishable) are all missing observations, not vanished files (no cleanup; prevents "disabling docs scanning wipes all transcripts" and a wholesale tombstone that would renew every row id and dangle existing `lt:t:` pointers); pre-upgrade watermarks without the session list are skipped until that file is re-ingested once (abs → session_id is not reversible); the retention block's two exemptions do not apply — the trigger is source-of-truth disappearance, not retention expiry (derived memories stay; `lt:t:` pointer consumers get the purged placeholder). Tombstoned segments leave the index in the same step (vector row + index document, through the facade's `tombstone_transcript_sessions`) — a tombstone without the index linkage left deleted documents occupying both roads of the transcript channel.
+  - **default_user name collision** — when configured to a named owner's same-name value, both land in `personal:alice`; profile reverse-derivation always takes default; the profile's single key is later-write-overwrites (the version chain keeps the trail, rollback-able);
+  - **the shared `default` capture tenant** — the MCP capture face is retired: capture reaches serve over REST `POST /api/capture` (the serve-side ingest scheduler enters the same facade method in-process), and the owner is resolved from the presented credential: unauthenticated and single-token deployments keep landing every capture in `default` (only a privileged request — super-admin or the no-auth trust state — may declare another `owner`), so their rewrite linkage hits across ledgers at full breadth (the collision surface = the no-auth / single-token face).
+- **docs ingestion orphan cleanup** (serve scheduler only; semantics in [docs/integrations.md](integrations.md) §5.4): the diff domain is restricted to roots successfully scanned this round — a root removed from config, a scan failure, or the root directory itself being absent (mount flap / network drive / wholesale deletion are indistinguishable) are all missing observations, not vanished files (no cleanup; prevents "disabling docs scanning wipes all transcripts" and a wholesale tombstone that would renew every row id and dangle existing `lt:t:` pointers); pre-upgrade watermarks without the session list are skipped until that file is re-ingested once (abs → session_id is not reversible); the retention block's two exemptions do not apply — the trigger is source-of-truth disappearance, not retention expiry (derived memories stay; `lt:t:` pointer consumers get the purged placeholder). Tombstoned segments leave the index in the same step (vector row + index document, through the facade's `tombstone_transcript_sessions`) — a tombstone without the index linkage left deleted documents occupying both roads of the transcript channel.
 - **pg_search mode**:
   - TopK two-column (score,id) push-down is unsupported at 0.27.0 (tiebreak on the Rust side); pdb.jieba treats spaces as tokens (the query side must use pre-tokenized arrays — internalized);
   - paradedb allows a single bm25 index per table (adding columns requires DROP+CREATE); the extversion ≥ 0.25 generational gate;
@@ -1559,10 +1518,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - they are not fsync'd (§2.4), so a hard power loss can leave the directory incomplete; every shape probed recovers at startup (the ten-shape table is in [testing.md](testing.md) §2.8). One residue: files tantivy no longer tracks are never swept — segment files whose managed-file list `.managed.json` was lost while they and `meta.json` survived, and the dot-prefixed temp files a crash can leave mid-replacement. They are referenced by nothing and cost disk only; the segment files go at the next wipe-and-retry, the temp files are skipped by name (a collision moves on to the next name). A journalled filesystem is not expected to produce the lost-list shape (inference);
   - when an index already exists its on-disk schema is reused as-is: field names are validated (a missing field fails the open and triggers the wipe-and-retry), field options are not — a future schema change that alters options without renaming fields would keep the old on-disk schema until the directory is wiped;
   - the write-path gain was measured on macOS only, where `F_FULLFSYNC` dominates the cost; Linux and Windows were not measured.
-- **Memory-edge graph** (the `memory_edges` table and graph-engine adapter surface):
-  - scaling edge contributions by `weight` has no consumption surface (§6.1 carries no graph ranking road — the real-corpus A/B measured negative); typed edges (a `kind` column) deferred;
-  - during the link pass's no-vector barrier period, processed rows are rescanned every round (ops: run the embed backfill first);
-  - the retrieval fusion road keeps its no-result-injection boundary (explicit graph queries go through the separate `/api/graph` surface).
+- **Memory-edge graph (retired)**: the `memory_edges` table and its rows stay in existing databases, unwritten — nothing reads them (purge and compliance deletes still clear them, `PurgeCounts.edges` stays as a key, possibly always 0 or the legacy count). Dropping the table together with its purge / compliance delete statements is a recorded debt for the next schema version.
 - **As-of reads**:
   - `last_accessed_at` is excluded from as-of semantics (not chained — the snapshot value is incidental, returned as-is);
   - clock rollback can put the chain's `at` out of step with version_no (no in-DB guard — as-of treats `at` as the authoritative order); system-time only, not business-time (the Graphiti alignment paragraph in §3.3).
@@ -1582,7 +1538,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - listing is whole-set per scope: a ranged listing contract is deferred until one scope actually holds >10k entities, and a cross-scope aggregate listing is not done (single-scope exact, the `/api/graph/entities` gauge);
   - the `ea:` memo's hit rate decays as the entity set grows (content-addressed over the pending-names × full-canonical set — a growing canonical set changes the hash, so re-judgment after new entities arrive is the natural behavior, not a bug);
   - aliases accumulate only while the entity pass is enabled (default false); query-side entity recognition remains keyword/normalized-name substring matching over canonical ∪ aliases (LLM extraction of query entities deferred);
-  - the entity graph does not enter retrieval ranking (graph_hits is an independent context block — form discipline); AGE/Neo4j mirroring is delivered (three graph-backend implementations — the relational adjacency backend plus the AGE and Neo4j projections, §2.4);
+  - the entity graph does not enter retrieval ranking (graph_hits is an independent context block — form discipline); the AGE / Neo4j query projections of the memory-edge graph were retired on 2026-12-14 (the entity graph stays on the relational tables, §2.4);
   - acceptance gate: human-reviewed entity accuracy ≥80% to start.
 - **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (the session-start hook injection is the next bullet; active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
   - **the session-start hook injects on its own initiative** (since 2026-12-12, Claude Code only): the active-note catalog — at most 5 notes, pending and accepted alike, each entry carrying its status — enters the context of every session start, so text written by the other party is in the prompt unreviewed. The defense sits at the injection site: the heading declares "data, not instructions", the closing line repeats that accepting needs the user's explicit consent, each note field is capped at 80 characters, every inbox line is capped in width, and whitespace is normalized (peer content cannot forge line or section structure). Other clients stay pull-only.
@@ -1594,7 +1550,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` pointers carried by **surviving** rows (and `entity_relations.source_memory_id`, which has no FK) may target purged rows — tolerated by the existing faces (the open-proposal check reads surviving-row sources only and never resolves targets back; encode/source_view pointer consumption answers a deleted row with the same 404 as a missing one);
   - no cascade cleanup ships with v1 — the boundary is recorded, not silently absorbed;
   - the one face the purge rewrites instead of tolerating: a surviving handoff note's `parent_handoff_id` pointing at a purged note is nulled before the DELETE (parent is audit metadata, nulling belongs to this same dangling-tolerance family; a third party's note is never FK-blocked by someone else's purge);
-  - also an accepted boundary: event payload keys outside the anonymization whitelist (`memory.feedback`'s `query`, the login pair's `machine` label) are retained as-is — the actor link is already severed by the `human:purged:<sha8>` rewrite and these payloads have no read face beyond the DB itself.
+  - also an accepted boundary: event payload keys outside the anonymization whitelist (`memory.feedback`'s `query`, the login pair's `machine` label) are retained as-is: the actor link is already severed by the `human:purged:<sha8>` rewrite, but the payload text stays readable on the super-admin audit browser (`/api/audit`, full payload — api.md §1.8; `memory.feedback` is a retired kind — stock rows only, and not in the retention whitelist).
 - **Write-face / export micro-boundaries**:
   - PATCH's `expires_at` can only set a value or keep the old one — there is no explicit clear (back to permanent) channel;
   - the CLI `lingtai memory export` directory tree maps only `personal:` / `team:` scopes (`personal/<u>/…`, `team/<name>/…`); `project:*` and any other scope form are skipped with a warn, not exported;
@@ -1604,11 +1560,11 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - the promote round's on-write cross-check failure count only goes to `tracing::warn`, not into the `dream.promote` payload — it is not replayable from events;
   - `crates/lingtai-cli/src/cli/commands/generate.rs` is 3667 lines after the handoff agent-consumption batch, past the same 2000-line hard cap — no split ruling yet (moving the handoff fetch out of it is the recorded follow-up);
   - `GET /api/export` with `with_transcripts=1` returns the transcript part (the raw ledger) unfiltered by `scope` — the memories part is filtered, the transcripts call takes no scope; super-admin only, which is what contains it; the export page says so next to the checkbox and the file header marks the line (2026-12-12);
-  - a corrupt row in the `events` payload — reachable only by editing the database outside the server, every writer serializing through serde_json — is surfaced instead of skipped: the event read faces fail closed on both backends and the error names the row id. Until the row is repaired, every reader whose window covers it stalls: `GET /api/events` and `GET /api/audit` answer 500; the affected webhook subscription fails its round alone — other subscriptions keep being delivered and its cursor stays put until the row is repaired; an open MCP `subscriptions/listen` stream keeps its cursor parked and retries with exponential backoff (1 s doubling to 60 s — at most one warning a minute); the dream feedback pass, when enabled, fails each round without advancing. Per-subscription webhook isolation and the listen backoff are built (2026-12-12); every stalled reader still resumes only once the row is repaired;
+  - a corrupt row in the `events` payload — reachable only by editing the database outside the server, every writer serializing through serde_json — is surfaced instead of skipped: the event read faces fail closed on both backends and the error names the row id. Until the row is repaired, every reader whose window covers it stalls: `GET /api/events` and `GET /api/audit` answer 500; the affected webhook subscription fails its round alone — other subscriptions keep being delivered and its cursor stays put until the row is repaired; an open MCP `subscriptions/listen` stream keeps its cursor parked and retries with exponential backoff (1 s doubling to 60 s — at most one warning a minute). Per-subscription webhook isolation and the listen backoff are built (2026-12-12); every stalled reader still resumes only once the row is repaired;
   - the transcript-index guard takes effect at write time: sessions wrongly excluded by the old `-p` substring rule (a plugin name such as `my-plugin-w001`) return to BM25 recall after a restart (the tantivy segment index is rebuilt from the ledger on every open; pg_search filters in SQL), but their segment vectors were never written and no transcript-vector backfill exists (`backfill_embeddings` covers memories only) — vector recall for those sessions stays empty (2026-12-12).
 - **DDD restructure final-state exemption face** (closing rulings recorded as EX-1..12 — exemption-by-ruling wording, each with its provenance; changing any of these requires overturning the corresponding ruling first):
   - the `Lingtai` facade struct name stays (95+ consumer sites, pure churn for zero gain — EX-1); the facade's sync `search()` stays (zero production consumers, but the hybrid equivalence lock's sync arm carries ~15 assertions — EX-2); the facade's three convenience ports snapshot/index_view/export_md stay as one-line delegations (physically store/search, the composition-root shape — EX-3);
-  - EX-4 (overturned 2026-12-10): the `skill_list` / `skill_read` descriptions kept the retired command wording `lingtai gen --target skill-md` — the exemption's basis, the wire freeze, had itself been lifted by D2, and an agent following the description would run a command that does not exist; both now name the real command `lingtai generate --target skill-md`, and a guard in the CLI crate checks every `lingtai <subcommand>` hint in lingtai-mcp against the clap command tree;
+  - EX-4 (overturned 2026-12-10; superseded 2026-12-14): the `skill_list` / `skill_read` descriptions kept the retired command wording `lingtai gen --target skill-md` — the exemption's basis, the wire freeze, had itself been lifted by D2, and an agent following the description would run a command that does not exist; both were re-pointed to the then-real command `lingtai generate --target skill-md`, and a guard in the CLI crate checks every `lingtai <subcommand>` hint in lingtai-mcp against the clap command tree; both tools and the `skill-md` target have since been retired (Occam batch D, 2026-12-14 — §6.7), the hint guard stays;
   - production string literals carrying milestone numbers (~31 sites in tracing/error/context strings) are not the comment surface and stay under the zero-behavior-change rule (EX-5 — except the user-facing `--help` surface, cleaned 2026-12-10 and locked by a guard in the CLI crate); the rustdoc structured-list runs in types model.rs keep the standing exemption (EX-6);
   - the LDAP 37/38 count baseline delta (EX-7) and the zh-CN over-listing (EX-8) stay as informational records; the agent-memory-hub spec §12.20 orphans are process-archive history, not rewritten (EX-9);
   - the test-file numbering surface (~1807 sites, EX-10) is outside the "no milestone-number comment residue in production code" acceptance scope, cleaned in place only where touched; store's `redact_dsn` stays pub (production consumers verified — EX-11); examples/generate_devqa.rs (2077 lines) is not production crate code (EX-12);
@@ -1617,11 +1573,12 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 **Long-term candidates**:
 
 - **Stronger embedding-model selection** — the deep-tail gap: gold sits outside each road's top-100, and even the wide fusion window (hybrid_recall=240) only reaches R@200 0.9103 — the r@20 ≈ 0.717 plateau is a fusion-window construction limit, not an embedding limit; the embedding-limited share is the tail beyond R@200. The public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see [docs/testing.md](testing.md) §1.1 and the §2.1 window curve.
-- **Multimodal memory** — all three steps landed: step one claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §6.5); step two the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §6.5; step three the **session-JSONL face**: inline base64 image bytes ride the `RawSegment.images` sideband to the backfill stage, raw bytes always land under `<data_dir>/imgraw/` (even without a describer — description can be backfilled later), and the shared describer + cache appends the description onto the existing placeholder line (the frozen placeholder format is untouched).
-- **Domain fine-tuning** of the embedding model on LingTai's own corpus (the finetune-data pipeline feeds it; recipe in recipes/finetune-bge-m3.md).
+- **Multimodal memory** — all three steps landed: step one claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §5.5); step two the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §5.5; step three the **session-JSONL face**: inline base64 image bytes ride the `RawSegment.images` sideband to the backfill stage, raw bytes always land under `<data_dir>/imgraw/` (even without a describer — description can be backfilled later), and the shared describer + cache appends the description onto the existing placeholder line (the frozen placeholder format is untouched).
+- **Domain fine-tuning** of the embedding model on LingTai's own corpus — moot: the finetune-data pipeline that fed it was retired on 2026-12-16 (Occam batch H; the recipe was removed with it — git history keeps it).
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).
-- Typed `kind` memory edges. (Two former candidates here have landed and moved into the body: graph-engine mirroring — three backends, §2.4 — and the entity REST management face for alias add/remove and mis-merge correction, in the entity-graph boundary above.)
-- Per-tool identity at the MCP session layer; stats UI drill-down; `generate --all-scopes`.
+- Typed `kind` memory edges — moot: the memory-edge graph was retired on 2026-12-14 (`memory_edges` is kept unwritten; dropping the table is a recorded debt). (A former candidate here has landed and moved into the body: the entity REST management face for alias add/remove and mis-merge correction, in the entity-graph boundary above.)
+- **Graph-database backing for the entity graph** — deferred until `entity_neighborhood` P95 becomes a bottleneck on real data (the entity graph stays on the relational tables, §2.4).
+- Per-tool identity at the MCP session layer — landed (the direct `/mcp` session is authorized per tool by role, §4.4); stats UI drill-down; `generate --all-scopes`.
 - Business-time validity: the `valid_at` interval and the `invalid_at` edge (the single-sided business time `occurred_at` has landed — §3.5).
 - Shelved / cut long-term lines (recorded so they are not re-proposed as new): the transactive-memory / KM face (a "who knows what" meta-memory portrait) — shelved until the IM-push attention face exists (a sedimentation face without an attention face is a ghost town); IRT-weighted evaluation — waits on a large item bank (a data precondition); a QPP retriever-quality predictor — cut (no production deployment record; the half that was kept, the low-confidence hint, has shipped in §6.1).
 - Competitor-gap backlog still open (round 2, 2026-11-28 — 14 unclaimed): the write-side poisoning-defense product face (A5, carried into round 3's A4), DolphinBench integration (B1), git-ized memory artifacts (C1), the AMR standard + import protocol (C2), MCP Registry listing (C3), connector channels (C4), a reasoning-style query API (D2), a User Profiles API (D4), audio/video ingestion (D5), SaaS connectors (D6), a code graph (D7), group-chat multi-agent memory (D8), ontology engineering (D9), 2FA / named API keys (D12). Round 3, 2026-11-30 — 9 open: the rejected marker (A3), the trust-tier product face (A4 — only the single `untrusted` flag exists today), a DolphinBench third-party rerun (B2), AML Cycle 3 validity tracking (B3), same-score newest-first (C2), Chinese-capability visibility (D2), the topology declaration (D3), the Coding-track adaptation (E2), and HEAMS (re-claim trigger: a third-party rerun ecosystem or community citations appear). The same round's front-end ES5 item was closed on 2026-12-06 as not-to-do.

@@ -577,15 +577,10 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
         b.upsert_vector(&m1.id, 2, &[0.1, 0.9]).await.unwrap();
         b.upsert_vector(&m3.id, 2, &[0.2, 0.8]).await.unwrap();
         b.upsert_vector(&t1.id, 2, &[0.3, 0.7]).await.unwrap();
-        b.replace_edges(&m1.id, &[new_edge(&m2.id, 0.5)])
-            .await
-            .unwrap();
-        b.replace_edges(&m4.id, &[new_edge(&m5.id, 0.6)])
-            .await
-            .unwrap();
-        b.replace_edges(&t1.id, &[new_edge(&t2.id, 0.7)])
-            .await
-            .unwrap();
+        // 边：u1 内 1 条（随删）+ u2 间 1 条（保留）+ team 1 条（保留）
+        seed_edge(b, h._dir.path(), &m1.id, &m2.id).await;
+        seed_edge(b, h._dir.path(), &m4.id, &m5.id).await;
+        seed_edge(b, h._dir.path(), &t1.id, &t2.id).await;
         let e1 = b.upsert_entity("张三", "personal:u1", None).await.unwrap();
         let e2 = b.upsert_entity("李四", "personal:u1", None).await.unwrap();
         b.insert_relation(&e1, &e2, "协作", &m1.id, "personal:u1")
@@ -766,26 +761,20 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
             "[{name}] u1 向量零残留"
         );
         assert!(vids.contains(&t1.id), "[{name}] team 向量保留");
-        assert!(
-            b.edges_for(&[m1.id.clone(), m2.id.clone()], 1)
-                .await
-                .unwrap()
-                .is_empty(),
-            "[{name}] 触达 u1 记忆的边零残留"
-        );
+        for id in [&m1.id, &m2.id] {
+            assert_eq!(
+                edges_touching(b, h._dir.path(), id).await,
+                0,
+                "[{name}] 触达 u1 记忆的边零残留"
+            );
+        }
         assert_eq!(
-            b.edges_for(&[m4.id.clone(), m5.id.clone()], 1)
-                .await
-                .unwrap()
-                .len(),
+            edges_touching(b, h._dir.path(), &m4.id).await,
             1,
             "[{name}] 他人间边保留"
         );
         assert_eq!(
-            b.edges_for(&[t1.id.clone(), t2.id.clone()], 1)
-                .await
-                .unwrap()
-                .len(),
+            edges_touching(b, h._dir.path(), &t1.id).await,
             1,
             "[{name}] team 边保留"
         );
@@ -1135,19 +1124,19 @@ async fn purge_user_data_full_scope_equivalent_across_backends() {
 /// dream_state per-owner 水位键（两档均清——L0 摘要与水位都随 owner
 /// 走，不分档）：u1 键族零残留（enc:o:<u> 精确 + `:t:` 会话子键 +
 /// pf/lk/ent:o:<u>）；他人（u2 / 前缀边界 u11）与团队命名空间
-/// （pf:o:team:eng 等）及非 per-owner 族（feedback_cursor 全局游标）
-/// 保留；幂等重跑零残留照旧。与 sqlite inline 同族用例逐断言等价。
+/// （pf:o:team:eng 等）及非 per-owner 族（历史遗留的 feedback_cursor
+/// 全局键）保留；幂等重跑零残留照旧。与 sqlite inline 同族用例逐断言等价。
+/// gen_cache DAO 已随 L0 退役删除（批 H）：种行/断言改直 SQL 夹具
+/// （[`seed_gen_cache`]/[`gen_cache_present`]——表停写不删、purge 级联
+/// 仍对该表生效，断言原样保留）。
 #[tokio::test]
 async fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys_equivalent_across_backends() {
     let h = harness().await;
     for (name, b) in &h.cases {
-        async fn seed_u1(b: &Arc<dyn StoreBackend>) {
-            b.set_gen_cache("l0:o=u1:s=0:l=0", r#"{"summary":"u1 摘要"}"#, "fp-1")
-                .await
-                .unwrap();
-            b.set_gen_cache("l0:o=u1:s=8:l=15", r#"{"summary":"u1 摘要二"}"#, "fp-2")
-                .await
-                .unwrap();
+        let dir = h._dir.path();
+        async fn seed_u1(b: &Arc<dyn StoreBackend>, dir: &std::path::Path) {
+            seed_gen_cache(b, dir, "l0:o=u1:s=0:l=0").await;
+            seed_gen_cache(b, dir, "l0:o=u1:s=8:l=15").await;
             b.set_dream_state("enc:o:u1", "42").await.unwrap();
             b.set_dream_state("enc:o:u1:t:mac-1:s-9", "hash-u1")
                 .await
@@ -1158,10 +1147,15 @@ async fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys_equivalent_
             b.set_dream_state("lk:o:u1", "wm-u1").await.unwrap();
             b.set_dream_state("ent:o:u1", "wm-u1").await.unwrap();
         }
-        async fn assert_residue(b: &Arc<dyn StoreBackend>, name: &str, stage: &str) {
+        async fn assert_residue(
+            b: &Arc<dyn StoreBackend>,
+            dir: &std::path::Path,
+            name: &str,
+            stage: &str,
+        ) {
             assert!(
-                b.get_gen_cache("l0:o=u1:s=0:l=0").await.unwrap().is_none()
-                    && b.get_gen_cache("l0:o=u1:s=8:l=15").await.unwrap().is_none(),
+                !gen_cache_present(b, dir, "l0:o=u1:s=0:l=0").await
+                    && !gen_cache_present(b, dir, "l0:o=u1:s=8:l=15").await,
                 "[{name}] {stage}：u1 的 gen_cache L0 摘要键零残留"
             );
             for k in [
@@ -1177,10 +1171,10 @@ async fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys_equivalent_
                 );
             }
         }
-        async fn assert_others(b: &Arc<dyn StoreBackend>, name: &str) {
-            assert!(b.get_gen_cache("l0:o=u2:s=0:l=0").await.unwrap().is_some());
+        async fn assert_others(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, name: &str) {
+            assert!(gen_cache_present(b, dir, "l0:o=u2:s=0:l=0").await);
             assert!(
-                b.get_gen_cache("l0:o=u11:s=0:l=0").await.unwrap().is_some(),
+                gen_cache_present(b, dir, "l0:o=u11:s=0:l=0").await,
                 "[{name}] 前缀边界 l0:o=u11 不误删"
             );
             for (k, v) in [
@@ -1201,13 +1195,9 @@ async fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys_equivalent_
                 );
             }
         }
-        seed_u1(b).await;
-        b.set_gen_cache("l0:o=u11:s=0:l=0", r#"{"summary":"u11 摘要"}"#, "fp-3")
-            .await
-            .unwrap();
-        b.set_gen_cache("l0:o=u2:s=0:l=0", r#"{"summary":"u2 摘要"}"#, "fp-4")
-            .await
-            .unwrap();
+        seed_u1(b, dir).await;
+        seed_gen_cache(b, dir, "l0:o=u11:s=0:l=0").await;
+        seed_gen_cache(b, dir, "l0:o=u2:s=0:l=0").await;
         b.set_dream_state("enc:o:u2", "7").await.unwrap();
         b.set_dream_state("pf:o:u2", "wm-u2").await.unwrap();
         b.set_dream_state("lk:o:u2", "wm-u2").await.unwrap();
@@ -1224,20 +1214,20 @@ async fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys_equivalent_
         b.purge_user_data("u1", PurgeScope::Memories, "human:admin")
             .await
             .unwrap();
-        assert_residue(b, name, "memories 档").await;
-        assert_others(b, name).await;
+        assert_residue(b, dir, name, "memories 档").await;
+        assert_others(b, dir, name).await;
         // full 档同清：重播种后再 purge 验证两档一致
-        seed_u1(b).await;
+        seed_u1(b, dir).await;
         b.purge_user_data("u1", PurgeScope::Full, "human:admin")
             .await
             .unwrap();
-        assert_residue(b, name, "full 档").await;
-        assert_others(b, name).await;
+        assert_residue(b, dir, name, "full 档").await;
+        assert_others(b, dir, name).await;
         // 幂等重跑：零残留照旧、保留面不动
         b.purge_user_data("u1", PurgeScope::Memories, "human:admin")
             .await
             .unwrap();
-        assert_residue(b, name, "幂等重跑").await;
-        assert_others(b, name).await;
+        assert_residue(b, dir, name, "幂等重跑").await;
+        assert_others(b, dir, name).await;
     }
 }

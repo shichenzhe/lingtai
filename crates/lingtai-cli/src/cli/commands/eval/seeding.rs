@@ -170,6 +170,14 @@ pub(super) fn adopt_pipeline_note(adopt: u32) -> String {
     format!("note: --adopt {adopt} skipped on --sow pipeline (adoption is memory-sow only)")
 }
 
+/// 记忆臂带 `--warmup-secs` 时的 stderr 提示：预热等待只对管线臂生效
+/// （等的是 dream encode 累计扫描数）；纯函数化供测试锁。
+pub(super) fn warmup_memory_note(secs: u64) -> String {
+    format!(
+        "note: --warmup-secs {secs} ignored on --sow memory (the encode warmup is pipeline-sow only)"
+    )
+}
+
 /// `PATCH /api/memories/{id}`：仅改 confidence（语料异质化——标题/正文
 /// 不动，不触发重嵌）。
 pub(super) async fn patch_confidence(

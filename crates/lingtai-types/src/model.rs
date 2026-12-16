@@ -468,8 +468,8 @@ pub enum ConflictKind {
     /// cross_check 横向对账 new_suspect——新条嫌疑（左旧右新双侧；
     /// LLM 指不出矛盾对象时退单侧 left=新条 right=NULL）。
     OnWriteSuspect,
-    /// audit 纵向对账 unverifiable——证据链断裂（单侧：left=记忆 id，
-    /// right NULL）。
+    /// 旧抽查 pass 的纵向对账 unverifiable——证据链断裂（单侧：left=
+    /// 记忆 id，right NULL）；该 pass 已退役、不再有生产者，枚举留给存量行。
     AuditUnverifiable,
 }
 

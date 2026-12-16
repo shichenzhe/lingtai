@@ -119,7 +119,7 @@ async fn active_episodic_in_scope(
 }
 
 /// 直查 memory_versions（version_no, actor, reason）：对账归档时的快照/
-/// actor/reason 断言用（同 audit 测试：独立连接只读直查，WAL 允许并发读）。
+/// actor/reason 断言用（独立连接只读直查，WAL 允许并发读）。
 fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String, String)> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
     let mut stmt = conn

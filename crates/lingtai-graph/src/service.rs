@@ -1,6 +1,6 @@
-//! 图谱域服务：图谱查询面后端、跨服务边镜像、实体图谱查询面参数
-//! 三槽 + store 视图——Lingtai 门面图谱方法族的领域实现（门面方法
-//! 一行委托，setter 由 serve open 链运行时注入）。
+//! 图谱域服务：实体图谱查询面参数 + store 视图——Lingtai 门面实体图谱方法族
+//! 与检索 graph_hits 的领域实现（门面方法一行委托，setter 由 serve 启动
+//! 注入）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -8,26 +8,14 @@ use std::sync::{Arc, RwLock};
 use anyhow::Result;
 
 use lingtai_store::Store;
-use lingtai_store::backend::{Entity, NewEdge, StoreBackend, normalize_entity_name};
+use lingtai_store::backend::{Entity, StoreBackend, normalize_entity_name};
 
 use crate::hits::{EntityNode, EntitySubGraph, GraphHit, MIN_MATCH_CHARS};
-use crate::{EdgeMirrorHook, GraphBackend, RelationalGraph, SubGraph};
 
 /// 图谱域服务（owned 形态持 [`Store`] 视图——与 Lingtai 门面 store 槽
-/// 同一后端 Arc）。三槽保留 RwLock（setter 运行时注入语义不变）；读取
-/// 克隆快照，不跨 await 持锁（embedder 同款纪律）。
+/// 同一后端 Arc）。实体图谱参数槽保留 RwLock（setter 运行时注入语义
+/// 不变）；读取克隆快照，不跨 await 持锁。
 pub struct GraphService {
-    /// 图谱查询面后端（spec §12.19）：缺省 [`RelationalGraph`]（挂本
-    /// store——SQLite/PG 通用，零新 SQL 零漂移）；serve 按
-    /// `[storage.postgres] graph_backend = "age"` 经
-    /// [`Self::set_graph_backend`] 换 [`crate::AgeGraph`]（open 链同时
-    /// 注入 store 的边写同步钩子 + 启动 rebuild 一次）。
-    graph: RwLock<Arc<dyn GraphBackend>>,
-    /// 跨服务边镜像槽（spec §12.20）：serve open 链
-    /// `graph_backend = "neo4j"` 分支注入 [`crate::Neo4jGraph`]（与
-    /// graph 槽同链成对）；缺省 None = 纯表写零镜像零漂移
-    /// （[`Self::replace_edges`] 直通 store）。
-    edge_mirror: RwLock<Option<Arc<dyn EdgeMirrorHook>>>,
     /// 实体图谱查询面参数（`[dream.entity_graph]` 的消费侧快照，产图侧
     /// 接线同键）：`(enabled, hops)`。缺省 `(false, 1)` = graph_hits 恒空
     /// （REST/MCP wire 键不出现，零漂移）；serve 启动经
@@ -41,109 +29,12 @@ pub struct GraphService {
 }
 
 impl GraphService {
-    /// 缺省装配：图谱查询面 RelationalGraph（挂本 store——表即图，零新
-    /// SQL 零漂移；age 配置时由 open 链替换）、边镜像 None（neo4j 配置
-    /// 时注入——纯表写路径零额外动作零漂移）、实体图谱查询面关
-    /// （enabled=false，`[dream.entity_graph]` 缺省一致）。
+    /// 缺省装配：实体图谱查询面关（enabled=false，`[dream.entity_graph]` 缺省一致）。
     pub fn new(store: Arc<dyn StoreBackend>) -> Self {
         Self {
-            graph: RwLock::new(Arc::new(RelationalGraph::new(store.clone()))),
-            edge_mirror: RwLock::new(None),
             entity_graph: RwLock::new((false, 1)),
             store: Store::from_arc(store),
         }
-    }
-
-    /// 替换图谱查询面后端（spec §12.19）：serve open 链
-    /// `graph_backend = "age"` 分支注入 [`crate::AgeGraph`]（同时由该
-    /// 分支注入 store 边写同步钩子 + 启动 rebuild 一次）；缺省不调用
-    /// （RelationalGraph 恒挂，SQLite/PG 通用）。
-    pub fn set_graph_backend(&self, backend: Arc<dyn GraphBackend>) {
-        *self.graph.write().unwrap() = backend;
-    }
-
-    /// 注入跨服务边镜像钩子（spec §12.20）：serve open 链
-    /// `graph_backend = "neo4j"` 分支注入 [`crate::Neo4jGraph`]（与
-    /// [`Self::set_graph_backend`] 同链成对）。缺省不调用（None = 纯表
-    /// 写零镜像）。
-    pub fn set_edge_mirror(&self, mirror: Arc<dyn EdgeMirrorHook>) {
-        *self.edge_mirror.write().unwrap() = Some(mirror);
-    }
-
-    /// 同 src 边集全换（dream link pass 等写边的生产路径收口于此）：
-    /// 表写（[`StoreBackend::replace_edges`]，**恒为源**）成功提交后
-    /// 分派跨服务图镜像（[`EdgeMirrorHook`]——Neo4jGraph 实现）。
-    /// - AGE 模式不走本口的镜像段：其图同步是 store 事务内嵌钩子
-    ///   （[`lingtai_store::pg::EdgeSyncHook`]，同生共死强一致），本口镜像槽为
-    ///   None——两钩子互斥由 open 链的 graph_backend 分派保证；
-    /// - 镜像失败 **warn 不回滚不报错**（表已提交恒为源；镜像允许暂时
-    ///   落后，serve 启动 rebuild 全量收敛——最终一致，spec §12.20）；
-    /// - 镜像槽 None = 纯表写直通（与直调 store.replace_edges
-    ///   等价，缺省路径零漂移）。
-    pub async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> Result<()> {
-        self.store.entities().replace_edges(src_id, edges).await?;
-        let mirror = self.edge_mirror.read().unwrap().clone();
-        if let Some(mirror) = mirror
-            && let Err(e) = mirror.after_edges_committed(src_id, edges).await
-        {
-            // 防御面：Neo4jGraph 实现自消化（warn + 计数后返回 Ok，
-            // 见其 after_edges_committed）；外来实现漏消化时兜底 warn
-            //（表已提交，任何失败都不可也不需回滚）
-            tracing::warn!(
-                error = %e,
-                memory_id = %src_id,
-                "边镜像钩子失败（表写已提交恒为源，不回滚）"
-            );
-        }
-        Ok(())
-    }
-
-    /// 图谱邻域查询（spec §12.19，`GET /api/graph` 的核心面）：
-    /// 委托挂载的 [`GraphBackend`]（缺省 RelationalGraph；age 配置
-    /// 时 AgeGraph——openCypher 变长路径）。`hops ∈ 1..=2` 越界明确报错；
-    /// `only_scope` fail-closed 过滤（scope 不符节点剔除、其边不外泄）。
-    /// 检索融合路径不经此口（图路 edges_for 直调不变）。
-    ///
-    /// TTL 过期记忆从本面隐身——
-    /// [`crate::GraphEdge`] 无 `source_memory_id` 字段，**两端即记忆**
-    /// （DAO 返回面适配：边源集 = 端点集），任一端过期整条边隐身；
-    /// nodes 随保留边重算（本面既有语义 nodes = 可见边端点——TTL 滤后
-    /// 仍守，不留无边孤点）。**滤边不滤 seed 孤点**（查询正确性优先）
-    /// 在本面映射为：过期记忆为查询种子时其全部触达边被剔、响应回到
-    /// 「无边种子」空态 200 而非 404（handler 存在性判定走 get 直取，
-    /// 「TTL = 检索不可见而非不存在」口径）。判定口径同 graph_hits
-    /// 的快审 F2（解析失败 fail-open 不滤）。**在服务单点收口**而
-    /// 非 graph.rs 各装配件内插：三个图后端（relational/AGE/Neo4j）+
-    /// UI `/graph` 页行为一致（AgeGraph 不持 StoreBackend，装配件内插
-    /// 会开后端间口径分叉）。
-    pub async fn graph_neighborhood(
-        &self,
-        seed: &[String],
-        hops: u32,
-        only_scope: Option<&str>,
-    ) -> Result<SubGraph> {
-        let backend = self.graph.read().unwrap().clone();
-        let mut sub = backend.graph_neighborhood(seed, hops, only_scope).await?;
-        let mut endpoint_ids: Vec<String> = Vec::with_capacity(sub.edges.len() * 2);
-        for e in &sub.edges {
-            endpoint_ids.push(e.src_id.clone());
-            endpoint_ids.push(e.dst_id.clone());
-        }
-        // TTL 过期集批取样板收口进 [`Self::expired_ids`]——无边
-        // 早退并入空集判定（memories_by_ids 空集不触库），行为零漂移
-        let expired = self.expired_ids(endpoint_ids).await?;
-        if expired.is_empty() {
-            return Ok(sub);
-        }
-        sub.edges
-            .retain(|e| !expired.contains(&e.src_id) && !expired.contains(&e.dst_id));
-        let visible: std::collections::HashSet<&str> = sub
-            .edges
-            .iter()
-            .flat_map(|e| [e.src_id.as_str(), e.dst_id.as_str()])
-            .collect();
-        sub.nodes.retain(|n| visible.contains(n.id.as_str()));
-        Ok(sub)
     }
 
     /// 实体图谱查询面参数注入（`[dream.entity_graph]`）：serve
@@ -361,9 +252,8 @@ impl GraphService {
         })
     }
 
-    /// TTL 过期记忆 id 集（双处样板收口：
-    /// [`Self::graph_neighborhood`] 与 [`Self::entity_neighborhood`] 共用
-    /// 同口径）：id 集 sort/dedup 去重 → [`StoreBackend::memories_by_ids`]
+    /// TTL 过期记忆 id 集（[`Self::entity_neighborhood`] 的
+    /// TTL 滤边样板）：id 集 sort/dedup 去重 → [`StoreBackend::memories_by_ids`]
     /// 单查（防 N+1；缺席 id 静默跳过 = 不滤，fail-open）→
     /// [`Self::ttl_expired`] 滤 → 过期 id 集。空集不触库
     /// （memories_by_ids 空集口径）→ 空集（调用方的空集早退语义由此
@@ -490,7 +380,7 @@ impl GraphService {
             })
             .collect();
         // **TTL 源隐身**（批取样板收口进
-        // [`Self::expired_ids`]——本面与 graph_neighborhood 共用同口径）：
+        // [`Self::expired_ids`]——与 graph_hits 同口径）：
         // 溯源记忆 TTL 过期（graph_hits 的快审 F2 同口径，解析失败
         // fail-open 不滤）的三元组从实体邻域隐身；底账关系保留（dream
         // 面治理全量，expiry 可逆）。**滤边不滤 seed 孤点**（查询正确性

@@ -166,6 +166,21 @@ async fn local_stdio_handshake_survives_busy_gateway_port() {
         line.contains("lingtai"),
         "initialize 响应应含 serverInfo: {line}"
     );
+    // 网关 stdio 面的能力位随缺省：只有 tools——原生 skills / resources 不广告
+    let init: serde_json::Value =
+        serde_json::from_str(line.trim()).expect("initialize 响应是单行 JSON");
+    let caps = &init["result"]["capabilities"];
+    assert!(caps.get("tools").is_some(), "tools 能力位须在场：{line}");
+    assert!(
+        caps.get("resources").is_none(),
+        "网关 stdio 面不得广告 resources（原生 skills 随缺省关）：{line}"
+    );
+    assert!(
+        caps.get("extensions")
+            .and_then(|e| e.get("io.modelcontextprotocol/skills"))
+            .is_none(),
+        "网关 stdio 面不得广告 skills 扩展位：{line}"
+    );
 
     // 补发 notifications/initialized 完成握手（缺它时 stdin EOF 会被 rmcp
     // 判为会话中断，exit 1——见 README 人工清单第 1 项）
@@ -685,8 +700,9 @@ async fn cluster_roles_two_process_e2e() {
     );
 
     // spec §6 矩阵收口：api 副本 /api/stats dream 段恒六键：accept-m7
-    // 冻结口径 encode/audit/upgrade/merge/decay/quality（后两键已退役、
-    // 恒 null）；api 只读共享库——键形不变，该级未跑过则值为 null
+    // 冻结口径 encode/audit/upgrade/merge/decay/quality（audit / decay /
+    // quality 三键已退役、恒 null）；api 只读共享库——键形不变，该级未
+    // 跑过则值为 null
     let stats: serde_json::Value = reqwest::get(format!("http://127.0.0.1:{api_port}/api/stats"))
         .await
         .expect("worker 停后 api 应继续服务 /api/stats")
@@ -947,7 +963,6 @@ async fn login_ttl_full_chain_e2e() {
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -1091,7 +1106,6 @@ async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::Tem
         system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
-        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),

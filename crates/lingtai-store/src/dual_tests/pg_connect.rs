@@ -68,8 +68,8 @@ async fn pg_serve_guard_advisory_lock_single_writer() {
 
     // 前置实证：connect 成功 = 守卫 session 真持锁（pg_locks 可见，
     // i64 单参形态 classid:objid = key 高 32 位:低 32 位、objsubid = 1）。
-    // 库过滤：pg_locks 为实例级视图——单容器三库矩阵（2026-11-24 起）
-    // 下它库（pgsearch/AGE 夹具，各自独立互斥锁）同键守卫行同样可见，
+    // 库过滤：pg_locks 为实例级视图——单容器两库矩阵（AGE 库退出矩阵后）
+    // 下它库（pgsearch 夹具，独立互斥锁）同键守卫行同样可见，
     // 不过滤则并行跑用例时计数虚高（held=2 假红）；advisory 行的
     // database 列 = 取锁会话所在库 OID，按当前库收口。
     let held: i64 = sqlx::query_scalar(
@@ -533,7 +533,7 @@ async fn pg_connect_fails_without_pg_search_extension() {
     };
     let _g = PG_GUARD.lock().await;
     // 前置环境守卫：维护库连接探测 pg_search 可用性（不触业务库——
-    // 单容器三库布局下 tantivy 库不容 PgSearch 模式 connect 副作用）。
+    // 单容器两库布局下 tantivy 库不容 PgSearch 模式 connect 副作用）。
     {
         let admin = match dsn.rfind('/') {
             Some(i) => format!("{}/postgres", &dsn[..i]),
@@ -678,7 +678,6 @@ async fn pg_snapshot_dump_argv_hides_password() {
         dsn: "postgres://lingtai:hunter2-secret@127.0.0.1:15436/lingtai_test".to_string(),
         dims: 2,
         bm25: Bm25Backend::Tantivy,
-        edge_sync: Arc::new(std::sync::RwLock::new(None)),
         event_write_lock: s.event_write_lock.clone(),
     };
     let dir = tempfile::tempdir().unwrap();
@@ -870,7 +869,7 @@ fn dsn_credential_helpers_matrix() {
     assert_eq!(redact_dsn("lingtai_test"), "lingtai_test");
 }
 
-// ---- pg_search 主路径（单容器三库矩阵下 =
+// ---- pg_search 主路径（单容器两库矩阵下 =
 //      lingtai-pg17-all @15436 /lingtai_test，LINGTAI_TEST_PGSEARCH_DSN
 //      skip-if-missing 门） ----
 
