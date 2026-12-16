@@ -115,7 +115,7 @@
 
 **分支** `feat/handoff-team-pool`（worktree `/private/tmp/lt-pool-wt`，BASE `4f98fc19`，尖端见提交链），SDD 账本 `.superpowers/sdd/2026-12-16-handoff-team-pool/progress.md`。
 
-**提交链（九任务 + 两轮行为修复）**：迁移 `2b32a049`+`6272a095`（fix1 残态探针）→ types/机械 `c9861f93` → claim/池单 store `b7bcb92c` → serve `4fe5dca6`+`7298ceea`（fix1 超管惰性补查）→ MCP `d67fcef4`+`1e33a5a5`（fix2 B-2 边界文案）→ CLI `79b1d325` → UI `d7806b10`+`b0a0060c`+`5d1e1950`+`a07e7f54`（fix1 改派独立键）→ 套件 `4f54626c`（fix2 ui-verify 用例随动）。
+**提交链（九任务 + 两轮行为修复）**：迁移 `2b32a049`+`6272a095`（fix1 残态探针）→ types/机械 `c9861f93` → claim/池单 store `b7bcb92c` → serve `4fe5dca6`+`7298ceea`（fix1 超管惰性补查）→ MCP `d67fcef4`+`1e33a5a5`（fix2 B-2 边界文案）→ CLI `79b1d325` → UI+hook `d7806b10`+`b0a0060c`+`5d1e1950`+`a07e7f54`（fix1 改派独立键；hook 在 `b0a0060c`/`a07e7f54` 两提交）→ 套件 `4f54626c`（fix2 ui-verify 用例随动）。
 
 **门读数**：全量门 **2368 / 98 目标 ALL PASS**（462s，worktree 独立缓存，PG 真库臂实跑；§3.1 校准待合并点复跑）；ui-verify **599/599**（双形态全套件，套件用例随建单表单新「团队池」字段随动一次）；行为门读数进 testing §2.12（两语）——B-1 5/5、B-3 5/5+B-3′ 5/5（Bash 真在工具集的补充臂）、**B-2 按登记口径不过**（详见下 Ruling ③）。
 
