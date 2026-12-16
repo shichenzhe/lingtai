@@ -27,8 +27,8 @@ impl PgStore {
         sqlx::query(
             "INSERT INTO handoffs (id, from_user, from_machine, from_agent, to_user, \
                  to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
-                 parent_handoff_id, status, created_at, accepted_at, closed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', $13, NULL, NULL)",
+                 parent_handoff_id, status, created_at, accepted_at, closed_at, to_team)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', $13, NULL, NULL, $14)",
         )
         .bind(&id)
         .bind(&h.from_user)
@@ -43,6 +43,7 @@ impl PgStore {
         .bind(serde_json::to_string(&h.session_refs)?)
         .bind(&h.parent_handoff_id)
         .bind(&now)
+        .bind(&h.to_team)
         .execute(&self.pool)
         .await
         .context("insert handoff")?;
@@ -54,6 +55,7 @@ impl PgStore {
             to_user: h.to_user.clone(),
             to_machine: h.to_machine.clone(),
             to_agent: h.to_agent.clone(),
+            to_team: h.to_team.clone(),
             note: h.note.clone(),
             docs: h.docs.clone(),
             memory_snapshots: h.memory_snapshots.clone(),
@@ -320,10 +322,10 @@ impl PgStore {
 }
 
 /// handoffs 表查询列（顺序与 [`row_to_handoff`] 取列对应，sqlite
-/// `HANDOFF_COLS` 同形）。
+/// `HANDOFF_COLS` 同形；`to_team` 尾列 = v30 ALTER 后的物理列序）。
 const HANDOFF_COLS: &str = "id, from_user, from_machine, from_agent, to_user, \
      to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
-     parent_handoff_id, status, created_at, accepted_at, closed_at";
+     parent_handoff_id, status, created_at, accepted_at, closed_at, to_team";
 
 /// 行 → [`HandoffRecord`]（sqlite 同名 fn 同形）：四个 JSON TEXT 列解析
 /// 失败 → 数据损坏 `CoreError::Invalid`（tags/sources 先例）；status 坏值
@@ -356,6 +358,7 @@ fn row_to_handoff(r: &sqlx::postgres::PgRow) -> anyhow::Result<HandoffRecord> {
         created_at: r.try_get(13).context("decode handoffs.created_at")?,
         accepted_at: r.try_get(14).context("decode handoffs.accepted_at")?,
         closed_at: r.try_get(15).context("decode handoffs.closed_at")?,
+        to_team: r.try_get(16).context("decode handoffs.to_team")?,
     })
 }
 

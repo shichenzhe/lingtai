@@ -2,10 +2,11 @@
 use super::*;
 
 impl SqliteStore {
-    /// handoffs 表查询列（顺序与 [`SqliteStore::row_to_handoff`] 对应）。
+    /// handoffs 表查询列（顺序与 [`SqliteStore::row_to_handoff`] 对应；
+    /// `to_team` 尾列 = v29 表重建后的物理列序）。
     const HANDOFF_COLS: &str = "id, from_user, from_machine, from_agent, to_user, \
          to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
-         parent_handoff_id, status, created_at, accepted_at, closed_at";
+         parent_handoff_id, status, created_at, accepted_at, closed_at, to_team";
 
     /// 行 → [`HandoffRecord`]：四个 JSON TEXT 列解析失败 → 数据损坏
     /// `CoreError::Invalid`（tags/sources 先例，[`from_sql_conv`] 包装）；
@@ -45,6 +46,7 @@ impl SqliteStore {
             created_at: r.get(13)?,
             accepted_at: r.get(14)?,
             closed_at: r.get(15)?,
+            to_team: r.get(16)?,
         })
     }
 
@@ -86,8 +88,8 @@ impl SqliteStore {
         conn.execute(
             "INSERT INTO handoffs (id, from_user, from_machine, from_agent, to_user, \
                  to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
-                 parent_handoff_id, status, created_at, accepted_at, closed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, NULL, NULL)",
+                 parent_handoff_id, status, created_at, accepted_at, closed_at, to_team)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, NULL, NULL, ?14)",
             params![
                 id,
                 h.from_user,
@@ -102,6 +104,7 @@ impl SqliteStore {
                 serde_json::to_string(&h.session_refs)?,
                 h.parent_handoff_id,
                 now,
+                h.to_team,
             ],
         )?;
         Ok(HandoffRecord {
@@ -112,6 +115,7 @@ impl SqliteStore {
             to_user: h.to_user.clone(),
             to_machine: h.to_machine.clone(),
             to_agent: h.to_agent.clone(),
+            to_team: h.to_team.clone(),
             note: h.note.clone(),
             docs: h.docs.clone(),
             memory_snapshots: h.memory_snapshots.clone(),

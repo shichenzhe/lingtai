@@ -25,7 +25,8 @@ async fn seed_note(lt: &Lingtai, to_user: &str) -> HandoffRecord {
             from_user: "alice".into(),
             from_machine: Some("mac-a".into()),
             from_agent: Some("claude-code".into()),
-            to_user: to_user.into(),
+            to_user: Some(to_user.into()),
+            to_team: None,
             to_machine: Some("mac-b".into()),
             to_agent: None,
             note: serde_json::json!({

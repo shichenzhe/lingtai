@@ -508,7 +508,8 @@ fn purge_handoff(from: &str, to: &str) -> NewHandoff {
         from_user: from.into(),
         from_machine: None,
         from_agent: None,
-        to_user: to.into(),
+        to_user: Some(to.into()),
+        to_team: None,
         to_machine: None,
         to_agent: None,
         note: serde_json::json!({
@@ -1054,8 +1055,8 @@ async fn purge_user_data_full_scope_equivalent_across_backends() {
         let all = b.list_handoffs_all(&[]).await.unwrap();
         assert_eq!(all.len(), 1, "[{name}] 纯他人交接保留");
         assert_eq!(
-            (all[0].from_user.as_str(), all[0].to_user.as_str()),
-            ("u2", "u3")
+            (all[0].from_user.as_str(), all[0].to_user.as_deref()),
+            ("u2", Some("u3"))
         );
         assert_eq!(
             all[0].id, hb.id,

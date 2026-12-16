@@ -24,7 +24,8 @@ async fn handoff_v13_migration_and_crud() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: Some("claude-code".into()),
-            to_user: "bob".into(),
+            to_user: Some("bob".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"}),
@@ -64,7 +65,8 @@ async fn handoff_v13_migration_and_crud() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "alice".into(),
+            to_user: Some("alice".into()),
+            to_team: None,
             to_machine: Some("mac-1".into()),
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -85,7 +87,8 @@ async fn handoff_v13_migration_and_crud() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "alice".into(),
+            to_user: Some("alice".into()),
+            to_team: None,
             to_machine: Some("mac-2".into()),
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -152,7 +155,8 @@ async fn handoff_reachable_positive_and_negative_gates() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "bob".into(),
+            to_user: Some("bob".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -228,7 +232,8 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "bob".into(),
+            to_user: Some("bob".into()),
+            to_team: None,
             to_machine: Some("mac-9".into()),
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -246,7 +251,8 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
             from_user: "bob".into(),
             from_machine: None,
             from_agent: None,
-            to_user: "carol".into(),
+            to_user: Some("carol".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -268,7 +274,8 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
             from_user: "bob".into(),
             from_machine: None,
             from_agent: None,
-            to_user: "carol".into(),
+            to_user: Some("carol".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -302,7 +309,7 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
         .redirect_handoff(&h.id, "carol", HandoffStatus::Pending, "bob")
         .await
         .unwrap();
-    assert_eq!(redirected.to_user, "carol");
+    assert_eq!(redirected.to_user.as_deref(), Some("carol"));
     assert_eq!(redirected.to_machine, None);
     assert_eq!(redirected.to_agent, None);
     assert!(
@@ -378,7 +385,7 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
         .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
         .await
         .unwrap();
-    assert_eq!(accepted_redirect.to_user, "dave");
+    assert_eq!(accepted_redirect.to_user.as_deref(), Some("dave"));
     // redirect username 白名单（大写拒——同 serve auth::valid_username 口径）
     let err = lt
         .store

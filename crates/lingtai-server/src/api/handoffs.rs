@@ -176,9 +176,10 @@ pub(super) async fn handoff_create(
         from_user: me,
         from_machine: req.from_machine,
         from_agent: req.from_agent,
-        to_user: req.to_user.unwrap_or_default(),
+        to_user: Some(req.to_user.unwrap_or_default()),
         to_machine: req.to_machine,
         to_agent: req.to_agent,
+        to_team: None,
         note: req.note,
         docs: req.docs,
         memory_snapshots: req.memory_snapshots,
@@ -309,7 +310,9 @@ pub(super) async fn handoff_detail(
         None => (DEFAULT_OWNER.to_string(), true),
     };
     match st.lt.store.get_handoff(&id).await {
-        Ok(Some(rec)) if is_super || rec.from_user == me || rec.to_user == me => {
+        Ok(Some(rec))
+            if is_super || rec.from_user == me || rec.to_user.as_deref() == Some(me.as_str()) =>
+        {
             let mut dto = HandoffDto::of_record(&rec);
             match handoff_declined(&st, &id).await {
                 Ok(d) => dto["declined"] = d.unwrap_or(serde_json::Value::Null),
@@ -387,7 +390,7 @@ pub(crate) async fn handoff_action_ctx(
         Ok(None) => return Err(handoff_not_found(id)),
         Err(e) => return Err(error_response(e)),
     };
-    if !(is_super || rec.from_user == me || rec.to_user == me) {
+    if !(is_super || rec.from_user == me || rec.to_user.as_deref() == Some(me.as_str())) {
         return Err(handoff_not_found(id));
     }
     let actor = user_mgmt_actor(auth, headers);
@@ -413,8 +416,8 @@ pub(crate) async fn audit_handoff_event(
     }
 }
 
-/// handoff 动作公共 payload 键：标识三件套（id/from_user/to_user）——
-/// redirected 另附 old_to/new_to、declined 另附 reason，均不含快照内容。
+/// handoff 动作公共 payload 键：标识四键（id/from_user/to_user/to_team）
+/// ——redirected 另附 old_to/new_to、declined 另附 reason，均不含快照内容。
 pub(crate) fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
     rec.event_payload()
 }
@@ -432,7 +435,7 @@ pub(super) async fn handoff_accept(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if rec.to_user != me {
+    if rec.to_user.as_deref() != Some(me.as_str()) {
         return handoff_forbidden(format!("handoff {id}: accept 仅受赠人（to_user）可操作"));
     }
     match st
@@ -661,7 +664,7 @@ pub(super) async fn handoff_decline(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if rec.to_user != me {
+    if rec.to_user.as_deref() != Some(me.as_str()) {
         return handoff_forbidden(format!("handoff {id}: decline 仅受赠人（to_user）可操作"));
     }
     if rec.status != HandoffStatus::Pending {

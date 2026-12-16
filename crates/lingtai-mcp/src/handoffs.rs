@@ -39,7 +39,8 @@ pub struct HandoffBase {
     pub from_machine: Option<String>,
     #[serde(default)]
     pub from_agent: Option<String>,
-    pub to_user: String,
+    /// 受赠人（池单 = null，见 to_team）；与 REST DTO 同形可空序列化。
+    pub to_user: Option<String>,
     #[serde(default)]
     pub to_machine: Option<String>,
     #[serde(default)]
@@ -134,7 +135,7 @@ pub struct HandoffAcceptOutcome {
 
 /// 可见性门（REST 同款）：发起人 / 受赠人 / 超管可见，其余按不在场处理。
 pub(crate) fn handoff_visible(rec: &HandoffRecord, me: &str, is_super: bool) -> bool {
-    is_super || rec.from_user == me || rec.to_user == me
+    is_super || rec.from_user == me || rec.to_user.as_deref() == Some(me)
 }
 
 /// JSON 数组的元素数；非数组形态（脏行防御）计 0。
@@ -283,7 +284,8 @@ mod handoff_identity_tests {
                 from_user: "alice".into(),
                 from_machine: Some("mac-a".into()),
                 from_agent: None,
-                to_user: to_user.into(),
+                to_user: Some(to_user.into()),
+                to_team: None,
                 to_machine: Some("mac-b".into()),
                 to_agent: None,
                 note: serde_json::json!({

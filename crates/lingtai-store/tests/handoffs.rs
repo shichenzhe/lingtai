@@ -44,7 +44,8 @@ fn nh_cross_user() -> NewHandoff {
         from_user: "alice".into(),
         from_machine: Some("mac-1".into()),
         from_agent: Some("claude-code".into()),
-        to_user: "bob".into(),
+        to_user: Some("bob".into()),
+        to_team: None,
         to_machine: None,
         to_agent: None,
         note: note_full(),
@@ -61,7 +62,8 @@ fn nh_minimal(from: &str, to: &str) -> NewHandoff {
         from_user: from.into(),
         from_machine: None,
         from_agent: None,
-        to_user: to.into(),
+        to_user: Some(to.into()),
+        to_team: None,
         to_machine: None,
         to_agent: None,
         note: note_empty(),
@@ -110,7 +112,8 @@ async fn assert_crud_state_machine_lists(sb: &dyn StoreBackend) {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "alice".into(),
+            to_user: Some("alice".into()),
+            to_team: None,
             to_machine: Some("mac-1".into()),
             to_agent: None,
             ..nh_minimal("alice", "alice")
@@ -243,7 +246,8 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
     let err = sb
         .create_handoff(&NewHandoff {
             from_user: "bob".into(),
-            to_user: "carol".into(),
+            to_user: Some("carol".into()),
+            to_team: None,
             parent_handoff_id: Some("ghost".into()),
             ..nh_minimal("bob", "carol")
         })
@@ -254,7 +258,8 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
     let child = sb
         .create_handoff(&NewHandoff {
             from_user: "bob".into(),
-            to_user: "carol".into(),
+            to_user: Some("carol".into()),
+            to_team: None,
             parent_handoff_id: Some(h.id.clone()),
             ..nh_minimal("bob", "carol")
         })
@@ -288,7 +293,7 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
         .redirect_handoff(&h.id, "carol", HandoffStatus::Pending, "bob")
         .await
         .unwrap();
-    assert_eq!(redirected.to_user, "carol");
+    assert_eq!(redirected.to_user.as_deref(), Some("carol"));
     assert_eq!(redirected.to_machine, None);
     assert_eq!(redirected.to_agent, None);
     assert_eq!(
@@ -347,7 +352,7 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
         .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
         .await
         .unwrap();
-    assert_eq!(accepted_redirect.to_user, "dave");
+    assert_eq!(accepted_redirect.to_user.as_deref(), Some("dave"));
     // redirect username 白名单（大写拒——同 serve auth::valid_username 口径）
     let err = sb
         .redirect_handoff(&h.id, "Carol", HandoffStatus::Accepted, "bob")

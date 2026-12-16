@@ -546,7 +546,8 @@ async fn seed_handoff(
             from_user: from.into(),
             from_machine: Some(machine.into()),
             from_agent: Some("claude-code".into()),
-            to_user: to.into(),
+            to_user: Some(to.into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({

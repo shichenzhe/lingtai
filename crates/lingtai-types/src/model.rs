@@ -412,9 +412,12 @@ pub struct NewHandoff {
     pub from_user: String,
     pub from_machine: Option<String>,
     pub from_agent: Option<String>,
-    pub to_user: String,
+    /// 受赠人；`None` = 团队池单（to_team 必填，创建面缺省物化）。
+    pub to_user: Option<String>,
     pub to_machine: Option<String>,
     pub to_agent: Option<String>,
+    /// 团队池 scope（`team:<code>`）；与 to_user 互斥（validators 拒同传）。
+    pub to_team: Option<String>,
     pub note: serde_json::Value,
     pub docs: serde_json::Value,
     pub memory_snapshots: serde_json::Value,
@@ -432,9 +435,12 @@ pub struct HandoffRecord {
     pub from_user: String,
     pub from_machine: Option<String>,
     pub from_agent: Option<String>,
-    pub to_user: String,
+    /// 受赠人；`None` = 团队池单（认领前 to_user 恒空）。
+    pub to_user: Option<String>,
     pub to_machine: Option<String>,
     pub to_agent: Option<String>,
+    /// 团队池 scope（`team:<code>`）；池单出身标记，认领后保留。
+    pub to_team: Option<String>,
     pub note: serde_json::Value,
     pub docs: serde_json::Value,
     pub memory_snapshots: serde_json::Value,
@@ -447,13 +453,14 @@ pub struct HandoffRecord {
 }
 
 impl HandoffRecord {
-    /// handoff.* 审计事件的公共 payload 键（id/from_user/to_user 三件套）
-    /// ——serve 与 MCP direct 两面同引，防事件形状漂移。
+    /// handoff.* 审计事件的公共 payload 键（id/from_user/to_user/to_team
+    /// 四键）——serve 与 MCP direct 两面同引，防事件形状漂移。
     pub fn event_payload(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
             "from_user": self.from_user,
             "to_user": self.to_user,
+            "to_team": self.to_team,
         })
     }
 }

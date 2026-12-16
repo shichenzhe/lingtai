@@ -842,7 +842,7 @@ impl MemoryBackend for DirectBackend {
             .await?
             .filter(|rec| handoff_visible(rec, user, is_super))
             .ok_or_else(|| CoreError::Invalid(format!("handoff {id} not found")))?;
-        if rec.to_user != user {
+        if rec.to_user.as_deref() != Some(user) {
             return Err(CoreError::Invalid(format!(
                 "handoff {id}: accept is recipient-only (to_user)"
             ))

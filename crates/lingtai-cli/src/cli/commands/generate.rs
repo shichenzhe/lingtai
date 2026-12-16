@@ -353,7 +353,8 @@ pub(crate) struct HandoffListRow {
     from_user: String,
     from_machine: Option<String>,
     from_agent: Option<String>,
-    to_user: String,
+    /// 受赠人（REST DTO 可空序列化；团队池单 = null，收窄谓词按 as_deref 等值）。
+    to_user: Option<String>,
     to_machine: Option<String>,
     to_agent: Option<String>,
     note: serde_json::Value,
@@ -509,7 +510,7 @@ pub(crate) fn filter_handoff_rows(
                 row.to_agent.as_deref(),
                 machine,
                 agent,
-            ) && trust_me.is_none_or(|me| row.to_user == me)
+            ) && trust_me.is_none_or(|me| row.to_user.as_deref() == Some(me))
         })
         .collect()
 }
@@ -1757,7 +1758,7 @@ mod tests {
             from_user: "alice".into(),
             from_machine: Some("mac-a".into()),
             from_agent: None,
-            to_user: "default".into(),
+            to_user: Some("default".into()),
             to_machine: None,
             to_agent: None,
             note,
@@ -1921,9 +1922,10 @@ mod tests {
                 from_user: from_user.into(),
                 from_machine: Some("mac-a".into()),
                 from_agent: Some("claude-code".into()),
-                to_user: to_user.into(),
+                to_user: Some(to_user.into()),
                 to_machine: to_machine.map(str::to_string),
                 to_agent: to_agent.map(str::to_string),
+                to_team: None,
                 note: serde_json::json!({
                     "state": "现状。", "decisions": "决策。",
                     "next_steps": "下一步。", "pitfalls": "坑。"
