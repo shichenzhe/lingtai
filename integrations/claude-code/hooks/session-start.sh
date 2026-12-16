@@ -41,7 +41,7 @@ if [ -n "$due_list" ]; then
   echo "$due_list"
   echo "读详情调用 MCP 工具 memory_get（id 即每行冒号前的标识）；处理完成后调用 reminder_ack 摘除提醒；与本会话无关的，向用户确认不再需要后再 ack——未 ack 的提醒会一直保留，每次会话启动都会出现。"
 fi
-# 交接单注入（有才输出——零噪音契约同上）：其他用户发给我的活跃交接单目录
+# 交接单注入（有才输出——零噪音契约同上）：发给我与我的团队池的活跃交接单目录
 # （待接手 pending 与已接手 accepted 都在，条目带状态）。正文是对端用户写的
 # 内容：只呈现、不催办——接手与否由用户决定。
 handoffs="$(lingtai handoff inbox --limit 5 2>/dev/null || true)"
