@@ -159,7 +159,7 @@ pub(super) async fn add_memory(
 // ---- 审核/版本端点（走门面：store 写成功后同步索引） ----
 
 /// PATCH /api/memories/{id}：部分更新——body 中出现的字段更新
-/// （title/body/tags/confidence/type），未出现的字段保留旧值（scope/status/
+/// （title/body/tags/confidence/type/pinned），未出现的字段保留旧值（scope/status/
 /// sources 不经 PATCH）；版本链 +1，actor 取 [`ScopeGuard::actor`]（有身份
 /// `human:<user>`；无鉴权态回落 `x-lingtai-actor` 头）。
 /// merged 携带 get 时刻的 status：get→act 之间被并发归档时，store 层
@@ -195,6 +195,9 @@ pub(super) struct PatchMemoryRequest {
     /// （显式清空不做双态，同 expires_at）。非法形态 400。
     #[serde(default)]
     occurred_at: Option<String>,
+    /// 置顶位——传 `true` / `false` 即置值；不传 = 保留旧值。
+    #[serde(default)]
+    pinned: Option<bool>,
 }
 
 pub(super) async fn patch_memory(
@@ -264,7 +267,7 @@ pub(super) async fn patch_memory(
             trigger_at,
             fired_at,
             occurred_at,
-            pinned: None,
+            pinned: req.pinned,
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
@@ -1075,6 +1078,10 @@ pub(super) struct UpsertBySourceRequest {
     /// 生效（同 body 的 no-op 早退在归一之前）。
     #[serde(default)]
     occurred_at: Option<String>,
+    /// 置顶位（可选）——import（本家 mirror 格式）读回透传，语义同 PATCH：
+    /// 传入即设、不传保旧。
+    #[serde(default)]
+    pinned: Option<bool>,
 }
 
 /// upsert 的分支结果（created/skipped 两个响应字段 + 是否需要重嵌的单点真源）。
@@ -1215,7 +1222,7 @@ pub(super) async fn upsert_by_source(
                         Some(raw) => Some(lingtai_store::backend::normalize_occurred_at(raw)?),
                         None => None,
                     },
-                    pinned: None,
+                    pinned: req.pinned,
                 };
                 let updated = lt
                     .update(
@@ -1259,7 +1266,7 @@ pub(super) async fn upsert_by_source(
                         trigger_at: req.trigger_at.clone().filter(|s| !s.trim().is_empty()),
                         fired_at: req.fired_at.clone().filter(|s| !s.trim().is_empty()),
                         occurred_at: req.occurred_at.clone(),
-                        pinned: None,
+                        pinned: req.pinned,
                     })
                     .await?;
                 Ok(UpsertAction::Created(m))

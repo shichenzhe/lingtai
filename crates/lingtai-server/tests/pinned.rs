@@ -142,3 +142,90 @@ async fn list_filters_by_pinned() {
     let (status, _) = req(&app, "GET", "/api/memories?source=lt:t:x&pinned=true", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "与 source 不同现");
 }
+
+#[tokio::test]
+async fn patch_sets_and_clears_pinned() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+    let m = seed(&lt, "可置顶的行", false).await;
+    let uri = format!("/api/memories/{}", m.id);
+
+    let (status, v) = req(&app, "PATCH", &uri, Some(r#"{"pinned":true}"#.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["pinned"], true, "响应带置顶后的 DTO");
+    let got = lt.get(&m.id).await.unwrap().unwrap();
+    assert!(got.pinned, "库里已置顶");
+
+    let (status, v) = req(
+        &app,
+        "PATCH",
+        &uri,
+        Some(r#"{"body":"改过的正文"}"#.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["pinned"].as_bool(), v["body"].as_str()),
+        (Some(true), Some("改过的正文")),
+        "不传 pinned 的 PATCH 不动置顶位"
+    );
+
+    let (status, v) = req(&app, "PATCH", &uri, Some(r#"{"pinned":false}"#.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["pinned"], false, "取消置顶");
+
+    let (status, _) = req(
+        &app,
+        "PATCH",
+        "/api/memories/01JUNKNOWN0000000000000000",
+        Some(r#"{"pinned":true}"#.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "未知 id 404");
+}
+
+#[tokio::test]
+async fn upsert_by_source_carries_pinned() {
+    let dir = DataDir::new();
+    let (_lt, app) = state_with(dir.path());
+    // mtime 取远未来（2101 年起）：仲裁拿条目的 modified_at 比请求 mtime，
+    // 取 1970 年的值会被判成旧内容拒更新（skipped_stale），走不到 update 分支。
+    // (请求体, 这次是否新建, 这次之后库里置顶行应有几条)
+    let calls = [
+        (
+            r#"{"source":"lt:import:a","body":"第一版","scope":"personal:hjx","mtime":4102444801,"pinned":true}"#,
+            true,
+            1usize,
+        ),
+        (
+            r#"{"source":"lt:import:a","body":"第二版","scope":"personal:hjx","mtime":4102444802,"pinned":true}"#,
+            false,
+            1,
+        ),
+        (
+            r#"{"source":"lt:import:a","body":"第三版","scope":"personal:hjx","mtime":4102444803}"#,
+            false,
+            1,
+        ),
+        (
+            r#"{"source":"lt:import:a","body":"第四版","scope":"personal:hjx","mtime":4102444804,"pinned":false}"#,
+            false,
+            0,
+        ),
+    ];
+    for (body, created, want) in calls {
+        let (status, v) = req(
+            &app,
+            "POST",
+            "/api/memories/upsert-by-source",
+            Some(body.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["created"], created, "{v}");
+        assert_eq!(v["skipped_stale"], false, "必须真走到写入分支：{v}");
+        let (status, v) = req(&app, "GET", "/api/memories?pinned=true", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v.as_array().unwrap().len(), want, "置顶行数：{v}");
+    }
+}
