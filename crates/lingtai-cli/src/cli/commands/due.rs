@@ -107,6 +107,7 @@ mod tests {
             tags: vec![],
             sources: vec![],
             modified_at: "2026-12-14T00:00:00Z".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
             occurred_at: "2026-12-14T00:00:00Z".into(),
             expires_at: None,
             trigger_at: Some("2020-01-01T00:00:00.000000000Z".into()),

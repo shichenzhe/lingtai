@@ -707,6 +707,7 @@ fn distilled_hit(id: &str, sources: &[&str]) -> MemoryDto {
         tags: vec![],
         sources: sources.iter().map(|s| s.to_string()).collect(),
         modified_at: "2026-01-01T00:00:00Z".to_string(),
+        created_at: "2026-01-01T00:00:00Z".into(),
         occurred_at: "2026-01-01T00:00:00Z".to_string(),
         expires_at: None,
         trigger_at: None,
