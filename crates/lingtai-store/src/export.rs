@@ -214,6 +214,7 @@ fn scope_dir(scope: &str) -> Option<String> {
 /// `fired_at`（无 trigger 不出键——零漂移）；fired 状态一并导出，
 /// 导入还原后不重复触发（逃生舱闭环语义）。
 /// `occurred_at` 仅在发生时间 ≠ 创建时间时出键（mirror 读回透传）。
+/// `pinned` 仅在置顶时出键（mirror 读回透传）。
 pub fn memory_md(m: &Memory) -> String {
     let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string());
     let sources = serde_json::to_string(&m.sources).unwrap_or_else(|_| "[]".to_string());
@@ -241,6 +242,9 @@ pub fn memory_md(m: &Memory) -> String {
     } else {
         String::new()
     };
+    // 置顶位仅在置顶时写键（未置顶 = 缺省语义，写键徒增噪声；读回经
+    // upsert 透传）
+    let pinned_line = if m.pinned { "pinned: true\n" } else { "" };
     format!(
         "---\n\
          type: {}\n\
@@ -251,7 +255,7 @@ pub fn memory_md(m: &Memory) -> String {
          sources: {}\n\
          created: {}\n\
          modified: {}\n\
-         {}{}{}{}\
+         {}{}{}{}{}\
          ---\n\n{}\n",
         m.type_.as_str(),
         m.scope,
@@ -265,6 +269,7 @@ pub fn memory_md(m: &Memory) -> String {
         trigger_line,
         fired_line,
         occurred_line,
+        pinned_line,
         m.body
     )
 }

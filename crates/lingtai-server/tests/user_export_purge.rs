@@ -240,6 +240,7 @@ async fn export_jsonl_kinds_fields_and_headers() {
                     v["occurred_at"].as_str().is_some_and(|s| !s.is_empty()),
                     "occurred_at 恒在"
                 );
+                assert!(v["pinned"].as_bool().is_some(), "pinned 恒在");
                 assert!(v["last_accessed_at"].is_null());
                 // 时间三字段随行（普通行为 null）
                 for k in ["expires_at", "trigger_at", "fired_at"] {
