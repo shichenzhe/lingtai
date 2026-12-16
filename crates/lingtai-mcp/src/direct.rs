@@ -312,6 +312,25 @@ impl DirectBackend {
                 "embed after add failed; vector row missing until next backfill");
         }
     }
+
+    /// 调用者的所属团队（池单 gate 的成员资格判定单源）：花名册全量
+    /// 过滤 user 列、team 升序去重——serve `my_teams_for` 同源语义（本面
+    /// 不依赖 server crate，自带实现；DAO 不做权限判定）。每调用一次
+    /// 查询可接受（交接单量级低）。
+    async fn my_teams_of(&self, me: &str) -> Result<Vec<String>> {
+        let mut teams: Vec<String> = self
+            .lt
+            .store
+            .list_team_members()
+            .await?
+            .into_iter()
+            .filter(|r| r.user == me)
+            .map(|r| r.team)
+            .collect();
+        teams.sort();
+        teams.dedup();
+        Ok(teams)
+    }
 }
 
 fn to_dto(m: &Memory) -> MemoryDto {
@@ -786,9 +805,11 @@ impl MemoryBackend for DirectBackend {
             .await
     }
 
-    /// 交接单目录：超管 / 信任态全量，非超管按会话身份收窄（存储层单点）。
-    /// 无身份 = 信任态，me 恒 `DEFAULT_OWNER`——与 REST 无鉴权分支同值，
-    /// **不是**配置 owner（`[dream] default_user` 不参与判定）。
+    /// 交接单目录：超管 / 信任态全量，非超管按会话身份收窄（存储层
+    /// 单点）——in 收件箱含发给本人的与本人所属团队池的活跃单（out 不
+    /// 含池单支，all 全含）。无身份 = 信任态，me 恒 `DEFAULT_OWNER`
+    /// ——与 REST 无鉴权分支同值，**不是**配置 owner（`[dream]
+    /// default_user` 不参与判定）。
     async fn handoff_list(
         &self,
         direction: &str,
@@ -799,15 +820,18 @@ impl MemoryBackend for DirectBackend {
         let rows = if is_super {
             self.lt.store.list_handoffs_all(&HANDOFF_ACTIVE).await?
         } else {
+            let my_teams = self.my_teams_of(user).await?;
             self.lt
                 .store
-                .list_handoffs(user, &[], direction, &HANDOFF_ACTIVE)
+                .list_handoffs(user, &my_teams, direction, &HANDOFF_ACTIVE)
                 .await?
         };
         Ok(rows.iter().map(HandoffBrief::of_record).collect())
     }
 
-    /// 交接单详情；信任态 me 口径同 [`Self::handoff_list`]。
+    /// 交接单详情；信任态 me 口径同 [`Self::handoff_list`]。可见性门叠
+    /// 池单团队支（活跃池单对目标团队成员可见；超管短路不查花名册——
+    /// 门里 is_super 先中，池单支永不需要）。
     async fn handoff_get(
         &self,
         id: &str,
@@ -815,19 +839,31 @@ impl MemoryBackend for DirectBackend {
         is_super: bool,
     ) -> Result<Option<HandoffDetail>> {
         let user = me.unwrap_or(lingtai_types::DEFAULT_OWNER);
+        let my_teams = if is_super {
+            Vec::new()
+        } else {
+            self.my_teams_of(user).await?
+        };
         Ok(self
             .lt
             .store
             .get_handoff(id)
             .await?
-            .filter(|rec| handoff_visible(rec, user, is_super))
+            .filter(|rec| handoff_visible(rec, user, is_super, &my_teams))
             .as_ref()
             .map(HandoffDetail::of_record))
     }
 
-    /// 接手：可见性门 → 受赠人门 → 幂等短路（已是 accepted）→ store 状态机
-    /// → `handoff.accepted` 审计旁路（REST 同规则：失败仅 warn，主写已提交）。
-    /// 信任态 me 口径同 [`Self::handoff_list`]。
+    /// 接手：可见性门 → 受赠人/池单成员角色门 → 幂等短路（已是
+    /// accepted）→ store CAS 认领 → `handoff.accepted` 审计旁路（REST
+    /// 同规则：失败仅 warn，主写已提交）。信任态 me 口径同
+    /// [`Self::handoff_list`]。角色门 = `to==me ∨ (to_user 缺 ∧ to_team
+    /// ∈ me 的真花名册)`——**超管不豁免也不剥夺**（沿 recipient-only
+    /// 只禁「接他人定向单」；恰是目标团队成员的超管接池单 → 成功，
+    /// REST `7298ceea` 惰性补查的 direct 等价：角色门恒用现查花名册，
+    /// 天然覆盖）。认领统一走 [`StoreBackend::claim_handoff`]（池单
+    /// 物化 to_user、定向单 claimer==原受赠人等值改写；并发认领只有
+    /// 一人成功）。
     async fn handoff_accept(
         &self,
         id: &str,
@@ -835,16 +871,23 @@ impl MemoryBackend for DirectBackend {
         is_super: bool,
     ) -> Result<HandoffAcceptOutcome> {
         let user = me.unwrap_or(lingtai_types::DEFAULT_OWNER);
+        let my_teams = self.my_teams_of(user).await?;
         let rec = self
             .lt
             .store
             .get_handoff(id)
             .await?
-            .filter(|rec| handoff_visible(rec, user, is_super))
+            .filter(|rec| handoff_visible(rec, user, is_super, &my_teams))
             .ok_or_else(|| CoreError::Invalid(format!("handoff {id} not found")))?;
-        if rec.to_user.as_deref() != Some(user) {
+        let can_claim = rec.to_user.as_deref() == Some(user)
+            || (rec.to_user.is_none()
+                && rec
+                    .to_team
+                    .as_deref()
+                    .is_some_and(|t| my_teams.iter().any(|x| x == t)));
+        if !can_claim {
             return Err(CoreError::Invalid(format!(
-                "handoff {id}: accept is recipient-only (to_user)"
+                "handoff {id}: accept is recipient-only (to_user) or a team-pool member (to_team)"
             ))
             .into());
         }
@@ -857,11 +900,7 @@ impl MemoryBackend for DirectBackend {
         let actor = me
             .map(|u| format!("human:{u}"))
             .unwrap_or_else(|| "human:anonymous".to_string());
-        let updated = self
-            .lt
-            .store
-            .set_handoff_status(id, HandoffStatus::Accepted, &actor)
-            .await?;
+        let updated = self.lt.store.claim_handoff(id, user, &actor).await?;
         let e = NewEvent {
             kind: lingtai_memory::events::EVENT_HANDOFF_ACCEPTED.to_string(),
             actor: actor.clone(),
