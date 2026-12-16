@@ -47,9 +47,9 @@ use crate::{AppState, ServeConfig};
 /// 每 tick 的编码批量（水位扫描 limit）。
 pub const ENCODE_BATCH: usize = 20;
 
-/// 压缩边界唤醒的轮询参数：上一轮开轮已满 min_gap 时 poll + settle 是压缩后
-/// 到开轮的最坏时延，不足则等满 min_gap 再探测（标记只延迟不丢失）；settle
-/// 留给同一次采集的其余段落库。
+/// 压缩边界唤醒的轮询参数：上一轮已跑完且开轮已满 min_gap 时 poll + settle
+/// 是采集落库（写标记）到开轮的最坏时延，不足则等满 min_gap 再探测（标记只
+/// 延迟不丢失）；settle 留给同一次采集的其余段落库。
 pub const WAKE: WakePoll = WakePoll {
     poll: Duration::from_secs(5),
     settle: Duration::from_secs(8),
@@ -166,6 +166,7 @@ pub fn spawn_dream_scheduler_with_chat_slot(
 }
 
 /// 同上，唤醒轮询参数由调用方给（集成测试传短时长；生产取 [`WAKE`]）。
+/// `poll` 须非零——零会让 tokio 的 interval 在首次取拍时 panic。
 pub fn spawn_dream_scheduler_with_wake(
     state: AppState,
     cfg: &ServeConfig,

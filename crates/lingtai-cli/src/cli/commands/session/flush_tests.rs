@@ -929,6 +929,13 @@ async fn legacy_snapshots_land_before_fresh_pending_records() {
     );
     let reqs = srv.received_requests().await.unwrap();
     assert_eq!(reqs.len(), 2);
+    for req in &reqs {
+        let body = serde_json::from_slice::<serde_json::Value>(&req.body).unwrap();
+        assert!(
+            body["payload"].get("compact").is_none(),
+            "旧快照与新登记都是普通记录，不带 compact 键"
+        );
+    }
     let text = |i: usize| String::from_utf8_lossy(&reqs[i].body).into_owned();
     assert!(
         text(0).contains("old snapshot line") && text(1).contains("new line"),

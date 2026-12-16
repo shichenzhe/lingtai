@@ -1117,7 +1117,8 @@ async fn wake_marker_runs_a_round_long_before_the_timer() {
     let slot: DreamChatsSlot =
         std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(&cfg.llm)));
     let task = spawn_dream_scheduler_with_wake(state.clone(), &cfg, slot, quick_wake());
-    // 等开机的首轮定时轮跑完（库里没有会话，它什么都不做）
+    // 留出时间让开机的首轮定时轮先跑——首轮恒为定时轮，此后置的标记才走
+    // 唤醒轮（断言本身证不了它跑完：库里没有会话时水位恒为 None）
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
         state
@@ -1183,7 +1184,8 @@ async fn wake_marker_runs_a_round_long_before_the_timer() {
     task.abort();
 }
 
-/// 生产轮询参数钉死：5 + 8 = 压缩后到开轮的最坏时延 13 秒；唤醒轮至多每分钟一轮。
+/// 生产轮询参数钉死：5 + 8 = 采集落库（写标记）到开轮的最坏时延 13 秒；唤醒轮
+/// 至多每分钟一轮。
 #[test]
 fn wake_poll_production_values_are_pinned() {
     assert_eq!(

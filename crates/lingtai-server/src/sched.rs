@@ -108,7 +108,8 @@ where
             let marker = tokio::select! {
                 biased;
                 _ = ticker.tick() => {
-                    // 定时轮也取走标记：轮内会处理全部新内容，留着只会多开一轮
+                    // 定时轮也取走标记：新内容这一轮就开始处理（encode 每轮有批量
+                    // 上限，余段下一轮接着），留着只会多开一轮
                     if let Err(e) = take_wake(&mut state).await {
                         tracing::warn!(error = %e, "{} scheduler: 取走唤醒标记失败（本轮照跑）", sched_name);
                     }

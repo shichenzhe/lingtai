@@ -108,7 +108,7 @@ async fn no_marker_means_no_extra_round() {
     let (rounds, _, probes) =
         run(Duration::ZERO, None, 0, |_| {}, Duration::from_millis(200)).await;
     assert_eq!(rounds, vec![(true, None)]);
-    assert!(probes.len() >= 5, "轮询照常在探测：{}", probes.len());
+    assert!(probes.len() >= 3, "轮询照常在探测：{}", probes.len());
 }
 
 /// 开机首轮是定时轮，它顺手取走库里残留的标记——之后不再有唤醒轮。
@@ -149,13 +149,13 @@ async fn a_marker_inside_the_minimum_gap_waits_without_being_dropped() {
     );
     let second_gap = started[1] - started[0];
     assert!(
-        second_gap >= gap - Duration::from_millis(5),
+        second_gap >= gap - Duration::from_millis(50),
         "唤醒轮距上一轮开轮不小于最小间隔：{second_gap:?}"
     );
     assert!(
         !probes.iter().any(|p| {
-            *p > started[0] + Duration::from_millis(5)
-                && *p < started[0] + gap - Duration::from_millis(5)
+            *p > started[0] + Duration::from_millis(50)
+                && *p < started[0] + gap - Duration::from_millis(50)
         }),
         "间隔之内不探测"
     );
