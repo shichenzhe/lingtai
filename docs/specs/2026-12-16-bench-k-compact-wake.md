@@ -1,6 +1,6 @@
 # 批 K：压缩边界联动 dream（bench-k-compact-wake）
 
-> 状态：规格定稿，待实施。基线 main `741cff77`，分支 `bench-k-compact-wake`，工作树 `/private/tmp/lt-bench-k-wt`。
+> 状态：实施完成、四门读数已取，停在合并确认点（未合并、未推送）。基线 main `741cff77`，分支 `bench-k-compact-wake`，工作树 `/private/tmp/lt-bench-k-wt`；执行轨迹、改判与门读数见 §八。
 > 来源：letta-code 第二轮对比的两条真差距之一。姊妹批：批 L（置顶记忆档，叠放于本批尖端）。
 
 ## 一、事实（开工前核实；行号对 `741cff77`）
@@ -168,7 +168,7 @@ hooks 经 `include_str!` 嵌入、逐字节写进 `~/.lingtai/hooks/`：**升级
 
 | 变异 | 预期变红 |
 |---|---|
-| m1 handler 不置标记 | capture 集成测试、唤醒集成测试 |
+| m1 handler 不置标记 | capture 集成测试的置标记正用例（唤醒集成测试不红——它直接置标记、不经 capture；两跳之间是同一个常量 `lingtai_dream::WAKE_KEY`，端到端由行为门 K-B1 / K-B2 证） |
 | m2 `take_wake` 改成只读不取 | `tests/dream_sched.rs` 的「标记取走即消费」断言（`sched_tests.rs` 用的是假取标记、不红——终审更正） |
 | m3 去掉图片描述不完整守卫 | 「不完整不投递」用例 |
 | m4 hook 登记行挪到取索引之后 | 「登记先于取索引」用例 |
@@ -181,7 +181,7 @@ hooks 经 `include_str!` 嵌入、逐字节写进 `~/.lingtai/hooks/`：**升级
 |---|---|---|---|---|
 | **K-B1** 压缩标记唤醒提炼（两臂配对） | 压缩标记的采集能否让 dream 在秒级开轮；无标记是否不动 | SQLite 临时库，`schedule_secs = 3600`，`audit_on_write = false`。前台 `session flush --drain` 投同一份真实会话文件的两个登记：压缩臂 `--compact`、对照臂不带。读数 Δ = 桩端点首个 chat 请求时刻 − 首个 capture 请求时刻；对照臂读 60 秒观察窗内的 chat 请求数 | 压缩臂两遍 Δ ≤ 20 秒；对照臂两遍请求数 = 0 | 约 5 分钟 |
 | **K-B2** 跨进程唤醒 | api 角色收采集、worker 角色跑 dream 时是否成立 | 私有 PG 库同库两个 serve：`role = "api"`（收 capture）与 `role = "worker"`（`schedule_secs = 3600`，桩 chat）。读数同 K-B1；另看 api 进程无 `dream scheduler started` 日志 | worker 侧 Δ ≤ 20 秒，两遍；api 侧无调度日志 | 约 5 分钟 |
-| **K-B3** 真实客户端真链路 + 前提复核（真模型） | 真 Claude Code 压缩能否驱动整条链；压缩时采 + 结束时再采是否不触发改写软失效 | `lingtai install claude-code` 装进隔离 HOME，指向临时 serve（真 chat 模型）。stream-json 无头会话、`CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000`：消息 1 = 含若干可记事实的独白；消息 1 之后先来一轮短问答凑够两个助手响应块（不足两块时自动压缩报 `too_few_groups` 不执行，而 PreCompact 照样触发；须断言 `compact_result == success`，否则这一遍算仪器未命中）；消息 3 = 约 7 万 token 填充；消息 4 =「继续」→ 自动压缩 → PreCompact → 投递 → 唤醒 → encode。(a) 会话仍存活时 `memory_search` 能找回消息 1 的至少一条事实；(b) 结束会话 → SessionEnd 采集后（用 SIGINT；2.1.337 的流式无头会话关 stdin 不退出），`memories.invalidated` 事件里没有该会话的条目；(c) `lingtai session flush --enqueue --compact` 单独量 20 次的耗时 p50 / max | (a) 两遍各至少一条；(b) 两遍零条——**不满足即 FAIL，按 R-K-2 回退**；(c) p50 < 100 毫秒，只作读数 | 约 10 分钟；每遍约 30 万输入 token（代理缺省模型）+ 一轮 encode 的真模型调用 |
+| **K-B3** 真实客户端真链路 + 前提复核（真模型） | 真 Claude Code 压缩能否驱动整条链；压缩时采 + 结束时再采是否不触发改写软失效 | `lingtai install claude-code` 装进隔离 HOME，指向临时 serve（真 chat 模型）。stream-json 无头会话、`CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000`：消息 1 = 含若干可记事实的独白；消息 1 之后先来一轮短问答凑够两个助手响应块（不足两块时自动压缩报 `too_few_groups` 不执行，而 PreCompact 照样触发；须断言 `compact_result == success`，否则这一遍算仪器未命中）；消息 3 = 约 7 万 token 填充；消息 4 =「继续」→ 自动压缩 → PreCompact → 投递 → 唤醒 → encode。(a) 会话仍存活时 `memory_search` 能找回消息 1 的至少一条事实；(b) 结束会话 → SessionEnd 采集后（用 SIGINT；2.1.337 的流式无头会话关 stdin 不退出），`memories.invalidated` 事件里没有该会话的条目；(c) `lingtai session flush --enqueue --compact` 单独量 20 次的耗时 p50 / max | (a) 两遍各至少一条；(b) 两遍零条——**不满足即 FAIL，按 R-K-2 回退**；(c) p50 < 100 毫秒，只作读数 | 预估约 10 分钟；每遍约 30 万输入 token（代理缺省模型）+ 一轮 encode 的真模型调用（实测见 §八） |
 | **K-B4** 静置期覆盖（只记读数） | 8 秒静置期能否覆盖长会话的逐段上送 | ≥ 40 段的会话文件走压缩臂，读「首段 capture 请求 → 末段 capture 请求」的跨度与唤醒轮开轮时刻；正式读数配 `[llm.embedding]`（未配嵌入时每段上送只有几毫秒，测不到 R-K-7 要覆盖的「逐段上送跨数秒到数十秒」——终审建议） | 不设通过线 | 约 3 分钟 |
 
 K-B1、K-B2 是确定性接线，任一遍不过即 FAIL。K-B3(a) 依赖真模型产出，两遍里找回条数都记；K-B3(b) 是硬线。
@@ -217,4 +217,36 @@ K-B1、K-B2 是确定性接线，任一遍不过即 FAIL。K-B3(a) 依赖真模�
 
 ## 八、收口记档
 
-待实施完成：执行细节与审查轨迹、行为门读数、尖端提交与合并确认点。
+**执行轨迹**（2026-12-16～17；账本 `.superpowers/sdd/2026-12-16-bench-k-compact-wake/progress.md`，不入库）
+
+- 八个任务逐个「实现者 + 审查（规格合规 / 质量双裁决）」：T1 CLI 旗标 → T2 队列记录的压缩位 → T3 投递（每段带键、R-K-9 守卫）→ T4 hook（PreCompact 登记）→ T5 可唤醒循环骨架 → T6 dream 接线 → T7 serve 落标记（capture 处理与用例）→ T8 文档两语。T7+8 审查「规格 ✅、质量 Needs fixes」→ 修复回合 1（`1bb24145`：非 transcript kind 带 `compact` 的负用例、严格布尔负空间补 `1` / `null`、precompact hook 用例钉 `LINGTAI_USER`；`9a5284ed`：时延上界补「上一轮开轮不满一分钟」）→ 范围内复审全部解决。
+- 整分支终审（opus，基线 `741cff77` → `9a5284ed`）：With fixes——0 Critical / 5 Important / 12 Minor。
+- 修复回合 2（`28f7e726` 规格随裁定 → `92c36e30` 撤回继承、守卫不清 failed/ → `97e8af05` 旧版转送断言、容差放宽、注释校正 → `d0726a29` 文档两语 28 处）→ 范围内复审「全部发现已解决，无新的 Critical / Important」；复审留下的一条 Minor（rustdoc 里 panic 的时点）随 `4f08a3d4` 改准。
+
+**终审改判**（均已落地）
+
+- R-K-11 撤回（§六）：「取或」与 R-K-9 合看会丢会话结束的登记。
+- R-K-9 的守卫不清 `failed/` 里的旧失败提示（这次什么都没送出）。
+- 计划把涟漪清单里的 deployment 条目收窄成一行——升级须知与「压缩唤醒跨角色」的部署裁定已补。
+- 文档四处：integrations 两语的路径计数；`schedule_secs` 说明（0 = 连唤醒一并关，≤ 60 秒无唤醒轮）；R-K-9 守卫入档；时延锚点改「采集落库」并补隐含前提（§七 第 11 条）。
+
+**偏离与计划缺陷**（均已裁决）：`--compact` 的 clap 约束双挂；T5 的最小间隔用例改单标记、另补「静置吸收」用例；T7 夹具常量删一个游离引号（`aad3ce7d`）；一个测试名与计划差一个字母；合并派发的简报拼了修订前的旧 T7 段（实现者识破）；修复简报里写了纯 bin crate 不可用的 `--lib` 命令形态。计划文件 `docs/superpowers/plans/2026-12-16-bench-k-compact-wake.md:201` 仍写着已退役的用例名 `compact_flag_survives_a_later_plain_registration`——计划是派发时的过程记录，不再改。
+
+**门**
+
+- 全量门（`d0726a29`）：ALL PASS，2359 通过 / 0 失败 / 0 忽略，98 个目标，383 秒；PG 与 LDAP 真跑。代码尖端 `4f08a3d4` 只比它多一句 rustdoc，补跑 clippy 与 fmt 均干净。
+- 验收 `scripts/accept-m3.sh`（`d0726a29`）：ALL PASS，含 PG 段与两后端等价抽检。
+- 变异核验（`4f08a3d4`）：m1 / m2 / m3 / m4 全部被杀、恢复后转绿。m1 的杀手是 capture 集成测试——唤醒集成测试直接置标记、不经 capture，§5.2 的预期已改准。
+- 行为门（`4f08a3d4` 的发布二进制；每遍新库；期间不跑 cargo；读数全文见 docs/testing.md §2.12）：K-B1 压缩臂 Δ = 11.34 / 11.32 秒、对照臂两遍零请求；K-B2 跨进程 Δ = 11.00 / 11.01 秒，api 侧只写标记、worker 侧开唤醒轮；K-B3 两遍 `compact_result: success`，(a) 找回 7 / 7 与 7 / 7，(b) 点名本会话的失效事件 0 / 0（硬线），(c) 登记 p50 4.50 / 4.68 毫秒、最大 6.76 / 7.02 毫秒；K-B4 短段会话一轮唤醒只提炼 42 段里的前 20 段，长段会话（每段约 1.4 万字符、带嵌入、首末段跨度 83 秒）三轮唤醒提炼 6 + 20 + 16 = 42 段。K-B3 两遍的会话用量：输入 11,285 + 缓存读 9,024、输出 4,447，与输入 88,203、输出 15,731；代理估价 1.87 + 3.06 美元（成本基准未知），另加 serve 侧 encode 的调用。
+
+**尖端与合并确认点**
+
+分支 `bench-k-compact-wake`（基线 main `741cff77`），代码尖端 `4f08a3d4`，收口记档在其上；**停在合并确认点，未合并、未推送**。合并时另做：合并点全量门、`milestones.md`(+zh) 补批次行、`docs/testing.md` §3.1 两语校准（先例同奥卡姆 B～I）。
+
+**留给后续的账**
+
+- 唤醒轮打满 `ENCODE_BATCH` 时重置标记（让余段在 60 秒后的补轮里跟上；代价是积压超过 20 段 / owner 时 dream 从「每轮 20 段」变成「每分钟 20 段」）——报用户裁，不在本批。
+- 守卫跳过的计数面（`DrainReport.skipped` + locales 两语与键集守卫，终审 M-9）；探测出错的 warn 按「首次 + 恢复」去重（M-8）。
+- `crates/lingtai-cli/src/cli/args.rs` 1960 行（含测试模块），距 2000 行上限 40 行——下一个加旗标的批次先把测试模块拆到 `args_tests.rs`。
+- 升级后须重跑 `lingtai install claude-code`：已装的 `precompact.sh` 是旧副本、不登记压缩，`lingtai doctor` 会报脚本与当前版本不一致。
+- K-B1 / K-B2 的全链装置（真 serve + 调度器 + 桩 chat）留在仓库外（`/tmp/lt-bench-k-ctrl/gate/`，待用户清理）——docs/testing.md §4.1 的「全链串联视角不在日常验证面」这条已知缺口，可以用它为基础补一个进仓的冒烟脚本（未做）。
