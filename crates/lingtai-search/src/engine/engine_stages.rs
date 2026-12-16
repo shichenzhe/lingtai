@@ -351,8 +351,13 @@ impl SearchEngine {
                 *score *= 1.0 + b.unwrap_or(0.0) + cw;
                 *score *= tw;
             }
-            // 降序稳定重排：平手保持融合序（a 路 BM25 在前）
-            entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            // 降序重排：平手按 id 升序（确定性次键——平局不随
+            // 毫秒时效差或路序抖动，跨进程可复现）
+            entries.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
         }
         plan.score_by_id = entries.iter().map(|(id, s)| (id.clone(), *s)).collect();
         plan.order = entries.into_iter().map(|(id, _)| id).collect();
