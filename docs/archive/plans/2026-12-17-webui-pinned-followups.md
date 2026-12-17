@@ -8,7 +8,7 @@
 
 **Tech Stack:** 原生 ES Module（零构建链）+ `scripts/ui-verify.sh`（playwright-core 无头 Chromium）。
 
-**Spec:** `docs/specs/2026-12-17-webui-pinned-followups.md`
+**Spec:** `docs/archive/specs/2026-12-17-webui-pinned-followups.md`
 
 ## Global Constraints
 
