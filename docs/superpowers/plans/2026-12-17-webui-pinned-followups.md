@@ -182,7 +182,7 @@ git -C /private/tmp/lt-n2-wt commit -m "feat(webui): 置顶标记补两处——
 
 - [ ] **Step 2: 加详情页三处断言**
 
-置顶面段里 `check("置顶：审核面提案行带「目标已置顶」tag", !!revTags.target, JSON.stringify(revTags.target));` 这一行的正下方、`await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });` 的正上方插入：
+置顶面段里 `check("置顶：审核面提案行带「目标已置顶」tag", !!revTags.target, JSON.stringify(revTags.target));` 这一行的正下方、`await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });` 的正上方插入〔执行订正：任务审查后截图行上移到紧贴该 check 行之后（`76d2c558`）——下面的详情页断言会把页面导航走；现在代码块落在截图行之后〕：
 
 ```js
     // 7+8) 详情页：提案行带「提案」+「目标已置顶」tag，批准确认点明目标与
@@ -220,7 +220,7 @@ git -C /private/tmp/lt-n2-wt commit -m "feat(webui): 置顶标记补两处——
 
 - [ ] **Step 3: 加裁决队列种子与两处断言**
 
-置顶面段里 `await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });` 之后的 `await page.context().close();` 正下方、段的收尾 `}` 之前插入（`mk` / `patchPin` / `approve` 是本块内的助手，`run` / `sq` / `E1` / `rootTok` 在函数层）：
+置顶面段里 `await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });` 之后的 `await page.context().close();` 正下方、段的收尾 `}` 之前插入〔执行订正：截图行上移后，`close` 行的正上方是详情页断言块；插入点不变〕（`mk` / `patchPin` / `approve` 是本块内的助手，`run` / `sq` / `E1` / `rootTok` 在函数层）：
 
 ```js
     // 9) 裁决队列：置顶旧条被新条压过的矛盾对——冲突无 REST 写入口，沿实体图
@@ -268,7 +268,7 @@ git -C /private/tmp/lt-n2-wt commit -m "feat(webui): 置顶标记补两处——
 /private/tmp/lt-n2-wt/scripts/ui-verify.sh --form both --suite pages --bin /private/tmp/lt-n2-target/debug/lingtai
 ```
 
-Expected: 尾行 `== N/N passed ==`、零失败；新五条断言名逐条在场（两形态各一遍 = pages 105 × 2〔执行订正：原稿写 104，漏计新开的 `queue` 页上下文自带的「控制台无报错/无 4xx-5xx」检查〕）。失败时先判是产品问题还是仪器问题（种子身份、等待竞态），报告里写明。
+Expected: 尾行 `== N/N passed ==`、零失败；新五条断言名逐条在场（两形态各一遍 = pages 109 × 2〔执行订正：原稿写 104——漏计新开的 `queue` 页上下文自带的「控制台无报错/无 4xx-5xx」检查；整分支终审修复轮与定向复审修入共加四条断言，见文末〕）。失败时先判是产品问题还是仪器问题（种子身份、等待竞态），报告里写明。
 
 - [ ] **Step 5: 核对改动面并提交**
 
@@ -284,3 +284,12 @@ git -C /private/tmp/lt-n2-wt commit -m "test(ui-verify): 置顶面段加五断�
 ```
 
 提交后核对：`rtk proxy git -C /private/tmp/lt-n2-wt log --oneline -3`、`rtk proxy git -C /private/tmp/lt-n2-wt status --short`（空）、分支仍是 `webui-pinned-followups`。
+
+---
+
+## 修复轮（整分支终审后 `58ba167f` + 定向复审修入 `4969a104`）
+
+终审（opus）With fixes 两条 Important（F-1 归档提案行上的确认文案不实；F-2 规格记档缺口）与十条 Minor 之后，上文两个任务的代码块有三处与源码不再逐字一致——以源码与规格 §二 / §三 / §五 为准：
+
+1. **Task 1 Step 3（`memory-detail.js`）**：3b 的补取条件、3c 的 `propTags`、3e 的确认文案块，前提统一改为模块内谓词 `isLiveProposal`（`status === "pending"` 且带提案指针）——只有 pending 提案行转启用才应用提案，归档的提案行（已应用或被驳回）是历史行，不做标注、确认走通用形态。3e 另加：弹框前重取目标置顶位（失败沿用加载时的值）、确认键用 `rev.st.approve.ok`。`app.css` 加一行 `.lt-modal .lt-confirm-text { white-space: pre-line; }`。定向复审修入再加：目标置位重取期间已有确认框开着（重复点击，或另点了回滚等入口）则本次流程让位——弹框是同一个实例，一次确认会让两份动作一起落地。
+2. **Task 2 Step 2（`suite-pages.cjs`）**：`approveConfirm` 多读确认键文本；两条既有断言改为核完整目标 id 与确认键「批准」；新增四条断言——页面加载后目标才被置顶则弹框前重取跟上、批准后的提案行不再带标注、归档提案行点「启用」走通用文案、重取期间连点「批准启用」只出一份弹框且只发一次状态请求（扣住重取的 GET 再连点）。终态 pages 每形态 109，全套 ui-verify 641/641。
