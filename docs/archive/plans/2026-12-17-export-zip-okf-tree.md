@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace（edition 2024 / Rust 1.91）、axum、`zip` crate（default-features=false, features=["deflate"]）、静态前端（vanilla JS + i18n.js）、scripts/ui-verify。
 
-**Spec:** `docs/specs/2026-12-17-export-zip-okf-tree.md`（本计划从它论证；冲突以 spec 为准）
+**Spec:** `docs/archive/specs/2026-12-17-export-zip-okf-tree.md`（本计划从它论证；冲突以 spec 为准）
 
 ## Global Constraints
 

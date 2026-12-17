@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace（edition 2024）、tokio（`select!` + `interval`）、clap derive、wiremock、bash hook 脚本（`include_str!` 嵌入）。
 
-**Spec:** `docs/specs/2026-12-16-bench-k-compact-wake.md`（规则与裁定以它为准；本计划只管怎么落）
+**Spec:** `docs/archive/specs/2026-12-16-bench-k-compact-wake.md`（规则与裁定以它为准；本计划只管怎么落）
 
 ## Global Constraints
 

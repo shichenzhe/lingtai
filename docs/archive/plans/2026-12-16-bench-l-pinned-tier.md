@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace（rusqlite / sqlx / axum / clap / rmcp），bash hook，cargo test。
 
-**Spec:** `docs/specs/2026-12-16-bench-l-pinned-tier.md`（规则与裁定的权威；计划是它的论证。行号写计划时对批 K 尖端 `58674342`；2026-12-17 分支变基到批 K 最终尖端 `ed9add17` 后复核过——批 K 后续提交只动到本计划引用的两个代码文件：`crates/lingtai-server/src/api/memories.rs` 在 755 行之后下移（Task 2 的 `694-917` 现为 `694-919`），`crates/lingtai-cli/src/cli/commands/install_tests.rs` 的 755 行之后多了 71 行（本计划引用的 491-549 在它之前，不变）；其余引用的代码文件没变。）
+**Spec:** `docs/archive/specs/2026-12-16-bench-l-pinned-tier.md`（规则与裁定的权威；计划是它的论证。行号写计划时对批 K 尖端 `58674342`；2026-12-17 分支变基到批 K 最终尖端 `ed9add17` 后复核过——批 K 后续提交只动到本计划引用的两个代码文件：`crates/lingtai-server/src/api/memories.rs` 在 755 行之后下移（Task 2 的 `694-917` 现为 `694-919`），`crates/lingtai-cli/src/cli/commands/install_tests.rs` 的 755 行之后多了 71 行（本计划引用的 491-549 在它之前，不变）；其余引用的代码文件没变。）
 
 > 顺延说明（2026-12-17，与 main 对齐，合并提交 `dd3eb33f`）：main 先合入交接单团队池批，占了 SQLite v29 / PG v30——本计划 Task 1–4 正文与代码块里的 v29 / v30 / V30、`migrate_v29` / `MIGRATE_V30`、版本常量「28 → 29 / 29 → 30」是落地当时的号，落地代码已在合并提交里顺延为 v30 / v31、`migrate_v30` / `MIGRATE_V31`、「29 → 30 / 30 → 31」；Task 8 起的正文按顺延后的号。
 

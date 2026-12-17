@@ -8,7 +8,7 @@
 
 **Tech Stack:** axum/serde（Rust，无新依赖）、vanilla JS（static/）、Playwright（ui-verify）。
 
-**Spec:** `docs/specs/2026-12-17-webui-pinned-toggle.md`（本分支首笔提交；冲突以规格为准）
+**Spec:** `docs/archive/specs/2026-12-17-webui-pinned-toggle.md`（本分支首笔提交；冲突以规格为准）
 
 ## Global Constraints
 
