@@ -10,7 +10,7 @@
 | `2026-12-11-webui-management-console.md` | WebUI 管理控制台整批与 round10 欠账（含未清条目） | 仍有欠账条目 |
 | `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档 + 会话结束 hook 根治的落地记档 + 第五批登录失败限流与审计的记档 + 第六批登录限流遗留项与客户端地址取值的记档 + 第七批 BM25 大小写两后端对齐的记档（§十五）+ 第八批 SQLite 形态磁盘索引提交不再逐文件 fsync 的记档（§十六）（速修八批与 hook 根治都已合入本地 main，未推送；第七批在分支 `fix-bm25-case-fold` 上、第八批在叠于其上的 `fix-sqlite-index-commit` 上完成，按先七后八的顺序合入；安全三项的复核结论在 §九，各批的审查处置、读数与遗留裁定在 §十 ～ §十六） | 仍有欠账条目 |
 | `2026-12-16-bench-k-compact-wake.md` | 批 K：压缩边界联动 dream（PreCompact 登记会话采集 `session flush --enqueue --compact`、capture 加法键 `compact`、serve 落 `wk:dream` 标记、dream 循环加可唤醒 tick 骨架；零新配置键） | 已收口，停在合并确认点（分支 `bench-k-compact-wake`，代码尖端 `4f08a3d4`，未合并；行为门读数见 docs/testing.md §2.13（与 main 对齐时由 §2.12 顺延），执行轨迹与改判见 spec §八） |
-| `2026-12-16-bench-l-pinned-tier.md` | 批 L：置顶记忆档（`pinned` 一等字段、只认人的显式动作、dream 不自动归档、对置顶行的提案不自动应用、会话启动全文注入带预算；CLI `memory pin / unpin / pinned`；WebUI 开关拆批 N） | 已收口，停在合并确认点（分支 `bench-l-pinned-tier`，代码尖端 `56bd5827`，未合并；分支已与 main `c95d826d` 对齐、同时带着批 K；行为门读数见 docs/testing.md §2.14 / 中文 §2.13；执行轨迹与门见 spec §十） |
+| `2026-12-16-bench-l-pinned-tier.md` | 批 L：置顶记忆档（`pinned` 一等字段、只认人的显式动作、dream 不自动归档、对置顶行的提案不自动应用、会话启动全文注入带预算；CLI `memory pin / unpin / pinned`；WebUI 开关拆批 N） | 已收口，停在合并确认点（分支 `bench-l-pinned-tier`，代码尖端 `56bd5827`，未合并；分支已与 main `c60e50f5` 对齐、同时带着批 K；行为门读数见 docs/testing.md §2.14 / 中文 §2.13；执行轨迹与门见 spec §十） |
 
 ## 约定
 
