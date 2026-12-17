@@ -258,9 +258,11 @@ module.exports = async (ctx) => {
       "导出后留在本页且出成功提示",
       page.url().endsWith("/app/export") && /导出已开始下载/.test(await page.textContent("body")),
     );
-    // zip 形态（OKF 树形）：勾 ZIP 单选提交，拦截 /api/export 响应断 zip 附件流
+    // zip 形态（OKF 树形）：勾 ZIP 单选提交，断下载产物为 zip（附件名 + 落盘文件 PK 魔数——
+    // 网络层 body 捕获对 blob 下载路径不可靠，读 Playwright 落盘的下载文件）
     {
-      const [resp] = await Promise.all([
+      const [download, resp] = await Promise.all([
+        page.waitForEvent("download", { timeout: 20000 }),
         page.waitForResponse(
           (r) => new URL(r.url()).pathname === "/api/export" && r.request().method() === "GET",
           { timeout: 20000 },
@@ -275,8 +277,13 @@ module.exports = async (ctx) => {
       ]);
       const ct = resp.headers()["content-type"] ?? "";
       check("导出（zip）：响应为 application/zip 附件流", ct.includes("application/zip"), ct);
-      const magic = (await resp.body()).subarray(0, 4).toString("hex");
-      check("导出（zip）：body 前 4 字节为 ZIP 魔数（50 4b 03 04）", magic === "504b0304", magic);
+      check(
+        "导出（zip）：附件名 lingtai-export-*.zip",
+        /lingtai-export-\d{8}-\d{6}\.zip$/.test(download.suggestedFilename()),
+        download.suggestedFilename(),
+      );
+      const head = fs.readFileSync(await download.path()).subarray(0, 4).toString("hex");
+      check("导出（zip）：下载文件前 4 字节为 ZIP 魔数（50 4b 03 04）", head === "504b0304", head);
     }
     await page.fill('#export-form input[name="max_chars"]', "-1");
     await page.click('#export-form button[type="submit"]');
