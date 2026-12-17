@@ -2,7 +2,7 @@
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at/pinned）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, proposalTag, targetPinnedTag } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -153,6 +153,12 @@ async function reload() {
       api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []),
       loadScopeNames(),
     ]);
+    // 提案行补取目标行的置顶位，落到与列表面同名的键上（单条 GET 不带
+    // 列表面的回填）；目标取不到（已抹除 / 无权）按未置顶，批准交服务端裁决
+    if (state.m.proposal_kind && state.m.proposal_target) {
+      const target = await api(`/api/memories/${encodeURIComponent(state.m.proposal_target)}`).catch(() => null);
+      state.m.proposal_target_pinned = target?.pinned === true;
+    }
     state.loading = false;
     render();
   });
@@ -169,10 +175,12 @@ function render() {
   if (!state.m) { $("page-body").innerHTML = `<div class="lt-empty">${t("mem.notfound")}</div>`; return; }
   const m = state.m;
   const vers = [...state.vers].sort((a, b) => b.version_no - a.version_no);
+  // 提案标注（审核面同款）：提案行「⚠ 提案」+ 目标置顶「目标已置顶」
+  const propTags = (proposalTag(m) + targetPinnedTag(m)).trimEnd();
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(m.title?.trim()) || t("mem.untitled")}</span>
-    <span class="extra">${TYPE_TAG[m.type] ?? esc(m.type)} ${STATUS_TAG[m.status] ?? esc(m.status)}${m.pinned ? ` <span class="lt-tag gold">📌 ${t("common.pinned.tag")}</span>` : ""}
+    <span class="extra">${TYPE_TAG[m.type] ?? esc(m.type)} ${STATUS_TAG[m.status] ?? esc(m.status)}${m.pinned ? ` <span class="lt-tag gold">📌 ${t("common.pinned.tag")}</span>` : ""}${propTags ? ` ${propTags}` : ""}
       <button class="lt-btn sm" id="btn-back">${t("mem.back")}</button></span></div>
   <div class="lt-card-body">
     <div class="mem-detail">
@@ -310,6 +318,15 @@ async function setStatus(status) {
     },
     archived: { title: t("mem.st.disable.title"), body: t("mem.st.archived.body"), danger: true, okText: t("mem.ok.disable") },
   }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: STATUS_NAME[status] ?? esc(status) }), okText: t("common.ok") };
+  // 提案行转启用 = 改写 / 下线目标行：正文点明目标；目标置顶时转 danger
+  //（置顶行上的提案不自动应用——这一下是人工裁决）
+  if (status === "active" && state.m?.proposal_kind && state.m.proposal_target) {
+    conf.body = t("rev.proposal.tip", { id: state.m.proposal_target });
+    if (state.m.proposal_target_pinned === true) {
+      conf.body += `\n${t("rev.pinned.target.tip", { id: state.m.proposal_target })}`;
+      conf.danger = true;
+    }
+  }
   if (!(await confirmAction(conf))) return;
   await guard(async () => {
     await api(`/api/memories/${encodeURIComponent(id)}/status`, {

@@ -3,7 +3,7 @@
 // 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
 // 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；
 //        POST /api/memories/{id}/status（批准/归档快操作）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, scopeHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, scopeHtml, proposalTag, pinnedTag, targetPinnedTag } from "./common.js";
 import { t } from "./i18n.js";
 
 // 三段分页（批 15b A4b）：每页条数 + limit+1 探测下一页存在性
@@ -74,21 +74,6 @@ async function turn(key, base, page, dir) {
   sg.offset = (next - 1) * page;
   await guard(async () => { await loadSeg(key, base, page); render(); });
 }
-
-// 提案行标注（批 15b A4b）：proposal_kind 在场 = 提案行——⚠ 标签 +
-// 悬停提示"批准将改写目标 #<id>"（M51 提案在审核面显式可见）
-const proposalTag = (m) => m.proposal_kind
-  ? `<span class="lt-tag gold" title="${esc(t("rev.proposal.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">⚠ ${t("rev.proposal.tag")}</span> `
-  : "";
-
-// 置顶标注（批 N）：行自身置顶 →「置顶行」tag；提案行且目标置顶 →
-// 「目标已置顶」tag（置顶行上的提案不自动应用、恒留人审）。
-const pinnedTag = (m) => m.pinned
-  ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.tip"))}">📌 ${t("rev.pinned.tag")}</span> `
-  : "";
-const targetPinnedTag = (m) => m.proposal_kind && m.proposal_target_pinned === true
-  ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.target.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">📌 ${t("rev.pinned.target.tag")}</span> `
-  : "";
 
 // 记忆段卡片（分页化：seg = {rows, page, hasMore}）；selectable =
 // 行首 checkbox 批量列（仅 pending 段——M101 C2）
@@ -165,7 +150,8 @@ const PRESET_TAG = {
 function sideCard(label, id, m) {
   if (!id) return `<div class="conflict-side"><div class="side-h">${label}</div>
     <div class="lt-empty" style="padding:12px">${t("rev.queue.noside")}</div></div>`;
-  const head = `<div class="side-h">${label} <code>${esc(id.slice(0, 12))}</code></div>`;
+  // 头行带置顶标注：置顶旧条被新条压过是最需要标记的裁决（留右 = 弃置置顶旧条）
+  const head = `<div class="side-h">${label} <code>${esc(id.slice(0, 12))}</code>${m ? pinnedTag(m) : ""}</div>`;
   if (!m) return `<div class="conflict-side">${head}
     <div class="lt-empty" style="padding:12px">${t("rev.queue.gone")}</div></div>`;
   return `

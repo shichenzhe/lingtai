@@ -68,6 +68,19 @@ export function confirmAction({ title, body, danger = false, okText = t("common.
   });
 }
 
+// 提案 / 置顶标注 tag（审核面与详情页共用；m = MemoryDto 同形）：提案行
+// 「⚠ 提案」、行自身置顶「置顶行」、提案行且目标置顶「目标已置顶」（置顶
+// 行上的提案不自动应用、恒留人审）。尾随空格供标题格拼接。
+export const proposalTag = (m) => m.proposal_kind
+  ? `<span class="lt-tag gold" title="${esc(t("rev.proposal.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">⚠ ${t("rev.proposal.tag")}</span> `
+  : "";
+export const pinnedTag = (m) => m.pinned
+  ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.tip"))}">📌 ${t("rev.pinned.tag")}</span> `
+  : "";
+export const targetPinnedTag = (m) => m.proposal_kind && m.proposal_target_pinned === true
+  ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.target.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">📌 ${t("rev.pinned.target.tag")}</span> `
+  : "";
+
 export function busy(btn) {
   const prev = btn.innerHTML;
   btn.disabled = true;
