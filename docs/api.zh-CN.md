@@ -113,7 +113,7 @@
 - 提案的 `sources` 携带 `lt:edit:<目标id>` / `lt:deprecate:<目标id>` 溯源指针，评审期间目标行照常提供检索服务；
 - 门 = 目标 scope 的 writer（get→denied 顺序同 PATCH）；actor = guard 身份，缺失时回退到 `x-lingtai-actor` 头；
 - 错误映射：400 请求不合法（patch 全空 / reason 缺失 / 提案嵌套提案）、**409** 单开提案互斥（body 带 `existing_proposal_id`，即目标上已在席的 pending 提案行 id，前端可跳转该提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）；
-- 提案行在记忆 DTO 中显式标注：`proposal_kind`（"edit" | "deprecate"）+ `proposal_target`（目标记忆 id）自 sources 指针派生——审阅面渲染「⚠ 提案：批准将改写目标 #<id>」；普通行两键缺席（wire 形状零漂移）；
+- 提案行在记忆 DTO 中显式标注：`proposal_kind`（"edit" | "deprecate"）+ `proposal_target`（目标记忆 id）自 sources 指针派生——审阅面渲染「⚠ 提案：批准将改写目标 #<id>」；普通行两键缺席（wire 形状零漂移）；列表面在提案行上额外标注 `proposal_target_pinned`（布尔——目标行 `pinned` 的快照，目标已删按 `false`；普通行不带该键），审核面据此渲染「目标已置顶」标记。
 - 批准与驳回**不新增端点**：上方的 status 面经 core 门面分支自动获得 apply 语义。批准 edit 提案 = 单事务改写目标行（先做版本链快照）；批准 deprecate 提案 = 目标置 conflict；驳回只归档提案行，目标不动；
 - 审计留痕四类事件：创建时落 `memory.edit_proposed` / `memory.deprecate_proposed`，批准时落 `memory.edit_applied` / `memory.deprecate_applied`；apply 分支先于通用批准路径返回，所以被批准的提案不落 `memories.approved`。
 

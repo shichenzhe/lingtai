@@ -107,6 +107,11 @@ pub struct MemoryDto {
     /// "批准将改写目标 #<id>"）。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proposal_target: Option<String>,
+    /// 提案目标行的置顶位（**仅 REST 列表面在提案行上携带**，其余面恒
+    /// 缺席）：目标行 `pinned` 的快照，目标已删按 `false`。review 面据此
+    /// 渲染「目标已置顶」（置顶行上的提案不自动应用、恒留人审）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proposal_target_pinned: Option<bool>,
     /// 写入面原子化抽取结果（M102 R4-D1——**仅抽取触发的 add 响应
     /// 序列化**）：本次拆分落库的全部行 id（含响应体本行 = 首条）；
     /// 未触发 = None = wire 形状零漂移（direct/rest 两形态同 schema）。

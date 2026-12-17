@@ -65,6 +65,7 @@ mod tests {
             fired_at: None,
             proposal_kind: None,
             proposal_target: None,
+            proposal_target_pinned: None,
             extracted_ids: None,
             pinned: false,
         }

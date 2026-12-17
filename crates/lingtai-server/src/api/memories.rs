@@ -926,7 +926,29 @@ pub(super) async fn list_memories(
                 .await?;
             (mems, total)
         };
-        Ok((mems.iter().map(to_dto).collect(), total))
+        // 提案行的目标置顶标注：REST 审核面渲染「目标已置顶」的依据——
+        // 目标行一次批取（无提案行零额外查询）；目标已删按 false；
+        // 普通行不带键（skip None → wire 零漂移）。
+        let mut dtos: Vec<MemoryDto> = mems.iter().map(to_dto).collect();
+        let target_ids: Vec<String> = mems
+            .iter()
+            .filter_map(|m| lingtai_types::model::proposal_kind_of(&m.sources).map(|(_, t)| t))
+            .collect();
+        if !target_ids.is_empty() {
+            let pinned: std::collections::HashMap<String, bool> = lt
+                .store
+                .memories_by_ids(&target_ids)
+                .await?
+                .into_iter()
+                .map(|m| (m.id, m.pinned))
+                .collect();
+            for (dto, m) in dtos.iter_mut().zip(mems.iter()) {
+                if let Some((_, t)) = lingtai_types::model::proposal_kind_of(&m.sources) {
+                    dto.proposal_target_pinned = Some(pinned.get(&t).copied().unwrap_or(false));
+                }
+            }
+        }
+        Ok((dtos, total))
     }
     .await;
     match res {

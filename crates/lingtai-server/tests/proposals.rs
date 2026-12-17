@@ -827,3 +827,68 @@ async fn rest_and_direct_faces_agree() {
     assert_eq!(rest["body"], NEW_BODY);
     assert_eq!(direct.body, NEW_BODY);
 }
+
+/// 批 N：REST 列表面在提案行上标注目标置顶位（审核面「目标已置顶」
+/// 的依据）——置顶目标 true、非置顶目标 false（提案行上 bool 恒在）、
+/// 普通行不带键（skip None → wire 零漂移）。
+#[tokio::test]
+async fn list_annotates_proposal_target_pinned() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let t = make_target(&app, "置顶提案目标标注验证的原始正文内容").await;
+
+    // 前提：无提案行时，列表任意行都不带该键
+    let rows =
+        json_body(bearer(&app, BOOTSTRAP, "GET", "/api/memories?status=active", "").await).await;
+    let arr = rows.as_array().unwrap();
+    assert!(!arr.is_empty(), "active 列表非空（make_target 已落行）");
+    assert!(
+        arr.iter()
+            .all(|m| m.get("proposal_target_pinned").is_none()),
+        "普通行不带 proposal_target_pinned 键"
+    );
+
+    // 目标置顶 + 提案落库 → 提案行 proposal_target_pinned = true
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{t}"),
+        r#"{"pinned":true}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "置顶 PATCH → 200");
+    let resp = propose_edit(&app, &t, "提案修改后的全新内容，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK, "提案落库 → 200");
+    let rows =
+        json_body(bearer(&app, BOOTSTRAP, "GET", "/api/memories?status=pending", "").await).await;
+    let prop = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["proposal_target"] == t.as_str())
+        .expect("提案行在 pending 列表");
+    assert_eq!(prop["proposal_kind"], "edit");
+    assert_eq!(prop["proposal_target_pinned"], true, "置顶目标 → true");
+
+    // 目标取消置顶 → false（提案行上 bool 恒在）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{t}"),
+        r#"{"pinned":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "取消置顶 PATCH → 200");
+    let rows =
+        json_body(bearer(&app, BOOTSTRAP, "GET", "/api/memories?status=pending", "").await).await;
+    let prop = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["proposal_target"] == t.as_str())
+        .expect("提案行在 pending 列表");
+    assert_eq!(prop["proposal_target_pinned"], false, "非置顶目标 → false");
+}

@@ -123,6 +123,7 @@ fn dto_serde_roundtrip() {
         fired_at: None,
         proposal_kind: None,
         proposal_target: None,
+        proposal_target_pinned: None,
         extracted_ids: None,
         pinned: false,
     };
@@ -4279,6 +4280,7 @@ fn dto_wire_extracted_ids_additive() {
         fired_at: None,
         proposal_kind: None,
         proposal_target: None,
+        proposal_target_pinned: None,
         extracted_ids: None,
         pinned: false,
     };

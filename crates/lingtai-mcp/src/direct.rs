@@ -356,6 +356,8 @@ fn to_dto(m: &Memory) -> MemoryDto {
         proposal_kind: lingtai_types::model::proposal_kind_of(&m.sources)
             .map(|(k, _)| k.as_str().to_string()),
         proposal_target: lingtai_types::model::proposal_kind_of(&m.sources).map(|(_, t)| t),
+        // 提案目标置顶位仅 REST 列表面回填（MCP wire 零漂移）
+        proposal_target_pinned: None,
         extracted_ids: None,
         pinned: m.pinned,
     }
