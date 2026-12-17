@@ -447,6 +447,8 @@ module.exports = async (ctx) => {
     check("置顶：审核面待审置顶行带「置顶行」tag",
       !!revTags.self && revTags.self.title.includes("置顶 · 待审行"), JSON.stringify(revTags.self));
     check("置顶：审核面提案行带「目标已置顶」tag", !!revTags.target, JSON.stringify(revTags.target));
+    // 截图落在审核面取数之后——下方详情页断言会把页面导航走
+    await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });
     // 7+8) 详情页：提案行带「提案」+「目标已置顶」tag，批准确认点明目标与
     // 置顶态（确认键 danger）；目标未置顶的提案行无置顶 tag、文案不带置顶。
     // 两个确认框都点取消——提案行留 pending（不真批准，不动目标行）
@@ -478,7 +480,6 @@ module.exports = async (ctx) => {
       onPlain.tags.some((x) => x.includes("提案")) && !onPlain.tags.some((x) => x.includes("置顶"))
         && onPlain.text.includes("批准将改写目标") && !onPlain.text.includes("已置顶") && onPlain.danger === false,
       JSON.stringify(onPlain));
-    await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });
     await page.context().close();
     // 9) 裁决队列：置顶旧条被新条压过的矛盾对——冲突无 REST 写入口，沿实体图
     // 先例停服直插 sqlite 再起服；展开后置顶旧条栏带「置顶行」tag、新条栏无
