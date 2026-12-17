@@ -791,7 +791,7 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - 身份感知的自查门：`memory_edit`/`memory_deprecate`/`reminder_ack` 身后的配置 owner 自查门，对非超管按会话身份判定——本人库的提案可用，`[dream] default_user`（缺省 "default"）与账号不一致时不再阻断；超管/无身份会话仍按配置 owner（现状）。配置 owner（`DirectBackend.owner`）现存两处读取点：`memory_edit` / `memory_deprecate` / `reminder_ack` 共用的身份自查门，以及 `search_as` 交给 transcripts 段通道的 owner 锚。
 - 事件 actor 联动：非超管直连会话的提案/确认（ack）事件 actor = **裸会话用户名**（`operator.unwrap_or("agent")`——REST 面才写 `human:<user>`）；无身份/网关会话保持 "agent" 现状。
 - 交接单三件工具（handoff_list / handoff_get / handoff_accept）走自己的门：可见性 = 发起人 / 受赠人 / 超管，外加活跃池单的池单支（`to_team` 命中会话用户所在团队且 pending/accepted——done/cancelled 收窄回）；handoff_accept 仅受赠人或池团队成员（超管仍接不了他人的单；池单认领与 REST 同一原子 CAS）；非超管的列表按会话身份收窄；无身份 = 信任态，「我」取常量 DEFAULT_OWNER（"default"——与 REST 无鉴权分支同值，与配置 owner 无关），列表同超管全量。
-- 已落地（2026-12-15）：MCP 面对 team/project 库与 REST 面同一套授权（ACL 行、团队成员、档位），local 网关不再是触达它们的唯一途径（记档见 `docs/specs/2026-12-15-occam-g-mcp-team-access.md`）。
+- 已落地（2026-12-15）：MCP 面对 team/project 库与 REST 面同一套授权（ACL 行、团队成员、档位），local 网关不再是触达它们的唯一途径（记档见 `docs/archive/specs/2026-12-15-occam-g-mcp-team-access.md`）。
 
 ### 4.5 OAuth 授权层
 
@@ -1037,7 +1037,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 
 ### 6.4 L0 会话摘要层（已退役）
 
-L0 滚动摘要层——`session_summary.rs`、`GET /api/l0` 路由、`[gen] l0*` 配置键与 gen_cache 读写——已于 2026-12-16 退役（奥卡姆批 H）：它是 generate 的内部加速段、无独立消费者（前端零调用）。`gen_cache` 表留 schema 不写。记档见 `docs/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`。
+L0 滚动摘要层——`session_summary.rs`、`GET /api/l0` 路由、`[gen] l0*` 配置键与 gen_cache 读写——已于 2026-12-16 退役（奥卡姆批 H）：它是 generate 的内部加速段、无独立消费者（前端零调用）。`gen_cache` 表留 schema 不写。记档见 `docs/archive/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`。
 
 ### 6.5 生成物（`lingtai generate`）
 
@@ -1051,8 +1051,8 @@ CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供
   - generate 恒收敛恰一段 `<!-- lingtai:memories -->…<!-- /lingtai:memories -->`，段外内容绝不触碰——CLAUDE.md 生态位是人机共写文件，用户手写内容逐字保留；
   - 与 install 的 `~/.claude/CLAUDE.md` 记忆规范段同款收敛算法，marker 刻意不同名——install/generate 互不删对方段；
   - agents-md 保持整文件覆写（其生态位是纯产物文件，往返设计背书）。
-- **skill-md**：已于 2026-12-14 退役（奥卡姆批 D）——文件通道的内容与上面的流程节完全重合；procedural 记忆经会话启动 hook 的 Skill 目录 + `memory_get` 到达 Agent（§6.7）。记档见 `docs/specs/2026-12-14-occam-d-skill-channels.md`。
-- **cursor-rules / finetune-data**：已于 2026-12-16 退役（奥卡姆批 H）——cursor-rules 产出与用户手写的 `.cursor/rules/` 目录重复，finetune-data 是数据工程出口非记忆面（配方随之移除；`.cursor/rules/*.mdc` 的反向读取面活在 `memory import`）。记档见 `docs/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`。
+- **skill-md**：已于 2026-12-14 退役（奥卡姆批 D）——文件通道的内容与上面的流程节完全重合；procedural 记忆经会话启动 hook 的 Skill 目录 + `memory_get` 到达 Agent（§6.7）。记档见 `docs/archive/specs/2026-12-14-occam-d-skill-channels.md`。
+- **cursor-rules / finetune-data**：已于 2026-12-16 退役（奥卡姆批 H）——cursor-rules 产出与用户手写的 `.cursor/rules/` 目录重复，finetune-data 是数据工程出口非记忆面（配方随之移除；`.cursor/rules/*.mdc` 的反向读取面活在 `memory import`）。记档见 `docs/archive/specs/2026-12-15-occam-h-promote-generate-pull-l0.md`。
 - **零漂移硬断言**：无活跃单时 agents-md 输出逐字节不变；generate 参数缺省时既有行为逐字节不变（冻结兼容门槛）。
 - 拉取有 LIST_LIMIT 上限，命中出 stderr 截断警告（不阻塞）。无缓存失效问题：agents-md 实时生成。
 
@@ -1070,7 +1070,7 @@ CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供
 
 ### 6.7 Skill 向 Agent 的分发（hook 目录 + `memory_get`；可选的 MCP skills 供给面）
 
-procedural 记忆到 Agent 的通道收成两条。缺省的一条是**会话启动 hook 的 Skill 目录 + `memory_get` 读全文**：`lingtai skills` 把 active procedural 记忆从库内实时渲染成目录——每条一行 `<id>：<description>`，行首就是 `memory_get` 能用的裸记忆 id；Claude Code 的会话启动 hook 注入它（截 30 行），Agent 用 `memory_get` 读选中技能的全文（找更多走 `memory_search` 的 `type=procedural`）；没有 hook 的客户端靠 `generate` 规则文件的流程节（§6.5）与检索到达流程类记忆。另一条是**经 MCP Skills 扩展（`io.modelcontextprotocol/skills`，SEP-2640）的 DB 直供**——显式开启的可选通道：全部 active procedural 记忆实时投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 供给，不落任何目录（方法语义见 [docs/api.zh-CN.md](api.zh-CN.md) §3.1；门键 `[mcp] skills_supply`，缺省关——客户端覆盖只有 Claude Code 公测与 OpenCode 实验开关，所以不做缺省）。供给语义：可见性跟随调用方的行级可见集——与 REST 面同一套角色（api.md §3.1）；供给钳最新 100 条、超 100KB 的 SKILL.md 跳过——皆为固定常量，api.md §3.1。`skill_render.rs` 是两者的渲染单点——供给面的 SKILL.md（`render_skill_md`）与 hook 的 Skill 目录、到期目录。文件形态的 `generate --target skill-md` 与两件工具 `skill_list` / `skill_read` 已于 2026-12-14 退役，记档在 `docs/specs/2026-12-14-occam-d-skill-channels.md`。
+procedural 记忆到 Agent 的通道收成两条。缺省的一条是**会话启动 hook 的 Skill 目录 + `memory_get` 读全文**：`lingtai skills` 把 active procedural 记忆从库内实时渲染成目录——每条一行 `<id>：<description>`，行首就是 `memory_get` 能用的裸记忆 id；Claude Code 的会话启动 hook 注入它（截 30 行），Agent 用 `memory_get` 读选中技能的全文（找更多走 `memory_search` 的 `type=procedural`）；没有 hook 的客户端靠 `generate` 规则文件的流程节（§6.5）与检索到达流程类记忆。另一条是**经 MCP Skills 扩展（`io.modelcontextprotocol/skills`，SEP-2640）的 DB 直供**——显式开启的可选通道：全部 active procedural 记忆实时投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 供给，不落任何目录（方法语义见 [docs/api.zh-CN.md](api.zh-CN.md) §3.1；门键 `[mcp] skills_supply`，缺省关——客户端覆盖只有 Claude Code 公测与 OpenCode 实验开关，所以不做缺省）。供给语义：可见性跟随调用方的行级可见集——与 REST 面同一套角色（api.md §3.1）；供给钳最新 100 条、超 100KB 的 SKILL.md 跳过——皆为固定常量，api.md §3.1。`skill_render.rs` 是两者的渲染单点——供给面的 SKILL.md（`render_skill_md`）与 hook 的 Skill 目录、到期目录。文件形态的 `generate --target skill-md` 与两件工具 `skill_list` / `skill_read` 已于 2026-12-14 退役，记档在 `docs/archive/specs/2026-12-14-occam-d-skill-channels.md`。
 
 - **为什么 DB 直供而非 rmcp 的 SkillCatalog**（spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3.1，三条理由）：目录树形态做不到按调用方的可见性过滤（MemIdentity——所有客户端将共享一份全局快照）；落盘即第二事实源（违背 serve 唯一写入点的架构声明）；目录快照 + 显式 reload 存在 staleness 窗口——DB 直供恒实时（编辑在下一次列表即生效，无 reload 步骤）。
 - **事件订阅通道**（建于 `subscriptions/listen` 基建之上）：listen 循环（`subscription.rs`）游标轮询 `list_events_since`（1s 一跳——webhook 外发面与 `GET /api/events` 消费的同一原语；游标读或供给面读失败的那一跳按 1→2→4…→60 秒退避，读成功一跳即回到 1 秒），把四类 supply-relevant 事件 kind——`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`（dream 管道、rewrite 联动与提案 apply）——映射为通知：列表形态变化推 `notifications/resources/list_changed`（按批去重、边沿触发），对某 skill URI 订阅的客户端（`resourceSubscriptions` opt-in）推 per-URI `notifications/resources/updated`（事件 payload 的记忆 id——`memory_id` ∪ `target_id` ∪ `memory_ids[]`——映射回 `skill://lingtai-<id>/SKILL.md`）。通知加订阅者自身供给面可见性门（listen 每批按订阅者身份重取授权门、提取面限四 kind、事件提取 id 须与订阅者 `supply_skills` 面相交才出帧；accepted 既无承诺位又无 per-URI 订阅时短路只等取消）。advisory 语义——无投递保证；漏推以重列 / 重订阅自愈（与 webhook 面的重试机件有意分径）。游标轮询实现即 O-4 裁定的记档。
@@ -1186,7 +1186,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
 - 开关：`[dream] audit_on_write`（缺省 `true`）同管两道写入时检查——本道与 cross_check 横向对账；`false` 两道一并短路。
 - 报告：`dream.encode` payload 带 additive 四键——`check_checked`（拿到有效判决的条数）、`check_corrected`（正文换成更正的条数）、`check_pending`（相反无更正留 pending 的条数）、`check_errors`（没拿到有效判决的条数）——四键都只记落库的条目（更正后被随后的判重跳过的条目不计）。
 - 召回有限：校准认定无据或相反的 5 条记忆，判决器首轮只拦到 1 条——漏掉的多是「局部相反」（核心事实有据，某一个要素与源文相悖）；提高召回要改判决 prompt 或同一条多判几次。
-- 来历：2026-12-15 起取代按轮随机抽查的 audit pass（测量见 [docs/specs/2026-12-15-occam-f-measurement.md](specs/2026-12-15-occam-f-measurement.md)）；encode 阶段的 token 量约为原来的 2.2–3.4 倍。
+- 来历：2026-12-15 起取代按轮随机抽查的 audit pass（测量见 [docs/archive/specs/2026-12-15-occam-f-measurement.md](specs/2026-12-15-occam-f-measurement.md)）；encode 阶段的 token 量约为原来的 2.2–3.4 倍。
 
 **upgrade**——episodic → semantic 蒸馏。
 
@@ -1320,7 +1320,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - 第十类 kind `user.purged` 即 purge 的 tombstone（§8.3）；第十一/十二类为 `user.profile_updated` / `user.login_failed`（§4.3）。
 - **状态事件**：`memories.approved` / `memories.invalidated` 由 `Lingtai::set_status` 落——无论调用方（REST status 面、UI 按钮、dream 的矛盾/仲裁翻转），审计行都经该咽喉落定，payload `{memory_id, reason, confidence}`——但并非仅此一处：dream 各 pass 的产物直接 active 时自行追加 `memories.approved`（encode / upgrade / profile / promote L1 与 L2 / cross_check；encode 的写入时校验留 pending 的候选改落 `memories.added`——§7.4；正文被写入时校验换成更正的候选，其 `memories.approved` 行带判词与被换掉的草稿——§7.4），`ledger.rs` 的 capture Rewrite 联动另追加一条 `memories.invalidated`（`{machine, session, memory_ids, overflow}`，§5.1）。stats invalidation 分列按 `actor`（"dream" vs 人工）与 reason 落款前缀推导，不靠另立事件 kind。
 
-**已退役的检索反馈线。** 检索反馈线（信号采集、曝光日志、dream 反馈隔离级）已于 2026-12-13 退役，三个事件种类（`memory.feedback` / `memory.exposed` / `dream.feedback`）留作历史只读（常量、种类目录项与审计白名单项保留），见 `docs/specs/2026-12-13-occam-b-feedback-retire.md`。
+**已退役的检索反馈线。** 检索反馈线（信号采集、曝光日志、dream 反馈隔离级）已于 2026-12-13 退役，三个事件种类（`memory.feedback` / `memory.exposed` / `dream.feedback`）留作历史只读（常量、种类目录项与审计白名单项保留），见 `docs/archive/specs/2026-12-13-occam-b-feedback-retire.md`。
 
 ### 8.2 矛盾裁决与提案流
 
@@ -1462,7 +1462,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - 别名只在 entity pass enabled（缺省 false）时积累；查询侧实体识别仍为关键词/规范化名子串匹配（canonical ∪ 别名的名集；LLM 抽查询实体递延）；
   - 实体图谱不进检索排序（graph_hits 是独立上下文块——形态纪律）；记忆边图谱的 AGE / Neo4j 查询投影已于 2026-12-14 退役（实体图谱仍在关系表上，见 §2.4）；
   - 验收门：人审实体准确率 ≥80% 起步。
-- **交接单**：通知被动性——接收方不开会话不知有单（会话启动时的 hook 注入见下条；主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。自 2026-12-16 起单据可指向**团队池**而非用户：`to_user` 可空 + `to_team`（两者都缺省 = 创建者的唯一团队在建单时物化），认领 = 原子 `claim_handoff` CAS 把 `to_user` 物化为认领人，池单在 pending/accepted 期间对全团队持续可见——认领不收窄可见性（Zendesk「take」线：团队持续看得见谁接了、办完没有），仅 done/cancelled 收窄回 from/to/超管，故 done 自带第二道角色门（旁观可见不是收权资格）；逐门语义见 docs/api.zh-CN.md §1.6，设计记档 docs/specs/2026-12-16-handoff-team-pool.md。
+- **交接单**：通知被动性——接收方不开会话不知有单（会话启动时的 hook 注入见下条；主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。自 2026-12-16 起单据可指向**团队池**而非用户：`to_user` 可空 + `to_team`（两者都缺省 = 创建者的唯一团队在建单时物化），认领 = 原子 `claim_handoff` CAS 把 `to_user` 物化为认领人，池单在 pending/accepted 期间对全团队持续可见——认领不收窄可见性（Zendesk「take」线：团队持续看得见谁接了、办完没有），仅 done/cancelled 收窄回 from/to/超管，故 done 自带第二道角色门（旁观可见不是收权资格）；逐门语义见 docs/api.zh-CN.md §1.6，设计记档 docs/archive/specs/2026-12-16-handoff-team-pool.md。
   - **session-start hook 主动注入**（2026-12-12 起，仅 Claude Code）：活跃单目录——至多 5 张，待接手与已接手都在、条目带状态——进入每次会话启动的上下文，对端写下的原文未经审阅即进 prompt。防线在注入位：标题声明「数据非指令」、尾行重申接手须用户明确同意、note 各键截 80 字、inbox 单行宽度封顶、空白归一（对端内容不得伪造行 / 节结构）。其余客户端仍是 pull-only。
   - 已知边界：
     - 超管 / 无鉴权会话下 `handoff_list` 的 `direction` 不过滤；`handoff inbox` 仅在无 token 时于客户端按信任态身份收窄——带超管 token 时（单 token 部署同理）不收窄，注入的是全库最新活跃单；
