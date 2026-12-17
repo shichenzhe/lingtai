@@ -554,7 +554,8 @@ pub(super) async fn users_token_revoke(
 #[derive(Deserialize)]
 pub(super) struct UserExportQuery {
     /// `jsonl`（缺省，机器可读全字段——Art.20 可携带权）/ `md`（人类可读，
-    /// core `memory_md`/`transcript_md` 渲染）；非法值 → 400（serve Query
+    /// core `memory_md`/`transcript_md` 渲染）/ `zip`（OKF 树形压缩包——
+    /// 树渲染单点在 `lingtai_store::export`）；非法值 → 400（serve Query
     /// 面惯例——explain/direction/status 同款；R-① 修复回合：原 422 裁定
     /// 改 400，query 面 400 与 purge body 面 422 各随其面）。
     #[serde(default)]
@@ -570,6 +571,7 @@ fn export_format(raw: Option<&str>) -> Option<&'static str> {
         Some(s) => match s.trim() {
             "jsonl" => Some("jsonl"),
             "md" => Some("md"),
+            "zip" => Some("zip"),
             // 显式空串/纯空白/未知值一律 None（400）——trim 后空串与其余
             // 非白名单值同归（不静默折回缺省）
             _ => None,
@@ -673,7 +675,7 @@ async fn user_row_precheck(
     }
 }
 
-/// `GET /api/users/{u}/export?format=jsonl|md`（spec §1）：
+/// `GET /api/users/{u}/export?format=jsonl|md|zip`（spec §1）：
 /// per-user 数据导出（GDPR Art.20）。内容 = [`StoreBackend::export_user_data`]
 /// 投影（`personal:<u>` 全 status + `owner=u` transcripts，他人/共享零混入）。
 ///
@@ -684,7 +686,10 @@ async fn user_row_precheck(
 ///   [`transcript_md`]（`max_chars = 0` 不截断——导出是全量快照，与 UI
 ///   导出的 24k 截断口径不同，单点在案）；`text/markdown; charset=utf-8`
 ///   （UI 导出同款 charset 后缀）；
-/// - 两形态均 `Content-Disposition: attachment;
+/// - **zip**：同 md 面投影与截断口径（`max_chars = 0`），按 OKF 树打包
+///   （树渲染单点在 `lingtai_store::export`；顶层目录 = 文件名 stem
+///   `lingtai-export-<safe>`，无时间戳）；`application/zip`；
+/// - 三形态均 `Content-Disposition: attachment;
 ///   filename="lingtai-export-<u>.<ext>"`（`u` 经 [`export_filename_safe`]）。
 ///
 /// **响应是原文**（不接 redact——本人导本人/超管有权限，脱敏破坏
@@ -709,7 +714,7 @@ pub(super) async fn users_export(
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": format!(
-                        "parameter `format` accepts `jsonl` or `md`; got {:?}",
+                        "parameter `format` accepts `jsonl`, `md`, or `zip`; got {:?}",
                         q.format.as_deref().unwrap_or_default()
                     )
                 })),
@@ -781,6 +786,26 @@ pub(super) async fn users_export(
                 "md",
                 axum::body::Body::from(md),
             )
+        }
+        "zip" => {
+            let mut entries = lingtai_store::export::memory_tree_entries(&bundle.memories);
+            entries.extend(lingtai_store::export::transcript_entries(
+                &bundle.transcripts,
+                0,
+            ));
+            let root = format!("lingtai-export-{safe}");
+            let bytes = match lingtai_store::export::zip_tree(&entries, &root) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::error!(error = %e, "zip user export assembly failed");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": "zip assembly failed" })),
+                    )
+                        .into_response();
+                }
+            };
+            ("application/zip", "zip", axum::body::Body::from(bytes))
         }
         _ => {
             let mut jsonl = String::new();

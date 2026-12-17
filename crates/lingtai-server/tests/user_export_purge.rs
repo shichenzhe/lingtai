@@ -1,9 +1,10 @@
 //! M56 Task 4（spec §1/§2/§6）：per-user 导出/抹除 REST 端点行为测试。
 //!
-//! - `GET /api/users/{u}/export?format=jsonl|md`：双格式内容（jsonl 逐 kind
+//! - `GET /api/users/{u}/export?format=jsonl|md|zip`：双格式内容（jsonl 逐 kind
 //!   计数与字段 / md frontmatter）+ 全 status 行 + 权限矩阵（本人✓/超管✓/
 //!   普通他人 404 与无行同文案防探测（M53 同款）/未认证 401）+ 404 用户不
-//!   存在 + format 非法 422 + 无鉴权形态退化全库（owner=default）；
+//!   存在 + format 非法 400（三值文案）+ zip OKF 树（root 目录与条目布局
+//!   + 他人/共享零混入）+ 无鉴权形态退化全库（owner=default）；
 //! - `POST /api/users/{u}/purge`：仅超管（普通 403 / 无鉴权放行=trusted）+
 //!   404 + 两档 counts（memories/full）+ 幂等重跑全 0 + **索引探针**
 //!   （sqlite+tantivy：purge 前能搜到的 u1 记忆 purge 后不命中、他人照旧
@@ -390,8 +391,118 @@ async fn export_md_frontmatter_and_content() {
     assert!(md.contains("u1 的会话原文全文"));
 }
 
+/// zip 形态：同 md 面投影按 OKF 树打包（顶层目录 = 文件名 stem，无
+/// 时间戳）；条目布局走树渲染单点，文件内容与磁盘面逐字节同款；
+/// 他人/共享 scope 与他人 transcripts 零混入（jsonl 用例同款混入面种子）。
+#[tokio::test]
+async fn export_zip_okf_tree_and_isolation() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
+    let _u2 = create_user_token(&app, BOOTSTRAP, "u2").await;
+
+    let id_a = seed_mem(
+        &lt,
+        "personal:u1",
+        "capybara 会议记要",
+        MemoryStatus::Active,
+    )
+    .await;
+    let _id_c = seed_mem(&lt, "personal:u1", "冲突行内容", MemoryStatus::Conflict).await;
+    let id_t = seed_transcript(&lt, "u1", "s-u1", "u1 的会话原文全文").await;
+    // 混入面：共享 scope / 他人 personal / 他人 transcripts（不得进 u1 的 zip）
+    let _team = seed_mem(&lt, "team:eng", "团队共享约定", MemoryStatus::Active).await;
+    let _other = seed_mem(&lt, "personal:u2", "他人记忆", MemoryStatus::Active).await;
+    let _t_other = seed_transcript(&lt, "u2", "s-u2", "u2 的会话原文").await;
+
+    let (status, headers, bytes) = raw_req(
+        &app,
+        "GET",
+        "/api/users/u1/export?format=zip",
+        Some(&u1),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "本人导本人 zip 应 200");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "application/zip",
+        "zip 形态 Content-Type"
+    );
+    let cd = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert_eq!(cd, "attachment; filename=\"lingtai-export-u1.zip\"");
+    assert_eq!(&bytes[..4], b"PK\x03\x04", "zip 魔数");
+
+    // 解开断言：顶层目录条目（单层包裹）+ OKF 树布局（personal/u1 +
+    // transcripts/u1 + INDEX.md——root = 文件名 stem，无时间戳）
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let names: Vec<String> = (0..z.len())
+        .map(|i| z.by_index_raw(i).unwrap().name().unwrap().to_string())
+        .collect();
+    let root = "lingtai-export-u1";
+    assert!(
+        names.contains(&format!("{root}/")),
+        "顶层目录条目：{names:?}"
+    );
+    let p_a = format!("{root}/personal/u1/memories/{id_a}.md");
+    assert!(names.contains(&p_a), "personal 记忆文件：{names:?}");
+    assert!(
+        names.contains(&format!("{root}/transcripts/u1/{id_t}.md")),
+        "u1 transcripts 条目：{names:?}"
+    );
+    assert!(
+        names.contains(&format!("{root}/INDEX.md")),
+        "INDEX：{names:?}"
+    );
+    // 他人/共享零混入（per-user 口径——jsonl 用例同款负向）
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with(&format!("{root}/team/"))),
+        "team 前缀零残留：{names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with(&format!("{root}/personal/u2/"))),
+        "他人 personal 零残留：{names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with(&format!("{root}/transcripts/u2/"))),
+        "他人 transcripts 零残留：{names:?}"
+    );
+
+    // 文件内容 = 树渲染单点同款：memory 文件与 memory_md 逐字节；
+    // transcript 不截断（max_chars=0 同 md 面），frontmatter + 原文
+    let stored = lt.get(&id_a).await.unwrap().expect("播种行应在库");
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut z.by_name(&p_a).unwrap(), &mut s).unwrap();
+    assert!(
+        s == lingtai_store::export::memory_md(&stored),
+        "文件全文 = memory_md（树渲染单点同款）：{s}"
+    );
+    let mut tf = String::new();
+    std::io::Read::read_to_string(
+        &mut z
+            .by_name(&format!("{root}/transcripts/u1/{id_t}.md"))
+            .unwrap(),
+        &mut tf,
+    )
+    .unwrap();
+    assert!(tf.contains("owner: u1"), "transcript frontmatter：{tf}");
+    assert!(tf.contains("u1 的会话原文全文"), "原文不截断：{tf}");
+}
+
 /// 权限矩阵（spec §6）：本人✓ / 超管✓ / 普通他人 404 与无行同文案 /
-/// 未认证 401 / 用户不存在 404 / format 非法 422。
+/// 未认证 401 / 用户不存在 404 / format 非法 400（三值文案）。
 #[tokio::test]
 async fn export_permission_matrix_and_validation() {
     let dir = DataDir::new();
@@ -431,7 +542,8 @@ async fn export_permission_matrix_and_validation() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
     // format 非法 → 400（R-① 修复回合裁定：沿 serve Query 面惯例——
-    // explain/direction/status 同款；purge body 面 422 各随其面）
+    // explain/direction/status 同款；purge body 面 422 各随其面）；zip 进
+    // 白名单后文案更新为三值指路
     let (s, body) = json_req(
         &app,
         "GET",
@@ -441,7 +553,26 @@ async fn export_permission_matrix_and_validation() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "format 非法应 400：{body}");
-    assert!(body["error"].as_str().is_some());
+    assert_eq!(
+        body["error"].as_str().unwrap(),
+        "parameter `format` accepts `jsonl`, `md`, or `zip`; got \"csv\"",
+        "三值指路文案：{body}"
+    );
+    // 白名单外任意值仍 400（补 bogus 臂——同文案）
+    let (s, body) = json_req(
+        &app,
+        "GET",
+        "/api/users/u1/export?format=bogus",
+        Some(BOOTSTRAP),
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "format=bogus 应 400：{body}");
+    assert_eq!(
+        body["error"].as_str().unwrap(),
+        "parameter `format` accepts `jsonl`, `md`, or `zip`; got \"bogus\"",
+        "bogus 同三值文案：{body}"
+    );
 
     // M5：显式空串 / 纯空白 → 400（沿 Query 惯例「拼错立即可见」——
     // 不得静默折回缺省 jsonl）
