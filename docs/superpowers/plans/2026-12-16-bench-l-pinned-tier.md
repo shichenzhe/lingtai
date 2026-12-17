@@ -42,7 +42,7 @@
 | `crates/lingtai-memory/src/proposal_review.rs`、`crates/lingtai-dream/src/{merge,cross_check,upgrade,profile}.rs` 及测试 | 治理豁免、dream 豁免 | 4 |
 | `crates/lingtai-cli/src/cli/{args,args_tests,main,i18n}.rs`、`commands/memories/{mod,pinned,pin}.rs`、`commands/memories/import_mem/*`、`locales/cli.yml` | 三个动词、导入往返 | 5、6 |
 | `integrations/claude-code/hooks/session-start.sh`、`crates/lingtai-cli/src/cli/commands/install_tests.rs` | 置顶段 | 7 |
-| `docs/*.md`（两语）、`README.md` | 记档 | 8（Task 8 在 Task 1–7 落地、分支变基到批 K 最终尖端之后按最终事实补写：迁移号、用例名、行号此时才定） |
+| `docs/*.md`（两语）、`README.md` | 记档 | 8（按与 main 对齐后的落地事实写定——14 个文档文件；testing / milestones / specs README 归 Task 10 与合并时） |
 
 ---
 
@@ -2860,7 +2860,199 @@ Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出�
 
 ---
 
-> Task 8（文档两语）还没有写：在 Task 1–7 落地、分支变基到批 K 最终尖端之后按最终事实补写（迁移号、用例名、行号此时才定）。它补上之前不派发 Task 9。
+### Task 8: 文档两语（按落地事实收口现行文档）
+
+**Files:**
+- Modify: `docs/api.md`、`docs/api.zh-CN.md`、`docs/architecture.md`、`docs/architecture.zh-CN.md`、`docs/deployment.md`、`docs/deployment.zh-CN.md`、`docs/integrations.md`、`docs/integrations.zh-CN.md`、`docs/frozen-contracts.md`、`docs/frozen-contracts.zh-CN.md`、`docs/configuration.md`、`docs/configuration.zh-CN.md`、`README.md`、`README.zh-CN.md`（14 个文件）
+- 不动：`docs/testing.md`(+zh)、`docs/milestones.md`(+zh)、`docs/specs/README.md`、`docs/specs/2026-12-16-bench-l-pinned-tier.md`、`CLAUDE.md`（读数、里程碑行与规格收口在 Task 10 与合并时写）；不动任何代码
+
+**Interfaces:**
+- Consumes: Task 1–7 的落地代码——文档里出现的标识符、文案、状态码、DDL **以代码为准**
+- Produces: 只有文档
+
+**位置清单**：`.superpowers/sdd/2026-12-16-bench-l-pinned-tier/task-8-doc-survey-v2.md`（工作区文件，不入库）按文件逐条列了「行号 + 原文 + 要改什么」。行号与引文已按与 main 对齐后的树重新定位（105 条里 102 条逐字整行命中；F4.21 是不做项）。派发前逐条核过：105 条的引文都等于该行原文（F15.1 省略了中间四条、F16.1 只引首条）。它只用来**定位**：每一条都先打开文件读那一行，以文件原文为底再改。清单里写「可选 / 需主控裁定」的条目以下表为准；清单里出现的「批 L」「L-B1」是盘点时的叫法，**不进文档**。
+
+| 清单条目 | 做不做 |
+|---|---|
+| F1.1–F1.18、F2.1–F2.18（api 两语） | 做；其中 F1.2 / F2.2（`source` 的组合语义句）与 F1.18 / F2.18（路由计数）**只核对不改**——前者「any other filter parameter」已涵盖 `pinned`，后者本批不增删路由 |
+| F3.1–F3.20、F4.1–F4.20（architecture 两语） | 做 |
+| F3.21 / F4.21（§10 防御矩阵） | 不做 |
+| F5.1–F5.3、F6.1–F6.3（deployment 两语） | 做 |
+| F7.1–F7.3、F8.1–F8.3（integrations 两语） | 做 |
+| F9.1、F10.1（frozen-contracts 两语） | 做 |
+| F11.1、F12.1（configuration 两语） | 做 |
+| F15.1、F16.1（README 两语） | 做，落在「Memory core / 记忆核心」清单、接在「Tiered memories / 分层记忆」之后 |
+| F13、F14（testing）、F17、F18（milestones）、F19（specs README） | 不做 |
+| N1–N6、N10、N12 | 做 |
+| N7、N8、N9 | 不做 |
+| N11（architecture §10 已知边界） | 改做 architecture 新小节 §3.6（见「逐文件改动表」） |
+
+**事实清单**（权威；每条都已对着落地代码核过。与盘点报告的「要改什么」不一致时以本清单为准。**版本号、条目号、小节号以与 main 对齐后的号为准**：迁移是 SQLite v30 / PG v31（交接单团队池批先合入 main，占了 v29 / v30），冻结契约新条是第 13 条（第 11 条是团队池批、第 12 条是压缩边界那一批）；规格与计划正文里写的 v29 / v30、第 12 条是落笔时的号，文件头的顺延说明为准）：
+
+## A 数据模型与迁移（Task 1，核 8c55763a；版本号是与 main 对齐后的合并提交顺延所得——交接单团队池批次先合入 main、占了 SQLite v29 / PG v30）
+- `memories.pinned`：SQLite `INTEGER NOT NULL DEFAULT 0`（v30）/ PG `BOOLEAN NOT NULL DEFAULT FALSE`（v31）。纯加列、零回填、存量行取缺省 0 / FALSE、无索引。SQLite 侧 `column_exists` 守卫幂等（新库建表已含该列，空转）；PG 侧 `ADD COLUMN IF NOT EXISTS`。
+- 迁移函数：SQLite `migrate_v30`、PG `MIGRATE_V31`（排在交接单团队池批的 SQLite v29 / PG v30 之后；新库由基线一步建到当前版本，存量库按版本账只走缺的步）。
+- 自愈：版本账已记 v30 / v31 而 `memories.pinned` 缺列（DBA DROP COLUMN 残态）→ 启动时列探针发现即重放补列 ALTER，行数据不动。
+- 版本快照第 14 键 `pinned`（排在 `occurred_at` 之后）；置顶列落地前的快照是 13 键；回滚按快照还原置顶位，快照缺该键 = 保留该行现值。核心表仍 19 张（加列不加表）。
+- 版本常量：SQLite 29 → 30、PG 30 → 31（部署文档的升级须知三条并列，各说各的那一步——团队池批那两条不动）。两个方向的拒绝门照旧：schema 抬版本后旧二进制拒绝启动（滚动升级先停旧进程）；停在旧版本的库被新二进制拒连（报错点名账面版本）。置顶是纯加列、零回填，可以手工补列并记账——SQLite：`ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;` 之后 `PRAGMA user_version = 30;`；PG：`ALTER TABLE memories ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE;` 之后 `INSERT INTO schema_migrations (version) VALUES (31);`——否则重建库再重导内容。（两后端配方都用真二进制跑过：旧库拒连 → 补列记账 → 新二进制可用、置顶生效、`memories` 的列清单与新库相同；SQLite 的建表语句文本因 ALTER 追加列而与新库有换行空白差，结构等价。）
+- 置顶位只在两种时候变化：PATCH / upsert-by-source 显式置值，或按版本链回滚到旧快照。状态翻转（来源失效置 conflict、人审通过后的提案应用、人工归档）都不动它——置顶位随行保留；归档 / conflict / 过期的置顶行不进会话启动注入（取数带 `status=active`，过期行按列表缺省隐身），恢复 active 或续期后重新注入。
+
+## B 读出面（Task 2，核 5333e754）
+- `GET /api/memories?pinned=true|false`：`true` / `false` 各取一边，缺省不过滤；其它值 → 400（真二进制实测：空串、`1`、`TRUE` 都是 400——serde 的布尔解析错；`false` → 200）。可与 `type` / `status` / `scope` / `tags` / `order` / `limit` / `offset` / `since` / `until` / `include_expired` 组合；与 `source` 不同现（同现 → 400，错误文案 `parameter `source` cannot be combined with `pinned``）——`source` 窄路径不开放组合。
+- DTO 多一个 `pinned` 键：恒序列化（`false` 也写出）；反序列化 `#[serde(default)]`——旧 serve 的 wire 缺键读成 false。
+- 实现形态：`pinned` 谓词在两后端 SQL 里是方言布尔字面量（SQLite `pinned = 1 / 0`、PG `pinned = true / false`，经 `Dialect::bool_lit`），不走绑定参数——值是 Rust `bool`、不是用户文本；与 `status` 等谓词由查询 IR 统一 AND 拼接。
+- 检索排序不看 `pinned`：`/api/search` 与 MCP `memory_search` 的结果与位次不变，命中项的 DTO 多带 `pinned`。
+
+## C 写入面（Task 3，核 a9ad0054）
+- `PATCH /api/memories/{id}` 请求体加可选键 `pinned`：传 `true` / `false` 即置值、不传保留旧值。只带 `pinned` 一个键的 PATCH 也是一次编辑——追加一条版本链快照、刷新 `modified_at`，reason 沿用 `edit via PATCH`（不新增常量）。`scope` / `status` / `sources` 仍不经 PATCH。
+- 请求体里 `pinned` 给非布尔值（数字、字符串、对象）→ **422**（axum `Json` 提取器：数据形态错 422，JSON 语法错才是 400）；`null` 等于没传。
+- `POST /api/memories/upsert-by-source` 请求体加可选键 `pinned`：create 与 update 两分支都取它（传即置值、不传保留）。
+- upsert-by-source 的两道早退在可选键之前：① 请求 `body` 与库内正文相同 → 整条 no-op（`created=false, skipped_stale=false`），可选键一律不落到既有行——`pinned` 与 `expires_at` / `trigger_at` / `fired_at` / `occurred_at` 同款；② 条目 `modified_at` 晚于请求 `mtime` → `skipped_stale=true`，同样不改。
+- MCP `memory_add` / `memory_edit` / `memory_deprecate` **不加入参**（wire 不动）；它们返回的 DTO 带 `pinned`——Agent 面看得见、置不了。
+
+## D 治理与 dream 豁免（Task 4，核 b5e015ee）
+- 自动审的域门槛（`in_auto_domain`）多一个条件：目标行在个人域、不是 procedural、**且未置顶**。判的是目标行，不是提案行。
+- 效果：对置顶行的 edit / deprecate 提案——MCP `memory_edit` / `memory_deprecate` 与 REST 的 edit-proposal / deprecate-proposal 四个入口共用同一个门——即使在个人库、开着自动审，也留 pending 交人审（与团队 / 项目库、procedural 记忆同一类）。人审通过后的应用照旧：应用的 SET 清单不含 `pinned`，置顶位保留。
+- MCP 两工具的 description 末句：`Pinned memories, team/project libraries and procedural memories always need a human reviewer.`
+- dream 三处归档点不动置顶行：
+  - 等价对归并（merge）：早入者置顶 → 整对跳过——不送 LLM 判定、两行都保持 active、不计入 `merged`、也不计入 `pairs_scanned`（报告全零——空转轮不落 `dream.merge` 事件、不打 info 日志，稳态每轮安静），debug 日志一条。
+  - 新代旧（cross_check）：旧条置顶 → supersede 降级为 new_suspect，dream 新条与人写新条都一样——新条进 conflict 人审、落矛盾对，旧条不动；读旧条失败同样 fail-safe 降人审。这是继来源不对称门之后的第三道门。
+  - 晋升对账（upgrade）归档 episodic 原件：原件置顶 → 不归档（debug 日志一条带 id，跳过——稳态下每个升级轮都会撞到，不进告警面），处置同「非 episodic 目标」。
+- 不豁免的两处：会话记录 Rewrite 的软失效联动（来源被证明有变 → 照常置 conflict）；状态翻转与提案应用（改的是 status / 正文，置顶位不动——置 conflict 后由人改回 active，置顶位还在）。
+- 画像 upsert 保留置顶位（整行覆盖写法里置顶位取「保留」）：画像正文照常随画像轮演进——置顶一条画像行 = 画像全文常驻，不是冻结在某一版。
+
+## E 导出导入（Task 5，核 9eafd852）
+- 本家导出（`memory_md`：CLI `lingtai memory export`、serve 的单文件导出、用户数据导出的 markdown 形态三处共用）的 frontmatter 只在置顶时写 `pinned: true`，位置在 `occurred_at:` 那一行之后、结束的 `---` 之前；未置顶的行不出这个键，导出形态与改动前逐字节相同。
+- 镜像导入只有本家 mirror 格式读 `pinned:`：`true` → 置顶、`false` → 取消、缺席或其它取值 → 不携带；经 upsert-by-source 请求体的 `pinned` 键上送（不携带时是 `null`，与不带键等价——既有行的置顶位不动）。往新库导入能还原置顶位。
+- 已知边界（既有 no-op 早退所致）：往同一个库重导入、且某条的正文与库内相同 → 这一条整条跳过，文件里的 `pinned` 不会在这一步改到已存在的行。
+- 用户数据导出 jsonl：每条记忆行多一个 `pinned` 键（17 → 18 键；非置顶行是 `"pinned": false`）。
+
+## F CLI（Task 6，核 7e5e0e18）
+- `lingtai memory pin <id>` / `lingtai memory unpin <id>`（`--config` 可选）：发 `PATCH /api/memories/{id}`，请求体只有 `pinned` 一个键；拿回 DTO 后核对 `pinned` 是否等于想要的值——不等（旧 serve 会忽略未知键）就报「服务端没有保存置顶位（版本不支持？）：<id>」并非零退出，不谎报成功（取消置顶对旧 serve 不会触发这条：旧 serve 忽略键后回的 DTO 没有 `pinned`、读成 false，与目标值一致）。成功时打印「已置顶：<id>（<标题>）」/「已取消置顶：<id>（<标题>）」（英文 `Pinned: …` / `Unpinned: …`）；无标题时标题位是「无标题」（英文 `untitled`）。
+- `lingtai memory pinned [--scope <scope>] [--limit 50] [--max-chars 6000] [--usage] [--config <路径>]`：置顶记忆列表——会话启动 hook 的置顶段取数面。
+  - 取数：`GET /api/memories?pinned=true&status=active&order=created_at_asc[&scope=…]&limit=N`（置顶创建时间从旧到新；TTL 过期行按列表缺省隐身）。取回后**在客户端再按 DTO 的 `pinned` 过滤一遍**——旧 serve 会忽略不认识的查询参数、回的是全部 active 记忆，不过滤就会把它们当成置顶吐出来；过滤后为空时总数按 0 算。总数取响应头 `X-Total-Count`（至少为已取回的条数）。
+  - 渲染（给模型看；条目行是代码里的中文字面量，与 `memory profile` 的条目行同一形态——`LT_LANG=en` 时条目行仍是中文、尾行是英文）：每条 `- <id>｜<标题（缺省「无标题」）>（<type>，<日期>）`——日期取业务发生时间 `occurred_at`（与 `memory profile` / `memory view` 同轴；置顶动作会刷新 `modified_at`，不拿它当日期），下一行起是缩进两格的正文；条目之间空一行。单条正文上限 800 字符，超出截断并另起一行「…（正文已截断：原文 N 字符；全文用 memory_get(<id>)）」。按列表顺序贪心装填，累计字符数（含分隔）不超过 `--max-chars`（`0` = 不设预算），第一条恒加载。
+  - 尾部告知行（有未加载的置顶时才出）：`另有 N 条置顶未加载（常驻预算 M 字符、单次最多 L 条；调大 --max-chars / --limit 可看全部）。`；不设预算时是 `另有 N 条置顶未加载（不设常驻预算、单次最多 L 条；调大 --limit 可看全部）。`——N = 总数 − 已加载条数。`--usage` 另加一行占用读数 `常驻预算：已用 U / M 字符；置顶共 K 条，加载 K' 条。`（给人看的，hook 不带）。
+- `lingtai memory profile --exclude-pinned`：查询串多带 `pinned=false`；缺省不带——不带时画像取数与改动前逐字节相同。
+- 这三个动词都走 `lingtai-mcp` 里 `RestBackend` 的固有方法（`patch_pinned` / `pinned_fetch` / `profile_fetch`），MCP 的 `MemoryBackend` 契约不加方法；CLI 文案走 `cli.yml` 双语（新增七个键：`memory.pin.done` / `memory.pin.untitled` / `memory.pin.unsupported` / `memory.unpin.done` / `memory.pinned.more_unloaded` / `memory.pinned.more_unloaded_unbounded` / `memory.pinned.usage`）。
+
+## G hook（Task 7，核 66765c31：hook 代码块与计划文本逐字节相同）
+- `integrations/claude-code/hooks/session-start.sh` 加置顶段，排在索引段之后、画像段之前。hook 模板是单源：`lingtai install claude-code` 把它逐字节装到 `~/.lingtai/hooks/`，已装的旧副本不会自己更新——升级后要重跑 install，`lingtai doctor` 会给出提示（退出码不变）：「提示：已装的 hook 脚本 <路径> 与当前版本不一致——重跑 lingtai install claude-code 更新。」
+- 置顶段：`lingtai memory pinned --scope "personal:${LINGTAI_USER:-default}"`；**有置顶才输出**（零噪音契约：没有置顶时整个 hook 的输出与改动前逐字节相同）。标题行 `【LingTai 置顶记忆】以下是本人置顶的记忆（长期有效的偏好、事实与规约），每次会话全文加载，协作时遵循：`，其后是列表正文，尾行 `置顶与取消置顶只能由人操作；要改其中的内容，提出 memory_edit 或 memory_deprecate，由人确认后生效。`
+- 只注入本人个人 scope（`personal:<user>`）的置顶；团队 / 项目 scope 的置顶记忆不进会话启动。CLI 失败（含旧 CLI 不认识 `pinned` 子命令）静默——置顶段为空。
+- 画像段那一行在**置顶段有内容时**带 `--exclude-pinned`（已置顶的 user 型只在置顶段出现一次，也不占画像的 5 个名额）；置顶段为空时不带——版本混用的窗口里画像照旧列出已置顶的 user 型，置顶一条记忆不会让它反而从上下文里消失。
+- 与 main 对齐之后，hook 的交接单段文案随交接单团队池批变化（团队池口径、一次只接手一张），与置顶段无关：没有置顶时，合并后的 hook 与 main 的 hook 输出逐字节相同（同一个桩实测）。
+- 每次会话启动的常驻注入口有预算：缺省至多 6000 字符、至多 50 条；装不下的在尾部告知条数。
+
+## H 边界与信任（规格 §4.7 / §4.8 / §八，已读原文）
+- 新 hook + 旧服务端：`pinned=true` 被忽略，CLI 按 DTO 的 `pinned` 二次过滤后为空 → 不输出置顶段，也不带 `--exclude-pinned` → 画像段不变。
+- 旧 hook + 新 CLI / 新服务端：没有置顶段，置顶记忆不注入；画像段不带 `--exclude-pinned`，已置顶的 user 型照旧列出。重跑 `lingtai install claude-code` 即恢复（`lingtai doctor` 会提示已装脚本与当前版本不一致）。
+- 新 hook + 旧 CLI：`lingtai memory pinned` 报不认识的子命令（stderr 丢弃）→ 不输出置顶段、不带 `--exclude-pinned` → 画像段不变。
+- `lingtai memory pin` 对旧服务端：PATCH 忽略未知键，返回的 DTO 没有 `pinned` → CLI 报不支持、非零退出（真二进制实测：退出 1，输出「服务端没有保存置顶位（版本不支持？）：<id>」）；`lingtai memory unpin` 对旧服务端退出 0（DTO 没有 `pinned`、读成 false，与目标值一致）；`lingtai memory pinned` 对旧服务端空输出、退出 0（`--usage` 读数全 0）。
+- 置顶段装不下的部分（超出 `--max-chars` 或 `--limit`）：未加载的置顶行既不在置顶段、其中的 user 型也被 `--exclude-pinned` 排除出画像段，只靠尾部告知行提示（调大 `--max-chars` / `--limit` 可看全部）。
+- 导入请求恒带 `"pinned": null`（不携带置顶位时）——与不带键等价。
+- 信任边界：REST 是人与集成面（持 token），MCP 是 Agent 面；Agent 手里有 `LINGTAI_TOKEN` 时同样能调 REST PATCH——与今天所有 REST 写面是同一条边界，本批不收窄。
+- 常驻注入口规模上限：每个 scope 至多 6000 字符、50 条；每次置顶 / 取消都进版本链（reason 可读），回滚能恢复置顶位。
+- 已知边界（规格 §八十条，逐条见规格）：团队 / 项目 scope 的置顶不注入；条数无硬上限只靠预算（超出部分每次会话一行告知）；单条超 800 字符截断；画像行置顶后正文随画像轮变化；Agent 申请置顶的通道没有；批 N 之前 WebUI 看不到置顶位；Agent 持 token 可调 REST PATCH 置顶；镜像重导入遇正文未变的既有行整条跳过；版本链 reason 沿用 `edit via PATCH`；版本混用下置顶段只是不出现或为空。
+
+**逐文件改动表**（条目号 = 盘点清单编号；内容按事实清单的节号写）
+
+- **`docs/api.md` + `docs/api.zh-CN.md`**
+  - F1.1 / F2.1 + N1：`GET /api/memories` 参数清单句加 `pinned`，并在参数 bullet 里补一条——取值与组合语义按 B。
+  - F1.3 / F1.4（F2.3 / F2.4）：PATCH 请求体键清单加 `pinned?`，补两态语义、只带 `pinned` 的 PATCH 也进版本链、reason 沿用 `edit via PATCH`、非布尔值 422——按 C。
+  - F1.5 / F1.6（F2.5 / F2.6）：upsert-by-source 请求体键清单加 `pinned?`，补 create / update 两分支取值与两道早退——按 C。
+  - F1.7 / F2.7：版本快照 13 键 → 14 键（键清单 `occurred_at` 后加 `pinned`）；回滚覆盖清单加 `pinned`；补一句「置顶列落地前的 13 键快照回滚时保留该行现值」——按 A。api.md 里既有的「a snapshot written before the column landed has 12 keys」说的是 `occurred_at` 列，历史语义不动。
+  - F1.8 / F2.8（§1.3 纠正记忆）：恒留 pending 的例外清单加置顶记忆——按 D。
+  - F1.9 / F2.9：用户数据导出 jsonl 17 键 → 18 键，补 `pinned`——按 E。
+  - F1.10–F1.14（F2.10–F2.14）：`memory_edit` / `memory_deprecate` 各处（工具表两行、工具语义条目、工具层授权段、§3.2 工具清单两行）的例外清单加置顶目标；N12：补一句 DTO 恒带 `pinned`、三工具入参不变——按 B、C、D。
+  - F1.15 / F2.15 + N2：§5 CLI 表的 `memory` 名词组叶命令加 `pin` / `unpin` / `pinned`，并新增三行（入参、行为、退出码与文案按 F）。
+  - F1.16 / F2.16：`memory profile` 行加 `--exclude-pinned`（缺省关；带上时查询串多带 `pinned=false`）——按 F。
+  - F1.17 / F2.17：mirror 往返 bullet 从「四个可选时间键」扩为「四个时间键 + 置顶位」——按 E。
+- **`docs/architecture.md` + `docs/architecture.zh-CN.md`**
+  - F3.1 / F3.2 / F3.5（F4.1 / F4.2 / F4.5）：版本区间改 `v1..v30`（PG 链 `v1..v31`）；核心表仍 19 张。
+  - F3.3（F4.3）：权威 DDL 的 memories 表 `occurred_at` 行之后加 `pinned` 行（建表语句原样取自 `crates/lingtai-store/src/sqlite/migrations.rs`，注释注明 PG 侧是 `BOOLEAN NOT NULL DEFAULT FALSE`）。
+  - F3.4（F4.4）、F3.9（F4.9）：版本快照注释与 §3.3 的快照键数 bullet 改 14 键——按 A。
+  - F3.6 + N3（F4.6）：迁移账 v29 行（交接单团队池批，账表末行）之后加 v30 行（句式照 v28 行——同为 memories 加列）。
+  - F3.7 + N4（F4.7）：自愈清单 v29 条（交接单团队池批）之后加 v30 条。
+  - F3.8（F4.8）：状态机一句里 merge / upgrade 归档处补置顶豁免——按 D。
+  - F3.10（F4.10）、F3.13（F4.13）、F3.14（F4.14）、F3.20（F4.20）：提案自动应用的四处说明各补置顶例外（一句话）——按 D。
+  - F3.11 / F3.12（F4.11 / F4.12）：§5.1 写入面全景表的 dream 行与 cross_check 行各补置顶豁免（一句话）——按 D。
+  - F3.15 / F3.16 / F3.17 / F3.18 / F3.19（F4.15–F4.19）：§7.4 pass 目录的 cross_check 两条、upgrade、merge、profile 各补一句——按 D。
+  - **新小节 §3.6**（插在 §3.5 之后、§4 之前；形态仿 §3.5「Business Event Time」）：英文标题 `### 3.6 The Pinned Tier (`pinned`): Rules and Known Boundaries`，中文标题 `### 3.6 置顶记忆档（`pinned`）：规则与已知边界`。内容四段：① 导语（是什么、只认人）与写入面两态；②「各写入面怎么对待置顶位」表（REST save、PATCH、upsert-by-source、MCP 三工具、dream 新产出、dream 画像 upsert、导出与镜像导入——按 A / C / D / E）；③ 治理与 dream 的豁免与不豁免项（按 D）、会话启动注入与预算（按 G）；④ 已知边界（按 H）。上面散落各处的 F3.x 条目只写一句话并指向「§3.6」，不重复整段。
+- **`docs/deployment.md` + `docs/deployment.zh-CN.md`**
+  - F5.1 / F6.1：当前 schema 版本改 SQLite 30 / PG 31。
+  - F5.2 / F6.2 + N5：升级须知列表最前（交接单团队池那条之前——列表最新在前）加一条「Upgrade note — 2026-12-17, pinned tier / 升级须知——2026-12-17，置顶记忆档」：不增删配置键、启动不失败；schema 版本由 SQLite 29 / PG 30 走到 30 / 31（团队池批那两条升级须知讲的是各批自己的那一步，不动）；停在旧版本的库的处置按 A 的「版本常量」一条（两后端配方都真跑过，行文照交接单团队池那条须知的形态）；schema 抬版本后旧二进制拒绝启动（滚动升级先停旧进程）；已装的 `~/.lingtai/hooks/session-start.sh` 是旧副本、要重跑 `lingtai install claude-code` 才有置顶段（`lingtai doctor` 会报脚本漂移）；新旧混用矩阵（按 H 的四条）；置顶位随版本链回滚。
+  - F5.3 / F6.3：「客户端 / serve 版本偏差」条并列补 `pinned` 键的单向偏差与 CLI 的防谎报行为——按 F、H。
+- **`docs/integrations.md` + `docs/integrations.zh-CN.md`**
+  - F7.1 / F8.1：`hooks/session-start.sh` 条目在画像段那一句**之前**补置顶段的描述（调用、位置、零噪音、预算与截断、标题行逐字——按 G）；画像段那一句补「置顶段有内容时带 `--exclude-pinned`」。
+  - F7.2 / F8.2：§6 导入格式表 `mirror` 行的可选键清单加 `pinned`——按 E。
+  - F7.3 / F8.3：§6 落库语义 (f) 条补 `pinned` 的往返语义——按 E。
+- **`docs/frozen-contracts.md` + `docs/frozen-contracts.zh-CN.md`**
+  - F9.1 / F10.1 + N6：门槛清单第 12 条（压缩边界那一批）之后加第 13 条，加法键逐项列（DTO 恒带 `pinned`、PATCH 与 upsert-by-source 的 `pinned`、列表查询参数 `pinned=`、版本快照第 14 键、mirror 导出的 `pinned: true`、用户导出 jsonl 第 18 键）；行为注记（置顶目标的提案不自动应用、dream 三处归档点不动置顶行、`memory_edit` / `memory_deprecate` 的 description 改一句、hook 置顶段与 CLI 三动词）。既有第 5 条里的「13th key / 13 键」是 `occurred_at` 那一批的历史记录，不动。
+- **`docs/configuration.md` + `docs/configuration.zh-CN.md`**
+  - F11.1 / F12.1：`governance.auto_approve_min_confidence` 行的恒留人审清单加置顶目标——按 D。
+- **`README.md` + `README.zh-CN.md`**
+  - F15.1 / F16.1 + N10：特性速览「Memory core / 记忆核心」加一条（一句话：人可逐条置顶 active 记忆、会话启动全文注入带预算、只认人、dream 不动它；CLI 三个动词）——按 D、F、G。
+
+**写作规则**
+
+1. 以文件原文为底，盘点只定位；英文文件写英文、中文文件写中文（术语与代码标识符保持原文），两语同位——同一条目、同一顺序。
+2. 只写事实清单里核过的事实。逐字字符串从代码里抄、不凭记忆：hook 的置顶段（`integrations/claude-code/hooks/session-start.sh`）、CLI 文案（`crates/lingtai-cli/locales/cli.yml` 的七个 `memory.pin.*` / `memory.unpin.*` / `memory.pinned.*` 键）、MCP 两个工具的 description（`crates/lingtai-mcp/src/lib.rs`）、DDL（两后端的 `migrations.rs`）。
+3. 现行文档不写过程词：不出现「批 L」「bench L」「R-L-」「Task N」「计划」「实现者」。带日期的括注沿用各文件既有惯例（如 `(2026-12-17, pinned tier)`）。
+4. 不写读数：测试数、行为门读数、全量门口径归 Task 10。
+5. 现有文档里过时但与本批无关的表述不顺手改——发现即在报告里逐条列出（文件、行、原文、为什么不改）。
+6. 保持每个文件既有的排版惯例（表格列数、bullet 层级、粗体标记的用法）。
+
+- [ ] **Step 1: 读入**
+
+读规格 `docs/specs/2026-12-16-bench-l-pinned-tier.md` 的 §四、§七、§八（规则与裁定的权威），再读 14 个文件里盘点清单点到的每一处原文，最后按写作规则第 2 条把逐字字符串从代码里取出来。
+
+- [ ] **Step 2: 改 `docs/api.md` 与 `docs/api.zh-CN.md`**——按逐文件改动表。
+- [ ] **Step 3: 改 `docs/architecture.md` 与 `docs/architecture.zh-CN.md`**（含新小节 §3.6）。
+- [ ] **Step 4: 改 `docs/deployment.md` 与 `docs/deployment.zh-CN.md`。**
+- [ ] **Step 5: 改 `docs/integrations.md` 与 `docs/integrations.zh-CN.md`。**
+- [ ] **Step 6: 改 `docs/frozen-contracts.md` 与 `docs/frozen-contracts.zh-CN.md`。**
+- [ ] **Step 7: 改 `docs/configuration.md`、`docs/configuration.zh-CN.md`、`README.md`、`README.zh-CN.md`。**
+
+- [ ] **Step 8: 核对**
+
+Run（在 `/private/tmp/lt-bench-l-wt` 下；这几条在改动前的树上试跑过，基线见 Expected——改动前的树 = 与 main 尖端 `c95d826d` 合并之后、本任务之前）:
+
+```bash
+cd /private/tmp/lt-bench-l-wt
+git diff --stat
+grep -n 'v1\.\.v29\|v1\.\.v30' docs/architecture.md docs/architecture.zh-CN.md
+grep -n '13-key\|13 keys\|13 键\|13th' docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md
+grep -n '17 keys\|17 键' docs/api.md docs/api.zh-CN.md
+grep -n '29 on SQLite\|SQLite 29' docs/deployment.md docs/deployment.zh-CN.md
+grep -n '批 L\|bench L\|R-L-[0-9]' docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/integrations.md docs/integrations.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md docs/configuration.md docs/configuration.zh-CN.md README.md README.zh-CN.md
+grep -n 'lingtai memory pin\b' docs/api.md docs/api.zh-CN.md README.md README.zh-CN.md
+grep -c '置顶' README.zh-CN.md
+grep -c -i 'pinned' README.md
+```
+
+Expected:
+
+- `git diff --stat` 只有 14 个文档文件。
+- `v1..v29 / v1..v30`（architecture 两语）、`17 keys / 17 键`（api 两语）、`29 on SQLite / SQLite 29`（deployment 两语）各 0 行（基线是在与 main 对齐后的树上重测的：architecture 两语各 3 行、api 两语各 1 行、deployment 两语各 1 行；改前的全套读数在 `.superpowers/sdd/2026-12-16-bench-l-pinned-tier/task-8-grep-baseline.txt`）。交接单团队池那条升级须知里的「28 on SQLite」是历史句，不查也不动。
+- `13-key / 13 keys / 13 键 / 13th` 只剩历史表述（基线 8 行：api 两语各 1、architecture 两语各 2、frozen-contracts 两语各 1 的 `occurred_at` 条）——改后 api 与 architecture 的那 6 行要么消失、要么变成「置顶列落地前的快照是 13 键」这类仍然为真的表述，frozen-contracts 的 2 行不动；逐行判断并在报告里列出。
+- 过程词那条 0 行（基线 0 行）。
+- `lingtai memory pin\b` 在 api 两语与 README 两语都至少 1 行；README 的 `置顶` / `pinned` 计数都 ≥ 1（基线都是 0）。
+- 两语同位：按盘点编号逐条对（英文改了的条目，中文同编号也改了），报告里列一张「编号 → 英文行号 → 中文行号」的表。
+- 标识符对码：新写进文档的每个行内代码（命令、参数、键名、函数名、常量名）在 `crates/`、`integrations/`、`locales/` 里 `grep -rF` 得到；文档里点名的用例名 `grep -rF` 存在。对不上即改文档，不改代码。
+
+- [ ] **Step 9: 提交**
+
+```bash
+git -C /private/tmp/lt-bench-l-wt add docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/integrations.md docs/integrations.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md docs/configuration.md docs/configuration.zh-CN.md README.md README.zh-CN.md
+git -C /private/tmp/lt-bench-l-wt commit -m "docs: 置顶记忆档进现行文档两语——api / architecture（新 §3.6）/ deployment / integrations / frozen-contracts / configuration / README"
+git -C /private/tmp/lt-bench-l-wt log --oneline -1
+git -C /private/tmp/lt-bench-l-wt status --short
+```
+
+Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出。
+
+---
 
 ### Task 9: 全量门、验收与变异核验（主控执行，不派实现者）
 
@@ -2871,7 +3063,7 @@ Expected: 提交落在 `bench-l-pinned-tier`；最后一条 `status` 无输出�
 - [ ] **Step 1: 全量门**
 
 排队检查（别的会话有全量在跑就等它），然后在本机队列文件所记的私有 PG 库覆盖下跑 `scripts/test-all.sh`（DSN 含凭据，只在本机不入库的队列文件里，不写进任何提交物），日志落 `/tmp`。
-Expected: 尾行 `== test-all EXIT rc=0 ==`，0 failed；记下 passed / 目标数。双后端等价由 `dual_tests/pinned.rs` 的矩阵用例与 PG 臂的 `pg_pinned_v30_self_heal` 体现。
+Expected: 尾行 `== test-all EXIT rc=0 ==`，0 failed；记下 passed / 目标数。双后端等价由 `dual_tests/pinned.rs` 的矩阵用例与 PG 臂的 `pg_pinned_v31_self_heal` 体现。
 
 - [ ] **Step 2: 验收**
 
