@@ -224,11 +224,14 @@ impl<'a> MemoryService<'a> {
                     tracing::warn!(memory_id = %mem.id, error = %e,
                                     "re-embed after proposal apply failed; vector stale until next backfill");
                 }
+                // `target_pinned`：应用时目标已置顶 = 人工越过置顶保护（自动
+                // 审的置顶门不会应用到置顶行）——治理留痕
                 self.audit_event(
                     EVENT_MEMORY_EDIT_APPLIED,
                     actor,
                     serde_json::json!({
                         "proposal_id": id, "target_id": mem.id, "actor": actor,
+                        "target_pinned": mem.pinned,
                     }),
                 )
                 .await;
@@ -238,6 +241,7 @@ impl<'a> MemoryService<'a> {
                     actor,
                     serde_json::json!({
                         "proposal_id": id, "target_id": mem.id, "actor": actor,
+                        "target_pinned": mem.pinned,
                     }),
                 )
                 .await;

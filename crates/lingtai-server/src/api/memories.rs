@@ -48,9 +48,11 @@ pub(super) struct GetMemoryQuery {
 
 /// GET /api/memories/{id}（additive `?at=`）：按条目 scope 精确判
 /// reader；不存在仍 404（现状）——403 只对在场条目出（越权 ≠
-/// 不存在）。缺省（无 at）走 `lt.get` 触 recency——现状零漂移；at 在场
-/// → as-of 历史读（`get_memory_as_of`，quiet——历史读不触
-/// last_accessed_at，沿 versions 面惯例），响应在 DTO 之上 additive 组装
+/// 不存在）。缺省（无 at）走 `lt.get` 触本行 recency；带提案指针的行在
+/// DTO 上 additive 回填 `proposal_target_pinned`（目标 quiet 读——不触目标
+/// 行 recency；目标已删按 `false`；与列表面同一语义）。at 在场 → as-of
+/// 历史读（`get_memory_as_of`，quiet——历史读不触 last_accessed_at，沿
+/// versions 面惯例；不带回填），响应在 DTO 之上 additive 组装
 /// `as_of`/`as_of_version` 两键（handler 层组装——MemoryDto 零改动，MCP
 /// 面恒不出现）。`as_of` 回显归一 UTC 串；`as_of_version`：命中链上
 /// 快照的 version_no，当前行 → JSON null。校验口径沿 since/until：空串/
@@ -78,13 +80,23 @@ pub(super) async fn get_memory(
             .into_response();
     }
     match p.at.as_deref() {
-        // 缺省分支：现状零改动（lt.get 触 recency + 纯 DTO 响应）
+        // 缺省分支：lt.get 触本行 recency；提案行在 DTO 上回填目标置顶位
         None => match st.lt.get(&id).await {
             Ok(Some(m)) => {
                 if let Some(d) = guard.denied(&m.scope, Role::Reader) {
                     return d.rest();
                 }
-                (StatusCode::OK, Json(to_dto(&m))).into_response()
+                let mut dto = to_dto(&m);
+                // 目标 quiet 读（不触目标行 recency），行不在按 false——与列
+                // 表面同一语义；非提案行不带键
+                if let Some((_, target)) = lingtai_types::model::proposal_kind_of(&m.sources) {
+                    let pinned = match st.lt.store.get_memory_quiet(&target).await {
+                        Ok(t) => t.map(|t| t.pinned).unwrap_or(false),
+                        Err(e) => return error_response(e),
+                    };
+                    dto.proposal_target_pinned = Some(pinned);
+                }
+                (StatusCode::OK, Json(dto)).into_response()
             }
             Ok(None) => (
                 StatusCode::NOT_FOUND,

@@ -892,3 +892,104 @@ async fn list_annotates_proposal_target_pinned() {
         .expect("提案行在 pending 列表");
     assert_eq!(prop["proposal_target_pinned"], false, "非置顶目标 → false");
 }
+
+/// 单条 GET 缺省路径在提案行上回填目标置顶位（详情页的依据）：目标走
+/// quiet 读（目标行 recency 不动）、目标行不在按 `false`；普通行与
+/// `?at=` 历史读不带键。
+#[tokio::test]
+async fn get_annotates_proposal_target_pinned() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let t = make_target(&app, "单条回填验证的原始正文内容，长度足够通过校验").await;
+
+    // 普通行不带键
+    let resp = bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{t}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("proposal_target_pinned").is_none(), "普通行不带该键");
+
+    // 目标置顶 + 提案落库 → 单条 GET 提案行带 true
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{t}"),
+        r#"{"pinned":true}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "置顶 PATCH → 200");
+    let resp = propose_edit(&app, &t, "单条回填的提案修改内容，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK, "提案落库 → 200");
+    let p = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    // 基线取在所有会改目标行的操作之后：再缺省 GET 目标一次触 recency
+    bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{t}"), "").await;
+    let before = lt
+        .store
+        .get_memory_quiet(&t)
+        .await
+        .unwrap()
+        .expect("目标行在场")
+        .last_accessed_at;
+    assert!(before.is_some(), "基线：目标行 last_accessed_at 已置");
+
+    let resp = bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{p}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["proposal_kind"], "edit");
+    assert_eq!(v["proposal_target_pinned"], true, "置顶目标 → true");
+
+    // 目标行 recency 不动（quiet 读）；时间戳纳秒精度，被触则必变
+    let after = lt
+        .store
+        .get_memory_quiet(&t)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_accessed_at;
+    assert_eq!(after, before, "读提案行不触目标行的 last_accessed_at");
+
+    // 目标取消置顶 → false
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{t}"),
+        r#"{"pinned":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "取消置顶 PATCH → 200");
+    let v =
+        json_body(bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{p}"), "").await).await;
+    assert_eq!(v["proposal_target_pinned"], false, "非置顶目标 → false");
+
+    // `?at=` 历史读不带键（现值标注不进历史读）；未来时刻命中当前行
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        &format!("/api/memories/{p}?at=2999-01-01T00:00:00Z"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("proposal_target_pinned").is_none(), "as-of 不带键");
+    assert!(v.get("as_of").is_some(), "as-of 读带 as_of 键");
+
+    // 目标行不在（抹除后的存储态——测试直连库，照抹除的顺序先删版本链
+    // 再删行：NO ACTION 外键下先删行会被拒）→ false
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    conn.execute(
+        "DELETE FROM memory_versions WHERE memory_id = ?1",
+        rusqlite::params![t],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM memories WHERE id = ?1", rusqlite::params![t])
+        .unwrap();
+    drop(conn);
+    let v =
+        json_body(bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{p}"), "").await).await;
+    assert_eq!(v["proposal_target_pinned"], false, "目标行不在 → false");
+}

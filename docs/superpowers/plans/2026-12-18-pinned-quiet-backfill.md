@@ -122,8 +122,14 @@ async fn get_annotates_proposal_target_pinned() {
     assert!(v.get("proposal_target_pinned").is_none(), "as-of 不带键");
     assert!(v.get("as_of").is_some(), "as-of 读带 as_of 键");
 
-    // 目标行不在（抹除后的存储态——测试直连库删行）→ false
+    // 目标行不在（抹除后的存储态——测试直连库，照抹除的顺序先删版本链
+    // 再删行：NO ACTION 外键下先删行会被拒）→ false
     let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    conn.execute(
+        "DELETE FROM memory_versions WHERE memory_id = ?1",
+        rusqlite::params![t],
+    )
+    .unwrap();
     conn.execute("DELETE FROM memories WHERE id = ?1", rusqlite::params![t])
         .unwrap();
     drop(conn);
@@ -559,3 +565,11 @@ git -C /private/tmp/lt-n3-wt commit -m "refactor(webui): 详情页撤掉对目�
 - [ ] **Step 2: 全量门**：容器前置（`docker --context colima-dev ps` 见 `lingtai-pg17-all` 与 `lingtai-openldap-test`），`LINGTAI_TEST_ALL_LOG=/tmp/lt-n3-ctrl/test-all.log scripts/test-all.sh`，日志尾行 `== test-all EXIT rc=0 ==`。Expected：2442 通过 / 0 失败 / 99 目标。
 - [ ] **Step 3: 两语随动**（rep1 恰一次脚本、先干跑后写）：api `:116`（单条 GET 缺省路径带键、`?at=` 与其余面不带；详情页不再自取目标行）、architecture 置顶面句（撤「根治待…」）、testing 读数校准句、milestones 本批行、specs 索引；规格 §五 记门读数。
 - [ ] **Step 4: 提交 docs**（中文提交信息；提交后核对分支、父提交与 status）。
+
+---
+
+## 执行订正（任务 1）
+
+1. **派发前干跑抓到四处断言形态**：三条断言的消息使参数区超过 `fn_call_width`（60），不是 rustfmt 稳定形态——两处 `let v = json_body(…)` 折成两行、两处消息缩短（「as-of 不带键」「deprecate apply 置冲突」）；上面的代码块已是修正后的文本。
+2. **「目标行不在」的造法**（运行期显形，干跑抓不到）：先删 `memories` 行被 `memory_versions` 的外键拒（`FOREIGN KEY constraint failed`）——真实抹除是「FK 子行先行」（`lingtai-store/src/purge_ir.rs:39`）。测试改为照抹除的顺序：先删该行的版本链，再删行。上面的代码块已同步。
+3. 变异核验补记：服务端两处——目标读换成会刷 recency 的 `lt.get` → recency 断言红（目标行 `last_accessed_at` 被刷新 322 微秒）；deprecate 事件摘掉置顶位 → `false` 态断言红（`Null` 对 `false`）。edit 事件的 `true` 态由红阶段证明（键缺席即红）。

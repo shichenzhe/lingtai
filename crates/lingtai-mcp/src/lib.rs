@@ -107,9 +107,9 @@ pub struct MemoryDto {
     /// "批准将改写目标 #<id>"）。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proposal_target: Option<String>,
-    /// 提案目标行的置顶位（**仅 REST 列表面在提案行上携带**，其余面恒
-    /// 缺席）：目标行 `pinned` 的快照，目标已删按 `false`。review 面据此
-    /// 渲染「目标已置顶」（置顶行上的提案不自动应用、恒留人审）。
+    /// 提案目标行的置顶位（**仅 REST 列表面与单条 GET 缺省路径在提案行
+    /// 上携带**，其余面恒缺席）：目标行 `pinned` 的快照，目标已删按
+    /// `false`。review 面与详情页据此渲染「目标已置顶」。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proposal_target_pinned: Option<bool>,
     /// 写入面原子化抽取结果（M102 R4-D1——**仅抽取触发的 add 响应
@@ -575,8 +575,8 @@ fn skill_uri(id: &str) -> String {
 /// - `memories.invalidated`：`{machine, session, memory_ids[], overflow}`
 ///   （rewrite 联动软失效批量，lingtai-memory `invalidate_transcript_memories`——数组形状唯一来源）
 /// - `memory.edit_applied` / `memory.deprecate_applied`：`{proposal_id,
-///   target_id, actor}`（提案批准单点 lingtai-memory `set_status` apply 分支——target
-///   = 被改/被弃记忆行）
+///   target_id, actor, target_pinned}`（提案批准单点 lingtai-memory `set_status`
+///   apply 分支——target = 被改/被弃记忆行；`target_pinned` 是应用时的置顶位）
 ///
 /// 单事件多 id（invalidated 批量）→ 多个 URI；同 URI 重复由调用方去重
 /// （accepted 集命中判定天然幂等，通知帧量由 Minor-5 批收集控制）。

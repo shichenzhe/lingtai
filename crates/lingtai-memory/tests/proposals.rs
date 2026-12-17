@@ -753,3 +753,49 @@ async fn reviewed_deprecate_on_pinned_target_stays_pending() {
         .unwrap();
     assert_pending(&lt, &out, &t, "lt:deprecate:").await;
 }
+
+/// applied 事件带「目标当时已置顶」位：置顶目标上的提案只有人工批准才会
+/// 应用（自动审的置顶门），事件上 `target_pinned: true` 即越过置顶保护的
+/// 留痕；两类提案同形。
+#[tokio::test]
+async fn applied_events_carry_target_pinned() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+
+    // 置顶目标上的 edit 提案：人工批准 → edit_applied 带 true
+    let pinned_t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    pin(&lt, &pinned_t).await;
+    let p = lt
+        .propose_edit(
+            &pinned_t.id,
+            &patch("置顶目标的人工批准改写正文十个字"),
+            "agent",
+            "via MCP",
+        )
+        .await
+        .unwrap();
+    let out = lt
+        .set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+        .await
+        .unwrap();
+    assert_eq!(out.id, pinned_t.id, "apply 返回目标行");
+    assert!(out.pinned, "应用不动置顶位");
+    let applied = events(&lt, "memory.edit_applied").await;
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].1["target_pinned"], true, "置顶目标 → true");
+
+    // 未置顶目标上的 deprecate 提案：人工批准 → deprecate_applied 带 false
+    let plain_t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    let p = lt
+        .propose_deprecate(&plain_t.id, "已被新结论取代，长度足够通过校验", "agent")
+        .await
+        .unwrap();
+    let out = lt
+        .set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+        .await
+        .unwrap();
+    assert_eq!(out.status, MemoryStatus::Conflict, "deprecate apply 置冲突");
+    let applied = events(&lt, "memory.deprecate_applied").await;
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].1["target_pinned"], false, "未置顶目标 → false");
+}
