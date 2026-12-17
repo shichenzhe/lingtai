@@ -7,7 +7,7 @@ import { t } from "./i18n.js";
 
 const PAGE = 50;
 const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false };
-const filters = { scope: "", type: "", status: "", include_expired: false, order: "" };
+const filters = { scope: "", type: "", status: "", include_expired: false, order: "", pinned: false };
 
 const app = init({
   active: "/app/memories", area: t("common.area.default"), crumb: t("nav.memories"),
@@ -42,6 +42,7 @@ function loadUrl() {
   filters.type = p.get("type") ?? "";
   filters.status = p.get("status") ?? "";
   filters.include_expired = p.get("include_expired") === "1";
+  filters.pinned = p.get("pinned") === "1";
   filters.order = p.get("order") ?? "";
   state.offset = Math.max(0, parseInt(p.get("offset") ?? "0", 10) || 0);
 }
@@ -51,6 +52,7 @@ function syncUrl() {
   if (filters.type) qs.set("type", filters.type);
   if (filters.status) qs.set("status", filters.status);
   if (filters.include_expired) qs.set("include_expired", "1");
+  if (filters.pinned) qs.set("pinned", "1");
   if (filters.order) qs.set("order", filters.order);
   if (state.offset) qs.set("offset", String(state.offset));
   history.replaceState(null, "", qs.toString() ? `?${qs}` : location.pathname);
@@ -81,6 +83,7 @@ async function reload() {
     if (filters.type) qs.set("type", filters.type);
     if (filters.status) qs.set("status", filters.status);
     if (filters.include_expired) qs.set("include_expired", "true");
+    if (filters.pinned) qs.set("pinned", "true");
     if (filters.order) qs.set("order", filters.order);
     qs.set("limit", String(PAGE + 1));
     qs.set("offset", String(state.offset));
@@ -213,6 +216,11 @@ function render() {
           <option value="">${t("mem.opt.exp.no")}</option>
           <option value="1"${filters.include_expired ? " selected" : ""}>${t("mem.opt.exp.yes")}</option>
         </select></div>
+      <div class="lt-field"><label>${t("mem.f.pinned")}</label>
+        <select class="lt-select" name="pinned">
+          <option value="">${t("mem.opt.all")}</option>
+          <option value="1"${filters.pinned ? " selected" : ""}>${t("mem.opt.pinned")}</option>
+        </select></div>
       <div class="lt-field"><button class="lt-btn primary" type="submit">${t("mem.search")}</button>
         <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">${t("mem.reset")}</button></div>
     </form>
@@ -223,11 +231,12 @@ function render() {
     `<th class="sortable" data-sort="${col}" title="${t("mem.sort.hint")}">${label}${sortMark(col)}</th>`;
   const table = state.rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>${t("mem.h.title")}</th><th>${t("mem.h.type")}</th><th>${t("mem.h.scope")}</th>
+      <thead><tr><th style="width:36px"></th><th>${t("mem.h.title")}</th><th>${t("mem.h.type")}</th><th>${t("mem.h.scope")}</th>
         <th>${t("mem.h.status")}</th>${sortable("confidence", t("mem.h.conf"))}
         ${sortable("created_at", t("mem.h.created"))}${sortable("modified_at", t("mem.h.modified"))}<th>${t("mem.h.occurred")}</th></tr></thead>
       <tbody>${state.rows.map((m) => `
         <tr class="rowlink" data-x="${esc(m.id)}" title="${t("mem.rowdetail")}">
+          <td style="white-space:nowrap"><button class="lt-btn sm${m.pinned ? " primary" : ""}" data-pin="${esc(m.id)}" title="${m.pinned ? t("mem.pin.tip.on") : t("mem.pin.tip.off")}">📌</button></td>
           <td class="strong" style="max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
             ${esc(m.title?.trim() || (m.body ?? "").slice(0, 46)) || t("mem.untitled")}</td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
@@ -271,6 +280,7 @@ ${pager}`;
   if (rst) rst.onclick = () => {
     filters.scope = ""; filters.type = ""; filters.status = "";
     filters.include_expired = false; filters.order = "";
+    filters.pinned = false;
     state.offset = 0;
     reload();
   };
@@ -282,6 +292,7 @@ ${pager}`;
     filters.type = f.get("type") ?? "";
     filters.status = f.get("status") ?? "";
     filters.include_expired = Boolean(f.get("include_expired"));
+    filters.pinned = Boolean(f.get("pinned"));
     state.offset = 0;
     reload();
   };
@@ -301,6 +312,21 @@ ${pager}`;
   }
   for (const tr of document.querySelectorAll("tr.rowlink")) {
     tr.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(tr.dataset.x)}`; };
+  }
+  for (const b of document.querySelectorAll("button[data-pin]")) {
+    b.onclick = async (ev) => {
+      ev.stopPropagation(); // 行点击进详情——按钮先吃掉事件
+      const id = b.dataset.pin;
+      const on = b.classList.contains("primary");
+      await guard(async () => {
+        await api(`/api/memories/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ pinned: !on }),
+        });
+        message(on ? t("mem.pin.done.off") : t("mem.pin.done.on"));
+        reload();
+      });
+    };
   }
 }
 
