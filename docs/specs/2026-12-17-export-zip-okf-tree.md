@@ -1,6 +1,6 @@
 # 批 M：导出为压缩包（OKF 树形）——export-zip-okf-tree
 
-> 状态：2026-12-17 开工实施。基线 = main `ea2b7b40`，分支 `export-zip-okf-tree`，工作树 `/private/tmp/lt-export-zip-wt`，缓存 `/private/tmp/lt-export-zip-target`。
+> 状态：2026-12-17 收口，**停在合并确认点**（未合并、未推送）。基线 = main `ea2b7b40`，分支 `export-zip-okf-tree`（尖端 `51a68cca`），工作树 `/private/tmp/lt-export-zip-wt`，缓存 `/private/tmp/lt-export-zip-target`。执行轨迹与门见 §五。
 > 来源：用户 2026-12-17 第 2 条需求「导出文件支持作为一个压缩包，按 OKF 的树形结构放」。姊妹批：批 N（WebUI 置顶开关，见批 L 规格「留给后续的账」，未开工）。
 
 ## 一、事实（开工前核实；行号对 `ea2b7b40`）
@@ -51,3 +51,22 @@
 - 浏览器级 `scripts/ui-verify.sh --build`（`static/` 变了必跑；套件数随新增断言变化，读数落 docs/testing.md §4.3）。
 - docs 两语随动：api.md / api.zh-CN.md 的两处导出条目、integrations.md §7 OKF 条目（+zh）、testing.md §4.3 读数（+zh）。
 - 停在合并确认点；不推送。
+
+## 五、执行轨迹与门（收口记档；账本 `/Users/hjx/workspace/lingtai/.superpowers/sdd/2026-12-17-export-zip-okf-tree/progress.md` 不入库）
+
+**执行轨迹**（2026-12-17）
+
+- 四个任务逐个「实现者 + 审查（规格合规 / 质量双裁决）」：T1 store 树渲染单点 + zip 装配 `fa1c8d94`（审查 Approved）→ T2 `GET /api/export?archive=zip` `a5cb3282`（审查 Approved；平铺段与基线 cmp 逐字节相同）→ T3 per-user `format=zip` `171226fe`（审查 Approved；jsonl / md 分支锚切段字节级 cmp 零漂移）→ T4 前端形态单选 + i18n + ui-verify 断言 + docs 两语 `4003a740`（审查 With fixes）→ 修复轮 1 `62969467`（小范围复审通过）。
+- 修复轮 1 的内容：en `exp.fmt.zip.hint` 值里的裸 `<user>`/`<team>` 会被 innerHTML 吞成未知元素（`t()` 不转义——简报文本自带的缺陷，审查者抓到），改 HTML 实体单层转义；随轮润色 en `exp.intro` 的双括号相邻。主控字节级核验 8 项全过。
+- 裁定：接受 zip 9.9.0（`deflate` 聚合 feature 连带 zopfli / nix 等 +7 包——验证工作、MSRV 1.89 ≤ 1.91，不回退 zip@2）；T3 实现者顺手把测试 doc 两处过时「422」真值修复为 400（审查准许：行为确为 400、边界精准——保留的 8 处 422 全是 purge body 面）。
+
+**门**
+
+- 全量门（分支尖端）：ALL PASS，**2439 通过 / 0 失败 / 0 忽略，99 个测试目标**，369 秒；共享测试库（test-all 内建 DSN 缺省 @15436 双库矩阵，守卫锁按库互斥），LDAP 真跑。本批零 schema / SQL 变化，未备私有库——等价口径：库级守卫互斥 + 排队检查无并行全量。
+- 验收 `scripts/accept-m3.sh` 不跑：本批零存储契约 / 后端面变化（计划门清单未含；合并点如需再补跑）。
+- 浏览器级 `scripts/ui-verify.sh --build --bin <缓存>/debug/lingtai`：首跑 601/603——新 zip 断言里「网络层 body 捕获」在 blob 下载路径不可靠（content-type 过而魔数读出空）；仪器修正 `51a68cca` 改读 Playwright download 事件落盘文件（并补附件名断言），dev-pages 复跑 91/91；最终复跑 **605/605**（两种交付形态 × 三套件；pages 套件含三条 zip 下载断言：content-type、附件名、落盘文件 PK 魔数）。
+- 变异核验不适用：纯参数扩展 + 纯函数，store 四个新测试已锁行为（root 防御 / 布局 / 逐字节全文 / zip 回读）。
+
+**尖端与合并确认点**
+
+分支 `export-zip-okf-tree`，尖端 `51a68cca`；**停在合并确认点，未合并、未推送**。合并时另做：合并点全量门（共享库）、`docs/milestones.md`(+zh) 本批行落点列补合并号、`docs/testing.md` §3.1 两语校准到合并点。
