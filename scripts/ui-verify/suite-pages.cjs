@@ -373,19 +373,24 @@ module.exports = async (ctx) => {
     }, null, { timeout: 15000 });
 
     // 3) 只看置顶：筛选提交 → 行全为置顶态且 URL pinned=1
+    //（URL 在 reload 的 fetch 前就 replaceState 同步——只等 URL 会在骨架期
+    // 计数得 0 行、[].every 恒真（619/621 首跑两形态同败的竞态）；
+    // 改为单点等「URL=1 且无骨架且行已渲染」再取数）
     await page.selectOption('select[name="pinned"]', "1");
     await page.click("#filter-form button[type='submit']");
-    await page.waitForFunction(
-      () => new URLSearchParams(location.search).get("pinned") === "1",
-      null, { timeout: 15000 },
-    );
-    const filtered = await page.evaluate(() => {
-      const rows = [...document.querySelectorAll("tr.rowlink")];
-      return {
-        n: rows.length,
-        allPin: rows.every((r) => r.querySelector("button[data-pin]")?.classList.contains("primary")),
-      };
-    });
+    const filtered = await (
+      await page.waitForFunction(() => {
+        if (new URLSearchParams(location.search).get("pinned") !== "1") return null;
+        if (document.querySelector(".lt-spinmask")) return null;
+        const rows = [...document.querySelectorAll("tr.rowlink")];
+        return rows.length > 0
+          ? {
+              n: rows.length,
+              allPin: rows.every((r) => r.querySelector("button[data-pin]")?.classList.contains("primary")),
+            }
+          : null;
+      }, null, { timeout: 15000, polling: 200 })
+    ).jsonValue();
     check("置顶：只看置顶 → 行全为置顶态且 URL pinned=1",
       filtered.n >= 2 && filtered.allPin, JSON.stringify(filtered));
 
