@@ -1,6 +1,6 @@
 # 批 N：WebUI 置顶开关 + 审核面置顶标记——webui-pinned-toggle
 
-> 状态：2026-12-17 收口，**停在合并确认点**（未合并、未推送）。基线 = main `b9c9e868`，分支 `webui-pinned-toggle`（尖端 `40e7d44d`），工作树 `/private/tmp/lt-webui-pin-wt`，缓存 `/private/tmp/lt-webui-pin-target`。执行轨迹与门见 §五。
+> 状态：2026-12-17 收口并**合入本地 main**（合并提交 `0e747e60`，未推送；合入记档见 §五末段）。基线 = main `b9c9e868`，分支 `webui-pinned-toggle`（尖端 `f40f0dc7`，收口记档在其上），工作树 `/private/tmp/lt-webui-pin-wt`，缓存 `/private/tmp/lt-webui-pin-target`（收口后被用户清理）。执行轨迹与门见 §五。
 > 来源：批 L 规格「留给后续的账」首条——「WebUI 的置顶开关，以及待审队列里『这是置顶行』的标记。批 N 之前置顶只能经 CLI 或 REST 操作。」单批无姊妹。
 
 ## 一、事实（开工前核实；行号对 `b9c9e868`）
@@ -68,4 +68,6 @@
 
 **尖端与合并确认点**
 
-分支 `webui-pinned-toggle`，尖端 `40e7d44d`，收口记档（本段所在的提交）在其上；**停在合并确认点，未合并、未推送**。合并时另做：合并点全量门（共享库 v31）、`docs/milestones.md`(+zh) 本批行落点补合并号、`docs/testing.md` §3.1 两语校准到合并点（2440/99）、accept-m3 补跑。
+分支 `webui-pinned-toggle`，尖端 `40e7d44d`，收口记档 `f40f0dc7` 在其上。
+
+**合入记档**（2026-12-17）：用户令「合并」。合并提交 `0e747e60`（父 = main `b9c9e868` 与分支尖端 `f40f0dc7`；merge-tree 预演树 = 分支尖端树 `7d89f7e4…`，逐字节相同）。合并点门禁按**面等价口径**采纳（构建缓存已被用户清理，不重建）：cargo 面〔.rs / Cargo〕自全量门绿的 `f31dce0a`（2440 通过 / 0 失败 / 30 忽略、99 目标、440 秒）起逐字节未动，scripts 面自 ui-verify 绿的 `40e7d44d`（621/621）起逐字节未动——`git diff --name-only` 逐文件证明；accept-m3 免补跑（零存储契约变化 + 全量门已含两后端等价矩阵 + 缓存重建不值）。合并点收口提交（本段所在的提交）：milestones 两语本批行落点补合并号、testing §3.1 两语校准到合并点、specs 索引与规格状态行。未推送。
