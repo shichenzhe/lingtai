@@ -13,8 +13,10 @@ use super::backend;
 const ITEM_BODY_MAX_CHARS: usize = 800;
 
 /// 渲染一条：`- id｜title（type，date）`，下一行起是缩进两格的正文。
+/// 日期取业务发生时间（与 `memory profile` / `memory view` 同轴）：置顶动作
+/// 会刷新 `modified_at`，拿它当日期每次置顶都会变。
 fn render_item(m: &lingtai_mcp::MemoryDto) -> String {
-    let date = m.modified_at.split('T').next().unwrap_or("");
+    let date = m.occurred_at.split('T').next().unwrap_or("");
     let title = m.title.as_deref().unwrap_or("无标题");
     let mut out = format!("- {}｜{title}（{}，{date}）\n", m.id, m.type_);
     let full = m.body.chars().count();
@@ -165,6 +167,21 @@ mod tests {
              - 01b｜无标题（procedural，2026-12-16）\n  单行\n"
         );
         assert_eq!(out.1, 2);
+    }
+
+    /// 标题行的日期取业务发生时间：置顶动作会刷新 `modified_at`，拿它当
+    /// 日期每次置顶都会变；与 `memory profile` / `memory view` 同轴。
+    #[test]
+    fn item_date_is_occurred_at_not_modified_at() {
+        let mut m = dto("01d", Some("常驻规约"), "semantic", "正文");
+        m.modified_at = "2027-03-04T05:06:07.000000000Z".to_string();
+        m.occurred_at = "2026-02-01T00:00:00.000000000Z".to_string();
+        let (out, loaded) = render_pinned(&[m], 6000);
+        assert_eq!(loaded, 1);
+        assert!(
+            out.starts_with("- 01d｜常驻规约（semantic，2026-02-01）\n"),
+            "{out}"
+        );
     }
 
     /// 单条超 800 字符截断并给指针行；恰好 800 不加。

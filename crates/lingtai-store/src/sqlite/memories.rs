@@ -238,7 +238,7 @@ impl SqliteStore {
     /// （段语法与正面完全一致：精确段等值 / 前缀段 substr 字符窗等值，
     /// 任一段纯星 Invalid 上抛）；None/空列表 = 不排除（否定空集恒真，
     /// 子句省略——与正面空列表恒假 `0` 互为镜像）。与全部既有谓词 AND
-    /// 组合。10 参（含 self）见 trait 面同名方法的 allow 注记。
+    /// 组合。14 参（含 self）见 trait 面同名方法的 allow 注记。
     /// 批 3 起 WHERE 构造单源在 [`crate::query_ir::build_memories_where`]
     /// （方言差异面 = [`crate::query_ir::Dialect`]），本函数保留行映射/
     /// 执行/分页窗口。
