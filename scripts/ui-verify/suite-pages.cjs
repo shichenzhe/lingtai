@@ -330,6 +330,14 @@ module.exports = async (ctx) => {
       body: JSON.stringify({ body: "提案修改后的全新内容，长度足够通过校验" }),
     });
     if (pr.status >= 300) throw new Error("proposal seed failed " + pr.status + " " + pr.text);
+    // 目标未置顶的提案行（反例：无置顶 tag、确认文案不带置顶）
+    const tTarget2 = await mk("置顶 · 提案目标二");
+    await approve(tTarget2);
+    const pr2 = await api(`/api/memories/${tTarget2}/edit-proposal`, {
+      method: "POST",
+      body: JSON.stringify({ body: "第二条提案修改后的全新内容，长度足够通过校验" }),
+    });
+    if (pr2.status >= 300) throw new Error("proposal seed failed " + pr2.status + " " + pr2.text);
 
     const page = await newPage(browser, "pins");
     await page.goto(base + `/?token=${rootTok}`);
@@ -439,8 +447,76 @@ module.exports = async (ctx) => {
     check("置顶：审核面待审置顶行带「置顶行」tag",
       !!revTags.self && revTags.self.title.includes("置顶 · 待审行"), JSON.stringify(revTags.self));
     check("置顶：审核面提案行带「目标已置顶」tag", !!revTags.target, JSON.stringify(revTags.target));
+    // 7+8) 详情页：提案行带「提案」+「目标已置顶」tag，批准确认点明目标与
+    // 置顶态（确认键 danger）；目标未置顶的提案行无置顶 tag、文案不带置顶。
+    // 两个确认框都点取消——提案行留 pending（不真批准，不动目标行）
+    const approveConfirm = async (pid) => {
+      await page.goto(base + `/app/memories/detail?id=${pid}`);
+      await page.waitForSelector("#btn-approve");
+      const tags = await page.$eval("#page-body .lt-card .lt-card-head", (h) =>
+        [...h.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim()));
+      await page.click("#btn-approve");
+      await page.waitForSelector("#lt-confirm[open]");
+      const out = {
+        tags,
+        text: await page.textContent("#lt-confirm .lt-confirm-text"),
+        danger: await page.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
+      };
+      await page.click("#lt-confirm [data-cancel]");
+      await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+      return out;
+    };
+    const onPinned = await approveConfirm(pr.json.id);
+    check("置顶：详情页提案行带「提案」与「目标已置顶」tag",
+      onPinned.tags.some((x) => x.includes("提案")) && onPinned.tags.some((x) => x.includes("目标已置顶")),
+      JSON.stringify(onPinned.tags));
+    check("置顶：详情页批准确认点明目标与置顶态且确认键为 danger",
+      onPinned.text.includes("批准将改写目标") && onPinned.text.includes("已置顶") && onPinned.danger === true,
+      JSON.stringify(onPinned));
+    const onPlain = await approveConfirm(pr2.json.id);
+    check("置顶：目标未置顶的提案行无置顶 tag、确认文案不带置顶",
+      onPlain.tags.some((x) => x.includes("提案")) && !onPlain.tags.some((x) => x.includes("置顶"))
+        && onPlain.text.includes("批准将改写目标") && !onPlain.text.includes("已置顶") && onPlain.danger === false,
+      JSON.stringify(onPlain));
     await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });
     await page.context().close();
+    // 9) 裁决队列：置顶旧条被新条压过的矛盾对——冲突无 REST 写入口，沿实体图
+    // 先例停服直插 sqlite 再起服；展开后置顶旧条栏带「置顶行」tag、新条栏无
+    const cLeft = await mk("裁决 · 置顶旧条");
+    await patchPin(cLeft, true);
+    await approve(cLeft);
+    const cRight = await mk("裁决 · 新条");
+    await approve(cRight);
+    const CID = E1.replace(/A/g, "C"); // 沿实体图种子的 26 位 id 形态
+    await serve.stop();
+    run(`INSERT INTO conflicts (id, owner, kind, left_id, right_id, status, evidence, created_at) VALUES ('${CID}','ui-verify','on_write_suspect','${sq(cLeft)}','${sq(cRight)}','open','裁决 · 置顶旧条被新条压过','2026-01-01T00:00:00Z');`);
+    await serve.start();
+    const qpage = await newPage(browser, "queue");
+    await qpage.goto(base + `/?token=${rootTok}`);
+    await qpage.waitForSelector(".lt-sider nav");
+    await qpage.goto(base + "/app/review");
+    await qpage.waitForSelector(`button[data-qexp="${CID}"]`);
+    await qpage.click(`button[data-qexp="${CID}"]`);
+    const sides = await (
+      await qpage.waitForFunction((cid) => {
+        const cards = document.querySelectorAll(`tr[data-detail="${cid}"] .conflict-side`);
+        return cards.length === 2
+          ? [...cards].map((s) => ({
+              title: s.querySelector(".side-title")?.textContent ?? "",
+              tags: [...s.querySelectorAll(".side-h .lt-tag")].map((x) => ({ text: x.textContent.trim(), tip: x.title })),
+            }))
+          : null;
+      }, CID, { timeout: 15000, polling: 200 })
+    ).jsonValue();
+    check("裁决队列：展开矛盾对后左右两栏渲染",
+      sides.length === 2 && sides[0].title.includes("置顶旧条") && sides[1].title.includes("新条"),
+      JSON.stringify(sides));
+    check("裁决队列：置顶旧条栏带「置顶行」tag、新条栏无",
+      sides[0].tags.length === 1 && sides[0].tags[0].text.includes("置顶行")
+        && sides[0].tags[0].tip === "人工置顶的常驻行" && sides[1].tags.length === 0,
+      JSON.stringify(sides));
+    await qpage.screenshot({ path: path.join(shots, "pins-queue.png"), fullPage: true });
+    await qpage.context().close();
   }
 
   // ---- D. 普通用户 bob ----
