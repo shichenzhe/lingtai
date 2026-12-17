@@ -9,6 +9,7 @@
 //! - 导出全部状态（pending/conflict 由 frontmatter 的 status 标注，人可辨别）；
 //!   transcripts 不导出（缺省不变——`export_transcripts` 是 opt-in 追加面）。
 //! - 同库重复导出产生相同文件集合（覆盖写；不清理导出目录中的无关文件）。
+//! - zip 下载面与磁盘面共用同一树渲染单点（[`memory_tree_entries`]）。
 //!
 //! # transcripts opt-in 导出（Letta 式分组件）
 //!
@@ -27,6 +28,7 @@
 //! DAO）进上述同一目录树口径；树渲染单点 [`write_memory_tree`] 由
 //! [`export_all`] 与 [`export_user`] 共用（全库/per-user 只是取数口径不同）。
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -52,30 +54,96 @@ pub async fn export_all(store: &dyn StoreBackend, out: &Path) -> Result<PathBuf>
 /// ——全库或 per-user 过滤）。
 fn write_memory_tree(mems: &[Memory], out: &Path) -> Result<()> {
     std::fs::create_dir_all(out).with_context(|| format!("create export dir {}", out.display()))?;
+    for (rel, content) in memory_tree_entries(mems) {
+        let path = out.join(&rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create memory dir {}", parent.display()))?;
+        }
+        std::fs::write(&path, content).with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(())
+}
 
+/// 相对根的树条目：路径（`/` 分隔）+ 文件全文。目录树写盘与 zip 装配共用。
+pub type TreeEntry = (String, String);
+
+/// 记忆行集 → 树条目（[`write_memory_tree`] 与 REST zip 面共用的渲染单点）：
+/// scope→目录映射、每行一个 `<rel>/memories/<id>.md`，末尾追加根
+/// `INDEX.md`（一行一条 `- <label> — <rel>/memories/<id>.md`，行序 =
+/// 入参行序——list 面的 modified 降序；空集 = 空文件）。不可映射 scope
+/// 跳过并 warn（与磁盘面同口径同文案）。
+pub fn memory_tree_entries(mems: &[Memory]) -> Vec<TreeEntry> {
+    let mut entries: Vec<TreeEntry> = Vec::with_capacity(mems.len() + 1);
     let mut index_lines: Vec<String> = Vec::with_capacity(mems.len());
     for m in mems {
         let Some(rel) = scope_dir(&m.scope) else {
             tracing::warn!(memory_id = %m.id, scope = %m.scope, "skip export: unmappable scope");
             continue;
         };
-        let path = out.join(&rel).join("memories").join(format!("{}.md", m.id));
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create memory dir {}", parent.display()))?;
-        }
-        std::fs::write(&path, memory_md(m)).with_context(|| format!("write {}", path.display()))?;
+        entries.push((format!("{rel}/memories/{}.md", m.id), memory_md(m)));
         index_lines.push(format!("- {} — {rel}/memories/{}.md", label(m), m.id));
     }
-
-    let index_path = out.join("INDEX.md");
     let body = if index_lines.is_empty() {
         String::new()
     } else {
         index_lines.join("\n") + "\n"
     };
-    std::fs::write(&index_path, body).with_context(|| format!("write {}", index_path.display()))?;
-    Ok(())
+    entries.push(("INDEX.md".to_string(), body));
+    entries
+}
+
+/// transcripts 行集 → 树条目（`transcripts/<owner>/<id>.md`）；owner 防御
+/// 与磁盘面同口径（空、含分隔符 → 跳过并 warn）。
+pub fn transcript_entries(rows: &[TranscriptRecord], max_chars: usize) -> Vec<TreeEntry> {
+    let mut entries: Vec<TreeEntry> = Vec::with_capacity(rows.len());
+    for t in rows {
+        let Some(owner_dir) = transcript_owner_dir(&t.owner) else {
+            tracing::warn!(transcript_id = %t.id, owner = %t.owner, "skip export: unmappable owner");
+            continue;
+        };
+        entries.push((
+            format!("transcripts/{owner_dir}/{}.md", t.id),
+            transcript_md(t, max_chars),
+        ));
+    }
+    entries
+}
+
+/// 条目集 → ZIP 字节：顶层目录 `root/` 单层包裹（解包不成一片散文件），
+/// 目录条目显式建（解包器友好）。`root` 须为单个普通路径段（非空、
+/// 不含分隔符、不 `.` 开头）——调用方固定形态，这里是防御。
+pub fn zip_tree(entries: &[TreeEntry], root: &str) -> Result<Vec<u8>> {
+    if root.is_empty() || root.starts_with('.') || root.contains(['/', '\\']) {
+        anyhow::bail!("zip root must be a single plain path segment, got {root:?}");
+    }
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut dirs: Vec<String> = Vec::new();
+    for (rel, _) in entries {
+        let mut dir = format!("{root}/{rel}");
+        while let Some(i) = dir.rfind('/') {
+            dir.truncate(i);
+            if !dirs.contains(&dir) {
+                dirs.push(dir.clone());
+            }
+        }
+    }
+    dirs.sort();
+    for d in &dirs {
+        zip.add_directory(d.as_str(), opts)
+            .with_context(|| format!("zip add dir {d}"))?;
+    }
+    for (rel, content) in entries {
+        let full = format!("{root}/{rel}");
+        zip.start_file(full.as_str(), opts)
+            .with_context(|| format!("zip start file {full}"))?;
+        zip.write_all(content.as_bytes())
+            .with_context(|| format!("zip write {full}"))?;
+    }
+    let w = zip.finish().context("zip finish")?;
+    Ok(w.into_inner())
 }
 
 /// CLI `--owner <u>` 的直读导出面：复用 per-user 投影
@@ -277,7 +345,7 @@ pub fn memory_md(m: &Memory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_types::model::{Memory, MemoryStatus, MemoryType};
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType, TranscriptRecord};
 
     /// frontmatter 键序显式断言（批 J 评审小项）：全键形态下键序
     /// type→scope→confidence→status→tags→sources→created→modified→
@@ -330,5 +398,138 @@ mod tests {
             "frontmatter 键序稳定（mirror 往返依赖）"
         );
         assert!(md.contains("occurred_at: 2025-12-31"), "≠创建时间时出键");
+    }
+
+    fn mem(id: &str, scope: &str, body: &str) -> Memory {
+        Memory {
+            id: id.into(),
+            type_: MemoryType::Episodic,
+            scope: scope.into(),
+            title: None,
+            body: body.into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            created_at: "2026-01-01T00:00:00.000000000Z".into(),
+            modified_at: "2026-01-02T00:00:00.000000000Z".into(),
+            last_accessed_at: None,
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: "2026-01-01T00:00:00.000000000Z".into(),
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn memory_tree_entries_layout_index_and_skip() {
+        let mems = vec![
+            mem("01a", "personal:hjx", "甲"),
+            mem("01b", "team:x", "乙"),
+            mem("01c", "weird:scope", "丙"),
+        ];
+        let es = memory_tree_entries(&mems);
+        let paths: Vec<&str> = es.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "personal/hjx/memories/01a.md",
+                "team/x/memories/01b.md",
+                "INDEX.md"
+            ],
+            "布局：scope→目录 + 末尾 INDEX.md；不可映射 scope 跳过"
+        );
+        let index = &es.last().unwrap().1;
+        assert_eq!(
+            index.lines().count(),
+            2,
+            "INDEX 行序 = 入参行序，跳过行不进 INDEX"
+        );
+        assert!(index.contains("- 甲 — personal/hjx/memories/01a.md"));
+        assert!(index.contains("team/x/memories/01b.md"));
+        assert!(!index.contains("01c"));
+        assert_eq!(es[0].1, memory_md(&mems[0]), "文件全文 = memory_md 逐字节");
+    }
+
+    #[test]
+    fn memory_tree_entries_empty_only_index() {
+        let es = memory_tree_entries(&[]);
+        assert_eq!(es.len(), 1);
+        assert_eq!(es[0].0, "INDEX.md");
+        assert_eq!(es[0].1, "", "空集 = 空 INDEX（与磁盘面一致）");
+    }
+
+    #[test]
+    fn transcript_entries_paths_and_owner_skip() {
+        let mk = |id: &str, owner: &str| TranscriptRecord {
+            id: id.into(),
+            at: "2026-01-01T00:00:00.000000000Z".into(),
+            owner: owner.into(),
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: "s-1".into(),
+            agent: "claude-code".into(),
+            content: "会话原文".into(),
+            purged_at: None,
+            untrusted: false,
+        };
+        let rows = vec![mk("t1", "hjx"), mk("t2", ""), mk("t3", "bad/owner")];
+        let es = transcript_entries(&rows, 0);
+        let paths: Vec<&str> = es.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["transcripts/hjx/t1.md"],
+            "空 owner 与含分隔符的跳过"
+        );
+        assert_eq!(
+            es[0].1,
+            transcript_md(&rows[0], 0),
+            "全文 = transcript_md 逐字节"
+        );
+    }
+
+    #[test]
+    fn zip_tree_round_trip_and_root_guard() {
+        let entries = vec![
+            ("personal/hjx/memories/01a.md".to_string(), "甲".to_string()),
+            (
+                "INDEX.md".to_string(),
+                "- 甲 — personal/hjx/memories/01a.md\n".to_string(),
+            ),
+        ];
+        let bytes = zip_tree(&entries, "lingtai-export-x").unwrap();
+        assert_eq!(&bytes[..4], b"PK\x03\x04", "zip 魔数");
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let names: Vec<String> = (0..z.len())
+            .map(|i| z.by_index_raw(i).unwrap().name().unwrap().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n == "lingtai-export-x/INDEX.md"));
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "lingtai-export-x/personal/hjx/memories/01a.md")
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "lingtai-export-x/personal/hjx/memories/"),
+            "目录条目显式在场"
+        );
+        let mut s = String::new();
+        std::io::Read::read_to_string(
+            &mut z
+                .by_name("lingtai-export-x/personal/hjx/memories/01a.md")
+                .unwrap(),
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(s, "甲");
+        assert!(zip_tree(&entries, "").is_err(), "root 防御：空");
+        assert!(zip_tree(&entries, "a/b").is_err(), "root 防御：分隔符");
+        assert!(
+            zip_tree(&entries, "../x").is_err(),
+            "root 防御：. 开头（含越出意图）"
+        );
     }
 }
