@@ -172,7 +172,7 @@ function render() {
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(m.title?.trim()) || t("mem.untitled")}</span>
-    <span class="extra">${TYPE_TAG[m.type] ?? esc(m.type)} ${STATUS_TAG[m.status] ?? esc(m.status)}
+    <span class="extra">${TYPE_TAG[m.type] ?? esc(m.type)} ${STATUS_TAG[m.status] ?? esc(m.status)}${m.pinned ? ` <span class="lt-tag gold">📌 ${t("common.pinned.tag")}</span>` : ""}
       <button class="lt-btn sm" id="btn-back">${t("mem.back")}</button></span></div>
   <div class="lt-card-body">
     <div class="mem-detail">
@@ -186,6 +186,7 @@ function render() {
       <div class="kv"><span class="k">${t("mem.k.body")}</span><pre class="lt-pre">${esc(m.body)}</pre></div>
       <div class="actions-row">
         <button class="lt-btn primary sm" id="btn-edit">✎ ${t("mem.btn.edit")}</button>
+        <button class="lt-btn sm" id="btn-pin">📌 ${m.pinned ? t("mem.btn.unpin") : t("mem.btn.pin")}</button>
         ${m.status === "pending" ? `<button class="lt-btn primary sm" id="btn-approve">${t("mem.btn.approve")}</button>` : ""}
         ${m.status === "active" ? `<button class="lt-btn danger sm" id="btn-archive">${t("mem.btn.archive")}</button>` : ""}
         ${m.status === "archived" ? `<button class="lt-btn primary sm" id="btn-enable">${t("mem.btn.enable")}</button>` : ""}
@@ -218,6 +219,18 @@ function render() {
 </div>`;
 
   $("btn-edit").onclick = openEdit;
+  const bp = $("btn-pin");
+  if (bp) bp.onclick = async () => {
+    const on = state.m.pinned;
+    await guard(async () => {
+      await api(`/api/memories/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ pinned: !on }),
+      });
+      message(on ? t("mem.pin.done.off") : t("mem.pin.done.on"));
+      await reload();
+    });
+  };
   const ap = $("btn-approve"); if (ap) ap.onclick = () => setStatus("active");
   const ar = $("btn-archive"); if (ar) ar.onclick = () => setStatus("archived");
   const en = $("btn-enable"); if (en) en.onclick = () => setStatus("active");

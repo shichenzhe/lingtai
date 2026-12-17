@@ -81,6 +81,15 @@ const proposalTag = (m) => m.proposal_kind
   ? `<span class="lt-tag gold" title="${esc(t("rev.proposal.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">⚠ ${t("rev.proposal.tag")}</span> `
   : "";
 
+// 置顶标注（批 N）：行自身置顶 →「置顶行」tag；提案行且目标置顶 →
+// 「目标已置顶」tag（置顶行上的提案不自动应用、恒留人审）。
+const pinnedTag = (m) => m.pinned
+  ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.tip"))}">📌 ${t("rev.pinned.tag")}</span> `
+  : "";
+const targetPinnedTag = (m) => m.proposal_kind && m.proposal_target_pinned === true
+  ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.target.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">📌 ${t("rev.pinned.target.tag")}</span> `
+  : "";
+
 // 记忆段卡片（分页化：seg = {rows, page, hasMore}）；selectable =
 // 行首 checkbox 批量列（仅 pending 段——M101 C2）
 function memCard(title, sg, key, page, extraNote, selectable) {
@@ -112,7 +121,7 @@ function memCard(title, sg, key, page, extraNote, selectable) {
         <tr>
           ${selCell}
           <td class="strong rowlink" data-x="${esc(m.id)}" style="cursor:pointer;max-width:360px;
-            overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${t("rev.rowdetail")}">${proposalTag(m)}${esc(head)}</td>
+            overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${t("rev.rowdetail")}">${proposalTag(m)}${pinnedTag(m)}${targetPinnedTag(m)}${esc(head)}</td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
           <td>${scopeHtml(m.scope)}</td>
           <td class="text-body-3">${(m.sources ?? []).length}</td>
