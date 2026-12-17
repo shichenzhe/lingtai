@@ -5,7 +5,7 @@
 use anyhow::Result;
 
 use crate::cli::args::PinArgs;
-use crate::cli::i18n::ctf;
+use crate::cli::i18n::{ct, ctf};
 
 use super::backend;
 
@@ -19,7 +19,8 @@ pub fn execute(args: PinArgs, pinned: bool) -> Result<()> {
             &[("id", dto.id.as_str())],
         )));
     }
-    let title = dto.title.as_deref().unwrap_or("（无标题）");
+    let untitled = ct("memory.pin.untitled");
+    let title = dto.title.as_deref().unwrap_or(&untitled);
     let key = if pinned {
         "memory.pin.done"
     } else {

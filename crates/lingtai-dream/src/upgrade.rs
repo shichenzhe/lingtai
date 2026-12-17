@@ -401,8 +401,9 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
                 continue;
             }
             if *pinned {
-                // 置顶原件是人定下的常驻记忆——不自动归档（处置同非 episodic 目标）
-                tracing::warn!(memory_id = %id, semantic_id = %sem.id,
+                // 置顶原件是人定下的常驻记忆——不自动归档（处置同非 episodic 目标）。
+                // 稳态下每个升级轮都会撞到：debug 级，不进告警面。
+                tracing::debug!(memory_id = %id, semantic_id = %sem.id,
                     "dream upgrade reconcile: lt:e: pointer target is pinned; \
                      skip archiving");
                 continue;

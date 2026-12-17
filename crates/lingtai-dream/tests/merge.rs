@@ -1280,7 +1280,8 @@ async fn pin(lt: &Lingtai, m: &Memory) {
     .unwrap();
 }
 
-/// 早入者是置顶行 → 整对不动：不送 LLM、不归档、merged==0、两行都 active。
+/// 早入者是置顶行 → 整对不动：不送 LLM、不计数（报告全零，稳态每轮安静）、
+/// 不归档、两行都 active；空转轮不落 dream.merge 事件。
 #[tokio::test]
 async fn pinned_earlier_member_skips_the_pair() {
     let dir = tempfile::tempdir().unwrap();
@@ -1292,15 +1293,8 @@ async fn pinned_earlier_member_skips_the_pair() {
     let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(
         rep,
-        MergeReport {
-            pairs_scanned: 1,
-            merged: 0,
-            near_misses: 0,
-            skipped_llm_error: 0,
-            skipped_parse_fail: 0,
-            redacted: 0,
-        },
-        "置顶的早入者不自动归档"
+        MergeReport::default(),
+        "置顶的早入者不自动归档：整对不计数"
     );
     assert!(
         server.received_requests().await.unwrap().is_empty(),
@@ -1317,5 +1311,9 @@ async fn pinned_earlier_member_skips_the_pair() {
         versions_of(dir.path(), &m1.id).len(),
         1,
         "只有置顶那一格快照，没有归档快照"
+    );
+    assert!(
+        !merge_event_landed(&lt).await,
+        "空转轮不落 dream.merge 事件"
     );
 }

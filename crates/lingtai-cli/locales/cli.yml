@@ -267,6 +267,9 @@ doctor.spool_unreadable:
 memory.pin.done:
   zh: '已置顶：%{id}（%{title}）'
   en: 'Pinned: %{id} (%{title})'
+memory.pin.untitled:
+  zh: '无标题'
+  en: 'untitled'
 memory.unpin.done:
   zh: '已取消置顶：%{id}（%{title}）'
   en: 'Unpinned: %{id} (%{title})'

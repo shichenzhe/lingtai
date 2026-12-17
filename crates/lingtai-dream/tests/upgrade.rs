@@ -1509,7 +1509,7 @@ async fn pin(lt: &Lingtai, m: &Memory) {
 }
 
 /// 置顶的 episodic 原件不自动归档：同一条 semantic 指向一条普通原件与一条
-/// 置顶原件，只有普通原件归档；置顶原件 active、没有归档快照，warn 含其 id。
+/// 置顶原件，只有普通原件归档；置顶原件 active、没有归档快照，debug 日志含其 id。
 #[tokio::test]
 async fn reconciliation_skips_pinned_originals() {
     async fn plain_original(lt: &Lingtai, title: &str, body: &str) -> Memory {
@@ -1560,11 +1560,13 @@ async fn reconciliation_skips_pinned_originals() {
         .await
         .unwrap();
 
-    // warn 捕获：线程局部默认 subscriber（#[tokio::test] 单线程 runtime）
+    // debug 捕获：线程局部默认 subscriber（#[tokio::test] 单线程 runtime；
+    // fmt() 缺省只到 INFO，须显式放到 DEBUG）
     let buf = SharedBuf(Default::default());
     let sub = tracing_subscriber::fmt()
         .with_writer(buf.clone())
         .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
         .finish();
     let _guard = tracing::subscriber::set_default(sub);
     let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
@@ -1606,6 +1608,6 @@ async fn reconciliation_skips_pinned_originals() {
     let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
     assert!(
         log.contains(&pinned_orig.id) && log.contains("pinned"),
-        "应有置顶原件跳过 warn（含 id）：{log}"
+        "应有置顶原件跳过 debug 日志（含 id）：{log}"
     );
 }
