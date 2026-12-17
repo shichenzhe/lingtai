@@ -449,9 +449,9 @@ module.exports = async (ctx) => {
     check("置顶：审核面提案行带「目标已置顶」tag", !!revTags.target, JSON.stringify(revTags.target));
     // 截图落在审核面取数之后——下方详情页断言会把页面导航走
     await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });
-    // 7+8) 详情页：提案行带「提案」+「目标已置顶」tag，批准确认点明目标与
-    // 置顶态（确认键 danger）；目标未置顶的提案行无置顶 tag、文案不带置顶。
-    // 两个确认框都点取消——提案行留 pending（不真批准，不动目标行）
+    // 7+8) 详情页：在途提案行带「提案」+「目标已置顶」tag，批准确认点明目标与
+    // 置顶态（确认键「批准」、目标置顶转 danger）；目标未置顶的提案行无置顶
+    // tag、文案不带置顶。这两个确认框都点取消——提案行留 pending
     const approveConfirm = async (pid) => {
       await page.goto(base + `/app/memories/detail?id=${pid}`);
       await page.waitForSelector("#btn-approve");
@@ -463,6 +463,7 @@ module.exports = async (ctx) => {
         tags,
         text: await page.textContent("#lt-confirm .lt-confirm-text"),
         danger: await page.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
+        ok: await page.$eval("#lt-confirm [data-ok]", (b) => b.textContent.trim()),
       };
       await page.click("#lt-confirm [data-cancel]");
       await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
@@ -472,14 +473,55 @@ module.exports = async (ctx) => {
     check("置顶：详情页提案行带「提案」与「目标已置顶」tag",
       onPinned.tags.some((x) => x.includes("提案")) && onPinned.tags.some((x) => x.includes("目标已置顶")),
       JSON.stringify(onPinned.tags));
-    check("置顶：详情页批准确认点明目标与置顶态且确认键为 danger",
-      onPinned.text.includes("批准将改写目标") && onPinned.text.includes("已置顶") && onPinned.danger === true,
+    check("置顶：详情页批准确认点明目标与置顶态、确认键为「批准」且转 danger",
+      onPinned.text.includes(`批准将改写目标 #${tTarget}`) && onPinned.text.includes("已置顶")
+        && onPinned.ok === "批准" && onPinned.danger === true,
       JSON.stringify(onPinned));
     const onPlain = await approveConfirm(pr2.json.id);
     check("置顶：目标未置顶的提案行无置顶 tag、确认文案不带置顶",
       onPlain.tags.some((x) => x.includes("提案")) && !onPlain.tags.some((x) => x.includes("置顶"))
-        && onPlain.text.includes("批准将改写目标") && !onPlain.text.includes("已置顶") && onPlain.danger === false,
+        && onPlain.text.includes(`批准将改写目标 #${tTarget2}`) && !onPlain.text.includes("已置顶")
+        && onPlain.danger === false,
       JSON.stringify(onPlain));
+
+    // 10) 弹框前重取目标位：页面加载后目标才被置顶——确认文案与 danger 跟上
+    //（页面不重载，头部 tag 仍是加载时的快照）
+    await page.goto(base + `/app/memories/detail?id=${pr2.json.id}`);
+    await page.waitForSelector("#btn-approve");
+    await patchPin(tTarget2, true);
+    await page.click("#btn-approve");
+    await page.waitForSelector("#lt-confirm[open]");
+    const late = {
+      text: await page.textContent("#lt-confirm .lt-confirm-text"),
+      danger: await page.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
+    };
+    await page.click("#lt-confirm [data-cancel]");
+    await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    check("置顶：页面加载后目标才被置顶 → 弹框前重取，确认文案与 danger 跟上",
+      late.text.includes("已置顶") && late.danger === true, JSON.stringify(late));
+
+    // 11) 批准落地后的提案行（已应用 → 归档）只是历史行：不再带提案标注；
+    // 点「启用」走通用确认文案、不转 danger（归档行转启用服务端必拒——
+    // 文案不得说「批准将改写目标」）
+    await page.click("#btn-approve");
+    await page.waitForSelector("#lt-confirm[open]");
+    await page.click("#lt-confirm [data-ok]");
+    await page.waitForSelector("#btn-enable", { timeout: 15000 });
+    const applied = await page.$eval("#page-body .lt-card .lt-card-head", (h) =>
+      [...h.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim()));
+    check("置顶：批准后的提案行不再带提案标注（已应用 → 归档）",
+      !applied.some((x) => x.includes("提案")) && !applied.some((x) => x.includes("置顶")), JSON.stringify(applied));
+    await page.click("#btn-enable");
+    await page.waitForSelector("#lt-confirm[open]");
+    const reenable = {
+      text: await page.textContent("#lt-confirm .lt-confirm-text"),
+      danger: await page.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
+    };
+    await page.click("#lt-confirm [data-cancel]");
+    await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    check("置顶：归档的提案行点「启用」走通用确认文案、不转 danger",
+      reenable.text.includes("状态转为启用") && !reenable.text.includes("改写目标") && reenable.danger === false,
+      JSON.stringify(reenable));
     await page.context().close();
     // 9) 裁决队列：置顶旧条被新条压过的矛盾对——冲突无 REST 写入口，沿实体图
     // 先例停服直插 sqlite 再起服；展开后置顶旧条栏带「置顶行」tag、新条栏无

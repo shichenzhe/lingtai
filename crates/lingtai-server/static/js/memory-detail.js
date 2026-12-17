@@ -142,6 +142,10 @@ function sourceLink(s, scope) {
     : code;
 }
 
+// 在途提案行：pending 且带提案指针——只有它转启用才应用提案（改写 / 下线
+// 目标行）；归档的提案行（已应用或被驳回）只是历史行，不做提案标注
+const isLiveProposal = (m) => m?.status === "pending" && !!m.proposal_kind && !!m.proposal_target;
+
 async function reload() {
   if (!id) return;
   state.loading = true;
@@ -153,9 +157,9 @@ async function reload() {
       api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []),
       loadScopeNames(),
     ]);
-    // 提案行补取目标行的置顶位，落到与列表面同名的键上（单条 GET 不带
+    // 在途提案行补取目标行的置顶位，落到与列表面同名的键上（单条 GET 不带
     // 列表面的回填）；目标取不到（已抹除 / 无权）按未置顶，批准交服务端裁决
-    if (state.m.proposal_kind && state.m.proposal_target) {
+    if (isLiveProposal(state.m)) {
       const target = await api(`/api/memories/${encodeURIComponent(state.m.proposal_target)}`).catch(() => null);
       state.m.proposal_target_pinned = target?.pinned === true;
     }
@@ -175,8 +179,8 @@ function render() {
   if (!state.m) { $("page-body").innerHTML = `<div class="lt-empty">${t("mem.notfound")}</div>`; return; }
   const m = state.m;
   const vers = [...state.vers].sort((a, b) => b.version_no - a.version_no);
-  // 提案标注（审核面同款）：提案行「⚠ 提案」+ 目标置顶「目标已置顶」
-  const propTags = (proposalTag(m) + targetPinnedTag(m)).trimEnd();
+  // 提案标注（审核面同款）：在途提案行「⚠ 提案」+ 目标置顶「目标已置顶」
+  const propTags = isLiveProposal(m) ? (proposalTag(m) + targetPinnedTag(m)).trimEnd() : "";
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(m.title?.trim()) || t("mem.untitled")}</span>
@@ -318,12 +322,17 @@ async function setStatus(status) {
     },
     archived: { title: t("mem.st.disable.title"), body: t("mem.st.archived.body"), danger: true, okText: t("mem.ok.disable") },
   }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: STATUS_NAME[status] ?? esc(status) }), okText: t("common.ok") };
-  // 提案行转启用 = 改写 / 下线目标行：正文点明目标；目标置顶时转 danger
-  //（置顶行上的提案不自动应用——这一下是人工裁决）
-  if (status === "active" && state.m?.proposal_kind && state.m.proposal_target) {
-    conf.body = t("rev.proposal.tip", { id: state.m.proposal_target });
+  // 在途提案行批准 = 改写 / 下线目标行：正文点明目标与置顶态，目标置顶转
+  // danger（置顶行上的提案不自动应用——这一下是人工裁决）；弹框前重取目标
+  // 置顶位（加载后可能有人置顶了目标），重取失败沿用加载时的值
+  if (status === "active" && isLiveProposal(state.m)) {
+    const target = state.m.proposal_target;
+    const now = await api(`/api/memories/${encodeURIComponent(target)}`).catch(() => null);
+    if (now) state.m.proposal_target_pinned = now.pinned === true;
+    conf.body = t("rev.proposal.tip", { id: target });
+    conf.okText = t("rev.st.approve.ok");
     if (state.m.proposal_target_pinned === true) {
-      conf.body += `\n${t("rev.pinned.target.tip", { id: state.m.proposal_target })}`;
+      conf.body += `\n${t("rev.pinned.target.tip", { id: target })}`;
       conf.danger = true;
     }
   }

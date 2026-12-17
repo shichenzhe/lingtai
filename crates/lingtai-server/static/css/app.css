@@ -513,6 +513,8 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
   overflow-y: auto; min-height: 0;
 }
 .lt-modal .lt-modal-body p { margin: 0; }
+/* 确认框正文里的换行要渲染出来（回滚摘要 / 提案批准的多段正文） */
+.lt-modal .lt-confirm-text { white-space: pre-line; }
 .lt-modal .lt-modal-foot {
   padding: 12px 24px; border-top: 1px solid var(--ant-split); flex: none;
   display: flex; justify-content: flex-end; gap: 8px;
