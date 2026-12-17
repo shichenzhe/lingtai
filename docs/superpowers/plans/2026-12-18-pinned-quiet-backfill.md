@@ -580,3 +580,13 @@ git -C /private/tmp/lt-n3-wt commit -m "refactor(webui): 详情页撤掉对目�
 
 1. **变异读数**：M1 实际每形态红三条（上表已订正）；M2 新断言红之后，8c 以 `page.click` 超时中止套件——扣取对象不再是弹框前重取的 URL，弹框在第二次点击前出现，第二次点击被模态遮罩挡住。2e 的代码块因此加了两行注释护栏（说明这个前提），行为不变。
 2. 页面套件实测 `221 / 221`，与 Step 3 的预期一致。
+
+## 修复轮（任务 1 审查的 Minor，控制器提级处理）
+
+任务 1 审查（sonnet）Approved，唯一一条 Minor：MCP rest 形态的 `RestBackend::get_graded` 转发单条 GET 时会把 `proposal_target_pinned` 透传进 MCP 响应，direct 形态恒 `None`——两形态 wire 在提案行上首次分歧，「其余面恒缺席」的现行陈述随之不实。控制器裁定按「MCP 面零漂移」处理（MCP 面没有消费该键的需求，按消费面扩位）：
+
+1. `crates/lingtai-mcp/src/rest.rs` 的 `get_graded`：解码后置 `dto.proposal_target_pinned = None;`。
+2. `crates/lingtai-mcp/tests/rest.rs` 加 `rest_get_does_not_relay_proposal_target_pinned`（wiremock：带键的提案行响应经网关后键缺席；提案两键照常解出作对照）——先红（`left: Some(true)`）后绿；`lingtai-mcp --test rest` 47 / 0、`--test direct` 46 / 0。
+3. `direct.rs` 与 `MemoryDto` 字段的注释随动。
+
+教训：计划的事实核查漏了「单条 GET 的全部消费方」这一层——REST 端点回填新键前要普查转发它的网关（`RestBackend` 的同名通道）。

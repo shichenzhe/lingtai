@@ -366,11 +366,14 @@ impl RestBackend {
                 }))
             }
             _ => {
-                let dto = resp
+                let mut dto = resp
                     .json::<MemoryDto>()
                     .await
                     .with_context(|| format!("decode /api/memories/{id} response"))
                     .map_err(PointerFailure::Infra)?;
+                // 提案目标置顶位只属于 REST 面（serve 的单条 GET 在提案行上
+                // 回填）；MCP 两形态同 wire——不透传，与 direct 的恒 None 一致
+                dto.proposal_target_pinned = None;
                 Ok(Some(dto))
             }
         }

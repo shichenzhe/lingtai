@@ -108,8 +108,8 @@ pub struct MemoryDto {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proposal_target: Option<String>,
     /// 提案目标行的置顶位（**仅 REST 列表面与单条 GET 缺省路径在提案行
-    /// 上携带**，其余面恒缺席）：目标行 `pinned` 的快照，目标已删按
-    /// `false`。review 面与详情页据此渲染「目标已置顶」。
+    /// 上携带**，其余面恒缺席——MCP 两形态同不带，rest 网关不透传）：目标
+    /// 行 `pinned` 的快照，目标已删按 `false`。review 面与详情页据此渲染。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proposal_target_pinned: Option<bool>,
     /// 写入面原子化抽取结果（M102 R4-D1——**仅抽取触发的 add 响应

@@ -142,6 +142,41 @@ async fn rest_backend_get_percent_encodes_id() {
     assert_eq!(b.get("../admin").await.unwrap().unwrap().id, "../admin");
 }
 
+/// 提案目标置顶位只属于 REST 面（审核面 / 详情页的渲染依据）：serve 的单条
+/// GET 在提案行上回填该键，rest 网关不透传——MCP 两形态同 wire（direct 恒 None）。
+#[tokio::test]
+async fn rest_get_does_not_relay_proposal_target_pinned() {
+    let server = MockServer::start().await;
+    let mut body = dto_json("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    body["proposal_kind"] = serde_json::json!("edit");
+    body["proposal_target"] = serde_json::json!("01JD6WQ0MV7Z2XK5N8YTF3ABCD");
+    body["proposal_target_pinned"] = serde_json::json!(true);
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01ARZ3NDEKTSV4RRFFQ69G5FAV"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+
+        timeout: None,
+    };
+    let got = b.get("01ARZ3NDEKTSV4RRFFQ69G5FAV").await.unwrap().unwrap();
+    // 对照：提案两键照常解出（mock 命中、提案行在场——非空锁）
+    assert_eq!(got.proposal_kind.as_deref(), Some("edit"));
+    assert_eq!(
+        got.proposal_target.as_deref(),
+        Some("01JD6WQ0MV7Z2XK5N8YTF3ABCD")
+    );
+    assert_eq!(
+        got.proposal_target_pinned, None,
+        "rest 网关不透传目标置顶位"
+    );
+}
+
 #[tokio::test]
 async fn rest_backend_index_view() {
     let server = MockServer::start().await;

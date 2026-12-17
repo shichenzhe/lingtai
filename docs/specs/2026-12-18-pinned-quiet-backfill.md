@@ -16,6 +16,7 @@
 9. **测试夹具**：`authed_test_app(dir, token) -> (Router, Arc<Lingtai>)`，库文件 `dir/lingtai.db`；server tests 有直连库先例（`crates/lingtai-server/tests/serve.rs:5821`）。`lingtai-memory/tests/proposals.rs` 有 `pin` / `events` / `active_of` / `patch` 助手（`:695` / `:234` / `:214` / `:36`）。
 10. **ui-verify 置顶面段**（`scripts/ui-verify/suite-pages.cjs`）：8b 证「页面加载后目标才置顶 → 弹框前重取跟上」（`:487-499`）；8c 的重入断言扣的是**目标行** GET（`:515` `**/api/memories/${tTarget2}`）。
 11. **文档现行句**：api 两语 `:116`（「单条 GET 不带该键」「前端自行 GET 目标行，会触目标行的 recency」）、architecture 两语（`:756` / `:830`「根治待服务端在单条 GET 上 quiet 回填」）。
+12. **MCP rest 形态是单条 GET 的另一个消费方**（任务 1 审查发现）：`RestBackend::get_graded`（`crates/lingtai-mcp/src/rest.rs:347`）转发 `GET /api/memories/{id}` 并把响应反序列化为 `MemoryDto` 原样返回——`memory_get` 工具与 `source_view` 的记忆指针分径共用；direct 形态的 `to_dto`（`direct.rs:337`）把 `proposal_target_pinned` 恒置 `None`。批 N 的列表键从未经 rest 形态透传（rest 列表取数恒带 `status=active` 过滤，提案行不出现）；单条 GET 无过滤——回填后 rest 形态会把键带进 MCP 响应，与 direct 形态首次分歧。
 
 ## 二、设计
 
@@ -25,7 +26,8 @@
 2. **审计位**（`service.rs`）：`memory.edit_applied` / `memory.deprecate_applied` payload additive 加 `"target_pinned": mem.pinned`（`mem` = apply 返回的目标行，事实 5）。
 3. **详情页撤自取**（`memory-detail.js`）：加载时不再 `GET` 目标行，直接用服务端回填；弹框前重取改读**提案行自身**（`GET /api/memories/{id}`，带 quiet 回填）——拿到现值且不再触目标行 recency；让位守卫、重取失败沿用加载时的值、文案与 danger 判定都不变。
 4. **rustdoc 随动**：DTO 字段注释、handler 注释、MCP `event_memory_ids` 的键域注释。
-5. **测试**：server 集成一个（回填 true / false、目标行 recency 不动、`?at=` 不带、普通行不带、目标行不在按 `false`）；memory 集成一个（两类 applied 事件带位）；ui-verify 改一处扣取对象 + 加一条断言（详情页全程不请求目标行）。
+5. **测试**：server 集成一个（回填 true / false、目标行 recency 不动、`?at=` 不带、普通行不带、目标行不在按 `false`）；memory 集成一个（两类 applied 事件带位）；ui-verify 改一处扣取对象 + 加一条断言（详情页全程不请求目标行）；wiremock 集成一个（rest 网关不透传）。
+6. **rest 网关不透传**（修复轮，事实 12）：`get_graded` 解码后置 `proposal_target_pinned = None`——「MCP 两形态同 wire」由实现层保证，不依赖 serve 回不回该键；wiremock 测试钉住（带键的提案行响应经网关后键缺席，提案两键照常解出作对照）。
 
 **不做的（YAGNI）**
 
@@ -39,10 +41,11 @@
 - 目标读取不经 scope 门（事实 8 同口径）：能读提案行的人看得到其目标的置顶位。
 - wire additive：只有带提案指针的行在 REST 单条 GET 缺省路径多一键；PATCH / search / due / MCP / `?at=` 面零漂移。
 - 事件 payload additive：现有消费面按键取值，无精确形状断言（事实 6）。
+- **MCP 面零漂移的口径**：direct 形态恒 `None`；rest 形态在网关处剥离（serve 回填也会被剥掉）。MCP 面没有消费该键的需求——按消费面扩位，不为「形态一致」把键扩进 MCP（事实 12）。
 
 ## 四、验收与门
 
-- 全量门（Rust 面动了）：`scripts/test-all.sh`，容器前置（`lingtai-pg17-all`、`lingtai-openldap-test`）。新增两条集成测试计入校准：2440 + 2 = 2442，目标数 99 不变（落在既有两个测试二进制里）。
+- 全量门（Rust 面动了）：`scripts/test-all.sh`，容器前置（`lingtai-pg17-all`、`lingtai-openldap-test`）。新增三条集成测试计入校准：2440 + 3 = 2443（服务端回填、事件置顶位、rest 网关不透传），目标数 99 不变（落在既有三个测试二进制里）。
 - 浏览器级：`scripts/ui-verify.sh --form both --suite all`（`static/` 与 `scripts/ui-verify/` 动了）；pages 每形态 109 → 110（新增一条断言，不新开页上下文）。
 - 验收 accept-m3：零存储契约、零 schema，全量门已含两后端等价矩阵——沿批 N 的口径免补跑。
 - 变异核验：摘掉服务端回填 → 8b（弹框前重取跟上）与「详情页带目标已置顶 tag」断言必红；摘掉撤自取 → 「不请求目标行」断言必红。
