@@ -668,6 +668,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
         tags: m.tags.clone(),
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
+        created_at: m.created_at.clone(),
         occurred_at: m.occurred_at.clone(),
         expires_at: m.expires_at.clone(),
         // prospective 两读键投影（skip None——

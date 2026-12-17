@@ -43,7 +43,7 @@ const REWRITE_SYS_PROMPT_BASE: &str = "你是中文全文检索的查询改写�
 /// 本地时区锚，LLM 按自然语言惯用语义换算绝对区间。
 fn rewriter_sys_prompt(now: &str) -> String {
     format!(
-        "{REWRITE_SYS_PROMPT_BASE}\n若问题含时间限定（如「上周」「三天前」「上个月」），在第二行输出换算后的绝对时间区间，格式恰为 TIME:下界|上界——两段均为 RFC3339 带时区偏移、闭区间，单界留空段（如 TIME:2026-11-16T00:00:00+08:00|）；问题无时间限定则第二行恰为 TIME:-。时间表达模糊时宁可放宽区间。当前时刻：{now}。"
+        "{REWRITE_SYS_PROMPT_BASE}\n若问题含时间限定（如「上周」「三天前」「上个月」），在第二行输出换算后的绝对时间区间，格式恰为 TIME:下界|上界——两段均为 RFC3339 带时区偏移、闭区间，单界留空段（如 TIME:2026-11-16T00:00:00+08:00|）；问题无时间限定则第二行恰为 TIME:-。只含单侧界限的问题产单侧窗：以某日期为上界（by / as of / 截至 / 之前）只填上界、下界留空段（如 TIME:|2026-11-16T00:00:00+08:00）；自某日期起（since / from / 之后）只填下界、上界留空段。时间表达模糊时宁可放宽区间。当前时刻：{now}。"
     )
 }
 
@@ -1411,8 +1411,14 @@ impl SearchEngine {
                 .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| {
-                    let days_ago = (now - t.with_timezone(&chrono::Utc)).num_milliseconds() as f64
-                        / 86_400_000.0;
+                    // 双输入取整到秒：精确平局不被毫秒差打破，
+                    // 排序的 id 次键才有触发面（跨进程确定性）
+                    let now_s = chrono::DateTime::<chrono::Utc>::from_timestamp(now.timestamp(), 0)
+                        .unwrap_or(now);
+                    let t_utc = t.with_timezone(&chrono::Utc);
+                    let t_s = chrono::DateTime::<chrono::Utc>::from_timestamp(t_utc.timestamp(), 0)
+                        .unwrap_or(t_utc);
+                    let days_ago = (now_s - t_s).num_milliseconds() as f64 / 86_400_000.0;
                     recency_boost(days_ago, w.recency_weight, w.recency_tau_days) as f32
                 })
         } else {
@@ -1515,11 +1521,12 @@ impl SearchEngine {
                     };
                     attach(h, rank, rrf, b, cw, type_w);
                 }
-                // 降序稳定重排：平手保持 BM25 序
+                // 降序重排：平手按 id 升序（确定性次键，与融合路同口径）
                 hits.sort_by(|a, b| {
                     b.score
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.id.cmp(&b.id))
                 });
                 hits
             }
@@ -1695,6 +1702,56 @@ mod tests {
             clean_rewrite(&quoted).as_deref(),
             Some("b".repeat(256).as_str())
         );
+    }
+
+    // ---- 批 J 挂账：时效输入秒取整（排序确定性的前提面）----
+
+    /// 同一条记忆、两次调用仅 `now` 相差亚秒 → boost 逐位相等
+    /// （毫秒差不再渗入分值；`last_accessed_at` 的亚秒差同裁）。
+    #[test]
+    fn weight_parts_second_granularity_stable() {
+        use super::SearchEngine;
+        use crate::vector::SearchWeights;
+        use lingtai_types::model::{Memory, MemoryStatus, MemoryType};
+        fn m_baseline() -> Memory {
+            Memory {
+                id: "m1".into(),
+                type_: MemoryType::Episodic,
+                scope: "personal:hjx".into(),
+                title: Some("规则".into()),
+                body: "b".into(),
+                confidence: 0.5,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+                created_at: "2026-11-15T00:00:00.000000000Z".into(),
+                modified_at: "2026-11-15T00:00:00.000000000Z".into(),
+                last_accessed_at: None,
+                expires_at: None,
+                trigger_at: None,
+                fired_at: None,
+                occurred_at: "2026-11-15T00:00:00.000000000Z".into(),
+            }
+        }
+        let w = SearchWeights {
+            recency_weight: 0.5,
+            recency_tau_days: 30.0,
+            ..Default::default()
+        };
+        let m = Memory {
+            last_accessed_at: Some("2026-12-01T00:00:00.250+00:00".into()),
+            ..m_baseline()
+        };
+        let now_a = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:00:00.100+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let now_b = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:00:00.900+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let (a, _) = SearchEngine::weight_parts(Some(&m), &w, now_a);
+        let (b, _) = SearchEngine::weight_parts(Some(&m), &w, now_b);
+        assert_eq!(a, b, "亚秒 now 差不得改变 boost");
+        assert!(a.is_some(), "recency 开启时 boost 在场");
     }
 
     // ---- M60：改写次行协议解析（R-M60-1/2）----

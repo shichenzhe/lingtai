@@ -73,7 +73,7 @@
 - `expires_at`（可选）：绝对时间 RFC3339，落库时归一为 UTC。非法值 → 400，不传 = 永续；DTO 携带 `expires_at` 键且 skip-None（永续行不出现 null 键）。
 - TTL 语义 = 检索不可见，而非数据删除：过期行默认退出列表与检索，`include_expired=true` 时显式可见，`GET /api/memories/{id}` 仍照常返回该行与字段。
 - `trigger_at`（可选，到期触发记忆）：绝对时间 RFC3339 到期触发时刻，与 `expires_at` 同一单点归一为 UTC——非法 → 400；**不校验「必须未来」**（过去时间合法 = 下轮扫描即触发）；不传 = 普通记忆。行走同一道 pending → 自动审门——pending 行不触发，审批（→ active）后才进扫描面。DTO 携带 `trigger_at` / `fired_at` 且 skip-None（普通记忆不出现 null 键；ack 后两键同时缺席）。TTL 的镜像：`expires_at` 到点 = 消失，`trigger_at` 到点 = 浮现（`memory.due` 事件 + 会话启动到期目录）。
-- `occurred_at`（可选）：这条记忆所述的事发生或被得知的时刻——RFC3339 带时区，与 `expires_at` 同一单点归一为 UTC；非法 → 400；**不校验方向**（过去时间是主用例）；不传 = 取创建时刻。DTO 恒带 `occurred_at`（库内缺值的行读回创建时刻）。
+- `occurred_at`（可选）：这条记忆所述的事发生或被得知的时刻——RFC3339 带时区，与 `expires_at` 同一单点归一为 UTC；非法 → 400；**不校验方向**（过去时间是主用例）；不传 = 取创建时刻。DTO 恒带 `occurred_at`（库内缺值的行读回创建时刻）与 additive 的 `created_at`（Web UI 列表面消费；旧 wire 缺键）。亚微秒输入在同一归一点截到微秒——两后端落库串逐字节相同。
 - **PATCH 编辑面**：传入 `trigger_at` 即重挂触发——`fired_at` 强制重置 null（新触发周期）；不传则两键保旧。`occurred_at` 只有双态：传入即归一设值、不传保留库内现值。**upsert update 分支**同键三态语义与他键一致：传入即归一设值、不传保旧、空串视同缺席（裸 `""` 绝不入库——字典序下会恒 due 的伪触发）。
 
 **PATCH 编辑**（`PATCH /api/memories/{id}`）——body `{type?, title?, body?, tags?, confidence?, expires_at?, trigger_at?, occurred_at?}`：缺键保旧，这里的 `confidence` 按客户端值写入（与写入面不同），`scope` / `status` / `sources` 不可改。任何 PATCH——包括空 `{}`——都会追加一条版本链快照并刷新 `modified_at`。`expires_at` 只能设值或保旧：没有显式清空（改回永续）的通道（传空串是 400，不是清空）。

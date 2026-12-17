@@ -215,9 +215,11 @@ run_core_chain() {
 }
 
 # ---- 段 C 等价序列的小工具（REST、固定输入；$1=URL …）----
-rest_add() { # $2=type $3=title $4=body → stdout=新条目 ULID
+rest_add() { # $2=type $3=title $4=body [$5=occurred_at 显式值] → stdout=新条目 ULID
+  local occ=''
+  [ -n "${5:-}" ] && occ=",\"occurred_at\":\"$5\""
   curl -sf -X POST "$1/api/memories" -H 'content-type: application/json' \
-    -d "{\"type\":\"$2\",\"title\":\"$3\",\"body\":\"$4\",\"scope\":\"personal:accept\",\"tags\":[\"m3-eq\"]}" \
+    -d "{\"type\":\"$2\",\"title\":\"$3\",\"body\":\"$4\",\"scope\":\"personal:accept\",\"tags\":[\"m3-eq\"]$occ}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
 }
 rest_patch_body() { # $2=id $3=新正文
@@ -262,6 +264,14 @@ run_eq_sequence() {
     || { echo "FAIL(C 等价抽检): 条目 3 归档失败"; exit 1; }
   curl -sf "$url/api/memories/$id" > "$pfx-3.json" \
     || { echo "FAIL(C 等价抽检): 条目 3 GET 失败"; exit 1; }
+  # 条目 4 episodic：显式 occurred_at（批 J 挂账——显式发生时间的行
+  # 参与逐字段 diff；store 微秒钉后两后端落库读回逐字节同串）
+  id=$(rest_add "$url" episodic "M3等价-显式发生四" "显式发生正文四：锚点 eqfour。" "2024-03-12T01:00:00.123456Z") \
+    || { echo "FAIL(C 等价抽检): 条目 4 save 失败（${url}）"; exit 1; }
+  rest_status "$url" "$id" active \
+    || { echo "FAIL(C 等价抽检): 条目 4 批准失败"; exit 1; }
+  curl -sf "$url/api/memories/$id" > "$pfx-4.json" \
+    || { echo "FAIL(C 等价抽检): 条目 4 GET 失败"; exit 1; }
 }
 
 # ---- M91 T8（SDD 计划 2026-11-29-lingtai-m91 Task 8 Files 授权；R-M91-12
@@ -453,13 +463,13 @@ echo "== C) 两后端等价抽检（同输入序列 → REST 响应逐字段一�
 if [ -z "$PG_DSN" ]; then
   echo "SKIP(C 等价抽检): LINGTAI_ACCEPT_PG_DSN 未设（需两后端同时在线），段 C 跳过"
 else
-  # 逐字段 diff：剔除 id/modified_at/occurred_at（两库各自生成 ULID 与写入时刻，且 PG 微秒/
-  #  SQLite 纳秒精度差——T3 已记录；occurred_at 缺省 = 各自的写入时刻，显式设值的
-  #  跨后端等价由 store 双后端矩阵用例锁；其余字段须完全一致）
+  # 逐字段 diff：剔除 id/modified_at（两库各自生成 ULID 与写入时刻）；occurred_at
+  #  条件参与——显式播种的行两后端逐字节相等（store 微秒钉后可等）参与 diff，
+  #  缺省回写的行（= 各自写入时刻）不等、剔除并计注（批 J 挂账：显式发生时间参与 diff）
   cat > "$WORK/eqdiff.py" <<'PY'
 import json, sys
 
-DROP = ("id", "modified_at", "occurred_at")
+DROP = ("id", "modified_at", "created_at")
 
 def norm(path):
     with open(path, encoding="utf-8") as f:
@@ -469,6 +479,11 @@ def norm(path):
     return d
 
 a, b, label = norm(sys.argv[1]), norm(sys.argv[2]), sys.argv[3]
+if a.get("occurred_at") != b.get("occurred_at"):
+    # 缺省回写行（= 各自写入时刻，天然不等）：剔除该键，diff 不受影响
+    # 显式播种行两后端逐字节相等（store 微秒钉）——保留参与逐字段比对
+    a.pop("occurred_at", None)
+    b.pop("occurred_at", None)
 if a != b:
     for k in sorted(set(a) | set(b)):
         if a.get(k) != b.get(k):
@@ -479,7 +494,8 @@ PY
   cat > "$WORK/eqdiff-list.py" <<'PY'
 import json, sys
 
-DROP = ("id", "modified_at", "occurred_at")
+# 列表版恒剔除 occurred_at（缺省回写行天然不等；显式行的参与走单条版 diff）
+DROP = ("id", "modified_at", "created_at", "occurred_at")
 
 def norm_set(path):
     with open(path, encoding="utf-8") as f:
@@ -500,7 +516,7 @@ print(f"  scope 列表：{len(a)} 条，两后端归一化集合一致")
 PY
   run_eq_sequence "$URL_A" "$WORK/eq-a"
   run_eq_sequence "$URL_B" "$WORK/eq-b"
-  for i in 1 2 3; do
+  for i in 1 2 3 4; do
     python3 "$WORK/eqdiff.py" "$WORK/eq-a-$i.json" "$WORK/eq-b-$i.json" "$i" \
       || { echo "FAIL(C 等价抽检): 第 $i 条记忆两后端 REST 响应不一致"; exit 1; }
   done

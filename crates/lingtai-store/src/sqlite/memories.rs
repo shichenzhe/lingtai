@@ -886,8 +886,13 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
     let id = new_ulid();
     let now = now_rfc3339();
     // 缺省（None）= 创建时刻：与 created_at 同一个 now，导出面据此
-    // 判「发生时间 ≠ 创建时间才写键」不误判
-    let occurred_at = m.occurred_at.clone().unwrap_or_else(|| now.clone());
+    // 判「发生时间 ≠ 创建时间才写键」不误判。Some 串经门面同款归一
+    // （微秒钉 + 9 位定长，坏串 Invalid——与 PG 侧 fail-closed 等价，
+    // 绕过门面的直调两后端同行为）
+    let occurred_at = match m.occurred_at.as_deref() {
+        None => now.clone(),
+        Some(raw) => crate::backend::normalize_occurred_at(raw)?,
+    };
     conn.execute(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
          sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, \

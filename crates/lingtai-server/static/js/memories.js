@@ -225,7 +225,7 @@ function render() {
     ? `<div class="lt-tablewrap"><table class="lt-table">
       <thead><tr><th>${t("mem.h.title")}</th><th>${t("mem.h.type")}</th><th>${t("mem.h.scope")}</th>
         <th>${t("mem.h.status")}</th>${sortable("confidence", t("mem.h.conf"))}
-        ${sortable("created_at", t("mem.h.created"))}${sortable("modified_at", t("mem.h.modified"))}</tr></thead>
+        ${sortable("created_at", t("mem.h.created"))}${sortable("modified_at", t("mem.h.modified"))}<th>${t("mem.h.occurred")}</th></tr></thead>
       <tbody>${state.rows.map((m) => `
         <tr class="rowlink" data-x="${esc(m.id)}" title="${t("mem.rowdetail")}">
           <td class="strong" style="max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
@@ -236,6 +236,7 @@ function render() {
           <td>${(m.confidence ?? 0).toFixed(2)}</td>
           <td class="text-body-3" style="white-space:nowrap">${relAt(m.created_at)}</td>
           <td class="text-body-3" style="white-space:nowrap">${relAt(m.modified_at)}</td>
+          <td class="text-body-3" style="white-space:nowrap">${relAt(m.occurred_at)}</td>
         </tr>`).join("")}
       </tbody></table></div>`
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>

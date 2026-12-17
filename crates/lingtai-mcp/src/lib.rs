@@ -70,6 +70,11 @@ pub struct MemoryDto {
     pub tags: Vec<String>,
     pub sources: Vec<String>,
     pub modified_at: String,
+    /// 创建时刻（RFC3339 UTC 归一串）——additive 键（旧 wire 缺键反序列化
+    /// 回空串）；WebUI「创建」列的消费源（此前列渲染引用不存在的键恒
+    /// 空显示——批 J 挂账修复）。
+    #[serde(default)]
+    pub created_at: String,
     /// 业务发生时间（RFC3339 UTC 归一串）——这条记忆所述的事发生或被得知的
     /// 时刻；库里缺值的行回落创建时刻。**恒在**（不 skip）：Agent 靠它回答「这件事
     /// 什么时候发生」；旧版 wire 缺键时反序列化回空串。
