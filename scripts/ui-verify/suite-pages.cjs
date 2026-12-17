@@ -484,7 +484,7 @@ module.exports = async (ctx) => {
         && onPlain.danger === false,
       JSON.stringify(onPlain));
 
-    // 10) 弹框前重取目标位：页面加载后目标才被置顶——确认文案与 danger 跟上
+    // 8b) 弹框前重取目标位：页面加载后目标才被置顶——确认文案与 danger 跟上
     //（页面不重载，头部 tag 仍是加载时的快照）
     await page.goto(base + `/app/memories/detail?id=${pr2.json.id}`);
     await page.waitForSelector("#btn-approve");
@@ -500,13 +500,28 @@ module.exports = async (ctx) => {
     check("置顶：页面加载后目标才被置顶 → 弹框前重取，确认文案与 danger 跟上",
       late.text.includes("已置顶") && late.danger === true, JSON.stringify(late));
 
-    // 11) 批准落地后的提案行（已应用 → 归档）只是历史行：不再带提案标注；
+    // 8c) 批准落地后的提案行（已应用 → 归档）只是历史行：不再带提案标注；
     // 点「启用」走通用确认文案、不转 danger（归档行转启用服务端必拒——
-    // 文案不得说「批准将改写目标」）
+    // 文案不得说「批准将改写目标」）。批准这一下顺带验重入保护：把目标位
+    // 重取的 GET 扣住，期间连点两次「批准启用」——弹框是同一个实例，两份
+    // 流程都在的话一次确认会双双落地；后到的一份应让位
+    let statusPosts = 0;
+    const countStatus = (req) => { if (req.method() === "POST" && /\/status$/.test(req.url())) statusPosts += 1; };
+    page.on("request", countStatus);
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    // 路由不在放行后撤：处理函数还在途时 unroute 会让路由被自动处理，随后
+    // 的 continue() 撞「Route is already handled」——上下文收尾时随页一起走
+    await page.route(`**/api/memories/${tTarget2}`, async (route) => { await gate; await route.continue(); });
     await page.click("#btn-approve");
+    await page.click("#btn-approve");
+    release();
     await page.waitForSelector("#lt-confirm[open]");
     await page.click("#lt-confirm [data-ok]");
     await page.waitForSelector("#btn-enable", { timeout: 15000 });
+    page.off("request", countStatus);
+    check("置顶：重取期间连点「批准启用」→ 只出一份弹框、只发一次状态请求",
+      statusPosts === 1, `status POST × ${statusPosts}`);
     const applied = await page.$eval("#page-body .lt-card .lt-card-head", (h) =>
       [...h.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim()));
     check("置顶：批准后的提案行不再带提案标注（已应用 → 归档）",

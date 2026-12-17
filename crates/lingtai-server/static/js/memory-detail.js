@@ -328,6 +328,9 @@ async function setStatus(status) {
   if (status === "active" && isLiveProposal(state.m)) {
     const target = state.m.proposal_target;
     const now = await api(`/api/memories/${encodeURIComponent(target)}`).catch(() => null);
+    // 重取期间已有确认框开着（重复点了本按钮，或另点了回滚等入口）——本次
+    // 流程让位：弹框是同一个实例，一次确认会让两份动作一起落地
+    if (document.querySelector("dialog#lt-confirm[open]")) return;
     if (now) state.m.proposal_target_pinned = now.pinned === true;
     conf.body = t("rev.proposal.tip", { id: target });
     conf.okText = t("rev.st.approve.ok");
