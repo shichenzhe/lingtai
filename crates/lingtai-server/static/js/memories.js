@@ -1,7 +1,8 @@
 // 记忆库浏览（AntD 风格静态前端）：筛选 + 排序 + 分页；行点击进独立详情页
-// 数据面：GET /api/memories?type&status&scope&order&limit&offset&include_expired
+// 数据面：GET /api/memories?type&status&scope&order&limit&offset&include_expired&pinned
 //        + /api/scope-facets（R7-I① scope 下拉单源）+ X-Total-Count（R7-I②）
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
+//        置顶开关：PATCH /api/memories/{id} body {pinned}
 import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions } from "./common.js";
 import { t } from "./i18n.js";
 
@@ -87,7 +88,14 @@ async function reload() {
     if (filters.order) qs.set("order", filters.order);
     qs.set("limit", String(PAGE + 1));
     qs.set("offset", String(state.offset));
-    const { data: rows, headers } = await apiMeta(`/api/memories?${qs}`);
+    let { data: rows, headers } = await apiMeta(`/api/memories?${qs}`);
+    // 空页回退：写操作（置顶开关）可让当前页的行消失——offset 悬在页界外
+    // 时回退一页重取一次，避免空页 + pager 倒挂
+    if (!rows.length && state.offset > 0) {
+      state.offset = Math.max(0, state.offset - PAGE);
+      qs.set("offset", String(state.offset));
+      ({ data: rows, headers } = await apiMeta(`/api/memories?${qs}`));
+    }
     // R7-I②「共 N 条」：头值 = 过滤后行集大小（与窗口行数解耦）；
     // 头缺席（旧形态响应）降级 null——pager 不渲染 total 段
     const total = parseInt(headers.get("x-total-count") ?? "", 10);

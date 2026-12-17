@@ -227,8 +227,8 @@ pub trait StoreBackend: Send + Sync {
         limit: u32,
     ) -> anyhow::Result<Vec<Memory>>;
 
-    /// by ids 批量取记忆行（图谱查询面用——[`crate::graph`] 的节点
-    /// 元数据装配：单查询防 N+1；按 id 升序确定性返回；不在场的 id 静默
+    /// by ids 批量取记忆行（图谱面节点元数据、实体页溯源与列表提案标注
+    /// 共用：单查询防 N+1；按 id 升序确定性返回；不在场的 id 静默
     /// 缺席——调用方按 fail-closed 口径处理缺席端点）。空集不触库返回
     /// 空（零漂移口径）。
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>>;

@@ -933,6 +933,8 @@ pub(super) async fn list_memories(
         let target_ids: Vec<String> = mems
             .iter()
             .filter_map(|m| lingtai_types::model::proposal_kind_of(&m.sources).map(|(_, t)| t))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect();
         if !target_ids.is_empty() {
             let pinned: std::collections::HashMap<String, bool> = lt

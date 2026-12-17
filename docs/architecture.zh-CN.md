@@ -721,7 +721,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 ### 3.6 置顶记忆档（`pinned`）：规则与已知边界
 
-`memories.pinned` 是人置顶的常驻档——逐行旗标，每次会话启动注入该行全文（会话启动 hook 的置顶段，见 [integrations.zh-CN.md](integrations.zh-CN.md) §3.1）。列是纯加法布尔（SQLite v30 / PG v31；存量行取缺省 false——§3.1/§3.2）。**置顶只认人的显式动作**：Agent 面看得见它（记忆 DTO 恒带 `pinned`）但置不了——MCP `memory_add` / `memory_edit` / `memory_deprecate` 都不带 `pinned` 入参——置顶走 REST `PATCH /api/memories/{id}` 或 CLI 动词（`lingtai memory pin` / `unpin` / `pinned`）。Agent 手里有 `LINGTAI_TOKEN` 时可以像任何集成一样调 REST 面——与今天所有 REST 写面是同一条边界。
+`memories.pinned` 是人置顶的常驻档——逐行旗标，每次会话启动注入该行全文（会话启动 hook 的置顶段，见 [integrations.zh-CN.md](integrations.zh-CN.md) §3.1）。列是纯加法布尔（SQLite v30 / PG v31；存量行取缺省 false——§3.1/§3.2）。**置顶只认人的显式动作**：Agent 面看得见它（记忆 DTO 恒带 `pinned`）但置不了——MCP `memory_add` / `memory_edit` / `memory_deprecate` 都不带 `pinned` 入参——置顶走 REST `PATCH /api/memories/{id}`、CLI 动词（`lingtai memory pin` / `unpin` / `pinned`）或 WebUI。Agent 手里有 `LINGTAI_TOKEN` 时可以像任何集成一样调 REST 面——与今天所有 REST 写面是同一条边界。
 
 **写入面——两态。** `pinned` 与 `occurred_at` 同款双态：传 `true` / `false` = 设值，不传 = 更新保留库内值（插入取 false）——两后端同一个 SET 槽位 `COALESCE(?新值, pinned)`。
 
@@ -753,7 +753,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - 单条超 800 字符截断（全文离一次 memory_get 不远）。
 - 置顶画像行的注入正文随画像轮变化（置顶画像 = 全文常驻，不是冻结）。
 - Agent 申请置顶的通道没有——Agent 能做的是提出内容（`memory_add`），置不置顶由人定。
-- WebUI 还看不到置顶位（待审队列里也没有「这是置顶行」的标记——提案本就是人审，不影响安全）；置顶走 CLI / REST 面。
+- WebUI 已有置顶面：列表页行内开关与「只看置顶」筛选、详情页开关与头部置顶 tag，审核面待审/矛盾两段带「置顶行 / 目标已置顶」标记。仍无标记（后续账记在 `docs/specs/2026-12-17-webui-pinned-toggle.md` 留给后续的账）：详情页的批准入口与人工裁决队列左右栏。置顶也走 CLI / REST 面。
 - 镜像重导入遇到正文未变的既有行整条跳过（既有的 no-op 早退）：文件里的 `pinned` 不会在这一步改到已存在的行；往新库导入不受影响。
 - 版本链里置顶与取消置顶的 reason 沿用 `edit via PATCH`（不另起常量）。
 - 版本混用下置顶段只是不出现或为空（旧 hook 没有置顶段；旧 CLI 报不认识的子命令；旧 serve 忽略 `pinned=`、客户端二次过滤后为空）——画像段行为不变；升级后重跑 `lingtai install claude-code` 即恢复。

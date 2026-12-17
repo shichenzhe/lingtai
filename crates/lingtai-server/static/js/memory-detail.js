@@ -1,6 +1,6 @@
 // 记忆详情页（独立路由 /app/memories/detail?id=）：全文 + 版本链 + 编辑 + 状态操作
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
-//        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at）；
+//        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at/pinned）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
 import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle } from "./common.js";
 import { t } from "./i18n.js";

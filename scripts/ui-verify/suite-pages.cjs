@@ -399,7 +399,7 @@ module.exports = async (ctx) => {
     await page.waitForSelector("#btn-pin");
     check("置顶：详情页开关文案=取消置顶 且 头部带置顶 tag",
       (await page.textContent("#btn-pin")).includes("取消置顶")
-        && (await page.evaluate(() => document.querySelectorAll("#page-body .lt-tag.gold").length)) > 0,
+        && (await page.evaluate(() => [...document.querySelectorAll("#page-body .lt-tag")].some((s) => s.textContent.includes("置顶")))),
       await page.textContent("#btn-pin"));
     const [unpinResp] = await Promise.all([
       page.waitForResponse((r) => r.request().method() === "PATCH", { timeout: 15000 }),
@@ -410,7 +410,7 @@ module.exports = async (ctx) => {
       () => {
         const t = document.querySelector("#btn-pin")?.textContent ?? "";
         return t.includes("置顶") && !t.includes("取消")
-          && document.querySelectorAll("#page-body .lt-tag.gold").length === 0;
+          && ![...document.querySelectorAll("#page-body .lt-tag")].some((s) => s.textContent.includes("置顶"));
       },
       null, { timeout: 15000 },
     );
@@ -428,7 +428,7 @@ module.exports = async (ctx) => {
       for (const tr of document.querySelectorAll(".lt-card tbody tr")) {
         const tags = [...tr.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim());
         const title = tr.querySelector("td.strong")?.textContent ?? "";
-        if (tags.some((x) => x.includes("置顶行")) && !tags.some((x) => x.includes("目标已置顶"))) {
+        if (!out.self && tags.some((x) => x.includes("置顶行")) && !tags.some((x) => x.includes("目标已置顶"))) {
           out.self = { title: title.slice(0, 30), tags };
         }
         if (tags.some((x) => x.includes("目标已置顶"))) out.target = { tags };
