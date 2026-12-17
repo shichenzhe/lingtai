@@ -411,7 +411,7 @@ const dicts = {
     "rev.pinned.tip": "人工置顶的常驻行",
     "rev.pinned.tag": "置顶行",
     "rev.pinned.target.tag": "目标已置顶",
-    "rev.pinned.target.tip": "目标行 #{id} 已置顶——置顶行上的提案不自动应用。须人工裁决",
+    "rev.pinned.target.tip": "目标行 #{id} 已置顶——置顶行上的提案不自动应用，须人工裁决",
     "rev.cq.open": "待裁决",
     "rev.cq.resolved": "已裁决",
     "rev.cq.dismissed": "已驳回",
