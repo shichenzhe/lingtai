@@ -45,7 +45,7 @@
 - docs 两语随动：api.md/zh §1.1 提案 bullet 补字段一句（随 T1）；testing §4.3 读数随收口；architecture 两语 §3.6 边界条与首段入口、README 两语特性速览、api.md 两语页面清单（终审 F-1/F-2 抓补——随收口修复轮）。
 - 停在合并确认点；不推送。
 
-## 留给后续的账（终审 F-3 / F-4，未开工）
+## 留给后续的账（终审 F-3 / F-4——2026-12-17 由批 N 二级落地，见 `docs/specs/2026-12-17-webui-pinned-followups.md`）
 
 - 详情页批准入口的提案标注：详情页对提案行零标注（存量形态，批 15b 只做了 review 面），从详情页点「批准启用」同样会改写置顶目标却看不到提示。零服务端改法：`m.proposal_kind && m.proposal_target` 时 `GET /api/memories/{target}` 取 `pinned`，渲染「⚠ 提案 → 目标 #id」与置顶 tag（可复用 `rev.pinned.target.*` 两键）；或至少把 `btn-approve` 的确认文案带上目标 id 与置顶态。
 - 人工裁决队列左右栏的置顶标记：dream 降级的矛盾对（新条压过置顶旧条）的 `left_memory` / `right_memory` 快照经 `to_dto` 已带 `pinned`，`sideCard` 加一个 gold tag 即可（零服务端改动、复用 `rev.pinned.tag` / `rev.pinned.tip`）——`Confirm + keep=Right` 会 abandon 置顶旧条，这是最需要标记的场景。
