@@ -39,7 +39,7 @@
 ## 四、验收与门
 
 - 全量门不适用：Rust 面与 i18n 字典相对 main 尖端逐字节不动（`rtk proxy git diff --name-only 058e3b71..HEAD` 只含 `static/js/` 三文件、`scripts/ui-verify/` 与 docs）；`static_ui` 守卫单跑一遍（`cargo test -p lingtai-server --test static_ui`，`CARGO_TARGET_DIR=/private/tmp/lt-n2-target`）。
-- 浏览器级 `scripts/ui-verify.sh --bin <缓存>/debug/lingtai`（`static/` 变了必跑，两形态 × 三套件；pages 套件 +5 → 104）。
+- 浏览器级 `scripts/ui-verify.sh --bin <缓存>/debug/lingtai`（`static/` 变了必跑，两形态 × 三套件；pages 套件每形态 99 → 105：五条新断言 + 新开 `queue` 页上下文自带的一条控制台检查。〔执行订正：原稿按断言数写「+5 → 104」，漏计套件对每个页上下文自带的「控制台无报错/无 4xx-5xx」〕）。
 - 验收 accept-m3 不跑：零存储契约、零服务端。
 - 变异核验不适用：前端纯渲染与取数接线（ui-verify 五断言锁正反两态）。
 - docs 两语随动（收口）：testing §4.3 页面套件 bullet、architecture §3.6 WebUI 置顶面 bullet、api 页面清单（详情页 / 审核面）、milestones 本批行、specs 索引。

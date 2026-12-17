@@ -268,7 +268,7 @@ git -C /private/tmp/lt-n2-wt commit -m "feat(webui): 置顶标记补两处——
 /private/tmp/lt-n2-wt/scripts/ui-verify.sh --form both --suite pages --bin /private/tmp/lt-n2-target/debug/lingtai
 ```
 
-Expected: 尾行 `== N/N passed ==`、零失败；新五条断言名逐条在场（两形态各一遍 = pages 104 × 2）。失败时先判是产品问题还是仪器问题（种子身份、等待竞态），报告里写明。
+Expected: 尾行 `== N/N passed ==`、零失败；新五条断言名逐条在场（两形态各一遍 = pages 105 × 2〔执行订正：原稿写 104，漏计新开的 `queue` 页上下文自带的「控制台无报错/无 4xx-5xx」检查〕）。失败时先判是产品问题还是仪器问题（种子身份、等待竞态），报告里写明。
 
 - [ ] **Step 5: 核对改动面并提交**
 
