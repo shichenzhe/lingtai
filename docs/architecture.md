@@ -809,7 +809,7 @@ The `since`/`until` query parameters (memory list and search) normalize into a *
 | MCP `memory_edit` / `memory_deprecate` | no parameter (wire frozen); the returned DTO carries the flag |
 | dream new outputs (encode / upgrade / promote / generalization) | not set — dream never pins |
 | dream profile upsert | kept (the whole-row overwrite writes the keep default): the pinned profile row's body still evolves with the profile round |
-| status flips (`set_status`, proposal apply, human archive) | kept — the flag rides the row; an archived / conflict / expired pinned row is not injected (the fetch carries `status=active`), restored to active it returns |
+| status flips (`set_status`, proposal apply, human archive) | kept — the flag rides the row; an archived / conflict / expired pinned row is not injected (the fetch carries `status=active`); restored to active — or an expired row renewed — it returns |
 | export / mirror import | frontmatter `pinned: true` written only when pinned — read back by this format only |
 
 **Governance and dream exemptions.** The flag is a human's standing decision, so the automated lanes stand down on it:

@@ -735,7 +735,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 | MCP `memory_edit` / `memory_deprecate` | 不加入参（wire 冻结）；返回的 DTO 带该位 |
 | dream 新产出（encode / upgrade / promote / 泛化） | 不设——dream 从不置顶 |
 | dream 画像 upsert | 保留（整行覆盖写法写「保留」缺省）：置顶画像行的正文照常随画像轮演进 |
-| 状态翻转（`set_status`、提案应用、人工归档） | 保留——旗标随行；归档 / conflict / 过期的置顶行不注入（取数带 `status=active`），恢复 active 即回归 |
+| 状态翻转（`set_status`、提案应用、人工归档） | 保留——旗标随行；归档 / conflict / 过期的置顶行不注入（取数带 `status=active`）；恢复 active、或过期行续期后即回归 |
 | 导出 / mirror 导入 | frontmatter 的 `pinned: true` 仅置顶时写——仅此格式读回 |
 
 **治理与 dream 的豁免。** 置顶是人定下的常驻决定，自动线在它面前停下：

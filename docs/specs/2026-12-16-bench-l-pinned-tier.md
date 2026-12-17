@@ -1,6 +1,6 @@
 # 批 L：置顶记忆档（bench-l-pinned-tier）
 
-> 状态：2026-12-17 开工实施。基线 = 批 K 最终尖端 `ed9add17`（叠在 `bench-k-compact-wake` 上，批 K 未合并——批 K 合并后本批随之合并或变基），分支 `bench-l-pinned-tier`，工作树 `/private/tmp/lt-bench-l-wt`。
+> 状态：2026-12-17 收口，**停在合并确认点**（未合并、未推送）。开工基线 = 批 K 最终尖端 `ed9add17`（叠在 `bench-k-compact-wake` 上，批 K 未合并）；2026-12-17 与 main `c95d826d` 对齐（合并提交 `dd3eb33f`），分支同时带着批 K。分支 `bench-l-pinned-tier`，工作树 `/private/tmp/lt-bench-l-wt`。执行轨迹与门见 §十。
 > 来源：letta-code 第二轮对比的两条真差距之二（常驻层的选择权）。姊妹批：批 K（压缩边界联动 dream）；后续批：批 N（WebUI 置顶开关）。
 > 顺延说明（2026-12-17，与 main 对齐）：main 先合入交接单团队池批（`d89cb44a`，占 SQLite v29 / PG v30）与批 J 挂账清理（`c95d826d`），本批在合并提交 `dd3eb33f` 里顺延——**本文的 v29 / v30 / V30 与版本常量「28 → 29 / 29 → 30」读作 SQLite v30 / PG v31、「29 → 30 / 30 → 31」**；冻结契约门槛清单的新条是第 13 条（第 11 条 = 团队池批、第 12 条 = 批 K）；testing 行为门读数小节是 EN §2.14 / 中文 §2.13。正文各处保留落笔时的号，不逐处改写。
 
@@ -264,3 +264,52 @@ L-B1 的置顶臂是本批的存在性证据，任一遍答错即 FAIL、回规�
 - `docs/frozen-contracts.md`（两语）：加法键条目（DTO / PATCH / upsert-by-source / 列表查询参数 / 快照第 14 键）。
 - `docs/testing.md`（两语）：L-B1、L-B3 读数与变异核验结果。
 - `README.md` 特性速览加一行；`docs/milestones.md` 加行；`docs/specs/README.md` 状态改「已收口」；账本终态裁决段滚进本文件 §十。
+
+## 十、执行轨迹与门（收口记档；账本 `.superpowers/sdd/2026-12-16-bench-l-pinned-tier/progress.md` 不入库）
+
+**执行轨迹**（2026-12-16～17）
+
+- 开工前三笔：`args.rs` 的测试模块拆到 `args_tests.rs`（`4a0210e4`——1960 行，加上本批的三个动词会撞生产文件 2000 行上限）；计划与规格随变基（`8d476b15`）；开工前扫描修订（`aff09ca2`、`86c84df6`）。
+- 七个任务逐个「实现者 + 审查（规格合规 / 质量双裁决）」：T1 类型与存储底座 `8c55763a` → T2 列表过滤与读出面 `5333e754` → T3 写入面 `a9ad0054` → T4 治理与 dream 豁免 `b5e015ee` → T5 导出、导入与用户数据导出 `9eafd852` → T6 CLI 三动词 `7e5e0e18` → T7 会话启动 hook `66765c31`。七次审查都是规格 ✅、质量 Approved、Critical 0（T4 另有 Important 2，都不需要改代码）。计划随实现对齐六笔（`f1c7f8fa`、`94b46543`、`65b35ad1` + `93fd9f09`、`a28cb499`、`40db3002`）。
+- 整分支终审（opus，基线 = 批 K 最终尖端 `ed9add17`）：With fixes——0 Critical / 1 Important / 6 Minor → 一次性修复波 `6bd31267` + `bc6602ad`（终审七条与任务审查的 Minor，29 块逐字替换）→ 范围内复审（sonnet）：全部发现已解决，无新的 Critical / Important。
+- 与 main 对齐（R-L-13）：合并提交 `dd3eb33f`（main `c95d826d` 已含交接单团队池批与批 J 挂账清理）——16 个冲突文件脚本化解决，迁移号顺延为 SQLite v30 / PG v31；git 发现不了的语义冲突手工补五处（main 新测试的字面量缺 `pinned` ×2、本批测试的字面量缺 main 新增的 `created_at`、hook 特征化用例照抄的两行文案被 main 改掉 ×2）；跟进 `290660e4`（`memory pinned` 条目头的日期源随批 J 清理的约定改 `occurred_at`，另改准一处 rustdoc）与 `56bd5827`（规格、计划、specs 索引的顺延记档）。合并解法的独立审查（sonnet）九项里八项通过，另一项提醒的是 deployment 的 schema 版本行——正是文档任务要改的条目。
+- Task 8 文档两语（14 个文件）：计划小节 `32b5cb9b` → 实现 `7d1e517b` → 审查（sonnet）规格 ✅、质量 Approved、Critical 0 / Important 0 / Minor 2（一条随收口提交补上，另一条是实现者报告里的观察误报）。
+- 收口记档：本提交。
+
+**终审改判**（均已落地）
+
+- 等价对归并的置顶跳过挪到计数之前（终审 I-1）：原实现把被挡下的等价对计入 `pairs_scanned`，每轮重新进窗口、每个 dream 轮落一条零动作的 `dream.merge` 事件加一条 info 日志，「稳态安静」失效；现在不送 LLM、不计数，只留一条 debug 日志。
+- 晋升对账跳过置顶原件的日志由 warn 降 debug（终审 M-2）：§4.4 原文写「仿 type-guard：warn」，但 type-guard 的 warn 对应异常残态，置顶是正常稳态，不进告警面。
+- `memory pin` 成功行的无标题占位进文案表（终审 M-3）：新增键 `memory.pin.untitled`（中文「无标题」/ 英文 `untitled`），`cli.yml` 键数守卫 87 = main 的 80 + 本批 7。
+- 「人审通过置顶行上的提案后置顶位保留」补双后端用例（终审 M-4a）；置顶与 scope / TTL 的叠加、`in_auto_domain` 的单元级对照不做（谓词由查询 IR 统一 AND 拼接，门面层两条集成用例锁行为，变异核验可杀）。
+- 同值置顶 / 取消仍写一版（终审 M-6）——不改：§4.8 写明每次置顶 / 取消都进版本链，与既有 PATCH「同值也写一版」同一口径。
+- 与 main 对齐之后：`memory pinned` 条目头的日期源改 `occurred_at`（批 J 清理已把 `memory profile` / `memory view` 换轴；`modified_at` 会被置顶动作本身刷新）。
+
+**偏离与计划缺陷**（均已裁决）
+
+- 开工前扫描抓到七处：新测试文件缺 `use sqlx::Row;`；列表用例的断言依赖缺省排序；门面上没有 `get_memory_quiet`（是 `get`）；upsert-by-source 用例的 mtime 取 1970 年会被判成旧内容、三次更新全走不到 update 分支；纯 bin crate 不可用 `--lib`；T7 的相邻用例名已被批 K 改掉；计划里 34 个代码块有 7 个过不了 rustfmt。
+- 派发前复核与实现者识破的简报缺陷：T6 的 `render_pinned` 条目间多压一个空行（把计划代码块抽到临时小 crate 配桩真跑才看出）、两个参数解析用例匹配 `Cli { command: … }` 缺 `..`（照抄即 E0027）；T2 两处、T4 三处、T5 两处与现树对不上（PG 内层查询必须穿 `pinned`、wiremock 的 `received_requests()` 返回 `Option`、导出用例的种子正文不足 10 个字符、`ParsedEntry` 的补行位置过时）。
+- 对齐一段的教训：试合演练只跑了 `lingtai-store --lib`，真合并后才发现上面五处语义冲突与日期源这处约定冲突——演练要全量编译并跑受影响 crate 的全量用例；两批之间的约定冲突没有任何红灯，只能靠读码与真二进制探针。
+- 文档任务一段：再定位脚本把两条普查条目指到了别的行上（引文与文件逐字相同、脚本全绿，另做「旧引文片段落位」复核才抓到）；简报 Step 8 的两条核对预期写错（`v1..v30` 正是改后的 SQLite 区间；新的升级须知合法地写了「从 29 → 30」）；盘点条目 F3.17 的「warn」与代码的 `debug` 不一致，以代码为准。
+
+**门**
+
+- 全量门（`32b5cb9b`；与代码尖端 `56bd5827` 相比只多计划文档）：ALL PASS，2431 通过 / 0 失败 / 0 忽略，99 个测试目标（workspace 97 + example 2），474 秒（脚本自报；起止时刻相差 1 秒）；本批私有 PG 库，LDAP 真跑。其后的提交只改文档——没有测试或脚本读这些文件，不重跑。
+- 验收 `scripts/accept-m3.sh`（`32b5cb9b`）：ALL PASS，含 PG 段（独立库、快照产物、灾备冒烟）与两后端等价抽检（四条记忆逐字段一致，字段清单含 `pinned`）。
+- 变异核验（`7d1e517b`）：m1–m6 共八次全部成立并被杀（回滚变异两后端各一次、画像旗标变异两向各一次），恢复后转绿。
+- 行为门（`56bd5827` 的发布二进制；每遍新库；期间不跑 cargo；读数全文见 docs/testing.md §2.14 / 中文 §2.13）：L-B1 置顶臂 2 / 2 答对、每遍零次工具调用，对照臂 2 / 2 答对但每遍两次工具调用（硬线通过）；L-B2 零噪音以特征化用例为证；L-B3 两遍都是 `memory_edit` 提案留 pending、置顶行原样。六次会话合计 68 秒、约 0.27 美元。
+- 浏览器级 `scripts/ui-verify.sh` 不跑：`static/` 与 Web 路由、OAuth 授权流都没动。
+
+**尖端与合并确认点**
+
+分支 `bench-l-pinned-tier`，开工基线 = 批 K 最终尖端 `ed9add17`，2026-12-17 与 main `c95d826d` 对齐；代码尖端 `56bd5827`，收口记档在其上；**停在合并确认点，未合并、未推送**。分支同时带着批 K（叠在本批之下）。合并时另做：合并点全量门、`docs/milestones.md`(+zh) 本批行的落点列补合并号、`docs/testing.md` §3.1 两语校准到合并点。
+
+**留给后续的账**
+
+- 批 N：WebUI 的置顶开关，以及待审队列里「这是置顶行」的标记。批 N 之前置顶只能经 CLI 或 REST 操作。
+- `memory pinned` 的条目行在 `LT_LANG=en` 下仍是中文（占位「无标题」、全角标点、截断提示），与尾行的英文混排——沿袭 `memory profile` 既有渲染的同一形态；要改连 profile / view 一起改。
+- 升级后须重跑 `lingtai install claude-code`：已装的 `session-start.sh` 是旧副本、没有置顶段，`lingtai doctor` 会报脚本与当前版本不一致。
+- Agent 申请置顶的通道没有；Agent 持 `LINGTAI_TOKEN` 时可以调 REST `PATCH` 置顶（§4.8，与所有 REST 写面同一条边界）——L-B3 没有覆盖这条路径。
+- L-B1 的对照臂在单记忆库上检索必然命中，读数说的是路径（零次调用对两次调用），不是准确率；更大的库上置顶带来的可见性增益没有量过。
+- 批 K 与本批的合并顺序待用户裁定：本批分支已含批 K 并已对齐 main；批 K 若单独先合，须另行对齐并在合并点重跑门禁。
+- 行为门的装置在仓库外（`/tmp/lt-bench-l-ctrl/gate/`，待用户清理）。
