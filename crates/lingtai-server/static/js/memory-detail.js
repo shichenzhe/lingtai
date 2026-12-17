@@ -145,6 +145,8 @@ function sourceLink(s, scope) {
 // 在途提案行：pending 且带提案指针——只有它转启用才应用提案（改写 / 下线
 // 目标行）；归档的提案行（已应用或被驳回）只是历史行，不做提案标注
 const isLiveProposal = (m) => m?.status === "pending" && !!m.proposal_kind && !!m.proposal_target;
+// 提案批准流程的点击序号：弹框前有一次重取的 await，只认最后一次点击
+let approveSeq = 0;
 
 async function reload() {
   if (!id) return;
@@ -327,10 +329,12 @@ async function setStatus(status) {
   // 置顶位（加载后可能有人置顶了目标），重取失败沿用加载时的值
   if (status === "active" && isLiveProposal(state.m)) {
     const target = state.m.proposal_target;
+    const seq = ++approveSeq;
     const now = await api(`/api/memories/${encodeURIComponent(target)}`).catch(() => null);
-    // 重取期间已有确认框开着（重复点了本按钮，或另点了回滚等入口）——本次
-    // 流程让位：弹框是同一个实例，一次确认会让两份动作一起落地
-    if (document.querySelector("dialog#lt-confirm[open]")) return;
+    // 重取期间让位：期间已有弹框开着（重复点击后先到的那份，或另点了回滚 /
+    // 编辑等入口——弹框各自是单实例，叠着开会让一次确认推动多份动作），或
+    // 本次点击已被更新的一次点击取代（响应错峰时取消后会复开）
+    if (seq !== approveSeq || document.querySelector("dialog[open]")) return;
     if (now) state.m.proposal_target_pinned = now.pinned === true;
     conf.body = t("rev.proposal.tip", { id: target });
     conf.okText = t("rev.st.approve.ok");
