@@ -428,7 +428,8 @@ module.exports = async (ctx) => {
       for (const tr of document.querySelectorAll(".lt-card tbody tr")) {
         const tags = [...tr.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim());
         const title = tr.querySelector("td.strong")?.textContent ?? "";
-        if (!out.self && tags.some((x) => x.includes("置顶行")) && !tags.some((x) => x.includes("目标已置顶"))) {
+        if (!out.self && title.includes("置顶 · 待审行")
+          && tags.some((x) => x.includes("置顶行")) && !tags.some((x) => x.includes("目标已置顶"))) {
           out.self = { title: title.slice(0, 30), tags };
         }
         if (tags.some((x) => x.includes("目标已置顶"))) out.target = { tags };

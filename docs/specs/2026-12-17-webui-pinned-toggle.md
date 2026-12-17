@@ -31,7 +31,7 @@
 
 - 无新路由、零 schema / 迁移、零新依赖；普通行与 MCP 面 wire 零漂移（skip None）。
 - 权限沿既有：PATCH writer+；无鉴权态全开放；只读者点开关 403 → 横幅（与既有操作同径）。
-- 列表页 toggle 后 `reload()` 保留 offset；行序按 `modified_at` 变化可能挪行——接受（工业惯例同）。
+- 列表页 toggle 后 `reload()` 保留 offset；行序按 `modified_at` 变化可能挪行——接受（工业惯例同）。取到空页且 offset>0 时回退一页重取一次（终审 F-6：置顶开关写操作可让当前页行消失，>50 条置顶行的极端场景）。
 - 「目标已置顶」的 `false` 分支同样以显式 bool 下发（提案行上恒带键），review 面据此三态渲染（无键=非提案行 / true / false）。
 - 开关对非 active 行（pending / archived / conflict、提案行）开放 = 与 REST PATCH 同一条边界（位随行）；提案行自身置顶无产品语义，UI 不特别拦。置顶经 PATCH 刷新 `modified_at`（批 L 既有语义）：列表缺省序下置顶行跳首位已接受。检索时间加权随之「提鲜」为既有副作用。
 - `proposal_target_pinned` 为目标行现值快照：批取不经列表可见谓词、不看目标状态（archived / TTL 过期仍回填，位随行）；「目标已删按 false」为防御性分支。不由用例锁（可达性仅抹除路径、且抹除同删提案行）。
