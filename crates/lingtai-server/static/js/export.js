@@ -22,6 +22,12 @@ $("page-body").innerHTML = `
     <div class="lt-field grow-2"><label>${t("exp.f.scopes")}</label>${multiFieldHtml("scope", t("exp.ph.scopes"))}</div>
     <div class="lt-field"><label>${t("exp.max")}</label>
       <input class="lt-input" name="max_chars" type="number" min="0" step="1" value="${DEFAULT_MAX_CHARS}"></div>
+    <div class="lt-field grow-2"><label>${t("exp.fmt")}</label>
+      <label style="display:flex;gap:8px;align-items:center;height:32px">
+        <input type="radio" name="archive" value="" checked> ${t("exp.fmt.md")}</label>
+      <label style="display:flex;gap:8px;align-items:center;height:32px">
+        <input type="radio" name="archive" value="zip"> ${t("exp.fmt.zip")}</label>
+      <div class="lt-field-hint">${t("exp.fmt.zip.hint")}</div></div>
     <div class="lt-field grow-2"><label>&nbsp;</label>
       <label style="display:flex;gap:8px;align-items:center;height:32px">
         <input type="checkbox" name="with_transcripts" value="1"> ${t("exp.t0")}</label>
@@ -51,6 +57,8 @@ $("export-form").onsubmit = async (ev) => {
   const qs = new URLSearchParams({ max_chars: maxChars });
   if (scopes.length) qs.set("scope", scopes.join(","));
   if (f.get("with_transcripts")) qs.set("with_transcripts", "1");
+  const archive = String(f.get("archive") ?? "");
+  if (archive) qs.set("archive", archive);
 
   const btn = ev.target.querySelector('button[type="submit"]');
   const restore = busy(btn);

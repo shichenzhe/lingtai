@@ -1901,6 +1901,9 @@ fn dict_does_not_mix_languages() {
         ("set.reembed.cmd", "命令示例"),
         ("rev.queue.kbd", "键盘键名"),
         ("exp.intro", "Markdown 专有名词"),
+        ("exp.fmt.md", "Markdown 专有名词"),
+        ("exp.fmt.zip", "ZIP / OKF 专有名词"),
+        ("exp.fmt.zip.hint", "导出树路径字面量"),
     ];
     // 语言切换按钮显示目标语言的本名（zh 界面显示 EN、en 界面显示
     // 「中」）——两个方向都不算混排

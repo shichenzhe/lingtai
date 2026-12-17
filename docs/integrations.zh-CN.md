@@ -242,4 +242,4 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 - **generate → 他牌**：`lingtai generate --target agents-md | claude-md` 把库内 active 记忆编译为他牌原生规则格式——`AGENTS.md`（通用 Agent 客户端）与 `CLAUDE.md`（与 agents-md 字节同构，marker 段合并不覆写用户手写内容，Claude Code 从项目根天然装载）。原逐记忆 target `cursor-rules` 与训练数据 target `finetune-data` 已于 2026-12-16 退役（奥卡姆批 H；`skill-md` 更早，2026-12-14——§3.4）；`.mdc` 只剩读入侧——`memory import` 认的形态，见 §6。所有 target 背后的拉取上限均为 semantic / procedural 各 200 条 active 记忆——命中上限时 stderr 提示可能截断。
 - **他牌 → 灵台**：`lingtai memory import` 把他牌规则与记忆 markdown 以 `import:` source 键导回库（§6）。
-- **OKF 树**：`md` 导出面产出 mirror 格式，可在别处 `--format mirror` 重导入（§6）；曾承载同款树的离线快照命令（`lingtai pull`）已于 2026-12-16 退役（奥卡姆批 H）。
+- **OKF 树**：`md` 导出面产出 mirror 格式，可在别处 `--format mirror` 重导入（§6）；曾承载同款树的离线快照命令（`lingtai pull`）已于 2026-12-16 退役（奥卡姆批 H）。自 2026-12-17 起下载面可把同款树打成单个 ZIP（`GET /api/export?archive=zip`；per-user `format=zip`），目录树口径不变。

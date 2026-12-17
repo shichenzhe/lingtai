@@ -331,7 +331,7 @@
 | `/api/system/settings/llm` | GET/PUT/DELETE | 仅超管 | 模型接入设置（存库，AES-256-GCM 加密落库；按槽覆盖配置文件 `[llm.*]` 基线——chat / chat_small / embedding / reranker / vision）。`GET` → `{saved, running, vector_dims, secrets_ready, key_source, key_path, unreadable}`，密钥一律脱敏为 `api_key_set` + 尾 4 位 `api_key_hint`（仅密钥 ≥8 字符时出现）；`PUT` body 按槽三态（键不在 = 不动、`null` = 清除覆盖、对象 = 整槽替换——`api_key` 留空沿用〔上一份库内覆盖，没有则取配置文件基线〕、`""` 清空；重排槽的 `format` / `model` 键不在同样沿用，不带这两个键不会把它们重置成缺省值），200 `{saved, slots, cleared}`，任一槽校验失败 → 400 带 `field` 且整次不写；`DELETE` 清空整份覆盖（幂等，200 `{}`）；主密钥不可用时 `PUT` / `DELETE` 答 503 `{error, code:"unavailable"}`；审计 `settings.updated`（payload 只含槽位名——密钥与地址都不进事件） |
 | `/api/system/settings/llm/test` | POST | 仅超管 | 用表单里未保存的值探测一个槽——body `{slot, config}`（不带的 `api_key` / `format` / `model` 沿用已存配置：库内覆盖，没有则取配置文件基线——探测与保存后的真实请求同一形状）；恒 200 `{ok, latency_ms, detail[, dims]}`（端点故障 / 鉴权失败 / 维度不符都是「结果」不是错误；探测超时 15s）；请求形态不合法——未知槽位、配置非法——答 400 带 `field`；不落库 |
 | `/api/system/backup` | GET | 仅超管 | 备份快照清单 `{snapshots: [{name, size_bytes, modified(RFC3339 Z)}], keep, latest_success}`；文件名含 UTC 时间戳，字典序倒序即新→旧；`.tmp` 中间产物不进；目录缺席/读失败 = 空清单 + null（观测面降级不 500） |
-| `/api/export` | GET | 仅超管 | 库级 Markdown 导出附件（`text/markdown`）：全状态记忆逐条；可选 `scope` 过滤（逗号多值——对应 Web UI 的范围勾选；每段是一个范围或尾星前缀；空段 / 超 64 段 → 400；而整个 `scope=` 为空或纯空白 = **不过滤** = 全库导出）、`with_transcripts=1` 追加 T0 原文（**不受 `scope` 过滤**——底账部分跨全部 owner 读取，故带 scope 的导出仍带每个 owner 的原始会话原文；导出页在勾选框旁明示这一点，附带底账时文件头同步标注）、`max_chars` 截断上限（缺省 24000，0 = 不截断；截断如实标注，不静默）；逐条 frontmatter 与 `lingtai memory export` 同口径——`/app/export` 页的数据面 |
+| `/api/export` | GET | 仅超管 | 库级 Markdown 导出附件（`text/markdown`）：全状态记忆逐条；可选 `scope` 过滤（逗号多值——对应 Web UI 的范围勾选；每段是一个范围或尾星前缀；空段 / 超 64 段 → 400；而整个 `scope=` 为空或纯空白 = **不过滤** = 全库导出）、`with_transcripts=1` 追加 T0 原文（**不受 `scope` 过滤**——底账部分跨全部 owner 读取，故带 scope 的导出仍带每个 owner 的原始会话原文；导出页在勾选框旁明示这一点，附带底账时文件头同步标注）、`max_chars` 截断上限（缺省 24000，0 = 不截断；截断如实标注，不静默）、`archive=zip` 换 zip 形态——同一行集打成 ZIP 附件（`application/zip`，顶层目录 `lingtai-export-<ts>/`——OKF 树：`personal/<用户>/memories/<id>.md` + `team/<团队>/memories/<id>.md` + 根 `INDEX.md`，`with_transcripts` 追加 `transcripts/<owner>/<id>.md`；无法映射到目录的 scope 跳过并 warn、不失败）——非法值（显式空串/纯空白/未知值）答 400、不静默折回 md（与 per-user `format` 同款惯例）；逐条 frontmatter 与 `lingtai memory export` 同口径——`/app/export` 页的数据面 |
 
 - **ACL**——`PUT /api/acl/{scope}` body `{user, role}` 做 UPSERT 并返回 `{scope, user, role}`；`DELETE /api/acl/{scope}?user=` 删一行（204，行不存在同样 204）；两者都不落审计事件。`{scope}` 含逗号 → 400（`scope=` 过滤按逗号切分，带逗号的行永远命中不了），其余形态不限。
 - **project-team**——promote L2 的目标解析表：`PUT` body `{team}` 做 UPSERT 并返回行 DTO `{project, team, created_at, modified_at}`；`DELETE` 幂等 204；审计 `project.team.set` / `project.team.delete`。路径形态：`{project}` 是裸 slug（无冒号、无逗号，≤64 字符），body 的 `team` 是两段 `team:<name>`（name ≤64、无逗号）——否则 400。`PUT` 挂 GitLab 式天花板校验（目标 team 为 private 且 project 档位更开放 → **409**，形状见下）。
@@ -366,7 +366,7 @@ HTTP/1.1 409 Conflict
 | `/api/users/{username}/disable` · `/api/users/{username}/enable` | POST | 仅超管 | 禁用 / 启用账号 |
 | `/api/users/{username}/tokens` | GET | 仅超管 | 令牌列表 `[{id, label, created_at}]`（本 DTO 无 `expires_at`） |
 | `/api/users/{username}/tokens/{id}` | DELETE | 仅超管 | 单枚吊销，幂等 204 |
-| `/api/users/{username}/export` | GET | 超管或本人 | GDPR 数据导出（jsonl / md） |
+| `/api/users/{username}/export` | GET | 超管或本人 | GDPR 数据导出（jsonl / md / zip） |
 | `/api/users/{username}/purge` | POST | 仅超管 | 分层抹除（memories / full） |
 | `/api/me/tokens` | GET | 已认证（本人） | 本人 token 元数据 `[{id, label, created_at}]`——无 hash 无明文 |
 | `/api/me/profile` | GET/PATCH | 已认证（本人） | 本人档案读 / 自编辑 `{display_name?, email?}` |
@@ -394,12 +394,13 @@ HTTP/1.1 409 Conflict
 - `PATCH /api/me/profile` body `{display_name?, email?}` ——逐字段 PATCH 语义：**缺键保旧**，传字符串即覆盖（空串清列——落 NULL，读回 `null`）；响应 200 + `{username, display_name, email}`（服务端权威终态）；审计 `user.profile_updated`（payload 镜像请求；`actor = human:<本人>`——与超管面同 kind 事件，经 actor 区分操作方）。LDAP 用户可编辑本地列；密码面维持上游教义。没有档案行的身份（bootstrap 超管）答 **404**——零写入、零审计；
 - **鉴权关 = 恒 401**：与 stats 的「已认证全局门」（信任态开放）不同，`/api/me` 面是身份绑定面——无身份即无「本人」，无鉴权部署同样答 401。（这种形态由工作台自行处理：侧栏摘掉「个人设置」入口，直开 `/app/profile` 显示说明而不是跳走。）
 
-**导出**（`GET /api/users/{u}/export?format=jsonl|md`，缺省 jsonl）——数据主体本人的数据（Art.20 可携带权）：
+**导出**（`GET /api/users/{u}/export?format=jsonl|md|zip`，缺省 jsonl）——数据主体本人的数据（Art.20 可携带权）：
 
 - 内容 = `personal:<u>` scope 的**全 status** 记忆（含 pending/conflict/archived——数据主体有权拿到全部）+ `owner=u` 的 transcripts 全字段（指针消费面所需的 id/machine/session_id 在列）；他人行与共享 scope 完全不混入；
 - **jsonl**（`application/x-ndjson`）：首行 `{"kind":"export.meta", username, generated_at, counts}`，随后每行一条——`{"kind":"memory", …}`（18 键——`kind` + `Memory` 全字段，含 `expires_at` / `trigger_at` / `fired_at` / `occurred_at` / `pinned`）/ `{"kind":"transcript", …}` 全字段含 content；
 - **md**（`text/markdown; charset=utf-8`）：单流——头部（用户/时间/计数）+ 逐记忆 `memory_md` frontmatter 块 + 逐转录 `transcript_md` 块，**不截断**（导出是全量快照；UI 导出的 24k 截断只作用于浏览面，这是两处唯一的有意差异）；
-- 两种形态都返回 `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"`（用户名经白名单折叠，无头注入面）。响应是**原文、不做 redact**（授权态访问，脱敏会破坏用途）；
+- **zip**（`application/zip`）：同一行集按 OKF 树打包——顶层 `lingtai-export-<u>/` 目录，`personal/<u>/memories/<id>.md` + 根 `INDEX.md`，本人 transcripts 按 `transcripts/<u>/<id>.md` 收录（不截断——`max_chars=0` 同 md；UI 导出的浏览面截断口径不适用于 per-user 导出）；
+- 三种形态都返回 `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"`（用户名经白名单折叠，无头注入面）。响应是**原文、不做 redact**（授权态访问，脱敏会破坏用途）；
 - 权限：超管放行；普通用户被服务端强制 `u == 请求者`——他人用户名答 404 且与无行同文案（存在性不泄露）；未认证 401；
 - **用户不存在 404 前置检查仅多用户形态生效**（users 表有行或 LDAP 已配置；bootstrap 超管 "default" 是 users 表外的配置身份，恒过自身前置检查）：信任态按谓词直取——default 部署返回该名下全库，ghost 用户名返回空 bundle 200；
 - `format` 校验走 Query 面 **400** 惯例（非法/显式空串/纯空白值答 400 并附用法指路；purge 的 body 面是 422）。
