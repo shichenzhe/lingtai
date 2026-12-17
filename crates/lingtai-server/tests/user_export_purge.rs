@@ -1,6 +1,6 @@
 //! M56 Task 4（spec §1/§2/§6）：per-user 导出/抹除 REST 端点行为测试。
 //!
-//! - `GET /api/users/{u}/export?format=jsonl|md|zip`：双格式内容（jsonl 逐 kind
+//! - `GET /api/users/{u}/export?format=jsonl|md|zip`：三格式内容（jsonl 逐 kind
 //!   计数与字段 / md frontmatter）+ 全 status 行 + 权限矩阵（本人✓/超管✓/
 //!   普通他人 404 与无行同文案防探测（M53 同款）/未认证 401）+ 404 用户不
 //!   存在 + format 非法 400（三值文案）+ zip OKF 树（root 目录与条目布局
