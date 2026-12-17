@@ -10,6 +10,8 @@
 
 **Spec:** `docs/specs/2026-12-16-bench-l-pinned-tier.md`（规则与裁定的权威；计划是它的论证。行号写计划时对批 K 尖端 `58674342`；2026-12-17 分支变基到批 K 最终尖端 `ed9add17` 后复核过——批 K 后续提交只动到本计划引用的两个代码文件：`crates/lingtai-server/src/api/memories.rs` 在 755 行之后下移（Task 2 的 `694-917` 现为 `694-919`），`crates/lingtai-cli/src/cli/commands/install_tests.rs` 的 755 行之后多了 71 行（本计划引用的 491-549 在它之前，不变）；其余引用的代码文件没变。）
 
+> 顺延说明（2026-12-17，与 main 对齐，合并提交 `dd3eb33f`）：main 先合入交接单团队池批，占了 SQLite v29 / PG v30——本计划 Task 1–4 正文与代码块里的 v29 / v30 / V30、`migrate_v29` / `MIGRATE_V30`、版本常量「28 → 29 / 29 → 30」是落地当时的号，落地代码已在合并提交里顺延为 v30 / v31、`migrate_v30` / `MIGRATE_V31`、「29 → 30 / 30 → 31」；Task 8 起的正文按顺延后的号。
+
 ## Global Constraints
 
 - 工作目录 `/private/tmp/lt-bench-l-wt`（分支 `bench-l-pinned-tier`）；所有 cargo 命令带 `CARGO_TARGET_DIR=/private/tmp/lt-bench-l-target`。下文命令一律先 `cd /private/tmp/lt-bench-l-wt && export CARGO_TARGET_DIR=/private/tmp/lt-bench-l-target`。
@@ -2174,8 +2176,10 @@ use super::backend;
 const ITEM_BODY_MAX_CHARS: usize = 800;
 
 /// 渲染一条：`- id｜title（type，date）`，下一行起是缩进两格的正文。
+/// 日期取业务发生时间（与 `memory profile` / `memory view` 同轴）：置顶动作
+/// 会刷新 `modified_at`，拿它当日期每次置顶都会变。
 fn render_item(m: &lingtai_mcp::MemoryDto) -> String {
-    let date = m.modified_at.split('T').next().unwrap_or("");
+    let date = m.occurred_at.split('T').next().unwrap_or("");
     let title = m.title.as_deref().unwrap_or("无标题");
     let mut out = format!("- {}｜{title}（{}，{date}）\n", m.id, m.type_);
     let full = m.body.chars().count();
@@ -2325,6 +2329,21 @@ mod tests {
              - 01b｜无标题（procedural，2026-12-16）\n  单行\n"
         );
         assert_eq!(out.1, 2);
+    }
+
+    /// 标题行的日期取业务发生时间：置顶动作会刷新 `modified_at`，拿它当
+    /// 日期每次置顶都会变；与 `memory profile` / `memory view` 同轴。
+    #[test]
+    fn item_date_is_occurred_at_not_modified_at() {
+        let mut m = dto("01d", Some("常驻规约"), "semantic", "正文");
+        m.modified_at = "2027-03-04T05:06:07.000000000Z".to_string();
+        m.occurred_at = "2026-02-01T00:00:00.000000000Z".to_string();
+        let (out, loaded) = render_pinned(&[m], 6000);
+        assert_eq!(loaded, 1);
+        assert!(
+            out.starts_with("- 01d｜常驻规约（semantic，2026-02-01）\n"),
+            "{out}"
+        );
     }
 
     /// 单条超 800 字符截断并给指针行；恰好 800 不加。
@@ -2543,7 +2562,7 @@ memory.pinned.usage:
 - [ ] **Step 8: 跑用例**
 
 Run: `cargo test -p lingtai-mcp --test rest && cargo test -p lingtai-cli --bin lingtai`
-Expected: Step 1 的六个用例（REST 形态四个、参数解析两个）、`pinned.rs` 的四个渲染用例与一个尾部告知行用例、`pin.rs` 的两个用例、`cli_yml_keys_both_langs`（83）全绿。
+Expected: Step 1 的六个用例（REST 形态四个、参数解析两个）、`pinned.rs` 的五个渲染用例（含日期取 `occurred_at` 的判别用例——与 main 对齐后补）与一个尾部告知行用例、`pin.rs` 的两个用例、`cli_yml_keys_both_langs`（83）全绿。
 
 - [ ] **Step 9: lint、格式与提交**
 
