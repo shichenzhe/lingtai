@@ -293,6 +293,150 @@ module.exports = async (ctx) => {
     await page.context().close();
   }
 
+  // ---- C2. 置顶面：记忆页开关与筛选 / 详情页开关 / 审核面标记（批 N）----
+  {
+    const patchPin = async (id, on) => {
+      const r = await api(`/api/memories/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ pinned: on }),
+      });
+      if (r.status >= 300) throw new Error("pin seed failed " + r.status + " " + r.text);
+    };
+    // mk 经 REST save 恒落 pending（有鉴权形态 auto_approve 恒 None——
+    // governance effective_auto_review_policy 的审核队列语义），种子的
+    // 「两 active」前提须显式批 active：pending→active 走 set_status 审核
+    // 正门。断言 ④ 的「gold tag 归零」（pending 状态 tag 同为 gold 类）与
+    // 断言 ⑥ 的唯一「置顶行」待审行（否则四条种子全挤进待审面）都以
+    // 甲乙 tTarget 不在待审面为前提。
+    const approve = async (id) => {
+      const r = await api(`/api/memories/${id}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: "active" }),
+      });
+      if (r.status >= 300) throw new Error("approve seed failed " + r.status + " " + r.text);
+    };
+    const pinA = await mk("置顶 · 验证甲");
+    await patchPin(pinA, true);
+    await approve(pinA);
+    const pinB = await mk("置顶 · 验证乙");
+    await approve(pinB);
+    const pendPin = await mk("置顶 · 待审行");
+    await patchPin(pendPin, true);
+    const tTarget = await mk("置顶 · 提案目标");
+    await patchPin(tTarget, true);
+    await approve(tTarget);
+    const pr = await api(`/api/memories/${tTarget}/edit-proposal`, {
+      method: "POST",
+      body: JSON.stringify({ body: "提案修改后的全新内容，长度足够通过校验" }),
+    });
+    if (pr.status >= 300) throw new Error("proposal seed failed " + pr.status + " " + pr.text);
+
+    const page = await newPage(browser, "pins");
+    await page.goto(base + `/?token=${rootTok}`);
+    await page.waitForSelector(".lt-sider nav");
+
+    // 1) 列表页：按钮列在场，甲=primary、乙=非 primary
+    await page.goto(base + "/app/memories");
+    await page.waitForSelector("button[data-pin]");
+    const pinState = await page.evaluate(({ a, b }) => {
+      const st = {};
+      for (const btn of document.querySelectorAll("button[data-pin]")) {
+        const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
+        if (title.includes(a)) st.a = btn.classList.contains("primary");
+        if (title.includes(b)) st.b = btn.classList.contains("primary");
+      }
+      return st;
+    }, { a: "置顶 · 验证甲", b: "置顶 · 验证乙" });
+    check("置顶：列表开关列两态（甲 primary / 乙非 primary）",
+      pinState.a === true && pinState.b === false, JSON.stringify(pinState));
+
+    // 2) 点击乙的开关 → PATCH 200 → primary 态翻转（reload 后行序会挪，按标题找）
+    const [pinResp] = await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes("/api/memories/") && r.request().method() === "PATCH",
+        { timeout: 15000 },
+      ),
+      page.evaluate(() => {
+        for (const btn of document.querySelectorAll("button[data-pin]")) {
+          const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
+          if (title.includes("置顶 · 验证乙")) btn.click();
+        }
+      }),
+    ]);
+    check("置顶：点击开关 → PATCH 200", pinResp.status() === 200, String(pinResp.status()));
+    await page.waitForFunction(() => {
+      for (const btn of document.querySelectorAll("button[data-pin]")) {
+        const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
+        if (title.includes("置顶 · 验证乙")) return btn.classList.contains("primary");
+      }
+      return false;
+    }, null, { timeout: 15000 });
+
+    // 3) 只看置顶：筛选提交 → 行全为置顶态且 URL pinned=1
+    await page.selectOption('select[name="pinned"]', "1");
+    await page.click("#filter-form button[type='submit']");
+    await page.waitForFunction(
+      () => new URLSearchParams(location.search).get("pinned") === "1",
+      null, { timeout: 15000 },
+    );
+    const filtered = await page.evaluate(() => {
+      const rows = [...document.querySelectorAll("tr.rowlink")];
+      return {
+        n: rows.length,
+        allPin: rows.every((r) => r.querySelector("button[data-pin]")?.classList.contains("primary")),
+      };
+    });
+    check("置顶：只看置顶 → 行全为置顶态且 URL pinned=1",
+      filtered.n >= 2 && filtered.allPin, JSON.stringify(filtered));
+
+    // 4) 详情页：开关文案随态 + 头部置顶 tag；点取消置顶后两者退场
+    await page.goto(base + `/app/memories/detail?id=${pinA}`);
+    await page.waitForSelector("#btn-pin");
+    check("置顶：详情页开关文案=取消置顶 且 头部带置顶 tag",
+      (await page.textContent("#btn-pin")).includes("取消置顶")
+        && (await page.evaluate(() => document.querySelectorAll("#page-body .lt-tag.gold").length)) > 0,
+      await page.textContent("#btn-pin"));
+    const [unpinResp] = await Promise.all([
+      page.waitForResponse((r) => r.request().method() === "PATCH", { timeout: 15000 }),
+      page.click("#btn-pin"),
+    ]);
+    check("置顶：详情页点击取消置顶 → PATCH 200", unpinResp.status() === 200, String(unpinResp.status()));
+    await page.waitForFunction(
+      () => {
+        const t = document.querySelector("#btn-pin")?.textContent ?? "";
+        return t.includes("置顶") && !t.includes("取消")
+          && document.querySelectorAll("#page-body .lt-tag.gold").length === 0;
+      },
+      null, { timeout: 15000 },
+    );
+
+    // 5+6) 审核面：待审置顶行带「置顶行」tag；提案行带「目标已置顶」tag
+    await page.goto(base + "/app/review");
+    await page.waitForSelector("td.rowlink");
+    await page.waitForFunction(
+      () => document.body.textContent.includes("目标已置顶")
+        && document.body.textContent.includes("置顶行"),
+      null, { timeout: 15000 },
+    );
+    const revTags = await page.evaluate(() => {
+      const out = { self: null, target: null };
+      for (const tr of document.querySelectorAll(".lt-card tbody tr")) {
+        const tags = [...tr.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim());
+        const title = tr.querySelector("td.strong")?.textContent ?? "";
+        if (tags.some((x) => x.includes("置顶行")) && !tags.some((x) => x.includes("目标已置顶"))) {
+          out.self = { title: title.slice(0, 30), tags };
+        }
+        if (tags.some((x) => x.includes("目标已置顶"))) out.target = { tags };
+      }
+      return out;
+    });
+    check("置顶：审核面待审置顶行带「置顶行」tag",
+      !!revTags.self && revTags.self.title.includes("置顶 · 待审行"), JSON.stringify(revTags.self));
+    check("置顶：审核面提案行带「目标已置顶」tag", !!revTags.target, JSON.stringify(revTags.target));
+    await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });
+    await page.context().close();
+  }
+
   // ---- D. 普通用户 bob ----
   {
     const page = await newPage(browser, "bob");
