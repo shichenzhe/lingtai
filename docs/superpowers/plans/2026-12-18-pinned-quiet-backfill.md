@@ -517,6 +517,8 @@ git -C /private/tmp/lt-n3-wt commit -m "feat(api): 单条 GET 缺省路径在提
 替换为：
 
 ```js
+    // 扣取对象必须就是弹框前重取的那个 URL：对不上时弹框会在第二次点击前
+    // 出现，第二次点击被模态遮罩挡住——套件以超时中止，而不是清晰的红
     await page.route(`**/api/memories/${pr2.json.id}`, async (route) => {
       // 只扣 GET 本行（弹框前的那次重取）
       if (route.request().method() !== "GET") { await route.continue(); return; }
@@ -538,8 +540,8 @@ Expected: `SYNTAX OK`；页面套件尾行 `== 221/221 passed ==`（pages 110 ×
 
 | 变异 | 做法 | 预期红 |
 |---|---|---|
-| M1 服务端摘回填 | 4b 的 `dto.proposal_target_pinned = Some(pinned);` 整行注掉，重建二进制，跑 pages | 「详情页提案行带「提案」与「目标已置顶」tag」与 8b 两条 |
-| M2 前端回查目标行 | 1b 的重取对象改回 `target`、1c 改回 `if (now) state.m.proposal_target_pinned = now.pinned === true;`，`--form dev` 跑 pages（免重建） | 新断言「不请求目标行」 |
+| M1 服务端摘回填 | 4b 的 `dto.proposal_target_pinned = Some(pinned);` 整行注掉，重建二进制，跑 pages | 每形态三条：「详情页提案行带「提案」与「目标已置顶」tag」、「批准确认点明目标与置顶态、确认键为「批准」且转 danger」、8b〔执行订正：原稿写两条，漏计 danger 态依赖置顶位的那条〕 |
+| M2 前端回查目标行 | 1b 的重取对象改回 `target`、1c 改回 `if (now) state.m.proposal_target_pinned = now.pinned === true;`，`--form dev` 跑 pages（免重建） | 新断言「不请求目标行」；其后 8c 会以 `page.click` 超时中止套件（次生效应——扣取对象不再是重取的 URL，见 2e 的注释护栏） |
 | M3 quiet 换成触 recency 的读 | 4b 的 `st.lt.store.get_memory_quiet(&target)` 换成 `st.lt.get(&target)`，跑 server 集成测试 | `读提案行不触目标行的 last_accessed_at` |
 
 - [ ] **Step 5: 核对改动面并提交**
@@ -573,3 +575,8 @@ git -C /private/tmp/lt-n3-wt commit -m "refactor(webui): 详情页撤掉对目�
 1. **派发前干跑抓到四处断言形态**：三条断言的消息使参数区超过 `fn_call_width`（60），不是 rustfmt 稳定形态——两处 `let v = json_body(…)` 折成两行、两处消息缩短（「as-of 不带键」「deprecate apply 置冲突」）；上面的代码块已是修正后的文本。
 2. **「目标行不在」的造法**（运行期显形，干跑抓不到）：先删 `memories` 行被 `memory_versions` 的外键拒（`FOREIGN KEY constraint failed`）——真实抹除是「FK 子行先行」（`lingtai-store/src/purge_ir.rs:39`）。测试改为照抹除的顺序：先删该行的版本链，再删行。上面的代码块已同步。
 3. 变异核验补记：服务端两处——目标读换成会刷 recency 的 `lt.get` → recency 断言红（目标行 `last_accessed_at` 被刷新 322 微秒）；deprecate 事件摘掉置顶位 → `false` 态断言红（`Null` 对 `false`）。edit 事件的 `true` 态由红阶段证明（键缺席即红）。
+
+## 执行订正（任务 2）
+
+1. **变异读数**：M1 实际每形态红三条（上表已订正）；M2 新断言红之后，8c 以 `page.click` 超时中止套件——扣取对象不再是弹框前重取的 URL，弹框在第二次点击前出现，第二次点击被模态遮罩挡住。2e 的代码块因此加了两行注释护栏（说明这个前提），行为不变。
+2. 页面套件实测 `221 / 221`，与 Step 3 的预期一致。

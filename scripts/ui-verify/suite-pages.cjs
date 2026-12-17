@@ -451,8 +451,12 @@ module.exports = async (ctx) => {
     await page.screenshot({ path: path.join(shots, "pins-review.png"), fullPage: true });
     // 7+8) 详情页：在途提案行带「提案」+「目标已置顶」tag，批准确认点明目标与
     // 置顶态（确认键「批准」、目标置顶转 danger）；目标未置顶的提案行无置顶
-    // tag、文案不带置顶。这两个确认框都点取消——提案行留 pending
+    // tag、文案不带置顶。这两个确认框都点取消——提案行留 pending。目标置顶位
+    // 随提案行自身回填：全程记录请求，证明不回查目标行
     const approveConfirm = async (pid) => {
+      const hits = [];
+      const onReq = (req) => hits.push(req.url());
+      page.on("request", onReq);
       await page.goto(base + `/app/memories/detail?id=${pid}`);
       await page.waitForSelector("#btn-approve");
       const tags = await page.$eval("#page-body .lt-card .lt-card-head", (h) =>
@@ -467,9 +471,12 @@ module.exports = async (ctx) => {
       };
       await page.click("#lt-confirm [data-cancel]");
       await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
-      return out;
+      page.off("request", onReq);
+      return { ...out, hits };
     };
     const onPinned = await approveConfirm(pr.json.id);
+    check("置顶：详情页打开与弹框前重取都不请求目标行（置顶位随提案行回填）",
+      !onPinned.hits.some((u) => u.endsWith(`/api/memories/${tTarget}`)), JSON.stringify(onPinned.hits));
     check("置顶：详情页提案行带「提案」与「目标已置顶」tag",
       onPinned.tags.some((x) => x.includes("提案")) && onPinned.tags.some((x) => x.includes("目标已置顶")),
       JSON.stringify(onPinned.tags));
@@ -502,9 +509,9 @@ module.exports = async (ctx) => {
 
     // 8c) 批准落地后的提案行（已应用 → 归档）只是历史行：不再带提案标注；
     // 点「启用」走通用确认文案、不转 danger（归档行转启用服务端必拒——
-    // 文案不得说「批准将改写目标」）。批准这一下顺带验重入保护：把目标位
-    // 重取的 GET 扣住，期间连点两次「批准启用」——弹框是同一个实例，两份
-    // 流程都在的话一次确认会双双落地；后到的一份应让位
+    // 文案不得说「批准将改写目标」）。批准这一下顺带验重入保护：把弹框前
+    // 重取本行的 GET 扣住，期间连点两次「批准启用」——弹框是同一个实例，
+    // 两份流程都在的话一次确认会双双落地；先点的那份让位
     let statusPosts = 0;
     const countStatus = (req) => { if (req.method() === "POST" && /\/status$/.test(req.url())) statusPosts += 1; };
     page.on("request", countStatus);
@@ -512,7 +519,13 @@ module.exports = async (ctx) => {
     const gate = new Promise((r) => { release = r; });
     // 路由不在放行后撤：处理函数还在途时 unroute 会让路由被自动处理，随后
     // 的 continue() 撞「Route is already handled」——上下文收尾时随页一起走
-    await page.route(`**/api/memories/${tTarget2}`, async (route) => { await gate; await route.continue(); });
+    // 扣取对象必须就是弹框前重取的那个 URL：对不上时弹框会在第二次点击前
+    // 出现，第二次点击被模态遮罩挡住——套件以超时中止，而不是清晰的红
+    await page.route(`**/api/memories/${pr2.json.id}`, async (route) => {
+      // 只扣 GET 本行（弹框前的那次重取）
+      if (route.request().method() !== "GET") { await route.continue(); return; }
+      await gate; await route.continue();
+    });
     await page.click("#btn-approve");
     await page.click("#btn-approve");
     release();

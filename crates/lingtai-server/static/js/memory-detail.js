@@ -159,12 +159,6 @@ async function reload() {
       api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []),
       loadScopeNames(),
     ]);
-    // 在途提案行补取目标行的置顶位，落到与列表面同名的键上（单条 GET 不带
-    // 列表面的回填）；目标取不到（已抹除 / 无权）按未置顶，批准交服务端裁决
-    if (isLiveProposal(state.m)) {
-      const target = await api(`/api/memories/${encodeURIComponent(state.m.proposal_target)}`).catch(() => null);
-      state.m.proposal_target_pinned = target?.pinned === true;
-    }
     state.loading = false;
     render();
   });
@@ -325,17 +319,19 @@ async function setStatus(status) {
     archived: { title: t("mem.st.disable.title"), body: t("mem.st.archived.body"), danger: true, okText: t("mem.ok.disable") },
   }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: STATUS_NAME[status] ?? esc(status) }), okText: t("common.ok") };
   // 在途提案行批准 = 改写 / 下线目标行：正文点明目标与置顶态，目标置顶转
-  // danger（置顶行上的提案不自动应用——这一下是人工裁决）；弹框前重取目标
-  // 置顶位（加载后可能有人置顶了目标），重取失败沿用加载时的值
+  // danger（置顶行上的提案不自动应用——这一下是人工裁决）；弹框前重取本行
+  //（加载后可能有人置顶了目标；置顶位随本行回填，不触目标行 recency）
   if (status === "active" && isLiveProposal(state.m)) {
     const target = state.m.proposal_target;
     const seq = ++approveSeq;
-    const now = await api(`/api/memories/${encodeURIComponent(target)}`).catch(() => null);
+    const now = await api(`/api/memories/${encodeURIComponent(id)}`).catch(() => null);
     // 重取期间让位：期间已有弹框开着（重复点击后先到的那份，或另点了回滚 /
     // 编辑等入口——弹框各自是单实例，叠着开会让一次确认推动多份动作），或
     // 本次点击已被更新的一次点击取代（响应错峰时取消后会复开）
     if (seq !== approveSeq || document.querySelector("dialog[open]")) return;
-    if (now) state.m.proposal_target_pinned = now.pinned === true;
+    if (now?.proposal_target_pinned !== undefined) {
+      state.m.proposal_target_pinned = now.proposal_target_pinned === true;
+    }
     conf.body = t("rev.proposal.tip", { id: target });
     conf.okText = t("rev.st.approve.ok");
     if (state.m.proposal_target_pinned === true) {
