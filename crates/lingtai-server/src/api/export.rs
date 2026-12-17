@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use axum::Extension;
+use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -17,12 +18,27 @@ use super::error_response;
 /// 查询串：`scope` 过滤（缺省全部；逗号多值 = 勾选多个范围）、
 /// `with_transcripts` 真值形
 /// （"1"/"on"/"true"/"yes"）、`max_chars` 截断上限（缺省沿 core 24k
-/// 口径，0 = 不截断）。
+/// 口径，0 = 不截断）、`archive` 形态旗（缺省平铺 md，`zip` 树形包）。
 #[derive(Deserialize)]
 pub(super) struct ExportQuery {
     scope: Option<String>,
     with_transcripts: Option<String>,
     max_chars: Option<usize>,
+    /// zip 形态旗。
+    archive: Option<String>,
+}
+
+/// `archive` 归一：键缺席 → 平铺 md 缺省（逐字节不变）；`zip` → zip 面；
+/// 显式空串 / 纯空白 / 未知值 → Err（400 指路——users 面 `export_format`
+/// 同款惯例：拼错立即可见，不静默折回缺省）。
+fn archive_kind(raw: Option<&str>) -> std::result::Result<Option<&'static str>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) => match s.trim() {
+            "zip" => Ok(Some("zip")),
+            other => Err(other.to_string()),
+        },
+    }
 }
 
 /// 库级导出下载（仅超管，无鉴权模式 = 信任态开放）：`text/markdown`
@@ -35,6 +51,18 @@ pub(super) async fn export_download(
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
     }
+    let archive = match archive_kind(q.archive.as_deref()) {
+        Ok(a) => a,
+        Err(got) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("parameter `archive` accepts `zip`; got {got:?}")
+                })),
+            )
+                .into_response();
+        }
+    };
     // scope 逗号多值（界面勾选多个范围；split_multi_param 铁则：逐段
     // trim、空段 / 超 64 段 400）
     let scopes = match super::search::split_multi_param(
@@ -77,6 +105,39 @@ pub(super) async fn export_download(
     };
 
     let now = chrono::Utc::now();
+    // zip 面：scope / 底账 / 截断参数照常生效，树渲染单点在
+    // lingtai-store::export；平铺路径不走这段（缺省逐字节不变）。
+    if archive == Some("zip") {
+        let mut entries = lingtai_store::export::memory_tree_entries(&mems);
+        entries.extend(lingtai_store::export::transcript_entries(
+            &transcripts,
+            max_chars,
+        ));
+        let root = format!("lingtai-export-{}", now.format("%Y%m%d-%H%M%S"));
+        let bytes = match lingtai_store::export::zip_tree(&entries, &root) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!(error = %e, "zip export assembly failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "zip assembly failed" })),
+                )
+                    .into_response();
+            }
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/zip".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{root}.zip\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
     let mut md = format!(
         "# lingtai memory export\n\n\
          - generated: {}\n\

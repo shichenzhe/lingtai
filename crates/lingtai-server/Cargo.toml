@@ -76,3 +76,5 @@ reqwest.workspace = true
 # config/tests.rs 等测试面消费 store 测试夹具面（T5 迁 pg_test_ctx 同源；
 # test-util feature 经 dev-dep 生效——编译期门：release 恒关）
 lingtai-store = { path = "../lingtai-store", features = ["test-util"] }
+# export zip 测试面读回压缩包（与 store 的 zip_tree 装配同版本同特性）
+zip.workspace = true
