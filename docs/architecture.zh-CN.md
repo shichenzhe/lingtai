@@ -1229,7 +1229,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
 - 开关：`[dream] audit_on_write`（缺省 `true`）同管两道写入时检查——本道与 cross_check 横向对账；`false` 两道一并短路。
 - 报告：`dream.encode` payload 带 additive 四键——`check_checked`（拿到有效判决的条数）、`check_corrected`（正文换成更正的条数）、`check_pending`（相反无更正留 pending 的条数）、`check_errors`（没拿到有效判决的条数）——四键都只记落库的条目（更正后被随后的判重跳过的条目不计）。
 - 召回有限：校准认定无据或相反的 5 条记忆，判决器首轮只拦到 1 条——漏掉的多是「局部相反」（核心事实有据，某一个要素与源文相悖）；提高召回要改判决 prompt 或同一条多判几次。
-- 来历：2026-12-15 起取代按轮随机抽查的 audit pass（测量见 [docs/archive/specs/2026-12-15-occam-f-measurement.md](specs/2026-12-15-occam-f-measurement.md)）；encode 阶段的 token 量约为原来的 2.2–3.4 倍。
+- 来历：2026-12-15 起取代按轮随机抽查的 audit pass（测量见 [docs/archive/specs/2026-12-15-occam-f-measurement.md](archive/specs/2026-12-15-occam-f-measurement.md)）；encode 阶段的 token 量约为原来的 2.2–3.4 倍。
 
 **upgrade**——episodic → semantic 蒸馏。
 

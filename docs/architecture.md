@@ -1310,7 +1310,7 @@ Tunable parameters and defaults of the six passes (kill switches in §7.7):
 - Switch: `[dream] audit_on_write` (default `true`) governs both write-time checks — this one and the cross_check hook; `false` short-circuits both.
 - Report: the `dream.encode` payload carries four additive keys — `check_checked` (verdicts obtained), `check_corrected` (bodies replaced by corrections), `check_pending` (contradictory-without-correction holds), `check_errors` (no verdict obtained) — all four count landed rows only (a corrected candidate that the follow-up duplicate check skips is counted nowhere).
 - Recall is limited: of five memories the calibration judged unsupported or contradictory, the judge's first pass caught one — the misses are mostly "partially contradictory" (the core fact holds, one element is reversed); raising recall takes a judge-prompt change or repeated samples.
-- Provenance: since 2026-12-15 this replaces the audit pass's per-round random sampling (measurements in [docs/archive/specs/2026-12-15-occam-f-measurement.md](specs/2026-12-15-occam-f-measurement.md)); the encode stage's token volume is roughly 2.2–3.4× what it was.
+- Provenance: since 2026-12-15 this replaces the audit pass's per-round random sampling (measurements in [docs/archive/specs/2026-12-15-occam-f-measurement.md](archive/specs/2026-12-15-occam-f-measurement.md)); the encode stage's token volume is roughly 2.2–3.4× what it was.
 
 **upgrade** — episodic → semantic distillation.
 
