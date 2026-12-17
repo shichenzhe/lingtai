@@ -366,7 +366,7 @@ async fn export_archive_zip_okf_tree() {
 
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
     let names: Vec<String> = (0..z.len())
-        .map(|i| z.by_index_raw(i).unwrap().name().unwrap().to_string())
+        .map(|i| z.by_index_raw(i).unwrap().name().to_string())
         .collect();
     assert!(
         names.contains(&format!("{root}/INDEX.md")),
@@ -435,7 +435,7 @@ async fn export_archive_zip_scope_filter_and_transcripts() {
     let bytes = bytes.to_vec();
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
     let names: Vec<String> = (0..z.len())
-        .map(|i| z.by_index_raw(i).unwrap().name().unwrap().to_string())
+        .map(|i| z.by_index_raw(i).unwrap().name().to_string())
         .collect();
     assert!(
         names.contains(&format!("{root}/personal/alice/memories/{}.md", m_alice.id)),

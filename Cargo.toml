@@ -66,7 +66,7 @@ ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-
 image = { version = "0.25", default-features = false }
 # 导出下载面 ZIP 装配：default-features=false 裁掉时间戳/AES/bzip2/
 # zstd 等面，只留 deflate（树条目全是 UTF-8 Markdown，无二进制载荷）
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 lingtai-types = { path = "crates/lingtai-types" }
 lingtai-store = { path = "crates/lingtai-store" }
 lingtai-llm = { path = "crates/lingtai-llm" }

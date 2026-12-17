@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(&bytes[..4], b"PK\x03\x04", "zip 魔数");
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let names: Vec<String> = (0..z.len())
-            .map(|i| z.by_index_raw(i).unwrap().name().unwrap().to_string())
+            .map(|i| z.by_index_raw(i).unwrap().name().to_string())
             .collect();
         assert!(names.iter().any(|n| n == "lingtai-export-x/INDEX.md"));
         assert!(

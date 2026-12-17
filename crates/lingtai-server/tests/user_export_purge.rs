@@ -443,7 +443,7 @@ async fn export_zip_okf_tree_and_isolation() {
     // transcripts/u1 + INDEX.md——root = 文件名 stem，无时间戳）
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
     let names: Vec<String> = (0..z.len())
-        .map(|i| z.by_index_raw(i).unwrap().name().unwrap().to_string())
+        .map(|i| z.by_index_raw(i).unwrap().name().to_string())
         .collect();
     let root = "lingtai-export-u1";
     assert!(
