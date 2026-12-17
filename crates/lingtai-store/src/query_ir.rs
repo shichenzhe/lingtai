@@ -168,6 +168,8 @@ pub struct MemQuery<'a> {
     pub view: Option<&'a ScopeView>,
     pub range: Option<&'a TimeRange>,
     pub exclude_expired: bool,
+    /// 置顶等值过滤（REST `pinned=` 面）：None = 不过滤。
+    pub pinned: Option<bool>,
 }
 
 /// scope 段参数归一（list 路两后端共用）：任一段纯星（空前缀）Invalid 上抛。
@@ -179,7 +181,7 @@ pub(crate) fn parse_scope_sels(segs: &[String]) -> anyhow::Result<Vec<ScopeSel>>
 }
 
 /// WHERE 片段构造（子句序冻结，快照锁测试把关）：type IN → not_type
-/// NOT IN → status → scope 段 OR（substr 前缀）→ TTL → not_scope 否定
+/// NOT IN → status → pinned → scope 段 OR（substr 前缀）→ TTL → not_scope 否定
 /// 外裹 → 四通道可见性（视图 `v_scope_visible`）→ 发生时间闭区间（缺值
 /// 回落 created_at）。
 /// 返回 where 子句与绑定参数（绑定序 = 占位编号序，可见性/时间参数按
@@ -222,6 +224,11 @@ pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<Bound
         let p = ph!();
         parts.push(format!("status = {}", d.text_cast(&p)));
         binds.push(BoundArg::Text(s.as_str().to_string()));
+    }
+    // —— pinned 等值（在场才有子句）：值是布尔不是用户文本，走方言真假
+    //    字面、不占绑定 ——
+    if let Some(p) = q.pinned {
+        parts.push(format!("pinned = {}", d.bool_lit(p)));
     }
     // —— scope 段列表 OR：精确段 `scope = ?`、前缀段 `substr(scope, 1,
     //    ?窗宽) = ?前缀`（字符窗 + 字节等值，与内存版同口径）——
@@ -455,6 +462,7 @@ mod tests {
             view: Some(&view),
             range: Some(&range),
             exclude_expired: true,
+            pinned: None,
         };
         let vis_tail = " AND scope IN (SELECT scope FROM v_scope_visible v \
 WHERE v.owner = {u} OR v.owner IS NULL)";
@@ -566,6 +574,7 @@ AND COALESCE(occurred_at, created_at) >= $14::timestamptz AND COALESCE(occurred_
             view: None,
             range: None,
             exclude_expired: false,
+            pinned: None,
         };
         let (frag, binds) = build_memories_where(&q, &SqliteDialect);
         assert_eq!(frag, " WHERE 0 AND 0");
@@ -587,6 +596,7 @@ AND COALESCE(occurred_at, created_at) >= $14::timestamptz AND COALESCE(occurred_
             view: None,
             range: None,
             exclude_expired: false,
+            pinned: None,
         };
         let (frag, binds) = build_memories_where(&q, &SqliteDialect);
         assert_eq!(frag, " WHERE 0");
@@ -606,6 +616,7 @@ AND COALESCE(occurred_at, created_at) >= $14::timestamptz AND COALESCE(occurred_
             view: None,
             range: None,
             exclude_expired: false,
+            pinned: None,
         };
         assert_eq!(build_memories_where(&empty, &SqliteDialect).0, "");
         assert_eq!(build_memories_where(&empty, &PgDialect).0, "");
@@ -631,6 +642,7 @@ AND COALESCE(occurred_at, created_at) >= $14::timestamptz AND COALESCE(occurred_
             view: Some(&view),
             range: Some(&range),
             exclude_expired: false,
+            pinned: None,
         };
         let vis_tail = " AND scope IN (SELECT scope FROM v_scope_visible v \
 WHERE v.owner = {u} OR v.owner IS NULL)";
@@ -677,6 +689,7 @@ WHERE v.owner = {u} OR v.owner IS NULL)";
             view: None,
             range: None,
             exclude_expired: false,
+            pinned: None,
         };
         let (frag, binds) = build_memories_where(&q, &SqliteDialect);
         assert_eq!(
@@ -695,5 +708,34 @@ WHERE v.owner = {u} OR v.owner IS NULL)";
              WHERE substr(t.tag, 1, $1::int) = $2::text)"
         );
         assert_eq!(kinds(&binds), ["int", "text"]);
+    }
+
+    /// pinned 等值（在场才有子句）：排在 status 之后；值是布尔不是用户
+    /// 文本，走方言真假字面、不占绑定。
+    #[test]
+    fn where_pinned_clause_after_status() {
+        let active = MemoryStatus::Active;
+        for p in [true, false] {
+            let q = MemQuery {
+                types: None,
+                not_types: None,
+                status: Some(&active),
+                scopes: None,
+                not_scopes: None,
+                tags: None,
+                source_prefix: None,
+                view: None,
+                range: None,
+                exclude_expired: false,
+                pinned: Some(p),
+            };
+            let (frag, binds) = build_memories_where(&q, &SqliteDialect);
+            let lit = i32::from(p);
+            assert_eq!(frag, format!(" WHERE status = ?1 AND pinned = {lit}"));
+            assert_eq!(kinds(&binds), ["text"]);
+            let (frag, binds) = build_memories_where(&q, &PgDialect);
+            assert_eq!(frag, format!(" WHERE status = $1::text AND pinned = {p}"));
+            assert_eq!(kinds(&binds), ["text"]);
+        }
     }
 }

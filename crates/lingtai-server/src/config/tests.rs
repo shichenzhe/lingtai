@@ -1713,6 +1713,7 @@ async fn factory_pg_backend_integration_env_gated() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();

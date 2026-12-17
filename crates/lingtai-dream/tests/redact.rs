@@ -210,6 +210,7 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         let mem = lt.add(m).await.unwrap();
         lt.store
@@ -273,6 +274,7 @@ async fn merge_redacts_pair_input() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         let mem = lt.add(m).await.unwrap();
         lt.store
@@ -377,6 +379,7 @@ async fn upgrade_redacts_proposal_title() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         let mem = lt.add(m).await.unwrap();
         lt.store
@@ -432,6 +435,7 @@ async fn merge_redacts_near_miss_reason_in_event() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         };
         let mem = lt.add(m).await.unwrap();
         lt.store

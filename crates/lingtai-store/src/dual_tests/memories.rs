@@ -52,6 +52,7 @@ async fn memory_ttl_semantics_pg() {
             None,
             None,
             true,
+            None,
             MemoryOrder::ModifiedAtDesc,
             100,
             0,
@@ -72,6 +73,7 @@ async fn memory_ttl_semantics_pg() {
             None,
             None,
             false,
+            None,
             MemoryOrder::ModifiedAtDesc,
             100,
             0,
@@ -358,6 +360,7 @@ async fn list_memories_filters_and_limits() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -530,6 +533,7 @@ async fn active_memory(b: &dyn StoreBackend, scope: &str) -> Memory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -555,6 +559,7 @@ async fn propose_edit_creates_pending_linked_row() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -611,6 +616,7 @@ async fn propose_edit_validation_matrix() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -804,6 +810,7 @@ async fn apply_edit_updates_target_and_archives_proposal() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();

@@ -231,8 +231,8 @@ async fn occurred_at_snapshot_rollback_and_as_of() {
         assert_eq!(vers.len(), 1, "[{name}] 一次更新一条快照");
         let snap: serde_json::Value = serde_json::from_str(&vers[0].4).unwrap();
         let obj = snap.as_object().unwrap();
-        assert_eq!(obj.len(), 13, "[{name}] 快照 13 键：{obj:?}");
-        assert_eq!(snap["occurred_at"], EARLY, "[{name}] 快照携第 13 键");
+        assert_eq!(obj.len(), 14, "[{name}] 快照 14 键：{obj:?}");
+        assert_eq!(snap["occurred_at"], EARLY, "[{name}] 快照携发生时间键");
 
         // as-of：T 早于 at(v1) → v1 初态，occurred_at 取自快照
         let at1 = chrono::DateTime::parse_from_rfc3339(&vers[0].3)
@@ -397,6 +397,7 @@ async fn occurred_at_time_filter_axis_list_and_knn() {
                     None,
                     range.as_ref(),
                     false,
+                    None,
                     MemoryOrder::ModifiedAtDesc,
                     10,
                     0,

@@ -159,7 +159,7 @@ pub(super) async fn add_memory(
 // ---- 审核/版本端点（走门面：store 写成功后同步索引） ----
 
 /// PATCH /api/memories/{id}：部分更新——body 中出现的字段更新
-/// （title/body/tags/confidence/type），未出现的字段保留旧值（scope/status/
+/// （title/body/tags/confidence/type/pinned），未出现的字段保留旧值（scope/status/
 /// sources 不经 PATCH）；版本链 +1，actor 取 [`ScopeGuard::actor`]（有身份
 /// `human:<user>`；无鉴权态回落 `x-lingtai-actor` 头）。
 /// merged 携带 get 时刻的 status：get→act 之间被并发归档时，store 层
@@ -195,6 +195,9 @@ pub(super) struct PatchMemoryRequest {
     /// （显式清空不做双态，同 expires_at）。非法形态 400。
     #[serde(default)]
     occurred_at: Option<String>,
+    /// 置顶位——传 `true` / `false` 即置值；不传 = 保留旧值。
+    #[serde(default)]
+    pinned: Option<bool>,
 }
 
 pub(super) async fn patch_memory(
@@ -264,6 +267,7 @@ pub(super) async fn patch_memory(
             trigger_at,
             fired_at,
             occurred_at,
+            pinned: req.pinned,
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
@@ -709,6 +713,9 @@ pub(super) struct ListQuery {
     /// true 显式含过期（治理/巡检面）；与 transcripts `include_purged`
     /// 同款语义形态。
     include_expired: Option<bool>,
+    /// 置顶等值过滤——缺省不过滤；`true` / `false` 各取一边。与 `source`
+    /// 不同现（窄路径不开放组合）。
+    pinned: Option<bool>,
     /// 排序键（M113/R7-I③，白名单闭集）：`modified_at`（缺省，
     /// ModifiedAtDesc 零漂移）/`created_at`（新→旧）/`created_at_asc`
     /// （旧→新）/`confidence`（高→低）/`confidence_asc`（低→高）。
@@ -776,6 +783,7 @@ pub(super) async fn list_memories(
             ("since", p.since.is_some()),
             ("until", p.until.is_some()),
             ("include_expired", p.include_expired.is_some()),
+            ("pinned", p.pinned.is_some()),
         ] {
             if present {
                 return (
@@ -866,6 +874,7 @@ pub(super) async fn list_memories(
                     view.as_ref(),
                     None,
                     false,
+                    None,
                     Some(src),
                 )
                 .await?;
@@ -891,6 +900,7 @@ pub(super) async fn list_memories(
                     // 缺省滤 TTL 过期行；include_expired=true
                     // 显式含过期（SQL 下推——与列表同栈）
                     !p.include_expired.unwrap_or(false),
+                    p.pinned,
                     None,
                 )
                 .await?;
@@ -908,6 +918,7 @@ pub(super) async fn list_memories(
                     // 缺省滤 TTL 过期行；include_expired=true
                     // 显式含过期（SQL 下推——分页窗口在过滤后行集上取）
                     !p.include_expired.unwrap_or(false),
+                    p.pinned,
                     order,
                     limit,
                     offset,
@@ -946,6 +957,8 @@ pub(super) async fn list_memories(
 /// （spec 2026-11-28）transcript payload 可选 `untrusted`
 /// （bool，缺省 false 零漂移）= 外部上下文标记——行照常落库（读面/
 /// `lt:t:` 溯源照常），encode 门下推排除（不可信会话不进提炼）。
+/// transcript payload 可选 `compact`（bool，缺省 false）= 压缩边界的采集：
+/// 落库后留 dream 唤醒标记，提炼不等下一个定时轮。
 pub(super) async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -968,8 +981,43 @@ pub(super) async fn capture(
         Ok(o) => o,
         Err(resp) => return *resp,
     };
+    // 压缩边界的采集（payload.compact 严格布尔 true）：落库后留唤醒标记，
+    // dream 调度循环取走即开一轮——不等下一个定时轮。采集与提炼可以不在
+    // 同一进程，标记走库；旧 serve 忽略这个键，混用安全。
+    let compact = ev.kind == "transcript"
+        && ev
+            .payload
+            .get("compact")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    let session_id = ev
+        .payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     match capture_event(&st.lt, ev, &actor, &owner).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if compact {
+                let wake = ulid::Ulid::new().to_string();
+                match st
+                    .lt
+                    .store
+                    .set_dream_state(lingtai_dream::WAKE_KEY, &wake)
+                    .await
+                {
+                    Ok(()) => tracing::debug!(
+                        wake = %wake,
+                        session_id = session_id.as_deref().unwrap_or(""),
+                        "capture：压缩边界采集已落库，留 dream 唤醒标记"
+                    ),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "capture：写 dream 唤醒标记失败（下次定时轮兜底）"
+                    ),
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -1030,6 +1078,10 @@ pub(super) struct UpsertBySourceRequest {
     /// 生效（同 body 的 no-op 早退在归一之前）。
     #[serde(default)]
     occurred_at: Option<String>,
+    /// 置顶位（可选）——import（本家 mirror 格式）读回透传，语义同 PATCH：
+    /// 传入即设、不传保旧。
+    #[serde(default)]
+    pinned: Option<bool>,
 }
 
 /// upsert 的分支结果（created/skipped 两个响应字段 + 是否需要重嵌的单点真源）。
@@ -1170,6 +1222,7 @@ pub(super) async fn upsert_by_source(
                         Some(raw) => Some(lingtai_store::backend::normalize_occurred_at(raw)?),
                         None => None,
                     },
+                    pinned: req.pinned,
                 };
                 let updated = lt
                     .update(
@@ -1213,6 +1266,7 @@ pub(super) async fn upsert_by_source(
                         trigger_at: req.trigger_at.clone().filter(|s| !s.trim().is_empty()),
                         fired_at: req.fired_at.clone().filter(|s| !s.trim().is_empty()),
                         occurred_at: req.occurred_at.clone(),
+                        pinned: req.pinned,
                     })
                     .await?;
                 Ok(UpsertAction::Created(m))
@@ -1504,6 +1558,7 @@ mod tests {
             trigger_at: None,
             fired_at: None,
             occurred_at: "2026-01-01T00:00:00Z".into(),
+            pinned: false,
         }
     }
 

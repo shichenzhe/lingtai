@@ -197,6 +197,7 @@ impl MemoriesRef<'_> {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: MemoryOrder,
         limit: u32,
         offset: u32,
@@ -212,6 +213,7 @@ impl MemoriesRef<'_> {
                 view,
                 range,
                 exclude_expired,
+                pinned,
                 order,
                 limit,
                 offset,
@@ -233,6 +235,7 @@ impl MemoriesRef<'_> {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64> {
         self.inner
@@ -246,6 +249,7 @@ impl MemoriesRef<'_> {
                 view,
                 range,
                 exclude_expired,
+                pinned,
                 source,
             )
             .await

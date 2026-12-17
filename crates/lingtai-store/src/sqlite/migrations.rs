@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS memories (
   expires_at TEXT,
   trigger_at TEXT,
   fired_at TEXT,
-  occurred_at TEXT
+  occurred_at TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS memory_versions (
   id INTEGER PRIMARY KEY,
@@ -741,6 +742,20 @@ pub(super) fn migrate_v29(conn: &Connection) -> anyhow::Result<()> {
     result
 }
 
+/// v30 迁移（与 PG `MIGRATE_V31` 语义等价）：memories 加 `pinned INTEGER NOT NULL
+/// DEFAULT 0`——置顶位。`column_exists` 守卫幂等：新库建表已含该列，空转；
+/// 纯加列，存量行取缺省 0。
+fn migrate_v30(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "memories", "pinned")? {
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("add memories.pinned (v30)")?;
+    }
+    Ok(())
+}
+
 /// v5（迁移截断后瘦身）：建 sqlite-vec vec0 虚拟表
 /// `mem_vec`（`memory_id TEXT PRIMARY KEY, embedding float[dims]
 /// distance_metric=cosine`，dims 取 [`resolve_vec_dims`] 事实源优先级）。
@@ -885,6 +900,7 @@ impl SqliteStore {
             migrate_v27(&conn).context("migrate to v27 (scope_meta.name)")?;
             migrate_v28(&conn).context("migrate to v28 (memories.occurred_at)")?;
             migrate_v29(&conn).context("migrate to v29 (handoffs pool)")?;
+            migrate_v30(&conn).context("migrate to v30 (memories.pinned)")?;
         } else {
             // 现役库（version==SQLITE_SCHEMA_VERSION）结构自愈：结构探针
             // 序贯幂等修复（缺表补表/缺列补列/缺索引补索引，探针序 = 原版本
@@ -1115,6 +1131,13 @@ impl SqliteStore {
                      自愈重放 v29 重建表,行数据不动"
                 );
                 migrate_v29(&conn).context("self-heal v29 (handoffs pool)")?;
+            }
+            if !column_exists(&conn, "memories", "pinned")? {
+                tracing::info!(
+                    "memories.pinned 列缺失(user_version=30 已记账):\
+                     自愈补列,行数据不动"
+                );
+                migrate_v30(&conn).context("self-heal v30 (memories.pinned)")?;
             }
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨

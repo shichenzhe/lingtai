@@ -77,6 +77,7 @@ async fn add_mem_opt_ttl(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()

@@ -82,6 +82,7 @@ async fn seed_memory(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     };
     let mem = lt.store.add_memory(&m).await.unwrap();
     if status != MemoryStatus::Active {

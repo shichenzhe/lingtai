@@ -1215,6 +1215,7 @@ async fn pg_memories_ttl_self_heal() {
             None,
             None,
             true,
+            None,
             MemoryOrder::ModifiedAtDesc,
             100,
             0,
@@ -1596,14 +1597,17 @@ async fn pg_handoff_pool_v30_self_heal() {
     drop(s2);
 }
 
-/// 版本账对账（交接单团队池批）：双后端版本常量钉死——sqlite v29 表
-/// 重建 / pg v30 ALTER 镜像，防后续批次误动版本账。
+/// 版本账对账：双后端版本常量钉死——sqlite v29 表重建（交接单团队池）/
+/// v30 memories.pinned 加列，PG 各高一号；防后续批次误动版本账。
 #[test]
-fn schema_versions_pinned_for_handoff_pool() {
+fn schema_versions_pinned() {
     use crate::sqlite::SQLITE_SCHEMA_VERSION;
     assert_eq!(
-        SQLITE_SCHEMA_VERSION, 29,
-        "sqlite v29 = handoffs 池单表重建"
+        SQLITE_SCHEMA_VERSION, 30,
+        "sqlite v30 = memories.pinned 加列（v29 = handoffs 池单表重建）"
     );
-    assert_eq!(PG_SCHEMA_VERSION, 30, "pg v30 = handoffs 池单 ALTER 镜像");
+    assert_eq!(
+        PG_SCHEMA_VERSION, 31,
+        "pg v31 = memories.pinned 加列（v30 = handoffs 池单 ALTER 镜像）"
+    );
 }

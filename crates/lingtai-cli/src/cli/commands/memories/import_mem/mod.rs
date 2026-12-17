@@ -290,6 +290,9 @@ pub(crate) async fn run_with(
                     // 本家 mirror 的发生时间读回透传（None → null 与缺席
                     // 等价——端点保旧 / 取创建时刻）
                     "occurred_at": e.occurred_at,
+                    // 本家 mirror 的置顶位读回透传（None → null 与缺席等价
+                    // ——端点保留既有行的置顶位）
+                    "pinned": e.pinned,
                 }))
                 .send()
                 .await
@@ -467,7 +470,7 @@ mod tests {
         std::fs::create_dir(root.join("export")).unwrap();
         std::fs::write(
             root.join("export/mirror.md"),
-            "---\ntype: semantic\nscope: personal:hjx\ntags: [\"镜像\"]\noccurred_at: 2024-03-12T01:00:00.000000000Z\n---\n\n# 镜像标题\n\n镜像正文足够长。\n",
+            "---\ntype: semantic\nscope: personal:hjx\ntags: [\"镜像\"]\noccurred_at: 2024-03-12T01:00:00.000000000Z\npinned: true\n---\n\n# 镜像标题\n\n镜像正文足够长。\n",
         )
         .unwrap();
         dir
@@ -578,6 +581,7 @@ mod tests {
                 "scope": "personal:hjx",
                 "tags": ["镜像"],
                 "occurred_at": "2024-03-12T01:00:00.000000000Z",
+                "pinned": true,
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "01BBBBBBBBBBBBBBBBBBBBBBBB", "created": true, "skipped_stale": false

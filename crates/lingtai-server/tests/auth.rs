@@ -100,6 +100,7 @@ async fn authed_app_with_memory(dir: &Path) -> (axum::Router, String) {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();

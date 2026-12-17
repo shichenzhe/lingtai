@@ -78,6 +78,7 @@ async fn add_active(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -713,6 +714,7 @@ async fn near_miss_pair_is_memoized_until_member_edited() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             },
             "human",
             "补充细节后重新评估",
@@ -795,6 +797,7 @@ async fn flipped_pair_unlocks_on_member_edit_but_not_on_flip() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         },
         "human",
         "编辑后内容可能变化，重判",
@@ -873,6 +876,7 @@ async fn unlocked_flipped_pair_memoizes_as_near_miss_when_false() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         },
         "human",
         "编辑解锁",
@@ -944,6 +948,7 @@ async fn flipped_pair_unlock_survives_transient_llm_failure() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         },
         "human",
         "编辑后内容可能变化，重判",
@@ -1246,5 +1251,69 @@ async fn human_flipped_pair_is_not_re_merged() {
     assert_eq!(
         lt.store.get_memory(&m1.id).await.unwrap().unwrap().status,
         MemoryStatus::Active
+    );
+}
+
+/// 把一条已有记忆置顶：照旧行重建待写入形态，只把置顶位置真。
+async fn pin(lt: &Lingtai, m: &Memory) {
+    lt.update(
+        &m.id,
+        &NewMemory {
+            type_: m.type_.clone(),
+            scope: m.scope.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            confidence: m.confidence,
+            status: m.status.clone(),
+            tags: m.tags.clone(),
+            sources: m.sources.clone(),
+            expires_at: m.expires_at.clone(),
+            trigger_at: m.trigger_at.clone(),
+            fired_at: m.fired_at.clone(),
+            occurred_at: Some(m.occurred_at.clone()),
+            pinned: Some(true),
+        },
+        "human:hjx",
+        "pin",
+    )
+    .await
+    .unwrap();
+}
+
+/// 早入者是置顶行 → 整对不动：不送 LLM、不计数（报告全零，稳态每轮安静）、
+/// 不归档、两行都 active；空转轮不落 dream.merge 事件。
+#[tokio::test]
+async fn pinned_earlier_member_skips_the_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await; // m1 先入、m2 后入
+    pin(&lt, &m1).await;
+
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
+    assert_eq!(
+        rep,
+        MergeReport::default(),
+        "置顶的早入者不自动归档：整对不计数"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "置顶对不送 LLM"
+    );
+    for m in [&m1, &m2] {
+        assert_eq!(
+            lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "两行都保持 active"
+        );
+    }
+    assert_eq!(
+        versions_of(dir.path(), &m1.id).len(),
+        1,
+        "只有置顶那一格快照，没有归档快照"
+    );
+    assert!(
+        !merge_event_landed(&lt).await,
+        "空转轮不落 dream.merge 事件"
     );
 }

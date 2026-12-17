@@ -21,6 +21,7 @@ fn nm(body: &str) -> NewMemory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 
@@ -775,6 +776,7 @@ async fn query_rewrite_feeds_bm25_leg_only() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();
@@ -815,6 +817,7 @@ async fn query_rewrite_failure_falls_back_to_original() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();

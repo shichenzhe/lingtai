@@ -88,6 +88,7 @@ fn nm(scope: &str) -> lingtai_types::model::NewMemory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 

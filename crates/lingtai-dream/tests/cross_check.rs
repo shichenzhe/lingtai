@@ -155,6 +155,7 @@ async fn active_memory_with_sources(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -803,6 +804,7 @@ async fn pending_crowd_does_not_push_active_out_of_recall_window() {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();
@@ -1013,6 +1015,7 @@ async fn human_active_memory(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -1212,4 +1215,75 @@ async fn supersede_ordered_event_time_archives_and_payload_carries_event_dates()
         json!("2024-01-01"),
         "近邻面 event_date = 事件时间日期面"
     );
+}
+
+/// 把一条已有记忆置顶：照旧行重建待写入形态，只把置顶位置真。
+async fn pin(lt: &Lingtai, m: &lingtai_types::model::Memory) {
+    lt.update(
+        &m.id,
+        &NewMemory {
+            type_: m.type_.clone(),
+            scope: m.scope.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            confidence: m.confidence,
+            status: m.status.clone(),
+            tags: m.tags.clone(),
+            sources: m.sources.clone(),
+            expires_at: m.expires_at.clone(),
+            trigger_at: m.trigger_at.clone(),
+            fired_at: m.fired_at.clone(),
+            occurred_at: Some(m.occurred_at.clone()),
+            pinned: Some(true),
+        },
+        "human:hjx",
+        "pin",
+    )
+    .await
+    .unwrap();
+}
+
+/// 置顶门：旧条是人置顶的常驻记忆——dream 新条与人写新条的 supersede 都
+/// 降级 NewSuspect（新条 conflict 进人审），旧条不动。
+#[tokio::test]
+async fn supersede_pinned_old_downgrades_to_new_suspect() {
+    for new_is_dream in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+        // 旧条的来源跟着新条走：dream 新条配 dream 旧条（人写旧条会先被来源
+        // 不对称门降级，置顶门得不到检验），人写新条配人写旧条
+        let old = if new_is_dream {
+            active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await
+        } else {
+            human_active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await
+        };
+        pin(&lt, &old).await;
+        seed_vector(&lt, &old.id, NEAR).await;
+        let new = if new_is_dream {
+            active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await
+        } else {
+            human_active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await
+        };
+
+        let (_server, chat) =
+            chat_returning(r#"{"verdict":"supersede","reason":"新更可信","old":1}"#).await;
+        let outcome = cross_check(&lt, &chat, &new, OWNER, false, new_is_dream, &mut 0).await;
+        assert_eq!(
+            outcome,
+            Outcome::Decided(Verdict::NewSuspect {
+                old_id: Some(old.id.clone())
+            }),
+            "置顶旧条的 supersede 降级 NewSuspect（new_is_dream={new_is_dream}）"
+        );
+        assert_eq!(
+            lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "置顶旧条不被归档"
+        );
+        assert_eq!(
+            lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+            MemoryStatus::Conflict,
+            "新条置 conflict 进人审"
+        );
+    }
 }

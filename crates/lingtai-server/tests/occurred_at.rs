@@ -89,6 +89,7 @@ async fn seed(lt: &Lingtai, body: &str, occurred_at: Option<&str>) -> lingtai_ty
         trigger_at: None,
         fired_at: None,
         occurred_at: occurred_at.map(str::to_string),
+        pinned: None,
     })
     .await
     .unwrap()

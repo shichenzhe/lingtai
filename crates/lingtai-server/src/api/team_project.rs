@@ -764,6 +764,7 @@ pub(super) async fn project_delete(
         None,
         false,
         None,
+        None,
     )
     .await
     {

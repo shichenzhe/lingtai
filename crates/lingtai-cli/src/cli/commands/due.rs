@@ -115,6 +115,7 @@ mod tests {
             proposal_kind: None,
             proposal_target: None,
             extracted_ids: None,
+            pinned: false,
         }
     }
 

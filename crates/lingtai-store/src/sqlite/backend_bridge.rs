@@ -94,6 +94,7 @@ impl StoreBackend for SqliteStore {
             None,
             None,
             false,
+            None,
             MemoryOrder::ModifiedAtDesc,
             limit,
             offset,
@@ -118,6 +119,7 @@ impl StoreBackend for SqliteStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: MemoryOrder,
         limit: u32,
         offset: u32,
@@ -142,6 +144,7 @@ impl StoreBackend for SqliteStore {
                 view.as_ref(),
                 range.as_ref(),
                 exclude_expired,
+                pinned,
                 order,
                 limit,
                 offset,
@@ -928,6 +931,7 @@ impl StoreBackend for SqliteStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64> {
         let store = self.clone();
@@ -951,6 +955,7 @@ impl StoreBackend for SqliteStore {
                 view.as_ref(),
                 range.as_ref(),
                 exclude_expired,
+                pinned,
                 source.as_deref(),
             )
         })

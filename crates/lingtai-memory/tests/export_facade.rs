@@ -289,6 +289,7 @@ fn nm(body: &str) -> NewMemory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 
@@ -391,6 +392,27 @@ async fn export_occurred_at_line_only_when_differs_from_created() {
     );
     let pf = std::fs::read_to_string(path_of(&plain.id)).unwrap();
     assert!(!pf.contains("occurred_at"), "缺省行不出键：\n{pf}");
+}
+
+/// 置顶位进导出：置顶行写 `pinned: true`；未置顶行不出键（既有导出形态
+/// 零漂移）。种子正文取够长度——`nm()` 建的是 semantic 行，门面要求正文
+/// 至少 10 个字符。
+#[tokio::test]
+async fn export_pinned_line_only_when_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open(dir.path()).unwrap();
+    let mut pinned = nm("被置顶的常驻记忆，正文足够长");
+    pinned.pinned = Some(true);
+    let pinned = lt.add(pinned).await.unwrap();
+    let plain = lt.add(nm("普通记忆不置顶，正文也足够长")).await.unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let root = lt.export_md(out.path()).await.unwrap();
+    let path_of = |id: &str| root.join("personal/hjx/memories").join(format!("{id}.md"));
+    let f = std::fs::read_to_string(path_of(&pinned.id)).unwrap();
+    assert!(f.contains("pinned: true\n"), "置顶行导出含置顶键：\n{f}");
+    let pf = std::fs::read_to_string(path_of(&plain.id)).unwrap();
+    assert!(!pf.contains("pinned:"), "未置顶行不出键：\n{pf}");
 }
 
 #[tokio::test]

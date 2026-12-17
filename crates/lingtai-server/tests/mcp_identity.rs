@@ -543,6 +543,7 @@ async fn seed_active_row(lt: &Lingtai, scope: &str) -> lingtai_types::model::Mem
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()

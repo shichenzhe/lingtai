@@ -36,14 +36,25 @@
 //! 窗口。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use lingtai_llm::ChatClient;
 
 use crate::sched;
+pub use crate::sched::WakePoll;
 use crate::{AppState, ServeConfig};
 
 /// 每 tick 的编码批量（水位扫描 limit）。
 pub const ENCODE_BATCH: usize = 20;
+
+/// 压缩边界唤醒的轮询参数：上一轮已跑完且开轮已满 min_gap 时 poll + settle
+/// 是采集落库（写标记）到开轮的最坏时延，不足则等满 min_gap 再探测（标记只
+/// 延迟不丢失）；settle 留给同一次采集的其余段落库。
+pub const WAKE: WakePoll = WakePoll {
+    poll: Duration::from_secs(5),
+    settle: Duration::from_secs(8),
+    min_gap: Duration::from_secs(60),
+};
 
 // pub 面向集成测试装配（tests/hot_reload.rs 以它构造槽的初值）。
 /// dream 双客户端。路由表（对齐 Graphiti 口径）：
@@ -151,6 +162,17 @@ pub fn spawn_dream_scheduler_with_chat_slot(
     cfg: &ServeConfig,
     chats: DreamChatsSlot,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_dream_scheduler_with_wake(state, cfg, chats, WAKE)
+}
+
+/// 同上，唤醒轮询参数由调用方给（集成测试传短时长；生产取 [`WAKE`]）。
+/// `poll` 须非零——零会让 tokio 的 interval 在构造时 panic（调度任务起跑即死）。
+pub fn spawn_dream_scheduler_with_wake(
+    state: AppState,
+    cfg: &ServeConfig,
+    chats: DreamChatsSlot,
+    wake: WakePoll,
+) -> tokio::task::JoinHandle<()> {
     // 0 = off：返回 trivial 任务保 JoinHandle 签名（单次日志后即完成，
     // 测试 abort 无害）。置于 ChatClient 构建之前：调度整体关闭时
     // 不再评估/告警 chat 配置。
@@ -191,9 +213,10 @@ pub fn spawn_dream_scheduler_with_chat_slot(
     // 主模型同一 Arc 实例，零漂移）
     // 启动 info 日志字段（additive）：chat_small 是否显式配置
     let chat_small_configured = cfg.llm.chat_small.is_some();
-    sched::spawn_tick_loop(
+    sched::spawn_tick_loop_with_wake(
         "dream",
         schedule_secs,
+        wake,
         "dream scheduler: tick 外层失败（不可达——pass 级错误已在轮内逐臂消化，不外抛）",
         move || {
             // 槽瞬像判主模型在场（build 恒等式：small 与 main 同 Some 同
@@ -250,7 +273,13 @@ pub fn spawn_dream_scheduler_with_chat_slot(
                 promote_dedup_sim,
             })
         },
-        |st: &mut DreamLoop, _first: bool| sched::boxed(dream_tick(st.clone())),
+        |st: &mut DreamLoop, _first, wake| {
+            sched::boxed(dream_tick(st.clone(), wake.map(str::to_string)))
+        },
+        |st: &mut DreamLoop| {
+            let store = Arc::clone(&st.lt.store);
+            sched::boxed_wake(async move { store.take_dream_state(lingtai_dream::WAKE_KEY).await })
+        },
     )
 }
 
@@ -259,7 +288,7 @@ pub fn spawn_dream_scheduler_with_chat_slot(
 /// 为 serve 真消费单点、chat 双 Some 门门内化五臂各自判定）、轮尾
 /// clear（run_id 与六 pass 语义注释随臂原文平移）；pass 级错误逐臂
 /// warn 消化在轮内——恒 Ok，不外抛到循环层。
-async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
+async fn dream_tick(st: DreamLoop, wake: Option<String>) -> anyhow::Result<()> {
     // 轮首槽瞬像：本轮整轮持有（热刷新换槽不打断进行中的轮——下一轮
     // 取新值）；chat_main/chat_small 与原轮体 owned 局部同形，后续零漂移
     let DreamChats {
@@ -291,6 +320,12 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     // 键聚合成 run 行；轮尾 clear（见循环尾）。
     let run_id = ulid::Ulid::new().to_string().to_lowercase();
     lt.set_dream_run_context(&run_id);
+    // 唤醒轮至多每分钟一轮：一行 info 是「为什么这一轮跑了」的排障锚，
+    // 其余日志沿用稳态安静
+    if let Some(wake) = wake.as_deref() {
+        metrics::counter!("lingtai_dream_wake_rounds_total").increment(1);
+        tracing::info!(run_id = %run_id, wake = %wake, "dream 唤醒轮：压缩边界采集触发");
+    }
     // 六 pass 调用序表驱动——分派序单点权威 =
     // lingtai_dream::PASS_ORDER（本循环即其 serve 真消费单点，dream 改
     // 序 serve 自动跟随；互锁 = dream 侧镜像锁 + dispatch_lock 记录
@@ -818,7 +853,7 @@ mod dispatch_lock_tests {
             promote_dedup_sim: 0.0,
         };
         super::dispatch_lock::DISPATCH_SEQ.with(|seq| seq.borrow_mut().clear());
-        dream_tick(st).await.unwrap();
+        dream_tick(st, None).await.unwrap();
         let recorded = super::dispatch_lock::DISPATCH_SEQ.with(|seq| seq.borrow().clone());
         assert_eq!(
             recorded,

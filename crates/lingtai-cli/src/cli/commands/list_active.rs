@@ -190,6 +190,7 @@ mod tests {
             proposal_kind: None,
             proposal_target: None,
             extracted_ids: None,
+            pinned: false,
         }
     }
 
@@ -297,6 +298,7 @@ mod tests {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: None,
+                pinned: None,
             })
             .await
             .unwrap();

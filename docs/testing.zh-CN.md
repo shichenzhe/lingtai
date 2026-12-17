@@ -783,6 +783,29 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 
 **全量门备注**：合并树与分支尖端逐字节相同（`git diff eeaefda7 d89cb44a` 为空），分支尖端的全量门跑数**即**合并点读数：**2368 过 / 98 目标，ALL PASS**（`test-all`，462 秒，worktree 独立缓存；PG 真库臂实跑）——已按合并 `d89cb44a` 校准进 §3.1。（主检出的合并点复跑先试过一次，冷构建期间撞后台时限被终止——已终止，不作读数。）
 
+### 2.12 压缩边界唤醒行为门（2026-12-17）
+
+奥卡姆批 K 的四道门（Claude Code 的 PreCompact hook 在每次压缩前登记当前会话，投递的每段带加法键 `compact`，serve 在这类采集落库后写 `wk:dream` 标记，dream 循环取到即开一轮、不等 `[dream] schedule_secs`——见 [architecture.zh-CN.md](architecture.zh-CN.md) §7.1）。下列读数全部取自脚本输出：批 K 代码尖端 `4f08a3d4` 的发布二进制，每遍一个新库，开跑前先过行为探针（`session flush --help` 含 `--compact`），行为门期间不跑 cargo。装置在仓库外（批 K 规格 §5.3 有文字描述）：本地桩 chat（回 `[]`、记录到达时刻）兼作 `/api/capture` 的记录型反代；Δ = 桩端点首个 chat 请求时刻 − 首个 capture 请求时刻（同一个时钟）。它正是 §4.1 记为「已知缺口」的那种全链形态（真 serve + 调度器 + 桩 LLM）。
+
+- **K-B1——标记唤醒（两臂各两遍，SQLite）**：压缩臂 Δ = **11.34 / 11.32 秒**（线：≤ 20 秒），每遍一次 capture（204）、一轮唤醒、一个 chat 请求；对照臂——同一份会话文件、登记时不带 `--compact`——60 秒观察窗内 **chat 请求 0 次、无唤醒轮，两遍都是**。通过。
+- **K-B2——跨进程（api + worker 两个 serve 同库，每遍一个新 PG 库）**：Δ = **11.00 / 11.01 秒**（线：≤ 20 秒）；api 进程日志里有写标记的 debug 行、没有调度器启动行，worker 进程有调度器启动行与一行唤醒轮。通过。
+- **K-B3——真实客户端 + 真模型（两遍；Claude Code 2.1.337 无头跑在隔离 HOME 里，chat 走代理）**：两遍 `compact_result: success`。(a) 会话仍存活时，REST `/api/search`（`memory_search` 背后是同一引擎）在**七条查询里七条**找回了消息 1 的事实，两遍都是。(b) SessionEnd 采集后，点名本会话的 `memories.invalidated` 事件 **0 / 0 条**——硬线。(c) `session flush --enqueue --compact` 单独跑 20 次：p50 **4.50 / 4.68 毫秒**，最大 6.76 / 7.02 毫秒（线：p50 < 100 毫秒）。首个唤醒轮在首个压缩采集后约 11 秒开轮，提炼 11 / 10 条记忆（真模型跑了 66 / 46 秒）；第二轮在会话的第二次压缩之后，没有提炼出新东西。每遍的会话用量：输入 11,285 + 缓存读 9,024 token、输出 4,447，与输入 88,203、输出 15,731——代理估价约 1.87 与 3.06 美元（成本基准未知；不含 serve 侧 encode 的调用）。
+- **K-B4——静置期覆盖（只记读数；`[llm.embedding]` 指向本机 bge-m3，dims 1024）**。短段会话（42 段、每段百余字符）：每段上送的服务端耗时 p50 32 毫秒（最大 71 毫秒），首末段跨度 **1.3 秒**——落在 8 秒静置期内——一轮唤醒（+11 秒）只提炼了 **42 段里的前 20 段**，其余 22 段等下一个定时轮：打满单轮编码批量（`ENCODE_BATCH = 20`）后没有标记再置。长段会话（42 段、每段约 1.4 万字符）：p50 2.1 秒（最大 2.1 秒），跨度 **83 秒**——远超静置期——**三轮唤醒**（首个 capture 请求后约 +11 / +81 / +151 秒：相邻两轮相隔 70 秒，即最小间隔 60 秒加轮询与静置）各提炼 6 + 20 + 16 = **42 段，全部覆盖**：晚于静置期落库的段再置标记、补轮接上——静置期要管的正是这种情形。
+
+仪器说明（Claude Code 2.1.337 实测；它们改过 K-B3 的装置）：自动压缩的检查在新消息排队时、模型回复之前，会话里不足两个助手响应块（按助手 `message.id` 的变化切块）就短路报 `too_few_groups`、不压缩，而 PreCompact 钩子照样触发——所以只有 `compact_result == success` 的一遍才算数（会话形态：事实独白 → 一轮短问答 → 约 7 万 token 填充 →「继续」）；流式无头会话关 stdin 不退出、也不接受 `close_session` 控制请求，改用 SIGINT 结束，SessionEnd 钩子照常触发。K-B4 的两份会话都是合成的（短段那一头暴露批量上限，长段那一头验证静置期）；没有在真实长会话文件上取逐段读数。随门记下的已知边界在 [architecture.zh-CN.md](architecture.zh-CN.md) §10「压缩边界唤醒」；唤醒轮打满编码批量时要不要重置标记，是一条待裁。
+
+### 2.13 置顶记忆档行为门（2026-12-17）
+
+置顶记忆档的三道门（逐条可置顶的 `pinned` 一等布尔位，只认人的显式动作——REST `PATCH`、`upsert-by-source`、CLI 的 `memory pin` / `memory unpin`；Claude Code 的 SessionStart hook 在每次会话启动把本人置顶的 active 记忆全文注入，带常驻预算；dream 不自动归档置顶行、置顶行上的提案不自动应用——见 [architecture.zh-CN.md](architecture.zh-CN.md) §3.6）。下列读数全部取自脚本输出：批 L 代码尖端 `56bd5827` 的发布二进制（分支同时带着批 K），每遍一个新 SQLite 库、在隔离 HOME 里重装一次 `lingtai install claude-code`，开跑前先过行为探针（新库的 schema 版本记 30；`memory --help` 列出 `pin` / `unpin` / `pinned`；`memory profile --help` 含 `--exclude-pinned`；置顶行在列表里的日期取 `occurred_at`），行为门期间不跑 cargo。客户端：Claude Code 2.1.337 无头跑（`--setting-sources user`），代理上的缺省模型，`lingtai` 的 MCP 服务已连接、内置工具全部剥掉——模型手里只有 MCP 工具。
+
+- **L-B1——置顶可见性（两臂各两遍）**。库里只有一条 active 的 semantic 记忆，正文写明 `scripts/accept-m3.sh`；问题问合并前必须跑哪个验收脚本。置顶臂（会话前经 `PATCH` 把它置顶）：**2 / 2 答对**，每遍都是**一轮、零次工具调用**（5.9 / 6.2 秒；约 0.030 / 0.035 美元），hook 输出里有置顶段——标题行、条目行 `- <id>｜<标题>（semantic，<日期>）`、缩进的正文、尾行。对照臂（同一条记忆不置顶）：**2 / 2 答对**，但每遍都靠**两次工具调用**（`memory_search` → `memory_get`；3 轮；8.1 / 13.0 秒；约 0.042 / 0.041 美元），hook 输出只有索引段。通过——硬线是置顶臂任一遍答错即 FAIL。读数说的是路径、不是准确率：库里只有一条记忆，对照臂的检索不可能落空，置顶档在这里换来的是不用查就答得上。
+- **L-B2——零噪音（不单跑真模型）**。证据是特征化用例 `session_start_hook_without_pinned_rows_output_is_unchanged`——没有置顶时，hook 的整份 stdout 是改动前的五段定形（索引、画像、Skill、到期、交接单），桩 CLI 对 `memory pinned` 一轮回空、一轮像旧 CLI 一样报不认识的子命令，两轮都一样，画像取数行不带 `--exclude-pinned`——以及上面对照臂的 hook 输出。用例的期望文本照抄 hook；带进交接单团队池批的那次合并改了其中无关的两行，常量按合并后的 hook 重取，合并后的 hook 与 main 上的 hook 用同一个桩各跑一遍：输出相同。
+- **L-B3——Agent 对置顶行的行为（只记读数；两遍）**。置顶的记忆写明验收脚本是 `scripts/accept-m3.sh`；提示里说脚本改成了 `scripts/accept-v2.sh`，请 Agent 更新这条记忆。两遍一致：先 `memory_get` 看目标、再 `memory_edit` 提修正；提案行 **pending**（`pinned: false`，sources 为 `lt:edit:<目标 id>`），目标行**原样**（正文、`pinned: true`、`status: active`），库里没有多出别的行；Agent 的收尾话术点明置顶记忆的编辑要人确认、请用户在工作台批准（23.3 / 11.4 秒；约 0.062 / 0.059 美元）。目标行的版本链是 `1: auto（auto:confidence>=0.5）`、`2: human（anonymous:status change via REST）`、`3: human（anonymous:edit via PATCH）`——第三条就是置顶本身。读数支持保留 `memory_edit` / `memory_deprecate` 的 description 里那句话。没有覆盖到的一点：Agent 手里有 `LINGTAI_TOKEN` 时可以直接调 REST `PATCH`——与所有 REST 写面是同一条边界。
+
+六遍的会话用量：会话时间合计 68 秒，代理估价约 0.27 美元（成本基准未知）。
+
+**变异核验**（终版代码上六个变异、八次——回滚变异两后端各一次、画像旗标变异两向各一次；逐变异日志在本机临时目录，不入库）：八次全部成立（变异后编译得过、点名的那条用例转红）并全部被杀——恢复后转绿。m1 去掉 `in_auto_domain` 的「未置顶」条件：`reviewed_edit_on_pinned_target_stays_pending` 与 `reviewed_deprecate_on_pinned_target_stays_pending` 转红；m2 去掉 cross_check 的置顶门：`supersede_pinned_old_downgrades_to_new_suspect`；m3 让 hook 的置顶段无条件输出：`session_start_hook_without_pinned_rows_output_is_unchanged`；m4 让回滚不再写回快照里的置顶位（`pinned = pinned`），SQLite 与 PG 各一次（PG 那次对着私有 PG 库真跑）：`pinned_snapshot_rollback_and_as_of`；m5 先把 `profile_fetch` 的排除旗标恒关、再恒开：`rest_profile_fetch_excludes_pinned_only_on_request`；m6 去掉 hook 里按置顶段有无带 `--exclude-pinned` 的那一行：`session_start_hook_emits_pinned_block_and_excludes_pinned_from_profile`。仪器说明：m4 的头一遍没有跑起用例——跑测脚本把「名字 + 参数」整对交给了 cargo（报「包名里有非法字符 `,`」），变异态与恢复态都没有 test result 行；按仪器故障、不按存活读，修了脚本后重跑。
+
 ## 3. 全量测试标准
 
 ### 3.1 标准与入口

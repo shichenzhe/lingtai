@@ -351,6 +351,7 @@ fn active_memory(s: &SqliteStore, scope: &str) -> Memory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .unwrap()
 }
@@ -374,6 +375,7 @@ fn propose_edit_creates_pending_linked_row() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .unwrap();
     let p = st
@@ -421,6 +423,7 @@ fn propose_edit_validation_matrix() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .unwrap();
     assert!(
@@ -535,6 +538,7 @@ fn apply_edit_updates_target_and_archives_proposal() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .unwrap();
     let p = st

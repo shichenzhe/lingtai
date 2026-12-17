@@ -27,6 +27,7 @@ async fn active(lt: &Lingtai, scope: &str) -> Memory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -55,6 +56,7 @@ fn default_episodic(scope: &str) -> NewMemory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 
@@ -223,6 +225,7 @@ async fn active_of(lt: &Lingtai, type_: MemoryType, scope: &str) -> Memory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -686,4 +689,67 @@ async fn reviewed_proposals_matrix_across_backends() {
         assert_eq!(applied.len(), 1, "{name}");
         assert_eq!(applied[0].0, "auto", "{name}：应用事件 actor=auto");
     }
+}
+
+/// 把一条已有记忆置顶：照旧行重建待写入形态，只把置顶位置真。
+async fn pin(lt: &Lingtai, m: &Memory) {
+    lt.update(
+        &m.id,
+        &NewMemory {
+            type_: m.type_.clone(),
+            scope: m.scope.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            confidence: m.confidence,
+            status: m.status.clone(),
+            tags: m.tags.clone(),
+            sources: m.sources.clone(),
+            expires_at: m.expires_at.clone(),
+            trigger_at: m.trigger_at.clone(),
+            fired_at: m.fired_at.clone(),
+            occurred_at: Some(m.occurred_at.clone()),
+            pinned: Some(true),
+        },
+        "human:hjx",
+        "pin",
+    )
+    .await
+    .unwrap();
+}
+
+/// 置顶行不进自动审域：个人库里过阈值的 edit 提案也留 pending，目标原样。
+#[tokio::test]
+async fn reviewed_edit_on_pinned_target_stays_pending() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(review_gate(0.8, 0.9));
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    pin(&lt, &t).await;
+    let out = lt
+        .propose_edit_reviewed(
+            &t.id,
+            &patch("修正后的记忆正文：发布前统一跑全量门再合并"),
+            "human:hjx",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &t, "lt:edit:").await;
+    let fresh = lt.get(&t.id).await.unwrap().unwrap();
+    assert!(fresh.pinned, "提案留 pending，置顶位不动");
+}
+
+/// 同上，deprecate 提案：置顶目标留 pending，不被自动置 conflict。
+#[tokio::test]
+async fn reviewed_deprecate_on_pinned_target_stays_pending() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    lt.set_proposal_gate(review_gate(0.8, 0.9));
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    pin(&lt, &t).await;
+    let out = lt
+        .propose_deprecate_reviewed(&t.id, "已被新结论取代，长度足够通过校验", "human:hjx")
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &t, "lt:deprecate:").await;
 }

@@ -13,10 +13,24 @@ index_view="$(lingtai memory view --scope "personal:${LINGTAI_USER:-default}" --
 echo "【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。"
 echo "需要详情时调用 MCP 工具 memory_search / memory_get；用户要求记住某条时调用 memory_add。"
 [ -n "$index_view" ] && echo "$index_view"
+# 置顶记忆注入（有才输出——hook 契约零噪音）：本人置顶的 active 记忆全文
+# 直接进上下文；总量有预算，装不下的在尾部告知条数。
+pinned_list="$(lingtai memory pinned --scope "personal:${LINGTAI_USER:-default}" 2>/dev/null || true)"
+if [ -n "$pinned_list" ]; then
+  echo ""
+  echo "【LingTai 置顶记忆】以下是本人置顶的记忆（长期有效的偏好、事实与规约），每次会话全文加载，协作时遵循："
+  echo "$pinned_list"
+  echo "置顶与取消置顶只能由人操作；要改其中的内容，提出 memory_edit 或 memory_deprecate，由人确认后生效。"
+fi
 # 画像正文预载（spec 2026-12-08-profile-preload，确定性预取——画像恒
 # 相关非投机）：user 型记忆紧凑正文直接进上下文（目录行只是索引，
 # agent 需 memory_get 深读是旧态）；非空才输出零噪音，CLI 失败静默回退。
-profile="$(lingtai memory profile --scope "personal:${LINGTAI_USER:-default}" --limit 5 2>/dev/null || true)"
+# 置顶段有内容时排除已置顶的 user 型（置顶段已全文注入，不重复、不占
+# 画像名额）；置顶段为空（没有置顶，或 CLI 太旧不认识 pinned 子命令）就
+# 不带旗标——那时画像照旧列出置顶行，置顶一条 user 型记忆不会反而看不见。
+profile_exclude=()
+[ -n "$pinned_list" ] && profile_exclude=(--exclude-pinned)
+profile="$(lingtai memory profile --scope "personal:${LINGTAI_USER:-default}" --limit 5 "${profile_exclude[@]}" 2>/dev/null || true)"
 if [ -n "$profile" ]; then
   echo ""
   echo "【LingTai 用户画像】以下是已沉淀的用户画像（user 型记忆正文，协作时遵循）："

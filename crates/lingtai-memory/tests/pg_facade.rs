@@ -70,6 +70,7 @@ fn m16m(
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 
@@ -255,6 +256,7 @@ async fn m48_visible_ids(
             Some(view),
             None,
             false,
+            None,
             lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
             100,
             0,
@@ -1000,6 +1002,7 @@ async fn search_not_type_exclusion_equivalent_across_backends() {
                 None,
                 None,
                 false,
+                None,
                 lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
@@ -1093,6 +1096,7 @@ async fn search_not_scope_star_segment_exclusion_equivalent_across_backends() {
                 None,
                 None,
                 false,
+                None,
                 lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
@@ -1174,6 +1178,7 @@ async fn search_positive_and_not_filters_combined_across_backends() {
                 None,
                 None,
                 false,
+                None,
                 lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
@@ -1296,6 +1301,7 @@ async fn search_not_filter_excluding_all_yields_empty_across_backends() {
                     None,
                     None,
                     false,
+                    None,
                     lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
                     100,
                     0,

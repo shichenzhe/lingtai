@@ -64,7 +64,7 @@ impl SqliteStore {
     /// 不被复活（复活的唯一正门是 [`SqliteStore::rollback_memory`]）。携带的
     /// status 与行一致（archived→archived）则照常放行，watch upsert 对已
     /// 归档文件条目的更新依赖此语义。
-    /// occurred_at：None = 保留库内现值（COALESCE），Some = 设值。
+    /// occurred_at / pinned：None = 保留库内现值（COALESCE），Some = 设值。
     pub(crate) fn update_memory(
         &self,
         id: &str,
@@ -84,7 +84,8 @@ impl SqliteStore {
         let n = tx.execute(
             "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
              status = ?6, tags = ?7, sources = ?8, modified_at = ?9, expires_at = ?10, \
-             trigger_at = ?11, fired_at = ?12, occurred_at = COALESCE(?14, occurred_at) \
+             trigger_at = ?11, fired_at = ?12, occurred_at = COALESCE(?14, occurred_at), \
+             pinned = COALESCE(?15, pinned) \
              WHERE id = ?13 AND NOT (status = 'archived' AND ?6 != 'archived')",
             params![
                 m.type_.as_str(),
@@ -100,7 +101,8 @@ impl SqliteStore {
                 m.trigger_at,
                 m.fired_at,
                 id,
-                m.occurred_at
+                m.occurred_at,
+                m.pinned
             ],
         )?;
         if n == 0 {
@@ -174,6 +176,7 @@ impl SqliteStore {
             None,
             None,
             false,
+            None,
             MemoryOrder::ModifiedAtDesc,
             limit,
             offset,
@@ -235,7 +238,7 @@ impl SqliteStore {
     /// （段语法与正面完全一致：精确段等值 / 前缀段 substr 字符窗等值，
     /// 任一段纯星 Invalid 上抛）；None/空列表 = 不排除（否定空集恒真，
     /// 子句省略——与正面空列表恒假 `0` 互为镜像）。与全部既有谓词 AND
-    /// 组合。10 参（含 self）见 trait 面同名方法的 allow 注记。
+    /// 组合。14 参（含 self）见 trait 面同名方法的 allow 注记。
     /// 批 3 起 WHERE 构造单源在 [`crate::query_ir::build_memories_where`]
     /// （方言差异面 = [`crate::query_ir::Dialect`]），本函数保留行映射/
     /// 执行/分页窗口。
@@ -251,6 +254,7 @@ impl SqliteStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: MemoryOrder,
         limit: u32,
         offset: u32,
@@ -269,6 +273,7 @@ impl SqliteStore {
             view,
             range,
             exclude_expired,
+            pinned,
         )?;
         // 分页窗口（恒在场）：占位编号顺延绑定数（绑定序 = 编号序）
         let base = ir_binds.len();
@@ -310,6 +315,7 @@ impl SqliteStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64> {
         use rusqlite::types::Value as Sv;
@@ -324,6 +330,7 @@ impl SqliteStore {
             view,
             range,
             exclude_expired,
+            pinned,
         )?;
         let sql = format!("SELECT COUNT(*) FROM memories{where_clause}");
         let binds: Vec<Sv> = sv_binds(&ir_binds);
@@ -343,8 +350,9 @@ impl SqliteStore {
         limit: u32,
     ) -> anyhow::Result<Vec<String>> {
         use rusqlite::types::Value as Sv;
-        let (where_clause, ir_binds) =
-            mem_where_clause(None, None, None, None, None, None, None, view, None, false)?;
+        let (where_clause, ir_binds) = mem_where_clause(
+            None, None, None, None, None, None, None, view, None, false, None,
+        )?;
         let base = ir_binds.len();
         let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
         let sql = format!(
@@ -382,6 +390,7 @@ impl SqliteStore {
             view,
             None,
             false,
+            None,
         )?;
         let base = ir_binds.len();
         let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
@@ -460,7 +469,7 @@ impl SqliteStore {
 
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增、
     /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status、created_at、
-    /// occurred_at——快照缺键则保留现值；modified_at 刷新）。版本不存在 → NotFound。
+    /// occurred_at、pinned——快照缺键则保留现值；modified_at 刷新）。版本不存在 → NotFound。
     pub(crate) fn rollback_memory(
         &self,
         id: &str,
@@ -490,7 +499,8 @@ impl SqliteStore {
         tx.execute(
             "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
              status = ?6, tags = ?7, sources = ?8, created_at = ?9, modified_at = ?10, \
-             occurred_at = COALESCE(?12, occurred_at) WHERE id = ?11",
+             occurred_at = COALESCE(?12, occurred_at), pinned = COALESCE(?13, pinned) \
+             WHERE id = ?11",
             params![
                 MemoryType::from_str(&s.r#type)?.as_str(),
                 s.scope,
@@ -503,7 +513,8 @@ impl SqliteStore {
                 s.created_at,
                 now,
                 id,
-                s.occurred_at
+                s.occurred_at,
+                s.pinned
             ],
         )?;
         let updated =
@@ -571,6 +582,7 @@ impl SqliteStore {
             fired_at: None,
             // 发生时间继承目标（提案讲的是同一件事——R-J-13）
             occurred_at: Some(target.occurred_at.clone()),
+            pinned: None,
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_row(&tx, &proposal)?;
@@ -632,6 +644,7 @@ impl SqliteStore {
             fired_at: None,
             // 发生时间继承目标（提案讲的是同一件事——R-J-13）
             occurred_at: Some(target.occurred_at.clone()),
+            pinned: None,
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_row(&tx, &proposal)?;
@@ -811,13 +824,12 @@ impl SqliteStore {
     }
 }
 
-/// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`
-/// （v21）与 `trigger_at`/`fired_at`（v25）与 `occurred_at`（v28）列尾——所有
-/// memories SELECT 统一经 [`MEMORY_COLS`] 单点附带，与 transcripts 的
-/// owner/purged_at 列尾惯例同族）。
+/// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`（v21）、
+/// `trigger_at`/`fired_at`（v25）、`occurred_at`（v28）、`pinned`（v30）列尾——
+/// 所有 memories SELECT 统一经 [`MEMORY_COLS`] 单点附带（同 transcripts 的列尾惯例）。
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
-                           trigger_at, fired_at, occurred_at";
+                           trigger_at, fired_at, occurred_at, pinned";
 
 /// 列表/计数/facet 共用的 MemQuery 装配 + WHERE 构造（单源
 /// [`query_ir::build_memories_where`]——谓词栈三消费面完全同栈）。
@@ -834,6 +846,7 @@ pub(super) fn mem_where_clause<'a>(
     view: Option<&'a ScopeView>,
     range: Option<&'a TimeRange>,
     exclude_expired: bool,
+    pinned: Option<bool>,
 ) -> anyhow::Result<(String, Vec<crate::query_ir::BoundArg>)> {
     let sels: Option<Vec<ScopeSel>> = match scope {
         Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
@@ -854,6 +867,7 @@ pub(super) fn mem_where_clause<'a>(
         view,
         range,
         exclude_expired,
+        pinned,
     };
     Ok(crate::query_ir::build_memories_where(
         &mq,
@@ -893,11 +907,12 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
         None => now.clone(),
         Some(raw) => crate::backend::normalize_occurred_at(raw)?,
     };
+    let pinned = m.pinned.unwrap_or(false);
     conn.execute(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
          sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, \
-         fired_at, occurred_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14, ?15)",
+         fired_at, occurred_at, pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14, ?15, ?16)",
         params![
             id,
             m.type_.as_str(),
@@ -913,7 +928,8 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
             m.expires_at,
             m.trigger_at,
             m.fired_at,
-            occurred_at
+            occurred_at,
+            pinned
         ],
     )?;
     Ok(Memory {
@@ -933,6 +949,7 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
         trigger_at: m.trigger_at.clone(),
         fired_at: m.fired_at.clone(),
         occurred_at,
+        pinned,
     })
 }
 
@@ -1002,6 +1019,7 @@ pub(crate) fn memory_snapshot_json(m: &Memory) -> anyhow::Result<String> {
         "modified_at": m.modified_at,
         "last_accessed_at": m.last_accessed_at,
         "occurred_at": m.occurred_at,
+        "pinned": m.pinned,
     })
     .to_string())
 }
@@ -1022,11 +1040,14 @@ pub(crate) struct SnapshotRow {
     /// 业务发生时间：缺键（列落地前的旧 12 键快照）→ None = 回滚保留现值。
     #[serde(default)]
     pub(crate) occurred_at: Option<String>,
+    /// 置顶位：缺键（置顶列落地前的旧 13 键快照）→ None = 回滚保留现值。
+    #[serde(default)]
+    pub(crate) pinned: Option<bool>,
 }
 
 /// [`memory_snapshot_json`] 产物的全量读取（as-of 读用）：rollback 的
-/// [`SnapshotRow`] 只取 10 字段（id/modified_at/last_accessed_at 不参与
-/// 覆盖），as-of 需 13 键全行——独立全解析。必填键缺失或类型不符 →
+/// [`SnapshotRow`] 只取 11 字段（id/modified_at/last_accessed_at 不参与
+/// 覆盖），as-of 需 14 键全行——独立全解析。必填键缺失或类型不符 →
 /// `Invalid`（防脏数据静默成空行）；title / last_accessed_at 为可空键
 /// （null 容忍 → None）；tags / sources 缺席容忍为空 Vec。type/status 走
 /// `from_str`（坏枚举串 → Invalid）。pub(crate)：pg.rs 复用——跨后端
@@ -1070,13 +1091,18 @@ pub(crate) fn parse_snapshot_full(s: &str) -> anyhow::Result<Memory> {
             .and_then(serde_json::Value::as_str)
             .unwrap_or(created_at.as_str())
             .to_string(),
+        // 缺键（置顶列落地前的旧 13 键快照）= 当时没有置顶
+        pinned: v
+            .get("pinned")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         modified_at: req("modified_at")?.to_string(),
         last_accessed_at: v
             .get("last_accessed_at")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         expires_at: None,
-        // 快照 JSON 携 13 键（expires_at/trigger_at/fired_at 不随快照
+        // 快照 JSON 携 14 键（expires_at/trigger_at/fired_at 不随快照
         // 走）——trigger/fired 是「活」状态非版本化内容，rollback 不还原
         // （触发周期随回滚归零，与 TTL 位随回滚归永续同口径）。
         trigger_at: None,
@@ -1111,5 +1137,6 @@ pub(super) fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         fired_at: r.get(14)?,
         // NULL（缺值行）回落 created_at——读出面恒有值
         occurred_at: r.get::<_, Option<String>>(15)?.unwrap_or(created_at),
+        pinned: r.get(16)?,
     })
 }

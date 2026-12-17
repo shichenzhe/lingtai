@@ -108,6 +108,7 @@ fn open_v25_stamped_empty_db_heals_to_working_shape() {
             "SELECT trigger_at, fired_at FROM memories LIMIT 0",
             "SELECT name FROM scope_meta LIMIT 0",
             "SELECT occurred_at FROM memories LIMIT 0",
+            "SELECT pinned FROM memories LIMIT 0",
         ] {
             conn.execute_batch(probe)
                 .expect("自愈后列应齐（探针序未破坏序贯收敛）");
@@ -456,11 +457,11 @@ fn get_memory_as_of_intervals_and_boundaries() {
     assert_eq!(got.status, MemoryStatus::Pending, "回滚还原 v1 状态");
 }
 
-/// `parse_snapshot_full`：`memory_snapshot_json` 产出的 13 键
+/// `parse_snapshot_full`：`memory_snapshot_json` 产出的 14 键
 /// JSON → [`Memory`] 全字段往返（type/status 串 → enum；tags/sources
 /// Vec；可空键 null 容忍）；必填键缺失 / 坏枚举串 → Invalid。
 #[test]
-fn parse_snapshot_full_roundtrips_thirteen_keys() {
+fn parse_snapshot_full_roundtrips_fourteen_keys() {
     let m = Memory {
         id: "01jtest00000000000000000000".into(),
         type_: MemoryType::Semantic,
@@ -478,9 +479,10 @@ fn parse_snapshot_full_roundtrips_thirteen_keys() {
         trigger_at: None,
         fired_at: None,
         occurred_at: "2024-03-12T01:00:00.000000000Z".into(),
+        pinned: true,
     };
     let got = parse_snapshot_full(&memory_snapshot_json(&m).unwrap()).unwrap();
-    assert_eq!(got, m, "13 键全行往返");
+    assert_eq!(got, m, "14 键全行往返");
 
     // 可空键 null 容忍（title / last_accessed_at → None）
     let mut bare = m.clone();
@@ -502,6 +504,16 @@ fn parse_snapshot_full_roundtrips_thirteen_keys() {
     assert_eq!(got.occurred_at, m.created_at, "缺键回落快照 created_at");
     let row: SnapshotRow = serde_json::from_str(&legacy_raw).unwrap();
     assert!(row.occurred_at.is_none(), "缺键 → None");
+
+    // 旧 13 键快照（置顶列落地前的版本链行）：缺键 = 当时没有置顶；
+    // rollback 解析形状对缺键给 None（= 保留库内现值）
+    let mut legacy_pinned = v.as_object().unwrap().clone();
+    legacy_pinned.remove("pinned");
+    let legacy_pinned_raw = serde_json::to_string(&legacy_pinned).unwrap();
+    let got = parse_snapshot_full(&legacy_pinned_raw).unwrap();
+    assert!(!got.pinned, "缺键 = 当时没有置顶");
+    let row: SnapshotRow = serde_json::from_str(&legacy_pinned_raw).unwrap();
+    assert!(row.pinned.is_none(), "缺键 → None");
 
     let mut missing = v.as_object().unwrap().clone();
     missing.remove("body");
@@ -543,6 +555,7 @@ fn list_memories_filters_and_limits() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .unwrap();
     s.add_memory(&nm("episodic one")).unwrap();

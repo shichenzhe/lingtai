@@ -170,6 +170,164 @@ async fn rest_backend_index_view() {
     );
 }
 
+#[tokio::test]
+async fn rest_pinned_fetch_filters_and_reads_total() {
+    let server = MockServer::start().await;
+    let mut pinned = dto_json("01A");
+    pinned["pinned"] = serde_json::json!(true);
+    // 第二条模拟旧服务端：DTO 没有置顶位
+    let legacy = dto_json("01B");
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("pinned", "true"))
+        .and(query_param("status", "active"))
+        .and(query_param("scope", "personal:default"))
+        .and(query_param("order", "created_at_asc"))
+        .and(query_param("limit", "50"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([pinned, legacy]))
+                .insert_header("X-Total-Count", "7"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    let (mems, total) = b.pinned_fetch(Some("personal:default"), 50).await.unwrap();
+    assert_eq!(
+        mems.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["01A"],
+        "没有置顶位的 DTO 被滤掉"
+    );
+    assert_eq!(total, 7, "总数取 X-Total-Count");
+}
+
+/// 旧服务端忽略不认识的查询参数：回的是全部 active 行、DTO 没有置顶位
+/// → 过滤后为空，总数按 0 算（免得尾部告知行凭空报「未加载」）。
+#[tokio::test]
+async fn rest_pinned_fetch_on_legacy_server_is_empty() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([dto_json("01B")]))
+                .insert_header("X-Total-Count", "3"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    let (mems, total) = b.pinned_fetch(None, 50).await.unwrap();
+    assert!(mems.is_empty());
+    assert_eq!(total, 0);
+}
+
+/// 响应没带 `X-Total-Count`（或不是数字）：总数回落为过滤后取回的条数。
+#[tokio::test]
+async fn rest_pinned_fetch_without_total_header_counts_loaded_rows() {
+    for header in [None, Some("many")] {
+        let server = MockServer::start().await;
+        let mut pinned = dto_json("01A");
+        pinned["pinned"] = serde_json::json!(true);
+        let mut respond = ResponseTemplate::new(200).set_body_json(serde_json::json!([pinned]));
+        if let Some(v) = header {
+            respond = respond.insert_header("X-Total-Count", v);
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/memories"))
+            .respond_with(respond)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let b = RestBackend {
+            base: reqwest::Url::parse(&server.uri()).unwrap(),
+            auth_token: None,
+            timeout: None,
+        };
+        let (mems, total) = b.pinned_fetch(None, 50).await.unwrap();
+        assert_eq!(mems.len(), 1, "X-Total-Count: {header:?}");
+        assert_eq!(total, 1, "缺头或非数字时总数 = 取回条数（{header:?}）");
+    }
+}
+
+#[tokio::test]
+async fn rest_patch_pinned_sends_only_the_flag() {
+    let server = MockServer::start().await;
+    let mut pinned = dto_json("01A");
+    pinned["pinned"] = serde_json::json!(true);
+    Mock::given(method("PATCH"))
+        .and(path("/api/memories/01A"))
+        .and(body_json(serde_json::json!({ "pinned": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pinned))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 旧服务端：忽略未知键，原样回一个没有置顶位的 DTO
+    Mock::given(method("PATCH"))
+        .and(path("/api/memories/01B"))
+        .and(body_json(serde_json::json!({ "pinned": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01B")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    assert!(b.patch_pinned("01A", true).await.unwrap().pinned);
+    assert!(
+        !b.patch_pinned("01B", true).await.unwrap().pinned,
+        "调用方据此报不支持"
+    );
+}
+
+/// 画像取数缺省不排除置顶行；调用方要求排除时查询串多带 `pinned=false`。
+#[tokio::test]
+async fn rest_profile_fetch_excludes_pinned_only_on_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    b.profile_fetch(Some("personal:default"), 5, false)
+        .await
+        .unwrap();
+    b.profile_fetch(Some("personal:default"), 5, true)
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.expect("captured requests");
+    let query = |i: usize| reqs[i].url.query().unwrap_or("").to_string();
+    assert!(
+        !query(0).contains("pinned="),
+        "缺省不带 pinned 参数：{}",
+        query(0)
+    );
+    assert!(
+        query(1).contains("pinned=false"),
+        "要求排除时带 pinned=false：{}",
+        query(1)
+    );
+}
+
 // ---- M31（spec §A4-2/A4-3）：source_view 指针回溯 + memory_get sources_readable ----
 
 use lingtai_mcp::MemServer;
@@ -1914,6 +2072,7 @@ async fn rest_backend_skill_render_matches_direct_face() {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap();

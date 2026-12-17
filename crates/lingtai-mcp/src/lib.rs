@@ -112,6 +112,9 @@ pub struct MemoryDto {
     /// 未触发 = None = wire 形状零漂移（direct/rest 两形态同 schema）。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub extracted_ids: Option<Vec<String>>,
+    /// 置顶位（人显式置顶的常驻记忆）。**恒在**；旧版 wire 缺键时反序列化回 false。
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 // ---- skill 投影渲染：本体在 skill_render.rs（原生 skills 供给面与 hook 目录的渲染单点）----
@@ -1009,7 +1012,7 @@ impl MemServer {
     /// 入参校验先于授权门（畸形输入零回表）。
     #[tool(
         name = "memory_edit",
-        description = "Propose an edit to an existing memory. Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Do not propose on pending/archived/conflict memories or on other proposals. Auto-review: when the target is in a personal library and auto-approve is on, an edit whose judged confidence reaches the threshold is applied in the same call and the updated target is returned (status=active); every other case returns the pending proposal, linked to the target via an `lt:edit:` source pointer. Team/project libraries and procedural memories always need a human reviewer. Trace either with source_view."
+        description = "Propose an edit to an existing memory. Provide at least one of body/title/tags/confidence — they replace the memory's current values, omitted fields stay. Do not propose on pending/archived/conflict memories or on other proposals. Auto-review: when the target is in a personal library and auto-approve is on, an edit whose judged confidence reaches the threshold is applied in the same call and the updated target is returned (status=active); every other case returns the pending proposal, linked to the target via an `lt:edit:` source pointer. Pinned memories, team/project libraries and procedural memories always need a human reviewer. Trace either with source_view."
     )]
     async fn memory_edit(
         &self,
@@ -1056,7 +1059,7 @@ impl MemServer {
     /// 返回目标行；其余返回 pending 提案行。目标行的角色门同 memory_edit。
     #[tool(
         name = "memory_deprecate",
-        description = "Propose deprecating an existing memory as outdated/wrong. reason is required and becomes the proposal text a human reads. Auto-review: when the target is in a personal library and auto-approve is on, the memory becomes conflict in the same call and the target is returned (status=conflict — excluded from search but traceable). Every other case returns the pending proposal, linked via an `lt:deprecate:` source pointer. Team/project libraries and procedural memories always need a human reviewer."
+        description = "Propose deprecating an existing memory as outdated/wrong. reason is required and becomes the proposal text a human reads. Auto-review: when the target is in a personal library and auto-approve is on, the memory becomes conflict in the same call and the target is returned (status=conflict — excluded from search but traceable). Every other case returns the pending proposal, linked via an `lt:deprecate:` source pointer. Pinned memories, team/project libraries and procedural memories always need a human reviewer."
     )]
     async fn memory_deprecate(
         &self,

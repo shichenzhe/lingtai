@@ -1731,6 +1731,7 @@ mod tests {
                 trigger_at: None,
                 fired_at: None,
                 occurred_at: "2026-11-15T00:00:00.000000000Z".into(),
+                pinned: false,
             }
         }
         let w = SearchWeights {

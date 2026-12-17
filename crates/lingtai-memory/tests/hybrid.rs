@@ -34,6 +34,7 @@ fn sem(title: Option<&str>, body: &str, scope: &str) -> NewMemory {
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 
@@ -1078,6 +1079,7 @@ fn rerank_text_plain_is_embed_text() {
         trigger_at: None,
         fired_at: None,
         occurred_at: "2026-11-21T08:00:00Z".into(),
+        pinned: false,
     };
     for m in [mem(Some("构建约定")), mem(None)] {
         assert_eq!(
@@ -1113,6 +1115,7 @@ fn rerank_text_meta_appends_event_date_and_tags() {
         trigger_at: None,
         fired_at: None,
         occurred_at: created_at.into(),
+        pinned: false,
     };
     assert_eq!(
         SearchEngine::rerank_text(
@@ -5206,6 +5209,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         view: Option<&lingtai_store::backend::ScopeView>,
         range: Option<&lingtai_store::backend::TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         order: lingtai_store::backend::MemoryOrder,
         limit: u32,
         offset: u32,
@@ -5224,6 +5228,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             view,
             range,
             exclude_expired,
+            pinned,
             order,
             limit,
             offset,
@@ -6208,6 +6213,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         view: Option<&lingtai_store::backend::ScopeView>,
         range: Option<&lingtai_store::backend::TimeRange>,
         exclude_expired: bool,
+        pinned: Option<bool>,
         source: Option<&str>,
     ) -> anyhow::Result<u64> {
         lingtai_store::backend::StoreBackend::count_memories_ranged(
@@ -6221,6 +6227,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             view,
             range,
             exclude_expired,
+            pinned,
             source,
         )
         .await

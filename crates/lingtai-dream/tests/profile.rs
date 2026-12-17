@@ -67,6 +67,7 @@ fn new_mem(type_: MemoryType, scope: &str, body: &str, status: MemoryStatus) -> 
         trigger_at: None,
         fired_at: None,
         occurred_at: None,
+        pinned: None,
     }
 }
 
@@ -386,6 +387,7 @@ async fn profile_updates_existing_via_version_chain() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -926,6 +928,7 @@ async fn profile_team_input_excludes_derived_and_personal_libraries() {
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -1116,5 +1119,72 @@ async fn profile_team_subscopes_aggregate_into_team_owner() {
     assert_eq!(
         events.iter().find(|p| p["owner"] == "team:eng").unwrap()["source"],
         "lt:profile:team:eng"
+    );
+}
+
+/// 把一条已有记忆置顶：照旧行重建待写入形态，只把置顶位置真。
+async fn pin(lt: &Lingtai, m: &Memory) {
+    lt.update(
+        &m.id,
+        &NewMemory {
+            type_: m.type_.clone(),
+            scope: m.scope.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            confidence: m.confidence,
+            status: m.status.clone(),
+            tags: m.tags.clone(),
+            sources: m.sources.clone(),
+            expires_at: m.expires_at.clone(),
+            trigger_at: m.trigger_at.clone(),
+            fired_at: m.fired_at.clone(),
+            occurred_at: Some(m.occurred_at.clone()),
+            pinned: Some(true),
+        },
+        "human:hjx",
+        "pin",
+    )
+    .await
+    .unwrap();
+}
+
+/// 画像行被置顶后，画像轮的 upsert 不冲掉置顶位（正文照常更新）。
+#[tokio::test]
+async fn profile_update_keeps_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    seed_mixture(&lt).await;
+    let v1 = lt
+        .add(NewMemory {
+            type_: MemoryType::User,
+            scope: "personal:default".into(),
+            title: None,
+            body: "旧画像：只记录了早期偏好。".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![profile_source("default")],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap();
+    pin(&lt, &v1).await;
+
+    let (_server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.updated, 1, "{report:?}");
+    let rows = profile_rows(&lt).await;
+    assert_eq!(rows.len(), 1, "单键 upsert：不另起新行");
+    assert_eq!(rows[0].id, v1.id);
+    assert!(rows[0].pinned, "置顶位跨画像更新保留");
+    assert_eq!(
+        rows[0].body,
+        "偏好中文回复与简洁代码注释，重视迁移步骤完整性。"
     );
 }

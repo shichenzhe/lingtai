@@ -14,6 +14,7 @@ mod memories_query;
 mod migrations;
 mod occurred_at;
 mod pg_connect;
+mod pinned;
 mod retrieval;
 mod stats_cache;
 mod transcripts;

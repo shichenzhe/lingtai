@@ -120,6 +120,7 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
             trigger_at: None,
             fired_at: None,
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap();
@@ -239,6 +240,7 @@ async fn export_jsonl_kinds_fields_and_headers() {
                     v["occurred_at"].as_str().is_some_and(|s| !s.is_empty()),
                     "occurred_at 恒在"
                 );
+                assert!(v["pinned"].as_bool().is_some(), "pinned 恒在");
                 assert!(v["last_accessed_at"].is_null());
                 // 时间三字段随行（普通行为 null）
                 for k in ["expires_at", "trigger_at", "fired_at"] {
@@ -297,6 +299,7 @@ async fn export_jsonl_memory_rows_carry_time_fields() {
             trigger_at: Some("2026-12-20T09:00:00Z".into()),
             fired_at: Some("2026-12-20T09:00:01Z".into()),
             occurred_at: None,
+            pinned: None,
         })
         .await
         .unwrap()
