@@ -13,6 +13,7 @@ English | [简体中文](README.zh-CN.md)
 ### Memory core
 
 - **Tiered memories**: an offline pipeline distills raw sessions into structured memories — six passes, rollback-able, fully audited
+- **Pinned memories**: any active memory can be pinned by a human — the pinned tier is injected in full at every session start, with a per-item-and-total budget; only humans pin or unpin, the dream pipeline never auto-archives a pinned row, and edits to one await human review (CLI `lingtai memory pin / unpin / pinned`)
 - **Hybrid retrieval**: keyword and semantic roads fused, with optional rerank and query rewrite (results below)
 - **Memory TTL**: every memory may carry an expiry; expired rows vanish, data stays reversible
 - **Prospective memory**: commitments may carry a due trigger — a background scan fires reminders that surface in the session-start injection (TTL's mirror: due-point surfacing vs expiry-point vanishing)

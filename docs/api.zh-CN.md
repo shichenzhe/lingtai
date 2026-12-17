@@ -52,7 +52,7 @@
 | `/api/scope-facets` | GET | 已认证（可见性同列表面） | 去重 scope 清单 `{scopes, meta}`——`meta` 给每个 scope 带显示名（用户姓名 / 团队 / 项目名称），Web UI 各处据此显示友好的范围标签（零手输） |
 | `/api/admin/embed-backfill` | POST | 本人 `personal:<user>` 的 writer（`/api/capture` 同门） | 全库向量回填（记忆与会话段）——幂等；可选 `?batch=`（缺省 32），响应 `{embedded, errors, segments_embedded, segment_errors}`。`?force=true` 是一步**强制重嵌**——用现行嵌入模型重算已有向量（换模型后跑）：每步至多 `batch` 条，先记忆后会话段、各按 id 升序，响应另带 `cursor`；原样回传为 `?force=true&cursor=…` 续跑，直到返回 `null`（连接中断只丢当前步）。`cursor` 不与 `force` 搭配、或游标畸形 → 400 |
 
-**列表**（`GET /api/memories`）参数——`type` / `status` / `scope` / `source` / `tags` / `order` / `limit` / `offset` / `since` / `until` / `include_expired`：
+**列表**（`GET /api/memories`）参数——`type` / `status` / `scope` / `source` / `tags` / `order` / `limit` / `offset` / `since` / `until` / `include_expired` / `pinned`：
 
 - `type`（记忆类型枚举）、`status`（省略 = 不过滤——pending / conflict / archived 行一并返回；generate 等消费方显式传 `status=active`）、`scope`（单值，允许尾星前缀；纯星 → 400）；`limit` 钳制 ≥1、缺省 100；`offset` 缺省 0。分页窗口取在全部谓词过滤后的行集上。
 - `since`/`until`（RFC3339 **必带时区**，闭区间，作用于业务发生时间 `occurred_at`（缺值行回落 `created_at`）；非法 → 400）。
@@ -60,6 +60,7 @@
 - `source`（前缀过滤）：行的 sources 数组存在以该前缀开头的元素即命中（逐字节等值字符窗，无 LIKE 语义——`lt:t:` 尾段 content-addressed hash16 不可枚举，前缀是 transcript 反查硬约束）；走窄路径（行级可见谓词 + status + 分页窗全下推，返回序 id ASC——窄路径不滤 TTL，过期行无视 `include_expired` 照常返回，且忽略 `order=`）；**仅可与 `status` 组合**，与其余任一过滤参数同现 → 400（组合语义未定 fail-closed；唯一例外是 `order=`——接受并静默忽略）；会话详情页「提炼产出」反查专用。
 - **空串守卫**：六个字符串参数（`type`/`status`/`scope`/`source`/`since`/`until`）任一显式传空或纯空白 → 400（`tags` 空串经多值守卫的空段判定同样 400）。省略即不过滤，这是唯一的免过滤方式。
 - `include_expired`（缺省 false）：TTL 过期行默认从列表隐身；`true` 使其显式可见（治理巡检用）。
+- `pinned`（等值过滤）：`true` / `false` 各取一边——人置顶的常驻档（见 [architecture.zh-CN.md](architecture.zh-CN.md) §3.6）；省略 = 不过滤；其它取值（空串、`1`、`TRUE`）→ 400（serde 布尔解析错，不是 wire 枚举）。可与上列除 `source` 外的参数组合（同现 → 400——窄路径不开放组合）。不是排序输入：检索（`/api/search`、MCP `memory_search`）不看 `pinned`——置顶是常驻、不是相关；命中的 DTO 带该位。
 - `order`（排序白名单）：五个 wire 值——`modified_at`（缺省，`modified_at DESC`）、`created_at`（`created_at DESC`）、`created_at_asc`、`confidence`（`confidence DESC`）、`confidence_asc`（裸列名 = 降序直觉缺省，`_asc` 后缀 = 升序）；非法值 → 400；每种排序恒附 `id ASC` tie-break（同时间戳行分页稳定——ULID 随机段使同毫秒插入顺序不定）；喂 Web UI 表头排序（点击循环 升/降/关）。
 - **`X-Total-Count` 响应头**：每次成功列表在分页窗口之外回答过滤后行集总数（GitHub 惯例——窗口元数据与页内行数解耦；Web UI pager 渲染「共 N 条」）；`source` 窄路径经同一契约原语计数，两路一致。
 - **scope facets**（`GET /api/scope-facets`）：从调用者**可见行**取去重 scope 清单 + 逐 scope 显示名（行级可见叠加——普通用户见的是行级可见集：本人的 personal scope 加全部非 private 的 team / project scope；超管/无鉴权见全量），`{"scopes": [...], "meta": {"<scope>": {"name": ...}}}` 字典序，上限 200；`meta` 只列解析得出名称的 scope（用户的 `display_name`，或团队 / 项目档位行的名称）——解析不出的 scope 不出现，界面回落通用标签（`SCOPE_FACET_LIMIT`）；无查询参数（空库 → 空数组）；喂记忆页 scope 下拉——数据取 facet 替代手输 scope（超管 scope-meta 路由是 admin 门，为此用途不可达——刻意取「从可见数据取 facet」形态）。
@@ -74,15 +75,15 @@
 - TTL 语义 = 检索不可见，而非数据删除：过期行默认退出列表与检索，`include_expired=true` 时显式可见，`GET /api/memories/{id}` 仍照常返回该行与字段。
 - `trigger_at`（可选，到期触发记忆）：绝对时间 RFC3339 到期触发时刻，与 `expires_at` 同一单点归一为 UTC——非法 → 400；**不校验「必须未来」**（过去时间合法 = 下轮扫描即触发）；不传 = 普通记忆。行走同一道 pending → 自动审门——pending 行不触发，审批（→ active）后才进扫描面。DTO 携带 `trigger_at` / `fired_at` 且 skip-None（普通记忆不出现 null 键；ack 后两键同时缺席）。TTL 的镜像：`expires_at` 到点 = 消失，`trigger_at` 到点 = 浮现（`memory.due` 事件 + 会话启动到期目录）。
 - `occurred_at`（可选）：这条记忆所述的事发生或被得知的时刻——RFC3339 带时区，与 `expires_at` 同一单点归一为 UTC；非法 → 400；**不校验方向**（过去时间是主用例）；不传 = 取创建时刻。DTO 恒带 `occurred_at`（库内缺值的行读回创建时刻）与 additive 的 `created_at`（Web UI 列表面消费；旧 wire 缺键）。亚微秒输入在同一归一点截到微秒——两后端落库串逐字节相同。
-- **PATCH 编辑面**：传入 `trigger_at` 即重挂触发——`fired_at` 强制重置 null（新触发周期）；不传则两键保旧。`occurred_at` 只有双态：传入即归一设值、不传保留库内现值。**upsert update 分支**同键三态语义与他键一致：传入即归一设值、不传保旧、空串视同缺席（裸 `""` 绝不入库——字典序下会恒 due 的伪触发）。
+- **PATCH 编辑面**：传入 `trigger_at` 即重挂触发——`fired_at` 强制重置 null（新触发周期）；不传则两键保旧。`occurred_at` 只有双态：传入即归一设值、不传保留库内现值。`pinned` 同为双态：传入即设、不传保留库内现值（`null` 视同不传）。**upsert update 分支**同键三态语义与他键一致：传入即归一设值、不传保旧、空串视同缺席（裸 `""` 绝不入库——字典序下会恒 due 的伪触发）。
 
-**PATCH 编辑**（`PATCH /api/memories/{id}`）——body `{type?, title?, body?, tags?, confidence?, expires_at?, trigger_at?, occurred_at?}`：缺键保旧，这里的 `confidence` 按客户端值写入（与写入面不同），`scope` / `status` / `sources` 不可改。任何 PATCH——包括空 `{}`——都会追加一条版本链快照并刷新 `modified_at`。`expires_at` 只能设值或保旧：没有显式清空（改回永续）的通道（传空串是 400，不是清空）。
+**PATCH 编辑**（`PATCH /api/memories/{id}`）——body `{type?, title?, body?, tags?, confidence?, expires_at?, trigger_at?, occurred_at?, pinned?}`：缺键保旧，这里的 `confidence` 按客户端值写入（与写入面不同），`scope` / `status` / `sources` 不可改。任何 PATCH——包括空 `{}`——都会追加一条版本链快照并刷新 `modified_at`；只带 `pinned` 一个键的 PATCH 也是一次编辑（链上 reason 沿用 `edit via PATCH`，不新增常量）。`pinned` 双态：传 `true` / `false` 即置值，不传或 `null` 保留旧值（非布尔值——数字、字符串、对象——是 422；JSON 语法错才是 400）。`expires_at` 只能设值或保旧：没有显式清空（改回永续）的通道（传空串是 400，不是清空）。
 
-**upsert-by-source**（`POST /api/memories/upsert-by-source`）——import 机器 source 写入面，按 `source` 串幂等。body `{source, body, mtime, title?, type?, scope?, tags?, expires_at?, trigger_at?, fired_at?, occurred_at?}`（`mtime` 必填，epoch 秒；`type` 缺省 episodic）；响应 `{id, created, skipped_stale, status}`。门：目标 scope 的 writer——既有行在另一 scope 时，还须同时是该旧 scope 的 writer（不得借 source 键把他人库的条目「接走」）。分支：
+**upsert-by-source**（`POST /api/memories/upsert-by-source`）——import 机器 source 写入面，按 `source` 串幂等。body `{source, body, mtime, title?, type?, scope?, tags?, expires_at?, trigger_at?, fired_at?, occurred_at?, pinned?}`（`mtime` 必填，epoch 秒；`type` 缺省 episodic）；响应 `{id, created, skipped_stale, status}`。门：目标 scope 的 writer——既有行在另一 scope 时，还须同时是该旧 scope 的 writer（不得借 source 键把他人库的条目「接走」）。分支：
 
 - body 全同 → no-op（零副作用；响应读作 `created:false` + `skipped_stale:false`——`unchanged` 不是 wire 取值）；
 - 服务端副本比推送 `mtime` 新 → 跳过旧值（保留服务端版本；响应带 `skipped_stale: true`）；
-- 否则 update——title 为空保留旧值、tags 整体替换、`expires_at` 传入即归一设值、不传保留旧值；`trigger_at` 同款三态（传入即归一设值 / 不传或空串保旧）；`occurred_at` 双态（传入即归一设值 / 不传保旧）；
+- 否则 update——title 为空保留旧值、tags 整体替换、`expires_at` 传入即归一设值、不传保留旧值；`trigger_at` 同款三态（传入即归一设值 / 不传或空串保旧）；`occurred_at` 双态（传入即归一设值 / 不传保旧）；`pinned` 双态（传入即设 / 不传保旧——create 分支同款取值，镜像导入的置顶位往返也走它）；
 - 新 source 受 `[governance] require_approval` 门禁约束——命中范围的写入落 pending，未命中的直接落 active。
 
 **状态裁决**（`POST /api/memories/{id}/status`）——body `{status, reason?}`（`reason` 缺省为 `"status change via REST"`；空串永不进入版本链）。简化状态机：仅 `archived → 任意` 被拒（复活须走 rollback，返回 422），其余转换均合法：
@@ -104,7 +105,7 @@
 - 门沿 `GET /api/memories`：带 `scope=` 时逐段判去星基名 reader；**行级可见视图在场即无条件叠加**（ACL 精确行授根不因前缀段查询放宽子树可见性——与列表/检索面同款两层正交形态）；`now` 取服务端墙钟；
 - 目录上限 200 行、保最老（`DUE_CATALOG_LIMIT` 单源，与 MCP 面共用）；LIMIT 截断发生在行过滤前（不可见行病态堆积可挤占可见行——已记档边界）；逐行渲染（`<id>：<body 首行>（due <trigger_at>）`）单源于 MCP 侧 `render_due_catalog`，`lingtai due` 消费；会话启动 hook 的注入截 30 行（`lingtai due --max-lines`）。不限窗下最老的未 ack 行先占满带上限的列面：`lingtai due` 截断时段尾出一行报未列出的条数（到 200 行上限前是准确数，到上限后写「至少」）——先 ack 掉已处理的，或用 `--due-window-secs` 缩小范围查看其余。
 
-**版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。每行除 `version_no`/`actor`/`reason`/`at` 外带结构化 `snapshot` 对象（additive）：改动前记忆形态的 13 键 JSON 对象（id / type / scope / title / body / confidence / status / tags / sources / created_at / modified_at / last_accessed_at / occurred_at——TTL 与 prospective 三键 `expires_at` / `trigger_at` / `fired_at` 不入快照），供内容 diff（Web UI「对比相邻版本」与回滚摘要消费）；服务端解析，损坏快照降级为 `null` 不炸列表。未知 id 在此答 200 `[]` 而非 404。回滚只覆盖 type / scope / title / body / confidence / status / tags / sources / created_at / occurred_at（列落地前写入的 12 键快照保留该行现值）——不还原这三个未入快照的键（行保留当前 TTL / 触发状态）——未知版本号 → 404。
+**版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。每行除 `version_no`/`actor`/`reason`/`at` 外带结构化 `snapshot` 对象（additive）：改动前记忆形态的 14 键 JSON 对象（id / type / scope / title / body / confidence / status / tags / sources / created_at / modified_at / last_accessed_at / occurred_at / pinned——TTL 与 prospective 三键 `expires_at` / `trigger_at` / `fired_at` 不入快照），供内容 diff（Web UI「对比相邻版本」与回滚摘要消费）；服务端解析，损坏快照降级为 `null` 不炸列表。未知 id 在此答 200 `[]` 而非 404。回滚只覆盖 type / scope / title / body / confidence / status / tags / sources / created_at / occurred_at / pinned（列落地前写入的 12 键快照保留该行现值；置顶列落地前的 13 键快照同样保留该行置顶现值）——不还原这三个未入快照的键（行保留当前 TTL / 触发状态）——未知版本号 → 404。
 
 **门禁提案**——创建独立的 **pending 提案行**；个人库且自动审开启时提案同调用内应用（edit 须编辑后内容判定达阈值，deprecate 不设阈值——见上面两条路由行）、目标随即改动，其余情况提案待审期间目标不动：
 
@@ -165,7 +166,7 @@
 
 检索反馈线已于 2026-12-13 退役（奥卡姆批 B），不设弃用期。它的两条 REST 路由——信号采集与聚合下钻——已摘线，请求答路由层的 404（`tests/retired_feedback.rs` 锁定）；检索也不再落 `memory.exposed` 事件。节号保留，交叉引用不受影响。
 
-- **纠正记忆**：发现记忆有误或过时走门禁提案——MCP `memory_edit` / `memory_deprecate`（§3）或 §1.1 的两条提案路由——落一条 pending 提案行交人工审批；个人库且自动审开启时提案同调用内应用（edit 须编辑后内容判定达阈值，deprecate 不设阈值），团队 / 项目库与 procedural 记忆仍留 pending。
+- **纠正记忆**：发现记忆有误或过时走门禁提案——MCP `memory_edit` / `memory_deprecate`（§3）或 §1.1 的两条提案路由——落一条 pending 提案行交人工审批；个人库且自动审开启时提案同调用内应用（edit 须编辑后内容判定达阈值，deprecate 不设阈值），团队 / 项目库、procedural 与置顶记忆仍留 pending。
 - **采集会话原文**：只走采集单点——REST `POST /api/capture`（§1.1）：`lingtai session ingest` 与会话结束、压缩前两个 hook 的投递进程逐段 POST，serve 的 `[ingest]` 调度器则在进程内直调同一门面方法。MCP 面没有采集工具。
 - **存量事件**：`memory.feedback` / `memory.exposed` 行在审计浏览里仍可读（§1.8）——这两个种类只为读取存量而保留。
 
@@ -396,7 +397,7 @@ HTTP/1.1 409 Conflict
 **导出**（`GET /api/users/{u}/export?format=jsonl|md`，缺省 jsonl）——数据主体本人的数据（Art.20 可携带权）：
 
 - 内容 = `personal:<u>` scope 的**全 status** 记忆（含 pending/conflict/archived——数据主体有权拿到全部）+ `owner=u` 的 transcripts 全字段（指针消费面所需的 id/machine/session_id 在列）；他人行与共享 scope 完全不混入；
-- **jsonl**（`application/x-ndjson`）：首行 `{"kind":"export.meta", username, generated_at, counts}`，随后每行一条——`{"kind":"memory", …}`（17 键——`kind` + `Memory` 全字段，含 `expires_at` / `trigger_at` / `fired_at` / `occurred_at`）/ `{"kind":"transcript", …}` 全字段含 content；
+- **jsonl**（`application/x-ndjson`）：首行 `{"kind":"export.meta", username, generated_at, counts}`，随后每行一条——`{"kind":"memory", …}`（18 键——`kind` + `Memory` 全字段，含 `expires_at` / `trigger_at` / `fired_at` / `occurred_at` / `pinned`）/ `{"kind":"transcript", …}` 全字段含 content；
 - **md**（`text/markdown; charset=utf-8`）：单流——头部（用户/时间/计数）+ 逐记忆 `memory_md` frontmatter 块 + 逐转录 `transcript_md` 块，**不截断**（导出是全量快照；UI 导出的 24k 截断只作用于浏览面，这是两处唯一的有意差异）；
 - 两种形态都返回 `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"`（用户名经白名单折叠，无头注入面）。响应是**原文、不做 redact**（授权态访问，脱敏会破坏用途）；
 - 权限：超管放行；普通用户被服务端强制 `u == 请求者`——他人用户名答 404 且与无行同文案（存在性不泄露）；未认证 401；
@@ -511,12 +512,14 @@ EXISTS (SELECT 1 FROM handoffs h
 | `memory_get` | `(id)` | 读单条；additive `sources_readable` 键 |
 | `memory_add` | `(type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?)` | 写入——`type` 自 2026-12-16 起可选（奥卡姆批 H）：省略 = `episodic`；semantic 的升格归服务端 dream 管线、Agent 不必也不宜自行标注（`user` 画像事实、`procedural` 流程记忆按需）；先落 pending，系统判定置信度 ≥ `[governance] auto_approve_min_confidence` 阈值时同调用内自动批（无鉴权部署未配该阈值：缺省 0.5；判定调用失败则留 pending；`confidence` 不采信——系统判定，无判定器取缺省 0.5；procedural 豁免）；`trigger_at` additive 键 = 到期触发时刻（落库归一 UTC，非法 → `invalid_params`；过去时间合法 = 立即触发；行走同一道 pending → 自动审门——批准后进扫描面）；`occurred_at` additive 键 = 这条记忆所述的事何时发生（落库归一 UTC，非法 → `invalid_params`；不校验方向；不传 = 取创建时刻）；原子化抽取：`[governance] extract_on_add` 开 + body ≥ `extract_min_chars` 字符 → 正文经 LLM 拆为至多 `extract_max_items` 条自包含原子事实，逐条走同一道门（原文行不落库；拆分行继承 `occurred_at`、不带 `trigger_at` / `expires_at`；响应 = 首行 + additive `extracted_ids` 含全部 id）；失败或 <2 条回退原文单条（fail-open） |
 | `source_view` | `(id)` | 聚合回溯：T0 原文 + 记忆指针族 |
-| `memory_edit` | `(id, body?, title?, tags?, confidence?)` | 编辑提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） |
-| `memory_deprecate` | `(id, reason)` | 弃用提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） |
+| `memory_edit` | `(id, body?, title?, tags?, confidence?)` | 编辑提案——个人库自动审在场时同调用内自动应用（置顶目标除外——恒留 pending 交人工审批），其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） |
+| `memory_deprecate` | `(id, reason)` | 弃用提案——个人库自动审在场时同调用内自动应用（置顶目标除外——恒留 pending 交人工审批），其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） |
 | `reminder_ack` | `(id)` | 到期提醒消费确认——归零触发、保留行；幂等 `{acked: n}` |
 | `handoff_list` | `(direction?)` | 发给我的（缺省）/ 我发出的 / 两向的活跃交接单目录，收件箱另含我所在团队的活跃池单；`{handoffs: [瘦身条目]}` |
 | `handoff_get` | `(id)` | 单据全文（随单文档、记忆快照）；不在场或不可见为 null |
 | `handoff_accept` | `(id)` | 受赠人——或认领池单的池团队成员——接手；幂等 `{status, already}`；仅在用户明确同意后调用 |
+
+记忆 DTO（`memory_get` / `memory_add` / `memory_edit` / `memory_deprecate` 的返回）恒带 additive `pinned` 键（布尔；旧 wire 无键读作 false）——Agent 面看得见置顶档、置不了：三个写工具都不带 `pinned` 入参，置顶走 REST `PATCH /api/memories/{id}` 或 CLI 动词 `lingtai memory pin` / `unpin` / `pinned`（置顶档的规则与边界见 [architecture.zh-CN.md](architecture.zh-CN.md) §3.6）。
 
 工具语义：
 
@@ -527,7 +530,7 @@ EXISTS (SELECT 1 FROM handoffs h
   - `retrieval` 是低置信提示 `{hint, reasons, suggestion}`（REST §1.2）——仅 serve `/mcp` 直连形态携带；`lingtai local` 网关恒缺。
 - `memory_get(id)`——携带 additive `sources_readable` 键：存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:` 任一）时为 true。
 - `source_view(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。结果还可能含 `kind:"error"` 条目 `{kind, pointer, error}`——单指针的基础设施失败（传输 / 5xx / 解码）按指针隔离，其余聚合照常成功；403 仍是硬错，404 归 `missing`。经 `lingtai local` 网关时，任一指针原件对调用者不可读会让整个调用失败（典型：团队成员回溯晋升件的 `lt:promote:` 个人库原件）。
-- `memory_edit(id, body?/title?/tags?/confidence?)`——编辑提案：至少一项内容字段，未传字段继承目标现值；目标须是 active 的非提案记忆且尚无未决提案。个人库且自动审开启时提案同调用内应用、返回改后的目标行（编辑后内容判定达阈值时 status=active）；其余情况返回 pending 提案行（`sources` 携 `lt:edit:<目标id>`）——团队 / 项目库与 procedural 目标恒留 pending，判定失败也留 pending。
+- `memory_edit(id, body?/title?/tags?/confidence?)`——编辑提案：至少一项内容字段，未传字段继承目标现值；目标须是 active 的非提案记忆且尚无未决提案。个人库且自动审开启时提案同调用内应用、返回改后的目标行（编辑后内容判定达阈值时 status=active）；其余情况返回 pending 提案行（`sources` 携 `lt:edit:<目标id>`）——团队 / 项目库、procedural 与置顶目标恒留 pending，判定失败也留 pending。
 - `memory_deprecate(id, reason)`——弃用提案：`reason` 必填，即评审人读到的提案文本。个人库且自动审开启时提案同调用内应用、目标行以 status=conflict 返回（退出检索但可溯源；不设阈值）；其余情况返回经 `lt:deprecate:<目标id>` 回链目标的 pending 提案行。
 - `reminder_ack(id)`——到期提醒消费确认：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = memory_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：非超管会话对目标行所在 scope 须有 `admin`（与 REST `POST /api/memories/{id}/ack` 同口径——本人库缺省可用；别的库须在该库的角色是 `admin`（团队 admin 成员，或共享库上的 admin ACL 行——他人个人库上光有 ACL 行不够：这里还有一道 owner 自查门照拦，与 REST 面不同，文案是 `outside operator scope`）；不足 → `invalid_params`）；未知 id → `invalid_params`（memory_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判——中继分工）。
 - `handoff_list(direction?)`——交接单收件箱的 MCP 面：`direction` = `in`（发给我的，缺省）/ `out`（我发出的）/ `all`；其余非空白值 → `invalid_params`，空白视为 `in`（在工具层校验，两形态一致）。只列活跃单（`pending` / `accepted`），新单在前；`in` 面另含发给我所属团队的活跃池单（`to_user` 空、`to_team` 有值）——与 REST §1.6 同一池单支。返回包络 `{handoffs: [...]}`，条目与 REST 列表 DTO 同形（`GET /api/handoffs`，§1.6——`note` 与 `session_refs` 全量，`docs` / `memory_snapshots` 以 `docs_count` / `memory_count` 计数键替代，`to_user` 可空 + `to_team` additive）。`note` 为 `{state, decisions, next_steps, pitfalls}`，各键值是对端建单时写下的字符串或字符串数组。非超管会话只见自己的单；超管与无鉴权会话列全部活跃单（与 REST 无鉴权口径一致）。
@@ -564,7 +567,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - `memory_search`：没传 scope 时检索会话用户可见的全部行（本人库及其项目子 scope、有读权的团队 / 项目库、经 ACL 行开放的他人个人库）——与 REST `/api/search` 同一份答案；传了则对尾星剥离后的段基判 `reader`（去首尾空白，空值拒绝）；
 - `memory_get` / `source_view`：持有行与每个记忆指针条目，对其所在 scope 须有 `reader`。`lt:t:` 会话原文条目只在持有行落在调用方本人的个人库时才解析得出：团队 / 项目库的持有行照旧回 `missing`，他人个人库的持有行（只有显式 ACL 行才读得到）同样回 `missing`——会话原文只跟着库主走（与 REST `/api/transcripts` 同一条属主规则，但没有它的交接单窄放行）；
 - `memory_add`：没传 scope 仍落调用方本人的 `personal:<user>`，并过同一道 `writer` 门（本人库上有显式降权行时拒绝）；传了则对段基判 `writer`；尾星照旧不可存储；
-- `memory_edit` / `memory_deprecate`：目标行须有 `writer`（团队 / 项目库的提案恒留人审）；`reminder_ack`：目标行所在 scope 须有 `admin`。个人库上的 `memory_edit` / `memory_deprecate` / `reminder_ack` 另过一道 owner 自查门——他人个人库上的 ACL 行不足以让那里的行在这里被改（REST 面允许；`memory_add` 没有这道门）；
+- `memory_edit` / `memory_deprecate`：目标行须有 `writer`（团队 / 项目库的提案——以及置顶目标的提案——恒留人审）；`reminder_ack`：目标行所在 scope 须有 `admin`。个人库上的 `memory_edit` / `memory_deprecate` / `reminder_ack` 另过一道 owner 自查门——他人个人库上的 ACL 行不足以让那里的行在这里被改（REST 面允许；`memory_add` 没有这道门）；
 - `handoff_get` / `handoff_accept` 走交接单可见性门（发起人 / 受赠人 / 超管，外加池单 pending/accepted 期间的池团队——其余人得 `null` / not-found 错误，不泄漏在场性），且 `handoff_accept` 仅受赠人或池团队成员可调、超管也不例外；`handoff_list` 对非超管会话收窄到本人的单；
 - 超管/无鉴权会话保持自由、零漂移，`lingtai local` 网关不受影响（工具层不带身份，REST 面按网关持有的 token 判）；且**工具 wire（名称/参数形状/描述）零改动**。
 
@@ -599,8 +602,8 @@ EXISTS (SELECT 1 FROM handoffs h
 | `memory_get` | 读单条记忆 | `id` |
 | `memory_add` | 写入——`type` 可选（省略 = episodic；semantic 升格归服务端，勿自行标注）；先落 pending，再按置信阈值自动审（无鉴权部署缺省 ≥ 0.5）；`extract_on_add` 将长正文拆为至多 `extract_max_items` 条原子事实（additive `extracted_ids`） | `type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?` |
 | `source_view` | 聚合回溯——T0 原文 + 指针族 | `id` |
-| `memory_edit` | 编辑提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） | `id, body?, title?, tags?, confidence?` |
-| `memory_deprecate` | 弃用提案——个人库自动审在场时同调用内自动应用，其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） | `id, reason` |
+| `memory_edit` | 编辑提案——个人库自动审在场时同调用内自动应用（置顶目标除外——恒留 pending 交人工审批），其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） | `id, body?, title?, tags?, confidence?` |
+| `memory_deprecate` | 弃用提案——个人库自动审在场时同调用内自动应用（置顶目标除外——恒留 pending 交人工审批），其余留 pending 交人工审批（提案行继承目标的 `occurred_at`） | `id, reason` |
 | `reminder_ack` | 到期提醒消费确认（幂等） | `id` |
 | `handoff_list` | 发给我的 / 我发出的交接单目录（仅活跃单，收件箱含我所在团队的池单） | `direction?` |
 | `handoff_get` | 单据全文 | `id` |
@@ -648,12 +651,15 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `doctor` | 连通性自检：REST `/api/index` + MCP `/mcp` initialize 握手，任一失败退出码 1 |
 | `install <TARGET>` | 五 target 一键接入客户端——缺省写直连 `/mcp` 条目，`--gateway` 写 stdio 网关形态（见下 install 段）；幂等；落点清单见 [docs/integrations.md](integrations.zh-CN.md) §2.2 |
 | `uninstall <TARGET>` | 对称卸载——只移除 `install` 写入的内容（不动用户其他配置；无已安装内容即幂等无操作） |
-| `memory` | 记忆域名词组——叶命令见下诸行：`add` / `search` / `get` / `view` / `profile` / `import` / `export` |
+| `memory` | 记忆域名词组——叶命令见下诸行：`add` / `search` / `get` / `view` / `profile` / `pin` / `unpin` / `pinned` / `import` / `export` |
 | `memory add <TEXT>` | 经 `POST /api/memories` 写入记忆——先落 pending，随后由服务端自动审（无鉴权部署且未配阈值时，非 procedural 写入直接落 active）；`--type` 缺省 `episodic`；`--title` / `--scope` / `--tags`；成功时末行打印 ULID |
 | `memory search <QUERY>` | 检索（`--type` / `--scope` / `--limit` 缺省 20 / `--csv` / `--json`；默认表格输出含 id 列） |
 | `memory get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
 | `memory view` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200；即已退役 `index` 命令的主路径） |
-| `memory profile` | 画像正文预加载（2026-12-09）：`type=user` active 记忆的紧凑渲染——标题(日期):正文，超 300 字符处截断并给指针；`--limit` 缺省 5；`--scope` 省略 = 不过滤 scope（help 文案 2026-12-12 已对齐）。供 session-start hook 注入画像正文（索引视图只列目录行，否则 agent 得逐条 memory_get） |
+| `memory profile` | 画像正文预加载（2026-12-09）：`type=user` active 记忆的紧凑渲染——标题(日期):正文，超 300 字符处截断并给指针；`--limit` 缺省 5；`--scope` 省略 = 不过滤 scope（help 文案 2026-12-12 已对齐）；`--exclude-pinned`（缺省关）让查询串多带 `pinned=false`——session-start hook 在置顶段有内容时带上，置顶的 user 型只在置顶段出现一次、不占画像名额（不带时取数与改动前逐字节相同）。供 session-start hook 注入画像正文（索引视图只列目录行，否则 agent 得逐条 memory_get） |
+| `memory pin <ID>` | 置顶一条——`PATCH /api/memories/{id}` 请求体只带 `pinned` 一个键（同款一次编辑：版本链快照、reason `edit via PATCH`）；拿回 DTO 后核对置顶位是否等于想要的值——旧 serve 静默丢未知键、回的 DTO 没有该位，CLI 报「服务端没有保存置顶位（版本不支持？）」并非零退出（不谎报成功）；成功打印「已置顶：<id>（<标题>）」（无标题时「无标题」） |
+| `memory unpin <ID>` | 取消置顶——同一单键 PATCH 带 `pinned: false`、同款核对；成功打印「已取消置顶：<id>（<标题>）」（对旧 serve：DTO 缺键读作 false、恰为想要的值，退出 0） |
+| `memory pinned` | 置顶记忆列表——会话启动 hook 置顶段的取数面：按 `created_at_asc` 取 `pinned=true&status=active`（TTL 过期行按列表缺省隐身），客户端再按 DTO 的 `pinned` 过滤一遍（旧 serve 忽略未知查询参数、会回全部 active 行）；逐条全文渲染——`- <id>｜<标题>（<type>，<日期>）`、下一行起缩进正文（日期取业务发生时间 `occurred_at`，与 `memory profile` / `memory view` 同轴）；`--scope`（hook 传 `personal:<user>`）、`--limit` 缺省 50、`--max-chars` 缺省 6000（`0` = 不设预算；单条正文超 800 字符截断并给 memory_get 指针；按列表顺序贪心装填、第一条恒加载）；有未加载的置顶时尾行告知条数与看法；`--usage` 末行给占用读数 |
 | `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：`--format` 取 `auto`（逐文件嗅探）或 `mirror\|cursor-rules\|windsurf\|clinerules\|agents-md\|mem0\|openmemory` 之一；经 `POST /api/memories/upsert-by-source` 入库——目标 scope 命中 `[governance] require_approval` 时落 pending、否则直 active——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §6 |
 | `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属，PG 逃生舱是 pg_dump；`--out` 缺省 `./export`、`--data-dir` 缺省 `./data`、`--transcript-max-chars` 缺省 24000、0 = 不截断，`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `session` | 底账域名词组——`ingest` 与 `flush` 两叶，见下两行 |
@@ -689,7 +695,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 - 键每条唯一：`#<n>` 是文件内拆条序号（整文件条 `#0`）；`rel` 是相对 `--path` 根的路径、分隔符统一 `/`。幂等以「同根重跑」为前提：body 全同的重跑逐条计 `unchanged`、零请求发出；
 - title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）；
-- mirror 格式逐条往返四个可选时间键——frontmatter 里的 `expires:` / `trigger_at:` / `fired_at:` / `occurred_at:`（仅当发生时间 ≠ 创建时间时导出）透传给 upsert-by-source（其余格式都不带）；
+- mirror 格式逐条往返四个可选时间键与置顶位——frontmatter 里的 `expires:` / `trigger_at:` / `fired_at:` / `occurred_at:`（仅当发生时间 ≠ 创建时间时导出）与 `pinned: true`（仅置顶时导出）透传给 upsert-by-source（其余格式都不带）；
 - 元数据注意：body 未变时 upsert 即 no-op——只改已导入条目的 title/tags/scope/type/occurred_at，须先下线旧条目（source 前缀批量下线）再重导；
 - 格式明细与 `##` 拆条语义见 [docs/integrations.md](integrations.zh-CN.md) §6；双向闭环见 §7。
 
