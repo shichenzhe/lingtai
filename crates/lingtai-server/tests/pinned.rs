@@ -73,6 +73,26 @@ async fn req(
     (status, v)
 }
 
+/// 取一个 GET 响应头的值（列表总数走 `X-Total-Count`——置顶列表的 CLI 靠它
+/// 算未加载条数）。
+async fn header_of(app: &axum::Router, uri: &str, name: &str) -> Option<String> {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
 /// 直落一条 active 行（REST save 落 pending，不进缺省列表的 active 过滤）。
 /// episodic 不受 semantic/procedural 的正文 ≥ 10 字符约束（种子短正文）。
 async fn seed(lt: &Lingtai, body: &str, pinned: bool) -> lingtai_types::model::Memory {
@@ -119,6 +139,16 @@ async fn list_filters_by_pinned() {
         .collect();
     bodies.sort_unstable();
     assert_eq!(bodies, ["置顶乙", "置顶甲"], "只回置顶且 active 的两条");
+    assert_eq!(
+        header_of(
+            &app,
+            "/api/memories?pinned=true&status=active",
+            "X-Total-Count"
+        )
+        .await,
+        Some("2".into()),
+        "总数头走同一套过滤栈"
+    );
 
     let (status, v) = req(&app, "GET", "/api/memories?pinned=false", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -141,6 +171,41 @@ async fn list_filters_by_pinned() {
 
     let (status, _) = req(&app, "GET", "/api/memories?source=lt:t:x&pinned=true", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "与 source 不同现");
+
+    // status 与 pinned 是叠加的两个谓词：pending 的置顶行只被 status=pending 取到
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: None,
+        body: "待审的置顶".into(),
+        confidence: 0.6,
+        status: MemoryStatus::Pending,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: Some(true),
+    })
+    .await
+    .unwrap();
+    let (status, v) = req(&app, "GET", "/api/memories?pinned=true&status=active", None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v.as_array().unwrap().len(),
+        2,
+        "pending 的置顶行不进 active：{v}"
+    );
+    let (status, v) = req(
+        &app,
+        "GET",
+        "/api/memories?pinned=true&status=pending",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v.as_array().unwrap().len(), 1, "status 与 pinned 叠加：{v}");
 }
 
 #[tokio::test]
@@ -188,14 +253,14 @@ async fn patch_sets_and_clears_pinned() {
 async fn upsert_by_source_carries_pinned() {
     let dir = DataDir::new();
     let (_lt, app) = state_with(dir.path());
-    // mtime 取远未来（2101 年起）：仲裁拿条目的 modified_at 比请求 mtime，
+    // mtime 取远未来（2100 年起）：仲裁拿条目的 modified_at 比请求 mtime，
     // 取 1970 年的值会被判成旧内容拒更新（skipped_stale），走不到 update 分支。
     // (请求体, 这次是否新建, 这次之后库里置顶行应有几条)
     let calls = [
         (
-            r#"{"source":"lt:import:a","body":"第一版","scope":"personal:hjx","mtime":4102444801,"pinned":true}"#,
+            r#"{"source":"lt:import:a","body":"第一版","scope":"personal:hjx","mtime":4102444801}"#,
             true,
-            1usize,
+            0usize,
         ),
         (
             r#"{"source":"lt:import:a","body":"第二版","scope":"personal:hjx","mtime":4102444802,"pinned":true}"#,
@@ -211,6 +276,12 @@ async fn upsert_by_source_carries_pinned() {
             r#"{"source":"lt:import:a","body":"第四版","scope":"personal:hjx","mtime":4102444804,"pinned":false}"#,
             false,
             0,
+        ),
+        // 新 source 带置顶新建：create 分支也取值
+        (
+            r#"{"source":"lt:import:b","body":"乙条第一版","scope":"personal:hjx","mtime":4102444801,"pinned":true}"#,
+            true,
+            1,
         ),
     ];
     for (body, created, want) in calls {

@@ -442,8 +442,8 @@ impl PgStore {
     }
 
     /// 回滚到指定版本：先读目标快照（缺失 → NotFound），再快照当前行，
-    /// 最后用快照整体覆盖（含 status、created_at 与 occurred_at（快照缺键
-    /// 则保留现值），时间戳解析回写）。
+    /// 最后用快照整体覆盖（含 status、created_at、occurred_at 与 pinned（快照
+    /// 缺键则保留现值），时间戳解析回写）。
     pub(crate) async fn rollback_memory(
         &self,
         id: &str,
@@ -897,7 +897,7 @@ impl PgStore {
     /// 编号多处复用——PG 扩展协议占位稠密性由顺序分配天然满足）。
     /// `not_type`/`not_scope` NOT 排除下推——`type NOT IN ($a,…)`
     /// 与 scope 段列表 OR 的否定外裹 `NOT (…)`（段语法与正面完全一致）；
-    /// None/空列表 = 不排除（否定空集恒真，子句省略）。10 参（含 self）
+    /// None/空列表 = 不排除（否定空集恒真，子句省略）。14 参（含 self）
     /// 见 trait 面 `list_memories_ranged` 的 allow 注记。
     /// 批 3 起 WHERE 构造单源在 [`crate::query_ir::build_memories_where`]
     /// （方言差异面 = [`crate::query_ir::Dialect`]），本函数保留行映射/

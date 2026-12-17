@@ -73,6 +73,50 @@ async fn pinned_survives_status_changes() {
     }
 }
 
+/// 人审通过置顶行上的提案（edit 改正文、deprecate 置 conflict）：应用只动
+/// 正文 / 状态，置顶位保留。
+#[tokio::test]
+async fn pinned_survives_proposal_apply() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut v = nm("提案之前的置顶正文");
+        v.status = MemoryStatus::Active;
+        v.pinned = Some(true);
+        let m = b.add_memory(&v).await.unwrap();
+
+        let edit = b
+            .propose_memory_edit(&m.id, &patch_of("人审通过后改写的正文"))
+            .await
+            .unwrap();
+        let applied = b
+            .apply_memory_proposal(&edit.id, "human:hjx", "approved")
+            .await
+            .unwrap();
+        assert_eq!(applied.body, "人审通过后改写的正文", "[{name}] edit 已应用");
+        assert_eq!(
+            applied.status,
+            MemoryStatus::Active,
+            "[{name}] edit 不动状态"
+        );
+        assert!(applied.pinned, "[{name}] edit 应用后置顶位保留");
+
+        let deprecate = b
+            .propose_memory_deprecation(&m.id, "内容过时")
+            .await
+            .unwrap();
+        let applied = b
+            .apply_memory_proposal(&deprecate.id, "human:hjx", "approved")
+            .await
+            .unwrap();
+        assert_eq!(
+            applied.status,
+            MemoryStatus::Conflict,
+            "[{name}] deprecate 已应用"
+        );
+        assert!(applied.pinned, "[{name}] deprecate 应用后置顶位保留");
+    }
+}
+
 /// 版本快照第 14 键 `pinned`：as-of 取快照里的值；回滚按快照还原。
 #[tokio::test]
 async fn pinned_snapshot_rollback_and_as_of() {

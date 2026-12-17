@@ -469,7 +469,7 @@ impl SqliteStore {
 
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增、
     /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status、created_at、
-    /// occurred_at——快照缺键则保留现值；modified_at 刷新）。版本不存在 → NotFound。
+    /// occurred_at、pinned——快照缺键则保留现值；modified_at 刷新）。版本不存在 → NotFound。
     pub(crate) fn rollback_memory(
         &self,
         id: &str,
@@ -824,10 +824,9 @@ impl SqliteStore {
     }
 }
 
-/// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`
-/// （v21）与 `trigger_at`/`fired_at`（v25）与 `occurred_at`（v28）与
-/// `pinned`（v29）列尾——所有 memories SELECT 统一经 [`MEMORY_COLS`]
-/// 单点附带，与 transcripts 的 owner/purged_at 列尾惯例同族）。
+/// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`（v21）、
+/// `trigger_at`/`fired_at`（v25）、`occurred_at`（v28）、`pinned`（v29）列尾——
+/// 所有 memories SELECT 统一经 [`MEMORY_COLS`] 单点附带（同 transcripts 的列尾惯例）。
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
                            trigger_at, fired_at, occurred_at, pinned";

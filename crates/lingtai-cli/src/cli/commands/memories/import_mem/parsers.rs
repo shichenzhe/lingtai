@@ -914,6 +914,10 @@ created: 2026-11-27T00:00:00Z\nmodified: 2026-11-27T01:00:00Z\n---\n\n\
         let legacy = "---\ntype: episodic\n---\n\n正文\n";
         let es = parse_mirror(Path::new("x.md"), legacy).unwrap();
         assert_eq!(es[0].pinned, None, "旧导出不带该键");
+        // 手改 mirror 写 `pinned: false` → 显式取消（导出侧不产这个取值）
+        let off = "---\ntype: semantic\nscope: personal:hjx\npinned: false\n---\n\n正文\n";
+        let es = parse_mirror(Path::new("x.md"), off).unwrap();
+        assert_eq!(es[0].pinned, Some(false));
     }
 
     // ---- cursor-rules ----

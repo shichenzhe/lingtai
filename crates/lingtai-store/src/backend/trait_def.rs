@@ -95,12 +95,11 @@ pub trait StoreBackend: Send + Sync {
     /// 经双方言 IR `json` 遍历 + IN 下推进 SQL WHERE——M99 REST
     /// `tags=` 面）+ view + range + TTL 全参数化 + 排序键（M113/R7-I③
     /// `?order=` 面——[`MemoryOrder`] 白名单闭集，SQL 片段硬编码）的
-    /// 诚实形态，聚参 struct 反而模糊调用点
-    /// pinned：置顶等值过滤（None = 不过滤），与 status 同栈下推。
-    /// （allow 有意）。exclude_expired：true = 滤
-    /// `expires_at` 过期行（SQL 下推，分页窗口在过滤后行集上取）；缺省
-    /// 调用面（dream/watch/gen 全量拉取）传 `MemoryOrder::ModifiedAtDesc`
-    /// 零漂移——仅 REST 列表端点经查询参数显式传其他序。
+    /// 诚实形态，聚参 struct 反而模糊调用点（allow 有意）。exclude_expired：
+    /// true = 滤 `expires_at` 过期行（SQL 下推，分页窗口在过滤后行集上取）；
+    /// 缺省调用面（dream/watch/gen 全量拉取）传 `MemoryOrder::ModifiedAtDesc`
+    /// 零漂移——仅 REST 列表端点经查询参数显式传其他序。pinned：置顶等值
+    /// 过滤（None = 不过滤），与 status 同栈下推。
     #[allow(clippy::too_many_arguments)]
     async fn list_memories_ranged(
         &self,

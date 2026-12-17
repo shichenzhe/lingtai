@@ -192,6 +192,8 @@ mod tests {
         ];
         let full = render_pinned(&items, 0);
         assert_eq!(full.1, 3, "0 = 不设预算");
+        let (out, loaded) = render_pinned(&items, full.0.chars().count());
+        assert_eq!(loaded, 3, "恰好装满：三条都在\n{out}");
         let (out, loaded) = render_pinned(&items, full.0.chars().count() - 1);
         assert_eq!(loaded, 2, "差一个字符装不下第三条：\n{out}");
         assert!(out.contains("01a｜甲") && out.contains("01b｜乙") && !out.contains("01c｜丙"));

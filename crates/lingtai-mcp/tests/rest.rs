@@ -232,6 +232,34 @@ async fn rest_pinned_fetch_on_legacy_server_is_empty() {
     assert_eq!(total, 0);
 }
 
+/// 响应没带 `X-Total-Count`（或不是数字）：总数回落为过滤后取回的条数。
+#[tokio::test]
+async fn rest_pinned_fetch_without_total_header_counts_loaded_rows() {
+    for header in [None, Some("many")] {
+        let server = MockServer::start().await;
+        let mut pinned = dto_json("01A");
+        pinned["pinned"] = serde_json::json!(true);
+        let mut respond = ResponseTemplate::new(200).set_body_json(serde_json::json!([pinned]));
+        if let Some(v) = header {
+            respond = respond.insert_header("X-Total-Count", v);
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/memories"))
+            .respond_with(respond)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let b = RestBackend {
+            base: reqwest::Url::parse(&server.uri()).unwrap(),
+            auth_token: None,
+            timeout: None,
+        };
+        let (mems, total) = b.pinned_fetch(None, 50).await.unwrap();
+        assert_eq!(mems.len(), 1, "X-Total-Count: {header:?}");
+        assert_eq!(total, 1, "缺头或非数字时总数 = 取回条数（{header:?}）");
+    }
+}
+
 #[tokio::test]
 async fn rest_patch_pinned_sends_only_the_flag() {
     let server = MockServer::start().await;

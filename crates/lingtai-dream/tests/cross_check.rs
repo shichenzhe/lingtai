@@ -1250,7 +1250,13 @@ async fn supersede_pinned_old_downgrades_to_new_suspect() {
     for new_is_dream in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
-        let old = human_active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
+        // 旧条的来源跟着新条走：dream 新条配 dream 旧条（人写旧条会先被来源
+        // 不对称门降级，置顶门得不到检验），人写新条配人写旧条
+        let old = if new_is_dream {
+            active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await
+        } else {
+            human_active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await
+        };
         pin(&lt, &old).await;
         seed_vector(&lt, &old.id, NEAR).await;
         let new = if new_is_dream {
