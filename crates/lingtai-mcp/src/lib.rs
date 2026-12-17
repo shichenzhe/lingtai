@@ -70,6 +70,11 @@ pub struct MemoryDto {
     pub tags: Vec<String>,
     pub sources: Vec<String>,
     pub modified_at: String,
+    /// 创建时刻（RFC3339 UTC 归一串）——additive 键（旧 wire 缺键反序列化
+    /// 回空串）；WebUI「创建」列的消费源（此前列渲染引用不存在的键恒
+    /// 空显示——批 J 挂账修复）。
+    #[serde(default)]
+    pub created_at: String,
     /// 业务发生时间（RFC3339 UTC 归一串）——这条记忆所述的事发生或被得知的
     /// 时刻；库里缺值的行回落创建时刻。**恒在**（不 skip）：Agent 靠它回答「这件事
     /// 什么时候发生」；旧版 wire 缺键时反序列化回空串。
@@ -471,22 +476,26 @@ pub trait MemoryBackend: Send + Sync {
     async fn ack(&self, id: &str, operator: Option<&str>) -> anyhow::Result<u64>;
     /// 交接单目录（仅活跃单 pending / accepted，新单在前）。`me` / `is_super`
     /// 是工具层身份产物：无身份 = 信任态（direct 面取 `DEFAULT_OWNER`，与 REST
-    /// 无鉴权分支同值、非配置 owner；同超管全量）；非超管按 user + direction 收窄。
+    /// 无鉴权分支同值、非配置 owner；同超管全量）；非超管按 user + direction
+    /// 收窄，in 另含本人所属团队池的活跃单（direct 面自查花名册，rest 面
+    /// 由 serve 按呈递 token 判）。
     async fn handoff_list(
         &self,
         direction: &str,
         me: Option<&str>,
         is_super: bool,
     ) -> anyhow::Result<Vec<HandoffBrief>>;
-    /// 交接单详情：不在场或对调用人不可见 → None（同义，不泄漏在场性）。
+    /// 交接单详情：不在场或对调用人不可见 → None（同义，不泄漏在场性）；
+    /// 活跃池单对目标团队成员可见（认领不收窄，done/cancelled 收窄）。
     async fn handoff_get(
         &self,
         id: &str,
         me: Option<&str>,
         is_super: bool,
     ) -> anyhow::Result<Option<HandoffDetail>>;
-    /// 接手（仅受赠人）：已是 accepted → `already: true`（幂等，不落事件）；
-    /// 不可见 → Invalid not found；非受赠人 / 状态机不允许 → Invalid。
+    /// 接手（受赠人 ∨ 未认领池单的目标团队成员——超管不豁免也不剥夺）：
+    /// 已是 accepted → `already: true`（幂等，不落事件）；不可见 →
+    /// Invalid not found；非相关成员 / CAS 未命中 → Invalid。
     async fn handoff_accept(
         &self,
         id: &str,

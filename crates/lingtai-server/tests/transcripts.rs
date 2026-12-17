@@ -546,7 +546,8 @@ async fn seed_handoff(
             from_user: from.into(),
             from_machine: Some(machine.into()),
             from_agent: Some("claude-code".into()),
-            to_user: to.into(),
+            to_user: Some(to.into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({
@@ -1439,6 +1440,111 @@ async fn superuser_writes_transcripts_for_another_owner() {
     let (status, body) = get(&app, "/api/transcripts?owner=default", Some(super_tok)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body.as_array().unwrap().len(), 1, "超管本人一行：{body}");
+}
+
+// ---- 团队池单的 reachable 池单支（团队池批次 Task 4） ----
+
+/// 建池单夹具（store 直建，to_user 缺 / to_team 显式——团队池形态；
+/// session_refs 单项命中 {machine, session}）。
+async fn seed_pool_handoff(
+    lt: &Lingtai,
+    from: &str,
+    team: &str,
+    machine: &str,
+    session: &str,
+) -> HandoffRecord {
+    lt.store
+        .create_handoff(&NewHandoff {
+            from_user: from.into(),
+            from_machine: Some(machine.into()),
+            from_agent: Some("claude-code".into()),
+            to_user: None,
+            to_team: Some(team.into()),
+            to_machine: None,
+            to_agent: None,
+            note: serde_json::json!({
+                "state": "s", "decisions": "d", "next_steps": "n", "pitfalls": "p"
+            }),
+            docs: serde_json::json!([]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([{"machine": machine, "session_id": session}]),
+            parent_handoff_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// 池单 reachable 放行：pending 池单团队成员可读源会话（预览上下文）；
+/// 非成员不放行；认领后非接手成员不放行（池单支只认 pending——to_user
+/// 已物化走第一支）、接手人仍放行。
+#[tokio::test]
+async fn transcript_view_pool_handoff_reachable() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = Arc::clone(&st.lt);
+    let content = "alice 的池单放行原文。";
+    let alice_row = upsert_owner(&lt, "alice", "mac-1", "s-pool", content).await;
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-tr-pool-bootstrap".into()),
+            lt.clone(),
+        )),
+    );
+    let boot = "tok-tr-pool-bootstrap";
+    let tok_bob = create_user_token(&app, boot, "bob").await;
+    let tok_carol = create_user_token(&app, boot, "carol").await;
+    let tok_dave = create_user_token(&app, boot, "dave").await;
+    use lingtai_store::backend::Role;
+    for u in ["bob", "carol"] {
+        lt.store
+            .upsert_team_member("team:x", u, Role::Writer)
+            .await
+            .unwrap();
+    }
+    let h = seed_pool_handoff(&lt, "alice", "team:x", "mac-1", "s-pool").await;
+
+    // 成员（bob / carol）读源会话 → 200 exact（池单 pending 放行）
+    for tok in [&tok_bob, &tok_carol] {
+        let (status, body) = get(
+            &app,
+            &format!("/api/transcripts/{}", alice_row.id),
+            Some(tok),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "团队成员池单放行：{body}");
+        assert_eq!(body["content"], content, "{body}");
+    }
+    // 非成员（dave 零团队）→ 404
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_dave),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "非成员不放行");
+
+    // 认领（bob）后：carol（非接手成员）不放行（池单支只认 pending）；
+    // bob（接手人）走 to_user 第一支仍放行
+    lt.store.claim_handoff(&h.id, "bob", "bob").await.unwrap();
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_carol),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "认领后非接手成员不放行（回到 to+from）"
+    );
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}", alice_row.id),
+        Some(&tok_bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "接手人走 to_user 支仍放行：{body}");
 }
 
 // ---- 压缩边界采集：落库后留 dream 唤醒标记 ----

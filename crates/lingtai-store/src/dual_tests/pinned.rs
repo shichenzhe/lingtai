@@ -171,12 +171,12 @@ async fn pinned_snapshot_rollback_and_as_of() {
     }
 }
 
-/// v30 结构自愈（PG 臂）：版本账已记 30 但 `memories.pinned` 被 DROP
+/// v31 结构自愈（PG 臂）：版本账已记 31 但 `memories.pinned` 被 DROP
 /// → 重连探针重放补列；版本账不动，存量行取缺省 false。
 #[tokio::test]
-async fn pg_pinned_v30_self_heal() {
+async fn pg_pinned_v31_self_heal() {
     let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
-        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v30 自愈 PG 用例跳过");
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v31 自愈 PG 用例跳过");
         return;
     };
     let _g = PG_GUARD.lock().await;
@@ -195,7 +195,7 @@ async fn pg_pinned_v30_self_heal() {
     }
     let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
         .await
-        .expect("v30 残态库重连应走探针自愈而非报错");
+        .expect("v31 残态库重连应走探针自愈而非报错");
     let healed: bool = sqlx::query_scalar("SELECT pinned FROM memories")
         .fetch_one(&s2.pool)
         .await

@@ -1414,12 +1414,14 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
     async fn list_handoffs(
         &self,
         user: &str,
+        my_teams: &[String],
         direction: &str,
         statuses: &[lingtai_types::model::HandoffStatus],
     ) -> anyhow::Result<Vec<lingtai_types::model::HandoffRecord>> {
         lingtai_store::backend::StoreBackend::list_handoffs(
             self.inner.as_ref(),
             user,
+            my_teams,
             direction,
             statuses,
         )
@@ -1438,6 +1440,15 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         actor: &str,
     ) -> anyhow::Result<lingtai_types::model::HandoffRecord> {
         lingtai_store::backend::StoreBackend::set_handoff_status(self.inner.as_ref(), id, to, actor)
+            .await
+    }
+    async fn claim_handoff(
+        &self,
+        id: &str,
+        claimer: &str,
+        actor: &str,
+    ) -> anyhow::Result<lingtai_types::model::HandoffRecord> {
+        lingtai_store::backend::StoreBackend::claim_handoff(self.inner.as_ref(), id, claimer, actor)
             .await
     }
     async fn redirect_handoff(
@@ -1459,6 +1470,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
     async fn handoff_reachable(
         &self,
         to_user: &str,
+        my_teams: &[String],
         row_owner: &str,
         machine: &str,
         session_id: &str,
@@ -1466,6 +1478,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         lingtai_store::backend::StoreBackend::handoff_reachable(
             self.inner.as_ref(),
             to_user,
+            my_teams,
             row_owner,
             machine,
             session_id,

@@ -305,9 +305,12 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         .route("/api/users/{username}/export", get(users_export))
         .route("/api/users/{username}/purge", post(users_purge))
         // （M101 C3）/api/me 自助面——身份取认证态，路径零参数无越权
-        // 面；token 元数据只读 + 档案自编辑（超管管理面保留不动）
+        // 面；token 元数据只读 + 档案自编辑（超管管理面保留不动）；
+        // /api/me/teams = 本人所属团队（团队池批次：前端团队下拉的
+        // 数据源，peers 不含团队 code 的补位端点）
         .route("/api/me/tokens", get(crate::api::me::me_tokens))
         .route("/api/me/peers", get(crate::api::me::me_peers))
+        .route("/api/me/teams", get(crate::api::me::me_teams))
         .route(
             "/api/me/profile",
             get(crate::api::me::me_profile_get).patch(crate::api::me::me_profile_patch),
@@ -665,6 +668,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
         tags: m.tags.clone(),
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
+        created_at: m.created_at.clone(),
         occurred_at: m.occurred_at.clone(),
         expires_at: m.expires_at.clone(),
         // prospective 两读键投影（skip None——

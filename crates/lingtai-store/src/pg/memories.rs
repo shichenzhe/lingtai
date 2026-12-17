@@ -48,7 +48,7 @@ impl PgStore {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc)),
         )
-        .bind(occurred_dt(m, now))
+        .bind(occurred_dt(m, now)?)
         .bind(m.pinned.unwrap_or(false))
         .fetch_one(&self.pool)
         .await
@@ -1000,7 +1000,7 @@ impl PgStore {
 }
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应；v25 起
-/// `trigger_at`/`fired_at`、v29 起 `occurred_at`、v30 起 `pinned` 列尾——所有
+/// `trigger_at`/`fired_at`、v29 起 `occurred_at`、v31 起 `pinned` 列尾——所有
 /// memories SELECT 统一经 [`MEMORY_COLS`] 单点附带）。
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
@@ -1093,7 +1093,7 @@ async fn insert_memory_tx(
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc)),
     )
-    .bind(occurred_dt(m, now))
+    .bind(occurred_dt(m, now)?)
     .bind(m.pinned.unwrap_or(false))
     .fetch_one(&mut **tx)
     .await
@@ -1210,14 +1210,24 @@ pub(super) fn pg_bind_args<'q>(
 }
 
 /// `NewMemory.occurred_at` → TIMESTAMPTZ 绑定值（INSERT 两口共用）：`Some`
-/// 取解析时刻（入参经 `Lingtai::add` 归一；解析失败按缺省，防御性口径同
-/// expires_at）；`None` = 创建时刻（与 created_at 同值）。
-fn occurred_dt(m: &NewMemory, now: DateTime<Utc>) -> DateTime<Utc> {
-    m.occurred_at
-        .as_deref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(now)
+/// 入参经 `Lingtai::add` 归一（解析必成、微秒已钉）；`None` = 创建时刻
+/// （与 created_at 同值）。绕过门面直调的坏串 fail-closed（`Invalid`，
+/// 不再静默回落 now——R-J-23）；成功解析也截到微秒（与 sqlite 落库串
+/// 同形，双后端铁则）。
+fn occurred_dt(m: &NewMemory, now: DateTime<Utc>) -> anyhow::Result<DateTime<Utc>> {
+    match m.occurred_at.as_deref() {
+        None => Ok(now),
+        Some(raw) => {
+            let t = chrono::DateTime::parse_from_rfc3339(raw)
+                .map_err(|e| CoreError::Invalid(format!("occurred_at must be RFC3339: {e}")))?;
+            let micros = t.timestamp_subsec_nanos() / 1_000 * 1_000;
+            Ok(
+                chrono::DateTime::<Utc>::from_timestamp(t.timestamp(), micros)
+                    .ok_or_else(|| CoreError::Invalid("occurred_at out of range".to_string()))?
+                    .with_timezone(&Utc),
+            )
+        }
+    }
 }
 
 /// 行 → Memory（tags/sources 为 JSONB；type/status 坏值 → CoreError::Invalid，

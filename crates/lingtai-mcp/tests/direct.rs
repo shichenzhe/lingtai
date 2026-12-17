@@ -116,6 +116,7 @@ fn dto_serde_roundtrip() {
         tags: vec!["fe".into()],
         sources: vec!["chat:42".into()],
         modified_at: "2026-11-15T08:00:00Z".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
         occurred_at: "2026-11-15T08:00:00Z".into(),
         expires_at: None,
         trigger_at: None,
@@ -2132,12 +2133,14 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
     async fn list_handoffs(
         &self,
         user: &str,
+        my_teams: &[String],
         direction: &str,
         statuses: &[lingtai_types::model::HandoffStatus],
     ) -> anyhow::Result<Vec<lingtai_types::model::HandoffRecord>> {
         lingtai_store::backend::StoreBackend::list_handoffs(
             self.inner.as_ref(),
             user,
+            my_teams,
             direction,
             statuses,
         )
@@ -2156,6 +2159,15 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         actor: &str,
     ) -> anyhow::Result<lingtai_types::model::HandoffRecord> {
         lingtai_store::backend::StoreBackend::set_handoff_status(self.inner.as_ref(), id, to, actor)
+            .await
+    }
+    async fn claim_handoff(
+        &self,
+        id: &str,
+        claimer: &str,
+        actor: &str,
+    ) -> anyhow::Result<lingtai_types::model::HandoffRecord> {
+        lingtai_store::backend::StoreBackend::claim_handoff(self.inner.as_ref(), id, claimer, actor)
             .await
     }
     async fn redirect_handoff(
@@ -2177,6 +2189,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
     async fn handoff_reachable(
         &self,
         to_user: &str,
+        my_teams: &[String],
         row_owner: &str,
         machine: &str,
         session_id: &str,
@@ -2184,6 +2197,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         lingtai_store::backend::StoreBackend::handoff_reachable(
             self.inner.as_ref(),
             to_user,
+            my_teams,
             row_owner,
             machine,
             session_id,
@@ -3891,7 +3905,8 @@ async fn tools_coverage_direct() {
             from_user: "alice".into(),
             from_machine: Some("mac-a".into()),
             from_agent: None,
-            to_user: "default".into(),
+            to_user: Some("default".into()),
+            to_team: None,
             to_machine: Some("mac-b".into()),
             to_agent: None,
             note: serde_json::json!({
@@ -4257,6 +4272,7 @@ fn dto_wire_extracted_ids_additive() {
         tags: vec![],
         sources: vec![],
         modified_at: "2026-12-06T00:00:00Z".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
         occurred_at: "2026-12-06T00:00:00Z".into(),
         expires_at: None,
         trigger_at: None,

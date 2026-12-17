@@ -44,6 +44,7 @@ impl HandoffDto {
             "to_user": r.to_user,
             "to_machine": r.to_machine,
             "to_agent": r.to_agent,
+            "to_team": r.to_team,
             "note": r.note,
             "session_refs": r.session_refs,
             "parent_handoff_id": r.parent_handoff_id,
@@ -128,8 +129,8 @@ pub(crate) async fn handoff_declined(
 /// 忽略，客户端不可声明租户）；`from_machine`/`from_agent` 由 body
 /// 显式给（发起侧机器/代理标注是客户端自述，服务端不自动填）。四个
 /// JSON 列缺位 → Null → store 写入校验拒绝（[`CoreError::Invalid`] →
-/// 400，文案指路）；`to_user` 缺位 → 空串 → store 身份非空校验拒
-/// （400，错误形态统一走 [`error_response`] JSON）。
+/// 400，文案指路）；`to_user`/`to_team` 都缺 → 缺省物化（见
+/// [`handoff_create`]）。
 #[derive(Deserialize)]
 pub(super) struct HandoffCreateRequest {
     #[serde(default)]
@@ -142,6 +143,9 @@ pub(super) struct HandoffCreateRequest {
     to_machine: Option<String>,
     #[serde(default)]
     to_agent: Option<String>,
+    /// 团队池目标（`team:<code>` 全形）；与 `to_user` 互斥（同传 400）。
+    #[serde(default)]
+    to_team: Option<String>,
     #[serde(default)]
     note: serde_json::Value,
     #[serde(default)]
@@ -155,13 +159,59 @@ pub(super) struct HandoffCreateRequest {
     parent_handoff_id: Option<String>,
 }
 
+/// 调用者的所属团队（成员花名册全量过滤 user 列——池单 gate 的成员
+/// 资格判定单源，DAO 不做权限判定）。team 升序去重（花名册契约序；
+/// `(team, user)` 主键下按 user 过滤本无重复，dedup 是防御）。
+pub(crate) async fn my_teams_for(st: &Arc<AppState>, me: &str) -> anyhow::Result<Vec<String>> {
+    let mut teams: Vec<String> = st
+        .lt
+        .store
+        .list_team_members()
+        .await?
+        .into_iter()
+        .filter(|r| r.user == me)
+        .map(|r| r.team)
+        .collect();
+    teams.sort();
+    teams.dedup();
+    Ok(teams)
+}
+
+/// 团队在册判定（`team_project.rs` 的 `Snapshot::team_registered` 同
+/// 思路）：scope_meta 档位行 ∨ team_members 成员行——仅被项目映射引用
+/// 的根是悬空引用，不算在册。
+async fn team_registered(st: &Arc<AppState>, team: &str) -> anyhow::Result<bool> {
+    if st
+        .lt
+        .store
+        .list_team_members()
+        .await?
+        .iter()
+        .any(|m| m.team == team)
+    {
+        return Ok(true);
+    }
+    Ok(st
+        .lt
+        .store
+        .list_scope_meta()
+        .await?
+        .iter()
+        .any(|m| m.scope == team))
+}
+
 /// `POST /api/handoffs`：建交接单。身份沿 owner 身份链
 /// （token 用户名；未鉴权/无鉴权模式恒 [`DEFAULT_OWNER`]，与
-/// transcript_view 同源）；from_user 强制 = 请求者。store 写入校验
-/// （同工作位 / note 四键齐 / docs 与 session_refs 形态 / parent 在场）
-/// 未过 → [`CoreError::Invalid`] → 400。审计事件 `handoff.created`
-/// 随建单成功落库（payload 标识三件套；失败仅 warn——主写已提交，
-/// [`audit_handoff_event`]）。201 + 详情全量 DTO。
+/// transcript_view 同源）；from_user 强制 = 请求者。
+///
+/// 投递目标三态（spec §3.2）：显式 `to_user` 走定向单；显式 `to_team`
+/// 走池单（在册校验，悬空 400——与 parent_handoff_id 悬空同思路）；
+/// 都缺 → 缺省物化「创建者所属唯一团队」（恰一物化 / 零团队 400 指路
+/// 建团队 / 多团队 400 指路显式选）；两者同传 400（一单一个投递目标）。
+/// store 写入校验（同工作位 / note 四键齐 / docs 与 session_refs 形态 /
+/// parent 在场）未过 → [`CoreError::Invalid`] → 400。审计事件
+/// `handoff.created` 随建单成功落库（payload 标识三件套；失败仅 warn
+/// ——主写已提交，[`audit_handoff_event`]）。201 + 详情全量 DTO。
 pub(super) async fn handoff_create(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -172,13 +222,58 @@ pub(super) async fn handoff_create(
         .as_ref()
         .map(|Extension(ctx)| ctx.user.clone())
         .unwrap_or_else(|| DEFAULT_OWNER.to_string());
+    // 空串目标视同缺省（`" "` 不归一：非空判定不 trim，会走定向，
+    // store trim 后判「都空」落 400）
+    let has_user = req.to_user.as_deref().is_some_and(|s| !s.is_empty());
+    let has_team = req.to_team.as_deref().is_some_and(|s| !s.is_empty());
+    let (to_user, to_team) = match (has_user, has_team) {
+        (true, true) => {
+            return error_response(anyhow::Error::new(CoreError::Invalid(
+                "handoff to_user 与 to_team 互斥（一单一个投递目标，不得同传）".to_string(),
+            )));
+        }
+        (true, false) => (req.to_user.clone(), None),
+        (false, true) => {
+            let team = req.to_team.clone().expect("has_team 已判非空");
+            match team_registered(&st, &team).await {
+                Ok(true) => (None, Some(team)),
+                Ok(false) => {
+                    return error_response(anyhow::Error::new(CoreError::Invalid(format!(
+                        "handoff to_team {team:?} 团队不存在（先建团队或核对团队代码）"
+                    ))));
+                }
+                Err(e) => return error_response(e),
+            }
+        }
+        (false, false) => {
+            let teams = match my_teams_for(&st, &me).await {
+                Ok(t) => t,
+                Err(e) => return error_response(e),
+            };
+            match teams.len() {
+                1 => (None, Some(teams.into_iter().next().expect("len == 1"))),
+                0 => {
+                    return error_response(anyhow::Error::new(CoreError::Invalid(
+                        "handoff 未指定投递目标，且创建者不属于任何团队（先建团队或显式指定 to_user）"
+                            .to_string(),
+                    )));
+                }
+                n => {
+                    return error_response(anyhow::Error::new(CoreError::Invalid(format!(
+                        "handoff 未指定投递目标，且创建者属 {n} 个团队（多团队成员须显式选 to_team）"
+                    ))));
+                }
+            }
+        }
+    };
     let nh = NewHandoff {
         from_user: me,
         from_machine: req.from_machine,
         from_agent: req.from_agent,
-        to_user: req.to_user.unwrap_or_default(),
+        to_user,
         to_machine: req.to_machine,
         to_agent: req.to_agent,
+        to_team,
         note: req.note,
         docs: req.docs,
         memory_snapshots: req.memory_snapshots,
@@ -236,7 +331,8 @@ fn parse_handoff_statuses(spec: Option<&str>) -> Result<Vec<HandoffStatus>, Core
 }
 
 /// `GET /api/handoffs`：交接单列表。**己方单** = `from_user==me
-/// OR to_user==me`（direction 过滤方向；缺省 all）；**超管**
+/// OR to_user==me`（direction 过滤方向；缺省 all）+ 池单支（`to_team`
+/// 命中本人所属团队且单活跃——收件箱 `in` 含、发件箱 `out` 不含）；**超管**
 /// （[`AuthContext`] 的 `is_super`——users 面先例，DB `is_admin` 进身份
 /// 时已归一）走 `list_handoffs_all` 全量（合法 direction 值不参与过滤，
 /// 但非法值不再被静默忽略）；无鉴权信任态同超管全量（`management_denied`
@@ -275,9 +371,15 @@ pub(super) async fn handoff_list(
             st.lt.store.list_handoffs_all(&statuses).await
         }
         Some(ctx) => {
+            // 池单支的成员资格（花名册预过滤，DAO 不做权限判定）；
+            // 超管全量分支不查花名册（无谓查询）
+            let my_teams = match my_teams_for(&st, &ctx.user).await {
+                Ok(t) => t,
+                Err(e) => return error_response(e),
+            };
             st.lt
                 .store
-                .list_handoffs(&ctx.user, direction, &statuses)
+                .list_handoffs(&ctx.user, &my_teams, direction, &statuses)
                 .await
         }
     };
@@ -291,9 +393,34 @@ pub(super) async fn handoff_list(
     }
 }
 
+/// 池单团队可见支（可见性门的 additive 扩形，spec §3.3）：`to_team`
+/// 命中调用者所属团队 ∧ 单活跃（pending/accepted）。**不判 `to_user`
+/// 是否已物化**——「认领不收窄、收权才收窄」：认领后（accepted）
+/// 团队仍可见（变的只是所有权），done/cancelled 才收窄回 from/to/超管
+/// （与 store `list_handoffs` 池单支同口径）。
+fn pool_team_visible(rec: &HandoffRecord, my_teams: &[String]) -> bool {
+    matches!(rec.status, HandoffStatus::Pending | HandoffStatus::Accepted)
+        && rec
+            .to_team
+            .as_deref()
+            .is_some_and(|t| my_teams.iter().any(|x| x == t))
+}
+
+/// 可见性门（详情 / 动作公共谓词）：`is_super ∨ from==me ∨ to==me ∨
+/// 池单团队支`——定向单（`to_team` 缺）零变化；池单认领后 to_user 已
+/// 物化，from/to 两支自然接管（团队支叠加保留，持续可见）。
+fn handoff_visible(rec: &HandoffRecord, me: &str, is_super: bool, my_teams: &[String]) -> bool {
+    is_super
+        || rec.from_user == me
+        || rec.to_user.as_deref() == Some(me)
+        || pool_team_visible(rec, my_teams)
+}
+
 /// `GET /api/handoffs/{id}`：交接单详情。**from/to/超管可读**
-/// （`from_user==me OR to_user==me OR is_super`；无鉴权信任态同超管）；
-/// 越权 404 与无行同文案同码（存在性不泄露，transcript_not_found 先例
+/// （`from_user==me OR to_user==me OR is_super`；无鉴权信任态同超管），
+/// 再叠池单团队支（`to_team` 命中本人团队且活跃——见
+/// [`pool_team_visible`]，成员资格 = 花名册过滤，超管短路不查）；越权
+/// 404 与无行同文案同码（存在性不泄露，transcript_not_found 先例
 /// ——行级口径）。响应 = 全量 DTO（[`HandoffDto::of_record`]，docs/
 /// memory_snapshots 原文整附）+ additive 键 `declined`：自 events 回查
 /// 最近一条 `handoff.declined` 且 payload.id==该单的事件（`{reason, at}`
@@ -308,8 +435,17 @@ pub(super) async fn handoff_detail(
         Some(Extension(ctx)) => (ctx.user, ctx.is_super),
         None => (DEFAULT_OWNER.to_string(), true),
     };
+    // 超管短路花名册查询（门里 is_super 先中，池单支永不需要）
+    let my_teams = if is_super {
+        Vec::new()
+    } else {
+        match my_teams_for(&st, &me).await {
+            Ok(t) => t,
+            Err(e) => return error_response(e),
+        }
+    };
     match st.lt.store.get_handoff(&id).await {
-        Ok(Some(rec)) if is_super || rec.from_user == me || rec.to_user == me => {
+        Ok(Some(rec)) if handoff_visible(&rec, &me, is_super, &my_teams) => {
             let mut dto = HandoffDto::of_record(&rec);
             match handoff_declined(&st, &id).await {
                 Ok(d) => dto["declined"] = d.unwrap_or(serde_json::Value::Null),
@@ -317,7 +453,7 @@ pub(super) async fn handoff_detail(
             }
             (StatusCode::OK, Json(dto)).into_response()
         }
-        // 无行 / 越权（from/to/超管门槛不过）→ 同 404，不区分不泄漏
+        // 无行 / 越权（可见性门槛不过）→ 同 404，不区分不泄漏
         Ok(_) => handoff_not_found(&id),
         Err(e) => error_response(e),
     }
@@ -368,16 +504,17 @@ fn handoff_action_store_err(id: &str, e: anyhow::Error) -> Response {
 }
 
 /// 动作端点公共前置：身份解析（无鉴权信任态同超管——[`handoff_detail`]
-/// 同源）+ 读行 + **可见性门**（非 from/to/超管 → 404 与无行同文案，
-/// 存在性不泄露）+ actor（有身份 `human:<user>`，信任态
-/// `x-lingtai-actor` 头 / `human:anonymous`——[`user_mgmt_actor`]）。
-/// 返回（行, me, is_super, actor）或已成形错误响应。
+/// 同源）+ 读行 + **可见性门**（[`handoff_visible`]——非相关方/非本队
+/// 成员 → 404 与无行同文案，存在性不泄露）+ actor（有身份 `human:<user>`，
+/// 信任态 `x-lingtai-actor` 头 / `human:anonymous`——[`user_mgmt_actor`]）
+/// 另带本人所属团队（池单支角色判定的输入，超管短路不查花名册）。
+/// 返回（行, me, is_super, actor, my_teams）或已成形错误响应。
 pub(crate) async fn handoff_action_ctx(
     st: &Arc<AppState>,
     auth: &Option<Extension<AuthContext>>,
     headers: &HeaderMap,
     id: &str,
-) -> Result<(HandoffRecord, String, bool, String), Response> {
+) -> Result<(HandoffRecord, String, bool, String, Vec<String>), Response> {
     let (me, is_super) = match auth {
         Some(Extension(ctx)) => (ctx.user.clone(), ctx.is_super),
         None => (DEFAULT_OWNER.to_string(), true),
@@ -387,11 +524,20 @@ pub(crate) async fn handoff_action_ctx(
         Ok(None) => return Err(handoff_not_found(id)),
         Err(e) => return Err(error_response(e)),
     };
-    if !(is_super || rec.from_user == me || rec.to_user == me) {
+    // 超管短路花名册查询（is_super 先中，池单支永不需要）
+    let my_teams = if is_super {
+        Vec::new()
+    } else {
+        match my_teams_for(st, &me).await {
+            Ok(t) => t,
+            Err(e) => return Err(error_response(e)),
+        }
+    };
+    if !handoff_visible(&rec, &me, is_super, &my_teams) {
         return Err(handoff_not_found(id));
     }
     let actor = user_mgmt_actor(auth, headers);
-    Ok((rec, me, is_super, actor))
+    Ok((rec, me, is_super, actor, my_teams))
 }
 
 /// handoff.* 审计事件落库（失败仅 warn 不阻断——[`audit_user_event`] 同
@@ -413,34 +559,58 @@ pub(crate) async fn audit_handoff_event(
     }
 }
 
-/// handoff 动作公共 payload 键：标识三件套（id/from_user/to_user）——
-/// redirected 另附 old_to/new_to、declined 另附 reason，均不含快照内容。
+/// handoff 动作公共 payload 键：标识四键（id/from_user/to_user/to_team）
+/// ——redirected 另附 old_to/new_to、declined 另附 reason，均不含快照内容。
 pub(crate) fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
     rec.event_payload()
 }
 
-/// `POST /api/handoffs/{id}/accept`：受赠人接手。**仅 to**（from/超管
-/// 非 to → 403）；仅 pending（重复 accept / 终态再动 → store 状态机拒
-/// → 409）。审计 `handoff.accepted`。200 + 全量 DTO。
+/// `POST /api/handoffs/{id}/accept`：接手。**仅受赠人 ∨ 认领前池单的
+/// 本队成员**（角色门 `to==me ∨ (to_user.is_none() ∧ to_team ∈ 本队)`
+/// ——from/超管非受赠人 → 403，recipient-only，is_super 不豁免，沿既有
+/// 口径；已认领单 to_user 已物化，非接手成员落 403）。认领换 CAS 契约
+/// [`StoreBackend::claim_handoff`]（认领原子竞争安全：并发认领一人
+/// 200、落败方经 Invalid 后回读现态判 403（I-1——to_user 已非本人）；
+/// 本人重复认领 / 受赠人重复 accept 409，幂等口径与定向单重复 accept
+/// 一致——rest 网关的 `already:true` 回查兼容零改动，403 不进折判）。
+/// 审计 `handoff.accepted`。200 + 全量 DTO。
 pub(super) async fn handoff_accept(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (rec, me, _is_super, actor) = match handoff_action_ctx(&st, &auth, &headers, &id).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
+    let (rec, me, is_super, actor, my_teams) =
+        match handoff_action_ctx(&st, &auth, &headers, &id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    // Important-1：超管短路留下的空 my_teams 会让「恰是目标团队花名册
+    // 成员的超管」在池单认领门落 403——spec §3.3 角色门公式对超管同样
+    // 成立（成员资格来自花名册，与 is_super 无关）。仅此窄形（超管 ∧
+    // 未认领池单 ∧ 短路列表）补查一次，正常路径零开销
+    let my_teams = if is_super && rec.to_user.is_none() && my_teams.is_empty() {
+        match my_teams_for(&st, &me).await {
+            Ok(t) => t,
+            Err(e) => return error_response(e),
+        }
+    } else {
+        my_teams
     };
-    if rec.to_user != me {
-        return handoff_forbidden(format!("handoff {id}: accept 仅受赠人（to_user）可操作"));
+    // 角色门（spec §3.3，含 to_user.is_none——认领前才可团队认领；已认领
+    // 单 to_user 已物化，非接手成员落 403 而非 409）
+    let can_claim = rec.to_user.as_deref() == Some(me.as_str())
+        || (rec.to_user.is_none()
+            && rec
+                .to_team
+                .as_deref()
+                .is_some_and(|t| my_teams.iter().any(|x| x == t)));
+    if !can_claim {
+        return handoff_forbidden(format!(
+            "handoff {id}: accept 仅受赠人（to_user）或池单团队成员可操作"
+        ));
     }
-    match st
-        .lt
-        .store
-        .set_handoff_status(&id, HandoffStatus::Accepted, &actor)
-        .await
-    {
+    match st.lt.store.claim_handoff(&id, &me, &actor).await {
         Ok(updated) => {
             audit_handoff_event(
                 &st,
@@ -451,24 +621,51 @@ pub(super) async fn handoff_accept(
             .await;
             (StatusCode::OK, Json(HandoffDto::of_record(&updated))).into_response()
         }
-        Err(e) => handoff_action_store_err(&id, e),
+        Err(e) => {
+            // I-1（终审）：Invalid 后回读现态——to_user 已非本人（并发认领
+            // 落败方 / 受赠人被改派后 accept）→ 403。rest 网关的幂等面把
+            // 409+现态 accepted 折成 already:true 假成功，认领落败方经
+            // `lingtai local` 会拿到「自己已接手」的假回执——403 不进
+            // 该折判，透传为错误。to_user 仍是本人（认领人 / 受赠人重复
+            // accept）维持 409，幂等折判兼容零改动；回读失败不掩盖原始
+            // 错误（走原映射）。
+            if matches!(e.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_)))
+                && let Ok(Some(cur)) = st.lt.store.get_handoff(&id).await
+                && cur.to_user.as_deref().is_some_and(|u| u != me.as_str())
+            {
+                return handoff_forbidden(format!(
+                    "handoff {id}: accept 仅受赠人（to_user）或池单团队成员可操作\
+                     （单据已被 {} 接手）",
+                    cur.to_user.as_deref().unwrap_or_default()
+                ));
+            }
+            handoff_action_store_err(&id, e)
+        }
     }
 }
 
-/// `POST /api/handoffs/{id}/done`：完成收权。**to|from|超管 三方均可**
-/// （可见性门即角色门——能看见这单的三方就是收权的相关方，越权者已在
-/// [`handoff_action_ctx`] 落 404）；仅当前 accepted（pending/终态 →
-/// store 状态机拒 → 409）。审计 `handoff.done`。200 + 全量 DTO。
+/// `POST /api/handoffs/{id}/done`：完成收权。**第二道角色门
+/// `to|from|超管`**——可见性门对池单扩到了团队，收权不随之扩（done 是
+/// 收权动作，相关方 = 移交双方 + 超管；池单的团队可见是「旁观可见」非
+/// 「收权相关」——对「可见性门即角色门」的一次窄破例，spec §3.3；对
+/// 定向单零变化：可见三方恰为角色三方）；仅当前 accepted（pending/终态
+/// → store 状态机拒 → 409）。审计 `handoff.done`。200 + 全量 DTO。
 pub(super) async fn handoff_done(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (_rec, _me, _is_super, actor) = match handoff_action_ctx(&st, &auth, &headers, &id).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (rec, me, is_super, actor, _my_teams) =
+        match handoff_action_ctx(&st, &auth, &headers, &id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    if !(is_super || rec.from_user == me || rec.to_user.as_deref() == Some(me.as_str())) {
+        return handoff_forbidden(format!(
+            "handoff {id}: done 仅移交双方（from/to）或超管可操作"
+        ));
+    }
     match st
         .lt
         .store
@@ -499,10 +696,11 @@ pub(super) async fn handoff_cancel(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (rec, me, is_super, actor) = match handoff_action_ctx(&st, &auth, &headers, &id).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (rec, me, is_super, actor, _my_teams) =
+        match handoff_action_ctx(&st, &auth, &headers, &id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     if !(is_super || rec.from_user == me) {
         return handoff_forbidden(format!(
             "handoff {id}: cancel 仅发起人（from_user）或超管可操作"
@@ -584,10 +782,11 @@ pub(super) async fn handoff_redirect(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let (rec, me, is_super, actor) = match handoff_action_ctx(&st, &auth, &headers, &id).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (rec, me, is_super, actor, _my_teams) =
+        match handoff_action_ctx(&st, &auth, &headers, &id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     let authorized = match rec.status {
         HandoffStatus::Pending => is_super || rec.from_user == me,
         HandoffStatus::Accepted => is_super,
@@ -642,9 +841,10 @@ pub(super) async fn handoff_redirect(
 
 /// `POST /api/handoffs/{id}/decline`：受赠人拒收。**仅 to 且 pending**
 /// （from/超管非 to → 403；非 pending → 409——decline 只配待接手态）；
-/// 单**保持 pending**（拒收是表态不改状态：受赠人不接手，发起人可改派
-/// 或撤单）。审计 `handoff.declined`（含 reason）——详情 `declined`
-/// additive 键即回查本事件（[`handoff_declined`]）。
+/// 池单 `to_user` 恒空 → 恒 403（角色门不特判——「不认领就是不动它」，
+/// spec §二非目标）；单**保持 pending**（拒收是表态不改状态：受赠人不
+/// 接手，发起人可改派或撤单）。审计 `handoff.declined`（含 reason）
+/// ——详情 `declined` additive 键即回查本事件（[`handoff_declined`]）。
 ///
 /// 与其余四动作的审计旁路口径不同：decline 无 store 状态转移，**事件即
 /// 本动作的全部写面**——落库失败 → 500（动作未生效，客户端可见可重试），
@@ -657,11 +857,12 @@ pub(super) async fn handoff_decline(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let (rec, me, _is_super, actor) = match handoff_action_ctx(&st, &auth, &headers, &id).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    if rec.to_user != me {
+    let (rec, me, _is_super, actor, _my_teams) =
+        match handoff_action_ctx(&st, &auth, &headers, &id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    if rec.to_user.as_deref() != Some(me.as_str()) {
         return handoff_forbidden(format!("handoff {id}: decline 仅受赠人（to_user）可操作"));
     }
     if rec.status != HandoffStatus::Pending {

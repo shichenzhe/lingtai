@@ -668,14 +668,16 @@ impl StoreBackend for SqliteStore {
     async fn list_handoffs(
         &self,
         user: &str,
+        my_teams: &[String],
         direction: &str,
         statuses: &[HandoffStatus],
     ) -> anyhow::Result<Vec<HandoffRecord>> {
         let store = self.clone();
         let user = user.to_string();
+        let my_teams = my_teams.to_vec();
         let direction = direction.to_string();
         let statuses = statuses.to_vec();
-        on_blocking_pool(move || store.list_handoffs(&user, &direction, &statuses)).await
+        on_blocking_pool(move || store.list_handoffs(&user, &my_teams, &direction, &statuses)).await
     }
 
     async fn list_handoffs_all(
@@ -699,6 +701,19 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.set_handoff_status(&id, to, &actor)).await
     }
 
+    async fn claim_handoff(
+        &self,
+        id: &str,
+        claimer: &str,
+        actor: &str,
+    ) -> anyhow::Result<HandoffRecord> {
+        let store = self.clone();
+        let id = id.to_string();
+        let claimer = claimer.to_string();
+        let actor = actor.to_string();
+        on_blocking_pool(move || store.claim_handoff(&id, &claimer, &actor)).await
+    }
+
     async fn redirect_handoff(
         &self,
         id: &str,
@@ -717,17 +732,19 @@ impl StoreBackend for SqliteStore {
     async fn handoff_reachable(
         &self,
         to_user: &str,
+        my_teams: &[String],
         row_owner: &str,
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<bool> {
         let store = self.clone();
         let to_user = to_user.to_string();
+        let my_teams = my_teams.to_vec();
         let row_owner = row_owner.to_string();
         let machine = machine.to_string();
         let session_id = session_id.to_string();
         on_blocking_pool(move || {
-            store.handoff_reachable(&to_user, &row_owner, &machine, &session_id)
+            store.handoff_reachable(&to_user, &my_teams, &row_owner, &machine, &session_id)
         })
         .await
     }

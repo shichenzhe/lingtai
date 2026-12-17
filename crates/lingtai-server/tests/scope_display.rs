@@ -376,3 +376,57 @@ async fn me_peers_lists_teammates_and_self_only() {
     let resp = bearer(&app, "", "GET", "/api/me/peers", "").await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+// ---- /api/me/teams：本人所属团队（团队池批次 Task 4） ----
+
+/// 本人所属团队 `{teams: [{team, role}]}`：team 升序（花名册契约序）、
+/// role 随花名册行；零团队空数组；无身份 401。
+#[tokio::test]
+async fn me_teams_lists_my_teams_sorted() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let dana = create_named(&app, BOOTSTRAP, "dana", None).await;
+    let erin = create_named(&app, BOOTSTRAP, "erin", None).await;
+    use lingtai_store::backend::Role;
+    for (team, user, role) in [
+        ("team:gamma", "dana", Role::Writer),
+        ("team:alpha", "dana", Role::Reader),
+    ] {
+        lt.store.upsert_team_member(team, user, role).await.unwrap();
+    }
+
+    // dana：两团队按 team 升序、role 随行
+    let resp = bearer(&app, &dana, "GET", "/api/me/teams", "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "有身份应 200");
+    let v = json_body(resp).await;
+    let teams: Vec<(String, String)> = v["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["team"].as_str().unwrap().to_string(),
+                t["role"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        teams,
+        vec![
+            ("team:alpha".to_string(), "reader".to_string()),
+            ("team:gamma".to_string(), "writer".to_string()),
+        ],
+        "team 升序且 role 随花名册行：{v}"
+    );
+
+    // erin 零团队 → 空数组（形态与有团队一致，前端免分流）
+    let resp = bearer(&app, &erin, "GET", "/api/me/teams", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["teams"], serde_json::json!([]), "零团队空数组：{v}");
+
+    // 无身份 401（me 面口径）
+    let resp = bearer(&app, "", "GET", "/api/me/teams", "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}

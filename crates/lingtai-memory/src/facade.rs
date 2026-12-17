@@ -806,7 +806,7 @@ impl Lingtai {
             .await?;
         let mut out = String::new();
         for m in &mems {
-            let date = m.modified_at.split('T').next().unwrap_or("");
+            let date = m.occurred_at.split('T').next().unwrap_or("");
             out.push_str(&format!(
                 "- [{}] memories/{} · {} · {}\n",
                 export::label(m),

@@ -825,7 +825,7 @@ impl SqliteStore {
 }
 
 /// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`（v21）、
-/// `trigger_at`/`fired_at`（v25）、`occurred_at`（v28）、`pinned`（v29）列尾——
+/// `trigger_at`/`fired_at`（v25）、`occurred_at`（v28）、`pinned`（v30）列尾——
 /// 所有 memories SELECT 统一经 [`MEMORY_COLS`] 单点附带（同 transcripts 的列尾惯例）。
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
@@ -900,8 +900,13 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
     let id = new_ulid();
     let now = now_rfc3339();
     // 缺省（None）= 创建时刻：与 created_at 同一个 now，导出面据此
-    // 判「发生时间 ≠ 创建时间才写键」不误判
-    let occurred_at = m.occurred_at.clone().unwrap_or_else(|| now.clone());
+    // 判「发生时间 ≠ 创建时间才写键」不误判。Some 串经门面同款归一
+    // （微秒钉 + 9 位定长，坏串 Invalid——与 PG 侧 fail-closed 等价，
+    // 绕过门面的直调两后端同行为）
+    let occurred_at = match m.occurred_at.as_deref() {
+        None => now.clone(),
+        Some(raw) => crate::backend::normalize_occurred_at(raw)?,
+    };
     let pinned = m.pinned.unwrap_or(false);
     conn.execute(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \

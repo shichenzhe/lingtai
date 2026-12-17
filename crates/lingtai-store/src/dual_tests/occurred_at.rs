@@ -3,7 +3,7 @@
 
 use super::harness::*;
 use crate::backend::{KnnFilter, MemoryOrder, StoreBackend, TimeRange};
-use lingtai_types::model::MemoryStatus;
+use lingtai_types::model::{CoreError, MemoryStatus};
 
 const EARLY: &str = "2024-03-12T01:00:00.000000000Z";
 const LATER: &str = "2025-05-06T07:08:09.000000000Z";
@@ -420,5 +420,42 @@ async fn occurred_at_time_filter_axis_list_and_knn() {
             got.sort();
             assert_eq!(got, want_sorted, "[{name}] knn 时间谓词：{label}");
         }
+    }
+}
+
+/// 批 J 挂账（R-J-23 第一处）：绕过门面直调 store 的坏串 fail-closed——
+/// 两后端同报 `Invalid`（PG 旧为静默回落 now、sqlite 旧为原样落库）。
+#[tokio::test]
+async fn occurred_at_bad_input_fails_closed_both_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut bad = nm("坏发生时间串的记忆正文");
+        bad.occurred_at = Some("not-a-date".into());
+        let err = b.add_memory(&bad).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("occurred_at") && msg.contains("RFC3339"),
+            "[{name}] 文案含键名与格式指引：{msg}"
+        );
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "[{name}] 应 Invalid：{msg}"
+        );
+    }
+}
+
+/// 批 J 挂账（R-J-23 第二处）：亚 µs 输入跨后端钉到微秒——两后端
+/// 落库读回逐字节同串（第 7 位小数被裁，不再随 PG timestamptz 精度漂移）。
+#[tokio::test]
+async fn occurred_at_submicrosecond_pinned_to_micros_both_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut sub = nm("亚微秒发生时间的记忆正文");
+        sub.occurred_at = Some("2024-03-12T01:00:00.1234567Z".into());
+        let m = b.add_memory(&sub).await.unwrap();
+        assert_eq!(
+            m.occurred_at, "2024-03-12T01:00:00.123456000Z",
+            "[{name}] 第 7 位小数截到微秒（9 位定长串）"
+        );
     }
 }

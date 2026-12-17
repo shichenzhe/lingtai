@@ -283,17 +283,18 @@ CREATE TABLE IF NOT EXISTS project_team (
 /// （note/docs/memory_snapshots/session_refs，缺省 `[]`）、
 /// `parent_handoff_id` 自引用（续交链，悬空在 DAO 面拒绝）、status 与
 /// 三时间戳（created_at 必落，accepted_at/closed_at 终态封存）。
-/// 收件箱/发件箱双索引（`(to_user, status)` / `(from_user, status)`）：
-/// 列表方向扫与放行查询的活跃单谓词都吃序。纯增量表：缺省世界无交接
-/// 单，既有路径零查询变化（零漂移）。`IF NOT EXISTS` 幂等（迁移链步与
-/// 自愈重放共用）。
+/// 收件箱/发件箱/团队池三索引（`(to_user, status)` /
+/// `(from_user, status)` / `(to_team, status)`）：列表方向扫与放行查询
+/// 的活跃单谓词都吃序。池单形态：`to_user` 可空（定向单恒有值——存量
+/// 行为零漂移）、`to_team` 尾加池单定向团队列（写入面在 v29 之后接线）。
+/// `IF NOT EXISTS` 幂等（迁移链步与自愈重放共用）。
 const MIGRATE_V13: &str = "
 CREATE TABLE IF NOT EXISTS handoffs (
   id TEXT PRIMARY KEY,
   from_user TEXT NOT NULL,
   from_machine TEXT,
   from_agent TEXT,
-  to_user TEXT NOT NULL,
+  to_user TEXT,
   to_machine TEXT,
   to_agent TEXT,
   note TEXT NOT NULL,
@@ -304,10 +305,12 @@ CREATE TABLE IF NOT EXISTS handoffs (
   status TEXT NOT NULL,
   created_at TEXT NOT NULL,
   accepted_at TEXT,
-  closed_at TEXT
+  closed_at TEXT,
+  to_team TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_handoffs_inbox  ON handoffs(to_user, status);
 CREATE INDEX IF NOT EXISTS idx_handoffs_outbox ON handoffs(from_user, status);
+CREATE INDEX IF NOT EXISTS idx_handoffs_team   ON handoffs(to_team, status);
 ";
 
 /// v14 迁移（与 PG `MIGRATE_V14` 语义
@@ -667,16 +670,88 @@ fn migrate_v28(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// v29 迁移（与 PG `MIGRATE_V30` 语义等价）：memories 加 `pinned INTEGER NOT NULL
+/// v29 迁移（与 PG `MIGRATE_V30` 语义等价）：handoffs 表重建——to_user
+/// 去 NOT NULL + 尾加 to_team 池位列 + idx_handoffs_team。16 存量列全拷
+/// （不吞列，故无 v16 式 stash）；守卫幂等（新库 v13 已建新形态，跳过）。
+pub(super) fn migrate_v29(conn: &Connection) -> anyhow::Result<()> {
+    if column_exists(conn, "handoffs", "to_team")? {
+        return Ok(());
+    }
+    // FK 面差异（v16 重建无此问题：users_v16 无 FK、user_tokens 时为空表）：
+    // handoffs 自引用 FK 下，连接恒 foreign_keys=ON（open_with_dims 固定），
+    // DROP 旧表的隐式 DELETE 会撞新表在拷行的外键——按 SQLite 官方表重建
+    // 配方在**事务外**关 FK（事务内该 PRAGMA 是 no-op），重建后
+    // foreign_key_check 自证再还开（成败两路都还开，open 失败即中止无残留）。
+    conn.execute_batch("PRAGMA foreign_keys = OFF")
+        .context("disable foreign_keys for handoffs rebuild (v29)")?;
+    let inner = || -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE handoffs_v29 (
+              id TEXT PRIMARY KEY,
+              from_user TEXT NOT NULL,
+              from_machine TEXT,
+              from_agent TEXT,
+              to_user TEXT,
+              to_machine TEXT,
+              to_agent TEXT,
+              note TEXT NOT NULL,
+              docs TEXT NOT NULL DEFAULT '[]',
+              memory_snapshots TEXT NOT NULL DEFAULT '[]',
+              session_refs TEXT NOT NULL DEFAULT '[]',
+              parent_handoff_id TEXT REFERENCES handoffs(id),
+              status TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              accepted_at TEXT,
+              closed_at TEXT,
+              to_team TEXT
+            );
+            INSERT INTO handoffs_v29 SELECT id, from_user, from_machine, from_agent, \
+                to_user, to_machine, to_agent, note, docs, memory_snapshots, session_refs, \
+                parent_handoff_id, status, created_at, accepted_at, closed_at, NULL FROM handoffs;
+            DROP TABLE handoffs;
+            ALTER TABLE handoffs_v29 RENAME TO handoffs;
+            CREATE INDEX IF NOT EXISTS idx_handoffs_inbox  ON handoffs(to_user, status);
+            CREATE INDEX IF NOT EXISTS idx_handoffs_outbox ON handoffs(from_user, status);
+            CREATE INDEX IF NOT EXISTS idx_handoffs_team   ON handoffs(to_team, status);",
+        )
+        .context("rebuild handoffs (v29)")?;
+        // 官方配方的收尾自证：续交链经全拷应完整过检（违例即中止回滚）
+        let bad: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check('handoffs')",
+                [],
+                |r| r.get(0),
+            )
+            .context("foreign_key_check after handoffs rebuild (v29)")?;
+        anyhow::ensure!(bad == 0, "handoffs 重建后外键自检未过（{bad} 行违例）");
+        Ok(())
+    };
+    // BEGIN 失败也走还开 FK 的公共尾（早退 `?` 会把连接留在 FK 关闭态）
+    let result = match conn.execute_batch("BEGIN").context("begin v29 migration") {
+        Ok(()) => match inner() {
+            Ok(()) => conn.execute_batch("COMMIT").context("commit v29 migration"),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        },
+        Err(e) => Err(e),
+    };
+    conn.execute_batch("PRAGMA foreign_keys = ON")
+        .context("re-enable foreign_keys after handoffs rebuild (v29)")?;
+    result
+}
+
+/// v30 迁移（与 PG `MIGRATE_V31` 语义等价）：memories 加 `pinned INTEGER NOT NULL
 /// DEFAULT 0`——置顶位。`column_exists` 守卫幂等：新库建表已含该列，空转；
 /// 纯加列，存量行取缺省 0。
-fn migrate_v29(conn: &Connection) -> anyhow::Result<()> {
+fn migrate_v30(conn: &Connection) -> anyhow::Result<()> {
     if !column_exists(conn, "memories", "pinned")? {
         conn.execute(
             "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             [],
         )
-        .context("add memories.pinned (v29)")?;
+        .context("add memories.pinned (v30)")?;
     }
     Ok(())
 }
@@ -824,7 +899,8 @@ impl SqliteStore {
             migrate_v26(&conn).context("migrate to v26 (idx_events_kind_at)")?;
             migrate_v27(&conn).context("migrate to v27 (scope_meta.name)")?;
             migrate_v28(&conn).context("migrate to v28 (memories.occurred_at)")?;
-            migrate_v29(&conn).context("migrate to v29 (memories.pinned)")?;
+            migrate_v29(&conn).context("migrate to v29 (handoffs pool)")?;
+            migrate_v30(&conn).context("migrate to v30 (memories.pinned)")?;
         } else {
             // 现役库（version==SQLITE_SCHEMA_VERSION）结构自愈：结构探针
             // 序贯幂等修复（缺表补表/缺列补列/缺索引补索引，探针序 = 原版本
@@ -1046,12 +1122,22 @@ impl SqliteStore {
                 );
                 migrate_v28(&conn).context("self-heal v28 (memories.occurred_at)")?;
             }
+            // v29 触发面：已记账但 handoffs.to_team 缺列（DBA DROP COLUMN
+            // 残态；DROP 须先拆 idx_handoffs_team）→ 重放 v29 表重建收敛
+            // 新形态（v16「重放收敛形态」同房式；行数据全拷不丢）
+            if !column_exists(&conn, "handoffs", "to_team")? {
+                tracing::info!(
+                    "handoffs.to_team 列缺失(user_version=29 已记账):\
+                     自愈重放 v29 重建表,行数据不动"
+                );
+                migrate_v29(&conn).context("self-heal v29 (handoffs pool)")?;
+            }
             if !column_exists(&conn, "memories", "pinned")? {
                 tracing::info!(
-                    "memories.pinned 列缺失(user_version=29 已记账):\
+                    "memories.pinned 列缺失(user_version=30 已记账):\
                      自愈补列,行数据不动"
                 );
-                migrate_v29(&conn).context("self-heal v29 (memories.pinned)")?;
+                migrate_v30(&conn).context("self-heal v30 (memories.pinned)")?;
             }
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨

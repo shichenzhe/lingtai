@@ -221,6 +221,15 @@ gen.generated:
 gen.handoff_detail_fail:
   zh: '提示：交接单 %{id} 详情不可用（%{e}），本单省略'
   en: 'note: handoff %{id} details unavailable (%{e}); omitted'
+gen.handoff_status_pending_pool:
+  zh: '待接手（pending，团队池）'
+  en: 'Pending (team pool)'
+gen.handoff_status_accepted_pool:
+  zh: '已接手（accepted，团队池）'
+  en: 'Accepted (team pool)'
+gen.handoff_status_accepted_pool_claimed:
+  zh: '已接手（accepted，%{claimer} 认领）'
+  en: 'Accepted (claimed by %{claimer})'
 
 # ---- eval（stdout 报告行；stderr 进度/诊断英文现状面不键化）----
 eval.note_no_vectors:

@@ -9,6 +9,13 @@
 //! username 白名单拒 + parent 悬空/在场 + get 往返（JSON 列完整）+
 //! 超管全量（空切片 = 不过滤）+ 损坏 note JSON 显式报错。
 //!
+//! 团队池单（Task 3）：claim CAS 三面（物化 to_user + accepted_at、
+//! to_team 保留、终态拒、缺行 NotFound）+ 列表池单支（in 含池单 / 零团队
+//! 与他队不可见 / out 不含 / all 含 / 认领后持续可见 / done 收窄）+
+//! reachable 池单支（pending 成员放行、认领后回到 to_user 第一支）+
+//! redirect 保留 to_team + validators 恰一项锁定 + to_team 悬空拒绝
+//!（存在判据 = 花名册行 ∨ scope_meta 行，teams_list 根集合同源）。
+//!
 //! PG 臂沿 `LINGTAI_TEST_PG_DSN` env 门控先例（project_team.rs /
 //! pg.rs dual_tests 的 skip-warn 模式）：未设 → 跳过并告警，默认路径
 //! 零依赖 PG；sqlite 用例无条件跑（临时目录隔离）。dims=2 + tantivy
@@ -17,7 +24,7 @@
 //! 直连池 `DELETE FROM handoffs`（测试专用，断言集与 sqlite 侧逐字
 //! 同形的前提）。
 
-use lingtai_store::backend::StoreBackend;
+use lingtai_store::backend::{Role, StoreBackend, Visibility};
 use lingtai_types::model::{CoreError, HandoffStatus, NewHandoff};
 
 /// PG 臂串行锁（R-M3-7 单测试库）：tokio Mutex 跨 await 持有，handoffs
@@ -44,7 +51,8 @@ fn nh_cross_user() -> NewHandoff {
         from_user: "alice".into(),
         from_machine: Some("mac-1".into()),
         from_agent: Some("claude-code".into()),
-        to_user: "bob".into(),
+        to_user: Some("bob".into()),
+        to_team: None,
         to_machine: None,
         to_agent: None,
         note: note_full(),
@@ -61,7 +69,8 @@ fn nh_minimal(from: &str, to: &str) -> NewHandoff {
         from_user: from.into(),
         from_machine: None,
         from_agent: None,
-        to_user: to.into(),
+        to_user: Some(to.into()),
+        to_team: None,
         to_machine: None,
         to_agent: None,
         note: note_empty(),
@@ -70,6 +79,40 @@ fn nh_minimal(from: &str, to: &str) -> NewHandoff {
         session_refs: serde_json::json!([]),
         parent_handoff_id: None,
     }
+}
+
+/// 团队池单夹具：from → `team:<code>` 池（to_user 恒空），session_refs
+/// 带 mac-1/abc 授权对（reachable 池单支的命中键）。
+fn nh_pool(from: &str, team: &str) -> NewHandoff {
+    NewHandoff {
+        from_user: from.into(),
+        from_machine: Some("mac-1".into()),
+        from_agent: None,
+        to_user: None,
+        to_team: Some(team.into()),
+        to_machine: None,
+        to_agent: None,
+        note: note_empty(),
+        docs: serde_json::json!([]),
+        memory_snapshots: serde_json::json!([]),
+        session_refs: serde_json::json!([{"machine":"mac-1","session_id":"abc"}]),
+        parent_handoff_id: None,
+    }
+}
+
+/// 注册团队（花名册行路径——存在判据第一臂）。
+async fn seed_team_member(sb: &dyn StoreBackend, team: &str, user: &str) {
+    sb.upsert_team_member(team, user, Role::Writer)
+        .await
+        .unwrap();
+}
+
+/// 注册空团队（仅 scope_meta 行——存在判据第二臂，空团队是合法注册
+/// 形态）。
+async fn seed_team_scope_meta(sb: &dyn StoreBackend, team: &str) {
+    sb.upsert_scope_meta(team, Visibility::Internal, Some("t"), None)
+        .await
+        .unwrap();
 }
 
 // ---- 共享行为断言函数（两臂逐字同形调用） ----
@@ -110,7 +153,8 @@ async fn assert_crud_state_machine_lists(sb: &dyn StoreBackend) {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "alice".into(),
+            to_user: Some("alice".into()),
+            to_team: None,
             to_machine: Some("mac-1".into()),
             to_agent: None,
             ..nh_minimal("alice", "alice")
@@ -129,7 +173,7 @@ async fn assert_crud_state_machine_lists(sb: &dyn StoreBackend) {
         .unwrap();
     // direction 非法值拒（Invalid）
     let err = sb
-        .list_handoffs("alice", "sideways", &[])
+        .list_handoffs("alice", &[], "sideways", &[])
         .await
         .unwrap_err();
     assert_invalid(err, "direction 非法值");
@@ -137,6 +181,7 @@ async fn assert_crud_state_machine_lists(sb: &dyn StoreBackend) {
     let inbox = sb
         .list_handoffs(
             "bob",
+            &[],
             "in",
             &[HandoffStatus::Pending, HandoffStatus::Accepted],
         )
@@ -146,6 +191,7 @@ async fn assert_crud_state_machine_lists(sb: &dyn StoreBackend) {
     let out = sb
         .list_handoffs(
             "alice",
+            &[],
             "out",
             &[HandoffStatus::Pending, HandoffStatus::Accepted],
         )
@@ -163,6 +209,7 @@ async fn assert_crud_state_machine_lists(sb: &dyn StoreBackend) {
     let inbox2 = sb
         .list_handoffs(
             "bob",
+            &[],
             "in",
             &[HandoffStatus::Pending, HandoffStatus::Accepted],
         )
@@ -176,7 +223,7 @@ async fn assert_crud_state_machine_lists(sb: &dyn StoreBackend) {
         .create_handoff(&nh_minimal("alice", "bob"))
         .await
         .unwrap();
-    let out_all = sb.list_handoffs("alice", "out", &[]).await.unwrap();
+    let out_all = sb.list_handoffs("alice", &[], "out", &[]).await.unwrap();
     assert_eq!(out_all.len(), 3, "无状态过滤 = 全状态（done 也在）");
     assert_eq!(out_all[0].id, newer.id, "created_at DESC 最新在前");
     assert_eq!(out_all[1].id, cross_machine.id);
@@ -189,30 +236,30 @@ async fn assert_reachable_gates(sb: &dyn StoreBackend) {
     let h = sb.create_handoff(&nh_cross_user()).await.unwrap();
     // 活跃单 + 四元全中
     assert!(
-        sb.handoff_reachable("bob", "alice", "mac-1", "abc")
+        sb.handoff_reachable("bob", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
     // to_user 不匹配（非受赠人）
     assert!(
-        !sb.handoff_reachable("carol", "alice", "mac-1", "abc")
+        !sb.handoff_reachable("carol", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
     // from_user 不匹配（row_owner 非发起人）
     assert!(
-        !sb.handoff_reachable("bob", "carol", "mac-1", "abc")
+        !sb.handoff_reachable("bob", &[], "carol", "mac-1", "abc")
             .await
             .unwrap()
     );
     // session_refs 元组不命中（machine / session_id 各自不中）
     assert!(
-        !sb.handoff_reachable("bob", "alice", "mac-2", "abc")
+        !sb.handoff_reachable("bob", &[], "alice", "mac-2", "abc")
             .await
             .unwrap()
     );
     assert!(
-        !sb.handoff_reachable("bob", "alice", "mac-1", "xyz")
+        !sb.handoff_reachable("bob", &[], "alice", "mac-1", "xyz")
             .await
             .unwrap()
     );
@@ -224,7 +271,7 @@ async fn assert_reachable_gates(sb: &dyn StoreBackend) {
         .await
         .unwrap();
     assert!(
-        !sb.handoff_reachable("bob", "alice", "mac-1", "abc")
+        !sb.handoff_reachable("bob", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
@@ -243,7 +290,8 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
     let err = sb
         .create_handoff(&NewHandoff {
             from_user: "bob".into(),
-            to_user: "carol".into(),
+            to_user: Some("carol".into()),
+            to_team: None,
             parent_handoff_id: Some("ghost".into()),
             ..nh_minimal("bob", "carol")
         })
@@ -254,7 +302,8 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
     let child = sb
         .create_handoff(&NewHandoff {
             from_user: "bob".into(),
-            to_user: "carol".into(),
+            to_user: Some("carol".into()),
+            to_team: None,
             parent_handoff_id: Some(h.id.clone()),
             ..nh_minimal("bob", "carol")
         })
@@ -270,7 +319,7 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
     assert!(sb.get_handoff("ghost").await.unwrap().is_none());
     // "all" 方向：bob 两向并集 = 收件箱 h + 发件箱 child
     let all = sb
-        .list_handoffs("bob", "all", &[HandoffStatus::Pending])
+        .list_handoffs("bob", &[], "all", &[HandoffStatus::Pending])
         .await
         .unwrap();
     assert_eq!(all.len(), 2, "all = in ∪ out");
@@ -288,11 +337,11 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
         .redirect_handoff(&h.id, "carol", HandoffStatus::Pending, "bob")
         .await
         .unwrap();
-    assert_eq!(redirected.to_user, "carol");
+    assert_eq!(redirected.to_user.as_deref(), Some("carol"));
     assert_eq!(redirected.to_machine, None);
     assert_eq!(redirected.to_agent, None);
     assert_eq!(
-        sb.list_handoffs("carol", "in", &[HandoffStatus::Pending])
+        sb.list_handoffs("carol", &[], "in", &[HandoffStatus::Pending])
             .await
             .unwrap()
             .len(),
@@ -347,7 +396,7 @@ async fn assert_redirect_cancel_all_parent(sb: &dyn StoreBackend) {
         .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
         .await
         .unwrap();
-    assert_eq!(accepted_redirect.to_user, "dave");
+    assert_eq!(accepted_redirect.to_user.as_deref(), Some("dave"));
     // redirect username 白名单（大写拒——同 serve auth::valid_username 口径）
     let err = sb
         .redirect_handoff(&h.id, "Carol", HandoffStatus::Accepted, "bob")
@@ -405,27 +454,267 @@ async fn create_dirty_targets(sb: &dyn StoreBackend) -> (String, String, String)
 async fn assert_reachable_dirty_rows_no_error(sb: &dyn StoreBackend) {
     // mixed 行的对象元素仍命中（防御谓词不误伤干净键）
     assert!(
-        sb.handoff_reachable("bob", "alice", "mac-1", "abc")
+        sb.handoff_reachable("bob", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
     // 各脏行非命中键 → false 不报错（nonarray 行是 PG 修复前会报
     // cannot extract elements 的那条）
     assert!(
-        !sb.handoff_reachable("bob", "alice", "mac-2", "abc")
+        !sb.handoff_reachable("bob", &[], "alice", "mac-2", "abc")
             .await
             .unwrap()
     );
     assert!(
-        !sb.handoff_reachable("carol", "alice", "mac-1", "abc")
+        !sb.handoff_reachable("carol", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
     assert!(
-        !sb.handoff_reachable("dave", "alice", "mac-1", "abc")
+        !sb.handoff_reachable("dave", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
+}
+
+// ---- 团队池单（Task 3）：claim CAS / 列表池单支 / reachable 池单支 ----
+
+/// 断言 `CoreError::NotFound`（claim 缺行路径）。
+fn assert_not_found(err: anyhow::Error, what: &str) {
+    assert!(
+        matches!(
+            err.downcast_ref::<CoreError>(),
+            Some(CoreError::NotFound(_))
+        ),
+        "{what} 应 NotFound：{err:#}"
+    );
+}
+
+/// 池单认领三面：CAS 成功物化（status/to_user/accepted_at/to_team 保留）
+/// → 终态再 claim 拒（仅 pending 可）→ 缺行 NotFound。
+async fn assert_claim_pool_handoff(sb: &dyn StoreBackend) {
+    seed_team_member(sb, "team:x", "bob").await;
+    let h = sb
+        .create_handoff(&nh_pool("alice", "team:x"))
+        .await
+        .unwrap();
+    assert_eq!(h.status, HandoffStatus::Pending);
+    assert_eq!(h.to_user, None, "池单认领前 to_user 恒空");
+    // 认领成功：accepted + to_user 物化 claimer + 封 accepted_at +
+    // to_team 保留（池单出身标记，团队持续可见的依据）
+    let c = sb.claim_handoff(&h.id, "bob", "bob").await.unwrap();
+    assert_eq!(c.status, HandoffStatus::Accepted);
+    assert_eq!(c.to_user.as_deref(), Some("bob"));
+    assert!(c.accepted_at.is_some());
+    assert!(c.closed_at.is_none());
+    assert_eq!(c.to_team.as_deref(), Some("team:x"), "认领后 to_team 保留");
+    // CAS：同单再 claim → Invalid（非 pending 拒——并发认领竞争的另一
+    // 侧在 serve 面转 409）
+    let err = sb.claim_handoff(&h.id, "carol", "carol").await.unwrap_err();
+    assert_invalid(err, "已认领单再 claim");
+    // 缺行 → NotFound
+    let err = sb
+        .claim_handoff("01nohandoffghostid", "bob", "bob")
+        .await
+        .unwrap_err();
+    assert_not_found(err, "claim 缺行");
+}
+
+/// 池单列表支：in 收件箱含池单（零团队=旧态不可见 / 非本队不可见）/
+/// out 不含 / all 全含 / 认领后团队持续可见（accepted 仍见）/ done 收窄。
+async fn assert_list_pool_support(sb: &dyn StoreBackend) {
+    seed_team_member(sb, "team:x", "bob").await;
+    let pool = sb
+        .create_handoff(&nh_pool("alice", "team:x"))
+        .await
+        .unwrap();
+    let directed = sb
+        .create_handoff(&nh_minimal("bob", "carol"))
+        .await
+        .unwrap();
+    let teams = vec!["team:x".to_string()];
+    let active = [HandoffStatus::Pending, HandoffStatus::Accepted];
+    // in + my_teams：bob 收件箱 = alice 的池单（bob 发给 carol 的定向单
+    // 是 out 向，不进收件箱）
+    let inbox = sb
+        .list_handoffs("bob", &teams, "in", &active)
+        .await
+        .unwrap();
+    assert_eq!(inbox.len(), 1, "收件箱只含池单");
+    assert_eq!(inbox[0].id, pool.id);
+    // 零团队（my_teams 空）= 旧态：池单不可见
+    assert!(
+        sb.list_handoffs("bob", &[], "in", &active)
+            .await
+            .unwrap()
+            .is_empty(),
+        "零团队不见池单"
+    );
+    // 非本队（my_teams 指他队）同样不可见
+    let other = vec!["team:y".to_string()];
+    assert!(
+        sb.list_handoffs("bob", &other, "in", &active)
+            .await
+            .unwrap()
+            .is_empty(),
+        "他队团队不见 team:x 池单"
+    );
+    // out 不含池单支
+    let out = sb
+        .list_handoffs("bob", &teams, "out", &active)
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].id, directed.id);
+    // all = 两向并集 + 池单支
+    let all = sb
+        .list_handoffs("bob", &teams, "all", &active)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2, "all 含池单支");
+    // 空 statuses = 不过滤（in/all × 非空 my_teams × 空 statuses 的缺格：
+    // 此刻库内两单均 pending，与 active 过滤结果同形——收满参数矩阵）
+    let no_status = sb.list_handoffs("bob", &teams, "in", &[]).await.unwrap();
+    assert_eq!(no_status.len(), 1, "空 statuses 的 in 不过滤");
+    let no_status = sb.list_handoffs("bob", &teams, "all", &[]).await.unwrap();
+    assert_eq!(no_status.len(), 2, "空 statuses 的 all 不过滤");
+    // 认领后团队持续可见（accepted 态池单支仍命中——变的只是所有权）
+    sb.claim_handoff(&pool.id, "carol", "carol").await.unwrap();
+    let claimed = sb
+        .list_handoffs("bob", &teams, "in", &active)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1, "认领后（accepted）团队成员仍可见池单");
+    assert_eq!(claimed[0].to_user.as_deref(), Some("carol"));
+    // done 收窄：终态后池单支不再命中（活跃态才可见）
+    sb.set_handoff_status(&pool.id, HandoffStatus::Done, "carol")
+        .await
+        .unwrap();
+    assert!(
+        sb.list_handoffs("bob", &teams, "in", &active)
+            .await
+            .unwrap()
+            .is_empty(),
+        "done 池单从池单支收窄"
+    );
+}
+
+/// reachable 池单支：pending 池单团队成员放行（预览上下文）/ 零团队
+/// 与他队不放行 / 认领后非接手成员不放行、接手人走 to_user 第一支。
+async fn assert_reachable_pool(sb: &dyn StoreBackend) {
+    seed_team_member(sb, "team:x", "bob").await;
+    let h = sb
+        .create_handoff(&nh_pool("alice", "team:x"))
+        .await
+        .unwrap();
+    let teams = vec!["team:x".to_string()];
+    // pending 池单 + 团队成员四元命中 → 放行
+    assert!(
+        sb.handoff_reachable("bob", &teams, "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+    // 零团队（my_teams 空）→ 池单支恒 false
+    assert!(
+        !sb.handoff_reachable("bob", &[], "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+    // 他队 → 不放行
+    let other = vec!["team:y".to_string()];
+    assert!(
+        !sb.handoff_reachable("bob", &other, "alice", "mac-1", "abc")
+            .await
+            .unwrap()
+    );
+    // 认领后：to_user 物化，非接手成员的第二支不中（to_user 已非 NULL）
+    sb.claim_handoff(&h.id, "bob", "bob").await.unwrap();
+    assert!(
+        !sb.handoff_reachable("carol", &teams, "alice", "mac-1", "abc")
+            .await
+            .unwrap(),
+        "认领后非接手成员不放行"
+    );
+    assert!(
+        sb.handoff_reachable("bob", &teams, "alice", "mac-1", "abc")
+            .await
+            .unwrap(),
+        "接手人走 to_user 第一支放行"
+    );
+}
+
+/// redirect 保留 to_team（池出身的定向单）：改写 to_user、清
+/// to_machine/to_agent 沿现状，to_team 不撤（团队仍可见）。
+async fn assert_redirect_keeps_team(sb: &dyn StoreBackend) {
+    seed_team_member(sb, "team:x", "bob").await;
+    let mut nh = nh_pool("alice", "team:x");
+    nh.to_machine = Some("mac-9".into());
+    let h = sb.create_handoff(&nh).await.unwrap();
+    let r = sb
+        .redirect_handoff(&h.id, "carol", HandoffStatus::Pending, "alice")
+        .await
+        .unwrap();
+    assert_eq!(r.to_user.as_deref(), Some("carol"));
+    assert_eq!(r.to_machine, None);
+    assert_eq!(r.to_agent, None);
+    assert_eq!(
+        r.to_team.as_deref(),
+        Some("team:x"),
+        "redirect 保留 to_team（池出身标记）"
+    );
+}
+
+/// Task 2 validators 池单形态锁定：恰一项（都空拒/同传拒）+ 形态白名单
+/// （person: 前缀拒 / 大写 code 拒）+ 定向单旧态合法。
+async fn assert_validators_pool_shape(sb: &dyn StoreBackend) {
+    // 都空 → Invalid（无投递目标；serve 缺省物化在 NewHandoff 构造前）
+    let mut both_empty = nh_minimal("alice", "bob");
+    both_empty.to_user = None;
+    both_empty.to_team = None;
+    let err = sb.create_handoff(&both_empty).await.unwrap_err();
+    assert_invalid(err, "to_user/to_team 都空");
+    // 同传 → Invalid（一单一个投递目标）
+    let mut both = nh_pool("alice", "team:x");
+    both.to_user = Some("bob".into());
+    let err = sb.create_handoff(&both).await.unwrap_err();
+    assert_invalid(err, "to_user/to_team 同传");
+    // 形态：非 team: 前缀 → Invalid
+    let err = sb
+        .create_handoff(&nh_pool("alice", "person:x"))
+        .await
+        .unwrap_err();
+    assert_invalid(err, "to_team 非 team: 前缀");
+    // 形态：大写 code → Invalid
+    let err = sb
+        .create_handoff(&nh_pool("alice", "team:UPPER"))
+        .await
+        .unwrap_err();
+    assert_invalid(err, "to_team 大写 code");
+    // 定向单旧态合法
+    sb.create_handoff(&nh_minimal("alice", "bob"))
+        .await
+        .unwrap();
+}
+
+/// 池单团队悬空拒绝：存在判据 = 花名册行 ∨ scope_meta 行（teams_list
+/// 根集合同源）——两臂各自的正例 + 双缺负例。
+async fn assert_create_pool_team_dangling(sb: &dyn StoreBackend) {
+    // 花名册行注册（第一臂）
+    seed_team_member(sb, "team:x", "bob").await;
+    sb.create_handoff(&nh_pool("alice", "team:x"))
+        .await
+        .unwrap();
+    // scope_meta 行注册（第二臂——空团队是合法注册形态）
+    seed_team_scope_meta(sb, "team:empty").await;
+    sb.create_handoff(&nh_pool("alice", "team:empty"))
+        .await
+        .unwrap();
+    // 双缺 → Invalid（团队悬空拒绝，parent 悬空同款）
+    let err = sb
+        .create_handoff(&nh_pool("alice", "team:ghost"))
+        .await
+        .unwrap_err();
+    assert_invalid(err, "to_team 团队悬空");
 }
 
 // ---- PG 臂夹具 ----
@@ -605,4 +894,114 @@ async fn handoff_reachable_dirty_rows_no_error_pg() {
     }
     pool.close().await;
     assert_reachable_dirty_rows_no_error(&store).await;
+}
+
+// ---- 团队池单臂（Task 3：claim CAS / 列表 / reachable / redirect / 校验 / 悬空） ----
+
+#[tokio::test]
+async fn handoff_claim_pool_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_claim_pool_handoff(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_list_pool_support_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_list_pool_support(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_reachable_pool_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_reachable_pool(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_redirect_keeps_team_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_redirect_keeps_team(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_validators_pool_shape_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_validators_pool_shape(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_create_pool_team_dangling_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    assert_create_pool_team_dangling(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_claim_pool_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG 池单认领用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_claim_pool_handoff(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_list_pool_support_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG 池单列表用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_list_pool_support(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_reachable_pool_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG 池单放行用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_reachable_pool(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_redirect_keeps_team_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG 池单 redirect 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_redirect_keeps_team(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_validators_pool_shape_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG 池单校验用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_validators_pool_shape(&store).await;
+}
+
+#[tokio::test]
+async fn handoff_create_pool_team_dangling_pg() {
+    let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，handoffs PG 池单悬空用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let store = pg_arm(&dsn).await;
+    assert_create_pool_team_dangling(&store).await;
 }

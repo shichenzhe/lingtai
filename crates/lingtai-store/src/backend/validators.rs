@@ -199,14 +199,18 @@ pub fn normalize_trigger_at(raw: &str) -> anyhow::Result<String> {
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
-/// 写入面 occurred_at（业务发生时间）归一：RFC3339 解析 → UTC Z 纳秒
-/// 定长串（[`normalize_trigger_at`] 同族同形）。非法形态 `Invalid`
-/// （REST 400 / MCP 工具错）；**不校验方向**——过去时间是一级的主用例。
+/// 写入面 occurred_at（业务发生时间）归一：RFC3339 解析 → UTC Z 定长串
+/// （[`normalize_trigger_at`] 同族同形），**小数截到微秒（6 位）**——
+/// PG timestamptz 精度即微秒，在此单点钉齐后两后端落库读出逐字节相等
+/// （纳秒尾差不再跨后端漂移）。非法形态 `Invalid`（REST 400 / MCP 工具错）；
+/// **不校验方向**——过去时间是一级的主用例。
 pub fn normalize_occurred_at(raw: &str) -> anyhow::Result<String> {
     let t = chrono::DateTime::parse_from_rfc3339(raw)
         .map_err(|e| CoreError::Invalid(format!("occurred_at must be RFC3339: {e}")))?;
-    Ok(t.with_timezone(&chrono::Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+    let micros = t.timestamp_subsec_nanos() / 1_000 * 1_000;
+    let t6 = chrono::DateTime::<chrono::Utc>::from_timestamp(t.timestamp(), micros)
+        .ok_or_else(|| CoreError::Invalid("occurred_at out of range".to_string()))?;
+    Ok(t6.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
 /// due 面时刻入参解析：RFC3339 → `DateTime<Utc>`
@@ -443,9 +447,13 @@ pub(crate) fn valid_username_shape(u: &str) -> bool {
 
 /// `create_handoff` 写入入参校验（两后端共用等价口径）。同函数内
 /// 收口（全部 [`CoreError::Invalid`]）：
-/// - from/to 身份非空（serve 鉴权面填装，防御直连的空身份行）；
-/// - **同工作位拒绝**：`from_user == to_user` 且 machine/agent 均未
-///   "明确换新"（[`handoff_identity_eq`]）——同人跨机/跨代理才可交接；
+/// - from 身份非空（serve 鉴权面填装，防御直连的空身份行）；
+/// - **投递目标恰一项**：to_user 与 to_team 都空 = 无目标拒绝、同传 =
+///   目标歧义拒绝；to_team 形态过 `team:<code>` 白名单
+///   （[`valid_team_scope`]）；
+/// - **同工作位拒绝**（仅定向单）：`from_user == to_user` 且 machine/
+///   agent 均未"明确换新"（[`handoff_identity_eq`]）——同人跨机/跨代理
+///   才可交接；池单无同工作位问题；
 /// - `note` 须为对象且四键齐（state/decisions/next_steps/pitfalls；
 ///   键值形态不校验——空串合法，交由 serve 产出面把关）；
 /// - `session_refs` 须为数组，每项 machine/session_id 非空白字符串
@@ -458,12 +466,34 @@ pub(crate) fn ensure_handoff_input(h: &NewHandoff) -> Result<(), CoreError> {
             "handoff from_user must not be empty".to_string(),
         ));
     }
-    if h.to_user.trim().is_empty() {
-        return Err(CoreError::Invalid(
-            "handoff to_user must not be empty".to_string(),
-        ));
+    // 池单形态：to_user 与 to_team 恰一项（都空 = 无投递目标；同传 =
+    // 投递目标歧义）。serve 面的「都空 → 缺省物化」在构造 NewHandoff
+    // 之前完成（api/handoffs.rs），到这里的都空是直连防御。
+    match (
+        h.to_user.as_deref().map(str::trim),
+        h.to_team.as_deref().map(str::trim),
+    ) {
+        (None | Some(""), None | Some("")) => {
+            return Err(CoreError::Invalid(
+                "handoff to_user 与 to_team 须恰一项（都空 = 无投递目标）".to_string(),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(CoreError::Invalid(
+                "handoff to_user 与 to_team 互斥（一单一个投递目标）".to_string(),
+            ));
+        }
+        _ => {}
     }
-    if h.from_user == h.to_user
+    if let Some(team) = h.to_team.as_deref()
+        && !valid_team_scope(team)
+    {
+        return Err(CoreError::Invalid(format!(
+            "handoff to_team {team:?} 形态非法（team:<code>，code 同 scope-meta 白名单）"
+        )));
+    }
+    if h.to_team.is_none()
+        && h.to_user.as_deref() == Some(h.from_user.as_str())
         && handoff_identity_eq(&h.from_machine, &h.to_machine)
         && handoff_identity_eq(&h.from_agent, &h.to_agent)
     {
@@ -514,6 +544,14 @@ pub(crate) fn ensure_handoff_input(h: &NewHandoff) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+/// team scope 全形校验（交接单 to_team 面）：`team:<code>` 前缀整体
+/// 形态，code 与 username 同形白名单——serve 建团队面的
+/// `scope_code_validate` 同口径（依赖方向 serve → core，此处收口
+/// DAO 面校验副本，[`valid_username_shape`] 同法复用）。
+pub(crate) fn valid_team_scope(team: &str) -> bool {
+    team.strip_prefix("team:").is_some_and(valid_username_shape)
 }
 
 /// `insert_conflict` 写入入参校验（两后端共用）：owner / left_id

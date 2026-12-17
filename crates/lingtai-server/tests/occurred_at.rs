@@ -341,6 +341,25 @@ async fn rest_upsert_occurred_at_create_update_and_invalid() {
         "update 分支不传保旧"
     );
 
+    // 批 J 评审小项钉住：update 分支（body 变更）的显式空串走归一 → 400
+    // 而非视同缺席（空串是坏输入，fail-closed；no-op 路径不触发归一见下）
+    // 尾引号值经 format 拼接（raw string 的收尾引号歧义绕开）
+    let empty_occ = "\"body\":\"upsert 第二版正文空串发生时间\",\"occurred_at\":\"\"";
+    let (s, v) = post_upsert(&app, empty_occ).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("occurred_at"),
+        "{v}"
+    );
+    let row = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(
+        row.body, "upsert 第二版正文不带发生时间键",
+        "坏串整体不落库"
+    );
+
     // no-op 早退在归一之前：同 body + 非法值 → 200、行不动（键被忽略）
     let (s, v) = post_upsert(
         &app,

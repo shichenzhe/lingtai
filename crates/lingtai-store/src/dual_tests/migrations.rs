@@ -84,8 +84,9 @@ async fn pg_v11_self_heal_recreates_dropped_edges_table() {
 
 /// ⑨（sqlite 侧见 sqlite.rs `handoff_v13_selfheal_rebuilds_empty_
 /// table` 的 PG 镜像）：`schema_migrations` 已记 v13 但 handoffs 被
-/// DROP → 重连单事务自愈补建（表 + 两索引同事务提交）；版本账不重记；
-/// 补建后 DAO 可写（建单初态 pending）。
+/// DROP → 重连单事务自愈补建（表 + 三索引同事务提交，v30 批起含池单
+/// idx_handoffs_team）；版本账不重记；补建后 DAO 可写（建单初态
+/// pending）。
 #[tokio::test]
 async fn pg_v13_self_heal_recreates_dropped_handoffs_table() {
     let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -105,7 +106,8 @@ async fn pg_v13_self_heal_recreates_dropped_handoffs_table() {
     let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
         .await
         .unwrap();
-    // 表 + 两索引同批在场（表探针口径与 migrate 自愈一致）
+    // 表 + 三索引同批在场（表探针口径与 migrate 自愈一致；池单索引
+    // 随 v30 批的 MIGRATE_V13 新形态同批）
     let present: Option<String> = sqlx::query("SELECT to_regclass('handoffs')::text")
         .fetch_one(&s2.pool)
         .await
@@ -115,14 +117,14 @@ async fn pg_v13_self_heal_recreates_dropped_handoffs_table() {
     assert!(present.is_some(), "自愈应补建 handoffs 表");
     let idx: i64 = sqlx::query(
         "SELECT COUNT(*) FROM pg_indexes WHERE indexname IN \
-         ('idx_handoffs_inbox', 'idx_handoffs_outbox')",
+         ('idx_handoffs_inbox', 'idx_handoffs_outbox', 'idx_handoffs_team')",
     )
     .fetch_one(&s2.pool)
     .await
     .unwrap()
     .try_get(0)
     .unwrap();
-    assert_eq!(idx, 2, "两索引应同批补建");
+    assert_eq!(idx, 3, "三索引应同批补建");
     // 版本账不动（2026-12-02 迁移截断：自愈不记账，账恒为基线单行）
     let recorded: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations")
         .fetch_one(&s2.pool)
@@ -137,7 +139,8 @@ async fn pg_v13_self_heal_recreates_dropped_handoffs_table() {
             from_user: "alice".into(),
             from_machine: None,
             from_agent: None,
-            to_user: "bob".into(),
+            to_user: Some("bob".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -1409,4 +1412,202 @@ async fn pg_occurred_at_v29_self_heal() {
     );
     assert_eq!(ver_row.try_get::<i64, _>(1).unwrap(), 1, "自愈不重复记账");
     drop(s2);
+}
+
+/// v30 升级路径（交接单团队池批，`pg_v13_self_heal` 同房式）：现役库
+/// handoffs 被拆回 v29 前旧形态（to_user SET NOT NULL、去 to_team 列与
+/// idx_handoffs_team）+ 存量定向单 → 版本账回零重连走基线列归一段
+/// （`MIGRATE_V30` ALTER 镜像）→ 收敛新形态：存量行保留、to_user 可空
+/// 生效、idx_handoffs_team 补建；版本账重记单行 PG_SCHEMA_VERSION。
+#[tokio::test]
+async fn pg_handoff_pool_v30_upgrade_converges_old_shape() {
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v30 池单升级路径用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    {
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        s.create_handoff(&NewHandoff {
+            from_user: "alice".into(),
+            from_machine: None,
+            from_agent: None,
+            to_user: Some("bob".into()),
+            to_team: None,
+            to_machine: None,
+            to_agent: None,
+            note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+            docs: serde_json::json!([]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([]),
+            parent_handoff_id: None,
+        })
+        .await
+        .unwrap();
+        // 拆回旧形态（本批之前的 MIGRATE_V13 本体；存量行 to_user 全非空，
+        // SET NOT NULL 可施加）
+        sqlx::query("ALTER TABLE handoffs ALTER COLUMN to_user SET NOT NULL")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_handoffs_team")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE handoffs DROP COLUMN to_team")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        // 版本账回零：构造「未记账旧形态库」，重连走基线（列归一段收敛）
+        sqlx::query("DELETE FROM schema_migrations")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+        .await
+        .expect("未记账旧形态库重连应走基线收敛而非报错");
+    // 存量行保留 + 新列恒 NULL
+    let row = sqlx::query("SELECT to_user, to_team FROM handoffs WHERE to_user = 'bob'")
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap();
+    assert_eq!(row.try_get::<String, _>(0).unwrap(), "bob", "存量行保留");
+    assert!(
+        row.try_get::<Option<String>, _>(1).unwrap().is_none(),
+        "存量行 to_team 恒 NULL（不回填）"
+    );
+    // to_user 可空生效（池单裸插——DAO 面扩形在后续任务，先走直 SQL）
+    sqlx::query(
+        "INSERT INTO handoffs (id, from_user, to_user, to_team, note, status, created_at) \
+         VALUES ('01jdz0v30pool0000000000000', 'alice', NULL, 'team:eng', '{}', 'pending', \
+         '2026-12-16T00:00:00Z')",
+    )
+    .execute(&s2.pool)
+    .await
+    .unwrap();
+    // idx_handoffs_team 补建
+    let idx: i64 =
+        sqlx::query("SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'idx_handoffs_team'")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+    assert_eq!(idx, 1, "基线收敛应补建 idx_handoffs_team");
+    // 版本账重记单行（基线记账纪律）
+    let versions: Vec<i64> = sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+        .fetch_all(&s2.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get::<i64, _>(0).unwrap())
+        .collect();
+    assert_eq!(versions, vec![PG_SCHEMA_VERSION], "基线记账单行");
+    drop(s2);
+}
+
+/// v30 残态自愈（`pg_occurred_at_v29_self_heal` 同房式）——版本账已记
+/// 30 但 handoffs.to_team 被 DROP（DBA 残态）→ 重连探针重放
+/// MIGRATE_V30 补列补索引；版本账不动、行数据不动（补列恒 NULL）。
+#[tokio::test]
+async fn pg_handoff_pool_v30_self_heal() {
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v30 池单自愈用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    {
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        s.create_handoff(&NewHandoff {
+            from_user: "alice".into(),
+            from_machine: None,
+            from_agent: None,
+            to_user: Some("bob".into()),
+            to_team: None,
+            to_machine: None,
+            to_agent: None,
+            note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
+            docs: serde_json::json!([]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([]),
+            parent_handoff_id: None,
+        })
+        .await
+        .unwrap();
+        // 拆 v30 增量但不动版本账（已记账残态——自愈面）
+        sqlx::query("DROP INDEX idx_handoffs_team")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE handoffs DROP COLUMN to_team")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+        .await
+        .expect("v30 残态库重连应走探针自愈而非报错");
+    let has: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM pg_attribute
+           WHERE attrelid = to_regclass('handoffs') AND attname = 'to_team')",
+    )
+    .fetch_one(&s2.pool)
+    .await
+    .unwrap();
+    assert!(has, "自愈补回 handoffs.to_team 列");
+    let row = sqlx::query("SELECT to_user, to_team FROM handoffs WHERE to_user = 'bob'")
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        row.try_get::<String, _>(0).unwrap(),
+        "bob",
+        "自愈不丢存量行"
+    );
+    assert!(
+        row.try_get::<Option<String>, _>(1).unwrap().is_none(),
+        "补列恒 NULL（不回填）"
+    );
+    let idx: i64 =
+        sqlx::query("SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'idx_handoffs_team'")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+    assert_eq!(idx, 1, "自愈连带补回 idx_handoffs_team");
+    let ver_row = sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ver_row.try_get::<i64, _>(0).unwrap(),
+        PG_SCHEMA_VERSION,
+        "自愈不动版本账（max）"
+    );
+    assert_eq!(ver_row.try_get::<i64, _>(1).unwrap(), 1, "自愈不重复记账");
+    drop(s2);
+}
+
+/// 版本账对账：双后端版本常量钉死——sqlite v29 表重建（交接单团队池）/
+/// v30 memories.pinned 加列，PG 各高一号；防后续批次误动版本账。
+#[test]
+fn schema_versions_pinned() {
+    use crate::sqlite::SQLITE_SCHEMA_VERSION;
+    assert_eq!(
+        SQLITE_SCHEMA_VERSION, 30,
+        "sqlite v30 = memories.pinned 加列（v29 = handoffs 池单表重建）"
+    );
+    assert_eq!(
+        PG_SCHEMA_VERSION, 31,
+        "pg v31 = memories.pinned 加列（v30 = handoffs 池单 ALTER 镜像）"
+    );
 }

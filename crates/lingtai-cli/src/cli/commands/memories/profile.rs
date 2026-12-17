@@ -17,7 +17,7 @@ const BODY_MAX_CHARS: usize = 300;
 fn render_profiles(mems: &[lingtai_mcp::MemoryDto]) -> String {
     let mut out = String::new();
     for m in mems {
-        let date = m.modified_at.split('T').next().unwrap_or("");
+        let date = m.occurred_at.split('T').next().unwrap_or("");
         let title = m.title.as_deref().unwrap_or("（无标题）");
         let body = lingtai_types::text::truncate_chars(&m.body, BODY_MAX_CHARS);
         out.push_str(&format!("- {title}（{date}）：{body}\n"));
@@ -58,6 +58,7 @@ mod tests {
             tags: vec![],
             sources: vec![],
             modified_at: "2026-12-08T01:02:03.000000000Z".to_string(),
+            created_at: "2026-01-01T00:00:00Z".into(),
             occurred_at: "2026-12-08T01:02:03.000000000Z".to_string(),
             expires_at: None,
             trigger_at: None,

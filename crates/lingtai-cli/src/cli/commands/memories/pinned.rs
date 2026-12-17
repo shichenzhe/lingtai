@@ -131,6 +131,7 @@ mod tests {
             tags: vec![],
             sources: vec![],
             modified_at: "2026-12-16T01:02:03.000000000Z".to_string(),
+            created_at: "2026-12-16T01:02:03.000000000Z".to_string(),
             occurred_at: "2026-12-16T01:02:03.000000000Z".to_string(),
             expires_at: None,
             trigger_at: None,

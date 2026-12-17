@@ -59,6 +59,12 @@ function render() {
   const note = d.note ?? {};
   const who = (u, m, a) => `${userHtml(u)}${m || a
     ? ` <span class="text-body-3">（${esc(m || "—")} · ${esc(a || "—")}）</span>` : ""}`;
+  // 受赠人格（池单复用列表页的池标记）：to_team 有值显示团队短码 + 池
+  // tag，已认领（to_user 物化）附认领人；定向单照旧 userHtml 出姓名
+  const toCell = (h) => h.to_team
+    ? `<b>${esc(h.to_team.replace(/^team:/, ""))}</b> <span class="lt-tag default">${t("hdo.list.pool")}</span>${h.to_user
+      ? ` <span class="text-body-3">${t("hdo.detail.claimedby", { who: userHtml(h.to_user) })}</span>` : ""}`
+    : who(h.to_user, h.to_machine, h.to_agent);
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${t("hdo.head")} <code>${esc(d.id.slice(0, 16))}</code></span>
@@ -69,7 +75,7 @@ function render() {
       <div class="kv"><span class="k">${t("hdo.k.id")}</span><span class="v"><code>${esc(d.id)}</code>${
         d.parent_handoff_id ? ` · ${t("hdo.k.parent")} <code>${esc(d.parent_handoff_id.slice(0, 16))}</code>` : ""}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.from")}</span><span class="v">${who(d.from_user, d.from_machine, d.from_agent)}</span></div>
-      <div class="kv"><span class="k">${t("hdo.k.to")}</span><span class="v">${who(d.to_user, d.to_machine, d.to_agent)}</span></div>
+      <div class="kv"><span class="k">${t("hdo.k.to")}</span><span class="v">${toCell(d)}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.at")}</span><span class="v">${t("hdo.t.created")} ${esc(fmtAt(d.created_at, "—"))} · ${t("hdo.t.accepted")} ${esc(fmtAt(d.accepted_at, "—"))} · ${t("hdo.t.closed")} ${esc(fmtAt(d.closed_at, "—"))}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.state")}</span><span class="v">${jv(note.state)}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.decisions")}</span><span class="v">${jv(note.decisions)}</span></div>
@@ -126,7 +132,7 @@ async function runAction(act, btn) {
       // 输入型动作：确认键用具体动词（改派 / 婉拒），不是「保存」
       okText: isRedirect ? t("hdo.rd.ok") : t("hdo.decline.ok"),
       fields: isRedirect
-        ? [{ name: "to_user", label: t("hdo.rd.f.to"), required: true, placeholder: t("hdo.ph.touser") }]
+        ? [{ name: "to_user", label: t("hdo.rd.f.to"), required: true, placeholder: t("hdo.rd.ph.to") }]
         : [{ name: "reason", label: t("hdo.decline.f.reason") }],
       onSubmit: async (v, h) => {
         await api(`/api/handoffs/${encodeURIComponent(id)}/${act}`, {

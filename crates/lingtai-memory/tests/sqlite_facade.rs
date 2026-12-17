@@ -24,7 +24,8 @@ async fn handoff_v13_migration_and_crud() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: Some("claude-code".into()),
-            to_user: "bob".into(),
+            to_user: Some("bob".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"s","decisions":"d","next_steps":"n","pitfalls":"p"}),
@@ -64,7 +65,8 @@ async fn handoff_v13_migration_and_crud() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "alice".into(),
+            to_user: Some("alice".into()),
+            to_team: None,
             to_machine: Some("mac-1".into()),
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -85,7 +87,8 @@ async fn handoff_v13_migration_and_crud() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "alice".into(),
+            to_user: Some("alice".into()),
+            to_team: None,
             to_machine: Some("mac-2".into()),
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -102,6 +105,7 @@ async fn handoff_v13_migration_and_crud() {
         .store
         .list_handoffs(
             "bob",
+            &[],
             "in",
             &[HandoffStatus::Pending, HandoffStatus::Accepted],
         )
@@ -112,6 +116,7 @@ async fn handoff_v13_migration_and_crud() {
         .store
         .list_handoffs(
             "alice",
+            &[],
             "out",
             &[HandoffStatus::Pending, HandoffStatus::Accepted],
         )
@@ -131,6 +136,7 @@ async fn handoff_v13_migration_and_crud() {
         .store
         .list_handoffs(
             "bob",
+            &[],
             "in",
             &[HandoffStatus::Pending, HandoffStatus::Accepted],
         )
@@ -152,7 +158,8 @@ async fn handoff_reachable_positive_and_negative_gates() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "bob".into(),
+            to_user: Some("bob".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -166,34 +173,34 @@ async fn handoff_reachable_positive_and_negative_gates() {
     // 活跃单 + 四元全中
     assert!(
         lt.store
-            .handoff_reachable("bob", "alice", "mac-1", "abc")
+            .handoff_reachable("bob", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
     // to_user 不匹配（非受赠人）
     assert!(
         !lt.store
-            .handoff_reachable("carol", "alice", "mac-1", "abc")
+            .handoff_reachable("carol", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
     // from_user 不匹配（row_owner 非发起人）
     assert!(
         !lt.store
-            .handoff_reachable("bob", "carol", "mac-1", "abc")
+            .handoff_reachable("bob", &[], "carol", "mac-1", "abc")
             .await
             .unwrap()
     );
     // session_refs 三元不命中（machine / session_id 各自不中）
     assert!(
         !lt.store
-            .handoff_reachable("bob", "alice", "mac-2", "abc")
+            .handoff_reachable("bob", &[], "alice", "mac-2", "abc")
             .await
             .unwrap()
     );
     assert!(
         !lt.store
-            .handoff_reachable("bob", "alice", "mac-1", "xyz")
+            .handoff_reachable("bob", &[], "alice", "mac-1", "xyz")
             .await
             .unwrap()
     );
@@ -208,7 +215,7 @@ async fn handoff_reachable_positive_and_negative_gates() {
         .unwrap();
     assert!(
         !lt.store
-            .handoff_reachable("bob", "alice", "mac-1", "abc")
+            .handoff_reachable("bob", &[], "alice", "mac-1", "abc")
             .await
             .unwrap()
     );
@@ -228,7 +235,8 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
             from_user: "alice".into(),
             from_machine: Some("mac-1".into()),
             from_agent: None,
-            to_user: "bob".into(),
+            to_user: Some("bob".into()),
+            to_team: None,
             to_machine: Some("mac-9".into()),
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -246,7 +254,8 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
             from_user: "bob".into(),
             from_machine: None,
             from_agent: None,
-            to_user: "carol".into(),
+            to_user: Some("carol".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -268,7 +277,8 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
             from_user: "bob".into(),
             from_machine: None,
             from_agent: None,
-            to_user: "carol".into(),
+            to_user: Some("carol".into()),
+            to_team: None,
             to_machine: None,
             to_agent: None,
             note: serde_json::json!({"state":"","decisions":"","next_steps":"","pitfalls":""}),
@@ -288,7 +298,7 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
     // "all" 方向：bob 两向并集 = 收件箱 h + 发件箱 child
     let all = lt
         .store
-        .list_handoffs("bob", "all", &[HandoffStatus::Pending])
+        .list_handoffs("bob", &[], "all", &[HandoffStatus::Pending])
         .await
         .unwrap();
     assert_eq!(all.len(), 2, "all = in ∪ out");
@@ -302,12 +312,12 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
         .redirect_handoff(&h.id, "carol", HandoffStatus::Pending, "bob")
         .await
         .unwrap();
-    assert_eq!(redirected.to_user, "carol");
+    assert_eq!(redirected.to_user.as_deref(), Some("carol"));
     assert_eq!(redirected.to_machine, None);
     assert_eq!(redirected.to_agent, None);
     assert!(
         lt.store
-            .list_handoffs("carol", "in", &[HandoffStatus::Pending])
+            .list_handoffs("carol", &[], "in", &[HandoffStatus::Pending])
             .await
             .unwrap()
             .len()
@@ -378,7 +388,7 @@ async fn handoff_redirect_cancel_all_and_parent_guards() {
         .redirect_handoff(&h.id, "dave", HandoffStatus::Accepted, "bob")
         .await
         .unwrap();
-    assert_eq!(accepted_redirect.to_user, "dave");
+    assert_eq!(accepted_redirect.to_user.as_deref(), Some("dave"));
     // redirect username 白名单（大写拒——同 serve auth::valid_username 口径）
     let err = lt
         .store
