@@ -113,9 +113,9 @@
 - 提案的 `sources` 携带 `lt:edit:<目标id>` / `lt:deprecate:<目标id>` 溯源指针，评审期间目标行照常提供检索服务；
 - 门 = 目标 scope 的 writer（get→denied 顺序同 PATCH）；actor = guard 身份，缺失时回退到 `x-lingtai-actor` 头；
 - 错误映射：400 请求不合法（patch 全空 / reason 缺失 / 提案嵌套提案）、**409** 单开提案互斥（body 带 `existing_proposal_id`，即目标上已在席的 pending 提案行 id，前端可跳转该提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）；
-- 提案行在记忆 DTO 中显式标注：`proposal_kind`（"edit" | "deprecate"）+ `proposal_target`（目标记忆 id）自 sources 指针派生——审阅面渲染「⚠ 提案：批准将改写目标 #<id>」；普通行两键缺席（wire 形状零漂移）；列表面（主路径与 `source=` 窄路径同）在提案行上额外标注 `proposal_target_pinned`（布尔——目标行现值 `pinned` 的快照，批取不经列表可见谓词；目标已删按 `false`；普通行与单条 GET / PATCH / search / due 及 MCP 面均不带该键），审核面据此渲染「目标已置顶」标记。详情页对在途提案行自行 `GET` 目标行取 `pinned`（缺省 GET，会触目标行的 recency），渲染同一标记并让批准确认点明目标与置顶态（前端补取，单条 GET 的 wire 不变）。
+- 提案行在记忆 DTO 中显式标注：`proposal_kind`（"edit" | "deprecate"）+ `proposal_target`（目标记忆 id）自 sources 指针派生——审阅面渲染「⚠ 提案：批准将改写目标 #<id>」；普通行两键缺席（wire 形状零漂移）；列表面（主路径与 `source=` 窄路径同）在提案行上额外标注 `proposal_target_pinned`（布尔——目标行现值 `pinned` 的快照，批取不经列表可见谓词；目标已删按 `false`；普通行与单条 GET 的 `?at=` 历史读 / PATCH / search / due 及 MCP 面均不带该键），审核面据此渲染「目标已置顶」标记。单条 GET 缺省路径在提案行上回填同一键（目标行 quiet 读——不触目标行的 recency；目标行已不在按 `false`；目标读失败与列表面同样报错），所以详情页不再回查目标行：标记直接取自提案行，批准确认点明目标与置顶态——弹框前重读一次提案行（同样不触目标行的 recency）。CLI 的 `lingtai memory get` 同样不带该键——进程内直连与经远端 serve 两种接法都不带（后者走与 MCP rest 形态相同的网关投影）。
 - 批准与驳回**不新增端点**：上方的 status 面经 core 门面分支自动获得 apply 语义。批准 edit 提案 = 单事务改写目标行（先做版本链快照）；批准 deprecate 提案 = 目标置 conflict；驳回只归档提案行，目标不动；
-- 审计留痕四类事件：创建时落 `memory.edit_proposed` / `memory.deprecate_proposed`，批准时落 `memory.edit_applied` / `memory.deprecate_applied`；apply 分支先于通用批准路径返回，所以被批准的提案不落 `memories.approved`。
+- 审计留痕四类事件：创建时落 `memory.edit_proposed` / `memory.deprecate_proposed`，批准时落 `memory.edit_applied` / `memory.deprecate_applied`；apply 分支先于通用批准路径返回，所以被批准的提案不落 `memories.approved`。两类 applied 事件带 `target_pinned`（应用时目标行的置顶位）——`true` 记应用时目标已置顶——实践中是人工批准了置顶目标上的提案（自动审的置顶门在判定时刻生效；判定到应用之间目标被置顶仍会出 `actor = "auto"` 且 `true`，筛选以 `actor` 判别）。
 
 **capture**（`POST /api/capture`）——transcripts 归档在请求者名下（未鉴权与单 token 形态下恒为 `"default"`，payload 中的 owner 字段被忽略——超管除外，见下文「超管通道」）：
 
