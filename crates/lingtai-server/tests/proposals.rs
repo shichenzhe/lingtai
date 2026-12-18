@@ -1105,3 +1105,194 @@ async fn status_expected_target_pinned_answers_409_on_mismatch() {
     assert_eq!(v["status"], "conflict", "弃用已应用");
     assert_eq!(v["pinned"], true, "置顶位保留");
 }
+
+// ---- 写面拒绝保留的提案指针 ----
+
+/// 某 scope 内的全部行（不分 status）。
+async fn rows_in(lt: &Lingtai, scope: &str) -> Vec<lingtai_types::model::Memory> {
+    lt.store
+        .list_memories(None, None, Some(&[scope.to_string()]), None, None, 100, 0)
+        .await
+        .unwrap()
+}
+
+/// 行的最近访问时刻（静默读，自身不触 recency）。
+async fn last_accessed(lt: &Lingtai, id: &str) -> Option<String> {
+    lt.store
+        .get_memory_quiet(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_accessed_at
+}
+
+/// 以 bootstrap 身份 REST save，`sources` 是现成的 JSON 数组字面量。
+async fn save_sources(app: &axum::Router, sources: &str) -> axum::http::Response<Body> {
+    bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories",
+        &format!(
+            r#"{{"type":"episodic","body":"带指针的写面行正文，长度足够通过校验","sources":{sources}}}"#,
+        ),
+    )
+    .await
+}
+
+/// 以 bootstrap 身份 upsert-by-source（`mtime` 取远期，不走 stale 拒更）。
+async fn upsert_source(app: &axum::Router, source: &str, body: &str) -> axum::http::Response<Body> {
+    bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &format!(r#"{{"source":"{source}","body":"{body}","mtime":9999999999.0}}"#),
+    )
+    .await
+}
+
+/// REST save：`sources` 带保留提案指针 → 400、文案点名条目、零写入；
+/// 其余 `lt:` 指针族照常 201。
+#[tokio::test]
+async fn save_rejects_reserved_proposal_pointers() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let t = make_target(&app, "写面拒绝用例的目标记忆，长度足够通过校验").await;
+    for entry in [
+        format!("lt:edit:{t}"),
+        format!("lt:deprecate:{t}"),
+        "lt:edit:".to_string(),
+        format!("lt:edit:lt:deprecate:{t}"),
+    ] {
+        let resp = save_sources(&app, &format!(r#"["{entry}"]"#)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{entry} → 400");
+        assert!(
+            json_body(resp).await["error"]
+                .as_str()
+                .unwrap()
+                .contains(&entry),
+            "文案点名条目"
+        );
+    }
+    let resp = save_sources(&app, r#"["file:a.md","lt:deprecate:x"]"#).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "混在普通条目里也拒");
+    assert_eq!(
+        rows_in(&lt, "personal:default").await.len(),
+        1,
+        "拒绝零写入，库内只有目标行"
+    );
+
+    // 正向对照：多一个字符的相邻前缀照常入库
+    let resp = save_sources(&app, &format!(r#"["lt:edits:{t}"]"#)).await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "lt:edits: 不是保留前缀");
+}
+
+/// upsert-by-source：`source` 是保留提案指针 → 入口 400，先于判存探测——
+/// 新建臂到不了（零写入）；库里有同 source 的存量伪造行时更新臂也到不了，
+/// 且有无存量行同答（探不出存量行）。
+#[tokio::test]
+async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let t = make_target(&app, "upsert 入口用例的目标记忆，长度足够通过校验").await;
+    let pointer = format!("lt:edit:{t}");
+    let body = "想并入既有条目的正文，长度足够通过校验";
+
+    // 新建臂到不了：零写入
+    for source in [
+        pointer.clone(),
+        "lt:edit:".to_string(),
+        format!("lt:deprecate:{t}"),
+    ] {
+        let resp = upsert_source(&app, &source, body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{source} → 400");
+    }
+    assert_eq!(rows_in(&lt, "personal:default").await.len(), 1, "零写入");
+
+    // 存量伪造行（写面拒绝保留指针之前经写面造出）：不先拒就会走更新臂改写它
+    let legacy_body = "写面拒绝保留指针之前的伪造行正文，长度足够通过校验";
+    let legacy = lt
+        .store
+        .add_memory(&NewMemory {
+            body: legacy_body.into(),
+            sources: vec![pointer.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let before = last_accessed(&lt, &legacy.id).await;
+    assert_eq!(before, None, "夹具自证：存量行的 last_accessed_at 起初为空");
+    let resp = upsert_source(&app, &pointer, body).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "有存量行也 400");
+    assert_eq!(
+        last_accessed(&lt, &legacy.id).await,
+        before,
+        "入口先于判存探测：被拒的请求不触行 recency"
+    );
+    let fresh = lt.get(&legacy.id).await.unwrap().unwrap();
+    assert_eq!(fresh.body, legacy_body, "存量伪造行不被改写");
+
+    // 正向对照：普通 source 照常新建
+    let resp = upsert_source(&app, "file:a.md", "普通条目的正文，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK, "普通 source 照常 upsert");
+    assert_eq!(json_body(resp).await["created"], true, "新建");
+}
+
+/// 双用户链路（回归）：普通用户经写面造不出指向他人 scope 的提案行——
+/// save 400、本人库零行；库里留着写面拒绝保留指针之前的伪造行（经存储层
+/// 直种）时，批准仍 422、他人目标不动。
+#[tokio::test]
+async fn user_cannot_forge_cross_scope_proposal_via_write_face() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    let victim_body = "他人个人库里的目标记忆，长度足够通过校验";
+    let victim = make_target(&app, victim_body).await;
+
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/memories",
+        &format!(
+            r#"{{"type":"episodic","body":"伪造提案行的正文，长度足够通过校验","sources":["lt:edit:{victim}"]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "写面带保留指针 → 400"
+    );
+    assert!(rows_in(&lt, "personal:bob").await.is_empty(), "本人库零行");
+
+    // 存量伪造行：批准仍被 apply 事务的同 scope 守卫拒
+    let legacy = lt
+        .store
+        .add_memory(&NewMemory {
+            body: "写面拒绝保留指针之前的伪造行正文，长度足够通过校验".into(),
+            scope: "personal:bob".into(),
+            sources: vec![format!("lt:edit:{victim}")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        &format!("/api/memories/{}/status", legacy.id),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "存量伪造行批准 → 422：{}",
+        body_string(resp).await
+    );
+    let fresh = lt.get(&victim).await.unwrap().unwrap();
+    assert_eq!(fresh.body, victim_body, "他人目标不动");
+    assert_eq!(fresh.status, MemoryStatus::Active, "他人目标状态不动");
+}

@@ -552,6 +552,42 @@ async fn rows_in(lt: &Lingtai, scope: &str) -> Vec<lingtai_types::model::Memory>
         .unwrap()
 }
 
+/// 行的最近访问时刻（静默读，自身不触 recency）。
+async fn last_accessed(lt: &Lingtai, id: &str) -> Option<String> {
+    lt.store
+        .get_memory_quiet(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_accessed_at
+}
+
+/// 以 bootstrap 身份 REST save，`sources` 是现成的 JSON 数组字面量。
+async fn save_sources(app: &axum::Router, sources: &str) -> axum::http::Response<Body> {
+    bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories",
+        &format!(
+            r#"{{"type":"episodic","body":"带指针的写面行正文，长度足够通过校验","sources":{sources}}}"#,
+        ),
+    )
+    .await
+}
+
+/// 以 bootstrap 身份 upsert-by-source（`mtime` 取远期，不走 stale 拒更）。
+async fn upsert_source(app: &axum::Router, source: &str, body: &str) -> axum::http::Response<Body> {
+    bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &format!(r#"{{"source":"{source}","body":"{body}","mtime":9999999999.0}}"#),
+    )
+    .await
+}
+
 /// REST save：`sources` 带保留提案指针 → 400、文案点名条目、零写入；
 /// 其余 `lt:` 指针族照常 201。
 #[tokio::test]
@@ -559,24 +595,13 @@ async fn save_rejects_reserved_proposal_pointers() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let t = make_target(&app, "写面拒绝用例的目标记忆，长度足够通过校验").await;
-    let save = |sources: &str| {
-        bearer(
-            &app,
-            BOOTSTRAP,
-            "POST",
-            "/api/memories",
-            &format!(
-                r#"{{"type":"episodic","body":"带指针的写面行正文，长度足够通过校验","sources":{sources}}}"#
-            ),
-        )
-    };
     for entry in [
         format!("lt:edit:{t}"),
         format!("lt:deprecate:{t}"),
         "lt:edit:".to_string(),
         format!("lt:edit:lt:deprecate:{t}"),
     ] {
-        let resp = save(&format!(r#"["{entry}"]"#)).await;
+        let resp = save_sources(&app, &format!(r#"["{entry}"]"#)).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{entry} → 400");
         assert!(
             json_body(resp).await["error"]
@@ -586,7 +611,7 @@ async fn save_rejects_reserved_proposal_pointers() {
             "文案点名条目"
         );
     }
-    let resp = save(r#"["file:a.md","lt:deprecate:x"]"#).await;
+    let resp = save_sources(&app, r#"["file:a.md","lt:deprecate:x"]"#).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "混在普通条目里也拒");
     assert_eq!(
         rows_in(&lt, "personal:default").await.len(),
@@ -595,7 +620,7 @@ async fn save_rejects_reserved_proposal_pointers() {
     );
 
     // 正向对照：多一个字符的相邻前缀照常入库
-    let resp = save(&format!(r#"["lt:edits:{t}"]"#)).await;
+    let resp = save_sources(&app, &format!(r#"["lt:edits:{t}"]"#)).await;
     assert_eq!(resp.status(), StatusCode::CREATED, "lt:edits: 不是保留前缀");
 }
 
@@ -607,15 +632,6 @@ async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let t = make_target(&app, "upsert 入口用例的目标记忆，长度足够通过校验").await;
-    let upsert = |source: &str, body: &str| {
-        bearer(
-            &app,
-            BOOTSTRAP,
-            "POST",
-            "/api/memories/upsert-by-source",
-            &format!(r#"{{"source":"{source}","body":"{body}","mtime":9999999999.0}}"#),
-        )
-    };
     let pointer = format!("lt:edit:{t}");
     let body = "想并入既有条目的正文，长度足够通过校验";
 
@@ -625,7 +641,7 @@ async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
         "lt:edit:".to_string(),
         format!("lt:deprecate:{t}"),
     ] {
-        let resp = upsert(&source, body).await;
+        let resp = upsert_source(&app, &source, body).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{source} → 400");
     }
     assert_eq!(rows_in(&lt, "personal:default").await.len(), 1, "零写入");
@@ -641,13 +657,20 @@ async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
         })
         .await
         .unwrap();
-    let resp = upsert(&pointer, body).await;
+    let before = last_accessed(&lt, &legacy.id).await;
+    assert_eq!(before, None, "夹具自证：存量行的 last_accessed_at 起初为空");
+    let resp = upsert_source(&app, &pointer, body).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "有存量行也 400");
+    assert_eq!(
+        last_accessed(&lt, &legacy.id).await,
+        before,
+        "入口先于判存探测：被拒的请求不触行 recency"
+    );
     let fresh = lt.get(&legacy.id).await.unwrap().unwrap();
     assert_eq!(fresh.body, legacy_body, "存量伪造行不被改写");
 
     // 正向对照：普通 source 照常新建
-    let resp = upsert("file:a.md", "普通条目的正文，长度足够通过校验").await;
+    let resp = upsert_source(&app, "file:a.md", "普通条目的正文，长度足够通过校验").await;
     assert_eq!(resp.status(), StatusCode::OK, "普通 source 照常 upsert");
     assert_eq!(json_body(resp).await["created"], true, "新建");
 }
@@ -707,7 +730,7 @@ async fn user_cannot_forge_cross_scope_proposal_via_write_face() {
     );
     let fresh = lt.get(&victim).await.unwrap().unwrap();
     assert_eq!(fresh.body, victim_body, "他人目标不动");
-    assert_eq!(fresh.status, "active", "他人目标状态不动");
+    assert_eq!(fresh.status, MemoryStatus::Active, "他人目标状态不动");
 }
 ````
 
@@ -738,7 +761,7 @@ async fn user_cannot_forge_cross_scope_proposal_via_write_face() {
         for entry in [
             format!("{EDIT_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ"),
             format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ"),
-            format!("{EDIT_PROPOSAL_POINTER_PREFIX}"),
+            EDIT_PROPOSAL_POINTER_PREFIX.to_string(),
             format!("{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}x"),
         ] {
             let err = srv
@@ -817,8 +840,8 @@ use lingtai_types::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemor
 
 ````rust
 use lingtai_types::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch, is_reserved_proposal_pointer,
-    reserved_pointer_msg,
+    CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch,
+    is_reserved_proposal_pointer, reserved_pointer_msg,
 };
 ````
 
@@ -1134,7 +1157,7 @@ msg-3.txt
 fix(server): upsert-by-source 入口拒绝保留的提案指针（先于判存探测）+ REST / MCP 回归用例
 
 source 以 lt:edit: / lt:deprecate: 打头即 400。判存探测按 source 前缀扫全库：不先拒，同 source 上有存量行就答 200（走更新臂改写它）、没有就新建，二者可分——多出一条「某 source 上有没有别人的在途提案」的探测旁路；入口先拒之后两种情况同答。
-用例：server/tests/proposals.rs 追加三条（13 → 16）——save_rejects_reserved_proposal_pointers / upsert_by_source_rejects_reserved_pointer_at_entry / user_cannot_forge_cross_scope_proposal_via_write_face（双用户链路：普通用户 save 400、本人库零行；存量伪造行经 REST 批准 422、他人目标不动）；lingtai-mcp lib_tests.rs 加 memory_add_rejects_reserved_proposal_pointers（invalid_params、文案点名条目、零行）。
+用例：server/tests/proposals.rs 追加三条（13 → 16）——save_rejects_reserved_proposal_pointers / upsert_by_source_rejects_reserved_pointer_at_entry / user_cannot_forge_cross_scope_proposal_via_write_face（双用户链路：普通用户 save 400、本人库零行；存量伪造行经 REST 批准 422、他人目标不动）；lingtai-mcp lib_tests.rs 加 memory_add_rejects_reserved_proposal_pointers（invalid_params、文案点名条目、零行）。upsert 用例另钉「入口先于判存探测」：被拒的请求不触存量行的 last_accessed_at（探测走 lt.get 会刷新它）。计划随执行订正重生成。
 ````
 
 ````

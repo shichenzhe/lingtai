@@ -389,6 +389,77 @@ mod m76_direct_clamp_tests {
         })
     }
 
+    /// 写面咽口（MCP 两形态同 schema）：`sources` 带保留提案指针 →
+    /// invalid_params + 文案点名条目 + 零行；其余 `lt:` 指针族照常入库。
+    #[tokio::test]
+    async fn memory_add_rejects_reserved_proposal_pointers() {
+        use lingtai_types::model::{
+            DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg,
+        };
+        let (srv, lt, _dir) = server().await;
+        let bob = id("bob", false);
+        let add = |sources: Vec<String>| {
+            let mut params = add_params(None);
+            params.0.sources = Some(sources);
+            params
+        };
+        for entry in [
+            format!("{EDIT_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ"),
+            format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ"),
+            EDIT_PROPOSAL_POINTER_PREFIX.to_string(),
+            format!("{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}x"),
+        ] {
+            let err = srv
+                .memory_add(add(vec![entry.clone()]), bob.clone())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{entry} 须被拒绝"));
+            assert_eq!(
+                err.code,
+                ErrorCode::INVALID_PARAMS,
+                "{entry} 须 invalid_params"
+            );
+            assert!(
+                err.message.contains(&reserved_pointer_msg(&entry)),
+                "{entry} 文案：{}",
+                err.message
+            );
+        }
+        let err = srv
+            .memory_add(
+                add(vec!["file:a.md".to_string(), "lt:deprecate:x".to_string()]),
+                bob.clone(),
+            )
+            .await
+            .err()
+            .expect("混在普通条目里也拒");
+        assert!(
+            err.message
+                .contains("reserved proposal pointer prefix: lt:deprecate:x"),
+            "文案：{}",
+            err.message
+        );
+        assert!(
+            lt.store
+                .list_memories(None, None, None, None, None, 10, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "拒绝零写入"
+        );
+
+        // 正向对照：其余指针族与普通 source 照常入库
+        let sources = [
+            "lt:t:mac-1:s-1",
+            "lt:e:01ABCDEFGH2JKLMNOPQ",
+            "lt:edits:01ABCDEFGH2JKLMNOPQ",
+        ]
+        .map(String::from)
+        .to_vec();
+        let dto = srv.memory_add(add(sources.clone()), bob).await.unwrap().0;
+        assert_eq!(dto.sources, sources, "其余指针族照常入库");
+    }
+
     /// 授权拒绝断言共用：invalid_params + 「身份无权」文案（不静默改写）。
     /// Ok 型走 `.err()`（免 Debug 约束——rmcp::Json 无 Debug 实现）。
     fn assert_denied<T>(res: Result<T, ErrorData>, ctx: &str) {
