@@ -40,19 +40,19 @@
    - **0 行臂归因**：重读目标行——`Some` 且现值仍不符 → `Stale`，否则沿 `illegal_archived_msg`（既有 archived 守卫语义不变；`None` 不重读）。
    消息单点 `stale_pinned_msg(id, expected)`（`sqlite/memories.rs`，`pub(crate)`，PG 侧同 `illegal_archived_msg` 的复用路径）：`memory {id} is pinned, expected unpinned` / `… is not pinned, expected pinned`。
 3. **`MemoryService::set_status_with_expectation(id, status, actor, reason, expected_target_pinned: Option<bool>)`**：apply 分支把期望传给 store；**期望只对「批准在途提案」有对象**——落到通用路径时带 `Some` → `CoreError::Invalid`（不静默忽略：忽略会让调用方以为前置条件生效了）。既有 `set_status` 转调 `None`（其余 7 处调用方零改动）；门面 `Lingtai::set_status_with_expectation` 一行转发。
-4. **自动审带 `Some(false)`**：域门槛在判定前判过「未置顶」，应用时再核一次——判定器调用期间目标被置顶 → `Stale` → 既有 Err 臂（warn + 留 pending）。窄窗口关掉后，`target_pinned: true` 的 applied 事件恒来自经状态面以用户身份做出的批准——两条内置自动路径都出不了它（自动审带前置条件，写面指针行不进自动批——设计 8）；知情确认是请求的属性（带键），不是 actor 的属性。
+4. **自动审带 `Some(false)`**：域门槛在判定前判过「未置顶」，应用时再核一次——判定器调用期间目标被置顶 → `Stale` → 既有 Err 臂（留 pending；`Stale` 单列 info、其余仍 warn）。窄窗口关掉后，`target_pinned: true` 的 applied 事件只出自非内置自动路径的批准（经状态面、带不带键都算）——两条内置自动路径都出不了它（自动审带前置条件，写面指针行不进自动批——设计 8）；知情确认是请求的属性（带键），不是 actor 的属性。
 5. **REST**：`SetStatusRequest` 加 `#[serde(default)] expected_target_pinned: Option<bool>`；handler 改调 `set_status_with_expectation`（`None` 时行为逐位相同）。
 6. **详情页**：批准在途提案的请求体带 `expected_target_pinned`，值 = 确认框据以渲染的那个（`state.m.proposal_target_pinned === true`——键缺席按 `false`，目标实为置顶则 409，重读后第二次确认必带 danger，fail-closed）；其余状态请求体仍只有 `{ status }`。409 → 轻提示「置顶状态已变、提案未应用」并重读本行（tag 与下一次确认文案跟上），由用户重新裁决。
 7. **i18n 键** `mem.st.stale`（zh / en 两表）。
 8. **写面指针行不进置信度自动批**（任务审查修复轮）：`add_reviewed` 对带提案指针（`proposal_kind_of(&sources).is_some()`，只认 `lt:edit:` / `lt:deprecate:`）的 pending 行恒留 pending（落 `memories.added`，与 procedural 豁免同形）。设计 4 的口径以「内置自动路径进不了 apply 分支」为前提，写面指针行是它的基线反例；关掉之后提案的自动应用只有自动审一条路（带判定器与前置条件）。代价：写面带指针前缀的行不再被置信度自动批（留人审），可见、可回退；dream 的 promote / generalize 指针行不在判定范围内。
-9. **apply 事务内的同 scope 守卫**（终审修复波次，来源 = 事实 17）：两后端在目标读之后、archived 守卫之前比对 `proposal.scope` 与 `target.scope`，不同 → `CoreError::IllegalTransition`（REST 422，文案 `proposal {id} cannot target memory {target} outside its scope`，单点 `cross_scope_proposal_msg`），提案与目标都不动、无版本残留。守卫在唯一的 apply 咽口上——REST status / status-batch / Web UI / 自动审与 dream 的调用一并覆盖；批准权查的是提案行所在 scope，守卫让「那个 scope」恒等于目标所在 scope。
+9. **apply 事务内的同 scope 守卫**（终审修复波次，来源 = 事实 17）：两后端在目标读之后、archived 守卫之前比对 `proposal.scope` 与 `target.scope`，不同 → `CoreError::IllegalTransition`（REST 422，文案 `proposal {id} cannot target memory {target} outside its scope`，单点 `cross_scope_proposal_msg`），提案与目标都不动、无版本残留。守卫在唯一的 apply 咽口上——能进 apply 分支的四个调用方（REST `/status`、status-batch、Web UI 状态按钮、自动审）一并覆盖，dream 的状态翻转不进 apply 分支；批准权查的是提案行所在 scope，守卫让「那个 scope」恒等于目标所在 scope。
 
 ## 三、边界
 
 - **不接的面**：审核面两处批准入口（review.js 单条 / 批量）与 status-batch 不带键——不带键 = 现状（人工越过置顶保护的路径不变），留 UI 批。
 - **不做通用化的期望版本号**（`expected_version` 一类）：置顶位是当前唯一有知情确认需求的派生位，按消费面扩位。
 - **响应体不加 `code`**：409 在 `/status` 面上只有一个来源，前端按状态码判别。
-- **并发严格性不做确定性用例**：方法内没有可注入的「读后暂停」点；机理靠 PG READ COMMITTED 的 UPDATE 重评估（事实 4）与 T-C4 既有形态，列为整分支终审的重点核项。单进程用例下三道里只有读后比对可达，另两道（WHERE 条件、0 行臂归因）只在 PG 并发下生效——只摘其中一道的变异不会红，如实记档（§四）。
+- **并发严格性不做确定性用例**：方法内没有可注入的「读后暂停」点；机理靠 PG READ COMMITTED 下先取行锁、再在已提交的新版本上评估 WHERE（事实 4；证据与边界见 §六）与 T-C4 既有形态，已由整分支终审核过。单进程用例下三道里只有读后比对可达，另两道（WHERE 条件、0 行臂归因）只在 PG 并发下生效——只摘其中一道的变异不会红，如实记档（§四）。
 - **提案行 × 驳回（→ archived）带键** → 400（期望只对批准有对象）；**提案已不在途带键批准** → 400（先于既有的 422 被判）。
 - **MCP / CLI 零改动**；自动审的 deprecate 提案同样带 `Some(false)`（不判定、窗口更窄，统一口径）。
 - **写面入口不拒绝保留指针前缀**（后续账置顶，需裁定）：伪造行仍可落库——留在本人 scope 的待审队列、会触发「该目标已有在途提案」互斥而堵住合法提案、可用 NotFound / 422 之差探测 id 是否存在；改不了别处的记忆（设计 9）。入口校验的涟漪面宽（mcp / server 测试多处用指针造数据、upsert-by-source 的 `source` 并入 `sources`），单独成批附涟漪清单。
@@ -96,7 +96,7 @@
 
 **门**（代码尖端 `226240e4`）：全量门 `ALL PASS`、**2450 / 0 / 99**（425 秒，日志尾行 `== test-all EXIT rc=0 ==`）；ui-verify 全套两形态 × 三套件 **653 / 653**；accept-m3 免补跑（事实 15）。此前的读数都是各自尖端的实跑：`3e20ded8` 2447 / 99 + 653/653，`fc61e4b8` 2448 / 99 + 653/653。
 
-**审查链**：任务审查两组并行（组 A `9df4b172..a671775d`、组 B `a671775d..3e20ded8`，均 Approved——A-1 / A-2 / B-1 / B-2 / B-3 五条 Minor）→ 修复轮 `fc61e4b8` → 整分支终审（opus，`b6d54bc5..fc61e4b8`）：可停在合并确认点，Critical 0 / Important 0 / Minor 14 → 修复波次 `03ef94aa` + `226240e4` → 定向复审（本笔收口记档提交之后派、范围 `fc61e4b8..` 到本笔；结论由下一笔补记）。
+**审查链**：任务审查两组并行（组 A `9df4b172..a671775d`、组 B `a671775d..3e20ded8`，均 Approved——A-1 / A-2 / B-1 / B-2 / B-3 五条 Minor）→ 修复轮 `fc61e4b8` → 整分支终审（opus，`b6d54bc5..fc61e4b8`）：可停在合并确认点，Critical 0 / Important 0 / Minor 14 → 修复波次 `03ef94aa` + `226240e4` → 定向复审（opus，`fc61e4b8..427c1050`）：14 条全部已解决、无新的 Critical / Important；同 scope 守卫（Task 7）Critical 0 / Important 0 / Minor 0；新增 5 条 Minor 全在文档与计划文本，随收口补记订正。定向复审的证据边界：探针日志与变异日志因权限设置未能读取，读数按规格转写与汇总行采信。
 
 **任务审查的处置**：A-1（审计注释「true 恒来自人工批准」有基线反例：写面 `sources` 客户端可带提案指针 → 置信度自动批经普通 `set_status(Active)` 进 apply 分支）——不只收窄措辞，本批关掉旁路（设计 8），红阶段实证旁路可达（「返回提案行而非目标行」）；A-2（0 行臂重读失败时归因吞错）不改、记后续账；B-1（8d 取提示文本与轻提示自动移除之间的偶发假红窗口）采纳；B-2（规格 §四 的「三次」与实现「两次」）订正；B-3（UI 只覆盖一臂）记后续账。
 
@@ -140,6 +140,7 @@
 | M6 | 前端 409 不提示不重读 | killed（8d 两条红） |
 | M7 | `add_reviewed` 的指针守卫条件恒假 | killed（修复轮用例） |
 | M8a / M8b | 两后端同 scope 守卫条件恒假 | killed（store 双后端用例 / 门面回归用例） |
+| M8pg | 只关 PG 的同 scope 守卫（定向复审建议：M8 两后端同关时红停在第一臂） | killed——红只能出在 PG 臂（sqlite 守卫原样、第一臂通过；PG 臂真跑） |
 | M9 | 指针守卫不落 `memories.added` | killed（修复轮用例的新断言：0 ≠ 1） |
 | R1 / R2 / R3 | 只摘读后比对 / 只摘 WHERE 条件 / 只摘 0 行臂归因 | survives（单进程下不可达，预期——见上） |
 
@@ -153,12 +154,13 @@
 6. 任务边界：`service.rs` 的生产调用须随 Task 1 机械补 `None`、Task 2 换成期望，否则提交点编译不过。
 7. 夹具事实：`set_status(Active)` 激活目标行时本身就落一条版本快照——「判负零副作用」从「版本链为空」改为「版本数不变」。
 8. Task 7 计划块的首版「锚点后插入」少一个前导空行（干跑产物与定形产物差一个空行，逐字节对照抓到）；任务 8 的用例计数笔误（19 → 18）落提交前订正。
+9. 定向复审指出的五处文档面残留随收口补记订正（N-1 至 N-5）：architecture 已知边界条目被拼在上一条的同一物理行；规格 §二-4 / §三 的前半句漏改（Err 臂仍写「warn」、机理仍写「UPDATE 重评估」）；§二-9 把 dream 写成 apply 的调用方；计划 Task 7 的用例计数（37 → 36）；「以用户身份」的措辞仍偏宽（无鉴权态下 REST 调用方可声明 actor——改成「非内置自动路径的批准」，注释与三对文档一并改）。
 
 **仪器**：计划代码块一律先在导出树上机械干跑再原样落提交；变异树与工作树各用独立缓存；前端变异必须用变异树自建二进制（源码树形态读的是「二进制构建时那个检出」的 `static/`）；变异脚本 M1 的基线锚点随 Task 7 的 rustdoc 改写而失效一次（「找不到函数体」→ 三条没跑成），修正后补跑。
 
 ## 七、后续账（按优先级；第 1 条需仓库主人裁定）
 
-1. **写面入口拒绝保留指针前缀**（置顶；改客户端可见行为，需裁定）：REST save 与 MCP `memory_add` / `add_extracted` 对 `sources` 里以 `lt:edit:` / `lt:deprecate:` 开头的条目答 400 / 工具报错（主流做法：系统维护的保留命名空间，客户端带入即拒、不静默剥离）；upsert-by-source 的 `source` 并入 `sources`，同属入口。**现状**：伪造行仍可落库——留在本人 scope 的待审队列、触发「该目标已有在途提案」互斥而堵住别人对那条记忆提合法提案、可用 NotFound / 422 之差探测 id 是否存在；改不了别处的记忆（设计 9）。**涟漪清单要点**：`lingtai-mcp/src/lib_tests.rs`（19 处指针）、`tests/direct.rs`（9）、`tests/smoke_stdio.rs`、`lingtai-server/tests/mcp_identity.rs`（6）、`tests/mcp_team_access.rs` 等用指针造数据，须逐处判「经提案入口造」还是「经写面造」。
+1. **写面入口拒绝保留指针前缀**（置顶；改客户端可见行为，需裁定）：REST save 与 MCP `memory_add` / `add_extracted` 对 `sources` 里以 `lt:edit:` / `lt:deprecate:` 开头的条目答 400 / 工具报错（主流做法：系统维护的保留命名空间，客户端带入即拒、不静默剥离）；upsert-by-source 的 `source` 并入 `sources`，同属入口。**现状**：伪造行仍可落库——留在本人 scope 的待审队列、触发「该目标已有在途提案」互斥而堵住别人对那条记忆提合法提案、可用 NotFound / 422 之差探测 id 是否存在；单条 GET 的 `proposal_target_pinned` 回填读目标不看 scope（读自己的伪造行即得任一已知 id 的置顶位，1 bit）；改不了别处的记忆（设计 9）。**涟漪清单要点**：`lingtai-mcp/src/lib_tests.rs`（19 处指针）、`tests/direct.rs`（9）、`tests/smoke_stdio.rs`、`lingtai-server/tests/mcp_identity.rs`（6）、`tests/mcp_team_access.rs` 等用指针造数据，须逐处判「经提案入口造」还是「经写面造」。**宜一并裁定的加固**（定向复审建议，都改客户端可见行为）：REST 面的双用户跨 scope 回归用例（攻击链的鉴权段——攻击者自己的 token、本 scope 的 Admin 门放行——目前只有门面级用例）；`/status` 在 apply 前对目标行 scope 再判 Admin（403，顺带收掉存在性探测）；越权尝试留痕。
 2. **审核面两入口与 status-batch 接前置条件 + 置顶可见性**（UI 批）：`review.js` 单条 / 批量批准与 status-batch 现在不带键 = 不知情的批准。
 3. **浏览器级对偶臂用例**：置顶 → 被取消置顶（期望 `true` 不符 → 409）；键缺席按 false 而目标实为置顶。
 4. **PG 并发确定性用例**（终审建议）：外部事务先对目标行 `SELECT … FOR UPDATE` 持锁 → 并发调 `apply_memory_proposal(…, Some(false))` → 外部置顶并提交 → 断言 `Stale`；用 `pg_stat_activity` 确认 apply 已过读后比对，可把 R2 / R3 从 survives 转 killed。

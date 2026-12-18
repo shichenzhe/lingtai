@@ -1381,7 +1381,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 
 - 批准经两扇门进同一门面 apply 分支——人工（`POST /{id}/status` / UI 状态按钮，Admin 门不变）与自动（个人库的 edit / deprecate 提案，自动审策略在场时同调用内应用、actor 记 `auto`；置顶目标的提案不经自动门——恒走人审，§3.6）。Lingtai 门面在该处检测提案行并**单事务** apply：edit 先版本链快照再全量改写 + 重嵌；deprecate 把目标置 conflict（「过时勿信但可追溯」）；提案行同事务归档；驳回只归档提案行，目标不动。
 该事务在落任何写入之前有两道守卫：提案行须与目标同 scope（合法提案行恒创建在目标所在 scope，跨 scope 的指针即伪造行——写面接受客户端自带的 `sources`，批准权查的是提案行所在 scope；守卫让那个 scope 恒等于目标所在 scope；不符答 422），以及可选的期望置顶态（`expected_target_pinned`——Web UI 批准时带上，自动审恒带「未置顶」；不符答 409、两行都不动；不带键时行为逐位不变〔返回行、事件、拒绝文案〕，SQL 多一个恒真谓词）。拒绝形态：提案行非 pending / 无指针 / 目标在别的 scope / 目标已归档 → `IllegalTransition`（422）；提案行或目标行缺失 → `NotFound`（404）；置顶前置条件不符 → `Stale`（409）——都不动两行。并发保证以库缺省隔离级别 `READ COMMITTED` 为前提——仓内没有钉死（一律 `pool.begin()` 取库缺省）；缺省更严时并发置顶会让 apply 的行锁等待以 40001 收场 → 500：fail-closed，但不是 409。
-- 每目标同时至多一条 open 提案（edit/deprecate 不分）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文；两类 applied 事件另带 `target_pinned`（应用时目标的置顶位——`true` 记应用时目标已置顶——恒来自经状态面以用户身份做出的批准——两条内置自动路径都出不了它；知情确认是请求的属性，不是 actor 的属性）。
+- 每目标同时至多一条 open 提案（edit/deprecate 不分）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文；两类 applied 事件另带 `target_pinned`（应用时目标的置顶位——`true` 记应用时目标已置顶——不出自两条内置自动路径——只来自它们之外的批准；知情确认是请求的属性，不是 actor 的属性）。
 - 信任边界（如实记）：direct 面 team/project 目标操作员可提案（受信操作员原则——批准门仍在 Admin）；personal 目标有镜像 source_view 的 owner 自查门。
 
 ### 8.3 per-user 生命周期：导出与分层抹除
@@ -1527,7 +1527,8 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - **未关闭挂账**（如实记档；其中事件 payload 解码不对称与 engine.rs 超行数两条已于 2026-12-12 收口——两个事件读面在两后端上一律 fail-closed，七阶段管线移入 `engine/engine_stages.rs`）：
   - 质量审计的 `stale` 维度判据偏弱（首次行为门读数：stale 命中 0/2，trivial 为 2/2）——没有可对照的底账时 stale 是弱判据，这也是该 pass 保持纯读数的原因（decay / quality pass 已退役，本条留作历史）；
   - promote 轮的 on-write cross-check 失败数只走 `tracing::warn`，不进 `dream.promote` payload——无法从 events 回放；
-  - `crates/lingtai-cli/src/cli/commands/generate.rs` 在交接单 Agent 消费面批次后 3667 行，同样超 2000 行硬上限——尚无拆分裁定（把交接单拉取迁出是已记档的后续候选）；  - `crates/lingtai-server/static/js/i18n.js` 2058 行（批 N 四级之前 2056 行、本批新增一个键 +2）——双语文案字典表，前端唯一超 2000 行硬上限的文件；按域拆表是已记档的后续候选（2026-12-18）；
+  - `crates/lingtai-cli/src/cli/commands/generate.rs` 在交接单 Agent 消费面批次后 3667 行，同样超 2000 行硬上限——尚无拆分裁定（把交接单拉取迁出是已记档的后续候选）；
+  - `crates/lingtai-server/static/js/i18n.js` 2058 行（批 N 四级之前 2056 行、本批新增一个键 +2）——双语文案字典表，前端唯一超 2000 行硬上限的文件；按域拆表是已记档的后续候选（2026-12-18）；
   - `GET /api/export` 带 `with_transcripts=1` 时 transcript 部分（原始底账）不受 `scope` 过滤——记忆部分有过滤，transcripts 调用不带 scope；仅超管可用，这是其收敛面；导出页在勾选框旁明示、文件头在附带底账时标注（2026-12-12）；
   - `events` payload 行损坏（只可能来自服务端之外改库——写入方一律经 serde_json 序列化）不再被静默跳过：两个后端上事件读面一律 fail-closed，报错带行 id。修复该行之前，窗口覆盖到它的读方都会卡住：`GET /api/events` 与 `GET /api/audit` 答 500；受影响的 webhook 订阅自己这一轮失败（别的订阅照常投递，它的游标停在该行之前，行修好即恢复）；打开中的 MCP `subscriptions/listen` 流游标不前，按指数退避重试（1 秒起逐跳翻倍到 60 秒——至多每分钟一条 warn）。webhook 按订阅隔离与 listen 读退避已做（2026-12-12）；卡住的读方仍要等该行修好才恢复；
   - 段索引守卫是写入时生效：旧 `-p` 子串规则误排除的会话（如插件名 `my-plugin-w001`）重启后回到 BM25 召回（tantivy 段索引每次打开都按底账重建；pg_search 在 SQL 里过滤），但它们的段向量当初没有写入，而段向量没有回填通道（`backfill_embeddings` 只覆盖记忆）——这些会话的向量召回仍是空的（2026-12-12）。

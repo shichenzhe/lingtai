@@ -2170,7 +2170,7 @@ CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/t
 CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-memory --test proposals 2>&1 | tail -4
 ```
 
-Expected: 四段都 `test result: ok`——`dual_tests::memories` 37 条（36 + 新 1，两臂在同一用例内）、`dual_tests::pinned` 7 条、`sqlite::tests::handoffs_proposals` 12 条、记忆层 `proposals` 18 条（17 + 新 1）。
+Expected: 四段都 `test result: ok`——`dual_tests::memories` 36 条（35 + 新 1，两臂在同一用例内）、`dual_tests::pinned` 7 条、`sqlite::tests::handoffs_proposals` 12 条、记忆层 `proposals` 18 条（17 + 新 1）。
 
 - [ ] **Step 14：变异 M8（两后端守卫条件改恒假）→ 两条新用例红；门**
 
