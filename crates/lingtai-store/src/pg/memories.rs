@@ -661,8 +661,9 @@ impl PgStore {
     }
 
     /// 批准 apply——SQLite 版逐步等价：单事务（提案
-    /// pending 校验 → 指针解析 kind/target → 目标 archived 守卫 → edit：
-    /// 快照 + 整体改写（sources 保目标自带，status 保持目标现状）/
+    /// pending 校验 → 指针解析 kind/target → 目标 archived 守卫 → 置顶
+    /// 前置条件（期望态不符即拒；同款条件下沉目标 UPDATE 的 WHERE）→
+    /// edit：快照 + 整体改写（sources 保目标自带，status 保持目标现状）/
     /// deprecate：快照 + 置 conflict → 提案行快照 + 归档（reason =
     /// "proposal applied"）→ 提交前统一重取目标行返回）。
     pub(crate) async fn apply_memory_proposal(
@@ -670,6 +671,7 @@ impl PgStore {
         proposal_id: &str,
         actor: &str,
         reason: &str,
+        expected_target_pinned: Option<bool>,
     ) -> anyhow::Result<Memory> {
         let now = Utc::now();
         let mut tx = self
@@ -705,6 +707,14 @@ impl PgStore {
             ))
             .into());
         }
+        // 置顶前置条件（知情确认）：期望态与目标现值不符即拒——本读之后、
+        // UPDATE 之前目标被并发改了置顶位的窗口，由 UPDATE WHERE 的同款
+        // 条件关掉（0 行臂重读归因）
+        if let Some(expected) = expected_target_pinned
+            && target.pinned != expected
+        {
+            return Err(CoreError::Stale(stale_pinned_msg(&target_id, expected)).into());
+        }
         match kind {
             ProposalKind::Edit => {
                 // 先快照旧行再整体改写（版本链账目完整）；sources 保目标
@@ -713,7 +723,8 @@ impl PgStore {
                 let n = sqlx::query(
                     "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
                      confidence = $5, status = $6, tags = $7, sources = $8, modified_at = $9 \
-                     WHERE id = $10 AND NOT (status = 'archived' AND $6::text != 'archived')",
+                     WHERE id = $10 AND NOT (status = 'archived' AND $6::text != 'archived') \
+                     AND ($11::boolean IS NULL OR pinned = $11)",
                 )
                 .bind(proposal.type_.as_str())
                 .bind(&target.scope)
@@ -725,15 +736,19 @@ impl PgStore {
                 .bind(Json(target.sources.clone()))
                 .bind(now)
                 .bind(&target_id)
+                .bind(expected_target_pinned)
                 .execute(&mut *tx)
                 .await
                 .context("guarded apply edit")?
                 .rows_affected();
                 if n == 0 {
-                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                    return Err(apply_update_rejected(
+                        &mut tx,
                         &target_id,
                         target.status.as_str(),
-                    ))
+                        expected_target_pinned,
+                    )
+                    .await
                     .into());
                 }
             }
@@ -741,18 +756,24 @@ impl PgStore {
                 snapshot_old_version(&mut tx, &target_id, actor, reason, now).await?;
                 let n = sqlx::query(
                     "UPDATE memories SET status = 'conflict', modified_at = $1 \
-                     WHERE id = $2 AND status != 'archived'",
+                     WHERE id = $2 AND status != 'archived' \
+                     AND ($3::boolean IS NULL OR pinned = $3)",
                 )
                 .bind(now)
                 .bind(&target_id)
+                .bind(expected_target_pinned)
                 .execute(&mut *tx)
                 .await
                 .context("guarded apply deprecate")?
                 .rows_affected();
                 if n == 0 {
-                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
-                        &target_id, "conflict",
-                    ))
+                    return Err(apply_update_rejected(
+                        &mut tx,
+                        &target_id,
+                        "conflict",
+                        expected_target_pinned,
+                    )
+                    .await
                     .into());
                 }
             }
@@ -1005,6 +1026,24 @@ impl PgStore {
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
                            trigger_at, fired_at, occurred_at, pinned";
+
+/// 目标 UPDATE 的 0 行臂归因：置顶前置条件判负（READ COMMITTED 下本
+/// 事务读后、UPDATE 前目标被并发改了置顶位——UPDATE 等对方提交后在新
+/// 版本上重评估 WHERE 落 0 行，重读拿到新值）→ `Stale`；其余按 archived 守卫。
+pub(super) async fn apply_update_rejected(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target_id: &str,
+    target_status: &str,
+    expected: Option<bool>,
+) -> CoreError {
+    if let Some(expected) = expected
+        && let Ok(Some(cur)) = fetch_memory_tx(tx, target_id).await
+        && cur.pinned != expected
+    {
+        return CoreError::Stale(stale_pinned_msg(target_id, expected));
+    }
+    CoreError::IllegalTransition(illegal_archived_msg(target_id, target_status))
+}
 
 /// 事务内按 id 读取记忆行；不存在返回 None（提案族复用）。
 pub(super) async fn fetch_memory_tx(

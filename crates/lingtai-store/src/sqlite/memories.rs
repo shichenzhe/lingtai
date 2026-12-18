@@ -653,15 +653,17 @@ impl SqliteStore {
     }
 
     /// 批准 apply：单事务——提案 pending 校验 →
-    /// 指针解析 kind/target → 目标 archived 守卫 → edit：快照 + 整体改写
-    /// （sources 保目标自带，status 保持目标现状）/ deprecate：快照 + 置
-    /// conflict → 提案行快照 + 归档（reason="proposal applied"）→ 提交前
-    /// 统一重取目标行返回（两分支只落库，最简形态）。
+    /// 指针解析 kind/target → 目标 archived 守卫 → 置顶前置条件（期望态
+    /// 不符即拒；同款条件下沉目标 UPDATE 的 WHERE）→ edit：快照 + 整体
+    /// 改写（sources 保目标自带，status 保持目标现状）/ deprecate：快照 +
+    /// 置 conflict → 提案行快照 + 归档（reason="proposal applied"）→ 提交
+    /// 前统一重取目标行返回（两分支只落库，最简形态）。
     pub(crate) fn apply_memory_proposal(
         &self,
         proposal_id: &str,
         actor: &str,
         reason: &str,
+        expected_target_pinned: Option<bool>,
     ) -> anyhow::Result<Memory> {
         let now = now_rfc3339();
         let mut conn = self.inner.conn.lock().unwrap();
@@ -692,6 +694,14 @@ impl SqliteStore {
             ))
             .into());
         }
+        // 置顶前置条件（知情确认）：期望态与目标现值不符即拒——本读之后、
+        // UPDATE 之前目标被并发改了置顶位的窗口，由 UPDATE WHERE 的同款
+        // 条件关掉（0 行臂重读归因）
+        if let Some(expected) = expected_target_pinned
+            && target.pinned != expected
+        {
+            return Err(CoreError::Stale(stale_pinned_msg(&target_id, expected)).into());
+        }
         match kind {
             ProposalKind::Edit => {
                 // 先快照旧行再整体改写（版本链账目完整）；sources 保目标
@@ -700,7 +710,8 @@ impl SqliteStore {
                 let n = tx.execute(
                     "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, \
                      confidence = ?5, status = ?6, tags = ?7, sources = ?8, modified_at = ?9 \
-                     WHERE id = ?10 AND NOT (status = 'archived' AND ?6 != 'archived')",
+                     WHERE id = ?10 AND NOT (status = 'archived' AND ?6 != 'archived') \
+                     AND (?11 IS NULL OR pinned = ?11)",
                     params![
                         proposal.type_.as_str(),
                         target.scope,
@@ -711,14 +722,17 @@ impl SqliteStore {
                         serde_json::to_string(&proposal.tags)?,
                         serde_json::to_string(&target.sources)?,
                         now,
-                        target_id
+                        target_id,
+                        expected_target_pinned
                     ],
                 )?;
                 if n == 0 {
-                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                    return Err(apply_update_rejected(
+                        &tx,
                         &target_id,
                         target.status.as_str(),
-                    ))
+                        expected_target_pinned,
+                    )
                     .into());
                 }
             }
@@ -726,13 +740,16 @@ impl SqliteStore {
                 snapshot_old_version(&tx, &target_id, actor, reason, &now)?;
                 let n = tx.execute(
                     "UPDATE memories SET status = 'conflict', modified_at = ?1 \
-                     WHERE id = ?2 AND status != 'archived'",
-                    params![now, target_id],
+                     WHERE id = ?2 AND status != 'archived' AND (?3 IS NULL OR pinned = ?3)",
+                    params![now, target_id, expected_target_pinned],
                 )?;
                 if n == 0 {
-                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
-                        &target_id, "conflict",
-                    ))
+                    return Err(apply_update_rejected(
+                        &tx,
+                        &target_id,
+                        "conflict",
+                        expected_target_pinned,
+                    )
                     .into());
                 }
             }
@@ -971,6 +988,34 @@ pub(crate) fn illegal_archived_msg(id: &str, target: &str) -> String {
         "memory {id} is archived and cannot become {target}; \
          use rollback to a prior version instead"
     )
+}
+/// 置顶前置条件拒写消息（api 409 body 文案）：`expected` 是调用方声明的
+/// 期望态。pub(crate)：pg 复用同一文案，保证跨后端 409 形状一致。
+pub(crate) fn stale_pinned_msg(id: &str, expected: bool) -> String {
+    let (actual, want) = if expected {
+        ("not pinned", "pinned")
+    } else {
+        ("pinned", "unpinned")
+    };
+    format!("memory {id} is {actual}, expected {want}")
+}
+
+/// 目标 UPDATE 的 0 行臂归因：置顶前置条件判负（本事务读后目标被并发
+/// 改了置顶位——重读现值）→ `Stale`；其余按 archived 守卫（与读后守卫
+/// 同文案）。无期望时不重读。
+pub(super) fn apply_update_rejected(
+    tx: &rusqlite::Transaction<'_>,
+    target_id: &str,
+    target_status: &str,
+    expected: Option<bool>,
+) -> CoreError {
+    if let Some(expected) = expected
+        && let Ok(Some(cur)) = fetch_memory(tx, target_id)
+        && cur.pinned != expected
+    {
+        return CoreError::Stale(stale_pinned_msg(target_id, expected));
+    }
+    CoreError::IllegalTransition(illegal_archived_msg(target_id, target_status))
 }
 
 /// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。

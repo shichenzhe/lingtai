@@ -275,14 +275,17 @@ pub trait StoreBackend: Send + Sync {
     /// 批准提案：单事务——提案 pending 校验（非
     /// pending → IllegalTransition）→ sources 指针解析 kind/target（无指针
     /// → IllegalTransition；目标缺失 → NotFound）→ 目标 archived 守卫 →
-    /// edit：快照 + 整体改写（sources 保目标自带，status 保持目标现状）/
-    /// deprecate：快照 + 置 conflict → 提案行快照 + 归档（快照 reason =
-    /// "proposal applied"）。返回**更新后的目标行**。
+    /// 置顶前置条件（`expected_target_pinned` 与目标现值不符 → Stale，
+    /// 提案与目标都不动；条件同款下沉目标 UPDATE 的 WHERE——`None` 恒真）
+    /// → edit：快照 + 整体改写（sources 保目标自带，status 保持目标
+    /// 现状）/ deprecate：快照 + 置 conflict → 提案行快照 + 归档（快照
+    /// reason = "proposal applied"）。返回**更新后的目标行**。
     async fn apply_memory_proposal(
         &self,
         proposal_id: &str,
         actor: &str,
         reason: &str,
+        expected_target_pinned: Option<bool>,
     ) -> anyhow::Result<Memory>;
 
     /// transcript upsert 三态唯一形

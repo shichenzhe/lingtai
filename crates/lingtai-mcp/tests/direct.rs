@@ -1213,12 +1213,14 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         proposal_id: &str,
         actor: &str,
         reason: &str,
+        expected_target_pinned: Option<bool>,
     ) -> anyhow::Result<lingtai_types::model::Memory> {
         lingtai_store::backend::StoreBackend::apply_memory_proposal(
             self.inner.as_ref(),
             proposal_id,
             actor,
             reason,
+            expected_target_pinned,
         )
         .await
     }

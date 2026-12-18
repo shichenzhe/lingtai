@@ -52,7 +52,7 @@ use crate::purge_ir::{PURGE_FULL_START, PURGE_OWNER_START, PURGE_TABLES_ORDER, p
 use crate::query_ir::Dialect;
 use crate::sqlite::{
     SnapshotRow, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid, new_ulid,
-    parse_snapshot_full, seed_monotonic_event_ulid_db,
+    parse_snapshot_full, seed_monotonic_event_ulid_db, stale_pinned_msg,
 };
 use lingtai_types::model::{
     ConflictKind, ConflictRecord, ConflictResolution, ConflictStatus, CoreError,

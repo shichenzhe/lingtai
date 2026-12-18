@@ -999,12 +999,14 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         proposal_id: &str,
         actor: &str,
         reason: &str,
+        expected_target_pinned: Option<bool>,
     ) -> anyhow::Result<Memory> {
         lingtai_store::backend::StoreBackend::apply_memory_proposal(
             self.inner.as_ref(),
             proposal_id,
             actor,
             reason,
+            expected_target_pinned,
         )
         .await
     }

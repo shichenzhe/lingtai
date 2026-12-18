@@ -216,7 +216,7 @@ impl<'a> MemoryService<'a> {
             let mem = self
                 .store
                 .memories()
-                .apply_memory_proposal(id, actor, apply_reason)
+                .apply_memory_proposal(id, actor, apply_reason, None)
                 .await?;
             if kind == ProposalKind::Edit {
                 // 内容变更重嵌（对称落点），失败仅 warn

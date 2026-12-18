@@ -59,6 +59,8 @@ async fn apply_precondition_checks_target_pinned() {
         b.set_status(&m.id, MemoryStatus::Active, "human:hjx", "activate")
             .await
             .unwrap();
+        // 激活本身就落一条版本快照——「判负零副作用」比的是版本数不变
+        let vers_before = b.list_versions(&m.id).await.unwrap().len();
 
         // 未置顶目标 × 期望已置顶 → Stale，零副作用
         let edit = b
@@ -84,8 +86,9 @@ async fn apply_precondition_checks_target_pinned() {
         );
         let target = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
         assert_eq!(target.body, m.body, "[{name}] 目标正文不动");
-        assert!(
-            b.list_versions(&m.id).await.unwrap().is_empty(),
+        assert_eq!(
+            b.list_versions(&m.id).await.unwrap().len(),
+            vers_before,
             "[{name}] 判负无快照残留"
         );
 

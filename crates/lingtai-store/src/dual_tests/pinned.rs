@@ -4,6 +4,7 @@
 use super::harness::*;
 use crate::backend::MemoryOrder;
 use crate::pg::{Bm25Backend, PG_GUARD, PG_SCHEMA_VERSION, PgStore};
+use lingtai_types::model::CoreError;
 use lingtai_types::model::MemoryStatus;
 use sqlx::Row;
 
@@ -89,7 +90,7 @@ async fn pinned_survives_proposal_apply() {
             .await
             .unwrap();
         let applied = b
-            .apply_memory_proposal(&edit.id, "human:hjx", "approved")
+            .apply_memory_proposal(&edit.id, "human:hjx", "approved", None)
             .await
             .unwrap();
         assert_eq!(applied.body, "人审通过后改写的正文", "[{name}] edit 已应用");
@@ -105,7 +106,7 @@ async fn pinned_survives_proposal_apply() {
             .await
             .unwrap();
         let applied = b
-            .apply_memory_proposal(&deprecate.id, "human:hjx", "approved")
+            .apply_memory_proposal(&deprecate.id, "human:hjx", "approved", None)
             .await
             .unwrap();
         assert_eq!(
@@ -312,5 +313,111 @@ async fn pinned_filter_in_list_and_count() {
             .await
             .unwrap();
         assert_eq!(all.len(), 4, "[{name}] 缺省不过滤");
+    }
+}
+
+/// 应用提案的置顶前置条件（知情确认）：`Some(x)` 与目标现值不符 →
+/// `Stale`，提案与目标都不动、无快照残留；相符即应用；`None` = 不比对
+/// （置顶目标上人工批准的既有路径）。
+#[tokio::test]
+async fn apply_precondition_checks_target_pinned() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let m = b
+            .add_memory(&nm("前置条件验证之前的原始正文"))
+            .await
+            .unwrap();
+        b.set_status(&m.id, MemoryStatus::Active, "human:hjx", "activate")
+            .await
+            .unwrap();
+        // 激活本身就落一条版本快照——「判负零副作用」比的是版本数不变
+        let vers_before = b.list_versions(&m.id).await.unwrap().len();
+
+        // 未置顶目标 × 期望已置顶 → Stale，零副作用
+        let edit = b
+            .propose_memory_edit(&m.id, &patch_of("前置条件通过后改写的正文"))
+            .await
+            .unwrap();
+        let err = b
+            .apply_memory_proposal(&edit.id, "human:hjx", "approved", Some(true))
+            .await
+            .expect_err("期望不符应拒");
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Stale(_))),
+            "[{name}] 期望不符 → Stale：{err}"
+        );
+        let still = b.get_memory_quiet(&edit.id).await.unwrap().unwrap();
+        assert_eq!(
+            still.status,
+            MemoryStatus::Pending,
+            "[{name}] 提案仍 pending"
+        );
+        let target = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+        assert_eq!(target.body, m.body, "[{name}] 目标正文不动");
+        assert_eq!(
+            b.list_versions(&m.id).await.unwrap().len(),
+            vers_before,
+            "[{name}] 判负无快照残留"
+        );
+
+        // 相符（期望未置顶 × 目标未置顶）→ 应用
+        let applied = b
+            .apply_memory_proposal(&edit.id, "human:hjx", "approved", Some(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            applied.body, "前置条件通过后改写的正文",
+            "[{name}] 相符即应用"
+        );
+        assert!(!applied.pinned, "[{name}] 目标仍未置顶");
+
+        // 置顶目标：None = 不比对（人工批准的既有路径）→ 应用
+        let mut v = nm("置顶之后的原始正文");
+        v.pinned = Some(true);
+        v.status = MemoryStatus::Active;
+        let pinned = b.add_memory(&v).await.unwrap();
+        let edit2 = b
+            .propose_memory_edit(&pinned.id, &patch_of("置顶目标上的人工批准正文"))
+            .await
+            .unwrap();
+        let applied = b
+            .apply_memory_proposal(&edit2.id, "human:hjx", "approved", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            applied.body, "置顶目标上的人工批准正文",
+            "[{name}] None 不比对"
+        );
+        assert!(applied.pinned, "[{name}] 应用不动置顶位");
+
+        // 置顶目标 × 期望未置顶（自动审的期望）→ Stale；× 期望已置顶 → 应用
+        let dep = b
+            .propose_memory_deprecation(&pinned.id, "内容过时")
+            .await
+            .unwrap();
+        let err = b
+            .apply_memory_proposal(&dep.id, "auto", "auto approved", Some(false))
+            .await
+            .expect_err("置顶目标 × 期望未置顶应拒");
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Stale(_))),
+            "[{name}] 置顶目标 × 期望未置顶 → Stale：{err}"
+        );
+        let still = b.get_memory_quiet(&dep.id).await.unwrap().unwrap();
+        assert_eq!(
+            still.status,
+            MemoryStatus::Pending,
+            "[{name}] deprecate 提案仍 pending"
+        );
+        let applied = b
+            .apply_memory_proposal(&dep.id, "auto", "auto approved", Some(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            applied.status,
+            MemoryStatus::Conflict,
+            "[{name}] 期望相符即应用"
+        );
+        assert!(applied.pinned, "[{name}] 置顶位保留");
     }
 }

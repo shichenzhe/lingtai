@@ -488,7 +488,7 @@ fn archived_target_rejected_on_propose_and_apply() {
         .unwrap();
     assert!(
         matches!(
-            st.apply_memory_proposal(&p.id, "human:t", "批准"),
+            st.apply_memory_proposal(&p.id, "human:t", "批准", None),
             Err(e) if matches!(e.downcast_ref::<CoreError>(),
                 Some(CoreError::IllegalTransition(_)))
         ),
@@ -557,6 +557,7 @@ fn apply_edit_updates_target_and_archives_proposal() {
             &p.id,
             "human:rev",
             lingtai_types::reasons::EDIT_PROPOSAL_APPLY,
+            None,
         )
         .unwrap();
     assert_eq!(updated.id, t.id);
@@ -606,6 +607,7 @@ fn apply_deprecate_sets_conflict() {
             &p.id,
             "human:rev",
             lingtai_types::reasons::DEPRECATE_PROPOSAL_APPLY,
+            None,
         )
         .unwrap();
     assert_eq!(updated.status, MemoryStatus::Conflict);
@@ -623,7 +625,7 @@ fn apply_rejects_non_pending_pointerless_and_missing() {
     let t = active_memory(&st, "personal:u1");
     assert!(
         matches!(
-            st.apply_memory_proposal(&t.id, "h", "r"),
+            st.apply_memory_proposal(&t.id, "h", "r", None),
             Err(e) if matches!(e.downcast_ref::<CoreError>(),
                 Some(CoreError::IllegalTransition(_)))
         ),
@@ -631,7 +633,7 @@ fn apply_rejects_non_pending_pointerless_and_missing() {
     );
     assert!(
         matches!(
-            st.apply_memory_proposal("01NOPE", "h", "r"),
+            st.apply_memory_proposal("01NOPE", "h", "r", None),
             Err(e) if matches!(e.downcast_ref::<CoreError>(),
                 Some(CoreError::NotFound(s)) if s == "memory 01NOPE")
         ),
@@ -640,10 +642,10 @@ fn apply_rejects_non_pending_pointerless_and_missing() {
     let p = st
         .propose_memory_edit(&t.id, &patch_of("提案正文十个汉字以上哦"))
         .unwrap();
-    st.apply_memory_proposal(&p.id, "h", "r").unwrap();
+    st.apply_memory_proposal(&p.id, "h", "r", None).unwrap();
     assert!(
         matches!(
-            st.apply_memory_proposal(&p.id, "h", "r"),
+            st.apply_memory_proposal(&p.id, "h", "r", None),
             Err(e) if matches!(e.downcast_ref::<CoreError>(),
                 Some(CoreError::IllegalTransition(_)))
         ),

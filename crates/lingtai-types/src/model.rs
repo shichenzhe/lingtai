@@ -659,6 +659,10 @@ pub enum CoreError {
     /// 判负——get→act 之间被并发归档的过期写由此拒绝（复活走 rollback）。
     #[error("illegal transition: {0}")]
     IllegalTransition(String),
+    /// 状态前置条件判负：调用方声明的「期望现值」在落库侧单事务内比对
+    /// 不符（置顶位随确认态变更）——提案与目标都不动，调用方重读后重试。
+    #[error("stale state: {0}")]
+    Stale(String),
     /// 驱动错误经 store 侧转字符串入此（types 零驱动依赖）。
     #[error("database error: {0}")]
     Db(String),
