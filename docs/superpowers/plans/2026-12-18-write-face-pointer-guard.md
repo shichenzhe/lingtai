@@ -2548,14 +2548,17 @@ rtk proxy git -C <检出> status --short
 
 ````rust
 /// 后端入口的保留指针拒绝（REST save 经 `st.mcp.backend.add` 直达这里，不经
-/// 工具层）：`DirectBackend::add` 在抽取与置信度判定之前拒——被拒的请求
-/// 不花 LLM 调用（`/chat/completions` 零命中），错误是 `CoreError::Invalid`
-/// 且文案点名条目。
+/// 工具层）：`DirectBackend::add` 在抽取与置信度判定之前拒，被拒的请求不花
+/// 模型调用；错误是 `CoreError::Invalid` 且文案点名条目。
 #[tokio::test]
 async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
-    use lingtai_types::model::{DEPRECATE_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
+    use lingtai_mcp::LlmConfidenceJudge;
+    use lingtai_types::model::{
+        CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg,
+    };
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 抽取器与判定器指向同一枚零命中的桩：两类模型调用一起钉住
     let llm = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -2576,27 +2579,44 @@ async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result
             max_items: 8,
         },
     );
-    let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    let judge = LlmConfidenceJudge::new(ChatClient::new(&cfg).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone())
+        .with_extractor(Some(Arc::new(ex)))
+        .with_judge(Some(Arc::new(judge)));
     let entry = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let req = |body: &str, sources: Vec<String>| MemoryAddRequest {
+        type_: "episodic".into(),
+        body: body.into(),
+        title: None,
+        scope: None,
+        tags: vec![],
+        sources,
+        expires_at: None,
+        trigger_at: None,
+        confidence: None,
+        occurred_at: None,
+    };
+    // 短正文够不着抽取门（min_chars 10）：这一发只有置信度判定可能花调用
     let err = b
-        .add(MemoryAddRequest {
-            type_: "episodic".into(),
-            body: long_body(),
-            title: None,
-            scope: None,
-            tags: vec![],
-            sources: vec!["file:a.md".into(), entry.clone()],
-            expires_at: None,
-            trigger_at: None,
-            confidence: None,
-            occurred_at: None,
-        })
+        .add(req("短正文。", vec!["file:a.md".into(), entry.clone()]))
         .await
         .expect_err("带保留指针的写入须被拒");
     assert!(
         matches!(
-            err.downcast_ref::<lingtai_types::model::CoreError>(),
-            Some(lingtai_types::model::CoreError::Invalid(s)) if s == &reserved_pointer_msg(&entry)
+            err.downcast_ref::<CoreError>(),
+            Some(CoreError::Invalid(s)) if s == &reserved_pointer_msg(&entry)
+        ),
+        "Invalid 且点名条目：{err:#}"
+    );
+    // 长正文：抽取分支同样到不了
+    let err = b
+        .add(req(&long_body(), vec!["file:a.md".into(), entry.clone()]))
+        .await
+        .expect_err("带保留指针的写入须被拒");
+    assert!(
+        matches!(
+            err.downcast_ref::<CoreError>(),
+            Some(CoreError::Invalid(s)) if s == &reserved_pointer_msg(&entry)
         ),
         "Invalid 且点名条目：{err:#}"
     );
@@ -2608,8 +2628,32 @@ async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result
             .is_empty(),
         "零写入"
     );
-    // 被拒的请求一次抽取都没发生
+    // 抽取与置信度判定一次都没发生
     llm.verify().await;
+    // 正向对照：去掉保留指针、判定器换到另一枚桩——同样的短正文会花一次
+    // 判定（上面的零命中不是因为这条路径本就不调判定器）
+    let llm2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "{\"confidence\": 0.9}"}}]
+        })))
+        .expect(1)
+        .mount(&llm2)
+        .await;
+    let cfg2 = ChatCfg {
+        base_url: llm2.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let b2 = DirectBackend::with_defaults(lt.clone()).with_judge(Some(Arc::new(
+        LlmConfidenceJudge::new(ChatClient::new(&cfg2).unwrap()),
+    )));
+    b2.add(req("短正文。", vec!["file:a.md".into()]))
+        .await
+        .expect("普通 source 的短正文照常落库");
+    llm2.verify().await;
     Ok(())
 }
 
@@ -2835,10 +2879,9 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
 ````
 
 ````rust
-/// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了
-/// `DirectBackend::add` 的抽取分支——判定若只在领域咽口，带指针的长正文
-/// 会先花掉一次 LLM 拆分才被拒（这里钉住：`/chat/completions` 零命中）。
-/// 页内正向对照：同一装配换成普通 source 的长正文会花一次抽取。
+/// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了抽取分支
+/// （判定若只在领域咽口，会先花掉一次 LLM 拆分才被拒——钉住零命中）；
+/// 页内正向对照：换成普通 source 的长正文会花一次抽取。
 #[tokio::test]
 async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
     use lingtai_types::model::{EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
@@ -3298,6 +3341,68 @@ rtk proxy git -C <检出> status --short
 
 提交信息见附录 A 的第 9 条；提交后核对：分支是 `write-face-pointer-guard`、父提交是上一步的提交、status 干净。
 
+### Task 8：定向复审 #2 的可选小修（N2-1 后端入口用例钉「先于置信度判定」/ N2-3 rustdoc 收三行）
+
+**Files:**
+- Modify: `crates/lingtai-mcp/tests/direct.rs`——后端入口用例 `backend_add_reserved_pointer_skips_the_extract_call` 挂判定器、多发一发短正文、补页内正向对照；它与工具层用例的 rustdoc 各收成三行
+
+**Interfaces:**
+- Consumes:
+  - 任务 7 的后端入口用例；既有接口 `DirectBackend::with_judge` 与 `LlmConfidenceJudge`（`lingtai_mcp::LlmConfidenceJudge::new(ChatClient)`，判定与抽取都打 `/chat/completions`）
+- Produces:
+  - 无新接口、无新用例函数（direct 二进制仍 48 条）；变异清单新增 M21
+
+- [ ] **Step 8.1：改后端入口用例与两处 rustdoc（终态代码见任务 7.1 / 7.3 的代码块——两份片段已重导成盘面终态）。改了什么：① 后端入口用例给后端挂上 `LlmConfidenceJudge`，与抽取器指向同一枚 `expect(0)` 的桩；把请求收成闭包 `req(body, sources)`，多发一发够不着抽取门的短正文（`"短正文。"`，min_chars 10）——这一发只有置信度判定可能花调用；原有的长正文那发、`Invalid` 且点名条目的断言、零写入断言不动。② 页内正向对照：另起一枚 `expect(1)` 的桩（应答 `{"confidence": 0.9}`），只挂判定器的后端用普通 source 发同样的短正文——恰一次判定，证明零命中不是因为这条路径本就不调判定器。③ 工具层用例的 rustdoc 四行收三行；后端入口用例的 rustdoc 写成三行。**
+
+- [ ] **Step 8.2：跑测试，确认全绿；clippy 与 fmt**
+
+Run:
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n5-target cargo test -p lingtai-mcp --test direct; cargo clippy -p lingtai-mcp --all-targets -- -D warnings; cargo fmt --all -- --check
+```
+
+Expected: direct 48 / 48（用例数不变）；clippy 与 fmt 干净；`git status --short` 只有 `crates/lingtai-mcp/tests/direct.rs`
+
+- [ ] **Step 8.3：提交**
+
+```bash
+git -C <检出> add crates
+git -C <检出> commit -F /tmp/lt-n5-ctrl/msg-10.txt
+rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
+rtk proxy git -C <检出> status --short
+```
+
+提交信息见附录 A 的第 10 条；提交后核对：分支是 `write-face-pointer-guard`、父提交是上一步的提交、status 干净。
+
+- [ ] **Step 8.4：变异核验（M21 新增——入口判定挪到置信度判定之后；连同 M20 在新提交上重跑。其余十九条的变异文件与杀死它们的用例都不在 `tests/direct.rs` 里，沿 `7103a920` 上的读数）**
+
+Run:
+
+```bash
+node /tmp/lt-n5-ctrl/n5/mut.js /private/tmp/lt-n5-mut M20,M21
+```
+
+Expected: 两条全 killed，都红在后端入口用例的 wiremock verify（M21：短正文那发的判定被花掉一次）
+
+| 编号 | 文件 | 改动（旧 → 新） | 跑哪组测试 | 该由谁杀 |
+|---|---|---|---|---|
+| M20 | `crates/lingtai-mcp/src/direct.rs` | `        if let Some(entry) = reserved_proposal_pointer(&req.sources) { ⏎ ` → `        if let Some(entry) = reserved_proposal_pointer(&req.sources).filter(\|_\| false) { ⏎ ` | `mcpdb` | backend_add_reserved_pointer_skips_the_extract_call（后端入口判定失效：抽取被调用一次） |
+| M21 | `crates/lingtai-mcp/src/direct.rs` | `        if let Some(entry) = reserved_proposal_pointer(&req.sources) { ⏎             return Err(CoreError::Invalid(reserved_pointer_msg(entry)).into()); ⏎         } ⏎ ` → `（空）`；`            .resolve_confidence(type_.as_str(), req.title.as_deref(), &req.body) ⏎             .await; ⏎ ` → `            .resolve_confidence(type_.as_str(), req.title.as_deref(), &req.body) ⏎             .await; ⏎         if let Some(entry) = reserved_proposal_pointer(&req.sources) { ⏎             return Err(CoreError::Invalid(reserved_pointer_msg(entry)).into()); ⏎         } ⏎ ` | `mcpdb` | backend_add_reserved_pointer_skips_the_extract_call（入口判定挪到置信度判定之后：短正文那发的判定被花掉一次） |
+
+「跑哪组测试」对应 mut.js 里的分组：types = `cargo test -p lingtai-types reserved_proposal_pointer`，memory = `cargo test -p lingtai-memory --test proposals`，server = `cargo test -p lingtai-server --test proposals`，mcp = `cargo test -p lingtai-mcp --test rest rest_memory_add_rejects_reserved_pointer`（网关形态），mcpl = `cargo test -p lingtai-mcp --lib memory_add_rejects`（direct 形态单测），mcpd = `cargo test -p lingtai-mcp --test direct memory_add_reserved_pointer_skips`（抽取不调用）。
+
+- [ ] **Step 8.5：门（代码尖端全量门 + accept-m3）后落收口记档，重生成实施计划（含任务 8）并提交文档**
+
+```bash
+git -C <检出> add docs
+git -C <检出> commit -F /tmp/lt-n5-ctrl/msg-11.txt
+rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
+rtk proxy git -C <检出> status --short
+```
+
+提交信息见附录 A 的第 11 条；提交后核对：分支是 `write-face-pointer-guard`、父提交是上一步的提交、status 干净。
+
 ## 附录 A：提交信息
 
 ````
@@ -3310,6 +3415,28 @@ msg-1.txt
 feat(types): 保留提案指针的判定三件——提案行只经 propose_* 出生，写面要按前缀拒 lt:edit: / lt:deprecate:
 
 is_reserved_proposal_pointer（按前缀判：proposal_kind_of 对裸前缀与双前缀答 None，按它判会漏这两种形态）、reserved_proposal_pointer（返回命中条目，拒绝时点名用）、reserved_pointer_msg（协议层英文文案）。测试 reserved_proposal_pointer_matches_by_prefix 覆盖两族 / 裸前缀 / 双前缀命中，与其余指针族（lt:t: / lt:e: / lt:promote: / lt:generalize: / lt:edits: / lt:）及普通串不命中。计划「执行约定」里落盘核对器的说明订正为「片段在盘上逐字节在场核对」随本笔。
+````
+
+````
+msg-10.txt
+test(mcp): 后端入口用例钉住「先于置信度判定」并补正向对照；两处测试文档注释收三行（定向复审第二轮的 Minor）
+
+定向复审 #2（opus，范围 466ad78e..39378dfb）判「可合并」（0 Critical / 0 Important），两条可选小修落实：
+- N2-1：后端入口用例 backend_add_reserved_pointer_skips_the_extract_call 此前只钉抽取（没配判定器）——文档写的「先于抽取与置信度判定」里，置信度那一半没有用例守。现给后端挂上 LlmConfidenceJudge，与抽取器指向同一枚零命中的桩；多发一发够不着抽取门的短正文（min_chars 10，这一发只有置信度判定可能花调用）。页内正向对照：去掉保留指针、判定器换到另一枚 expect(1) 的桩，同样的短正文花一次判定——证明零命中不是因为这条路径本就不调判定器。
+- N2-3：工具层与后端入口两条用例的 rustdoc 各收成三行。
+只动测试文件，生产代码零差异。direct 48 / 48、clippy 与 fmt 干净；变异 M20 / M21 在本提交上重跑与新增的结果随后记档。
+````
+
+````
+msg-11.txt
+docs: 写面拒绝保留的提案指针——收口记档（architecture 已知边界两条、规格 §四 / §六 / §七、里程碑与全量标准校准；定向复审第二轮的文档面小修）
+
+第二轮定向复审（opus，范围 466ad78e..39378dfb）判「可合并」（0 Critical / 0 Important），合并前要做的都在本提交，零生产代码改动：
+- architecture §10 已知边界补两条（两语）：写面守卫之前的存量伪造提案行（三种旁效按形态）；其余 lt: 指针族客户端可写、被 dream / 合规面按前缀信任而不看 scope（基线既有的跨 scope 提权面，本批没有引入、也没有收）。第二条按复审的五处订正逐处读码核实后落笔：reconcile_archived 的承载行须 active 且 semantic；判重探测没有 scope 也没有 status 谓词（pending 的伪造行就够）；画像单键探测取 id 最小的首见行，承载行已归档时更新被拒、整轮画像在该 owner 处中止并每轮重演；SQLite 的保留期豁免 session 形态不要求 lt:t: 前缀；前提按条目分写（记忆 id / 用户名 / session id）。另补 source_view 回表先于读权门触被指向行 recency 一处。
+- 规格：§三 同步补准上面几处条件；§四 门读数与审查链；§六 终审与修复波次（两轮定向复审的处置、红绿表、变异表）；§七 后续账（lt: 信任面收口置顶——写面是否整族保留 lt: 待仓库主人裁定）；§一 行号统一取基线并在节首注明（复审 N2-4）；状态头改为等合并令。
+- 部署须知与冻结契约第 15 条两语：「instead of landing pending / 由『落 pending』改为拒绝」改准为「落库」——upsert-by-source 的新建臂缺省落 active、命中既有行时是并入（复审 N2-2）。
+- 里程碑索引两语补本批行；testing 两语全量标准校准句 2460 / 99（分支代码尖端 5f9cf38a）；specs 索引状态。
+门读数（代码尖端 5f9cf38a）：全量门 2460 / 0 / 99（288 秒）、accept-m3 ALL PASS、ui-verify 653 / 653 按面等价沿用（static/ 与 Web 路由文件相对 4442320d 零差异）、变异二十条全 killed（十九条在 7103a920 上，M20 / M21 在 5f9cf38a 上）。实施计划补任务 8；被任务 8 改写过的两条片段重导成盘面终态。
 ````
 
 ````
