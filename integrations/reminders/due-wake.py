@@ -462,7 +462,10 @@ def protocol_selftest():
         assert run_count() == 0, "非 memory.due 不拉起"
 
         assert post(first, due) == 204
-        assert wait_until(lambda: run_count() == 1), "到期事件拉起一次"
+        # 首次 exec 的预算放宽到 30 秒：桩脚本是刚写出的新文件，macOS 对每个新可执行
+        # 文件的首次 exec 做一次系统级评估（syspolicyd）且全局串行——单个约 0.4 秒，
+        # 同一时刻有一批新文件首次 exec 时要排队十几秒；同一文件再次 exec 只要几毫秒
+        assert wait_until(lambda: run_count() == 1, 30), "到期事件拉起一次"
         assert post(first, due) == 204, "重复投递仍 204"
         # 另一条事件在 Agent 在跑时到达：快速 204、本次跳过
         second_headers, second_body = signed(due_event(2))
@@ -518,7 +521,7 @@ def protocol_selftest():
         fourth_headers, fourth_body = signed(due_event(4))
         fourth = dict(fourth_headers, **{"x-lingtai-delivery": "d4"})
         assert post(fourth, fourth_body) == 204
-        assert wait_until(lambda: run_count() == 3), "慢 Agent 被拉起"
+        assert wait_until(lambda: run_count() == 3, 30), "慢 Agent 被拉起"  # 同上：慢桩是新文件
         assert wait_until(lambda: timed.lock.acquire(blocking=False), 15), "到点后放开单飞闸"
         timed.lock.release()
         with open(pids, encoding="utf-8") as handle:
