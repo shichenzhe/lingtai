@@ -4243,10 +4243,9 @@ async fn add_extract_gate_skips_short_body() {
     assert_eq!(m.body, "短于千字符阈值的正文，不触发抽取门。");
 }
 
-/// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了
-/// `DirectBackend::add` 的抽取分支——判定若只在领域咽口，带指针的长正文
-/// 会先花掉一次 LLM 拆分才被拒（这里钉住：`/chat/completions` 零命中）。
-/// 页内正向对照：同一装配换成普通 source 的长正文会花一次抽取。
+/// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了抽取分支
+/// （判定若只在领域咽口，会先花掉一次 LLM 拆分才被拒——钉住零命中）；
+/// 页内正向对照：换成普通 source 的长正文会花一次抽取。
 #[tokio::test]
 async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
     use lingtai_types::model::{EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
@@ -4371,14 +4370,17 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
 }
 
 /// 后端入口的保留指针拒绝（REST save 经 `st.mcp.backend.add` 直达这里，不经
-/// 工具层）：`DirectBackend::add` 在抽取与置信度判定之前拒——被拒的请求
-/// 不花 LLM 调用（`/chat/completions` 零命中），错误是 `CoreError::Invalid`
-/// 且文案点名条目。
+/// 工具层）：`DirectBackend::add` 在抽取与置信度判定之前拒，被拒的请求不花
+/// 模型调用；错误是 `CoreError::Invalid` 且文案点名条目。
 #[tokio::test]
 async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
-    use lingtai_types::model::{DEPRECATE_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
+    use lingtai_mcp::LlmConfidenceJudge;
+    use lingtai_types::model::{
+        CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg,
+    };
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 抽取器与判定器指向同一枚零命中的桩：两类模型调用一起钉住
     let llm = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -4399,27 +4401,44 @@ async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result
             max_items: 8,
         },
     );
-    let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    let judge = LlmConfidenceJudge::new(ChatClient::new(&cfg).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone())
+        .with_extractor(Some(Arc::new(ex)))
+        .with_judge(Some(Arc::new(judge)));
     let entry = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let req = |body: &str, sources: Vec<String>| MemoryAddRequest {
+        type_: "episodic".into(),
+        body: body.into(),
+        title: None,
+        scope: None,
+        tags: vec![],
+        sources,
+        expires_at: None,
+        trigger_at: None,
+        confidence: None,
+        occurred_at: None,
+    };
+    // 短正文够不着抽取门（min_chars 10）：这一发只有置信度判定可能花调用
     let err = b
-        .add(MemoryAddRequest {
-            type_: "episodic".into(),
-            body: long_body(),
-            title: None,
-            scope: None,
-            tags: vec![],
-            sources: vec!["file:a.md".into(), entry.clone()],
-            expires_at: None,
-            trigger_at: None,
-            confidence: None,
-            occurred_at: None,
-        })
+        .add(req("短正文。", vec!["file:a.md".into(), entry.clone()]))
         .await
         .expect_err("带保留指针的写入须被拒");
     assert!(
         matches!(
-            err.downcast_ref::<lingtai_types::model::CoreError>(),
-            Some(lingtai_types::model::CoreError::Invalid(s)) if s == &reserved_pointer_msg(&entry)
+            err.downcast_ref::<CoreError>(),
+            Some(CoreError::Invalid(s)) if s == &reserved_pointer_msg(&entry)
+        ),
+        "Invalid 且点名条目：{err:#}"
+    );
+    // 长正文：抽取分支同样到不了
+    let err = b
+        .add(req(&long_body(), vec!["file:a.md".into(), entry.clone()]))
+        .await
+        .expect_err("带保留指针的写入须被拒");
+    assert!(
+        matches!(
+            err.downcast_ref::<CoreError>(),
+            Some(CoreError::Invalid(s)) if s == &reserved_pointer_msg(&entry)
         ),
         "Invalid 且点名条目：{err:#}"
     );
@@ -4431,8 +4450,32 @@ async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result
             .is_empty(),
         "零写入"
     );
-    // 被拒的请求一次抽取都没发生
+    // 抽取与置信度判定一次都没发生
     llm.verify().await;
+    // 正向对照：去掉保留指针、判定器换到另一枚桩——同样的短正文会花一次
+    // 判定（上面的零命中不是因为这条路径本就不调判定器）
+    let llm2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "{\"confidence\": 0.9}"}}]
+        })))
+        .expect(1)
+        .mount(&llm2)
+        .await;
+    let cfg2 = ChatCfg {
+        base_url: llm2.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let b2 = DirectBackend::with_defaults(lt.clone()).with_judge(Some(Arc::new(
+        LlmConfidenceJudge::new(ChatClient::new(&cfg2).unwrap()),
+    )));
+    b2.add(req("短正文。", vec!["file:a.md".into()]))
+        .await
+        .expect("普通 source 的短正文照常落库");
+    llm2.verify().await;
     Ok(())
 }
 
