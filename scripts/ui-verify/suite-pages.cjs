@@ -524,6 +524,71 @@ module.exports = async (ctx) => {
     await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
     check("置顶：页面加载后目标取消置顶 → 弹框前重取，文案回落、danger 解除",
       !unpinned.text.includes("已置顶") && unpinned.danger === false, JSON.stringify(unpinned));
+    // 8d) 知情确认的前置条件：弹框前重取说「未置顶」，但重取到确认之间目标被
+    // 置顶——批准请求带上确认框据以渲染的置顶态，服务端判不符答 409（提案
+    // 不应用），页面提示状态已变并重读本行（tag 与下一次确认文案跟上）。
+    // 造法：扣住弹框前那次重取——先按真实数据取回（此时目标未置顶），在
+    // 响应抵达页面之前把目标置顶；之后放行（重读那次直接走）
+    const targetBefore = (await api(`/api/memories/${tTarget2}`)).json.body;
+    let raceArmed = true;
+    await page.route(`**/api/memories/${pr2.json.id}`, async (route) => {
+      if (!raceArmed || route.request().method() !== "GET") { await route.continue(); return; }
+      raceArmed = false;
+      const resp = await route.fetch();
+      await patchPin(tTarget2, true);
+      await route.fulfill({ response: resp });
+    });
+    let stalePost = null;
+    let staleStatus = 0;
+    const selfGets8d = [];
+    const onStale = async (resp) => {
+      if (resp.request().method() !== "POST" || !/\/status$/.test(resp.url())) return;
+      stalePost = resp.request().postData();
+      staleStatus = resp.status();
+    };
+    const onSelf = (req) => {
+      if (req.method() === "GET" && req.url().endsWith(`/api/memories/${pr2.json.id}`)) selfGets8d.push(req.url());
+    };
+    page.on("response", onStale);
+    page.on("request", onSelf);
+    await page.click("#btn-approve");
+    await page.waitForSelector("#lt-confirm[open]");
+    const raced = {
+      text: await page.textContent("#lt-confirm .lt-confirm-text"),
+      danger: await page.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
+    };
+    // 8d 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+    //（suite-console 负向用例同款；守卫按 pathname 全局判）
+    const statusPath8d = `/api/memories/${pr2.json.id}/status`;
+    allow4xx.add(statusPath8d);
+    await page.click("#lt-confirm [data-ok]");
+    // 软等待：红阶段（请求不带键 → 200 照常应用）没有 err 轻提示、tag 也不
+    // 跟上——让四条 check 清晰地红，而不是以超时中止套件
+    await page.waitForSelector("#lt-message .item.err", { timeout: 15000 }).catch(() => null);
+    const staleTip = await page.textContent("#lt-message .item.err", { timeout: 2000 }).catch(() => "");
+    await page.waitForFunction(() =>
+      [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")]
+        .some((s) => s.textContent.includes("目标已置顶")), null, { timeout: 15000 }).catch(() => null);
+    page.off("response", onStale);
+    page.off("request", onSelf);
+    await page.unroute(`**/api/memories/${pr2.json.id}`);
+    allow4xx.delete(statusPath8d);
+    check("置顶：重取到确认之间目标被置顶 → 确认框未点明置顶，批准请求带确认时看到的置顶态、服务端答 409",
+      !raced.text.includes("已置顶") && raced.danger === false
+        && staleStatus === 409 && JSON.parse(stalePost ?? "{}").expected_target_pinned === false,
+      JSON.stringify({ staleStatus, stalePost, raced }));
+    check("置顶：409 → 页面提示置顶状态已变（提案未应用）",
+      /置顶状态已变化/.test(staleTip ?? ""), String(staleTip));
+    check("置顶：409 → 重读本行（弹框前重取 + 重读两次）",
+      selfGets8d.length === 2, JSON.stringify(selfGets8d));
+    const afterRow = await api(`/api/memories/${pr2.json.id}`);
+    const afterTarget = await api(`/api/memories/${tTarget2}`);
+    check("置顶：409 后提案仍在途、目标正文未被改写、置顶位在",
+      afterRow.json.status === "pending" && afterTarget.json.body === targetBefore
+        && afterTarget.json.pinned === true,
+      JSON.stringify({ status: afterRow.json.status, body: afterTarget.json.body }));
+    // 恢复 8c 的前提（目标未置顶；页面上的置顶位由 8c 扣住的那次重取刷新）
+    await patchPin(tTarget2, false);
 
     // 8c) 批准落地后的提案行（已应用 → 归档）只是历史行：不再带提案标注；
     // 点「启用」走通用确认文案、不转 danger（归档行转启用服务端必拒——

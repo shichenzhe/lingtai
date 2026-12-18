@@ -1461,6 +1461,10 @@ Expected: 分支上一笔新提交，status 干净。
       text: await page.textContent("#lt-confirm .lt-confirm-text"),
       danger: await page.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
     };
+    // 8d 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+    //（suite-console 负向用例同款；守卫按 pathname 全局判）
+    const statusPath8d = `/api/memories/${pr2.json.id}/status`;
+    allow4xx.add(statusPath8d);
     await page.click("#lt-confirm [data-ok]");
     // 软等待：红阶段（请求不带键 → 200 照常应用）没有 err 轻提示、tag 也不
     // 跟上——让四条 check 清晰地红，而不是以超时中止套件
@@ -1472,6 +1476,7 @@ Expected: 分支上一笔新提交，status 干净。
     page.off("response", onStale);
     page.off("request", onSelf);
     await page.unroute(`**/api/memories/${pr2.json.id}`);
+    allow4xx.delete(statusPath8d);
     check("置顶：重取到确认之间目标被置顶 → 确认框未点明置顶，批准请求带确认时看到的置顶态、服务端答 409",
       !raced.text.includes("已置顶") && raced.danger === false
         && staleStatus === 409 && JSON.parse(stalePost ?? "{}").expected_target_pinned === false,

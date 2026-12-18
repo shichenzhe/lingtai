@@ -340,10 +340,24 @@ async function setStatus(status) {
     }
   }
   if (!(await confirmAction(conf))) return;
+  // 知情确认的前置条件：批准在途提案时带上确认框据以渲染的目标置顶态
+  //（键缺席按未置顶——目标实为置顶则 409，重读后下一次确认必带 danger）
+  const expected = status === "active" && isLiveProposal(state.m)
+    ? { expected_target_pinned: state.m.proposal_target_pinned === true }
+    : {};
   await guard(async () => {
-    await api(`/api/memories/${encodeURIComponent(id)}/status`, {
-      method: "POST", body: JSON.stringify({ status }),
-    });
+    try {
+      await api(`/api/memories/${encodeURIComponent(id)}/status`, {
+        method: "POST", body: JSON.stringify({ status, ...expected }),
+      });
+    } catch (e) {
+      // 409 = 目标置顶态与确认时看到的不符：提示并重读本行（tag 与下一次
+      // 确认文案跟上），由用户重新裁决；其余错误照常上错误横幅
+      if (e.status !== 409) throw e;
+      message(t("mem.st.stale"), false);
+      await reload();
+      return;
+    }
     message(status === "active" ? t("mem.st.done.active") : t("mem.st.done.archived"));
     await reload();
   });
