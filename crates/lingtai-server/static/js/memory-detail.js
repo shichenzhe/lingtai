@@ -319,8 +319,8 @@ async function setStatus(status) {
     archived: { title: t("mem.st.disable.title"), body: t("mem.st.archived.body"), danger: true, okText: t("mem.ok.disable") },
   }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: STATUS_NAME[status] ?? esc(status) }), okText: t("common.ok") };
   // 在途提案行批准 = 改写 / 下线目标行：正文点明目标与置顶态，目标置顶转
-  // danger（置顶行上的提案不自动应用——这一下是人工裁决）；弹框前重取本行
-  //（加载后可能有人置顶了目标；置顶位随本行回填，不触目标行 recency）
+  // danger（置顶行上的提案不自动应用——人工裁决）；弹框前重取本行（置顶位
+  // 随本行回填、不触目标行 recency；重取失败沿用加载时的值）
   if (status === "active" && isLiveProposal(state.m)) {
     const target = state.m.proposal_target;
     const seq = ++approveSeq;

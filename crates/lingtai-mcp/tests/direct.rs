@@ -2906,6 +2906,13 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
         v["sources_readable"], true,
         "提案行 lt:edit: 指针在场 → 可下钻提示: {v}"
     );
+    // MCP 两形态同 wire：提案目标置顶位只属于 REST 面（rest 网关剥离，
+    // 见 tests/rest.rs），direct 的 memory_get 同样不带
+    assert_eq!(v["proposal_kind"], "edit", "对照：这确是提案行的读回: {v}");
+    assert!(
+        v.get("proposal_target_pinned").is_none(),
+        "direct memory_get 不带 proposal_target_pinned: {v}"
+    );
     client.cancel().await.unwrap();
     srv.await.unwrap();
 

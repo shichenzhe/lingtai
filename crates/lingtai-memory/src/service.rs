@@ -224,8 +224,8 @@ impl<'a> MemoryService<'a> {
                     tracing::warn!(memory_id = %mem.id, error = %e,
                                     "re-embed after proposal apply failed; vector stale until next backfill");
                 }
-                // `target_pinned`：应用时目标已置顶 = 人工越过置顶保护（自动
-                // 审的置顶门不会应用到置顶行）——治理留痕
+                // `target_pinned`：应用时目标已置顶。置顶门只在自动审的判定
+                // 时刻生效，实践中 true 都来自人工批准——以 actor 判别
                 self.audit_event(
                     EVENT_MEMORY_EDIT_APPLIED,
                     actor,

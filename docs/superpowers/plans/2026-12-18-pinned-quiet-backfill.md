@@ -563,8 +563,8 @@ git -C /private/tmp/lt-n3-wt commit -m "refactor(webui): 详情页撤掉对目�
 
 ### Task 3: 门与两语文档随动（控制器执行）
 
-- [ ] **Step 1: 全套浏览器级**：`scripts/ui-verify.sh --form both --suite all --bin /private/tmp/lt-n3-target/debug/lingtai`（整条命令后台串行跑）。Expected：尾行 `== 643/643 passed ==`（批 N 二级 641 + pages 新断言 × 两形态）。
-- [ ] **Step 2: 全量门**：容器前置（`docker --context colima-dev ps` 见 `lingtai-pg17-all` 与 `lingtai-openldap-test`），`LINGTAI_TEST_ALL_LOG=/tmp/lt-n3-ctrl/test-all.log scripts/test-all.sh`，日志尾行 `== test-all EXIT rc=0 ==`。Expected：2442 通过 / 0 失败 / 99 目标。
+- [ ] **Step 1: 全套浏览器级**：`scripts/ui-verify.sh --form both --suite all --bin /private/tmp/lt-n3-target/debug/lingtai`（整条命令后台串行跑）。Expected：尾行 `== 645/645 passed ==`（批 N 二级 641 + pages 新增两条断言 × 两形态）。〔执行订正：原稿写 643——整分支终审修复轮加了 8b 的反向用例〕
+- [ ] **Step 2: 全量门**：容器前置（`docker --context colima-dev ps` 见 `lingtai-pg17-all` 与 `lingtai-openldap-test`），`LINGTAI_TEST_ALL_LOG=/tmp/lt-n3-ctrl/test-all.log scripts/test-all.sh`，日志尾行 `== test-all EXIT rc=0 ==`。Expected：2443 通过 / 0 失败 / 99 目标。〔执行订正：原稿写 2442——任务 1 审查后的修复轮加了 rest 网关不透传的用例〕
 - [ ] **Step 3: 两语随动**（rep1 恰一次脚本、先干跑后写）：api `:116`（单条 GET 缺省路径带键、`?at=` 与其余面不带；详情页不再自取目标行）、architecture 置顶面句（撤「根治待…」）、testing 读数校准句、milestones 本批行、specs 索引；规格 §五 记门读数。
 - [ ] **Step 4: 提交 docs**（中文提交信息；提交后核对分支、父提交与 status）。
 
@@ -590,3 +590,18 @@ git -C /private/tmp/lt-n3-wt commit -m "refactor(webui): 详情页撤掉对目�
 3. `direct.rs` 与 `MemoryDto` 字段的注释随动。
 
 教训：计划的事实核查漏了「单条 GET 的全部消费方」这一层——REST 端点回填新键前要普查转发它的网关（`RestBackend` 的同名通道）。
+
+## 修复轮（整分支终审，九条 Minor 全采纳）
+
+终审（opus）结论「可以停在合并确认点」：零 Critical、零 Important、Minor 九条。
+
+1. **F-1 审计位措辞收窄**：`target_pinned: true` 不严格等于「人工越过置顶保护」——自动审在判定与应用之间调判定器，窗口内目标被置顶会出 `actor = "auto"` 且 `true`。`service.rs` 注释、规格事实 7 与设计 2、拟写入的 api / architecture 文档四处都改为「应用时目标已置顶，实践中来自人工批准，以 `actor` 判别」。
+2. **F-2** `api/mod.rs` 的 `to_dto` 注释过时（「仅 REST 列表面回填」）→ 改为列表与单条 GET 两处。顺带把 `get_memory` 的 rustdoc 从 12 行压到 6 行（基线已超仓规的 3 行，本批不再加长）。
+3. **F-3** 「MCP 两形态同 wire」只钉了 rest 侧 → `tests/direct.rs` 既有的 `memory_get` 提案行用例加「不带 `proposal_target_pinned`」断言（以 `proposal_kind == "edit"` 作对照）。
+4. **F-4** 浏览器级两处补强：「不请求目标行」断言加正向对照（提案行自身被读至少两次——监听没挂上时不再恒真）；8b 加反向用例 8b'（加载后目标取消置顶 → 弹框前重取后文案回落、danger 解除），pages 每形态 110 → 111。
+5. **F-5** `setStatus` 注释补回「重取失败沿用加载时的值」。
+6. **F-6** 本计划 Task 3 的两处 Expected（2442 → 2443、643 → 645）与规格 §四 变异条目同步实测。
+7. **F-7** 拟写入文档补两句：CLI `lingtai memory get` 同样不带该键；弹框前重读刷的是提案行自身的 `last_accessed_at`。
+8. **F-8 / F-9** 记后续账（规格 §七）：带前置条件的知情确认（status 请求体带可选 `expected_target_pinned`，不符答 409）；审计位的可查性（`/api/events` 按 payload 字段筛、审计页摘要截断）。
+
+定向验证：`lingtai-mcp --test direct` 46 / 0；变异 D1（direct 的 `to_dto` 回填置顶位）→ 新断言红（45 / 1），还原后哈希一致；页面套件两形态 **223 / 223**（pages 111 × 2 + 沙箱自检 1）；变异 F-4b（前端改成只在 `true` 时落值）→ 8b' 红（110 / 111），还原后哈希一致。日志 `/tmp/lt-n3-ctrl/fix2.log`、`mut-f4b.log`。

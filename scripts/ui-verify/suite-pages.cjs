@@ -475,8 +475,12 @@ module.exports = async (ctx) => {
       return { ...out, hits };
     };
     const onPinned = await approveConfirm(pr.json.id);
+    // 正向对照：监听确在记录、本行被读了两次（加载 + 弹框前重取）——否则
+    // 「不请求目标行」在监听没挂上时恒真
+    const selfGets = onPinned.hits.filter((u) => u.endsWith(`/api/memories/${pr.json.id}`)).length;
     check("置顶：详情页打开与弹框前重取都不请求目标行（置顶位随提案行回填）",
-      !onPinned.hits.some((u) => u.endsWith(`/api/memories/${tTarget}`)), JSON.stringify(onPinned.hits));
+      selfGets >= 2 && !onPinned.hits.some((u) => u.endsWith(`/api/memories/${tTarget}`)),
+      JSON.stringify({ selfGets, hits: onPinned.hits }));
     check("置顶：详情页提案行带「提案」与「目标已置顶」tag",
       onPinned.tags.some((x) => x.includes("提案")) && onPinned.tags.some((x) => x.includes("目标已置顶")),
       JSON.stringify(onPinned.tags));
@@ -506,6 +510,20 @@ module.exports = async (ctx) => {
     await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
     check("置顶：页面加载后目标才被置顶 → 弹框前重取，确认文案与 danger 跟上",
       late.text.includes("已置顶") && late.danger === true, JSON.stringify(late));
+
+    // 8b') 反向：目标取消置顶后弹框前重取跟上——文案回落、danger 解除
+    //（落值的 true → false 方向；页面仍不重载）
+    await patchPin(tTarget2, false);
+    await page.click("#btn-approve");
+    await page.waitForSelector("#lt-confirm[open]");
+    const unpinned = {
+      text: await page.textContent("#lt-confirm .lt-confirm-text"),
+      danger: await page.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
+    };
+    await page.click("#lt-confirm [data-cancel]");
+    await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    check("置顶：页面加载后目标取消置顶 → 弹框前重取，文案回落、danger 解除",
+      !unpinned.text.includes("已置顶") && unpinned.danger === false, JSON.stringify(unpinned));
 
     // 8c) 批准落地后的提案行（已应用 → 归档）只是历史行：不再带提案标注；
     // 点「启用」走通用确认文案、不转 danger（归档行转启用服务端必拒——

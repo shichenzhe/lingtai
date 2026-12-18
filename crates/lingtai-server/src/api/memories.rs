@@ -46,18 +46,12 @@ pub(super) struct GetMemoryQuery {
     at: Option<String>,
 }
 
-/// GET /api/memories/{id}（additive `?at=`）：按条目 scope 精确判
-/// reader；不存在仍 404（现状）——403 只对在场条目出（越权 ≠
-/// 不存在）。缺省（无 at）走 `lt.get` 触本行 recency；带提案指针的行在
-/// DTO 上 additive 回填 `proposal_target_pinned`（目标 quiet 读——不触目标
-/// 行 recency；目标已删按 `false`；与列表面同一语义）。at 在场 → as-of
-/// 历史读（`get_memory_as_of`，quiet——历史读不触 last_accessed_at，沿
-/// versions 面惯例；不带回填），响应在 DTO 之上 additive 组装
-/// `as_of`/`as_of_version` 两键（handler 层组装——MemoryDto 零改动，MCP
-/// 面恒不出现）。`as_of` 回显归一 UTC 串；`as_of_version`：命中链上
-/// 快照的 version_no，当前行 → JSON null。校验口径沿 since/until：空串/
-/// 纯空白 → 400（空串严格式）；RFC3339 必须带时区（normalize_bound
-/// 单点复用，field 名指向实参 `at`）。
+/// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对
+/// 在场条目出）。缺省走 `lt.get` 触本行 recency，带提案指针的行在 DTO 上
+/// 回填 `proposal_target_pinned`（目标 quiet 读、行不在按 false——与列表
+/// 面同语义）。`?at=` 是 additive 的 as-of 历史读（quiet、不带回填），在
+/// DTO 之上组装 `as_of` / `as_of_version`；空串 400、RFC3339 须带时区。
+/// 细节与键义见 docs/api.md。
 pub(super) async fn get_memory(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
