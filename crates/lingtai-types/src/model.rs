@@ -363,6 +363,26 @@ pub fn is_proposal_memory(sources: &[String]) -> bool {
     proposal_kind_of(sources).is_some()
 }
 
+/// 是否保留的提案指针：以 `lt:edit:` / `lt:deprecate:` 开头即命中（含空
+/// id 残形与双前缀）——提案行只经 `propose_*` 出生，写面按前缀拒。
+pub fn is_reserved_proposal_pointer(source: &str) -> bool {
+    source.starts_with(EDIT_PROPOSAL_POINTER_PREFIX)
+        || source.starts_with(DEPRECATE_PROPOSAL_POINTER_PREFIX)
+}
+
+/// `sources` 里第一条保留的提案指针（写面 / 编辑面拒绝时取它点名）。
+pub fn reserved_proposal_pointer(sources: &[String]) -> Option<&str> {
+    sources
+        .iter()
+        .map(String::as_str)
+        .find(|s| is_reserved_proposal_pointer(s))
+}
+
+/// 保留提案指针被拒时的文案（协议层英文；条目原样带入）。
+pub fn reserved_pointer_msg(entry: &str) -> String {
+    format!("sources entry uses a reserved proposal pointer prefix: {entry}")
+}
+
 // ---- handoffs 交接单（跨用户会话交接通道） ----
 
 /// 交接单状态：`pending`（待受赠人接手）→ `accepted`（已接手）→
@@ -966,6 +986,46 @@ mod tests {
         );
         assert!(!is_proposal_memory(&[]));
         assert!(is_proposal_memory(&["lt:edit:01AB".to_string()]));
+    }
+
+    /// 保留提案指针判定——按前缀：两族指针、裸前缀、双前缀都命中并返回该
+    /// 条目；其余指针族与普通串不命中。
+    #[test]
+    fn reserved_proposal_pointer_matches_by_prefix() {
+        use super::*;
+        let hit = |s: &str| reserved_proposal_pointer(&[s.to_string()]).is_some();
+        for s in [
+            "lt:edit:01AB",
+            "lt:deprecate:01CD",
+            "lt:edit:",
+            "lt:deprecate:",
+            "lt:edit:lt:deprecate:01AB",
+        ] {
+            assert!(hit(s), "{s} 须命中");
+        }
+        for s in [
+            "lt:t:01AB",
+            "lt:e:01AB",
+            "lt:promote:01AB",
+            "lt:generalize:01AB",
+            "lt:edits:01AB",
+            "lt:",
+            "file:a.md",
+            "",
+        ] {
+            assert!(!hit(s), "{s} 不得命中");
+        }
+        assert_eq!(reserved_proposal_pointer(&[]), None);
+        let sources = ["file:a.md".to_string(), "lt:deprecate:01CD".to_string()];
+        assert_eq!(
+            reserved_proposal_pointer(&sources),
+            Some("lt:deprecate:01CD"),
+            "返回命中的那条，不是首条"
+        );
+        assert!(
+            reserved_pointer_msg("lt:edit:01AB").contains("lt:edit:01AB"),
+            "文案点名条目"
+        );
     }
 }
 

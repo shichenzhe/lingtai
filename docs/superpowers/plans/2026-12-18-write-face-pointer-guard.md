@@ -25,7 +25,7 @@
 
 - 检出：`/private/tmp/lt-n5-wt`（分支 `write-face-pointer-guard`，基线 main `4442320d`）；下文的 `<检出>` 指它。
 - 所有 `cargo` 命令在检出根执行，`CARGO_TARGET_DIR=/private/tmp/lt-n5-target`（命令里已带）。
-- 编辑由数据驱动：`node /tmp/lt-n5-ctrl/n5/apply.js <检出> <步骤号> --write` 落盘（缺省干跑，锚点须恰一次）；落盘后 `cargo fmt --all`，再 `node /tmp/lt-n5-ctrl/n5/sync.js <检出> <步骤号>` 把 rustfmt 的结果回写进数据并重生成本计划——计划里的代码与盘面因此不分歧。
+- 编辑由数据驱动：`node /tmp/lt-n5-ctrl/n5/apply.js <检出> <步骤号> --write` 落盘（缺省干跑，锚点须恰一次）；落盘后 `cargo fmt --all`，再 `node /tmp/lt-n5-ctrl/n5/sync.js <检出> <步骤号>` 核对每个片段在盘上逐字节在场；不在场 = rustfmt 改了格式，把定形采纳回片段并重生成本计划——计划里的代码与盘面因此不分歧。
 - 提交信息全文在 `/tmp/lt-n5-ctrl/msg-N.txt`（附录 A 收录）。提交后核对分支、父提交与 status。
 - 预期计数：lingtai-types +1、memory proposals 18 → 19、server proposals 13 → 16、lingtai-mcp lib +1——全量门 2450 → 2456 / 0 / 99。
 
@@ -1119,7 +1119,7 @@ docs: 批 N 五级规格与实施计划——写面拒绝保留的提案指针�
 msg-1.txt
 feat(types): 保留提案指针的判定三件——提案行只经 propose_* 出生，写面要按前缀拒 lt:edit: / lt:deprecate:
 
-is_reserved_proposal_pointer（按前缀判：proposal_kind_of 对裸前缀与双前缀答 None，按它判会漏这两种形态）、reserved_proposal_pointer（返回命中条目，拒绝时点名用）、reserved_pointer_msg（协议层英文文案）。测试 reserved_proposal_pointer_matches_by_prefix 覆盖两族 / 裸前缀 / 双前缀命中，与其余指针族（lt:t: / lt:e: / lt:promote: / lt:generalize: / lt:edits: / lt:）及普通串不命中。
+is_reserved_proposal_pointer（按前缀判：proposal_kind_of 对裸前缀与双前缀答 None，按它判会漏这两种形态）、reserved_proposal_pointer（返回命中条目，拒绝时点名用）、reserved_pointer_msg（协议层英文文案）。测试 reserved_proposal_pointer_matches_by_prefix 覆盖两族 / 裸前缀 / 双前缀命中，与其余指针族（lt:t: / lt:e: / lt:promote: / lt:generalize: / lt:edits: / lt:）及普通串不命中。计划「执行约定」里落盘核对器的说明订正为「片段在盘上逐字节在场核对」随本笔。
 ````
 
 ````
