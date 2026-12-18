@@ -432,12 +432,16 @@ pub(super) async fn deprecate_proposal(
 /// （pending→active=批准、→archived=驳回、active→conflict=标记矛盾、
 /// conflict→active=裁决通过 等）。archived 守卫由 store 层单事务条件更新
 /// 原子判定（get→act 竞态不再复活归档行），拒绝经
-/// CoreError::IllegalTransition → 422；缺 id → NotFound → 404。
+/// CoreError::IllegalTransition → 422；缺 id → NotFound → 404。可选键
+/// `expected_target_pinned`（知情确认的前置条件）：批准在途提案时带上
+/// 确认时看到的目标置顶态，apply 事务内不符 → CoreError::Stale → 409。
 #[derive(Deserialize)]
 pub(super) struct SetStatusRequest {
     status: String,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    expected_target_pinned: Option<bool>,
 }
 
 /// 批量状态翻转请求体（status-batch）：ids 上限 100（批 15 A4a）。
@@ -542,7 +546,9 @@ pub(super) async fn set_status(
         Ok(None) => {}
         Err(e) => return error_response(e),
     }
-    let res = lt.set_status(&id, target, &actor, &reason).await;
+    let res = lt
+        .set_status_with_expectation(&id, target, &actor, &reason, req.expected_target_pinned)
+        .await;
     match res {
         Ok(m) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
         Err(e) => error_response(e),

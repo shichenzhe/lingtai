@@ -359,7 +359,7 @@ pub(crate) async fn storage_header_mw(
 }
 
 /// anyhow 错误 → (状态码, JSON body)。UI 复用同一映射。
-/// - `CoreError::Invalid`（调用方输入问题）→ 400，`NotFound` → 404；
+/// - `CoreError::Invalid`（调用方输入问题）→ 400，`NotFound` → 404，`Stale`（状态前置条件判负）→ 409；
 /// - tantivy 查询语法错误（用户 q 非法，如 `"` 或裸 `AND`）→ 400；
 /// - rusqlite 行转换失败（`FromSqlConversionFailure`）内芯的 CoreError
 ///   同表映射（rusqlite 二次探——见 [`rusqlite_conv_core_error`]）；
@@ -380,6 +380,8 @@ pub(crate) fn error_response(e: anyhow::Error) -> Response {
         Some(CoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m.clone()),
         // 状态机拒绝（archived 守卫，T-C4）：store 层原子判负的过期/非法写
         Some(CoreError::IllegalTransition(m)) => (StatusCode::UNPROCESSABLE_ENTITY, m.clone()),
+        // 状态前置条件判负（知情确认：期望的目标置顶态已不符）→ 重读后重试
+        Some(CoreError::Stale(m)) => (StatusCode::CONFLICT, m.clone()),
         _ if lingtai_search::index::is_query_syntax_error(&e) => {
             (StatusCode::BAD_REQUEST, format!("invalid query: {e}"))
         }

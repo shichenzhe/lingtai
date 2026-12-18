@@ -993,3 +993,115 @@ async fn get_annotates_proposal_target_pinned() {
         json_body(bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{p}"), "").await).await;
     assert_eq!(v["proposal_target_pinned"], false, "目标行不在 → false");
 }
+
+/// 批 N 四级：status 请求体带 `expected_target_pinned`（知情确认的前置
+/// 条件）——apply 事务内与目标置顶态不符 → 409（提案留 pending、目标不
+/// 动、无 applied 事件）；相符 → 200 应用；不带键在置顶目标上照常应用
+/// （人工越过置顶保护的既有路径不变）。
+#[tokio::test]
+async fn status_expected_target_pinned_answers_409_on_mismatch() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let t = make_target(&app, "前置条件验证的原始正文内容，长度足够通过校验").await;
+    let resp = propose_edit(&app, &t, "前置条件验证的提案修改内容，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK, "提案落库 → 200");
+    let p = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    // 目标已置顶，请求声明「确认时看到的是未置顶」→ 409
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{t}"),
+        r#"{"pinned":true}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "置顶 PATCH → 200");
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{p}/status"),
+        r#"{"status":"active","expected_target_pinned":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "期望不符 → 409");
+    let v = json_body(resp).await;
+    assert!(
+        v["error"].as_str().unwrap().contains("expected unpinned"),
+        "409 文案点明期望：{v}"
+    );
+
+    // 零副作用：提案仍 pending、目标正文未改写、无 applied 事件
+    let row = lt
+        .store
+        .get_memory_quiet(&p)
+        .await
+        .unwrap()
+        .expect("提案行在场");
+    assert_eq!(
+        row.status,
+        lingtai_types::model::MemoryStatus::Pending,
+        "提案留 pending"
+    );
+    let row = lt
+        .store
+        .get_memory_quiet(&t)
+        .await
+        .unwrap()
+        .expect("目标行在场");
+    assert_eq!(
+        row.body, "前置条件验证的原始正文内容，长度足够通过校验",
+        "目标未被改写"
+    );
+    assert!(row.pinned, "置顶位不动");
+    let applied = lt
+        .store
+        .list_events_by_kind("memory.edit_applied", 10)
+        .await
+        .unwrap();
+    assert!(applied.is_empty(), "无 applied 事件");
+
+    // 相符（重读后确认框转 danger → 带期望已置顶）→ 200 应用、置顶位保留
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{p}/status"),
+        r#"{"status":"active","expected_target_pinned":true}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "期望相符 → 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], t.as_str(), "返回目标行");
+    assert_eq!(
+        v["body"], "前置条件验证的提案修改内容，长度足够通过校验",
+        "已改写"
+    );
+    assert_eq!(v["pinned"], true, "置顶位保留");
+
+    // 不带键在置顶目标上照常应用（人工越过置顶保护的既有路径）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &deprecate_uri(&t),
+        r#"{"reason":"内容过时应废弃"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "弃用提案落库 → 200");
+    let d = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{d}/status"),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "不带键照常应用 → 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["status"], "conflict", "弃用已应用");
+    assert_eq!(v["pinned"], true, "置顶位保留");
+}
