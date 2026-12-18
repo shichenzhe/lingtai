@@ -248,6 +248,20 @@ impl Lingtai {
     ) -> Result<Memory> {
         self.mem_svc().set_status(id, status, actor, reason).await
     }
+    /// [`Self::set_status`] 的知情确认形态：带期望目标置顶态批准在途提案
+    /// （apply 事务内不符 → `CoreError::Stale`，REST 409）。
+    pub async fn set_status_with_expectation(
+        &self,
+        id: &str,
+        status: MemoryStatus,
+        actor: &str,
+        reason: &str,
+        expected_target_pinned: Option<bool>,
+    ) -> Result<Memory> {
+        self.mem_svc()
+            .set_status_with_expectation(id, status, actor, reason, expected_target_pinned)
+            .await
+    }
 
     /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1）
     /// 成功后同步索引，检索命中即时还原为快照内容。
@@ -314,8 +328,8 @@ impl Lingtai {
     }
 
     /// 提案自动审：按指针取目标行判域门槛 → edit 判编辑后内容、deprecate
-    /// 不判 → 达标即经 [`Self::set_status`] 应用（actor "auto"）；任一步
-    /// 不达标或应用失败返回 None（提案留 pending）。
+    /// 不判 → 达标即带「期望目标未置顶」应用（actor "auto"）；任一步不
+    /// 达标、前置条件判负或应用失败返回 None（提案留 pending）。
     async fn review_proposal(&self, proposal: &Memory) -> Option<Memory> {
         let gate = self
             .proposal_gate
@@ -365,8 +379,16 @@ impl Lingtai {
         else {
             return None;
         };
+        // 应用带「期望目标未置顶」：域门槛在判定前判过，判定器调用期间
+        // 目标被人工置顶 → Stale → 落下方 Err 臂留 pending
         match self
-            .set_status(&proposal.id, MemoryStatus::Active, "auto", &reason)
+            .set_status_with_expectation(
+                &proposal.id,
+                MemoryStatus::Active,
+                "auto",
+                &reason,
+                Some(false),
+            )
             .await
         {
             Ok(applied) => Some(applied),

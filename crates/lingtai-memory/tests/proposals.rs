@@ -691,30 +691,31 @@ async fn reviewed_proposals_matrix_across_backends() {
     }
 }
 
+/// 把一条已有记忆重建成「只把置顶位置真」的待写入形态（`pin` 与判定器
+/// 桩共用）。
+fn pinned_new(m: &Memory) -> NewMemory {
+    NewMemory {
+        type_: m.type_.clone(),
+        scope: m.scope.clone(),
+        title: m.title.clone(),
+        body: m.body.clone(),
+        confidence: m.confidence,
+        status: m.status.clone(),
+        tags: m.tags.clone(),
+        sources: m.sources.clone(),
+        expires_at: m.expires_at.clone(),
+        trigger_at: m.trigger_at.clone(),
+        fired_at: m.fired_at.clone(),
+        occurred_at: Some(m.occurred_at.clone()),
+        pinned: Some(true),
+    }
+}
+
 /// 把一条已有记忆置顶：照旧行重建待写入形态，只把置顶位置真。
 async fn pin(lt: &Lingtai, m: &Memory) {
-    lt.update(
-        &m.id,
-        &NewMemory {
-            type_: m.type_.clone(),
-            scope: m.scope.clone(),
-            title: m.title.clone(),
-            body: m.body.clone(),
-            confidence: m.confidence,
-            status: m.status.clone(),
-            tags: m.tags.clone(),
-            sources: m.sources.clone(),
-            expires_at: m.expires_at.clone(),
-            trigger_at: m.trigger_at.clone(),
-            fired_at: m.fired_at.clone(),
-            occurred_at: Some(m.occurred_at.clone()),
-            pinned: Some(true),
-        },
-        "human:hjx",
-        "pin",
-    )
-    .await
-    .unwrap();
+    lt.update(&m.id, &pinned_new(m), "human:hjx", "pin")
+        .await
+        .unwrap();
 }
 
 /// 置顶行不进自动审域：个人库里过阈值的 edit 提案也留 pending，目标原样。
@@ -798,4 +799,149 @@ async fn applied_events_carry_target_pinned() {
     let applied = events(&lt, "memory.deprecate_applied").await;
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].1["target_pinned"], false, "未置顶目标 → false");
+}
+
+/// 判定器调用期间把目标置顶的桩：重演「域门槛已过 → 判定器在途 → 目标
+/// 被人工置顶」的窄窗口；判定给过阈值的分。
+struct PinningJudge {
+    store: std::sync::Arc<dyn lingtai_store::backend::StoreBackend>,
+    target_id: String,
+}
+
+#[async_trait::async_trait]
+impl ProposalJudge for PinningJudge {
+    async fn judge(&self, _input: &ProposalJudgeInput<'_>) -> anyhow::Result<f64> {
+        let fresh = self
+            .store
+            .get_memory_quiet(&self.target_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("pinning judge: target row gone"))?;
+        self.store
+            .update_memory(&self.target_id, &pinned_new(&fresh), "human:hjx", "pin")
+            .await?;
+        Ok(0.9)
+    }
+}
+
+/// 自动审的窄窗口：域门槛在判定前判过（目标当时未置顶）、判定过阈值，
+/// 但判定器调用期间目标被人工置顶——应用带「期望目标未置顶」的前置
+/// 条件 → 拒并留 pending（目标不被自动改写、无 applied 事件）。
+#[tokio::test]
+async fn reviewed_edit_stays_pending_when_target_pinned_during_judge() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    lt.set_proposal_gate(Some(ProposalGate {
+        policy: review_policy(0.8),
+        judge: Some(std::sync::Arc::new(PinningJudge {
+            store: std::sync::Arc::clone(&lt.store),
+            target_id: t.id.clone(),
+        })),
+    }));
+    let out = lt
+        .propose_edit_reviewed(
+            &t.id,
+            &patch("判定期间目标被置顶的提案正文，长度足够通过校验"),
+            "human:hjx",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_pending(&lt, &out, &t, "lt:edit:").await;
+    let fresh = lt.get(&t.id).await.unwrap().unwrap();
+    assert!(fresh.pinned, "判定期间的人工置顶生效");
+
+    // 正向对照：同一判定分、目标未被置顶 → 自动应用（留 pending 的因是
+    // 窗口内置顶，不是桩或阈值）
+    let t2 = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    lt.set_proposal_gate(review_gate(0.8, 0.9));
+    let out = lt
+        .propose_edit_reviewed(
+            &t2.id,
+            &patch("目标未被置顶时自动应用的提案正文，长度足够通过校验"),
+            "human:hjx",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.id, t2.id, "未置顶 → 自动应用，返回目标行");
+}
+
+/// 知情确认形态的批准：期望与目标置顶态不符 → `Stale`，提案留 pending、
+/// 目标与事件零副作用；相符即应用；期望只对「批准在途提案」有对象——
+/// 普通行带期望 → `Invalid`（不静默忽略），行不动。
+#[tokio::test]
+async fn set_status_with_expectation_guards_target_pinned() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let t = active(&lt, "personal:u1").await;
+    let p = lt
+        .propose_edit(
+            &t.id,
+            &patch("知情确认之后生效的提案十个字"),
+            "agent",
+            "via REST",
+        )
+        .await
+        .unwrap();
+
+    // 未置顶目标 × 期望已置顶 → Stale，留 pending
+    let err = lt
+        .set_status_with_expectation(
+            &p.id,
+            MemoryStatus::Active,
+            "human:rev",
+            "ui: 批准",
+            Some(true),
+        )
+        .await
+        .expect_err("期望不符应拒");
+    assert!(
+        matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Stale(_))),
+        "期望不符 → Stale：{err}"
+    );
+    assert_pending(&lt, &p, &t, "lt:edit:").await;
+
+    // 相符 → 应用（返回目标行），applied 事件恰一条
+    let out = lt
+        .set_status_with_expectation(
+            &p.id,
+            MemoryStatus::Active,
+            "human:rev",
+            "ui: 批准",
+            Some(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.id, t.id, "相符即应用，返回目标行");
+    assert_eq!(out.body, "知情确认之后生效的提案十个字");
+    assert_eq!(events(&lt, "memory.edit_applied").await.len(), 1);
+
+    // 期望只对批准在途提案有对象：普通行带期望 → Invalid、行不动
+    let plain = lt
+        .add(NewMemory {
+            status: MemoryStatus::Pending,
+            ..default_episodic("personal:u1")
+        })
+        .await
+        .unwrap();
+    let err = lt
+        .set_status_with_expectation(
+            &plain.id,
+            MemoryStatus::Active,
+            "human:r",
+            "ui: 批准",
+            Some(false),
+        )
+        .await
+        .expect_err("普通行带期望应拒");
+    assert!(
+        matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+        "普通行带期望 → Invalid：{err}"
+    );
+    assert_eq!(
+        lt.get(&plain.id).await.unwrap().unwrap().status,
+        MemoryStatus::Pending,
+        "普通行不动"
+    );
 }

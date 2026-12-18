@@ -202,6 +202,21 @@ impl<'a> MemoryService<'a> {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
+        self.set_status_with_expectation(id, status, actor, reason, None)
+            .await
+    }
+
+    /// [`Self::set_status`] 的知情确认形态：批准在途提案时带「期望目标
+    /// 置顶态」——apply 事务内不符答 `Stale`（REST 409），提案与目标都
+    /// 不动。期望只对批准在途提案有对象：其余路径带期望 → `Invalid`。
+    pub async fn set_status_with_expectation(
+        &self,
+        id: &str,
+        status: MemoryStatus,
+        actor: &str,
+        reason: &str,
+        expected_target_pinned: Option<bool>,
+    ) -> Result<Memory> {
         // 提案批准流单点：pending 提案行 × target=Active → 单事务 apply
         // （返回目标行）；其余转换走既有路径。
         if status == MemoryStatus::Active
@@ -216,7 +231,7 @@ impl<'a> MemoryService<'a> {
             let mem = self
                 .store
                 .memories()
-                .apply_memory_proposal(id, actor, apply_reason, None)
+                .apply_memory_proposal(id, actor, apply_reason, expected_target_pinned)
                 .await?;
             if kind == ProposalKind::Edit {
                 // 内容变更重嵌（对称落点），失败仅 warn
@@ -224,8 +239,8 @@ impl<'a> MemoryService<'a> {
                     tracing::warn!(memory_id = %mem.id, error = %e,
                                     "re-embed after proposal apply failed; vector stale until next backfill");
                 }
-                // `target_pinned`：应用时目标已置顶。置顶门只在自动审的判定
-                // 时刻生效，实践中 true 都来自人工批准——以 actor 判别
+                // `target_pinned`：应用时目标已置顶。自动审的应用带「期望
+                // 未置顶」的前置条件，true 恒来自人工批准——以 actor 判别
                 self.audit_event(
                     EVENT_MEMORY_EDIT_APPLIED,
                     actor,
@@ -248,6 +263,14 @@ impl<'a> MemoryService<'a> {
             }
             self.hooks.sync_index(&mem);
             return Ok(mem);
+        }
+        // 期望只对批准在途提案有对象：落到通用路径还带期望 = 调用方误用
+        // ——拒而不静默忽略（忽略会让调用方以为前置条件生效了）
+        if expected_target_pinned.is_some() {
+            return Err(CoreError::Invalid(
+                "expected_target_pinned applies only to approving a pending proposal".into(),
+            )
+            .into());
         }
         let mem = self
             .store
