@@ -740,7 +740,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 **治理与 dream 的豁免。** 置顶是人定下的常驻决定，自动线在它面前停下：
 
-- 置顶目标上的提案不自动应用：自动审的域门槛（`in_auto_domain`）排除置顶目标——`memory_edit` / `memory_deprecate` 与 REST 两条提案路由即使在开着自动审的个人库里也留 pending，与团队 / 项目库、procedural 同类（两个工具的 description 带 "Pinned memories, team/project libraries and procedural memories always need a human reviewer."）。人审通过后的应用保留置顶位（SET 清单不含 `pinned`）。
+- 置顶目标上的提案不自动应用：自动审的域门槛（`in_auto_domain`）排除置顶目标——`memory_edit` / `memory_deprecate` 与 REST 两条提案路由即使在开着自动审的个人库里也留 pending，与团队 / 项目库、procedural 同类（两个工具的 description 带 "Pinned memories, team/project libraries and procedural memories always need a human reviewer."）。人审通过后的应用保留置顶位（SET 清单不含 `pinned`）。应用本身带前置条件：Web UI 批准时带上确认框里渲染的目标置顶态（`expected_target_pinned`），自动审恒带「未置顶」——存储层在 apply 事务内比对（读后比对、同款条件下沉目标 UPDATE 的 WHERE、0 行臂重读区分过期与归档），REST 面不符答 409、自动审面留 pending。三道互为纵深：READ COMMITTED 下 UPDATE 之前取的行锁（版本快照的 `SELECT … FOR UPDATE`）等并发写者提交后取回已提交的行版本，WHERE 条件在其上评估——关掉读后到更新之间窗口的正是这一道（读后比对用的是取锁之前的快照；另两道在单进程下不可达）。
 - dream 不自动归档置顶行——三个归档点都不动它：等价对归并整对跳过（两行都不归档、不计数，稳态每轮安静——debug 日志一条是唯一痕迹）；cross_check 的 supersede 在旧条置顶时降级为 new_suspect（来源不对称门之后的第三道门——新条进人审、旧条不动）；upgrade 的同轮对账跳过置顶原件（debug 日志，处置同非 episodic 目标）。
 - 不豁免：会话记录 Rewrite 的软失效联动照常把置顶的旧 source 行推入 **conflict**（来源被证明有变，常驻内容也不该继续注入——恢复 active 后置顶位回归）。
 
@@ -753,7 +753,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - 单条超 800 字符截断（全文离一次 memory_get 不远）。
 - 置顶画像行的注入正文随画像轮变化（置顶画像 = 全文常驻，不是冻结）。
 - Agent 申请置顶的通道没有——Agent 能做的是提出内容（`memory_add`），置不置顶由人定。
-- WebUI 已有置顶面：列表页行内开关与「只看置顶」筛选、详情页开关与头部置顶 tag，审核面待审/矛盾两段带「置顶行 / 目标已置顶」标记。详情页对在途提案行带「提案 / 目标已置顶」tag、批准确认点明目标与置顶态（目标置顶转 danger；目标置顶位随提案行自身返回——单条 GET 缺省路径经目标的 quiet 读回填 `proposal_target_pinned`，详情页不回查目标行、不触其 recency，弹框前重读一次提案行——这次重读刷的是提案行自身的 `last_accessed_at`，与打开页面时相同），人工裁决队列左右栏对置顶的一侧带「置顶行」tag（批 N 二级，`docs/archive/specs/2026-12-17-webui-pinned-followups.md`；quiet 回填，`docs/archive/specs/2026-12-18-pinned-quiet-backfill.md`）。置顶也走 CLI / REST 面。
+- WebUI 已有置顶面：列表页行内开关与「只看置顶」筛选、详情页开关与头部置顶 tag，审核面待审/矛盾两段带「置顶行 / 目标已置顶」标记。详情页对在途提案行带「提案 / 目标已置顶」tag、批准确认点明目标与置顶态（目标置顶转 danger；目标置顶位随提案行自身返回——单条 GET 缺省路径经目标的 quiet 读回填 `proposal_target_pinned`，详情页不回查目标行、不触其 recency，弹框前重读一次提案行——这次重读刷的是提案行自身的 `last_accessed_at`，与打开页面时相同；批准请求随后带上确认框据以渲染的置顶态作前置条件（在构造弹框文案的同一段同步代码里快照），409（重读到确认之间目标被置顶）时提示并重读本行，由用户重新裁决），人工裁决队列左右栏对置顶的一侧带「置顶行」tag（批 N 二级，`docs/archive/specs/2026-12-17-webui-pinned-followups.md`；quiet 回填，`docs/archive/specs/2026-12-18-pinned-quiet-backfill.md`）。置顶也走 CLI / REST 面。
 - 镜像重导入遇到正文未变的既有行整条跳过（既有的 no-op 早退）：文件里的 `pinned` 不会在这一步改到已存在的行；往新库导入不受影响。
 - 版本链里置顶与取消置顶的 reason 沿用 `edit via PATCH`（不另起常量）。
 - 版本混用下置顶段只是不出现或为空（旧 hook 没有置顶段；旧 CLI 报不认识的子命令；旧 serve 忽略 `pinned=`、客户端二次过滤后为空）——画像段行为不变；升级后重跑 `lingtai install claude-code` 即恢复。
@@ -1159,7 +1159,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
 - merge 等价即并（早入者软删归档、不产新批准）；
 - 评审队列的现行来源是横向对账的 `on_write_suspect`；`audit_unverifiable` 一类已无生产者（存量行——抽查 pass 退役（2026-12-15）前落的、更早由已退役 feedback pass 隔离的——仍在队列里、按现行流程裁决）。否决落款对这部分存量仍然适用：恢复此类行回 active 即人工否决（审核页落款 `veto:review`）；否决计数与分源分列在 stats `invalidation` 持续可观测；
 - confidence 降为遥测字段，**由写入面判定器填充**（`[governance] judge_confidence`，缺省开——每次用户写入一次模型调用给分；无判定器取缺省 0.5，调用失败则不对该行自动批准）；REST save / MCP memory_add **先落 pending**——到达 active 只有三条路：(a) 人工批准；(b) 自动审政策：显式 `[governance] auto_approve_min_confidence`，或鉴权链未挂载（无鉴权部署）且该键未设时缺省注入 min=0.5（无判定模型时置信度取缺省 0.5，故非 procedural 写入会以 `auto:confidence>=0.5` 自动批；procedural 豁免；判定调用失败留审）；(c) dream 管道的自动批准。
-- 自动审细节：策略在行落 pending 之后才运行（`add_reviewed`）；可选的 `[governance] auto_approve_conflict_floor` 会在同 scope Active 的 BM25 top-5（排除自身）命中分数 ≥ floor 时把该行留审——预检遇检索失败 fail-open 放行；留审的行落 `memories.added`，自动批准的落 `memories.approved`（actor `auto`，reason `auto:confidence>=<min>`）；`extract_on_add` 拆出的条目逐条走同一道 pending/自动批门。同一策略也审个人库的 edit / deprecate 提案：应用落 `memory.edit_applied` / `memory.deprecate_applied`、actor 记 `auto`（不落 `memories.approved`）；域门槛（个人库、非 procedural）排除置顶目标——置顶行上的提案恒留人审（§3.6）。
+- 自动审细节：策略在行落 pending 之后才运行（`add_reviewed`）；可选的 `[governance] auto_approve_conflict_floor` 会在同 scope Active 的 BM25 top-5（排除自身）命中分数 ≥ floor 时把该行留审——预检遇检索失败 fail-open 放行；留审的行落 `memories.added`，自动批准的落 `memories.approved`（actor `auto`，reason `auto:confidence>=<min>`）；`extract_on_add` 拆出的条目逐条走同一道 pending/自动批门。`sources` 里带提案指针的行（`lt:edit:` / `lt:deprecate:`——写面的 `sources` 客户端可带）不进这道置信度自动批、恒留 pending：提案的自动应用只有下文的提案自动审一条路，且带置顶前置条件（2026-12-18 起）。同一策略也审个人库的 edit / deprecate 提案：应用落 `memory.edit_applied` / `memory.deprecate_applied`、actor 记 `auto`（不落 `memories.approved`）；域门槛（个人库、非 procedural）排除置顶目标——置顶行上的提案恒留人审（§3.6）。
 
 ### 7.4 pass 目录
 
@@ -1380,7 +1380,8 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 **过门禁自编辑形态（agent 只走提案）。**
 
 - 批准经两扇门进同一门面 apply 分支——人工（`POST /{id}/status` / UI 状态按钮，Admin 门不变）与自动（个人库的 edit / deprecate 提案，自动审策略在场时同调用内应用、actor 记 `auto`；置顶目标的提案不经自动门——恒走人审，§3.6）。Lingtai 门面在该处检测提案行并**单事务** apply：edit 先版本链快照再全量改写 + 重嵌；deprecate 把目标置 conflict（「过时勿信但可追溯」）；提案行同事务归档；驳回只归档提案行，目标不动。
-- 每目标同时至多一条 open 提案（edit/deprecate 不分）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文；两类 applied 事件另带 `target_pinned`（应用时目标的置顶位——`true` 记应用时目标已置顶——实践中是置顶目标上的人工批准，以 `actor` 判别）。
+该事务在落任何写入之前有两道守卫：提案行须与目标同 scope（合法提案行恒创建在目标所在 scope，跨 scope 的指针即伪造行——写面接受客户端自带的 `sources`，批准权查的是提案行所在 scope；守卫让那个 scope 恒等于目标所在 scope；不符答 422），以及可选的期望置顶态（`expected_target_pinned`——Web UI 批准时带上，自动审恒带「未置顶」；不符答 409、两行都不动；不带键时行为逐位不变〔返回行、事件、拒绝文案〕，SQL 多一个恒真谓词）。拒绝形态：提案行非 pending / 无指针 / 目标在别的 scope / 目标已归档 → `IllegalTransition`（422）；提案行或目标行缺失 → `NotFound`（404）；置顶前置条件不符 → `Stale`（409）——都不动两行。并发保证以库缺省隔离级别 `READ COMMITTED` 为前提——仓内没有钉死（一律 `pool.begin()` 取库缺省）；缺省更严时并发置顶会让 apply 的行锁等待以 40001 收场 → 500：fail-closed，但不是 409。
+- 每目标同时至多一条 open 提案（edit/deprecate 不分）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文；两类 applied 事件另带 `target_pinned`（应用时目标的置顶位——`true` 记应用时目标已置顶——恒来自经状态面以用户身份做出的批准——两条内置自动路径都出不了它；知情确认是请求的属性，不是 actor 的属性）。
 - 信任边界（如实记）：direct 面 team/project 目标操作员可提案（受信操作员原则——批准门仍在 Admin）；personal 目标有镜像 source_view 的 owner 自查门。
 
 ### 8.3 per-user 生命周期：导出与分层抹除
@@ -1526,7 +1527,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - **未关闭挂账**（如实记档；其中事件 payload 解码不对称与 engine.rs 超行数两条已于 2026-12-12 收口——两个事件读面在两后端上一律 fail-closed，七阶段管线移入 `engine/engine_stages.rs`）：
   - 质量审计的 `stale` 维度判据偏弱（首次行为门读数：stale 命中 0/2，trivial 为 2/2）——没有可对照的底账时 stale 是弱判据，这也是该 pass 保持纯读数的原因（decay / quality pass 已退役，本条留作历史）；
   - promote 轮的 on-write cross-check 失败数只走 `tracing::warn`，不进 `dream.promote` payload——无法从 events 回放；
-  - `crates/lingtai-cli/src/cli/commands/generate.rs` 在交接单 Agent 消费面批次后 3667 行，同样超 2000 行硬上限——尚无拆分裁定（把交接单拉取迁出是已记档的后续候选）；
+  - `crates/lingtai-cli/src/cli/commands/generate.rs` 在交接单 Agent 消费面批次后 3667 行，同样超 2000 行硬上限——尚无拆分裁定（把交接单拉取迁出是已记档的后续候选）；  - `crates/lingtai-server/static/js/i18n.js` 2058 行（批 N 四级之前 2056 行、本批新增一个键 +2）——双语文案字典表，前端唯一超 2000 行硬上限的文件；按域拆表是已记档的后续候选（2026-12-18）；
   - `GET /api/export` 带 `with_transcripts=1` 时 transcript 部分（原始底账）不受 `scope` 过滤——记忆部分有过滤，transcripts 调用不带 scope；仅超管可用，这是其收敛面；导出页在勾选框旁明示、文件头在附带底账时标注（2026-12-12）；
   - `events` payload 行损坏（只可能来自服务端之外改库——写入方一律经 serde_json 序列化）不再被静默跳过：两个后端上事件读面一律 fail-closed，报错带行 id。修复该行之前，窗口覆盖到它的读方都会卡住：`GET /api/events` 与 `GET /api/audit` 答 500；受影响的 webhook 订阅自己这一轮失败（别的订阅照常投递，它的游标停在该行之前，行修好即恢复）；打开中的 MCP `subscriptions/listen` 流游标不前，按指数退避重试（1 秒起逐跳翻倍到 60 秒——至多每分钟一条 warn）。webhook 按订阅隔离与 listen 读退避已做（2026-12-12）；卡住的读方仍要等该行修好才恢复；
   - 段索引守卫是写入时生效：旧 `-p` 子串规则误排除的会话（如插件名 `my-plugin-w001`）重启后回到 BM25 召回（tantivy 段索引每次打开都按底账重建；pg_search 在 SQL 里过滤），但它们的段向量当初没有写入，而段向量没有回填通道（`backfill_embeddings` 只覆盖记忆）——这些会话的向量召回仍是空的（2026-12-12）。

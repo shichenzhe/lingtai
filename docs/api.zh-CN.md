@@ -68,7 +68,7 @@
 
 **写入**（`POST /api/memories`，201 + 记忆 DTO）——body `{type, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?}`（`type` 与 `body` 必填——缺键由 JSON 提取器答 422 而非 400；`sources` 接受但未文档化）。校验 400：`body` 空白、scope 不在 `personal:` / `team:` / `project:` 三前缀内、scope 含 `,`（`scope=` 过滤按逗号切分，带逗号的行无法被单值过滤命中；写 scope 根的管理面同样拒逗号；旧版写入的此类存量行在 scope 不变的前提下照常可更新）、`semantic` / `procedural` 正文不足 10 字符、未知 `type`：
 
-- 行先落 **pending**，自动批是叠加其上的同调用内一步，阈值 `x` = `[governance] auto_approve_min_confidence`。鉴权链已挂载且未配该键时 `x` 不存在，用户写入恒 pending（人工审核是写入治理政策）。鉴权链未挂载（无鉴权部署）且未配时 `x` 缺省取 0.5：系统判定置信度 ≥ 0.5 的非 procedural 行同调用内批准（actor `auto`、reason `auto:confidence>=0.5`、落 `memories.approved`）——而无判定器时置信度缺省即 0.5，所以缺省单机形态下非 procedural 写入会直接落 active。procedural 豁免；判定调用失败则留 pending；显式配置的阈值优先。
+- 行先落 **pending**，自动批是叠加其上的同调用内一步，阈值 `x` = `[governance] auto_approve_min_confidence`。鉴权链已挂载且未配该键时 `x` 不存在，用户写入恒 pending（人工审核是写入治理政策）。鉴权链未挂载（无鉴权部署）且未配时 `x` 缺省取 0.5：系统判定置信度 ≥ 0.5 的非 procedural 行同调用内批准（actor `auto`、reason `auto:confidence>=0.5`、落 `memories.approved`）——而无判定器时置信度缺省即 0.5，所以缺省单机形态下非 procedural 写入会直接落 active。procedural 豁免；判定调用失败则留 pending；显式配置的阈值优先。`sources` 带提案指针（`lt:edit:` / `lt:deprecate:`）的行同样豁免——不论置信度恒留 pending：提案的自动应用只有提案自动审一条路，且带置顶前置条件。
 - **置信度由系统判定**——请求里的 `confidence` 为兼容既有调用方而保留，但**不采信**：`[governance] judge_confidence` 开（缺省）且配了 `[llm.chat]` 时，由模型在写入时给分；没有判定器（开关关，或未配主模型）取缺省 0.5；判定调用失败时取缺省分**并**不对该行自动批准（fail-closed——留在待审）。Web UI 不再提供置信度输入。
 - `scope` 缺省时：多用户形态回填请求者本人的 `personal:<user>`，其他形态用服务器缺省值。
 - `expires_at`（可选）：绝对时间 RFC3339，落库时归一为 UTC。非法值 → 400，不传 = 永续；DTO 携带 `expires_at` 键且 skip-None（永续行不出现 null 键）。
@@ -86,11 +86,13 @@
 - 否则 update——title 为空保留旧值、tags 整体替换、`expires_at` 传入即归一设值、不传保留旧值；`trigger_at` 同款三态（传入即归一设值 / 不传或空串保旧）；`occurred_at` 双态（传入即归一设值 / 不传保旧）；`pinned` 双态（传入即设 / 不传保旧——create 分支同款取值，镜像导入的置顶位往返也走它）；
 - 新 source 受 `[governance] require_approval` 门禁约束——命中范围的写入落 pending，未命中的直接落 active。
 
-**状态裁决**（`POST /api/memories/{id}/status`）——body `{status, reason?}`（`reason` 缺省为 `"status change via REST"`；空串永不进入版本链）。简化状态机：仅 `archived → 任意` 被拒（复活须走 rollback，返回 422），其余转换均合法：
+**状态裁决**（`POST /api/memories/{id}/status`）——body `{status, reason?, expected_target_pinned?}`（`reason` 缺省为 `"status change via REST"`；空串永不进入版本链）。`expected_target_pinned` 是批准在途提案的知情确认前置条件：调用方声明确认时看到的目标置顶态，apply 事务内比对（读后比对、同款条件下沉目标 UPDATE 的 WHERE、0 行臂重读区分过期与归档），不符答 `409`，提案与目标都不动；「批准在途提案」以外的路径上该键没有对象，带它的请求答 `400`。简化状态机：仅 `archived → 任意` 被拒（复活须走 rollback，返回 422），其余转换均合法：
 
 - pending→active = 批准；→archived = 驳回；active→conflict = 标记矛盾；conflict→active = 裁决通过；
 - **veto 约定**：conflict 行恢复 active 时 `reason` 携带 `veto:` 前缀（Web UI 审核页恒发 `veto:review`）= **人工否决 dream 自动失效**——reason 原样落 `memories.approved` 事件与版本链快照，stats `invalidation.vetoed` 计数恰好扫描该前缀；不带前缀的普通恢复是常规消解，不计入 veto；
 - archived 守卫是单事务条件更新，get→act 竞态不能复活归档行。
+- 置顶前置条件沿同一条件更新形态：并发置顶下照样成立，不靠确认窗口够窄——Web UI 详情页恒带上确认框据以渲染的置顶位、409 时重读本行；审核页的批准入口与 status-batch 不带该键（不带键的批准与此前逐位相同）。本面的状态码：`409` 前置条件不符；`422` 不可达的状态转换（`archived → 任意`）、目标在别的 scope 的提案行、或键的 JSON 类型不符（非布尔的 `expected_target_pinned` 被请求体解析器拒）；`400` JSON 语法错，或在「批准在途提案」以外的路径上带该键；`404` id 不存在。
+- apply 事务拒绝目标在别的 scope 的提案行（`422`、零写入）：合法提案行恒创建在目标所在 scope，写面接受客户端自带的 `sources`，批准权查的是提案行所在 scope——守卫让那个 scope 恒等于目标所在 scope。写面自带提案指针（`lt:edit:` / `lt:deprecate:`）的行不进置信度自动批（恒留 pending）；在写面入口直接拒绝这类指针已记后续账。
 
 **到期提醒确认**（`POST /api/memories/{id}/ack`）——prospective memory 的消费面；无请求体（fire 的 `fired_at` 落账由存储层扫描循环独占——wire 无输入面）：
 
@@ -115,7 +117,7 @@
 - 错误映射：400 请求不合法（patch 全空 / reason 缺失 / 提案嵌套提案）、**409** 单开提案互斥（body 带 `existing_proposal_id`，即目标上已在席的 pending 提案行 id，前端可跳转该提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）；
 - 提案行在记忆 DTO 中显式标注：`proposal_kind`（"edit" | "deprecate"）+ `proposal_target`（目标记忆 id）自 sources 指针派生——审阅面渲染「⚠ 提案：批准将改写目标 #<id>」；普通行两键缺席（wire 形状零漂移）；列表面（主路径与 `source=` 窄路径同）在提案行上额外标注 `proposal_target_pinned`（布尔——目标行现值 `pinned` 的快照，批取不经列表可见谓词；目标已删按 `false`；普通行与单条 GET 的 `?at=` 历史读 / PATCH / search / due 及 MCP 面均不带该键），审核面据此渲染「目标已置顶」标记。单条 GET 缺省路径在提案行上回填同一键（目标行 quiet 读——不触目标行的 recency；目标行已不在按 `false`；目标读失败与列表面同样报错），所以详情页不再回查目标行：标记直接取自提案行，批准确认点明目标与置顶态——弹框前重读一次提案行（同样不触目标行的 recency）。CLI 的 `lingtai memory get` 同样不带该键——进程内直连与经远端 serve 两种接法都不带（后者走与 MCP rest 形态相同的网关投影）。
 - 批准与驳回**不新增端点**：上方的 status 面经 core 门面分支自动获得 apply 语义。批准 edit 提案 = 单事务改写目标行（先做版本链快照）；批准 deprecate 提案 = 目标置 conflict；驳回只归档提案行，目标不动；
-- 审计留痕四类事件：创建时落 `memory.edit_proposed` / `memory.deprecate_proposed`，批准时落 `memory.edit_applied` / `memory.deprecate_applied`；apply 分支先于通用批准路径返回，所以被批准的提案不落 `memories.approved`。两类 applied 事件带 `target_pinned`（应用时目标行的置顶位）——`true` 记应用时目标已置顶——实践中是人工批准了置顶目标上的提案（自动审的置顶门在判定时刻生效；判定到应用之间目标被置顶仍会出 `actor = "auto"` 且 `true`，筛选以 `actor` 判别）。
+- 审计留痕四类事件：创建时落 `memory.edit_proposed` / `memory.deprecate_proposed`，批准时落 `memory.edit_applied` / `memory.deprecate_applied`；apply 分支先于通用批准路径返回，所以被批准的提案不落 `memories.approved`。两类 applied 事件带 `target_pinned`（应用时目标行的置顶位）——`true` 记应用时目标已置顶——恒来自经状态面以用户身份做出的批准——两条内置自动路径都出不了它（自动审的应用带「期望目标未置顶」的前置条件，写面自带提案指针的行不进置信度自动批）；知情确认是请求的属性（带键），不是 actor 的属性。
 
 **capture**（`POST /api/capture`）——transcripts 归档在请求者名下（未鉴权与单 token 形态下恒为 `"default"`，payload 中的 owner 字段被忽略——超管除外，见下文「超管通道」）：
 
