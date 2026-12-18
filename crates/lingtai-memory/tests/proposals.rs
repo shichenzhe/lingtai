@@ -946,78 +946,108 @@ async fn set_status_with_expectation_guards_target_pinned() {
     );
 }
 
-/// 写面自带的提案指针行不进用户写入面自动审：提案的自动应用只有自动审
-/// 一条路（带判定器与置顶前置条件）——置信度达标也留 pending、目标不动。
+/// 写面咽口：`sources` 带保留提案指针（两族、裸前缀、双前缀）的行在落库前
+/// 拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族照常。
 #[tokio::test]
-async fn reviewed_add_with_proposal_pointer_stays_pending() {
+async fn add_rejects_reserved_proposal_pointers() {
     let dir = tempdir();
     let lt = lt(&dir);
-    let policy = review_policy(0.5);
     let t = active(&lt, "personal:u1").await;
-    let out = lt
+    let with_sources = |sources: Vec<String>| NewMemory {
+        sources,
+        ..default_episodic("personal:u1")
+    };
+    let mut cases = Vec::new();
+    for prefix in [
+        EDIT_PROPOSAL_POINTER_PREFIX,
+        DEPRECATE_PROPOSAL_POINTER_PREFIX,
+    ] {
+        for id in [t.id.as_str(), ""] {
+            cases.push(vec![format!("{prefix}{id}")]);
+        }
+    }
+    cases.push(vec![
+        "file:a.md".to_string(),
+        format!("{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}01AB"),
+    ]);
+    for sources in cases {
+        // 预期点名的条目 = 清单里第一条以保留前缀打头的（混在普通条目里也点名它）
+        let reserved = |s: &String| {
+            s.starts_with(EDIT_PROPOSAL_POINTER_PREFIX)
+                || s.starts_with(DEPRECATE_PROPOSAL_POINTER_PREFIX)
+        };
+        let entry = sources.iter().find(|s| reserved(s)).cloned().unwrap();
+        let err = lt
+            .add(with_sources(sources))
+            .await
+            .expect_err("写面带保留指针应拒");
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
+                if s == &reserved_pointer_msg(&entry)),
+            "Invalid 且文案点名条目：{err:#}"
+        );
+    }
+
+    // add_reviewed 同口径：带自动审策略也拒，不留 pending 行
+    let err = lt
         .add_reviewed(
-            NewMemory {
-                sources: vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)],
-                ..default_episodic("personal:u1")
-            },
-            Some(&policy),
+            with_sources(vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)]),
+            Some(&review_policy(0.5)),
         )
         .await
-        .unwrap();
-    assert_ne!(out.id, t.id, "返回提案行而非目标行");
-    assert_eq!(
-        out.status,
-        MemoryStatus::Pending,
-        "带提案指针的行留 pending"
-    );
-    let fresh = lt.get(&t.id).await.unwrap().unwrap();
-    assert_eq!(fresh.body, t.body, "目标正文不动");
+        .expect_err("add_reviewed 带保留指针应拒");
     assert!(
-        events(&lt, "memory.edit_applied").await.is_empty(),
-        "无 applied 事件"
+        matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+        "add_reviewed 同口径：{err:#}"
     );
     assert_eq!(
-        events(&lt, "memories.added").await.len(),
+        lt.store
+            .list_memories(None, None, None, None, None, 100, 0)
+            .await
+            .unwrap()
+            .len(),
         1,
-        "留审落一条 memories.added"
+        "库内只有目标行，拒绝零写入"
     );
 
-    // 正向对照：同一策略下不带指针的行照常自动批
-    let plain = lt
-        .add_reviewed(default_episodic("personal:u1"), Some(&policy))
-        .await
-        .unwrap();
-    assert_eq!(plain.status, MemoryStatus::Active, "不带指针的行自动批");
+    // 正向对照：其余指针族与普通 source 照常入库
+    for source in [
+        "lt:t:mac-1:s-1",
+        "lt:e:01AB",
+        "lt:promote:01AB",
+        "lt:edits:01AB",
+        "lt:",
+        "file:a.md",
+    ] {
+        let out = lt
+            .add(with_sources(vec![source.to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(out.sources, vec![source.to_string()], "{source} 照常入库");
+    }
 }
 
-/// 越界面回归：写面 `sources` 自带指针的伪造行（落在本人的 scope）被本
-/// scope 批准后不得改写别的 scope 的目标——edit / deprecate 两种指针都拒。
+/// 越界面回归（存量伪造行）：写面拒绝保留指针之前落库的跨 scope 伪造提案行
+/// 留在库里——批准仍由 apply 事务的同 scope 守卫拒，edit / deprecate 两种
+/// 指针都拒、两个目标都不动。行经存储层直种（写面已拒，造不出）。
 #[tokio::test]
-async fn forged_cross_scope_proposal_is_rejected_on_approve() {
-    let dep_prefix = DEPRECATE_PROPOSAL_POINTER_PREFIX;
+async fn legacy_forged_cross_scope_proposal_is_rejected_on_approve() {
     let dir = tempdir();
     let lt = lt(&dir);
     let victim = active(&lt, "personal:victim").await;
     let team_memory = active(&lt, "team:core").await;
-    let forged = |sources: Vec<String>| NewMemory {
-        sources,
-        ..default_episodic("personal:attacker")
-    };
-    let edit_row = lt
-        .add_reviewed(
-            forged(vec![format!(
-                "{EDIT_PROPOSAL_POINTER_PREFIX}{}",
-                team_memory.id
-            )]),
-            None,
-        )
-        .await
-        .unwrap();
-    let deprecate_row = lt
-        .add_reviewed(forged(vec![format!("{dep_prefix}{}", victim.id)]), None)
-        .await
-        .unwrap();
-    for row in [&edit_row, &deprecate_row] {
+    for pointer in [
+        format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", team_memory.id),
+        format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{}", victim.id),
+    ] {
+        let row = lt
+            .store
+            .add_memory(&NewMemory {
+                sources: vec![pointer],
+                ..default_episodic("personal:attacker")
+            })
+            .await
+            .unwrap();
         let err = lt
             .set_status(&row.id, MemoryStatus::Active, "attacker", "approve")
             .await
@@ -1036,4 +1066,66 @@ async fn forged_cross_scope_proposal_is_rejected_on_approve() {
     );
     let fresh = lt.get(&team_memory.id).await.unwrap().unwrap();
     assert_eq!(fresh.body, team_memory.body, "团队库的目标正文不动");
+}
+
+/// 编辑咽口：会改 `sources` 的编辑面（upsert 更新臂）把客户端的 source 并进
+/// 既有行后走 `update`——旧值里没有的保留提案指针拒；旧值自带的照常保留
+/// （存量行可编辑，合法提案行的 PATCH 沿用旧 sources 不被误拒）。
+#[tokio::test]
+async fn update_rejects_new_reserved_proposal_pointer() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let t = active(&lt, "personal:u1").await;
+    let row = lt
+        .add(NewMemory {
+            sources: vec!["lt:".to_string()],
+            ..default_episodic("personal:u1")
+        })
+        .await
+        .unwrap();
+
+    // 新增保留指针 → Invalid 且文案点名条目，行不动
+    for pointer in [
+        format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id),
+        format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{}", t.id),
+    ] {
+        let mut m = default_episodic("personal:u1");
+        m.sources = vec!["lt:".to_string(), pointer.clone()];
+        let err = lt
+            .update(&row.id, &m, "u1", "upsert")
+            .await
+            .expect_err("新增保留指针应拒");
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
+                if s == &reserved_pointer_msg(&pointer)),
+            "Invalid 且文案点名条目：{err:#}"
+        );
+    }
+    let fresh = lt.get(&row.id).await.unwrap().unwrap();
+    assert_eq!(fresh.sources, vec!["lt:".to_string()], "行不动");
+    assert_eq!(fresh.body, row.body, "行不动");
+
+    // 正向对照：普通 source 照常并入
+    let mut m = default_episodic("personal:u1");
+    m.sources = vec!["lt:".to_string(), "file:a.md".to_string()];
+    let out = lt.update(&row.id, &m, "u1", "upsert").await.unwrap();
+    assert_eq!(
+        out.sources,
+        vec!["lt:".to_string(), "file:a.md".to_string()],
+        "普通 source 照常并入"
+    );
+
+    // 旧值自带的保留指针照常保留
+    let legacy = lt
+        .store
+        .add_memory(&NewMemory {
+            sources: vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)],
+            ..default_episodic("personal:u1")
+        })
+        .await
+        .unwrap();
+    let mut m = default_episodic("personal:u1");
+    m.sources = legacy.sources.clone();
+    let out = lt.update(&legacy.id, &m, "u1", "patch").await.unwrap();
+    assert_eq!(out.sources, legacy.sources, "旧值自带的保留指针照常保留");
 }

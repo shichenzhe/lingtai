@@ -178,7 +178,7 @@ rtk proxy git -C <检出> status --short
 
 **Files:**
 - Modify: `crates/lingtai-memory/src/service.rs`——`add` 落库前拒、`update` 拒新增、删 `add_reviewed` 里不再可达的守卫
-- Modify: `crates/lingtai-memory/tests/proposals.rs`——文件尾两条用例改写为三条
+- Modify: `crates/lingtai-memory/tests/proposals.rs`——存量行经 `lt.store.add_memory` 直种、行数用 `lt.store.list_memories`（`dyn StoreBackend` 上的方法，不必导入）；文件尾两条用例改写为三条
 
 **Interfaces:**
 - Consumes:
@@ -206,8 +206,26 @@ async fn add_rejects_reserved_proposal_pointers() {
         sources,
         ..default_episodic("personal:u1")
     };
-    let rejected = |sources: Vec<String>| async move {
-        let entry = sources[0].clone();
+    let mut cases = Vec::new();
+    for prefix in [
+        EDIT_PROPOSAL_POINTER_PREFIX,
+        DEPRECATE_PROPOSAL_POINTER_PREFIX,
+    ] {
+        for id in [t.id.as_str(), ""] {
+            cases.push(vec![format!("{prefix}{id}")]);
+        }
+    }
+    cases.push(vec![
+        "file:a.md".to_string(),
+        format!("{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}01AB"),
+    ]);
+    for sources in cases {
+        // 预期点名的条目 = 清单里第一条以保留前缀打头的（混在普通条目里也点名它）
+        let reserved = |s: &String| {
+            s.starts_with(EDIT_PROPOSAL_POINTER_PREFIX)
+                || s.starts_with(DEPRECATE_PROPOSAL_POINTER_PREFIX)
+        };
+        let entry = sources.iter().find(|s| reserved(s)).cloned().unwrap();
         let err = lt
             .add(with_sources(sources))
             .await
@@ -217,20 +235,7 @@ async fn add_rejects_reserved_proposal_pointers() {
                 if s == &reserved_pointer_msg(&entry)),
             "Invalid 且文案点名条目：{err:#}"
         );
-    };
-    for prefix in [
-        EDIT_PROPOSAL_POINTER_PREFIX,
-        DEPRECATE_PROPOSAL_POINTER_PREFIX,
-    ] {
-        for id in [t.id.as_str(), ""] {
-            rejected(vec![format!("{prefix}{id}")]).await;
-        }
     }
-    rejected(vec![
-        "file:a.md".to_string(),
-        format!("{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}01AB"),
-    ])
-    .await;
 
     // add_reviewed 同口径：带自动审策略也拒，不留 pending 行
     let err = lt
@@ -246,7 +251,6 @@ async fn add_rejects_reserved_proposal_pointers() {
     );
     assert_eq!(
         lt.store
-            .memories()
             .list_memories(None, None, None, None, None, 100, 0)
             .await
             .unwrap()
@@ -287,7 +291,6 @@ async fn legacy_forged_cross_scope_proposal_is_rejected_on_approve() {
     ] {
         let row = lt
             .store
-            .memories()
             .add_memory(&NewMemory {
                 sources: vec![pointer],
                 ..default_episodic("personal:attacker")
@@ -364,7 +367,6 @@ async fn update_rejects_new_reserved_proposal_pointer() {
     // 旧值自带的保留指针照常保留
     let legacy = lt
         .store
-        .memories()
         .add_memory(&NewMemory {
             sources: vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)],
             ..default_episodic("personal:u1")
@@ -400,8 +402,8 @@ Expected: 19 条里红 2：`add_rejects_reserved_proposal_pointers`（写面照�
 ````
 
 ````rust
-    NewEvent, NewMemory, ProposalKind, ProposalPatch, is_reserved_proposal_pointer, proposal_kind_of,
-    reserved_pointer_msg, reserved_proposal_pointer,
+    NewEvent, NewMemory, ProposalKind, ProposalPatch, is_reserved_proposal_pointer,
+    proposal_kind_of, reserved_pointer_msg, reserved_proposal_pointer,
 };
 ````
 
@@ -523,7 +525,7 @@ rtk proxy git -C <检出> status --short
 
 **Files:**
 - Modify: `crates/lingtai-server/src/api/memories.rs`——upsert-by-source 处理函数在 `guard_of` 之后、判存探测之前拒保留指针
-- Modify: `crates/lingtai-server/tests/proposals.rs`——文件尾追加一个夹具与三条用例
+- Modify: `crates/lingtai-server/tests/proposals.rs`——夹具 `rows_in` 与存量行直种用 `lt.store.list_memories` / `lt.store.add_memory`；文件尾追加一个夹具与三条用例
 - Modify: `crates/lingtai-mcp/src/lib_tests.rs`——m76 模块 `assert_denied` 之前插一条用例
 
 **Interfaces:**
@@ -545,7 +547,6 @@ rtk proxy git -C <检出> status --short
 /// 某 scope 内的全部行（不分 status）。
 async fn rows_in(lt: &Lingtai, scope: &str) -> Vec<lingtai_types::model::Memory> {
     lt.store
-        .memories()
         .list_memories(None, None, Some(&[scope.to_string()]), None, None, 100, 0)
         .await
         .unwrap()
@@ -633,7 +634,6 @@ async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
     let legacy_body = "写面拒绝保留指针之前的伪造行正文，长度足够通过校验";
     let legacy = lt
         .store
-        .memories()
         .add_memory(&NewMemory {
             body: legacy_body.into(),
             sources: vec![pointer.clone()],
@@ -683,7 +683,6 @@ async fn user_cannot_forge_cross_scope_proposal_via_write_face() {
     // 存量伪造行：批准仍被 apply 事务的同 scope 守卫拒
     let legacy = lt
         .store
-        .memories()
         .add_memory(&NewMemory {
             body: "写面拒绝保留指针之前的伪造行正文，长度足够通过校验".into(),
             scope: "personal:bob".into(),
@@ -774,7 +773,6 @@ async fn user_cannot_forge_cross_scope_proposal_via_write_face() {
         );
         assert!(
             lt.store
-                .memories()
                 .list_memories(None, None, None, None, None, 10, 0)
                 .await
                 .unwrap()
@@ -923,7 +921,7 @@ A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:de
 
 ````md
 - new sources fall under the `[governance] require_approval` gate — matching writes land pending, non-matching land active.
-- a `source` that starts with a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) is rejected at the entry — `400`, nothing written, and before the existence probe, so a reserved pointer cannot be used to probe for a pending proposal either (since 2026-12-18).
+- a `source` that starts with a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) is rejected at the entry — `400`, nothing written, and before the existence probe, so a reserved pointer cannot be used to probe for a pending proposal either (since 2026-12-19).
 ````
 
 
@@ -934,7 +932,7 @@ Write-face rows carrying a proposal pointer (`lt:edit:` / `lt:deprecate:`) never
 ````
 
 ````md
-Since 2026-12-18 the write faces reject a reserved proposal pointer outright: REST save, MCP `memory_add` (both forms) and upsert-by-source answer `400` / `invalid_params` when a `sources` entry starts with `lt:edit:` or `lt:deprecate:` (the bare prefix and a doubled prefix included), naming the entry — proposal rows are born only through `propose_*`. PATCH never adds one (it reuses the row's existing `sources`). A forged row that predates the guard stays in the ledger untouched and is still stopped on approval by the same-scope check above.
+Since 2026-12-19 the write faces reject a reserved proposal pointer outright: REST save, MCP `memory_add` (both forms) and upsert-by-source answer `400` / `invalid_params` when a `sources` entry starts with `lt:edit:` or `lt:deprecate:` (the bare prefix and a doubled prefix included), naming the entry — proposal rows are born only through `propose_*`. PATCH never adds one (it reuses the row's existing `sources`). A forged row that predates the guard stays in the ledger untouched and is still stopped on approval by the same-scope check above.
 ````
 
 
@@ -945,7 +943,7 @@ atomic facts (additive `extracted_ids`) | `type?, body, title?, scope?, tags?, s
 ````
 
 ````md
-atomic facts (additive `extracted_ids`); a `sources` entry starting with a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) is rejected (`invalid_params`, nothing written — since 2026-12-18) | `type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?` |
+atomic facts (additive `extracted_ids`); a `sources` entry starting with a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) is rejected (`invalid_params`, nothing written — since 2026-12-19) | `type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?` |
 ````
 
 
@@ -968,7 +966,7 @@ atomic facts (additive `extracted_ids`); a `sources` entry starting with a reser
 
 ````md
 - 新 source 受 `[governance] require_approval` 门禁约束——命中范围的写入落 pending，未命中的直接落 active。
-- `source` 以保留的提案指针打头（`lt:edit:` / `lt:deprecate:`）在入口即拒——`400`、零写入，且先于判存探测，所以保留指针也探不出有没有在途提案（2026-12-18 起）。
+- `source` 以保留的提案指针打头（`lt:edit:` / `lt:deprecate:`）在入口即拒——`400`、零写入，且先于判存探测，所以保留指针也探不出有没有在途提案（2026-12-19 起）。
 ````
 
 
@@ -979,7 +977,7 @@ atomic facts (additive `extracted_ids`); a `sources` entry starting with a reser
 ````
 
 ````md
-2026-12-18 起写面直接拒绝保留的提案指针：REST save、MCP `memory_add`（两形态）与 upsert-by-source 遇 `sources` 里以 `lt:edit:` 或 `lt:deprecate:` 打头的条目（含裸前缀与双前缀）答 `400` / `invalid_params`，文案点名该条目——提案行只经 `propose_*` 出生。PATCH 沿用行上既有的 `sources`，不会新增。守卫之前落库的伪造行留在底账里不动，批准时仍被上面的同 scope 检查拦下。
+2026-12-19 起写面直接拒绝保留的提案指针：REST save、MCP `memory_add`（两形态）与 upsert-by-source 遇 `sources` 里以 `lt:edit:` 或 `lt:deprecate:` 打头的条目（含裸前缀与双前缀）答 `400` / `invalid_params`，文案点名该条目——提案行只经 `propose_*` 出生。PATCH 沿用行上既有的 `sources`，不会新增。守卫之前落库的伪造行留在底账里不动，批准时仍被上面的同 scope 检查拦下。
 ````
 
 
@@ -990,7 +988,7 @@ atomic facts (additive `extracted_ids`); a `sources` entry starting with a reser
 ````
 
 ````md
-（additive `extracted_ids`）；`sources` 里以保留的提案指针（`lt:edit:` / `lt:deprecate:`）打头的条目被拒（`invalid_params`、零写入——2026-12-18 起） | `type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?` |
+（additive `extracted_ids`）；`sources` 里以保留的提案指针（`lt:edit:` / `lt:deprecate:`）打头的条目被拒（`invalid_params`、零写入——2026-12-19 起） | `type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?` |
 ````
 
 
@@ -1001,7 +999,7 @@ A row whose `sources` carries a proposal pointer (`lt:edit:` / `lt:deprecate:` �
 ````
 
 ````md
-A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) never gets this far: `MemoryService::add` — the choke point every write face funnels through — rejects it before the ledger write, and `MemoryService::update` rejects a reserved pointer the old row did not already carry (`CoreError::Invalid`, since 2026-12-18). Proposal rows are born only through `propose_*`, so the only automatic apply of a proposal is the proposal auto-review below, which carries the pin precondition.
+A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) never gets this far: `MemoryService::add` — the choke point every write face funnels through — rejects it before the ledger write, and `MemoryService::update` rejects a reserved pointer the old row did not already carry (`CoreError::Invalid`, since 2026-12-19). Proposal rows are born only through `propose_*`, so the only automatic apply of a proposal is the proposal auto-review below, which carries the pin precondition.
 ````
 
 
@@ -1012,7 +1010,7 @@ A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:de
 ````
 
 ````md
-`sources` 里带保留提案指针（`lt:edit:` / `lt:deprecate:`）的写入走不到这里：所有写面汇于的 `MemoryService::add` 在落库前就拒，`MemoryService::update` 拒旧值里没有的保留指针（`CoreError::Invalid`，2026-12-18 起）。提案行只经 `propose_*` 出生，所以提案的自动应用只有下文的提案自动审一条路，且带置顶前置条件。
+`sources` 里带保留提案指针（`lt:edit:` / `lt:deprecate:`）的写入走不到这里：所有写面汇于的 `MemoryService::add` 在落库前就拒，`MemoryService::update` 拒旧值里没有的保留指针（`CoreError::Invalid`，2026-12-19 起）。提案行只经 `propose_*` 出生，所以提案的自动应用只有下文的提案自动审一条路，且带置顶前置条件。
 ````
 
 
@@ -1046,7 +1044,7 @@ and the guard keeps that scope equal to the target's.
 
 ````md
 and the guard keeps that scope equal to the target's.
-15. **Announced wire tightening on the write faces** (2026-12-18, the write-face pointer guard batch): a write whose `sources` carries a reserved proposal pointer — an entry starting with `lt:edit:` or `lt:deprecate:`, the bare prefix and a doubled prefix included — is rejected instead of landing pending. REST save and upsert-by-source answer `400`, MCP `memory_add` (both forms) answers `invalid_params`; the message names the offending entry and nothing is written. upsert-by-source rejects at the entry, before its existence probe. PATCH is unaffected (it reuses the row's existing `sources`). The proposal auto-review is unaffected: proposal rows are born only through `propose_*`. A forged row that predates this item stays in the ledger untouched and is still rejected on approval by item 14's same-scope guard (422).
+15. **Announced wire tightening on the write faces** (2026-12-19, the write-face pointer guard batch): a write whose `sources` carries a reserved proposal pointer — an entry starting with `lt:edit:` or `lt:deprecate:`, the bare prefix and a doubled prefix included — is rejected instead of landing pending. REST save and upsert-by-source answer `400`, MCP `memory_add` (both forms) answers `invalid_params`; the message names the offending entry and nothing is written. upsert-by-source rejects at the entry, before its existence probe. PATCH is unaffected (it reuses the row's existing `sources`). The proposal auto-review is unaffected: proposal rows are born only through `propose_*`. A forged row that predates this item stays in the ledger untouched and is still rejected on approval by item 14's same-scope guard (422).
 ````
 
 
@@ -1058,7 +1056,7 @@ and the guard keeps that scope equal to the target's.
 
 ````md
 守卫让那个 scope 恒等于目标所在 scope。
-15. **写面的预告性收紧**（2026-12-18，写面拒绝保留的提案指针批）：`sources` 带保留提案指针的写入——以 `lt:edit:` 或 `lt:deprecate:` 打头的条目，含裸前缀与双前缀——由「落 pending」改为拒绝。REST save 与 upsert-by-source 答 `400`，MCP `memory_add`（两形态）答 `invalid_params`；文案点名该条目，零写入。upsert-by-source 在入口即拒，先于判存探测。PATCH 不受影响（沿用行上既有的 `sources`）。提案自动审不受影响：提案行只经 `propose_*` 出生。本条之前落库的伪造行留在底账里不动，批准时仍被第 14 条的同 scope 守卫拒（422）。
+15. **写面的预告性收紧**（2026-12-19，写面拒绝保留的提案指针批）：`sources` 带保留提案指针的写入——以 `lt:edit:` 或 `lt:deprecate:` 打头的条目，含裸前缀与双前缀——由「落 pending」改为拒绝。REST save 与 upsert-by-source 答 `400`，MCP `memory_add`（两形态）答 `invalid_params`；文案点名该条目，零写入。upsert-by-source 在入口即拒，先于判存探测。PATCH 不受影响（沿用行上既有的 `sources`）。提案自动审不受影响：提案行只经 `propose_*` 出生。本条之前落库的伪造行留在底账里不动，批准时仍被第 14 条的同 scope 守卫拒（422）。
 ````
 
 
@@ -1128,7 +1126,7 @@ fix(memory): 写面与编辑面拒绝保留的提案指针——MemoryService::a
 
 add 是所有写面的汇点（REST save / MCP memory_add 两形态 / upsert 新建臂 / CLI / hooks / dream），在这里拒等于一并覆盖、新增写面天然在内。update 拒「旧值里没有的保留提案指针条目」（静默读旧值只为比对，不触行 recency）；旧值自带的照常保留——合法提案行的 PATCH 沿用旧 sources 走 update，不得被误拒。
 删 add_reviewed 里「带提案指针的行留 pending」的守卫：add 先拒，它不再可达。存储层 add_memory / update_memory 不校验——propose_* 与测试夹具在那一层造合法提案行。存量伪造行不动数据：批准仍由 apply 事务的同 scope 守卫拒（422）。
-测试（tests/proposals.rs，18 → 19）：两条经写面造指针行的用例改写为 add_rejects_reserved_proposal_pointers / update_rejects_new_reserved_proposal_pointer / legacy_forged_cross_scope_proposal_is_rejected_on_approve（存量行改经存储层直种）。
+测试（tests/proposals.rs，18 → 19）：两条经写面造指针行的用例改写为 add_rejects_reserved_proposal_pointers / update_rejects_new_reserved_proposal_pointer / legacy_forged_cross_scope_proposal_is_rejected_on_approve（存量行改经存储层直种）。计划随执行订正重生成（订正三条记在规格 §六）。
 ````
 
 ````

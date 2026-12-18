@@ -10,7 +10,8 @@ use lingtai_store::Store;
 use lingtai_store::backend::VersionRow;
 use lingtai_types::model::{
     ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
-    NewEvent, NewMemory, ProposalKind, ProposalPatch, proposal_kind_of,
+    NewEvent, NewMemory, ProposalKind, ProposalPatch, is_reserved_proposal_pointer,
+    proposal_kind_of, reserved_pointer_msg, reserved_proposal_pointer,
 };
 use lingtai_types::reasons;
 
@@ -60,10 +61,15 @@ impl<'a> MemoryService<'a> {
         }
     }
 
-    /// 新增记忆：先落底账（事实源）再进索引，索引失败仅 warn 不阻断
-    /// （bm25_native 形态跳过 tantivy 写入）。expires_at/trigger_at/occurred_at
-    /// 归一单点在此：非法值 Invalid fail-fast，不静默落永续/普通记忆。
+    /// 新增记忆：先落底账再进索引，索引失败仅 warn 不阻断（bm25_native 跳过
+    /// tantivy 写入）。expires_at/trigger_at/occurred_at 归一单点在此：非法值
+    /// Invalid fail-fast；`sources` 带保留提案指针同拒（提案行只经 propose_* 出生）。
     pub async fn add(&self, m: NewMemory) -> Result<Memory> {
+        // 所有写面汇于此（REST save / MCP memory_add 两形态 / upsert 新建臂 /
+        // CLI / hooks）：保留的提案指针在落库前拒
+        if let Some(entry) = reserved_proposal_pointer(&m.sources) {
+            return Err(CoreError::Invalid(reserved_pointer_msg(entry)).into());
+        }
         let m = match m.expires_at {
             None => m,
             Some(raw) => {
@@ -105,10 +111,9 @@ impl<'a> MemoryService<'a> {
         Ok(mem)
     }
 
-    /// 用户写入面自动审（仅判落 pending 的行）：无 policy / procedural /
-    /// 带提案指针 / 低置信 / 矛盾预检命中（同 scope active BM25 top-5 排除
-    /// 自命中、分数 ≥ floor）留 pending 落 `memories.added`；通过则翻
-    /// Active 落 `memories.approved`（payload 可复演决策）。
+    /// 用户写入面自动审（仅判落 pending 的行）：无 policy / procedural / 低置信 /
+    /// 矛盾预检命中留 pending 落 `memories.added`；通过则翻 Active 落
+    /// `memories.approved`（payload 可复演决策）。
     pub async fn add_reviewed(
         &self,
         m: NewMemory,
@@ -123,12 +128,6 @@ impl<'a> MemoryService<'a> {
             return Ok(mem);
         };
         if mem.type_ == lingtai_types::model::MemoryType::Procedural {
-            self.audit_memory_added(&mem).await;
-            return Ok(mem);
-        }
-        // 带提案指针的行不进用户写入面自动审：提案的自动应用只有自动审
-        // 一条路（带判定器与置顶前置条件）——写面自带的指针行留 pending 人审
-        if proposal_kind_of(&mem.sources).is_some() {
             self.audit_memory_added(&mem).await;
             return Ok(mem);
         }
@@ -179,7 +178,8 @@ impl<'a> MemoryService<'a> {
     }
 
     /// 编辑记忆：store 整体更新（旧行快照入版本链）成功后同步索引；
-    /// 索引失败仅 warn 不回滚（索引是可重建缓存）。
+    /// 索引失败仅 warn 不回滚（索引是可重建缓存）。不得给既有行新增
+    /// 保留提案指针（旧值里已有的照常保留）——违者 `Invalid`。
     pub async fn update(
         &self,
         id: &str,
@@ -187,6 +187,16 @@ impl<'a> MemoryService<'a> {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
+        // upsert 更新臂并入的 source 出自客户端，是现状唯一会动 sources 的
+        // 编辑面；静默读旧值只为比对，不触行 recency
+        if let Some(old) = self.store.memories().get_memory_quiet(id).await?
+            && let Some(entry) = m
+                .sources
+                .iter()
+                .find(|s| is_reserved_proposal_pointer(s) && !old.sources.contains(s))
+        {
+            return Err(CoreError::Invalid(reserved_pointer_msg(entry)).into());
+        }
         let mem = self
             .store
             .memories()
