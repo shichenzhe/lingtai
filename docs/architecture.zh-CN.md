@@ -753,7 +753,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - 单条超 800 字符截断（全文离一次 memory_get 不远）。
 - 置顶画像行的注入正文随画像轮变化（置顶画像 = 全文常驻，不是冻结）。
 - Agent 申请置顶的通道没有——Agent 能做的是提出内容（`memory_add`），置不置顶由人定。
-- WebUI 已有置顶面：列表页行内开关与「只看置顶」筛选、详情页开关与头部置顶 tag，审核面待审/矛盾两段带「置顶行 / 目标已置顶」标记。详情页对在途提案行带「提案 / 目标已置顶」tag、批准确认点明目标与置顶态（目标置顶转 danger；目标置顶位随提案行自身返回——单条 GET 缺省路径经目标的 quiet 读回填 `proposal_target_pinned`，详情页不回查目标行、不触其 recency，弹框前重读一次提案行——这次重读刷的是提案行自身的 `last_accessed_at`，与打开页面时相同），人工裁决队列左右栏对置顶的一侧带「置顶行」tag（批 N 二级，`docs/archive/specs/2026-12-17-webui-pinned-followups.md`；quiet 回填，`docs/specs/2026-12-18-pinned-quiet-backfill.md`）。置顶也走 CLI / REST 面。
+- WebUI 已有置顶面：列表页行内开关与「只看置顶」筛选、详情页开关与头部置顶 tag，审核面待审/矛盾两段带「置顶行 / 目标已置顶」标记。详情页对在途提案行带「提案 / 目标已置顶」tag、批准确认点明目标与置顶态（目标置顶转 danger；目标置顶位随提案行自身返回——单条 GET 缺省路径经目标的 quiet 读回填 `proposal_target_pinned`，详情页不回查目标行、不触其 recency，弹框前重读一次提案行——这次重读刷的是提案行自身的 `last_accessed_at`，与打开页面时相同），人工裁决队列左右栏对置顶的一侧带「置顶行」tag（批 N 二级，`docs/archive/specs/2026-12-17-webui-pinned-followups.md`；quiet 回填，`docs/archive/specs/2026-12-18-pinned-quiet-backfill.md`）。置顶也走 CLI / REST 面。
 - 镜像重导入遇到正文未变的既有行整条跳过（既有的 no-op 早退）：文件里的 `pinned` 不会在这一步改到已存在的行；往新库导入不受影响。
 - 版本链里置顶与取消置顶的 reason 沿用 `edit via PATCH`（不另起常量）。
 - 版本混用下置顶段只是不出现或为空（旧 hook 没有置顶段；旧 CLI 报不认识的子命令；旧 serve 忽略 `pinned=`、客户端二次过滤后为空）——画像段行为不变；升级后重跑 `lingtai install claude-code` 即恢复。

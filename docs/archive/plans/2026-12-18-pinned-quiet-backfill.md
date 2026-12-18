@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust（axum handler + 记忆服务 + 集成测试）；原生 ES Module 前端（零构建链）；`scripts/ui-verify.sh`（playwright-core 无头 Chromium）。
 
-**Spec:** `docs/specs/2026-12-18-pinned-quiet-backfill.md`
+**Spec:** `docs/archive/specs/2026-12-18-pinned-quiet-backfill.md`
 
 ## Global Constraints
 

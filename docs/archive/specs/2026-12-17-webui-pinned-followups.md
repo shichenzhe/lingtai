@@ -80,7 +80,7 @@
 
 分支 `webui-pinned-followups` 尖端 `4d94c160`（代码尖端 `3c60cb02`），以 `--no-ff` 合入本地 main：合并提交 `80f1df9a`（父 = main `058e3b71` + 分支尖端 `4d94c160`），合并树与分支尖端树逐字节相同（`0bdc4185e39f`；合并前 `merge-tree --write-tree` 预演树即分支尖端树——main 自分叉点未动）。合并点门禁按面等价口径采纳：代码面自 ui-verify 641/641 与 static_ui 42/42 的尖端 `3c60cb02` 起逐字节未动（其后两笔纯 docs）；Rust 面与 i18n 字典相对合并前的 main 逐字节未动，全量门读数沿合并点校准 2440 / 99；accept-m3 免补跑（零存储契约、零服务端）。未推送（合并后 main 领先 origin/main 25 笔）。
 
-## 六、后续账（终审 Minor 与执行中挂账，未开工）
+## 六、后续账（终审 Minor 与执行中挂账；首条「单条 GET quiet 回填」与「审计事件带置顶位」已由批 N 三级落地——[2026-12-18-pinned-quiet-backfill.md](2026-12-18-pinned-quiet-backfill.md)，其余未开工）
 
 - **单条 GET quiet 回填目标置顶位**（F-4 根治）：服务端在 `GET /api/memories/{id}` 缺省路径对在途提案行 additive 回填 `proposal_target_pinned`（`get_memory_quiet` 读目标，目标已删按 `false`，`?at=` 路径不带），详情页撤掉两次自取——不再触目标行 recency，也没有前端取数失败这条路径。要动 Rust 并跑全量门，建议搭下一个要跑全量门的批次；落地时 api 两语「单条 GET 不带该键」一句随动。
 - **审核面其余批准入口的同等可见性**（F-8）：快捷批准的确认正文不点目标、批量批准不报「其中 K 条目标已置顶」、裁决键盘流不展开行看不到侧卡 tag——都要新 i18n 键。
