@@ -564,8 +564,11 @@ module.exports = async (ctx) => {
     await page.click("#lt-confirm [data-ok]");
     // 软等待：红阶段（请求不带键 → 200 照常应用）没有 err 轻提示、tag 也不
     // 跟上——让四条 check 清晰地红，而不是以超时中止套件
-    await page.waitForSelector("#lt-message .item.err", { timeout: 15000 }).catch(() => null);
-    const staleTip = await page.textContent("#lt-message .item.err", { timeout: 2000 }).catch(() => "");
+    // 等待与取文本是同一次页面内求值：轻提示 2.8 秒后自动移除，分两步取会
+    // 偶发扑空（假红）
+    const staleTip = await page.waitForFunction(() =>
+      document.querySelector("#lt-message .item.err")?.textContent ?? null, null, { timeout: 15000 })
+      .then((h) => h.jsonValue()).catch(() => "");
     await page.waitForFunction(() =>
       [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")]
         .some((s) => s.textContent.includes("目标已置顶")), null, { timeout: 15000 }).catch(() => null);

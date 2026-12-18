@@ -1674,3 +1674,170 @@ git -C /private/tmp/lt-n4-wt status --short
 - [ ] **Step 7：整分支终审（opus）→ 修复轮 → 定向复审**——终审重点核项：① PG READ COMMITTED 下 `($11::boolean IS NULL OR pinned = $11)` 的 UPDATE 重评估语义与 0 行臂归因；② 三道纵深的冗余是否恰当、有无遗漏的写路径；③ 期望只对批准在途提案有对象（`Invalid` 臂）的调用面普查；④ 旧前端 / 新服务端、新前端 / 旧服务端两种交错。
 
 - [ ] **Step 8：停在合并确认点**——汇报分支尖端、门读数、审查链；合并等用户令，不推送。
+
+---
+
+### Task 6: 修复轮（任务审查组 A Minor 1 / 组 B Minor 1）
+
+**背景**：组 A 审查指出——写面（MCP `memory_add` / REST save）的 `sources` 是客户端可带的；带 `lt:edit:<target>` 指针的行落 pending 后，`add_reviewed` 过阈值自动批经**普通** `set_status(Active)` 走进 apply 分支、不带期望 → 目标置顶也照常应用（事件 `actor = "auto"` + `target_pinned: true`）。这是基线 `b6d54bc5` 就有的既有面，但它是规格 §二-4「`target_pinned: true` 的事件恒来自人工批准」的反例，同属「自动路径不碰置顶行上的提案」——本批一并关掉（裁定见账本）。组 B Minor 1：8d 取提示文本与轻提示自动移除之间有偶发假红窗口，改成等待与取值是同一次页面内求值。
+
+**Files:**
+- Test: `crates/lingtai-memory/tests/proposals.rs`（文末追加）
+- Modify: `crates/lingtai-memory/src/service.rs:107-111`（`add_reviewed` rustdoc）、`:125-128`（procedural 判定之后）
+- Modify: `crates/lingtai-memory/src/service.rs:242-243`（审计位注释）
+- Modify: `scripts/ui-verify/suite-pages.cjs:567-568`（8d 取提示文本）
+
+**Interfaces:**
+- Produces: `add_reviewed` 对带提案指针的 pending 行恒留 pending（落 `memories.added`）——全量门预期改为 2447 + 1 = **2448 / 0 / 99**（规格 §四 的 2447 以本任务之后的读数为准）。
+
+- [ ] **Step 1（文末追加）：`crates/lingtai-memory/tests/proposals.rs`——写面指针行留 pending 用例**
+
+```rust
+
+/// 写面自带的提案指针行不进用户写入面自动审：提案的自动应用只有自动审
+/// 一条路（带判定器与置顶前置条件）——置信度达标也留 pending、目标不动。
+#[tokio::test]
+async fn reviewed_add_with_proposal_pointer_stays_pending() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let policy = review_policy(0.5);
+    let t = active(&lt, "personal:u1").await;
+    let out = lt
+        .add_reviewed(
+            NewMemory {
+                sources: vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)],
+                ..default_episodic("personal:u1")
+            },
+            Some(&policy),
+        )
+        .await
+        .unwrap();
+    assert_ne!(out.id, t.id, "返回提案行而非目标行");
+    assert_eq!(
+        out.status,
+        MemoryStatus::Pending,
+        "带提案指针的行留 pending"
+    );
+    let fresh = lt.get(&t.id).await.unwrap().unwrap();
+    assert_eq!(fresh.body, t.body, "目标正文不动");
+    assert!(
+        events(&lt, "memory.edit_applied").await.is_empty(),
+        "无 applied 事件"
+    );
+
+    // 正向对照：同一策略下不带指针的行照常自动批
+    let plain = lt
+        .add_reviewed(default_episodic("personal:u1"), Some(&policy))
+        .await
+        .unwrap();
+    assert_eq!(plain.status, MemoryStatus::Active, "不带指针的行自动批");
+}
+```
+
+- [ ] **Step 2：跑红（行为红）**
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-memory --test proposals reviewed_add_with_proposal_pointer_stays_pending 2>&1 | tail -20
+```
+
+Expected: FAIL——行为红在 `assert_ne!` 的「返回提案行而非目标行」（写面指针行被自动批、apply 把目标改写了并返回目标行）。
+
+- [ ] **Step 3（替换）：`crates/lingtai-memory/src/service.rs`——`add_reviewed` rustdoc 补留审条件**
+
+```text
+    /// 用户写入面自动审（仅判落 pending 的行）：无 policy / procedural /
+    /// 低置信 / 矛盾预检命中（同 scope active BM25 top-5 排除自命中、分数
+    /// ≥ floor）留 pending 落 `memories.added`；通过则翻 Active 落
+    /// `memories.approved`（payload 可复演决策）。
+```
+
+```rust
+    /// 用户写入面自动审（仅判落 pending 的行）：无 policy / procedural /
+    /// 带提案指针 / 低置信 / 矛盾预检命中（同 scope active BM25 top-5 排除
+    /// 自命中、分数 ≥ floor）留 pending 落 `memories.added`；通过则翻
+    /// Active 落 `memories.approved`（payload 可复演决策）。
+```
+
+- [ ] **Step 4（锚点后插入）：`crates/lingtai-memory/src/service.rs`——带提案指针的行留 pending**
+
+```text
+        if mem.type_ == lingtai_types::model::MemoryType::Procedural {
+            self.audit_memory_added(&mem).await;
+            return Ok(mem);
+        }
+```
+
+```rust
+        // 带提案指针的行不进用户写入面自动审：提案的自动应用只有自动审
+        // 一条路（带判定器与置顶前置条件）——写面自带的指针行留 pending 人审
+        if proposal_kind_of(&mem.sources).is_some() {
+            self.audit_memory_added(&mem).await;
+            return Ok(mem);
+        }
+```
+
+- [ ] **Step 5（替换）：`crates/lingtai-memory/src/service.rs`——审计位注释点明两条自动路径都进不到**
+
+```text
+                // `target_pinned`：应用时目标已置顶。自动审的应用带「期望
+                // 未置顶」的前置条件，true 恒来自人工批准——以 actor 判别
+```
+
+```rust
+                // `target_pinned`：应用时目标已置顶。自动路径进不到这里（自动审
+                // 的应用带「期望未置顶」，写面指针行不进自动批）——true 恒来自
+                // 人工批准；筛选仍以 actor 判别
+```
+
+- [ ] **Step 6（替换）：`scripts/ui-verify/suite-pages.cjs`——8d 取提示文本：等待与取值同一次页面内求值**
+
+```text
+    await page.waitForSelector("#lt-message .item.err", { timeout: 15000 }).catch(() => null);
+    const staleTip = await page.textContent("#lt-message .item.err", { timeout: 2000 }).catch(() => "");
+```
+
+```js
+    // 等待与取文本是同一次页面内求值：轻提示 2.8 秒后自动移除，分两步取会
+    // 偶发扑空（假红）
+    const staleTip = await page.waitForFunction(() =>
+      document.querySelector("#lt-message .item.err")?.textContent ?? null, null, { timeout: 15000 })
+      .then((h) => h.jsonValue()).catch(() => "");
+```
+
+- [ ] **Step 7：格式化与 lint**
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo fmt --manifest-path /private/tmp/lt-n4-wt/Cargo.toml --all
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo clippy --manifest-path /private/tmp/lt-n4-wt/Cargo.toml --workspace --all-targets -- -D warnings 2>&1 | tail -15
+```
+
+Expected: clippy 无告警。
+
+- [ ] **Step 8：跑绿（记忆层）**
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-memory --test proposals 2>&1 | tail -12
+```
+
+Expected: `test result: ok`，17 条全过（16 + 新 1）；`reviewed_add_with_proposal_pointer_stays_pending ... ok`。
+
+- [ ] **Step 9：跑绿（浏览器级两形态；跑前重建二进制）**
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo build --manifest-path /private/tmp/lt-n4-wt/Cargo.toml --bin lingtai 2>&1 | tail -3
+/private/tmp/lt-n4-wt/scripts/ui-verify.sh --suite pages --form both --bin /private/tmp/lt-n4-target/debug/lingtai > /tmp/lt-n4-ctrl/t6-green.log 2>&1; echo "rc=$?"
+grep -n "置顶：重取到确认\|置顶：409\|== .* passed ==" /tmp/lt-n4-ctrl/t6-green.log | cut -c1-200
+```
+
+Expected: 退出码 0；`231 / 231`，8d 四条两形态 PASS。
+
+- [ ] **Step 10：提交**
+
+```bash
+git -C /private/tmp/lt-n4-wt add crates/lingtai-memory scripts/ui-verify/suite-pages.cjs docs/superpowers/plans/2026-12-18-pinned-apply-precondition.md
+git -C /private/tmp/lt-n4-wt commit -m "fix(review): 任务审查修复轮——写面自带的提案指针行不进用户写入面自动审（关掉「置信度自动批」绕过置顶前置条件的既有旁路，恒留 pending 人审）+ 用例；审计位注释点明两条自动路径都进不到置顶目标；浏览器级 8d 取提示文本改成等待与取值同一次页面内求值（去偶发假红窗口）（批 N 四级 任务 6）"
+git -C /private/tmp/lt-n4-wt log --oneline -2 | cut -c1-90
+git -C /private/tmp/lt-n4-wt status --short
+```
+
+Expected: 分支上一笔新提交，status 干净。其后重跑全量门（预期 **2448 / 0 / 99**）与浏览器级全套（预期 **653 / 653**），补变异 M7（摘 Task 6 Step 4 的指针判定 → 新用例红）。

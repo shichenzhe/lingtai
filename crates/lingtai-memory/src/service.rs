@@ -106,9 +106,9 @@ impl<'a> MemoryService<'a> {
     }
 
     /// 用户写入面自动审（仅判落 pending 的行）：无 policy / procedural /
-    /// 低置信 / 矛盾预检命中（同 scope active BM25 top-5 排除自命中、分数
-    /// ≥ floor）留 pending 落 `memories.added`；通过则翻 Active 落
-    /// `memories.approved`（payload 可复演决策）。
+    /// 带提案指针 / 低置信 / 矛盾预检命中（同 scope active BM25 top-5 排除
+    /// 自命中、分数 ≥ floor）留 pending 落 `memories.added`；通过则翻
+    /// Active 落 `memories.approved`（payload 可复演决策）。
     pub async fn add_reviewed(
         &self,
         m: NewMemory,
@@ -123,6 +123,12 @@ impl<'a> MemoryService<'a> {
             return Ok(mem);
         };
         if mem.type_ == lingtai_types::model::MemoryType::Procedural {
+            self.audit_memory_added(&mem).await;
+            return Ok(mem);
+        }
+        // 带提案指针的行不进用户写入面自动审：提案的自动应用只有自动审
+        // 一条路（带判定器与置顶前置条件）——写面自带的指针行留 pending 人审
+        if proposal_kind_of(&mem.sources).is_some() {
             self.audit_memory_added(&mem).await;
             return Ok(mem);
         }
@@ -239,8 +245,9 @@ impl<'a> MemoryService<'a> {
                     tracing::warn!(memory_id = %mem.id, error = %e,
                                     "re-embed after proposal apply failed; vector stale until next backfill");
                 }
-                // `target_pinned`：应用时目标已置顶。自动审的应用带「期望
-                // 未置顶」的前置条件，true 恒来自人工批准——以 actor 判别
+                // `target_pinned`：应用时目标已置顶。自动路径进不到这里（自动审
+                // 的应用带「期望未置顶」，写面指针行不进自动批）——true 恒来自
+                // 人工批准；筛选仍以 actor 判别
                 self.audit_event(
                     EVENT_MEMORY_EDIT_APPLIED,
                     actor,

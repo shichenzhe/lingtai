@@ -945,3 +945,42 @@ async fn set_status_with_expectation_guards_target_pinned() {
         "普通行不动"
     );
 }
+
+/// 写面自带的提案指针行不进用户写入面自动审：提案的自动应用只有自动审
+/// 一条路（带判定器与置顶前置条件）——置信度达标也留 pending、目标不动。
+#[tokio::test]
+async fn reviewed_add_with_proposal_pointer_stays_pending() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let policy = review_policy(0.5);
+    let t = active(&lt, "personal:u1").await;
+    let out = lt
+        .add_reviewed(
+            NewMemory {
+                sources: vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)],
+                ..default_episodic("personal:u1")
+            },
+            Some(&policy),
+        )
+        .await
+        .unwrap();
+    assert_ne!(out.id, t.id, "返回提案行而非目标行");
+    assert_eq!(
+        out.status,
+        MemoryStatus::Pending,
+        "带提案指针的行留 pending"
+    );
+    let fresh = lt.get(&t.id).await.unwrap().unwrap();
+    assert_eq!(fresh.body, t.body, "目标正文不动");
+    assert!(
+        events(&lt, "memory.edit_applied").await.is_empty(),
+        "无 applied 事件"
+    );
+
+    // 正向对照：同一策略下不带指针的行照常自动批
+    let plain = lt
+        .add_reviewed(default_episodic("personal:u1"), Some(&policy))
+        .await
+        .unwrap();
+    assert_eq!(plain.status, MemoryStatus::Active, "不带指针的行自动批");
+}
