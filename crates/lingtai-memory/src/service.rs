@@ -189,7 +189,8 @@ impl<'a> MemoryService<'a> {
     ) -> Result<Memory> {
         // upsert 更新臂并入的 source 出自客户端，是现状唯一会动 sources 的
         // 编辑面；静默读旧值只为比对，不触行 recency
-        if let Some(old) = self.store.memories().get_memory_quiet(id).await?
+        if m.sources.iter().any(|s| is_reserved_proposal_pointer(s))
+            && let Some(old) = self.store.memories().get_memory_quiet(id).await?
             && let Some(entry) = m
                 .sources
                 .iter()

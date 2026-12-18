@@ -1233,9 +1233,13 @@ async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
     let fresh = lt.get(&legacy.id).await.unwrap().unwrap();
     assert_eq!(fresh.body, legacy_body, "存量伪造行不被改写");
 
-    // 正向对照：普通 source 照常新建
-    let resp = upsert_source(&app, "file:a.md", "普通条目的正文，长度足够通过校验").await;
-    assert_eq!(resp.status(), StatusCode::OK, "普通 source 照常 upsert");
+    // 正向对照：其余 `lt:` 打头的 source 照常新建（入口只拒两个保留前缀）
+    let resp = upsert_source(&app, "lt:file:a.md", "普通条目的正文，长度足够通过校验").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "lt: 打头的普通 source 照常 upsert"
+    );
     assert_eq!(json_body(resp).await["created"], true, "新建");
 }
 

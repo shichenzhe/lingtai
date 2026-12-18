@@ -433,6 +433,11 @@ mod m76_direct_clamp_tests {
             .await
             .err()
             .expect("混在普通条目里也拒");
+        assert_eq!(
+            err.code,
+            ErrorCode::INVALID_PARAMS,
+            "混在普通条目里也是 invalid_params"
+        );
         assert!(
             err.message
                 .contains("reserved proposal pointer prefix: lt:deprecate:x"),

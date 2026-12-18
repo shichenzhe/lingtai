@@ -1011,6 +1011,7 @@ mod tests {
             "lt:edits:01AB",
             "lt:",
             "file:a.md",
+            "file:lt:edit:01AB",
             "",
         ] {
             assert!(!hit(s), "{s} 不得命中");

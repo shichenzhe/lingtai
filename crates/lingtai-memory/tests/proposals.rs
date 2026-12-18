@@ -1088,6 +1088,8 @@ async fn update_rejects_new_reserved_proposal_pointer() {
     for pointer in [
         format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id),
         format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{}", t.id),
+        DEPRECATE_PROPOSAL_POINTER_PREFIX.to_string(),
+        format!("{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}x"),
     ] {
         let mut m = default_episodic("personal:u1");
         m.sources = vec!["lt:".to_string(), pointer.clone()];
