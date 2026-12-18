@@ -1841,3 +1841,590 @@ git -C /private/tmp/lt-n4-wt status --short
 ```
 
 Expected: 分支上一笔新提交，status 干净。其后重跑全量门（预期 **2448 / 0 / 99**）与浏览器级全套（预期 **653 / 653**），补变异 M7（摘 Task 6 Step 4 的指针判定 → 新用例红）。
+---
+
+### Task 7: 修复波次补丁——apply 事务内的「提案行与目标同 scope」守卫（越界面）
+
+**背景**：控制器自查（任务审查修复轮之后）发现基线既有的越界面——写面（REST save / MCP `memory_add`）的 `sources` 客户端可带、入口不校验保留指针前缀；带 `lt:edit:` / `lt:deprecate:` 指针的行落在本人的 scope（`personal:<user>` 本人缺省 admin），而批准（`POST /api/memories/{id}/status`）查的是**提案行所在 scope** 的 Admin；两后端 `apply_memory_proposal` 按指针里的 id 取目标、不看两行的 scope 关系 → 本 scope 的 admin 批准一条指向别处目标的伪造行，别处（别人的个人库、团队库）的记忆被改写或置 conflict。修复轮（Task 6）关掉的是它的全自动变体；人工批准这一支由本任务在唯一的 apply 咽口关掉。合法提案行由 `propose_memory_edit` / `propose_memory_deprecation` 恒落在 `target.scope`，所以「提案行与目标同 scope」是不变量，守卫对合法流程零影响。写面入口拒绝保留指针前缀牵涉的测试夹具面宽（mcp / server 多处用指针造数据、upsert-by-source 的 `source` 也并入 `sources`），不在本任务，记规格 §七 后续账置顶。
+
+**Files:**
+- Modify: `crates/lingtai-store/src/sqlite/memories.rs`（`apply_memory_proposal`：目标读之后加守卫；rustdoc 压回 3 行；文案单点）
+- Modify: `crates/lingtai-store/src/pg/memories.rs`（`apply_memory_proposal`：同款守卫；rustdoc 压回 2 行）
+- Modify: `crates/lingtai-store/src/sqlite/mod.rs`、`crates/lingtai-store/src/pg/mod.rs`（再导出 / 导入清单）
+- Test: `crates/lingtai-store/src/dual_tests/memories.rs`（双后端用例 1 个）、`crates/lingtai-memory/tests/proposals.rs`（门面回归 1 个）
+
+**Interfaces:**
+- Produces: 两后端 `apply_memory_proposal` 在目标读之后、archived 守卫之前比对 `proposal.scope` 与 `target.scope`，不同 → `CoreError::IllegalTransition`（REST 422），提案与目标都不动、无版本残留；文案单点 `cross_scope_proposal_msg(proposal_id, target_id)`（`sqlite/memories.rs` `pub(crate)`，PG 经 `pg/mod.rs` 导入清单复用）。全量门预期改为 2448 + 2 = **2450 / 0 / 99**（规格 §四 的读数以本任务之后为准）。
+
+- [ ] **Step 1（替换）：`crates/lingtai-store/src/dual_tests/memories.rs`——导入清单补 `DEPRECATE_PROPOSAL_POINTER_PREFIX`**
+
+```text
+    CoreError, EDIT_PROPOSAL_POINTER_PREFIX, Memory, MemoryStatus, MemoryType, NewMemory,
+    ProposalPatch,
+```
+
+```rust
+    CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, Memory,
+    MemoryStatus, MemoryType, NewMemory, ProposalPatch,
+```
+
+- [ ] **Step 2（锚点后插入）：`crates/lingtai-store/src/dual_tests/memories.rs`——伪造提案行夹具 + 跨 scope 用例（提案族小节内、版本链用例之前）**
+
+```text
+            "[{name}] 已归档提案重放拒"
+        );
+    }
+}
+```
+
+```rust
+
+
+/// 伪造提案行夹具：写面的 `sources` 可自带指针——落在本 scope、指向
+/// 别处的目标。
+async fn forged_pointer_row(b: &dyn StoreBackend, scope: &str, source: String) -> Memory {
+    b.add_memory(&NewMemory {
+        type_: MemoryType::Semantic,
+        scope: scope.into(),
+        title: None,
+        body: "伪造的编辑正文十个汉字以上".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Pending,
+        tags: vec![],
+        sources: vec![source],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: None,
+    })
+    .await
+    .unwrap()
+}
+
+/// 同 scope 守卫：提案行与目标不同 scope（写面 `sources` 自带指针的伪造
+/// 行）→ 拒，目标与提案行都不动、无版本残留；同 scope 指针行照常应用。
+#[tokio::test]
+async fn apply_rejects_cross_scope_proposal() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let victim = active_memory(b.as_ref(), "personal:victim").await;
+        let versions = b.list_versions(&victim.id).await.unwrap().len();
+        // edit 与 deprecate 两种指针；带不带置顶前置条件都在守卫处拒
+        for (prefix, expected) in [
+            (EDIT_PROPOSAL_POINTER_PREFIX, None),
+            (DEPRECATE_PROPOSAL_POINTER_PREFIX, Some(false)),
+        ] {
+            let forged = forged_pointer_row(
+                b.as_ref(),
+                "personal:attacker",
+                format!("{prefix}{}", victim.id),
+            )
+            .await;
+            let err = b
+                .apply_memory_proposal(&forged.id, "attacker", "approve", expected)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(s)) if s.contains("outside its scope")),
+                "[{name}] 跨 scope 提案拒：{err:#}"
+            );
+            let fresh = b.get_memory(&victim.id).await.unwrap().unwrap();
+            assert_eq!(fresh.status, MemoryStatus::Active, "[{name}] 目标状态不动");
+            assert_eq!(fresh.body, victim.body, "[{name}] 目标正文不动");
+            assert_eq!(
+                b.list_versions(&victim.id).await.unwrap().len(),
+                versions,
+                "[{name}] 目标无版本残留"
+            );
+            let row = b.get_memory(&forged.id).await.unwrap().unwrap();
+            assert_eq!(
+                row.status,
+                MemoryStatus::Pending,
+                "[{name}] 伪造行留 pending"
+            );
+        }
+        // 正向对照：同 scope 的指针行照常应用（批准者对本 scope 有裁决权）
+        let same = forged_pointer_row(
+            b.as_ref(),
+            "personal:victim",
+            format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", victim.id),
+        )
+        .await;
+        b.apply_memory_proposal(&same.id, "victim", "approve", None)
+            .await
+            .unwrap();
+        let fresh = b.get_memory(&victim.id).await.unwrap().unwrap();
+        assert_eq!(
+            fresh.body, "伪造的编辑正文十个汉字以上",
+            "[{name}] 同 scope 应用"
+        );
+    }
+}
+```
+
+- [ ] **Step 3（文末追加）：`crates/lingtai-memory/tests/proposals.rs`——越界面回归用例（攻击路径整链：写面落伪造行 → 本人批准 → 拒）**
+
+```rust
+
+/// 越界面回归：写面 `sources` 自带指针的伪造行（落在本人的 scope）被本
+/// scope 批准后不得改写别的 scope 的目标——edit / deprecate 两种指针都拒。
+#[tokio::test]
+async fn forged_cross_scope_proposal_is_rejected_on_approve() {
+    let dep_prefix = DEPRECATE_PROPOSAL_POINTER_PREFIX;
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let victim = active(&lt, "personal:victim").await;
+    let team_memory = active(&lt, "team:core").await;
+    let forged = |sources: Vec<String>| NewMemory {
+        sources,
+        ..default_episodic("personal:attacker")
+    };
+    let edit_row = lt
+        .add_reviewed(
+            forged(vec![format!(
+                "{EDIT_PROPOSAL_POINTER_PREFIX}{}",
+                team_memory.id
+            )]),
+            None,
+        )
+        .await
+        .unwrap();
+    let deprecate_row = lt
+        .add_reviewed(forged(vec![format!("{dep_prefix}{}", victim.id)]), None)
+        .await
+        .unwrap();
+    for row in [&edit_row, &deprecate_row] {
+        let err = lt
+            .set_status(&row.id, MemoryStatus::Active, "attacker", "approve")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(),
+                Some(CoreError::IllegalTransition(s)) if s.contains("outside its scope")),
+            "跨 scope 提案拒：{err:#}"
+        );
+    }
+    let fresh = lt.get(&victim.id).await.unwrap().unwrap();
+    assert_eq!(
+        fresh.status,
+        MemoryStatus::Active,
+        "别的个人库的目标状态不动"
+    );
+    let fresh = lt.get(&team_memory.id).await.unwrap().unwrap();
+    assert_eq!(fresh.body, team_memory.body, "团队库的目标正文不动");
+}
+```
+
+- [ ] **Step 4：跑红（行为红）**
+
+```bash
+pg_env
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-store --lib dual_tests::memories::apply_rejects_cross_scope_proposal 2>&1 | tail -14
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-memory --test proposals forged_cross_scope_proposal_is_rejected_on_approve 2>&1 | tail -14
+```
+
+Expected: 两条都 FAIL，且是行为红——`called `Result::unwrap_err()` on an `Ok` value: Memory { … scope: "personal:victim" … body: "伪造的编辑正文十个汉字以上" …`（store 侧；两臂同一形态，PG 臂经 `pg_env` 注入的 DSN 真跑）与 `… scope: "team:core" …`（记忆层）：不带守卫时伪造行真的改写了别处的目标。
+
+- [ ] **Step 5（锚点后插入）：`crates/lingtai-store/src/sqlite/memories.rs`——同 scope 守卫（目标读之后、archived 守卫之前——此前的读都不落库）**
+
+```text
+        let target = fetch_memory(&tx, &target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+```
+
+```rust
+        // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
+        // propose_* 恒落在目标同 scope；写面的 `sources` 客户端可带指针，
+        // 跨 scope 的伪造行在这里拒——批准权查的是提案行所在 scope）
+        if target.scope != proposal.scope {
+            return Err(CoreError::IllegalTransition(cross_scope_proposal_msg(
+                proposal_id,
+                &target_id,
+            ))
+            .into());
+        }
+```
+
+- [ ] **Step 6（锚点后插入）：`crates/lingtai-store/src/pg/memories.rs`——同 scope 守卫（与 SQLite 版同一文本）**
+
+```text
+        let target = fetch_memory_tx(&mut tx, &target_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+```
+
+```rust
+        // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
+        // propose_* 恒落在目标同 scope；写面的 `sources` 客户端可带指针，
+        // 跨 scope 的伪造行在这里拒——批准权查的是提案行所在 scope）
+        if target.scope != proposal.scope {
+            return Err(CoreError::IllegalTransition(cross_scope_proposal_msg(
+                proposal_id,
+                &target_id,
+            ))
+            .into());
+        }
+```
+
+- [ ] **Step 7（锚点后插入）：`crates/lingtai-store/src/sqlite/memories.rs`——文案单点 `cross_scope_proposal_msg`（与 `stale_pinned_msg` 同处、同一复用路径）**
+
+```text
+    format!("memory {id} is {actual}, expected {want}")
+}
+```
+
+```rust
+
+
+/// 提案行与目标不同 scope 的拒绝文案（合法提案行恒落在目标同 scope）。
+/// pub(crate)：pg 复用同一文案。
+pub(crate) fn cross_scope_proposal_msg(proposal_id: &str, target_id: &str) -> String {
+    format!("proposal {proposal_id} cannot target memory {target_id} outside its scope")
+}
+```
+
+- [ ] **Step 8（替换）：`crates/lingtai-store/src/sqlite/mod.rs`——再导出清单补 `cross_scope_proposal_msg`**
+
+```text
+pub(crate) use memories::{
+    SnapshotRow, illegal_archived_msg, memory_snapshot_json, parse_snapshot_full, stale_pinned_msg,
+};
+```
+
+```rust
+pub(crate) use memories::{
+    SnapshotRow, cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json,
+    parse_snapshot_full, stale_pinned_msg,
+};
+```
+
+- [ ] **Step 9（替换）：`crates/lingtai-store/src/pg/mod.rs`——导入清单补 `cross_scope_proposal_msg`**
+
+```text
+use crate::sqlite::{
+    SnapshotRow, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid, new_ulid,
+    parse_snapshot_full, seed_monotonic_event_ulid_db, stale_pinned_msg,
+};
+```
+
+```rust
+use crate::sqlite::{
+    SnapshotRow, cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json,
+    monotonic_event_ulid, new_ulid, parse_snapshot_full, seed_monotonic_event_ulid_db,
+    stale_pinned_msg,
+};
+```
+
+- [ ] **Step 10（替换）：`crates/lingtai-store/src/sqlite/memories.rs`——`apply_memory_proposal` 的 rustdoc 压回 3 行（事务序单句 + 指向架构文档 §8.2）**
+
+```text
+    /// 批准 apply：单事务——提案 pending 校验 →
+    /// 指针解析 kind/target → 目标 archived 守卫 → 置顶前置条件（期望态
+    /// 不符即拒；同款条件下沉目标 UPDATE 的 WHERE）→ edit：快照 + 整体
+    /// 改写（sources 保目标自带，status 保持目标现状）/ deprecate：快照 +
+    /// 置 conflict → 提案行快照 + 归档（reason="proposal applied"）→ 提交
+    /// 前统一重取目标行返回（两分支只落库，最简形态）。
+```
+
+```rust
+    /// 批准 apply：单事务——pending 校验 → 指针解析 → 同 scope 守卫 →
+    /// archived 守卫 → 置顶前置条件 → 改写目标 → 提案行归档；各道的语义
+    /// 与双后端等价口径见 docs/architecture.md §8.2。
+```
+
+- [ ] **Step 11（替换）：`crates/lingtai-store/src/pg/memories.rs`——`apply_memory_proposal` 的 rustdoc 压回 2 行**
+
+```text
+    /// 批准 apply——SQLite 版逐步等价：单事务（提案
+    /// pending 校验 → 指针解析 kind/target → 目标 archived 守卫 → 置顶
+    /// 前置条件（期望态不符即拒；同款条件下沉目标 UPDATE 的 WHERE）→
+    /// edit：快照 + 整体改写（sources 保目标自带，status 保持目标现状）/
+    /// deprecate：快照 + 置 conflict → 提案行快照 + 归档（reason =
+    /// "proposal applied"）→ 提交前统一重取目标行返回）。
+```
+
+```rust
+    /// 批准 apply：与 SQLite 版同一事务序、逐语义等价（双后端等价铁则；
+    /// 差异只在方言与锁形态）。
+```
+
+- [ ] **Step 12：格式化与 lint**
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo fmt --manifest-path /private/tmp/lt-n4-wt/Cargo.toml --all
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo clippy --manifest-path /private/tmp/lt-n4-wt/Cargo.toml --workspace --all-targets -- -D warnings 2>&1 | tail -15
+
+```
+
+Expected: clippy 无告警；`git -C /private/tmp/lt-n4-wt diff --stat` 只含本任务的 6 个文件（fmt 对计划里的块零重排——块按 fmt 实际输出定形）。
+
+- [ ] **Step 13：跑绿（store 双后端 + 提案族 + 记忆层）**
+
+```bash
+pg_env
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-store --lib dual_tests::memories 2>&1 | tail -4
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-store --lib dual_tests::pinned 2>&1 | tail -4
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-store --lib sqlite::tests::handoffs_proposals 2>&1 | tail -4
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-memory --test proposals 2>&1 | tail -4
+```
+
+Expected: 四段都 `test result: ok`——`dual_tests::memories` 37 条（36 + 新 1，两臂在同一用例内）、`dual_tests::pinned` 7 条、`sqlite::tests::handoffs_proposals` 12 条、记忆层 `proposals` 18 条（17 + 新 1）。
+
+- [ ] **Step 14：变异 M8（两后端守卫条件改恒假）→ 两条新用例红；门**
+
+```bash
+# 变异树按新代码尖端原位覆盖后（修复波次只改既有文件）：node /tmp/lt-n4-ctrl/mutate.js M8 …
+bash /tmp/lt-n4-ctrl/mut.sh M8   # 期望 killed ×2（store 双后端用例 / 记忆层回归用例）
+bash /tmp/lt-n4-ctrl/gate.sh     # 全量门：ALL PASS、2450 / 0 / 99
+```
+
+Expected: M8 两条 killed（行为红同 Step 4）；全量门 `ALL PASS`、**2450 / 0 / 99**。本任务不动 `static/` 与 Web 路由——浏览器级全套读数（653 / 653）按面等价口径沿用，若同一修复波次里另有前端改动则整套重跑。
+
+- [ ] **Step 15：提交**
+
+```bash
+git -C /private/tmp/lt-n4-wt add crates/lingtai-store crates/lingtai-memory docs/superpowers/plans/2026-12-18-pinned-apply-precondition.md
+git -C /private/tmp/lt-n4-wt commit -m "fix(security): apply 事务内的「提案行与目标同 scope」守卫——写面 sources 可自带提案指针、批准权查的是提案行所在 scope，跨 scope 的伪造提案行被本 scope 的 admin 批准后会改写别处的记忆（基线既有的越界面）；两后端在目标读之后比对 scope（不同 → IllegalTransition / 422，提案与目标都不动）+ 双后端用例与门面回归用例；apply 的 rustdoc 压回 ≤3 行"
+git -C /private/tmp/lt-n4-wt log --oneline -2 | cut -c1-90
+git -C /private/tmp/lt-n4-wt status --short
+```
+
+Expected: 分支上一笔新提交，status 干净。
+
+---
+
+### Task 8: 终审修复波次——结构性打磨（F-3 / F-4 / F-7 / F-8 / F-9 / F-14）
+
+**背景**：整分支终审（`ctrl/final-review.md`）结论「可停在合并确认点」，Critical 0 / Important 0 / Minor 14。其中落代码的六条并成一次修复波次；F-13（写面指针根因）的越界面由 Task 7 关掉、入口校验记后续账；F-1 / F-2 / F-6 / F-11 / F-12 属记档口径，随文档随动落；F-5（`i18n.js` 存量超 2000 行）与 F-10（并入 A-2）记后续账。
+
+**Files:**
+- Modify: `crates/lingtai-memory/src/facade.rs`（导入清单；`set_status_with_expectation` 前补空行〔F-14〕；`review_proposal` 的 Err 臂对 `Stale` 单列〔F-8〕）
+- Modify: `crates/lingtai-memory/src/service.rs`（审计位注释口径〔F-9〕）
+- Modify: `crates/lingtai-store/src/backend/trait_def.rs`（`apply_memory_proposal` rustdoc 压回 3 行〔F-4〕）
+- Modify: `crates/lingtai-server/src/api/memories.rs`（`SetStatusRequest` rustdoc 压回 3 行〔F-4〕）
+- Modify: `crates/lingtai-server/static/js/memory-detail.js`（置顶位快照与弹框文案同一段同步代码〔F-3〕）
+- Test: `crates/lingtai-memory/tests/proposals.rs`（修复轮用例补 `memories.added` 断言〔F-7〕）
+
+**Interfaces:**
+- Produces: 零行为变化（F-3 是前端取值时点的结构化、F-8 是日志级别与文案）；rustdoc 回到 ≤3 行。动了 `static/` → 浏览器级全套须重跑。
+
+- [ ] **Step 1（替换）：`crates/lingtai-memory/src/facade.rs`——导入清单补 `CoreError`**
+
+```text
+    ConflictAction, ConflictRecord, ConflictSide, Memory, MemoryStatus, NewEvent, NewMemory,
+    NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, proposal_kind_of,
+```
+
+```rust
+    ConflictAction, ConflictRecord, ConflictSide, CoreError, Memory, MemoryStatus, NewEvent,
+    NewMemory, NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, proposal_kind_of,
+```
+
+- [ ] **Step 2（替换）：`crates/lingtai-memory/src/facade.rs`——新 rustdoc 前补空行**
+
+```text
+        self.mem_svc().set_status(id, status, actor, reason).await
+    }
+    /// [`Self::set_status`] 的知情确认形态：带期望目标置顶态批准在途提案
+```
+
+```rust
+        self.mem_svc().set_status(id, status, actor, reason).await
+    }
+
+    /// [`Self::set_status`] 的知情确认形态：带期望目标置顶态批准在途提案
+```
+
+- [ ] **Step 3（替换）：`crates/lingtai-memory/src/facade.rs`——自动审的 Err 臂对 `Stale` 单列（预期的并发结果不升 warn）**
+
+```text
+            Err(e) => {
+                tracing::warn!(proposal_id = %proposal.id, error = %e,
+                    "proposal auto-review apply failed; proposal stays pending");
+                None
+            }
+```
+
+```rust
+            Err(e) => {
+                // Stale 是预期的并发结果（判定器调用期间目标被置顶），不是
+                // 故障——不升 warn，免得运维把一次人机竞态读成自动审故障
+                if matches!(e.downcast_ref::<CoreError>(), Some(CoreError::Stale(_))) {
+                    tracing::info!(proposal_id = %proposal.id, error = %e,
+                        "auto-review apply skipped: target pinned while judging; stays pending");
+                } else {
+                    tracing::warn!(proposal_id = %proposal.id, error = %e,
+                        "proposal auto-review apply failed; proposal stays pending");
+                }
+                None
+            }
+```
+
+- [ ] **Step 4（替换）：`crates/lingtai-memory/src/service.rs`——审计位注释口径收窄（知情确认以请求是否带键为准，不以 actor 为准）**
+
+```text
+                // `target_pinned`：应用时目标已置顶。自动路径进不到这里（自动审
+                // 的应用带「期望未置顶」，写面指针行不进自动批）——true 恒来自
+                // 人工批准；筛选仍以 actor 判别
+```
+
+```rust
+                // `target_pinned`：应用时目标已置顶。内置的两条自动路径（自动
+                // 审、写面置信度自动批）都进不到这里——true 只出自经状态面以
+                // 用户身份做出的批准；知情确认以请求是否带键为准，不以
+                // actor 为准
+```
+
+- [ ] **Step 5（替换）：`crates/lingtai-store/src/backend/trait_def.rs`——契约 rustdoc 压回 3 行**
+
+```text
+    /// 批准提案：单事务——提案 pending 校验（非
+    /// pending → IllegalTransition）→ sources 指针解析 kind/target（无指针
+    /// → IllegalTransition；目标缺失 → NotFound）→ 目标 archived 守卫 →
+    /// 置顶前置条件（`expected_target_pinned` 与目标现值不符 → Stale，
+    /// 提案与目标都不动；条件同款下沉目标 UPDATE 的 WHERE——`None` 恒真）
+    /// → edit：快照 + 整体改写（sources 保目标自带，status 保持目标
+    /// 现状）/ deprecate：快照 + 置 conflict → 提案行快照 + 归档（快照
+    /// reason = "proposal applied"）。返回**更新后的目标行**。
+```
+
+```rust
+    /// 批准提案：单事务改写目标并归档提案行，返回**更新后的目标行**；拒绝
+    /// 形态（IllegalTransition / NotFound / Stale）与事务序见
+    /// docs/architecture.md §8.2。
+```
+
+- [ ] **Step 6（替换）：`crates/lingtai-server/src/api/memories.rs`——请求体 rustdoc 压回 3 行**
+
+```text
+/// POST /api/memories/{id}/status：{status, reason?}。reason 缺省（或
+/// 空串）时落实义默认 "status change via REST"（版本链不落无
+/// 信息量的空串）。非法转换 422——
+/// 简化状态机：仅 archived→其他一律拒绝（复活走 rollback），其余转换均合法
+/// （pending→active=批准、→archived=驳回、active→conflict=标记矛盾、
+/// conflict→active=裁决通过 等）。archived 守卫由 store 层单事务条件更新
+/// 原子判定（get→act 竞态不再复活归档行），拒绝经
+/// CoreError::IllegalTransition → 422；缺 id → NotFound → 404。可选键
+/// `expected_target_pinned`（知情确认的前置条件）：批准在途提案时带上
+/// 确认时看到的目标置顶态，apply 事务内不符 → CoreError::Stale → 409。
+```
+
+```rust
+/// `POST /api/memories/{id}/status` 的请求体：`status`、可选 `reason`（缺省或
+/// 空串落实义默认）与可选的 `expected_target_pinned`（批准在途提案的知情确认
+/// 前置条件）；状态机、状态码与前置条件语义见 docs/api.md §1.1。
+```
+
+- [ ] **Step 7（替换）：`crates/lingtai-memory/tests/proposals.rs`——修复轮用例补 `memories.added` 断言**
+
+```text
+    assert!(
+        events(&lt, "memory.edit_applied").await.is_empty(),
+        "无 applied 事件"
+    );
+
+    // 正向对照：同一策略下不带指针的行照常自动批
+```
+
+```rust
+    assert!(
+        events(&lt, "memory.edit_applied").await.is_empty(),
+        "无 applied 事件"
+    );
+    assert_eq!(
+        events(&lt, "memories.added").await.len(),
+        1,
+        "留审落一条 memories.added"
+    );
+
+    // 正向对照：同一策略下不带指针的行照常自动批
+```
+
+- [ ] **Step 8（替换）：`crates/lingtai-server/static/js/memory-detail.js`——声明请求体片段**
+
+```text
+  if (status === "active" && isLiveProposal(state.m)) {
+    const target = state.m.proposal_target;
+```
+
+```js
+  let expected = {};
+  if (status === "active" && isLiveProposal(state.m)) {
+    const target = state.m.proposal_target;
+```
+
+- [ ] **Step 9（替换）：`crates/lingtai-server/static/js/memory-detail.js`——置顶位快照与弹框文案在同一段同步代码里定下来**
+
+```text
+    conf.okText = t("rev.st.approve.ok");
+    if (state.m.proposal_target_pinned === true) {
+      conf.body += `\n${t("rev.pinned.target.tip", { id: target })}`;
+      conf.danger = true;
+    }
+  }
+  if (!(await confirmAction(conf))) return;
+  // 知情确认的前置条件：批准在途提案时带上确认框据以渲染的目标置顶态
+  //（键缺席按未置顶——目标实为置顶则 409，重读后下一次确认必带 danger）
+  const expected = status === "active" && isLiveProposal(state.m)
+    ? { expected_target_pinned: state.m.proposal_target_pinned === true }
+    : {};
+```
+
+```js
+    conf.okText = t("rev.st.approve.ok");
+    // 知情确认的前置条件：批准在途提案时带上确认框据以渲染的目标置顶态
+    //（键缺席按未置顶——目标实为置顶则 409，重读后下一次确认必带 danger）。
+    // 这份快照与弹框文案在同一段同步代码里定下来：确认期间的任何重读都改
+    // 不了请求体——用户看到的与声明的一致
+    expected = { expected_target_pinned: state.m.proposal_target_pinned === true };
+    if (expected.expected_target_pinned) {
+      conf.body += `\n${t("rev.pinned.target.tip", { id: target })}`;
+      conf.danger = true;
+    }
+  }
+  if (!(await confirmAction(conf))) return;
+```
+
+- [ ] **Step 10：格式化与 lint**
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo fmt --manifest-path /private/tmp/lt-n4-wt/Cargo.toml --all
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo clippy --manifest-path /private/tmp/lt-n4-wt/Cargo.toml --workspace --all-targets -- -D warnings 2>&1 | tail -15
+```
+
+Expected: clippy 无告警；fmt 对计划里的块零重排。
+
+- [ ] **Step 11：跑绿（局部）**
+
+```bash
+pg_env
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-memory --test proposals 2>&1 | tail -4
+CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-server --test proposals 2>&1 | tail -4
+```
+
+Expected: 记忆层 `proposals` 19 条（17 + Task 6 的 1 条〔现含 `memories.added` 断言〕+ Task 7 的 1 条）、REST `proposals` 全过。
+
+- [ ] **Step 12：变异与门**
+
+```bash
+# 变异树按新代码尖端原位覆盖后：M5 / M6（前端，须用变异树自建二进制）、M8（Task 7）
+FORCE_BUILD=1 bash /tmp/lt-n4-ctrl/mut-ui.sh
+bash /tmp/lt-n4-ctrl/mut.sh M8a; bash /tmp/lt-n4-ctrl/mut.sh M8b
+bash /tmp/lt-n4-ctrl/gate.sh
+bash /tmp/lt-n4-ctrl/uiv.sh
+```
+
+Expected: M5 / M6 / M8a / M8b 全部 killed；全量门 `ALL PASS`、**2450 / 0 / 99**；浏览器级全套 **653 / 653**（动了 `static/`，整套重跑）。
+
+- [ ] **Step 13：提交**
+
+```bash
+git -C /private/tmp/lt-n4-wt add crates docs/superpowers/plans/2026-12-18-pinned-apply-precondition.md
+git -C /private/tmp/lt-n4-wt commit -m "fix(review): 整分支终审修复波次——详情页把置顶位快照与弹框文案放在同一段同步代码里（请求体不再在确认之后读 state.m）；自动审对预期的 Stale 单列 info 不升 warn；审计位注释口径收窄（知情确认以请求是否带键为准，不以 actor 为准）；apply 契约 / 请求体 rustdoc 压回 ≤3 行、指针指向架构与接口文档；修复轮用例补 memories.added 断言；门面新 rustdoc 前补空行"
+git -C /private/tmp/lt-n4-wt log --oneline -3 | cut -c1-90
+git -C /private/tmp/lt-n4-wt status --short
+```
+
+Expected: 分支上一笔新提交，status 干净。

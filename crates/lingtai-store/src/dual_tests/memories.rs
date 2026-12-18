@@ -4,8 +4,8 @@ use super::harness::*;
 use crate::backend::{MemoryOrder, StoreBackend};
 use chrono::{DateTime, Utc};
 use lingtai_types::model::{
-    CoreError, EDIT_PROPOSAL_POINTER_PREFIX, Memory, MemoryStatus, MemoryType, NewMemory,
-    ProposalPatch,
+    CoreError, DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, Memory,
+    MemoryStatus, MemoryType, NewMemory, ProposalPatch,
 };
 
 /// TTL（记忆级）PG 等价测：与 sqlite
@@ -943,6 +943,89 @@ async fn apply_rejects_non_pending_pointerless_and_missing() {
                     Some(CoreError::IllegalTransition(_)))
             ),
             "[{name}] 已归档提案重放拒"
+        );
+    }
+}
+
+/// 伪造提案行夹具：写面的 `sources` 可自带指针——落在本 scope、指向
+/// 别处的目标。
+async fn forged_pointer_row(b: &dyn StoreBackend, scope: &str, source: String) -> Memory {
+    b.add_memory(&NewMemory {
+        type_: MemoryType::Semantic,
+        scope: scope.into(),
+        title: None,
+        body: "伪造的编辑正文十个汉字以上".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Pending,
+        tags: vec![],
+        sources: vec![source],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: None,
+    })
+    .await
+    .unwrap()
+}
+
+/// 同 scope 守卫：提案行与目标不同 scope（写面 `sources` 自带指针的伪造
+/// 行）→ 拒，目标与提案行都不动、无版本残留；同 scope 指针行照常应用。
+#[tokio::test]
+async fn apply_rejects_cross_scope_proposal() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let victim = active_memory(b.as_ref(), "personal:victim").await;
+        let versions = b.list_versions(&victim.id).await.unwrap().len();
+        // edit 与 deprecate 两种指针；带不带置顶前置条件都在守卫处拒
+        for (prefix, expected) in [
+            (EDIT_PROPOSAL_POINTER_PREFIX, None),
+            (DEPRECATE_PROPOSAL_POINTER_PREFIX, Some(false)),
+        ] {
+            let forged = forged_pointer_row(
+                b.as_ref(),
+                "personal:attacker",
+                format!("{prefix}{}", victim.id),
+            )
+            .await;
+            let err = b
+                .apply_memory_proposal(&forged.id, "attacker", "approve", expected)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CoreError>(),
+                    Some(CoreError::IllegalTransition(s)) if s.contains("outside its scope")),
+                "[{name}] 跨 scope 提案拒：{err:#}"
+            );
+            let fresh = b.get_memory(&victim.id).await.unwrap().unwrap();
+            assert_eq!(fresh.status, MemoryStatus::Active, "[{name}] 目标状态不动");
+            assert_eq!(fresh.body, victim.body, "[{name}] 目标正文不动");
+            assert_eq!(
+                b.list_versions(&victim.id).await.unwrap().len(),
+                versions,
+                "[{name}] 目标无版本残留"
+            );
+            let row = b.get_memory(&forged.id).await.unwrap().unwrap();
+            assert_eq!(
+                row.status,
+                MemoryStatus::Pending,
+                "[{name}] 伪造行留 pending"
+            );
+        }
+        // 正向对照：同 scope 的指针行照常应用（批准者对本 scope 有裁决权）
+        let same = forged_pointer_row(
+            b.as_ref(),
+            "personal:victim",
+            format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", victim.id),
+        )
+        .await;
+        b.apply_memory_proposal(&same.id, "victim", "approve", None)
+            .await
+            .unwrap();
+        let fresh = b.get_memory(&victim.id).await.unwrap().unwrap();
+        assert_eq!(
+            fresh.body, "伪造的编辑正文十个汉字以上",
+            "[{name}] 同 scope 应用"
         );
     }
 }

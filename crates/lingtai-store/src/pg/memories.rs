@@ -660,12 +660,8 @@ impl PgStore {
         Ok(row)
     }
 
-    /// 批准 apply——SQLite 版逐步等价：单事务（提案
-    /// pending 校验 → 指针解析 kind/target → 目标 archived 守卫 → 置顶
-    /// 前置条件（期望态不符即拒；同款条件下沉目标 UPDATE 的 WHERE）→
-    /// edit：快照 + 整体改写（sources 保目标自带，status 保持目标现状）/
-    /// deprecate：快照 + 置 conflict → 提案行快照 + 归档（reason =
-    /// "proposal applied"）→ 提交前统一重取目标行返回）。
+    /// 批准 apply：与 SQLite 版同一事务序、逐语义等价（双后端等价铁则；
+    /// 差异只在方言与锁形态）。
     pub(crate) async fn apply_memory_proposal(
         &self,
         proposal_id: &str,
@@ -697,6 +693,16 @@ impl PgStore {
         let target = fetch_memory_tx(&mut tx, &target_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
+        // propose_* 恒落在目标同 scope；写面的 `sources` 客户端可带指针，
+        // 跨 scope 的伪造行在这里拒——批准权查的是提案行所在 scope）
+        if target.scope != proposal.scope {
+            return Err(CoreError::IllegalTransition(cross_scope_proposal_msg(
+                proposal_id,
+                &target_id,
+            ))
+            .into());
+        }
         // 目标 archived 守卫：提案批准只作用于未归档目标（归档行的唯一
         // 复活正门是 rollback_memory）；两分支 UPDATE 的 WHERE 守卫（T-C4
         // 形态）作纵深防御。

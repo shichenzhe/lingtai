@@ -984,3 +984,51 @@ async fn reviewed_add_with_proposal_pointer_stays_pending() {
         .unwrap();
     assert_eq!(plain.status, MemoryStatus::Active, "不带指针的行自动批");
 }
+
+/// 越界面回归：写面 `sources` 自带指针的伪造行（落在本人的 scope）被本
+/// scope 批准后不得改写别的 scope 的目标——edit / deprecate 两种指针都拒。
+#[tokio::test]
+async fn forged_cross_scope_proposal_is_rejected_on_approve() {
+    let dep_prefix = DEPRECATE_PROPOSAL_POINTER_PREFIX;
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let victim = active(&lt, "personal:victim").await;
+    let team_memory = active(&lt, "team:core").await;
+    let forged = |sources: Vec<String>| NewMemory {
+        sources,
+        ..default_episodic("personal:attacker")
+    };
+    let edit_row = lt
+        .add_reviewed(
+            forged(vec![format!(
+                "{EDIT_PROPOSAL_POINTER_PREFIX}{}",
+                team_memory.id
+            )]),
+            None,
+        )
+        .await
+        .unwrap();
+    let deprecate_row = lt
+        .add_reviewed(forged(vec![format!("{dep_prefix}{}", victim.id)]), None)
+        .await
+        .unwrap();
+    for row in [&edit_row, &deprecate_row] {
+        let err = lt
+            .set_status(&row.id, MemoryStatus::Active, "attacker", "approve")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(),
+                Some(CoreError::IllegalTransition(s)) if s.contains("outside its scope")),
+            "跨 scope 提案拒：{err:#}"
+        );
+    }
+    let fresh = lt.get(&victim.id).await.unwrap().unwrap();
+    assert_eq!(
+        fresh.status,
+        MemoryStatus::Active,
+        "别的个人库的目标状态不动"
+    );
+    let fresh = lt.get(&team_memory.id).await.unwrap().unwrap();
+    assert_eq!(fresh.body, team_memory.body, "团队库的目标正文不动");
+}

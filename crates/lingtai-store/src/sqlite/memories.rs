@@ -652,12 +652,9 @@ impl SqliteStore {
         Ok(row)
     }
 
-    /// 批准 apply：单事务——提案 pending 校验 →
-    /// 指针解析 kind/target → 目标 archived 守卫 → 置顶前置条件（期望态
-    /// 不符即拒；同款条件下沉目标 UPDATE 的 WHERE）→ edit：快照 + 整体
-    /// 改写（sources 保目标自带，status 保持目标现状）/ deprecate：快照 +
-    /// 置 conflict → 提案行快照 + 归档（reason="proposal applied"）→ 提交
-    /// 前统一重取目标行返回（两分支只落库，最简形态）。
+    /// 批准 apply：单事务——pending 校验 → 指针解析 → 同 scope 守卫 →
+    /// archived 守卫 → 置顶前置条件 → 改写目标 → 提案行归档；各道的语义
+    /// 与双后端等价口径见 docs/architecture.md §8.2。
     pub(crate) fn apply_memory_proposal(
         &self,
         proposal_id: &str,
@@ -684,6 +681,16 @@ impl SqliteStore {
         })?;
         let target = fetch_memory(&tx, &target_id)?
             .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
+        // propose_* 恒落在目标同 scope；写面的 `sources` 客户端可带指针，
+        // 跨 scope 的伪造行在这里拒——批准权查的是提案行所在 scope）
+        if target.scope != proposal.scope {
+            return Err(CoreError::IllegalTransition(cross_scope_proposal_msg(
+                proposal_id,
+                &target_id,
+            ))
+            .into());
+        }
         // 目标 archived 守卫：提案批准只作用于未归档目标（归档行的唯一
         // 复活正门是 rollback_memory）；edit 的改写 UPDATE 同款守卫下沉
         // WHERE（T-C4 形态）作纵深防御。
@@ -998,6 +1005,12 @@ pub(crate) fn stale_pinned_msg(id: &str, expected: bool) -> String {
         ("pinned", "unpinned")
     };
     format!("memory {id} is {actual}, expected {want}")
+}
+
+/// 提案行与目标不同 scope 的拒绝文案（合法提案行恒落在目标同 scope）。
+/// pub(crate)：pg 复用同一文案。
+pub(crate) fn cross_scope_proposal_msg(proposal_id: &str, target_id: &str) -> String {
+    format!("proposal {proposal_id} cannot target memory {target_id} outside its scope")
 }
 
 /// 目标 UPDATE 的 0 行臂归因：置顶前置条件判负（本事务读后目标被并发
