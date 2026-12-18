@@ -947,9 +947,8 @@ async fn set_status_with_expectation_guards_target_pinned() {
 }
 
 /// 写面咽口：`sources` 带保留提案指针（两族、裸前缀、嵌套前缀、两族并存）
-/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族
-/// 照常。
-/// 拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族照常。
+/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:`
+/// 指针族照常。
 #[tokio::test]
 async fn add_rejects_reserved_proposal_pointers() {
     let dir = tempdir();

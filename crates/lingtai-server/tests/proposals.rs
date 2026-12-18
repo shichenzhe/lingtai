@@ -1308,6 +1308,7 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    let t = make_target(&app, "只读次序用例的目标记忆，长度足够通过校验").await;
     let resp = bearer(
         &app,
         BOOTSTRAP,
@@ -1317,6 +1318,9 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "ACL 限 reader 应落行");
+    // 夹具自证：bob 对 personal:default 确有读权（读得到夹具的目标行）
+    let resp = bearer(&app, &bob, "GET", &format!("/api/memories/{t}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "reader 读得到目标 scope");
     let call = |source: &str| {
         format!(
             r#"{{"source":"{source}","scope":"personal:default","body":"只读用户的写入正文，长度足够通过校验","mtime":9999999999.0}}"#
@@ -1351,8 +1355,11 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
         "普通 source 仍被 writer 门拒：{}",
         body_string(resp).await
     );
-    assert!(
-        rows_in(&lt, "personal:bob").await.is_empty(),
-        "两都被拒，零行"
+    // 两都被拒：请求写的 scope 里只有夹具的目标行，bob 的本人库零行
+    assert_eq!(
+        rows_in(&lt, "personal:default").await.len(),
+        1,
+        "personal:default 零新行"
     );
+    assert!(rows_in(&lt, "personal:bob").await.is_empty(), "本人库零行");
 }

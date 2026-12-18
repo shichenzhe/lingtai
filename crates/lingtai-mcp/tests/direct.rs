@@ -4246,6 +4246,7 @@ async fn add_extract_gate_skips_short_body() {
 /// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了
 /// `DirectBackend::add` 的抽取分支——判定若只在领域咽口，带指针的长正文
 /// 会先花掉一次 LLM 拆分才被拒（这里钉住：`/chat/completions` 零命中）。
+/// 页内正向对照：同一装配换成普通 source 的长正文会花一次抽取。
 #[tokio::test]
 async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
     use lingtai_types::model::{EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
@@ -4272,6 +4273,8 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
         },
     );
     let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    // 抽取器槽位留在手上：页内正向对照要换抽取器（后端随后被 Arc 包进服务器）
+    let slot = b.extractor_slot();
     let ms = MemServer::new(Arc::new(b), "personal:default");
     let (srv_tx, cli_tx) = tokio::io::duplex(4096);
     let srv = tokio::spawn(async move {
@@ -4313,9 +4316,122 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
         "零写入"
     );
 
+    // 页内正向对照：换上指向另一个假 chat 的抽取器——普通 source 的长正文
+    // 照常花一次抽取并拆成多行（夹具自证：抽取器确实接在这条装配上）
+    let llm2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content":
+                "[{\"body\":\"拆分事实一的正文内容足够长\",\"type\":\"semantic\",\"tags\":[]},{\"body\":\"拆分事实二的正文内容足够长\",\"type\":\"semantic\",\"tags\":[]}]"}}]
+        })))
+        .expect(1)
+        .mount(&llm2)
+        .await;
+    let cfg2 = ChatCfg {
+        base_url: llm2.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(AddExtractor::new(
+        ChatClient::new(&cfg2).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    )));
+    let got = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("memory_add").with_arguments(
+                serde_json::json!({
+                    "type": "episodic",
+                    "body": long_body(),
+                    "sources": ["lt:file:a.md"],
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    let v = got.structured_content.expect("memory_add 结构化输出");
+    assert_eq!(
+        v["extracted_ids"].as_array().map(|a| a.len()),
+        Some(2),
+        "普通 source 的长正文照常抽取：{v}"
+    );
+
     client.cancel().await?;
     srv.await?;
-    // 抽取调用一次都没发生
+    // 保留指针那次零命中；正向对照恰一次
+    llm.verify().await;
+    llm2.verify().await;
+    Ok(())
+}
+
+/// 后端入口的保留指针拒绝（REST save 经 `st.mcp.backend.add` 直达这里，不经
+/// 工具层）：`DirectBackend::add` 在抽取与置信度判定之前拒——被拒的请求
+/// 不花 LLM 调用（`/chat/completions` 零命中），错误是 `CoreError::Invalid`
+/// 且文案点名条目。
+#[tokio::test]
+async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
+    use lingtai_types::model::{DEPRECATE_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&llm)
+        .await;
+    let cfg = ChatCfg {
+        base_url: llm.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let ex = AddExtractor::new(
+        ChatClient::new(&cfg).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    );
+    let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    let entry = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let err = b
+        .add(MemoryAddRequest {
+            type_: "episodic".into(),
+            body: long_body(),
+            title: None,
+            scope: None,
+            tags: vec![],
+            sources: vec!["file:a.md".into(), entry.clone()],
+            expires_at: None,
+            trigger_at: None,
+            confidence: None,
+            occurred_at: None,
+        })
+        .await
+        .expect_err("带保留指针的写入须被拒");
+    assert!(
+        matches!(
+            err.downcast_ref::<lingtai_types::model::CoreError>(),
+            Some(lingtai_types::model::CoreError::Invalid(s)) if s == &reserved_pointer_msg(&entry)
+        ),
+        "Invalid 且点名条目：{err:#}"
+    );
+    assert!(
+        lt.store
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "零写入"
+    );
+    // 被拒的请求一次抽取都没发生
     llm.verify().await;
     Ok(())
 }

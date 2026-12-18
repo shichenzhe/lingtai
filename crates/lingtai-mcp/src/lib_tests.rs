@@ -445,12 +445,6 @@ mod m76_direct_clamp_tests {
             "文案：{}",
             err.message
         );
-        assert!(
-            err.message
-                .contains("reserved proposal pointer prefix: lt:deprecate:x"),
-            "文案：{}",
-            err.message
-        );
         // 两族并存也拒，点名第一条保留指针
         let err = srv
             .memory_add(
@@ -484,6 +478,10 @@ mod m76_direct_clamp_tests {
             "拒绝零写入"
         );
 
+        // 空数组与不传等价：照常入库
+        let mut plain = add_params(None);
+        plain.0.sources = Some(vec![]);
+        srv.memory_add(plain, bob.clone()).await.unwrap();
         // 正向对照：其余指针族与普通 source 照常入库
         let sources = [
             "lt:t:mac-1:s-1",
