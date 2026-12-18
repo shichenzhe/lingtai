@@ -48,7 +48,66 @@
 
 ## 六、执行轨迹与门（收口记档）
 
-（收口时填。）
+### 提交链
+
+`379617d6`（规格 + 计划）→ `5b8587f6`（任务 1 类型层）→ `d1ab5d21`（任务 2 服务层）→ `2746876e`（任务 3 适配层）→ `8ebf942b`（任务 4 文档）→ `6e954cce`（任务 5 审查修复 + 加固 + 变异）。计划 `docs/superpowers/plans/2026-12-18-write-face-pointer-guard.md`；编辑数据驱动的落盘（计划里的代码与盘面同源），执行订正后计划重生成为订正后文本。
+
+### 开工前核过的承重点（§一之外）
+
+- `propose_*` 只在存储层构造提案行（`sqlite/memories.rs:529/596`、`pg/memories.rs:517/593`），不经 `MemoryService::add`——`add` 拒保留指针不会打断合法提案。
+- 门面 `add` / `add_reviewed` 的调用点：CLI `local` ×4、`list_active`、`embed`、`add`、dream `promote` ×2 / `upgrade` / `profile` / `encode`、MCP direct ×2、REST save、upsert 新建臂；dream 各 pass 的 `sources` 都是机器生成前缀（`lt:promote:` / `lt:e:` / `lt:t:` / `lt:profile:`）。
+- 门面 `update` 的调用点三处：REST PATCH（沿用旧 `sources`）、upsert 更新臂（并入 `req.source`）、dream profile 更新臂（`profile.rs:465`，`sources` 恒 `lt:profile:<用户段>`）——只有 upsert 并入客户端 source。
+- §一-8 的「没有记忆包导入面」初稿不实，开工普查时改准（`lingtai memory import` 是 REST 客户端，source 键机器生成）。
+
+### 执行订正（计划落笔后被执行抓到）
+
+1. 测试里写 `lt.store.memories()`——`Store` 是视图结构体，`Lingtai::store` 是 `Arc<dyn StoreBackend>`，拿不到。改直接调 `dyn StoreBackend` 上的 trait 方法（`lt.store.add_memory` / `list_memories` / `get_memory_quiet`），且**不导入** trait：导入即 `unused_imports`，clippy 红。
+2. 返回 `async move` 块的闭包按值捕获 `lt`，是 FnOnce（E0382）——用例改成「用例清单 + 顺序循环」。
+3. 混合条目那组预期点名 `sources[0]`（普通串），实现点名的是保留指针——预期改为「清单里第一条以保留前缀打头的」。
+4. REST 用例两个返回 `bearer(…, &format!(..))` 的闭包借用临时串（E0515）、`fresh.status` 与 `"active"` 比（E0308）——改成文件级 async 辅助函数、枚举比较。
+5. clippy `useless_format`（MCP 用例）。同轮给 upsert 用例补「入口先于判存探测」的可观测断言：存量行的 `last_accessed_at` 插入即 NULL，判存探测走 `lt.get` 会刷新它。
+6. 文档终扫词过宽（「恒留 pending」在置顶 / 团队库语境里是合法用法），改扫旧句专属片段；更宽的残留面另抓到三对漏改的句子（api 提案小节的同 scope 守卫条、审计留痕条；architecture 的 apply 事务守卫段），任务 4 从十七处扩到二十三处子串替换。
+
+### 红 / 绿（终版用例）
+
+| 面 | 红（未实现） | 绿（已实现） |
+|---|---|---|
+| lingtai-types | E0425 ×4（函数未找到） | 28 → 29 |
+| lingtai-memory `--test proposals` | 19 条红 2（`add_rejects…`:983、`update_rejects…`:1097） | 18 → 19；crate 全目标 169 → 170 |
+| lingtai-server `--test proposals` | 16 条红 1（`upsert_by_source_rejects…`:1227「有存量行也 400」，实际 200） | 13 → 16 |
+| lingtai-mcp `--lib` | `memory_add_rejects…` 经任务 2 的咽口已绿（回归钉） | 59 → 60 |
+
+红都是把对应实现临时还原到前一提交后跑的（跑完复原并 `cmp` 核对）。clippy（types / memory / mcp / server 全目标 `-D warnings`）与 `cargo fmt --check` 清。
+
+### 审查链
+
+- 任务审查 ×2（审 `379617d6..d1ab5d21` 与 `d1ab5d21..2746876e`）：均 Approved，零 Critical / Important。Minor 三条全部采纳（`6e954cce`）：`update` 守卫原先无条件多读一次旧值 → 改成 `m.sources` 里确有保留指针才读；`update` 侧裸前缀 / 双前缀形态补测；MCP 混合条目那条断言补错误码。
+- 任务审查的具名核查：`update` 的调用方四类无误拒；server / mcp 测试里两前缀字面量全部是 `propose_*` 流程断言或纯函数用例；入口守卫是同 source 存量行的唯一防线（判存匹配要求旧行精确含该 source，更新臂在旧值已含时不再并入——`update` 咽口「拒旧值里没有的」拦不住这条路径）。
+- 整分支终审：见本节末。
+
+### 变异核验（独立检出 `/private/tmp/lt-n5-mut`、独立缓存；基线三组先各跑一遍全绿）
+
+| 编号 | 改动 | 杀它的断言 |
+|---|---|---|
+| M1 | 去掉 `lt:deprecate:` 一支 | `lt:deprecate:01CD 须命中` |
+| M2 | `lt:edit:` 前缀少一个冒号 | `lt:edits:01AB 不得命中` |
+| M3 | `starts_with` → `contains` | `file:lt:edit:01AB 不得命中`（任务 5 补的负例） |
+| M4 | 取首条而非命中的那条 | `lt:t:01AB 不得命中` |
+| M5 | 文案不带条目 | `文案点名条目` |
+| M6 | 判定过宽（见 `lt:` 就算） | `lt:t:01AB 不得命中` |
+| M7 | `add` 守卫失效 | `写面带保留指针应拒` |
+| M8 | `update` 守卫失效 | `新增保留指针应拒` |
+| M9 | `update` 连旧值自带的也拒 | 旧值自带保留指针的 `.unwrap()`（:1131） |
+| M10 | 入口守卫失效 | `有存量行也 400` |
+| M11 | 入口守卫挪到判存探测之后 | `被拒的请求不触行 recency`（任务 3 补的断言） |
+| M12 | 入口判定过宽 | `lt: 打头的普通 source 照常 upsert`（任务 5 换的正向对照） |
+| M13 | `update` 守卫的短路条件恒假 | `新增保留指针应拒` |
+
+十三条全 killed，没有 survives；每条都是断言红而非编译红。清单在 `/tmp/lt-n5-ctrl/n5/mutations.js`（本机，不入库），计划任务 5 步骤 5.4 的表里有全文。
+
+### 仪器事故（已处置，读数未受影响）
+
+一条 `&&` 链里 `cd <批次检出>` 被前面的失败短路跳过，两条 `cargo test` 落在主工作区跑了，却共用批次缓存——两棵树共用一个 target 目录时 cargo 会复用对方的测试二进制（主工作区的 MCP 单测名单里出现了批次检出的新用例；server proposals 则重建成了主工作区的 13 条）。事后按用例名核批次缓存（server proposals 16、memory proposals 19、types 与 MCP 含新用例），批次产物完好。教训：`cd` 放句首（`cd … || exit 1`）不进 `&&` 链；共用过的缓存读数前先按用例名核名单。
 
 ## 七、后续账
 
