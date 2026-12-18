@@ -39,7 +39,7 @@
 | 1 内 | 实现按前缀判 | 用例里 `lt:edits:01AB` 不命中、裸前缀与双前缀命中 | 一致 |
 | 2 内 | `add` 落库前拒、`update` 只拒旧值里没有的 | 用例的三段（拒 / 普通并入 / 旧值自带保留） | 一致 |
 | 3 内 | 入口守卫先于探测 | upsert 用例的「有存量行也 400、存量行不被改写」 | 一致 |
-| 4 内 | 十七处子串替换 | 两语成对（api 4 + 4、architecture 1 + 1、configuration 1 + 1、frozen-contracts 1 + 1），另有 CLAUDE.md、specs 索引、批 N 四级规格各一 | 一致 |
+| 4 内 | 二十三处子串替换 | 两语成对（api 6 + 6、architecture 2 + 2、configuration 1 + 1、frozen-contracts 1 + 1），另有 CLAUDE.md、specs 索引、批 N 四级规格各一 | 一致 |
 
 ---
 
@@ -897,8 +897,8 @@ rtk proxy git -C <检出> status --short
 
 **Files:**
 - Modify: `CLAUDE.md`（serve 写入点一条）
-- Modify: `docs/api.md`、`docs/api.zh-CN.md`（save 小节、upsert-by-source 分支、提案小节、`memory_add` 工具表行）
-- Modify: `docs/architecture.md`、`docs/architecture.zh-CN.md`（自动审细节）
+- Modify: `docs/api.md`、`docs/api.zh-CN.md`（save 小节、upsert-by-source 分支、提案小节两条、审计留痕小节、`memory_add` 工具表行）
+- Modify: `docs/architecture.md`、`docs/architecture.zh-CN.md`（自动审细节、apply 事务守卫段）
 - Modify: `docs/configuration.md`、`docs/configuration.zh-CN.md`（`auto_approve_min_confidence` 行）
 - Modify: `docs/frozen-contracts.md`、`docs/frozen-contracts.zh-CN.md`（第 14 条后加第 15 条）
 - Modify: `docs/specs/README.md`（现存文件表加本批行）
@@ -910,9 +910,9 @@ rtk proxy git -C <检出> status --short
 - Produces:
   - 无代码接口
 
-- [ ] **Step 4.1：落文档编辑（十七处子串替换，两语成对）**
+- [ ] **Step 4.1：落文档编辑（二十三处子串替换，两语成对）**
 
-共 17 处：
+共 23 处：
 
 第 1 处 —— 文件：`CLAUDE.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
@@ -1108,15 +1108,81 @@ and the guard keeps that scope equal to the target's.
 ````
 
 
+第 18 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+proposal rows are always created in the target's scope, write faces accept client-supplied `sources`, and approval rights are checked on the proposal row's scope — the guard makes that scope the target's.
+````
+
+````md
+proposal rows are always created in the target's scope and approval rights are checked on the proposal row's scope; a client-supplied pointer can only be a forged row from before the write faces started rejecting reserved pointers — the guard makes that scope the target's.
+````
+
+
+第 19 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+合法提案行恒创建在目标所在 scope，写面接受客户端自带的 `sources`，批准权查的是提案行所在 scope——守卫让那个 scope 恒等于目标所在 scope。
+````
+
+````md
+合法提案行恒创建在目标所在 scope，批准权查的是提案行所在 scope；客户端自带的指针只可能是写面开始拒绝保留指针之前的伪造行——守卫让那个 scope 恒等于目标所在 scope。
+````
+
+
+第 20 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+and write-face rows carrying a proposal pointer never enter the confidence auto-approval
+````
+
+````md
+and the write faces reject a reserved proposal pointer outright — no such row can enter the confidence auto-approval
+````
+
+
+第 21 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+写面自带提案指针的行不进置信度自动批）
+````
+
+````md
+写面直接拒绝保留的提案指针，这样的行进不了置信度自动批）
+````
+
+
+第 22 处 —— 文件：`docs/architecture.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+write faces accept client-supplied `sources`, and approval rights are checked on the proposal row's scope; the guard makes that scope the target's; a mismatch answers 422
+````
+
+````md
+approval rights are checked on the proposal row's scope, and a client-supplied pointer can only be a row forged before the write faces started rejecting reserved proposal pointers (`MemoryService::add` / `update`); the guard makes that scope the target's; a mismatch answers 422
+````
+
+
+第 23 处 —— 文件：`docs/architecture.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+写面接受客户端自带的 `sources`，批准权查的是提案行所在 scope；守卫让那个 scope 恒等于目标所在 scope；不符答 422
+````
+
+````md
+批准权查的是提案行所在 scope，客户端自带的指针只可能是写面开始拒绝保留提案指针（`MemoryService::add` / `update`）之前的伪造行；守卫让那个 scope 恒等于目标所在 scope；不符答 422
+````
+
+
 - [ ] **Step 4.2：终扫旧句、核两语成对**
 
 Run:
 
 ```bash
-grep -rn 'is exempt too\|on the follow-up list\|恒留 pending\|已记后续账\|同样豁免' CLAUDE.md docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/configuration.md docs/configuration.zh-CN.md; git -C <检出> diff --stat
+grep -n 'is exempt too\|on the follow-up list\|同样豁免——不论置信度\|已记后续账\|带提案指针的行除外\|carries a proposal pointer) never enter\|不进置信度自动批）\|write faces accept client-supplied\|写面接受客户端自带的' CLAUDE.md docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/configuration.md docs/configuration.zh-CN.md; git -C <检出> diff --stat
 ```
 
-Expected: 第一条 grep 只剩 `docs/frozen-contracts*.md` 之外的零命中（第 14 条是历史档案、不动，不在扫描面内）；`git diff --stat` 是 10 个文档文件
+Expected: 第一条 grep 零命中（旧句的专属片段；`docs/frozen-contracts*.md` 第 14 条是历史档案、不动，不在扫描面内；「恒留 pending」在置顶 / 团队库的语境里是合法用法，不作扫描词）；`git diff --stat` 是 11 个文档文件（另有重生成的计划文件）
 
 - [ ] **Step 4.3：提交**
 
@@ -1162,5 +1228,5 @@ source 以 lt:edit: / lt:deprecate: 打头即 400。判存探测按 source 前�
 
 ````
 msg-4.txt
-docs: 写面拒绝保留的提案指针——CLAUDE.md / api 两语（save、upsert-by-source 分支、提案小节、memory_add 工具表）/ architecture 两语自动审细节 / configuration 两语 auto_approve_min_confidence / frozen-contracts 两语第 15 条随动；specs 索引加本批行；批 N 四级规格 §七-1 补涟漪普查的更正与去向
+docs: 写面拒绝保留的提案指针——CLAUDE.md / api 两语（save、upsert-by-source 分支、提案小节两条、审计留痕小节、memory_add 工具表）/ architecture 两语（自动审细节、apply 事务守卫段）/ configuration 两语 auto_approve_min_confidence / frozen-contracts 两语第 15 条随动；specs 索引加本批行；批 N 四级规格 §七-1 补涟漪普查的更正与去向
 ````
