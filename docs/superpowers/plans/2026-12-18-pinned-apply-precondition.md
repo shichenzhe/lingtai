@@ -2404,7 +2404,7 @@ CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/t
 CARGO_TARGET_DIR=/private/tmp/lt-n4-target cargo test --manifest-path /private/tmp/lt-n4-wt/Cargo.toml -p lingtai-server --test proposals 2>&1 | tail -4
 ```
 
-Expected: 记忆层 `proposals` 19 条（17 + Task 6 的 1 条〔现含 `memories.added` 断言〕+ Task 7 的 1 条）、REST `proposals` 全过。
+Expected: 记忆层 `proposals` 18 条（Task 7 之后的 18 条，修复轮用例现含 `memories.added` 断言）、REST `proposals` 全过。
 
 - [ ] **Step 12：变异与门**
 

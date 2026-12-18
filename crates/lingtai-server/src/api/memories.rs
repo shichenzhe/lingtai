@@ -425,16 +425,9 @@ pub(super) async fn deprecate_proposal(
     }
 }
 
-/// POST /api/memories/{id}/status：{status, reason?}。reason 缺省（或
-/// 空串）时落实义默认 "status change via REST"（版本链不落无
-/// 信息量的空串）。非法转换 422——
-/// 简化状态机：仅 archived→其他一律拒绝（复活走 rollback），其余转换均合法
-/// （pending→active=批准、→archived=驳回、active→conflict=标记矛盾、
-/// conflict→active=裁决通过 等）。archived 守卫由 store 层单事务条件更新
-/// 原子判定（get→act 竞态不再复活归档行），拒绝经
-/// CoreError::IllegalTransition → 422；缺 id → NotFound → 404。可选键
-/// `expected_target_pinned`（知情确认的前置条件）：批准在途提案时带上
-/// 确认时看到的目标置顶态，apply 事务内不符 → CoreError::Stale → 409。
+/// `POST /api/memories/{id}/status` 的请求体：`status`、可选 `reason`（缺省或
+/// 空串落实义默认）与可选的 `expected_target_pinned`（批准在途提案的知情确认
+/// 前置条件）；状态机、状态码与前置条件语义见 docs/api.md §1.1。
 #[derive(Deserialize)]
 pub(super) struct SetStatusRequest {
     status: String,

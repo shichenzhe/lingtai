@@ -21,8 +21,8 @@ use lingtai_store::backend::{MemoryOrder, ScopeView, StoreBackend, TranscriptUps
 use lingtai_store::export;
 use lingtai_store::sqlite::SqliteStore;
 use lingtai_types::model::{
-    ConflictAction, ConflictRecord, ConflictSide, Memory, MemoryStatus, NewEvent, NewMemory,
-    NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, proposal_kind_of,
+    ConflictAction, ConflictRecord, ConflictSide, CoreError, Memory, MemoryStatus, NewEvent,
+    NewMemory, NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord, proposal_kind_of,
 };
 
 /// 核心门面。
@@ -248,6 +248,7 @@ impl Lingtai {
     ) -> Result<Memory> {
         self.mem_svc().set_status(id, status, actor, reason).await
     }
+
     /// [`Self::set_status`] 的知情确认形态：带期望目标置顶态批准在途提案
     /// （apply 事务内不符 → `CoreError::Stale`，REST 409）。
     pub async fn set_status_with_expectation(
@@ -393,8 +394,15 @@ impl Lingtai {
         {
             Ok(applied) => Some(applied),
             Err(e) => {
-                tracing::warn!(proposal_id = %proposal.id, error = %e,
-                    "proposal auto-review apply failed; proposal stays pending");
+                // Stale 是预期的并发结果（判定器调用期间目标被置顶），不是
+                // 故障——不升 warn，免得运维把一次人机竞态读成自动审故障
+                if matches!(e.downcast_ref::<CoreError>(), Some(CoreError::Stale(_))) {
+                    tracing::info!(proposal_id = %proposal.id, error = %e,
+                        "auto-review apply skipped: target pinned while judging; stays pending");
+                } else {
+                    tracing::warn!(proposal_id = %proposal.id, error = %e,
+                        "proposal auto-review apply failed; proposal stays pending");
+                }
                 None
             }
         }

@@ -976,6 +976,11 @@ async fn reviewed_add_with_proposal_pointer_stays_pending() {
         events(&lt, "memory.edit_applied").await.is_empty(),
         "无 applied 事件"
     );
+    assert_eq!(
+        events(&lt, "memories.added").await.len(),
+        1,
+        "留审落一条 memories.added"
+    );
 
     // 正向对照：同一策略下不带指针的行照常自动批
     let plain = lt

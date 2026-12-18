@@ -321,6 +321,7 @@ async function setStatus(status) {
   // 在途提案行批准 = 改写 / 下线目标行：正文点明目标与置顶态，目标置顶转
   // danger（置顶行上的提案不自动应用——人工裁决）；弹框前重取本行（置顶位
   // 随本行回填、不触目标行 recency；重取失败沿用加载时的值）
+  let expected = {};
   if (status === "active" && isLiveProposal(state.m)) {
     const target = state.m.proposal_target;
     const seq = ++approveSeq;
@@ -334,17 +335,17 @@ async function setStatus(status) {
     }
     conf.body = t("rev.proposal.tip", { id: target });
     conf.okText = t("rev.st.approve.ok");
-    if (state.m.proposal_target_pinned === true) {
+    // 知情确认的前置条件：批准在途提案时带上确认框据以渲染的目标置顶态
+    //（键缺席按未置顶——目标实为置顶则 409，重读后下一次确认必带 danger）。
+    // 这份快照与弹框文案在同一段同步代码里定下来：确认期间的任何重读都改
+    // 不了请求体——用户看到的与声明的一致
+    expected = { expected_target_pinned: state.m.proposal_target_pinned === true };
+    if (expected.expected_target_pinned) {
       conf.body += `\n${t("rev.pinned.target.tip", { id: target })}`;
       conf.danger = true;
     }
   }
   if (!(await confirmAction(conf))) return;
-  // 知情确认的前置条件：批准在途提案时带上确认框据以渲染的目标置顶态
-  //（键缺席按未置顶——目标实为置顶则 409，重读后下一次确认必带 danger）
-  const expected = status === "active" && isLiveProposal(state.m)
-    ? { expected_target_pinned: state.m.proposal_target_pinned === true }
-    : {};
   await guard(async () => {
     try {
       await api(`/api/memories/${encodeURIComponent(id)}/status`, {
