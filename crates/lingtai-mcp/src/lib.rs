@@ -48,7 +48,7 @@ use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 use access::{authorize_row, authorize_scope};
 use lingtai_identity::ScopeGuard;
 use lingtai_store::backend::{Event, Role, ScopeView};
-use lingtai_types::model::ProposalPatch;
+use lingtai_types::model::{ProposalPatch, reserved_pointer_msg, reserved_proposal_pointer};
 pub use source_view::{MemoryBrief, SourceEntry, SourceViewResponse};
 pub(crate) use source_view::{
     NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, has_drilldown_pointer, memory_pointer_id,
@@ -993,6 +993,12 @@ impl MemServer {
                 ),
                 None,
             ));
+        }
+        // 保留的提案指针在工具层拒（两形态同为 invalid_params）：网关形态
+        // 的上游 400 会被包成 internal_error，direct 形态带指针的长正文会
+        // 先耗一次抽取调用；领域咽口（MemoryService::add）保留作纵深
+        if let Some(entry) = reserved_proposal_pointer(p.sources.as_deref().unwrap_or_default()) {
+            return Err(ErrorData::invalid_params(reserved_pointer_msg(entry), None));
         }
         let req = MemoryAddRequest {
             type_: p.r#type,

@@ -364,7 +364,7 @@ pub fn is_proposal_memory(sources: &[String]) -> bool {
 }
 
 /// 是否保留的提案指针：以 `lt:edit:` / `lt:deprecate:` 开头即命中（含空
-/// id 残形与双前缀）——提案行只经 `propose_*` 出生，写面按前缀拒。
+/// id 残形与嵌套前缀）——提案行只经 `propose_*` 出生，写面按前缀拒。
 pub fn is_reserved_proposal_pointer(source: &str) -> bool {
     source.starts_with(EDIT_PROPOSAL_POINTER_PREFIX)
         || source.starts_with(DEPRECATE_PROPOSAL_POINTER_PREFIX)
@@ -988,7 +988,7 @@ mod tests {
         assert!(is_proposal_memory(&["lt:edit:01AB".to_string()]));
     }
 
-    /// 保留提案指针判定——按前缀：两族指针、裸前缀、双前缀都命中并返回该
+    /// 保留提案指针判定——按前缀：两族指针、裸前缀、嵌套前缀都命中并返回该
     /// 条目；其余指针族与普通串不命中。
     #[test]
     fn reserved_proposal_pointer_matches_by_prefix() {

@@ -256,9 +256,10 @@ impl<'a> MemoryService<'a> {
                     tracing::warn!(memory_id = %mem.id, error = %e,
                                     "re-embed after proposal apply failed; vector stale until next backfill");
                 }
-                // `target_pinned`：应用时目标已置顶。内置的两条自动路径（自动
-                // 审、写面置信度自动批）都进不到这里——true 只出自非内置自动
-                // 路径的批准；知情确认以请求是否带键为准，不以 actor 为准
+                // `target_pinned`：应用时目标已置顶。内置自动路径进不到这里
+                // ——写面已拒带指针的行，提案的自动应用只有自动审一条路、
+                // 恒带置顶前置条件；true 只出自非内置自动路径的批准，知情
+                // 确认以请求是否带键为准，不以 actor 为准
                 self.audit_event(
                     EVENT_MEMORY_EDIT_APPLIED,
                     actor,

@@ -694,8 +694,8 @@ impl PgStore {
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
         // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
-        // propose_* 恒落在目标同 scope；写面的 `sources` 客户端可带指针，
-        // 跨 scope 的伪造行在这里拒——批准权查的是提案行所在 scope）
+        // propose_* 恒落在目标同 scope；跨 scope 的只可能是写面开始拒绝
+        // 保留指针之前的存量伪造行——批准权查的是提案行所在 scope）
         if target.scope != proposal.scope {
             return Err(CoreError::IllegalTransition(cross_scope_proposal_msg(
                 proposal_id,

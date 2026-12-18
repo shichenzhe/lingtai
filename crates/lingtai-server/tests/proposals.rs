@@ -1300,3 +1300,59 @@ async fn user_cannot_forge_cross_scope_proposal_via_write_face() {
     assert_eq!(fresh.body, victim_body, "他人目标不动");
     assert_eq!(fresh.status, MemoryStatus::Active, "他人目标状态不动");
 }
+
+/// 次序：入口守卫在 writer 门之前——对目标 scope 只有读权的用户带保留指针
+/// 来 upsert 答 400（不是 403）；同一身份换普通 source 仍被 writer 门 403。
+#[tokio::test]
+async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/acl/personal:default",
+        r#"{"user":"bob","role":"reader"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "ACL 限 reader 应落行");
+    let call = |source: &str| {
+        format!(
+            r#"{{"source":"{source}","scope":"personal:default","body":"只读用户的写入正文，长度足够通过校验","mtime":9999999999.0}}"#
+        )
+    };
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &call("lt:edit:"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "入口 400 先于 writer 门 403：{}",
+        body_string(resp).await
+    );
+    // 同一身份、普通 source：writer 门照旧 403（门还在）
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &call("lt:file:a.md"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "普通 source 仍被 writer 门拒：{}",
+        body_string(resp).await
+    );
+    assert!(
+        rows_in(&lt, "personal:bob").await.is_empty(),
+        "两都被拒，零行"
+    );
+}

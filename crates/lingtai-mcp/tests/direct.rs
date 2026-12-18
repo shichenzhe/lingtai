@@ -4243,6 +4243,83 @@ async fn add_extract_gate_skips_short_body() {
     assert_eq!(m.body, "短于千字符阈值的正文，不触发抽取门。");
 }
 
+/// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了
+/// `DirectBackend::add` 的抽取分支——判定若只在领域咽口，带指针的长正文
+/// 会先花掉一次 LLM 拆分才被拒（这里钉住：`/chat/completions` 零命中）。
+#[tokio::test]
+async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
+    use lingtai_types::model::{EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&llm)
+        .await;
+    let cfg = ChatCfg {
+        base_url: llm.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let ex = AddExtractor::new(
+        ChatClient::new(&cfg).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    );
+    let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    let ms = MemServer::new(Arc::new(b), "personal:default");
+    let (srv_tx, cli_tx) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await.unwrap().waiting().await.unwrap();
+    });
+    let client = ().serve(cli_tx).await?;
+    let entry = format!("{EDIT_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let err = match client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("memory_add").with_arguments(
+                serde_json::json!({ "type": "episodic", "body": long_body(), "sources": [entry] })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+    {
+        Err(rmcp::ServiceError::McpError(e)) => e,
+        Err(other) => panic!("须是工具错，实际：{other}"),
+        Ok(_) => panic!("带保留指针的长正文须被拒"),
+    };
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS,
+        "invalid_params：{err}"
+    );
+    assert!(
+        err.message.contains(&reserved_pointer_msg(&entry)),
+        "文案点名条目：{}",
+        err.message
+    );
+    assert!(
+        lt.store
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "零写入"
+    );
+
+    client.cancel().await?;
+    srv.await?;
+    // 抽取调用一次都没发生
+    llm.verify().await;
+    Ok(())
+}
+
 /// 未注入 extractor（缺省 None）→ 长文本也直通现状路径（零漂移）。
 #[tokio::test]
 async fn add_without_extractor_untouched() {

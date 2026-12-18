@@ -389,8 +389,9 @@ mod m76_direct_clamp_tests {
         })
     }
 
-    /// 写面咽口（MCP 两形态同 schema）：`sources` 带保留提案指针 →
-    /// invalid_params + 文案点名条目 + 零行；其余 `lt:` 指针族照常入库。
+    /// direct 形态的保留指针拒绝（判定在工具层，两形态同为 invalid_params；
+    /// 网关形态见 tests/rest.rs）：两族、裸前缀、嵌套前缀、两族并存、混在
+    /// 普通条目里都拒——invalid_params + 文案点名条目 + 零行；其余照常入库。
     #[tokio::test]
     async fn memory_add_rejects_reserved_proposal_pointers() {
         use lingtai_types::model::{
@@ -442,6 +443,36 @@ mod m76_direct_clamp_tests {
             err.message
                 .contains("reserved proposal pointer prefix: lt:deprecate:x"),
             "文案：{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("reserved proposal pointer prefix: lt:deprecate:x"),
+            "文案：{}",
+            err.message
+        );
+        // 两族并存也拒，点名第一条保留指针
+        let err = srv
+            .memory_add(
+                add(vec![
+                    format!("{EDIT_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ"),
+                    format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ"),
+                ]),
+                bob.clone(),
+            )
+            .await
+            .err()
+            .expect("两族并存也拒");
+        assert_eq!(
+            err.code,
+            ErrorCode::INVALID_PARAMS,
+            "两族并存也是 invalid_params"
+        );
+        assert!(
+            err.message.contains(&format!(
+                "reserved proposal pointer prefix: {EDIT_PROPOSAL_POINTER_PREFIX}"
+            )),
+            "点名第一条保留指针：{}",
             err.message
         );
         assert!(

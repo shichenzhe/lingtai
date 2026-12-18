@@ -946,7 +946,9 @@ async fn set_status_with_expectation_guards_target_pinned() {
     );
 }
 
-/// 写面咽口：`sources` 带保留提案指针（两族、裸前缀、双前缀）的行在落库前
+/// 写面咽口：`sources` 带保留提案指针（两族、裸前缀、嵌套前缀、两族并存）
+/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族
+/// 照常。
 /// 拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族照常。
 #[tokio::test]
 async fn add_rejects_reserved_proposal_pointers() {
@@ -969,6 +971,11 @@ async fn add_rejects_reserved_proposal_pointers() {
     cases.push(vec![
         "file:a.md".to_string(),
         format!("{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}01AB"),
+    ]);
+    // 两族并存：点名第一条保留指针
+    cases.push(vec![
+        format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id),
+        format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{}", t.id),
     ]);
     for sources in cases {
         // 预期点名的条目 = 清单里第一条以保留前缀打头的（混在普通条目里也点名它）
@@ -1068,6 +1075,15 @@ async fn legacy_forged_cross_scope_proposal_is_rejected_on_approve() {
     assert_eq!(fresh.body, team_memory.body, "团队库的目标正文不动");
 }
 
+/// 静默读一行（不触 recency）——「被拒不触行 recency」断言的取数口。
+async fn quiet_row(lt: &Lingtai, id: &str) -> Memory {
+    lt.store
+        .get_memory_quiet(id)
+        .await
+        .unwrap()
+        .expect("行在场")
+}
+
 /// 编辑咽口：会改 `sources` 的编辑面（upsert 更新臂）把客户端的 source 并进
 /// 既有行后走 `update`——旧值里没有的保留提案指针拒；旧值自带的照常保留
 /// （存量行可编辑，合法提案行的 PATCH 沿用旧 sources 不被误拒）。
@@ -1083,8 +1099,8 @@ async fn update_rejects_new_reserved_proposal_pointer() {
         })
         .await
         .unwrap();
-
-    // 新增保留指针 → Invalid 且文案点名条目，行不动
+    // 新增保留指针 → Invalid 且文案点名条目，行不动、不触行 recency
+    let before = quiet_row(&lt, &row.id).await.last_accessed_at;
     for pointer in [
         format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id),
         format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{}", t.id),
@@ -1103,9 +1119,13 @@ async fn update_rejects_new_reserved_proposal_pointer() {
             "Invalid 且文案点名条目：{err:#}"
         );
     }
-    let fresh = lt.get(&row.id).await.unwrap().unwrap();
+    let fresh = quiet_row(&lt, &row.id).await;
     assert_eq!(fresh.sources, vec!["lt:".to_string()], "行不动");
     assert_eq!(fresh.body, row.body, "行不动");
+    assert_eq!(
+        fresh.last_accessed_at, before,
+        "被拒不触行 recency（旧值走静默读）"
+    );
 
     // 正向对照：普通 source 照常并入
     let mut m = default_episodic("personal:u1");
@@ -1130,4 +1150,23 @@ async fn update_rejects_new_reserved_proposal_pointer() {
     m.sources = legacy.sources.clone();
     let out = lt.update(&legacy.id, &m, "u1", "patch").await.unwrap();
     assert_eq!(out.sources, legacy.sources, "旧值自带的保留指针照常保留");
+
+    // 组合情形：旧值自带保留指针（存量伪造行），再新增另一个 → 拒并点名
+    // 新增的那条，不触行 recency（判成「旧值没有保留指针才拒」会漏掉这里）
+    let added = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{}", t.id);
+    let mut m = default_episodic("personal:u1");
+    m.sources = vec![legacy.sources[0].clone(), added.clone()];
+    let before = quiet_row(&lt, &legacy.id).await.last_accessed_at;
+    let err = lt
+        .update(&legacy.id, &m, "u1", "upsert")
+        .await
+        .expect_err("旧值有、再新增另一个保留指针应拒");
+    assert!(
+        matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
+            if s == &reserved_pointer_msg(&added)),
+        "Invalid 且点名新增的那条：{err:#}"
+    );
+    let fresh = quiet_row(&lt, &legacy.id).await;
+    assert_eq!(fresh.sources, legacy.sources, "行不动");
+    assert_eq!(fresh.last_accessed_at, before, "被拒不触行 recency");
 }

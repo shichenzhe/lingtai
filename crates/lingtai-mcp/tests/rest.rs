@@ -2741,3 +2741,117 @@ async fn rest_backend_search_as_since_until_passthrough() {
         .unwrap();
     assert!(out.hits.is_empty());
 }
+
+/// 网关形态（`lingtai local` = MemServer + RestBackend）的保留指针拒绝：
+/// 判定在工具层——`sources` 带保留提案指针时不出上游（`POST /api/memories`
+/// 零命中），答 INVALID_PARAMS 且文案点名条目；普通 source 照常出上游。
+/// 判定若只在领域咽口，网关会把上游 400 包成 internal_error。
+#[tokio::test]
+async fn rest_memory_add_rejects_reserved_pointer_in_tool_layer() -> anyhow::Result<()> {
+    use lingtai_types::model::{
+        DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg,
+    };
+    let server = MockServer::start().await;
+    let edit = format!("{EDIT_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let deprecate = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let cases: Vec<Vec<String>> = vec![
+        vec![edit.clone()],
+        vec![deprecate.clone()],
+        vec![format!(
+            "{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}x"
+        )],
+        vec!["file:a.md".to_string(), "lt:deprecate:x".to_string()],
+    ];
+    // 带保留指针的请求一次都不该出上游（命中即 verify 红）
+    for sources in &cases {
+        Mock::given(method("POST"))
+            .and(path("/api/memories"))
+            .and(matchers::body_partial_json(
+                serde_json::json!({ "sources": sources }),
+            ))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "upstream must not be reached"
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    // 正向对照：普通 source 照常出上游（应答带上游回的 sources）
+    let mut plain = dto_json("01JD6WQ0MV7Z2XK5N8YTF3ABCD");
+    plain["sources"] = serde_json::json!(["lt:file:a.md"]);
+    Mock::given(method("POST"))
+        .and(path("/api/memories"))
+        .and(matchers::body_partial_json(serde_json::json!({
+            "sources": ["lt:file:a.md"]
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(plain))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let backend = Arc::new(RestBackend {
+        base: reqwest::Url::parse(&server.uri())?,
+        auth_token: None,
+
+        timeout: None,
+    });
+    let ms = MemServer::new(backend, "personal:default");
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        ms.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+    let call = |sources: serde_json::Value| {
+        CallToolRequestParams::new("memory_add").with_arguments(
+            serde_json::json!({
+                "type": "episodic",
+                "body": "网关形态的写入正文",
+                "sources": sources,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+    };
+    for sources in &cases {
+        let named = sources
+            .iter()
+            .find(|s| {
+                s.starts_with(EDIT_PROPOSAL_POINTER_PREFIX)
+                    || s.starts_with(DEPRECATE_PROPOSAL_POINTER_PREFIX)
+            })
+            .expect("每条用例都带保留指针");
+        let err = match client.call_tool(call(serde_json::json!(sources))).await {
+            Err(rmcp::ServiceError::McpError(e)) => e,
+            Err(other) => panic!("{sources:?} 须是工具错，实际：{other}"),
+            Ok(_) => panic!("{sources:?} 须被拒绝"),
+        };
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{sources:?} 须 invalid_params：{err}"
+        );
+        assert!(
+            err.message.contains(&reserved_pointer_msg(named)),
+            "{sources:?} 文案点名条目：{}",
+            err.message
+        );
+    }
+
+    let got = client
+        .call_tool(call(serde_json::json!(["lt:file:a.md"])))
+        .await?;
+    let v = got.structured_content.expect("memory_add 结构化输出");
+    assert_eq!(
+        v["sources"],
+        serde_json::json!(["lt:file:a.md"]),
+        "普通 source 照常出上游，应答原样带回：{v}"
+    );
+
+    client.cancel().await?;
+    server_handle.await??;
+    // 拒绝的每条零命中、正向对照恰一次
+    server.verify().await;
+    Ok(())
+}
