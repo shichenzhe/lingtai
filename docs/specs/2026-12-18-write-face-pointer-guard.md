@@ -8,7 +8,7 @@
 
 1. 提案行由 `sources` 里的指针前缀唯一判定：`lingtai_types::model::{EDIT_PROPOSAL_POINTER_PREFIX, DEPRECATE_PROPOSAL_POINTER_PREFIX, proposal_kind_of}`（`crates/lingtai-types/src/model.rs:292-358`）。`proposal_kind_of` 对裸前缀（空 id 残形）与嵌套前缀（一条目里两个前缀相叠）答 `None`——按它判会漏掉这两种形态，写面须按**前缀**拒。（`proposal_kind_of` 注释里的「双前缀」另有所指——两条目各命中一族；本批一律称单条目相叠为「嵌套前缀」，终审 Minor M-2。）
 2. 合法提案行只有两个构造位：`propose_memory_edit` / `propose_memory_deprecation`（两后端；提案行 `scope = target.scope`）。批 N 四级的终审与定向复审核过，本批不重核。
-3. 所有写面的加行汇于 `MemoryService::add`（`crates/lingtai-memory/src/service.rs:66`）：门面 `Lingtai::add` / `add_reviewed`（`facade.rs:213` / `:223`）← REST save（`api/memories.rs:159`，经 `st.mcp.backend.add`）、MCP `memory_add` 两形态（`mcp/src/lib.rs:1012`、`direct.rs:261` / `:727`）、upsert-by-source 新建臂（`api/memories.rs:1280`）、dream 五处。生产里的 CLI 不直接调门面（初稿把 `local` ×4、`list_active`、`embed` 列为写面，不对——终审 Minor M-7）：`lingtai memory add` 经 MCP 后端（`sources` 恒空），`lingtai local` 是网关；源文件里 `lt.add(` 的其余调用点全在 `#[cfg(test)]` 模块里。
+3. 所有写面的加行汇于 `MemoryService::add`（`crates/lingtai-memory/src/service.rs:66`）：门面 `Lingtai::add` / `add_reviewed`（`facade.rs:213` / `:223`）← REST save（`api/memories.rs:159`，经 `st.mcp.backend.add`）、MCP `memory_add` 两形态（`mcp/src/lib.rs:1018`、`direct.rs:261` / `:732`）、upsert-by-source 新建臂（`api/memories.rs:1280`）、dream 五处。生产里的 CLI 不直接调门面（初稿把 `local` ×4、`list_active`、`embed` 列为写面，不对——终审 Minor M-7）：`lingtai memory add` 经 MCP 后端（`sources` 恒空），`lingtai local` 是网关；源文件里 `lt.add(` 的其余调用点全在 `#[cfg(test)]` 模块里。
 4. 会改 `sources` 的编辑面只有一个：upsert-by-source 的更新臂（`api/memories.rs:1206-1209` 把 `req.source` 并入后走 `lt.update`）。REST PATCH 沿用旧 `sources`（`:271`）；`update` 的其余调用方是 dream 的 profile 更新，不涉及提案指针。还有一处不经 `update` 却会整体改 `sources` 的（终审 Minor M-7 补）：rollback（`facade.rs:269` → `MemoryService::rollback` → 存储层 `rollback_memory`，快照整体覆盖）——它只能恢复该行历史上带过的值：守卫之前落库的伪造行回滚后仍是伪造行（批准由 apply 守卫拦），写面新行回滚不出保留指针。
 5. 写面对 `sources` 不校验保留前缀：现状可经 REST save / MCP `memory_add` / upsert 造出指向任一 id 的伪造提案行。改不了别处的记忆（批 N 四级的 apply 同 scope 守卫），但留四种旁效：留在本人待审队列；单开互斥不看 scope，堵住目标的合法提案；404 / 422 之差可探测 id 是否存在；单条 GET 的 `proposal_target_pinned` 回填读目标不看 scope（1 bit）。
 6. 测试面的涟漪（普查更正）：`lt:edit:` / `lt:deprecate:` 的字面量与常量名在测试里共 84 处，其中经写面造指针行的只有 `crates/lingtai-memory/tests/proposals.rs` 的两条——批 N 四级自己加的 `reviewed_add_with_proposal_pointer_stays_pending` 与 `forged_cross_scope_proposal_is_rejected_on_approve`。其余是 `propose_*` 合法流程的断言或纯函数用例；存储层用例在服务层之下，不受影响。批 N 四级规格 §七-1 写的「mcp（`lib_tests.rs` 19 处、`tests/direct.rs` 9 处等）与 server 测试多处用指针造数据」是按字面量计数得出的，不实。
@@ -24,13 +24,13 @@
 5. **删一段不可达代码**：`add_reviewed` 里「带提案指针的行留 pending」的守卫（批 N 四级加）——`add` 先拒，它不再可达。
 6. **存量伪造行不动数据**：批准仍由 apply 事务的同 scope 守卫拒（422）。
 7. **wire 变化**：`sources` 带保留指针条目的 save / `memory_add` / upsert，由「落 pending（或并入既有行）」变为 400 / `invalid_params`，文案点名该条目。
-8. **工具层同答**（终审 I-1）：`MemServer::memory_add` 在调后端之前用同一对函数判定，命中即 `invalid_params`——`lingtai local` 网关与 direct 形态同答；顺带让带保留指针的长正文不再先花一次抽取调用（终审 Minor M-6）。领域咽口保留作纵深。次序同 REST save：授权门在前。
+8. **工具层同答**（终审 I-1）：`MemServer::memory_add` 在调后端之前用同一对函数判定，命中即 `invalid_params`——`lingtai local` 网关与 direct 形态同答；顺带让带保留指针的长正文不再先花一次抽取调用（终审 Minor M-6）。领域咽口保留作纵深。次序同 REST save：授权门在前。REST save 不经工具层（处理函数直达 `st.mcp.backend.add`），所以 `DirectBackend::add` 入口另有一道同样的判定——先于抽取与置信度判定（定向复审 Minor-5：此前 REST save 仍先花一次判定调用才 400）。
 
 ## 三、边界
 
-- 只拒两个提案指针前缀；`lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:` 与普通串照常。**只保留提案两族**是裁定（终审 Minor M-9 入档）：它们是单开互斥与 apply 的判据；其余 `lt:` 族客户端可写，伪造只伤伪造者自己的行——指针回溯按承载行的属主 / 请求者收窄，dream 侧只动承载行（architecture 两语的已知边界）。
+- 只拒两个提案指针前缀；`lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:` 与普通串照常。**只保留提案两族是本批的范围裁定，不是「其余族伪造无害」**（终审 Minor M-9 的初稿写成了后者，定向复审 Important-1 订正）：其余 `lt:` 族在 dream 与合规面有**不看 scope 的按前缀消费位**，伪造它们能产生跨 scope 效应——`lt:e:<他人原件 id>` 让升格轮归档他人 active、未置顶的 episodic 原件（`upgrade.rs` 的 `reconcile_archived`）；升格 / 晋升 / 泛化的判重探测会被任意 scope 里的伪造指针挡住，该原件不再被蒸馏或晋升；`lt:profile:<用户>` 让画像轮的单键探测先探到伪造者的行并把它当作既有画像条目更新（落点迁到目标用户的 scope）；`lt:t:` 指针让他人该 session 的转录豁免保留期清理。这是基线既有的提权面，本批零回归、也没有收它；处置记 §七置顶（消费位加属主过滤；写面是否整族保留 `lt:` 交仓库主人裁定）。指针回溯面（检索的事件日期面、转录指针读）按承载行属主 / 请求者收窄，不在此列。
 - 存储层 `add_memory` / `update_memory` 不校验：`propose_*` 与测试夹具在那一层造合法提案行。
-- 存量伪造行（终审 I-2）：不动数据；批准仍由 apply 守卫拦，但其余旁效对存量行持续成立——留属主待审队列、跨 scope 占目标的单开互斥（互斥查询不看 scope，目标所在 scope 的 admin 无权解除）、`proposal_target_pinned` 回填读目标（1 bit，归档也消不掉）。两条读路径的修复与巡检记 §七，紧随其后另开一批。
+- 存量伪造行（终审 I-2）：不动数据；批准仍由 apply 守卫拦，但其余旁效对存量行持续成立。pending 形态的（经 save / `memory_add` 造出）留在属主待审队列、跨 scope 占目标的单开互斥（互斥查询不看 scope，目标所在 scope 的 admin 无权解除）；active 形态的（经 upsert 造出——写面直接落 active）不占互斥、但可检索；两种形态的 `proposal_target_pinned` 回填都读目标（1 bit，归档也消不掉）。读路径修复与巡检记 §七。
 - 不做、记后续账：`/status` 在 apply 前对目标行再判 Admin（入站已拒，探测需要一枚存量伪造行）；越权尝试留痕（入站拒绝是入参校验失败，按业界惯例不进安全审计）；`memory_add` 的 `sources` 参数描述与工具描述（prompt 面，须附行为证据）；`source_view.rs` 的指针族字面量换常量（既有）。
 - Web UI 无新文案（400 走既有错误展示），无 i18n 新键；零 schema、零依赖。
 

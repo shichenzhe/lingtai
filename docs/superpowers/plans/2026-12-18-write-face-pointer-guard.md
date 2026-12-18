@@ -198,9 +198,8 @@ rtk proxy git -C <检出> status --short
 
 ````rust
 /// 写面咽口：`sources` 带保留提案指针（两族、裸前缀、嵌套前缀、两族并存）
-/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族
-/// 照常。
-/// 拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族照常。
+/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:`
+/// 指针族照常。
 #[tokio::test]
 async fn add_rejects_reserved_proposal_pointers() {
     let dir = tempdir();
@@ -788,6 +787,7 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    let t = make_target(&app, "只读次序用例的目标记忆，长度足够通过校验").await;
     let resp = bearer(
         &app,
         BOOTSTRAP,
@@ -797,6 +797,9 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "ACL 限 reader 应落行");
+    // 夹具自证：bob 对 personal:default 确有读权（读得到夹具的目标行）
+    let resp = bearer(&app, &bob, "GET", &format!("/api/memories/{t}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "reader 读得到目标 scope");
     let call = |source: &str| {
         format!(
             r#"{{"source":"{source}","scope":"personal:default","body":"只读用户的写入正文，长度足够通过校验","mtime":9999999999.0}}"#
@@ -831,10 +834,13 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
         "普通 source 仍被 writer 门拒：{}",
         body_string(resp).await
     );
-    assert!(
-        rows_in(&lt, "personal:bob").await.is_empty(),
-        "两都被拒，零行"
+    // 两都被拒：请求写的 scope 里只有夹具的目标行，bob 的本人库零行
+    assert_eq!(
+        rows_in(&lt, "personal:default").await.len(),
+        1,
+        "personal:default 零新行"
     );
+    assert!(rows_in(&lt, "personal:bob").await.is_empty(), "本人库零行");
 }
 ````
 
@@ -905,12 +911,6 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
             "文案：{}",
             err.message
         );
-        assert!(
-            err.message
-                .contains("reserved proposal pointer prefix: lt:deprecate:x"),
-            "文案：{}",
-            err.message
-        );
         // 两族并存也拒，点名第一条保留指针
         let err = srv
             .memory_add(
@@ -944,6 +944,10 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
             "拒绝零写入"
         );
 
+        // 空数组与不传等价：照常入库
+        let mut plain = add_params(None);
+        plain.0.sources = Some(vec![]);
+        srv.memory_add(plain, bob.clone()).await.unwrap();
         // 正向对照：其余指针族与普通 source 照常入库
         let sources = [
             "lt:t:mac-1:s-1",
@@ -1072,7 +1076,7 @@ A row whose `sources` carries a proposal pointer (`lt:edit:` / `lt:deprecate:`) 
 ````
 
 ````md
-A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) never lands at all: the write face rejects it before the row exists (`400`, nothing written — see the edit-proposal notes below).
+A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) never lands at all: the write face rejects it before the row exists (`400`, nothing written — checked at the backend entry, before extraction and confidence judging, so no model call is spent; see the edit-proposal notes below).
 ````
 
 
@@ -1095,7 +1099,7 @@ Write-face rows carrying a proposal pointer (`lt:edit:` / `lt:deprecate:`) never
 ````
 
 ````md
-Since 2026-12-19 the write faces reject a reserved proposal pointer outright: REST save, MCP `memory_add` (both forms) and upsert-by-source answer `400` / `invalid_params` when a `sources` entry starts with `lt:edit:` or `lt:deprecate:` (the bare prefix and a nested prefix included), naming the entry — proposal rows are born only through `propose_*`. On MCP the check is made in the tool layer, so the `lingtai local` gateway answers `invalid_params` as well, not the `internal_error` it gives an upstream rejection. PATCH never adds one (it reuses the row's existing `sources`). A forged row that predates the guard stays in the ledger untouched: approval is still stopped by the same-scope check above, but its other side effects remain — it sits in its owner's pending review queue, holds the one-open-proposal mutex on its target whichever scope that target is in, and the `proposal_target_pinned` backfill still reads the target for it (one bit). The read paths are on the follow-up list (spec `docs/specs/2026-12-18-write-face-pointer-guard.md` §7).
+Since 2026-12-19 the write faces reject a reserved proposal pointer outright: REST save, MCP `memory_add` (both forms) and upsert-by-source answer `400` / `invalid_params` when a `sources` entry starts with `lt:edit:` or `lt:deprecate:` (the bare prefix and a nested prefix included), naming the entry — proposal rows are born only through `propose_*`. On MCP the check is made in the tool layer, so the `lingtai local` gateway answers `invalid_params` as well, not the `internal_error` it gives an upstream rejection. PATCH never adds one (it reuses the row's existing `sources`). A forged row that predates the guard stays in the ledger untouched: approval is still stopped by the same-scope check above, but its other side effects remain — a pending one sits in its owner's review queue and holds the one-open-proposal mutex on its target whichever scope that target is in, one created active through upsert is searchable, and for both the `proposal_target_pinned` backfill (single GET and list) still reads the target (one bit). They are listed under known boundaries in architecture §10; the read-path fix is on the follow-up list.
 ````
 
 
@@ -1117,7 +1121,7 @@ atomic facts (additive `extracted_ids`); a `sources` entry starting with a reser
 ````
 
 ````md
-`sources` 带保留提案指针（`lt:edit:` / `lt:deprecate:`）的写入根本落不了库：写面在行存在之前就拒（`400`、零写入——见下文 edit-proposal 小节）。
+`sources` 带保留提案指针（`lt:edit:` / `lt:deprecate:`）的写入根本落不了库：写面在行存在之前就拒（`400`、零写入——判定在后端入口，先于抽取与置信度判定，不花模型调用；见下文 edit-proposal 小节）。
 ````
 
 
@@ -1140,7 +1144,7 @@ atomic facts (additive `extracted_ids`); a `sources` entry starting with a reser
 ````
 
 ````md
-2026-12-19 起写面直接拒绝保留的提案指针：REST save、MCP `memory_add`（两形态）与 upsert-by-source 遇 `sources` 里以 `lt:edit:` 或 `lt:deprecate:` 打头的条目（含裸前缀与嵌套前缀）答 `400` / `invalid_params`，文案点名该条目——提案行只经 `propose_*` 出生。MCP 的判定在工具层，所以 `lingtai local` 网关同样答 `invalid_params`（而不是它对上游拒绝一贯答的 `internal_error`）。PATCH 沿用行上既有的 `sources`，不会新增。守卫之前落库的伪造行留在底账里不动：批准仍被上面的同 scope 检查拦下，但其余旁效还在——它留在属主的待审队列里、占着目标行上的单开互斥（不论目标在哪个 scope）、单条与列表的 `proposal_target_pinned` 回填仍会为它读目标（1 bit）。两条读路径的修复记在后续账（规格 `docs/specs/2026-12-18-write-face-pointer-guard.md` §七）。
+2026-12-19 起写面直接拒绝保留的提案指针：REST save、MCP `memory_add`（两形态）与 upsert-by-source 遇 `sources` 里以 `lt:edit:` 或 `lt:deprecate:` 打头的条目（含裸前缀与嵌套前缀）答 `400` / `invalid_params`，文案点名该条目——提案行只经 `propose_*` 出生。MCP 的判定在工具层，所以 `lingtai local` 网关同样答 `invalid_params`（而不是它对上游拒绝一贯答的 `internal_error`）。PATCH 沿用行上既有的 `sources`，不会新增。守卫之前落库的伪造行留在底账里不动：批准仍被上面的同 scope 检查拦下，但其余旁效还在——pending 形态的留在属主的待审队列里、占着目标行上的单开互斥（不论目标在哪个 scope）；经 upsert 造出的 active 形态可检索；两种形态的单条与列表 `proposal_target_pinned` 回填都仍会为它读目标（1 bit）。清单见 architecture §10 已知边界，读路径修复记在后续账。
 ````
 
 
@@ -1162,7 +1166,7 @@ A row whose `sources` carries a proposal pointer (`lt:edit:` / `lt:deprecate:` �
 ````
 
 ````md
-A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) never gets this far: `MemoryService::add` — the choke point every write face funnels through — rejects it before the ledger write, and `MemoryService::update` rejects a reserved pointer the old row did not already carry (`CoreError::Invalid`, since 2026-12-19); MCP checks the same pair in the tool layer before any backend is reached, so both transports answer `invalid_params` and a long body carrying a reserved pointer never spends the extraction call. Proposal rows are born only through `propose_*`, so the only automatic apply of a proposal is the proposal auto-review below, which carries the pin precondition.
+A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) never gets this far: `MemoryService::add` — the choke point every write face funnels through — rejects it before the ledger write, and `MemoryService::update` rejects a reserved pointer the old row did not already carry (`CoreError::Invalid`, since 2026-12-19); the direct backend checks it again at its own entry (`DirectBackend::add` — the path REST save takes), before extraction and confidence judging, so a rejected write never spends a model call; MCP checks the same pair in the tool layer before any backend is reached, so both forms answer `invalid_params`. Proposal rows are born only through `propose_*`, so the only automatic apply of a proposal is the proposal auto-review below, which carries the pin precondition.
 ````
 
 
@@ -1173,7 +1177,7 @@ A write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:de
 ````
 
 ````md
-`sources` 里带保留提案指针（`lt:edit:` / `lt:deprecate:`）的写入走不到这里：所有写面汇于的 `MemoryService::add` 在落库前就拒，`MemoryService::update` 拒旧值里没有的保留指针（`CoreError::Invalid`，2026-12-19 起）；MCP 在调后端之前用同一对函数在工具层判，两形态同答 `invalid_params`，带保留指针的长正文也不会先花掉一次抽取调用。提案行只经 `propose_*` 出生，所以提案的自动应用只有下文的提案自动审一条路，且带置顶前置条件。
+`sources` 里带保留提案指针（`lt:edit:` / `lt:deprecate:`）的写入走不到这里：所有写面汇于的 `MemoryService::add` 在落库前就拒，`MemoryService::update` 拒旧值里没有的保留指针（`CoreError::Invalid`，2026-12-19 起）；direct 后端在自己的入口（`DirectBackend::add`——REST save 走的就是这里）再判一次，先于抽取与置信度判定，被拒的写入不花模型调用；MCP 在调后端之前用同一对函数在工具层判，两形态同答 `invalid_params`。提案行只经 `propose_*` 出生，所以提案的自动应用只有下文的提案自动审一条路，且带置顶前置条件。
 ````
 
 
@@ -1207,7 +1211,7 @@ and the guard keeps that scope equal to the target's.
 
 ````md
 and the guard keeps that scope equal to the target's.
-15. **Announced wire tightening on the write faces** (2026-12-19, the write-face pointer guard batch): a write whose `sources` carries a reserved proposal pointer — an entry starting with `lt:edit:` or `lt:deprecate:`, the bare prefix and a nested prefix included — is rejected instead of landing pending. REST save and upsert-by-source answer `400`, MCP `memory_add` (both forms) answers `invalid_params` — the check is made in the tool layer, so the `lingtai local` gateway does not turn it into the `internal_error` it gives an upstream rejection; the message names the offending entry and nothing is written. upsert-by-source rejects at the entry, before its existence probe. PATCH is unaffected (it reuses the row's existing `sources`). The proposal auto-review is unaffected: proposal rows are born only through `propose_*`. A forged row that predates this item stays in the ledger untouched: approval is still rejected by item 14's same-scope guard (422), but its other side effects remain (it stays in its owner's pending queue, holds the one-open-proposal mutex on its target across scopes, and the `proposal_target_pinned` backfill still reads the target for it).
+15. **Announced wire tightening on the write faces** (2026-12-19, the write-face pointer guard batch): a write whose `sources` carries a reserved proposal pointer — an entry starting with `lt:edit:` or `lt:deprecate:`, the bare prefix and a nested prefix included — is rejected instead of landing pending. REST save and upsert-by-source answer `400`, MCP `memory_add` (both forms) answers `invalid_params` — the check is made in the tool layer, so the `lingtai local` gateway does not turn it into the `internal_error` it gives an upstream rejection; the message names the offending entry and nothing is written. upsert-by-source rejects at the entry, before its existence probe. PATCH is unaffected (it reuses the row's existing `sources`). The proposal auto-review is unaffected: proposal rows are born only through `propose_*`. A forged row that predates this item stays in the ledger untouched: approval is still rejected by item 14's same-scope guard (422), but its other side effects remain (a pending one stays in its owner's review queue and holds the one-open-proposal mutex on its target across scopes; one created active through upsert is searchable; for both the `proposal_target_pinned` backfill still reads the target).
 ````
 
 
@@ -1219,7 +1223,7 @@ and the guard keeps that scope equal to the target's.
 
 ````md
 守卫让那个 scope 恒等于目标所在 scope。
-15. **写面的预告性收紧**（2026-12-19，写面拒绝保留的提案指针批）：`sources` 带保留提案指针的写入——以 `lt:edit:` 或 `lt:deprecate:` 打头的条目，含裸前缀与嵌套前缀——由「落 pending」改为拒绝。REST save 与 upsert-by-source 答 `400`，MCP `memory_add`（两形态）答 `invalid_params`——判定在工具层，`lingtai local` 网关不会像对上游拒绝那样把它包成 `internal_error`；文案点名该条目，零写入。upsert-by-source 在入口即拒，先于判存探测。PATCH 不受影响（沿用行上既有的 `sources`）。提案自动审不受影响：提案行只经 `propose_*` 出生。本条之前落库的伪造行留在底账里不动：批准时仍被第 14 条的同 scope 守卫拒（422），但其余旁效还在（留在属主的待审队列里、跨 scope 占着目标行上的单开互斥、`proposal_target_pinned` 回填仍会为它读目标）。
+15. **写面的预告性收紧**（2026-12-19，写面拒绝保留的提案指针批）：`sources` 带保留提案指针的写入——以 `lt:edit:` 或 `lt:deprecate:` 打头的条目，含裸前缀与嵌套前缀——由「落 pending」改为拒绝。REST save 与 upsert-by-source 答 `400`，MCP `memory_add`（两形态）答 `invalid_params`——判定在工具层，`lingtai local` 网关不会像对上游拒绝那样把它包成 `internal_error`；文案点名该条目，零写入。upsert-by-source 在入口即拒，先于判存探测。PATCH 不受影响（沿用行上既有的 `sources`）。提案自动审不受影响：提案行只经 `propose_*` 出生。本条之前落库的伪造行留在底账里不动：批准时仍被第 14 条的同 scope 守卫拒（422），但其余旁效还在（pending 形态的留在属主待审队列里、跨 scope 占着目标行上的单开互斥；经 upsert 造出的 active 形态可检索；两种形态的 `proposal_target_pinned` 回填都仍会为它读目标）。
 ````
 
 
@@ -1637,6 +1641,7 @@ async fn rest_memory_add_rejects_reserved_pointer_in_tool_layer() -> anyhow::Res
 /// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了
 /// `DirectBackend::add` 的抽取分支——判定若只在领域咽口，带指针的长正文
 /// 会先花掉一次 LLM 拆分才被拒（这里钉住：`/chat/completions` 零命中）。
+/// 页内正向对照：同一装配换成普通 source 的长正文会花一次抽取。
 #[tokio::test]
 async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
     use lingtai_types::model::{EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
@@ -1663,6 +1668,8 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
         },
     );
     let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    // 抽取器槽位留在手上：页内正向对照要换抽取器（后端随后被 Arc 包进服务器）
+    let slot = b.extractor_slot();
     let ms = MemServer::new(Arc::new(b), "personal:default");
     let (srv_tx, cli_tx) = tokio::io::duplex(4096);
     let srv = tokio::spawn(async move {
@@ -1704,13 +1711,59 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
         "零写入"
     );
 
+    // 页内正向对照：换上指向另一个假 chat 的抽取器——普通 source 的长正文
+    // 照常花一次抽取并拆成多行（夹具自证：抽取器确实接在这条装配上）
+    let llm2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content":
+                "[{\"body\":\"拆分事实一的正文内容足够长\",\"type\":\"semantic\",\"tags\":[]},{\"body\":\"拆分事实二的正文内容足够长\",\"type\":\"semantic\",\"tags\":[]}]"}}]
+        })))
+        .expect(1)
+        .mount(&llm2)
+        .await;
+    let cfg2 = ChatCfg {
+        base_url: llm2.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(AddExtractor::new(
+        ChatClient::new(&cfg2).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    )));
+    let got = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("memory_add").with_arguments(
+                serde_json::json!({
+                    "type": "episodic",
+                    "body": long_body(),
+                    "sources": ["lt:file:a.md"],
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    let v = got.structured_content.expect("memory_add 结构化输出");
+    assert_eq!(
+        v["extracted_ids"].as_array().map(|a| a.len()),
+        Some(2),
+        "普通 source 的长正文照常抽取：{v}"
+    );
+
     client.cancel().await?;
     srv.await?;
-    // 抽取调用一次都没发生
+    // 保留指针那次零命中；正向对照恰一次
     llm.verify().await;
+    llm2.verify().await;
     Ok(())
 }
-
 ````
 
 
@@ -1781,8 +1834,8 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
 
 ````rust
 /// 写面咽口：`sources` 带保留提案指针（两族、裸前缀、嵌套前缀、两族并存）
-/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族
-/// 照常。
+/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:`
+/// 指针族照常。
 ````
 
 
@@ -1924,6 +1977,7 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    let t = make_target(&app, "只读次序用例的目标记忆，长度足够通过校验").await;
     let resp = bearer(
         &app,
         BOOTSTRAP,
@@ -1933,6 +1987,9 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "ACL 限 reader 应落行");
+    // 夹具自证：bob 对 personal:default 确有读权（读得到夹具的目标行）
+    let resp = bearer(&app, &bob, "GET", &format!("/api/memories/{t}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "reader 读得到目标 scope");
     let call = |source: &str| {
         format!(
             r#"{{"source":"{source}","scope":"personal:default","body":"只读用户的写入正文，长度足够通过校验","mtime":9999999999.0}}"#
@@ -1967,10 +2024,13 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
         "普通 source 仍被 writer 门拒：{}",
         body_string(resp).await
     );
-    assert!(
-        rows_in(&lt, "personal:bob").await.is_empty(),
-        "两都被拒，零行"
+    // 两都被拒：请求写的 scope 里只有夹具的目标行，bob 的本人库零行
+    assert_eq!(
+        rows_in(&lt, "personal:default").await.len(),
+        1,
+        "personal:default 零新行"
     );
+    assert!(rows_in(&lt, "personal:bob").await.is_empty(), "本人库零行");
 }
 ````
 
@@ -2046,8 +2106,9 @@ use lingtai_types::model::{ProposalPatch, reserved_pointer_msg, reserved_proposa
 
 ````rust
         // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
-        // propose_* 恒落在目标同 scope；跨 scope 的只可能是写面开始拒绝
-        // 保留指针之前的存量伪造行——批准权查的是提案行所在 scope）
+        // propose_* 恒落在目标同 scope；跨 scope 的是写面拒绝保留指针之前
+        // 的存量伪造行，或目标 / 提案行事后被迁了 scope——批准权查的是
+        // 提案行所在 scope）
 ````
 
 
@@ -2061,8 +2122,9 @@ use lingtai_types::model::{ProposalPatch, reserved_pointer_msg, reserved_proposa
 
 ````rust
         // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
-        // propose_* 恒落在目标同 scope；跨 scope 的只可能是写面开始拒绝
-        // 保留指针之前的存量伪造行——批准权查的是提案行所在 scope）
+        // propose_* 恒落在目标同 scope；跨 scope 的是写面拒绝保留指针之前
+        // 的存量伪造行，或目标 / 提案行事后被迁了 scope——批准权查的是
+        // 提案行所在 scope）
 ````
 
 
@@ -2145,7 +2207,7 @@ A forged row that predates the guard stays in the ledger untouched and is still 
 ````
 
 ````md
-A forged row that predates the guard stays in the ledger untouched: approval is still stopped by the same-scope check above, but its other side effects remain — it sits in its owner's pending review queue, holds the one-open-proposal mutex on its target whichever scope that target is in, and the `proposal_target_pinned` backfill still reads the target for it (one bit). The read paths are on the follow-up list (spec `docs/specs/2026-12-18-write-face-pointer-guard.md` §7).
+A forged row that predates the guard stays in the ledger untouched: approval is still stopped by the same-scope check above, but its other side effects remain — a pending one sits in its owner's review queue and holds the one-open-proposal mutex on its target whichever scope that target is in, one created active through upsert is searchable, and for both the `proposal_target_pinned` backfill (single GET and list) still reads the target (one bit). They are listed under known boundaries in architecture §10; the read-path fix is on the follow-up list.
 ````
 
 
@@ -2189,7 +2251,7 @@ is rejected (`invalid_params`, nothing written — checked in the tool layer, so
 ````
 
 ````md
-守卫之前落库的伪造行留在底账里不动：批准仍被上面的同 scope 检查拦下，但其余旁效还在——它留在属主的待审队列里、占着目标行上的单开互斥（不论目标在哪个 scope）、单条与列表的 `proposal_target_pinned` 回填仍会为它读目标（1 bit）。两条读路径的修复记在后续账（规格 `docs/specs/2026-12-18-write-face-pointer-guard.md` §七）。
+守卫之前落库的伪造行留在底账里不动：批准仍被上面的同 scope 检查拦下，但其余旁效还在——pending 形态的留在属主的待审队列里、占着目标行上的单开互斥（不论目标在哪个 scope）；经 upsert 造出的 active 形态可检索；两种形态的单条与列表 `proposal_target_pinned` 回填都仍会为它读目标（1 bit）。清单见 architecture §10 已知边界，读路径修复记在后续账。
 ````
 
 
@@ -2244,7 +2306,7 @@ A forged row that predates this item stays in the ledger untouched and is still 
 ````
 
 ````md
-A forged row that predates this item stays in the ledger untouched: approval is still rejected by item 14's same-scope guard (422), but its other side effects remain (it stays in its owner's pending queue, holds the one-open-proposal mutex on its target across scopes, and the `proposal_target_pinned` backfill still reads the target for it).
+A forged row that predates this item stays in the ledger untouched: approval is still rejected by item 14's same-scope guard (422), but its other side effects remain (a pending one stays in its owner's review queue and holds the one-open-proposal mutex on its target across scopes; one created active through upsert is searchable; for both the `proposal_target_pinned` backfill still reads the target).
 ````
 
 
@@ -2277,7 +2339,7 @@ A forged row that predates this item stays in the ledger untouched: approval is 
 ````
 
 ````md
-本条之前落库的伪造行留在底账里不动：批准时仍被第 14 条的同 scope 守卫拒（422），但其余旁效还在（留在属主的待审队列里、跨 scope 占着目标行上的单开互斥、`proposal_target_pinned` 回填仍会为它读目标）。
+本条之前落库的伪造行留在底账里不动：批准时仍被第 14 条的同 scope 守卫拒（422），但其余旁效还在（pending 形态的留在属主待审队列里、跨 scope 占着目标行上的单开互斥；经 upsert 造出的 active 形态可检索；两种形态的 `proposal_target_pinned` 回填都仍会为它读目标）。
 ````
 
 
@@ -2288,7 +2350,7 @@ A forged row that predates this item stays in the ledger untouched: approval is 
 ````
 
 ````md
-- **Upgrade note — 2026-12-19, the write-face pointer guard batch**: no config key, tool name, parameter, or event kind changed and nothing fails at startup, but one announced tightening takes effect (the recorded exception: [frozen-contracts.md](frozen-contracts.md) item 15): a write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) now answers `400` / MCP `invalid_params` instead of landing pending — REST save, upsert-by-source and MCP `memory_add` on both transports. Only a client bug or a forgery attempt sends such an entry; proposals are made through `memory_edit` / `memory_deprecate` or the REST edit-proposal routes. No data is migrated: forged rows that predate the upgrade stay in the ledger and are still blocked on approval (422).
+- **Upgrade note — 2026-12-19, the write-face pointer guard batch**: no config key, tool name, parameter, or event kind changed and nothing fails at startup, but one announced tightening takes effect (the recorded exception: [frozen-contracts.md](frozen-contracts.md) item 15): a write whose `sources` carries a reserved proposal pointer (`lt:edit:` / `lt:deprecate:`) now answers `400` / MCP `invalid_params` instead of landing pending — REST save, upsert-by-source and MCP `memory_add` in both forms. Only a client bug or a forgery attempt sends such an entry; proposals are made through `memory_edit` / `memory_deprecate` or the REST proposal routes. No data is migrated: forged rows that predate the upgrade stay in the ledger and are still blocked on approval (422).
 ````
 
 
@@ -2299,7 +2361,7 @@ A forged row that predates this item stays in the ledger untouched: approval is 
 ````
 
 ````md
-- **升级须知——2026-12-19，写面拒绝保留的提案指针批**：没有增删配置键、工具名、参数与事件种类，启动不会失败，但有一处通告式收紧生效（破例记档见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md) 第 15 条）：`sources` 带保留提案指针（`lt:edit:` / `lt:deprecate:`）的写入由「落 pending」改为答 `400` / MCP `invalid_params`——REST save、upsert-by-source 与两种传输上的 MCP `memory_add`。只有客户端 bug 或伪造尝试才会送这种条目；提案走 `memory_edit` / `memory_deprecate` 或 REST 的提案路由。不做数据迁移：升级之前落库的伪造行留在底账里，批准时仍被拒（422）。
+- **升级须知——2026-12-19，写面拒绝保留的提案指针批**：没有增删配置键、工具名、参数与事件种类，启动不会失败，但有一处通告式收紧生效（破例记档见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md) 第 15 条）：`sources` 带保留提案指针（`lt:edit:` / `lt:deprecate:`）的写入由「落 pending」改为答 `400` / MCP `invalid_params`——REST save、upsert-by-source 与两形态的 MCP `memory_add`。只有客户端 bug 或伪造尝试才会送这种条目；提案走 `memory_edit` / `memory_deprecate` 或 REST 的提案路由。不做数据迁移：升级之前落库的伪造行留在底账里，批准时仍被拒（422）。
 ````
 
 
@@ -2310,7 +2372,7 @@ rejects a reserved pointer the old row did not already carry (`CoreError::Invali
 ````
 
 ````md
-rejects a reserved pointer the old row did not already carry (`CoreError::Invalid`, since 2026-12-19); MCP checks the same pair in the tool layer before any backend is reached, so both transports answer `invalid_params` and a long body carrying a reserved pointer never spends the extraction call.
+rejects a reserved pointer the old row did not already carry (`CoreError::Invalid`, since 2026-12-19); the direct backend checks it again at its own entry (`DirectBackend::add` — the path REST save takes), before extraction and confidence judging, so a rejected write never spends a model call; MCP checks the same pair in the tool layer before any backend is reached, so both forms answer `invalid_params`.
 ````
 
 
@@ -2332,7 +2394,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 ````md
-拒旧值里没有的保留指针（`CoreError::Invalid`，2026-12-19 起）；MCP 在调后端之前用同一对函数在工具层判，两形态同答 `invalid_params`，带保留指针的长正文也不会先花掉一次抽取调用。
+拒旧值里没有的保留指针（`CoreError::Invalid`，2026-12-19 起）；direct 后端在自己的入口（`DirectBackend::add`——REST save 走的就是这里）再判一次，先于抽取与置信度判定，被拒的写入不花模型调用；MCP 在调后端之前用同一对函数在工具层判，两形态同答 `invalid_params`。
 ````
 
 
@@ -2410,7 +2472,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 
 ````md
 由「落 pending（或并入既有行）」变为 400 / `invalid_params`，文案点名该条目。
-8. **工具层同答**（终审 I-1）：`MemServer::memory_add` 在调后端之前用同一对函数判定，命中即 `invalid_params`——`lingtai local` 网关与 direct 形态同答；顺带让带保留指针的长正文不再先花一次抽取调用（终审 Minor M-6）。领域咽口保留作纵深。次序同 REST save：授权门在前。
+8. **工具层同答**（终审 I-1）：`MemServer::memory_add` 在调后端之前用同一对函数判定，命中即 `invalid_params`——`lingtai local` 网关与 direct 形态同答；顺带让带保留指针的长正文不再先花一次抽取调用（终审 Minor M-6）。领域咽口保留作纵深。次序同 REST save：授权门在前。REST save 不经工具层（处理函数直达 `st.mcp.backend.add`），所以 `DirectBackend::add` 入口另有一道同样的判定——先于抽取与置信度判定（定向复审 Minor-5：此前 REST save 仍先花一次判定调用才 400）。
 ````
 
 
@@ -2421,7 +2483,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 ````md
-- 只拒两个提案指针前缀；`lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:` 与普通串照常。**只保留提案两族**是裁定（终审 Minor M-9 入档）：它们是单开互斥与 apply 的判据；其余 `lt:` 族客户端可写，伪造只伤伪造者自己的行——指针回溯按承载行的属主 / 请求者收窄，dream 侧只动承载行（architecture 两语的已知边界）。
+- 只拒两个提案指针前缀；`lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:` 与普通串照常。**只保留提案两族是本批的范围裁定，不是「其余族伪造无害」**（终审 Minor M-9 的初稿写成了后者，定向复审 Important-1 订正）：其余 `lt:` 族在 dream 与合规面有**不看 scope 的按前缀消费位**，伪造它们能产生跨 scope 效应——`lt:e:<他人原件 id>` 让升格轮归档他人 active、未置顶的 episodic 原件（`upgrade.rs` 的 `reconcile_archived`）；升格 / 晋升 / 泛化的判重探测会被任意 scope 里的伪造指针挡住，该原件不再被蒸馏或晋升；`lt:profile:<用户>` 让画像轮的单键探测先探到伪造者的行并把它当作既有画像条目更新（落点迁到目标用户的 scope）；`lt:t:` 指针让他人该 session 的转录豁免保留期清理。这是基线既有的提权面，本批零回归、也没有收它；处置记 §七置顶（消费位加属主过滤；写面是否整族保留 `lt:` 交仓库主人裁定）。指针回溯面（检索的事件日期面、转录指针读）按承载行属主 / 请求者收窄，不在此列。
 ````
 
 
@@ -2432,7 +2494,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 ````md
-- 存量伪造行（终审 I-2）：不动数据；批准仍由 apply 守卫拦，但其余旁效对存量行持续成立——留属主待审队列、跨 scope 占目标的单开互斥（互斥查询不看 scope，目标所在 scope 的 admin 无权解除）、`proposal_target_pinned` 回填读目标（1 bit，归档也消不掉）。两条读路径的修复与巡检记 §七，紧随其后另开一批。
+- 存量伪造行（终审 I-2）：不动数据；批准仍由 apply 守卫拦，但其余旁效对存量行持续成立。pending 形态的（经 save / `memory_add` 造出）留在属主待审队列、跨 scope 占目标的单开互斥（互斥查询不看 scope，目标所在 scope 的 admin 无权解除）；active 形态的（经 upsert 造出——写面直接落 active）不占互斥、但可检索；两种形态的 `proposal_target_pinned` 回填都读目标（1 bit，归档也消不掉）。读路径修复与巡检记 §七。
 - 不做、记后续账：`/status` 在 apply 前对目标行再判 Admin（入站已拒，探测需要一枚存量伪造行）；越权尝试留痕（入站拒绝是入参校验失败，按业界惯例不进安全审计）；`memory_add` 的 `sources` 参数描述与工具描述（prompt 面，须附行为证据）；`source_view.rs` 的指针族字面量换常量（既有）。
 ````
 
@@ -2458,6 +2520,783 @@ rtk proxy git -C <检出> status --short
 ```
 
 提交信息见附录 A 的第 7 条；提交后核对：分支是 `write-face-pointer-guard`、父提交是上一步的提交、status 干净。
+
+### Task 7：定向复审后的第二轮修复（Important-1 / 2 与 Minor 1–10）
+
+**Files:**
+- Modify: `crates/lingtai-mcp/src/direct.rs`——`DirectBackend::add` 入口拒绝保留指针（REST save 所走的路径；先于抽取与置信度判定）
+- Modify: `crates/lingtai-mcp/tests/direct.rs`——追加后端入口用例；工具层用例补页内正向对照
+- Modify: `crates/lingtai-mcp/src/lib_tests.rs`——删重复断言、补空数组用例
+- Modify: `crates/lingtai-memory/tests/proposals.rs`——写面用例的文档注释收成三行
+- Modify: `crates/lingtai-server/tests/proposals.rs`——reader 次序用例补「读得到」自证、零行断言查对 scope
+- Modify: `crates/lingtai-store/src/sqlite/memories.rs` / `crates/lingtai-store/src/pg/memories.rs`——apply 同 scope 守卫的注释不再说过头
+- Modify: 规格与 api / architecture / deployment / frozen-contracts 两语——Important-1（M-9 那句事实断言改准）、Minor-5 / 6 / 7 / 8 / 10
+
+**Interfaces:**
+- Consumes:
+  - 任务 1 的 `reserved_proposal_pointer` / `reserved_pointer_msg`
+- Produces:
+  - 无新接口（后端入口判定与工具层、领域咽口同一对函数、同一文案）
+
+- [ ] **Step 7.1：先落后端入口用例（红）**
+
+文件：`crates/lingtai-mcp/tests/direct.rs`——找到下面这段锚点（须恰出现一次），在它**之前**插入下面的文本：
+
+````rust
+/// 未注入 extractor（缺省 None）→ 长文本也直通现状路径（零漂移）。
+````
+
+````rust
+/// 后端入口的保留指针拒绝（REST save 经 `st.mcp.backend.add` 直达这里，不经
+/// 工具层）：`DirectBackend::add` 在抽取与置信度判定之前拒——被拒的请求
+/// 不花 LLM 调用（`/chat/completions` 零命中），错误是 `CoreError::Invalid`
+/// 且文案点名条目。
+#[tokio::test]
+async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
+    use lingtai_types::model::{DEPRECATE_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&llm)
+        .await;
+    let cfg = ChatCfg {
+        base_url: llm.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let ex = AddExtractor::new(
+        ChatClient::new(&cfg).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    );
+    let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    let entry = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let err = b
+        .add(MemoryAddRequest {
+            type_: "episodic".into(),
+            body: long_body(),
+            title: None,
+            scope: None,
+            tags: vec![],
+            sources: vec!["file:a.md".into(), entry.clone()],
+            expires_at: None,
+            trigger_at: None,
+            confidence: None,
+            occurred_at: None,
+        })
+        .await
+        .expect_err("带保留指针的写入须被拒");
+    assert!(
+        matches!(
+            err.downcast_ref::<lingtai_types::model::CoreError>(),
+            Some(lingtai_types::model::CoreError::Invalid(s)) if s == &reserved_pointer_msg(&entry)
+        ),
+        "Invalid 且点名条目：{err:#}"
+    );
+    assert!(
+        lt.store
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "零写入"
+    );
+    // 被拒的请求一次抽取都没发生
+    llm.verify().await;
+    Ok(())
+}
+
+````
+
+Run:
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n5-target cargo test -p lingtai-mcp --test direct backend_add_reserved_pointer
+```
+
+Expected: 红在 wiremock verify——`/chat/completions` 被命中 1 次（REST save 所走的后端入口此前不拒，带指针的长正文先花一次抽取，再被领域咽口拒）
+
+- [ ] **Step 7.2：落 `DirectBackend::add` 入口判定；两处存储层注释改准**
+
+共 4 处：
+
+第 1 处 —— 文件：`crates/lingtai-mcp/src/direct.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+use lingtai_types::model::{
+    CoreError, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
+    ProposalPatch,
+};
+````
+
+````rust
+use lingtai_types::model::{
+    CoreError, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
+    ProposalPatch, reserved_pointer_msg, reserved_proposal_pointer,
+};
+````
+
+
+第 2 处 —— 文件：`crates/lingtai-mcp/src/direct.rs`——找到下面这段锚点（须恰出现一次），在它**之前**插入下面的文本：
+
+````rust
+        let type_ = MemoryType::from_str(&req.type_)?;
+````
+
+````rust
+        // 保留的提案指针在入口拒：REST save 与 MCP direct 形态都经这里，先于
+        // 抽取与置信度判定——被拒的请求不花 LLM 调用；领域咽口保留作纵深
+        if let Some(entry) = reserved_proposal_pointer(&req.sources) {
+            return Err(CoreError::Invalid(reserved_pointer_msg(entry)).into());
+        }
+````
+
+
+第 3 处 —— 文件：`crates/lingtai-store/src/sqlite/memories.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+        // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
+        // propose_* 恒落在目标同 scope；跨 scope 的只可能是写面开始拒绝
+        // 保留指针之前的存量伪造行——批准权查的是提案行所在 scope）
+````
+
+````rust
+        // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
+        // propose_* 恒落在目标同 scope；跨 scope 的是写面拒绝保留指针之前
+        // 的存量伪造行，或目标 / 提案行事后被迁了 scope——批准权查的是
+        // 提案行所在 scope）
+````
+
+
+第 4 处 —— 文件：`crates/lingtai-store/src/pg/memories.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+        // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
+        // propose_* 恒落在目标同 scope；跨 scope 的只可能是写面开始拒绝
+        // 保留指针之前的存量伪造行——批准权查的是提案行所在 scope）
+````
+
+````rust
+        // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
+        // propose_* 恒落在目标同 scope；跨 scope 的是写面拒绝保留指针之前
+        // 的存量伪造行，或目标 / 提案行事后被迁了 scope——批准权查的是
+        // 提案行所在 scope）
+````
+
+
+- [ ] **Step 7.3：测试自证补强**
+
+共 5 处：
+
+第 1 处 —— 文件：`crates/lingtai-mcp/src/lib_tests.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+        assert!(
+            err.message
+                .contains("reserved proposal pointer prefix: lt:deprecate:x"),
+            "文案：{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("reserved proposal pointer prefix: lt:deprecate:x"),
+            "文案：{}",
+            err.message
+        );
+````
+
+````rust
+        assert!(
+            err.message
+                .contains("reserved proposal pointer prefix: lt:deprecate:x"),
+            "文案：{}",
+            err.message
+        );
+````
+
+
+第 2 处 —— 文件：`crates/lingtai-mcp/src/lib_tests.rs`——找到下面这段锚点（须恰出现一次），在它**之前**插入下面的文本：
+
+````rust
+        // 正向对照：其余指针族与普通 source 照常入库
+````
+
+````rust
+        // 空数组与不传等价：照常入库
+        let mut plain = add_params(None);
+        plain.0.sources = Some(vec![]);
+        srv.memory_add(plain, bob.clone()).await.unwrap();
+````
+
+
+第 3 处 —— 文件：`crates/lingtai-memory/tests/proposals.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+/// 写面咽口：`sources` 带保留提案指针（两族、裸前缀、嵌套前缀、两族并存）
+/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族
+/// 照常。
+/// 拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:` 指针族照常。
+````
+
+````rust
+/// 写面咽口：`sources` 带保留提案指针（两族、裸前缀、嵌套前缀、两族并存）
+/// 的行在落库前拒——`add` 与经它的 `add_reviewed` 同口径；其余 `lt:`
+/// 指针族照常。
+````
+
+
+第 4 处 —— 文件：`crates/lingtai-mcp/tests/direct.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+/// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了
+/// `DirectBackend::add` 的抽取分支——判定若只在领域咽口，带指针的长正文
+/// 会先花掉一次 LLM 拆分才被拒（这里钉住：`/chat/completions` 零命中）。
+#[tokio::test]
+async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
+    use lingtai_types::model::{EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&llm)
+        .await;
+    let cfg = ChatCfg {
+        base_url: llm.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let ex = AddExtractor::new(
+        ChatClient::new(&cfg).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    );
+    let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    let ms = MemServer::new(Arc::new(b), "personal:default");
+    let (srv_tx, cli_tx) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await.unwrap().waiting().await.unwrap();
+    });
+    let client = ().serve(cli_tx).await?;
+    let entry = format!("{EDIT_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let err = match client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("memory_add").with_arguments(
+                serde_json::json!({ "type": "episodic", "body": long_body(), "sources": [entry] })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+    {
+        Err(rmcp::ServiceError::McpError(e)) => e,
+        Err(other) => panic!("须是工具错，实际：{other}"),
+        Ok(_) => panic!("带保留指针的长正文须被拒"),
+    };
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS,
+        "invalid_params：{err}"
+    );
+    assert!(
+        err.message.contains(&reserved_pointer_msg(&entry)),
+        "文案点名条目：{}",
+        err.message
+    );
+    assert!(
+        lt.store
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "零写入"
+    );
+
+    client.cancel().await?;
+    srv.await?;
+    // 抽取调用一次都没发生
+    llm.verify().await;
+    Ok(())
+}
+
+````
+
+````rust
+/// 保留指针的长正文不耗抽取调用：`memory_add` 在工具层拒，到不了
+/// `DirectBackend::add` 的抽取分支——判定若只在领域咽口，带指针的长正文
+/// 会先花掉一次 LLM 拆分才被拒（这里钉住：`/chat/completions` 零命中）。
+/// 页内正向对照：同一装配换成普通 source 的长正文会花一次抽取。
+#[tokio::test]
+async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<()> {
+    use lingtai_types::model::{EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg};
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&llm)
+        .await;
+    let cfg = ChatCfg {
+        base_url: llm.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let ex = AddExtractor::new(
+        ChatClient::new(&cfg).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    );
+    let b = DirectBackend::with_defaults(lt.clone()).with_extractor(Some(Arc::new(ex)));
+    // 抽取器槽位留在手上：页内正向对照要换抽取器（后端随后被 Arc 包进服务器）
+    let slot = b.extractor_slot();
+    let ms = MemServer::new(Arc::new(b), "personal:default");
+    let (srv_tx, cli_tx) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await.unwrap().waiting().await.unwrap();
+    });
+    let client = ().serve(cli_tx).await?;
+    let entry = format!("{EDIT_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
+    let err = match client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("memory_add").with_arguments(
+                serde_json::json!({ "type": "episodic", "body": long_body(), "sources": [entry] })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+    {
+        Err(rmcp::ServiceError::McpError(e)) => e,
+        Err(other) => panic!("须是工具错，实际：{other}"),
+        Ok(_) => panic!("带保留指针的长正文须被拒"),
+    };
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS,
+        "invalid_params：{err}"
+    );
+    assert!(
+        err.message.contains(&reserved_pointer_msg(&entry)),
+        "文案点名条目：{}",
+        err.message
+    );
+    assert!(
+        lt.store
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "零写入"
+    );
+
+    // 页内正向对照：换上指向另一个假 chat 的抽取器——普通 source 的长正文
+    // 照常花一次抽取并拆成多行（夹具自证：抽取器确实接在这条装配上）
+    let llm2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content":
+                "[{\"body\":\"拆分事实一的正文内容足够长\",\"type\":\"semantic\",\"tags\":[]},{\"body\":\"拆分事实二的正文内容足够长\",\"type\":\"semantic\",\"tags\":[]}]"}}]
+        })))
+        .expect(1)
+        .mount(&llm2)
+        .await;
+    let cfg2 = ChatCfg {
+        base_url: llm2.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(AddExtractor::new(
+        ChatClient::new(&cfg2).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    )));
+    let got = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("memory_add").with_arguments(
+                serde_json::json!({
+                    "type": "episodic",
+                    "body": long_body(),
+                    "sources": ["lt:file:a.md"],
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    let v = got.structured_content.expect("memory_add 结构化输出");
+    assert_eq!(
+        v["extracted_ids"].as_array().map(|a| a.len()),
+        Some(2),
+        "普通 source 的长正文照常抽取：{v}"
+    );
+
+    client.cancel().await?;
+    srv.await?;
+    // 保留指针那次零命中；正向对照恰一次
+    llm.verify().await;
+    llm2.verify().await;
+    Ok(())
+}
+````
+
+
+第 5 处 —— 文件：`crates/lingtai-server/tests/proposals.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+
+/// 次序：入口守卫在 writer 门之前——对目标 scope 只有读权的用户带保留指针
+/// 来 upsert 答 400（不是 403）；同一身份换普通 source 仍被 writer 门 403。
+#[tokio::test]
+async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/acl/personal:default",
+        r#"{"user":"bob","role":"reader"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "ACL 限 reader 应落行");
+    let call = |source: &str| {
+        format!(
+            r#"{{"source":"{source}","scope":"personal:default","body":"只读用户的写入正文，长度足够通过校验","mtime":9999999999.0}}"#
+        )
+    };
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &call("lt:edit:"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "入口 400 先于 writer 门 403：{}",
+        body_string(resp).await
+    );
+    // 同一身份、普通 source：writer 门照旧 403（门还在）
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &call("lt:file:a.md"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "普通 source 仍被 writer 门拒：{}",
+        body_string(resp).await
+    );
+    assert!(
+        rows_in(&lt, "personal:bob").await.is_empty(),
+        "两都被拒，零行"
+    );
+}
+````
+
+````rust
+
+/// 次序：入口守卫在 writer 门之前——对目标 scope 只有读权的用户带保留指针
+/// 来 upsert 答 400（不是 403）；同一身份换普通 source 仍被 writer 门 403。
+#[tokio::test]
+async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    let t = make_target(&app, "只读次序用例的目标记忆，长度足够通过校验").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PUT",
+        "/api/acl/personal:default",
+        r#"{"user":"bob","role":"reader"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "ACL 限 reader 应落行");
+    // 夹具自证：bob 对 personal:default 确有读权（读得到夹具的目标行）
+    let resp = bearer(&app, &bob, "GET", &format!("/api/memories/{t}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "reader 读得到目标 scope");
+    let call = |source: &str| {
+        format!(
+            r#"{{"source":"{source}","scope":"personal:default","body":"只读用户的写入正文，长度足够通过校验","mtime":9999999999.0}}"#
+        )
+    };
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &call("lt:edit:"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "入口 400 先于 writer 门 403：{}",
+        body_string(resp).await
+    );
+    // 同一身份、普通 source：writer 门照旧 403（门还在）
+    let resp = bearer(
+        &app,
+        &bob,
+        "POST",
+        "/api/memories/upsert-by-source",
+        &call("lt:file:a.md"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "普通 source 仍被 writer 门拒：{}",
+        body_string(resp).await
+    );
+    // 两都被拒：请求写的 scope 里只有夹具的目标行，bob 的本人库零行
+    assert_eq!(
+        rows_in(&lt, "personal:default").await.len(),
+        1,
+        "personal:default 零新行"
+    );
+    assert!(rows_in(&lt, "personal:bob").await.is_empty(), "本人库零行");
+}
+````
+
+
+- [ ] **Step 7.4：跑测试，确认全绿；clippy 与 fmt**
+
+Run:
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n5-target cargo test -p lingtai-types; CARGO_TARGET_DIR=/private/tmp/lt-n5-target cargo test -p lingtai-memory --test proposals; CARGO_TARGET_DIR=/private/tmp/lt-n5-target cargo test -p lingtai-server --test proposals; CARGO_TARGET_DIR=/private/tmp/lt-n5-target cargo test -p lingtai-mcp --lib; CARGO_TARGET_DIR=/private/tmp/lt-n5-target cargo test -p lingtai-mcp --test rest; CARGO_TARGET_DIR=/private/tmp/lt-n5-target cargo test -p lingtai-mcp --test direct
+```
+
+Expected: types 29；memory proposals 19；server proposals 17；lingtai-mcp lib 60、rest 48、direct 48（+1 后端入口用例）全绿；clippy（types / store / memory / server / mcp 全目标 `-D warnings`）与 `cargo fmt --check` 清
+
+- [ ] **Step 7.5：提交**
+
+```bash
+git -C <检出> add crates
+git -C <检出> commit -F /tmp/lt-n5-ctrl/msg-8.txt
+rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
+rtk proxy git -C <检出> status --short
+```
+
+提交信息见附录 A 的第 8 条；提交后核对：分支是 `write-face-pointer-guard`、父提交是上一步的提交、status 干净。
+
+- [ ] **Step 7.6：变异核验（M20 新增；连同前十八条在修复后的尖端上重跑）**
+
+Run:
+
+```bash
+node /tmp/lt-n5-ctrl/n5/mut.js /private/tmp/lt-n5-mut
+```
+
+Expected: 全 killed；survives 的逐条裁定（等价变异写明理由）
+
+| 编号 | 文件 | 改动（旧 → 新） | 跑哪组测试 | 该由谁杀 |
+|---|---|---|---|---|
+| M20 | `crates/lingtai-mcp/src/direct.rs` | `        if let Some(entry) = reserved_proposal_pointer(&req.sources) { ⏎ ` → `        if let Some(entry) = reserved_proposal_pointer(&req.sources).filter(\|_\| false) { ⏎ ` | `mcpdb` | backend_add_reserved_pointer_skips_the_extract_call（后端入口判定失效：抽取被调用一次） |
+
+「跑哪组测试」对应 mut.js 里的分组：types = `cargo test -p lingtai-types reserved_proposal_pointer`，memory = `cargo test -p lingtai-memory --test proposals`，server = `cargo test -p lingtai-server --test proposals`，mcp = `cargo test -p lingtai-mcp --test rest rest_memory_add_rejects_reserved_pointer`（网关形态），mcpl = `cargo test -p lingtai-mcp --lib memory_add_rejects`（direct 形态单测），mcpd = `cargo test -p lingtai-mcp --test direct memory_add_reserved_pointer_skips`（抽取不调用）。
+
+- [ ] **Step 7.7：文档与规格订正（两语成对）**
+
+共 14 处：
+
+第 1 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+**只保留提案两族**是裁定（终审 Minor M-9 入档）：它们是单开互斥与 apply 的判据；其余 `lt:` 族客户端可写，伪造只伤伪造者自己的行——指针回溯按承载行的属主 / 请求者收窄，dream 侧只动承载行（architecture 两语的已知边界）。
+````
+
+````md
+**只保留提案两族是本批的范围裁定，不是「其余族伪造无害」**（终审 Minor M-9 的初稿写成了后者，定向复审 Important-1 订正）：其余 `lt:` 族在 dream 与合规面有**不看 scope 的按前缀消费位**，伪造它们能产生跨 scope 效应——`lt:e:<他人原件 id>` 让升格轮归档他人 active、未置顶的 episodic 原件（`upgrade.rs` 的 `reconcile_archived`）；升格 / 晋升 / 泛化的判重探测会被任意 scope 里的伪造指针挡住，该原件不再被蒸馏或晋升；`lt:profile:<用户>` 让画像轮的单键探测先探到伪造者的行并把它当作既有画像条目更新（落点迁到目标用户的 scope）；`lt:t:` 指针让他人该 session 的转录豁免保留期清理。这是基线既有的提权面，本批零回归、也没有收它；处置记 §七置顶（消费位加属主过滤；写面是否整族保留 `lt:` 交仓库主人裁定）。指针回溯面（检索的事件日期面、转录指针读）按承载行属主 / 请求者收窄，不在此列。
+````
+
+
+第 2 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+（`mcp/src/lib.rs:1012`、`direct.rs:261` / `:727`）
+````
+
+````md
+（`mcp/src/lib.rs:1018`、`direct.rs:261` / `:732`）
+````
+
+
+第 3 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+- 存量伪造行（终审 I-2）：不动数据；批准仍由 apply 守卫拦，但其余旁效对存量行持续成立——留属主待审队列、跨 scope 占目标的单开互斥（互斥查询不看 scope，目标所在 scope 的 admin 无权解除）、`proposal_target_pinned` 回填读目标（1 bit，归档也消不掉）。两条读路径的修复与巡检记 §七，紧随其后另开一批。
+````
+
+````md
+- 存量伪造行（终审 I-2）：不动数据；批准仍由 apply 守卫拦，但其余旁效对存量行持续成立。pending 形态的（经 save / `memory_add` 造出）留在属主待审队列、跨 scope 占目标的单开互斥（互斥查询不看 scope，目标所在 scope 的 admin 无权解除）；active 形态的（经 upsert 造出——写面直接落 active）不占互斥、但可检索；两种形态的 `proposal_target_pinned` 回填都读目标（1 bit，归档也消不掉）。读路径修复与巡检记 §七。
+````
+
+
+第 4 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+顺带让带保留指针的长正文不再先花一次抽取调用（终审 Minor M-6）。领域咽口保留作纵深。次序同 REST save：授权门在前。
+````
+
+````md
+顺带让带保留指针的长正文不再先花一次抽取调用（终审 Minor M-6）。领域咽口保留作纵深。次序同 REST save：授权门在前。REST save 不经工具层（处理函数直达 `st.mcp.backend.add`），所以 `DirectBackend::add` 入口另有一道同样的判定——先于抽取与置信度判定（定向复审 Minor-5：此前 REST save 仍先花一次判定调用才 400）。
+````
+
+
+第 5 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+but its other side effects remain — it sits in its owner's pending review queue, holds the one-open-proposal mutex on its target whichever scope that target is in, and the `proposal_target_pinned` backfill still reads the target for it (one bit). The read paths are on the follow-up list (spec `docs/specs/2026-12-18-write-face-pointer-guard.md` §7).
+````
+
+````md
+but its other side effects remain — a pending one sits in its owner's review queue and holds the one-open-proposal mutex on its target whichever scope that target is in, one created active through upsert is searchable, and for both the `proposal_target_pinned` backfill (single GET and list) still reads the target (one bit). They are listed under known boundaries in architecture §10; the read-path fix is on the follow-up list.
+````
+
+
+第 6 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+但其余旁效还在——它留在属主的待审队列里、占着目标行上的单开互斥（不论目标在哪个 scope）、单条与列表的 `proposal_target_pinned` 回填仍会为它读目标（1 bit）。两条读路径的修复记在后续账（规格 `docs/specs/2026-12-18-write-face-pointer-guard.md` §七）。
+````
+
+````md
+但其余旁效还在——pending 形态的留在属主的待审队列里、占着目标行上的单开互斥（不论目标在哪个 scope）；经 upsert 造出的 active 形态可检索；两种形态的单条与列表 `proposal_target_pinned` 回填都仍会为它读目标（1 bit）。清单见 architecture §10 已知边界，读路径修复记在后续账。
+````
+
+
+第 7 处 —— 文件：`docs/frozen-contracts.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+but its other side effects remain (it stays in its owner's pending queue, holds the one-open-proposal mutex on its target across scopes, and the `proposal_target_pinned` backfill still reads the target for it).
+````
+
+````md
+but its other side effects remain (a pending one stays in its owner's review queue and holds the one-open-proposal mutex on its target across scopes; one created active through upsert is searchable; for both the `proposal_target_pinned` backfill still reads the target).
+````
+
+
+第 8 处 —— 文件：`docs/frozen-contracts.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+但其余旁效还在（留在属主的待审队列里、跨 scope 占着目标行上的单开互斥、`proposal_target_pinned` 回填仍会为它读目标）。
+````
+
+````md
+但其余旁效还在（pending 形态的留在属主待审队列里、跨 scope 占着目标行上的单开互斥；经 upsert 造出的 active 形态可检索；两种形态的 `proposal_target_pinned` 回填都仍会为它读目标）。
+````
+
+
+第 9 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+the write face rejects it before the row exists (`400`, nothing written — see the edit-proposal notes below).
+````
+
+````md
+the write face rejects it before the row exists (`400`, nothing written — checked at the backend entry, before extraction and confidence judging, so no model call is spent; see the edit-proposal notes below).
+````
+
+
+第 10 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+写面在行存在之前就拒（`400`、零写入——见下文 edit-proposal 小节）。
+````
+
+````md
+写面在行存在之前就拒（`400`、零写入——判定在后端入口，先于抽取与置信度判定，不花模型调用；见下文 edit-proposal 小节）。
+````
+
+
+第 11 处 —— 文件：`docs/architecture.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+MCP checks the same pair in the tool layer before any backend is reached, so both transports answer `invalid_params` and a long body carrying a reserved pointer never spends the extraction call.
+````
+
+````md
+the direct backend checks it again at its own entry (`DirectBackend::add` — the path REST save takes), before extraction and confidence judging, so a rejected write never spends a model call; MCP checks the same pair in the tool layer before any backend is reached, so both forms answer `invalid_params`.
+````
+
+
+第 12 处 —— 文件：`docs/architecture.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+MCP 在调后端之前用同一对函数在工具层判，两形态同答 `invalid_params`，带保留指针的长正文也不会先花掉一次抽取调用。
+````
+
+````md
+direct 后端在自己的入口（`DirectBackend::add`——REST save 走的就是这里）再判一次，先于抽取与置信度判定，被拒的写入不花模型调用；MCP 在调后端之前用同一对函数在工具层判，两形态同答 `invalid_params`。
+````
+
+
+第 13 处 —— 文件：`docs/deployment.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+REST save, upsert-by-source and MCP `memory_add` on both transports. Only a client bug or a forgery attempt sends such an entry; proposals are made through `memory_edit` / `memory_deprecate` or the REST edit-proposal routes.
+````
+
+````md
+REST save, upsert-by-source and MCP `memory_add` in both forms. Only a client bug or a forgery attempt sends such an entry; proposals are made through `memory_edit` / `memory_deprecate` or the REST proposal routes.
+````
+
+
+第 14 处 —— 文件：`docs/deployment.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+REST save、upsert-by-source 与两种传输上的 MCP `memory_add`。
+````
+
+````md
+REST save、upsert-by-source 与两形态的 MCP `memory_add`。
+````
+
+
+- [ ] **Step 7.8：重生成实施计划（含任务 7）并提交文档**
+
+```bash
+git -C <检出> add docs
+git -C <检出> commit -F /tmp/lt-n5-ctrl/msg-9.txt
+rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
+rtk proxy git -C <检出> status --short
+```
+
+提交信息见附录 A 的第 9 条；提交后核对：分支是 `write-face-pointer-guard`、父提交是上一步的提交、status 干净。
 
 ## 附录 A：提交信息
 
@@ -2524,4 +3363,23 @@ docs: 写面拒绝保留的提案指针——终审修复波次的两语订正�
 - 规格 §一-7 如实记更正：初稿写「错误映射现成」，只核了 direct 形态。
 - 实施计划补任务 6（修复波次：测试先行、工具层判定、五条新变异）；被任务 6 改写过的早期片段重导成盘面终态（沿任务 5 的约定——计划里的代码与盘面同源）。
 门读数、收口记档随其后的收口提交。
+````
+
+````
+msg-8.txt
+fix(mcp): DirectBackend::add 入口拒绝保留的提案指针——REST save 不再先花模型调用；定向复审第二轮的测试补强
+
+定向复审（opus，范围 88614878..466ad78e）判「还需修（轻）」：代码面可合并，订正全在文档与测试，生产代码只此一处。
+Minor-5：REST save 不经工具层（处理函数直达 st.mcp.backend.add），带保留指针的写入此前仍先花一次置信度判定调用（开了 extract_on_add 且正文够长再加一次抽取）才 400。DirectBackend::add 入口加一道与工具层同对函数、同文案的判定，先于抽取与置信度判定；工具层判定留给网关形态，领域咽口保留作纵深。用例：后端直调（绕过工具层）带指针的长正文——/chat/completions 零命中、CoreError::Invalid 且点名条目；修复前红在被命中一次。
+测试自证补强：reader 次序用例补「bob 对目标 scope 确有读权」的读得到断言，零行断言改查请求写的 scope（原查本人库——写入若真放行也照绿）；工具层抽取用例补页内正向对照（同一装配换普通 source 的长正文会花一次抽取并拆成两行）；MCP 单测删重复断言、补「空数组与不传等价」；写面用例的文档注释收成三行。
+存储层 apply 同 scope 守卫的注释不再说过头：跨 scope 的提案行除了守卫之前的存量伪造行，还有目标 / 提案行事后被迁了 scope的情形，同样 422。
+````
+
+````
+msg-9.txt
+docs: 写面拒绝保留的提案指针——定向复审第二轮的两语订正（其余 lt: 指针族的跨 scope 效应如实入档）
+
+Important-1：规格边界里「其余 lt: 族客户端可写，伪造只伤伪造者自己的行」不成立（终审 Minor M-9 的初稿、我照代码注释的范围写宽了）。读码核实：dream 与合规面有五处不看 scope 的按前缀消费位——upgrade 的 reconcile_archived 归档的是被指向的原件（任意 scope）；升格 / 晋升 / 泛化的判重探测会被任意 scope 里的伪造指针挡住；画像轮的单键探测先探到伪造者的行并更新它；lt:t: 指针让他人该 session 的转录豁免保留期清理。这是基线既有的提权面，本批零回归、也未收它；规格 §三 改准，处置（消费位加属主过滤；写面是否整族保留 lt: 交仓库主人裁定）置后续账。
+Minor：REST save 的入口判定入档（api 自动批条、architecture 自动审细节两语）；存量伪造行分 pending / active 两种形态如实写（api 提案小节、冻结契约第 15 条、规格边界）；api 提案小节的后续账改指 architecture §10（在飞规格路径归档后会成死链）；中英对齐（both forms、「提案路由」、「单条与列表」）；规格里的行号锚点随本波插入的行更新。
+实施计划补任务 7。
 ````
