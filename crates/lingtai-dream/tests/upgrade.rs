@@ -1762,9 +1762,10 @@ async fn reconciliation_ignores_cross_scope_pointer_rows() {
 }
 
 /// 参与资格判重只认同库引用：bob 的两条近向量原件里有一条被 mallory
-/// 库的存量伪造行以 `lt:e:` 指着——改前它被判重滤除、剩下的单成员不
-/// 成簇，bob 的这条规则永远升不了格；改后两条都入候选、照常成簇，产物
-/// 落 bob 的库。
+/// 库的存量伪造行以 `lt:e:` 指着。对账守卫归上一条用例；这里钉判重——
+/// 对账已修、只把判重改坏时红在 `skipped_dup`。改前（两道都没修）这一
+/// 轮先把它跨库归档，它进不了候选窗，剩下的单成员不成簇；改后两条都
+/// 入候选、照常成簇，产物落 bob 的库。
 #[tokio::test]
 async fn cross_scope_reference_does_not_mask_upgrade_eligibility() {
     let dir = tempfile::tempdir().unwrap();

@@ -551,9 +551,10 @@ async fn reconciliation_ignores_cross_scope_pointer_rows() {
 }
 
 /// 参与资格判重只认同库引用：bob 的两条近向量原件里有一条被 mallory
-/// 库的存量伪造行以 `lt:e:` 指着——改前它被判重滤除、剩下的单成员不
-/// 成簇，bob 的这条规则永远升不了格；改后两条都入候选、照常成簇，产物
-/// 落 bob 的库。
+/// 库的存量伪造行以 `lt:e:` 指着。对账守卫归上一条用例；这里钉判重——
+/// 对账已修、只把判重改坏时红在 `skipped_dup`。改前（两道都没修）这一
+/// 轮先把它跨库归档，它进不了候选窗，剩下的单成员不成簇；改后两条都
+/// 入候选、照常成簇，产物落 bob 的库。
 #[tokio::test]
 async fn cross_scope_reference_does_not_mask_upgrade_eligibility() {
     let dir = tempfile::tempdir().unwrap();
@@ -717,7 +718,7 @@ Run:
 CARGO_TARGET_DIR=/private/tmp/lt-n7-target cargo test -p lingtai-dream --test upgrade
 ```
 
-Expected: 三处红：`reconciliation_ignores_cross_scope_pointer_rows`（「跨库指针不认：原件保持 active」不成立——改前按 id 归档）、`cross_scope_reference_does_not_mask_upgrade_eligibility`（「跨库引用不算判重」——改前 `skipped_dup` 为 1）、`legacy_pending_cross_scope_proposal_is_not_cleaned`（改前 `skipped_dup` 为 2）。17 passed / 3 failed；其余 17 条照旧绿。
+Expected: 三处红：`reconciliation_ignores_cross_scope_pointer_rows`（「跨库指针不认：原件保持 active」不成立——改前按 id 归档）、`cross_scope_reference_does_not_mask_upgrade_eligibility`（「bob 的两条原件照常成簇升格」不成立——改前答 `(0, 0)`：轮首对账先把被指着的那条原件跨库归档，它进不了候选窗；`skipped_dup` 那条断言在改前是空过的，它钉的是「对账已修、只把判重改坏」）、`legacy_pending_cross_scope_proposal_is_not_cleaned`（改前 `skipped_dup` 为 2）。17 passed / 3 failed；其余 17 条照旧绿。
 
 - [ ] **Step 2.2：转绿：`status_by_id` 的值带上 scope，取到目标后先比 scope；判重换成 `referenced_in_own_scope`（一次取整行、比 scope）**
 
