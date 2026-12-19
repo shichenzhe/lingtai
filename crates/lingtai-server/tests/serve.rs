@@ -2129,6 +2129,12 @@ async fn rest_save_embeds_inline_and_survives_embed_failure() {
     assert_eq!(vecs.len(), 1, "save 响应后向量行应已落库（内联 await）");
     assert_eq!(vecs[0].1, 2);
     server.verify().await;
+    // 内联重嵌是维护性读：save 落的行不因它带访问时刻（出生不带 recency 信号）
+    assert_eq!(
+        last_accessed(&lt, &vecs[0].0).await,
+        None,
+        "save 的内联重嵌不触该行 last_accessed_at"
+    );
 
     // 失败路：embeddings 500 → save 仍成功 + 无向量行（永不因嵌入失败而失败）
     let dir2 = DataDir::new();

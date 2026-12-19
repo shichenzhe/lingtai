@@ -203,8 +203,8 @@ impl DirectBackend {
     }
 
     /// 提案族（edit / deprecate）的取目标门：静默读 → not found → owner 自查门 → 响读
-    /// （有权限的提案请求触目标行一次，行为不变；目标在两次读之间被删，由门面自己的
-    /// 静默读答 not found）——被 owner 门拒的请求不触目标行 recency。
+    /// → 按响读到的现 scope 复判（有权限的提案请求触目标行一次，行为不变；目标在
+    /// 两次读之间被删，由门面自己的静默读答 not found）——被拒的请求不触目标行 recency。
     async fn gated_target(&self, target_id: &str, operator: Option<&str>) -> Result<()> {
         let target = self
             .lt
@@ -213,7 +213,11 @@ impl DirectBackend {
             .await?
             .ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
-        let _ = self.lt.get(target_id).await?;
+        if let Some(m) = self.lt.get(target_id).await? {
+            // 门面的 propose 不带 operator 守卫：行在两次读之间被迁 scope 时，
+            // 这里是直连提案路径上唯一会再判一次的地方
+            self.ensure_operator_scope(target_id, &m.scope, operator)?;
+        }
         Ok(())
     }
 

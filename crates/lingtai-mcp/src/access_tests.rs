@@ -748,8 +748,8 @@ async fn holding_row_precheck_authorizes_before_touching_recency() {
     );
 }
 
-/// `source_view` 放行后的下钻响读只承担副作用：读失败降级 warn、不炸调用——
-/// 后端对被指向行答 500 时，下钻照常走完（打到了端点）且不上抛。
+/// `source_view` 放行后的下钻响读只承担副作用：读失败降级 warn、不炸调用，也不
+/// 拖累其余行——后端对第一个被指向行答 500、第二个答 200 时，两行各读到一次。
 #[tokio::test]
 async fn source_view_pointee_touch_failure_degrades_to_warn() {
     use wiremock::matchers::{method, path};
@@ -762,6 +762,23 @@ async fn source_view_pointee_touch_failure_degrades_to_warn() {
         .expect(1)
         .mount(&server)
         .await;
+    // 排在读失败那行之后的被指向行照常读到（失败即中止的写法会让这条期望落空）
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01HEALTHY00000000000000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "01HEALTHY00000000000000",
+            "type": "episodic",
+            "scope": "personal:default",
+            "body": "下钻目标行",
+            "confidence": 0.5,
+            "status": "active",
+            "tags": [],
+            "sources": [],
+            "modified_at": "2026-11-15T08:00:00Z",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     let srv = MemServer::new(
         Arc::new(RestBackend {
             base: reqwest::Url::parse(&server.uri()).unwrap(),
@@ -770,7 +787,10 @@ async fn source_view_pointee_touch_failure_degrades_to_warn() {
         }),
         "personal:default",
     );
-    srv.touch_pointees(&["01POISONED0000000000000".to_string()])
-        .await;
+    srv.touch_pointees(&[
+        "01POISONED0000000000000".to_string(),
+        "01HEALTHY00000000000000".to_string(),
+    ])
+    .await;
     server.verify().await;
 }

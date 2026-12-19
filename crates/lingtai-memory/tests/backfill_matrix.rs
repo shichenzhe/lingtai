@@ -293,8 +293,9 @@ async fn embed_paths_leave_last_accessed_untouched_across_backends() {
         ];
         let server = old_model().await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
-        // 配了 embedder 之后落第三行并内联重嵌——MCP 直连 add / REST PATCH /
-        // dream 各 pass 走的都是这个门面入口（`lt.add` 自己不嵌记忆）
+        // 配了 embedder 之后落第三行并内联重嵌——REST save、两形态的 MCP
+        // `memory_add`、REST PATCH 与 upsert-by-source、dream 各 pass 落库后走的
+        // 都是这个门面入口（`lt.add` 自己不嵌记忆）
         let third = lt.add(matrix_memory(2)).await.unwrap();
         lt.embed_memory(&third.id).await.unwrap();
 

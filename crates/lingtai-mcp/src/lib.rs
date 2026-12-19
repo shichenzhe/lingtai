@@ -719,12 +719,13 @@ impl MemServer {
     }
 
     /// `source_view` 放行条目的下钻响读：只承担副作用（下钻算被指向行一次访问），
-    /// 失败降级 warn、不炸已聚合成功的调用（检索命中回写同款）。
+    /// 失败降级 warn、不炸已聚合成功的调用、也不拖累其余行（检索命中回写同款）。
     async fn touch_pointees(&self, ids: &[String]) {
         for id in ids {
             if let Err(e) = self.backend.get(id).await {
+                // 不断言该行未触：响读是先 UPDATE 后 SELECT，SELECT 失败时可能已写
                 tracing::warn!(memory_id = %id, error = %format!("{e:#}"),
-                    "source_view drill-down touch failed; response returned, pointed row left untouched");
+                    "source_view drill-down touch failed; response returned (that row's touch state is unknown)");
             }
         }
     }
