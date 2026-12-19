@@ -92,7 +92,7 @@
 ````rust
 
 /// 保留期「被引用豁免」只认**元素级精确**的 `lt:t:` 指针（双后端逐断言
-/// 等价）：合法两形态（旧行 id 指针、内容寻址指针）照旧豁免；五种形似
+/// 等价）：合法两形态（旧行 id 指针、内容寻址指针）照旧豁免；四种形似
 /// 而非的引用不再豁免——①元素含 `:<session_id>:` 但没有 `lt:t:` 前缀
 /// （不以 `lt:` 打头，写面不拦）；②`LT:t:` 大小写变体（写面判定区分
 /// 大小写，不拦）；③行 id 恰被切断分布在相邻两个元素之间；④session id
@@ -375,7 +375,6 @@ const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
            AND (strpos(je.val, t.id) > 0
                 OR strpos(je.val, ':' || t.session_id || ':') > 0)
        )
-       )
    )";
 ````
 
@@ -383,11 +382,10 @@ const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
 Run:
 
 ```bash
-CARGO_TARGET_DIR=/private/tmp/lt-n7-target cargo test -p lingtai-store --lib -- dual_tests::compliance &&
-CARGO_TARGET_DIR=/private/tmp/lt-n7-target cargo test -p lingtai-store --test export_purge
+CARGO_TARGET_DIR=/private/tmp/lt-n7-target cargo test -p lingtai-store --lib -- dual_tests::compliance export_purge
 ```
 
-Expected: 全绿：`dual_tests::compliance` 8 条（含新 1 条）+ `export_purge` 全部通过。PG 臂由控制者带 DSN 复核（见任务说明的交接项）。
+Expected: 全绿：`dual_tests::compliance` 9 条（既有 8 + 新 1）与 `sqlite::tests::export_purge` 8 条（它是 lib 的内联测试模块，没有独立的测试目标）。PG 臂由控制者带 DSN 复核。
 
 - [ ] **Step 1.3：格式与 lint**
 
@@ -1493,7 +1491,7 @@ Expected: 三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row
 ````
 
 ````rust
-
+//!      pending」），但 update 非新批准——不另落 approved 事件。
 //!    - 本库只有**已归档**的行 → 不更新、不复活、不调 LLM：计
 //!      `skipped_archived`，水位照推进（下轮安静，直到输入再变）。
 ````
@@ -1621,11 +1619,14 @@ enum Probe {
 }
 
 /// 探测**本库**（`scope` 精确相等）sources 精确含 `source` 的画像件
-/// （前缀命中的整行一次取回，再逐条核对精确成员；别库的同键行不当锚，
-/// 同库多行取首见的未归档行）。静读，不触 recency。
+/// （前缀匹配后逐条核对精确成员；别库的同键行不当锚，同库多行取首见的
+/// 未归档行）。静读取行，不触 recency。
 async fn probe_by_source(lt: &Lingtai, source: &str, scope: &str) -> anyhow::Result<Probe> {
     let mut archived_only = false;
-    for m in lt.store.memories_by_source_prefix(source).await? {
+    for id in lt.store.memories_by_source(source).await? {
+        let Some(m) = lt.store.get_memory_quiet(&id).await? else {
+            continue;
+        };
         if m.scope != scope || !m.sources.iter().any(|s| s == source) {
             continue;
         }
@@ -1641,7 +1642,6 @@ async fn probe_by_source(lt: &Lingtai, source: &str, scope: &str) -> anyhow::Res
         Probe::Absent
     })
 }
-
 ````
 
 
