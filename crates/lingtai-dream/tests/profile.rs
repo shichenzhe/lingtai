@@ -1188,3 +1188,222 @@ async fn profile_update_keeps_pinned() {
         "偏好中文回复与简洁代码注释，重视迁移步骤完整性。"
     );
 }
+
+/// 库里 sources 精确含 `key` 的行（任意 scope，id 升序）。
+async fn rows_with_key(lt: &Lingtai, key: &str) -> Vec<Memory> {
+    lt.store
+        .list_memories(None, None, None, None, None, 100, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.sources.iter().any(|s| s == key))
+        .collect()
+}
+
+/// 假 chat 回的那份画像正文（`PROFILE_JSON` 的 `profile` 字段）。
+fn profile_body() -> String {
+    serde_json::from_str::<serde_json::Value>(PROFILE_JSON).unwrap()["profile"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// 画像件探测绑定本人库：别库里的同键行（2026-12-19 之前经写面造出
+/// 的存量伪造行）不当锚——default 的归纳产物落在自己的库，伪造行的
+/// scope、正文、状态、modified_at 原样。改前：首见的伪造行被当作既有
+/// 画像件「更新」——default 的画像正文被写进 mallory 的行。
+#[tokio::test]
+async fn profile_probe_binds_to_own_library_and_ignores_forged_row_in_other_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let mut m = new_mem(
+        MemoryType::User,
+        "personal:mallory",
+        "伪造的 default 画像，正文不该被改写。",
+        MemoryStatus::Active,
+    );
+    m.sources = vec![profile_source("default")];
+    let forged = lt.store.add_memory(&m).await.unwrap();
+    seed_mixture(&lt).await;
+
+    let (_server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.created, report.updated),
+        (2, 0),
+        "default 与 mallory 各在自己的库新建画像件，没有行被更新"
+    );
+
+    let mine = rows_with_key(&lt, &profile_source("default")).await;
+    assert_eq!(mine.len(), 2, "default 的画像件 + mallory 的伪造行");
+    let own = mine
+        .iter()
+        .find(|m| m.scope == "personal:default")
+        .expect("default 库里有了自己的画像件");
+    assert_eq!(own.body, profile_body());
+    assert_eq!(own.status, MemoryStatus::Active);
+    let got = lt
+        .store
+        .get_memory_quiet(&forged.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.scope, "personal:mallory");
+    assert_eq!(got.body, "伪造的 default 画像，正文不该被改写。");
+    assert_eq!(got.status, MemoryStatus::Active);
+    assert_eq!(got.modified_at, forged.modified_at, "伪造行原样");
+}
+
+/// 第二轮换的画像：`profile` 正文与 `PROFILE_JSON` 不同。
+const PROFILE_JSON_CHANGED: &str =
+    "{\"profile\":\"偏好详尽的代码注释与完整的事故复盘，重视可回滚。\",\"tags\":[\"偏好\"]}";
+
+/// 归档的画像件不更新、不复活、不调 LLM、不中止整轮：alice 归档了自己
+/// 的画像件之后输入再变——她这一轮计 `skipped_archived`、水位推进、不
+/// 调 LLM；排在后面的 bob 同轮照常更新。改前：alice 的 `lt.update` 撞
+/// 归档守卫报错，单 `?` 中止整轮，bob 饿死，下一轮重演。
+#[tokio::test]
+async fn profile_archived_row_skips_without_llm_and_does_not_starve_later_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    for (scope, body) in [
+        ("personal:alice", "alice 的偏好甲。"),
+        ("personal:bob", "bob 的偏好甲。"),
+    ] {
+        lt.add(new_mem(MemoryType::User, scope, body, MemoryStatus::Active))
+            .await
+            .unwrap();
+    }
+    let (_server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.created, 2, "两位 owner 各自建了画像件");
+
+    // alice 归档自己的画像件；之后两边的输入都再变
+    let alice_profile = rows_with_key(&lt, &profile_source("alice")).await.remove(0);
+    lt.set_status(
+        &alice_profile.id,
+        MemoryStatus::Archived,
+        "alice",
+        "不再需要画像",
+    )
+    .await
+    .unwrap();
+    // 归档本身会刷 modified_at——「原样」以归档后的行为基线
+    let alice_archived = lt
+        .store
+        .get_memory_quiet(&alice_profile.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_archived.status, MemoryStatus::Archived);
+    for (scope, body) in [
+        ("personal:alice", "alice 的偏好乙。"),
+        ("personal:bob", "bob 的偏好乙。"),
+    ] {
+        lt.add(new_mem(MemoryType::User, scope, body, MemoryStatus::Active))
+            .await
+            .unwrap();
+    }
+
+    // 第二轮换一份画像：内容变了才走更新分支（内容未变先短路，走不到
+    // 归档守卫）
+    let (server, chat) = chat_returning(PROFILE_JSON_CHANGED).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report.skipped_archived, 1, "{report:?}");
+    assert_eq!(report.updated, 1, "排在 alice 后面的 bob 照常更新");
+    // alice 的这一轮没有调 LLM：本轮唯一的请求是 bob 的
+    let sent = sent_user_messages(&server).await;
+    assert_eq!(sent.len(), 1, "本轮只有 bob 的一次调用");
+    assert!(sent[0].contains("bob 的偏好乙"));
+    assert!(!sent[0].contains("alice 的偏好乙"));
+    // 归档行原样
+    let got = lt
+        .store
+        .get_memory_quiet(&alice_profile.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.status, MemoryStatus::Archived);
+    assert_eq!(got.body, alice_archived.body);
+    assert_eq!(got.modified_at, alice_archived.modified_at, "归档行原样");
+    // 跳过进事件
+    let alice_last = profile_event_payloads(dir.path())
+        .into_iter()
+        .rfind(|p| p["owner"] == "alice")
+        .expect("alice 落了事件");
+    assert_eq!(alice_last["skipped_archived"], 1);
+
+    // 下一轮安静（水位已推进）
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(report, ProfileReport::default(), "{report:?}");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "安静轮零调用"
+    );
+}
+
+/// 同库既有归档行又有未归档行（存量重复键）：更新落在未归档的那条
+/// （id 序在后），归档行不被碰。改前：首见的归档行被拿去 `lt.update` →
+/// 报错中止整轮。
+#[tokio::test]
+async fn profile_update_targets_non_archived_row_and_leaves_archived_row_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let mut m = new_mem(
+        MemoryType::User,
+        "personal:default",
+        "归档的旧画像，不该被改写。",
+        MemoryStatus::Archived,
+    );
+    m.sources = vec![profile_source("default")];
+    let archived = lt.store.add_memory(&m).await.unwrap();
+    // 2ms 间隔钉死 id 序 = 生成序（同一毫秒内的 ULID 先后不定）
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut m = new_mem(
+        MemoryType::User,
+        "personal:default",
+        "在用的旧画像。",
+        MemoryStatus::Active,
+    );
+    m.sources = vec![profile_source("default")];
+    let active = lt.store.add_memory(&m).await.unwrap();
+    seed_mixture(&lt).await;
+
+    let (_server, chat) = chat_returning(PROFILE_JSON).await;
+    let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.updated, report.created, report.skipped_archived),
+        (1, 0, 0),
+        "{report:?}"
+    );
+    let got = lt
+        .store
+        .get_memory_quiet(&active.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (got.status.clone(), got.body.as_str()),
+        (MemoryStatus::Active, profile_body().as_str())
+    );
+    let got = lt
+        .store
+        .get_memory_quiet(&archived.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.status, MemoryStatus::Archived);
+    assert_eq!(got.body, "归档的旧画像，不该被改写。");
+    assert_eq!(got.modified_at, archived.modified_at, "归档行原样");
+}

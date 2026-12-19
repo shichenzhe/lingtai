@@ -44,9 +44,11 @@
 //!    `pf:<default_user>` 在 → 沿用旧值并写新键（旧键留痕不动）；其他
 //!    owner 无水位从头归纳。
 //! 4. **单键 upsert**（幂等 = 内容不变不更新，版本链不动）：
-//!    探测 sources **精确含** `lt:profile:<库用户段>` 的既有条目
-//!    （`memories_by_source` 是前缀匹配，`lt:profile:default` 会误中
-//!    `lt:profile:default2`——逐条核对精确成员，与 REST upsert 端点同款）：
+//!    探测**本人库**（scope 精确相等）sources **精确含**
+//!    `lt:profile:<库用户段>` 的既有条目（按前缀取整行——
+//!    `lt:profile:default` 会误中 `lt:profile:default2`，逐条核对
+//!    精确成员，与 REST upsert 端点同款；别库的同键行——存量伪造或
+//!    错位——不当锚；同库多行取首见的未归档行）。探测在 LLM 调用**之前**：
 //!    - 无 → `lt.add`（active user 型——政策：profile 自动批准
 //!      （spec §B1），confidence 0.6，sources=[键]，add 后
 //!      照落 `memories.approved` 审计事件）；
@@ -56,6 +58,8 @@
 //!      memory_versions，actor=`dream`，reason `dream profile distillation`
 //!      可 grep）；落点沿共享 `new` 同为 active（推翻「落点恒
 //!      pending」），但 update 非新批准——不另落 approved 事件。
+//!    - 本库只有**已归档**的行 → 不更新、不复活、不调 LLM：计
+//!      `skipped_archived`，水位照推进（下轮安静，直到输入再变）。
 //!
 //!    写入成功后 `tokio::spawn` 后台嵌入（同 encode/upgrade：不串行等
 //!    嵌入，失败仅 warn，缺行由 `lingtai embed` backfill 补齐）。
@@ -65,6 +69,8 @@
 //! 失败分类沿编码级（encode.rs）：ChatClient 不可达（连接错误，含 DNS）
 //! → 整轮 `Err`（含未处理的后续 owner；调度层 warn，下轮重试）；HTTP
 //! 4xx/5xx 与 JSON 解析/校验失败 → 计数跳过（事件照落、memo 不写）。
+//! 逐 owner 的已知失败类（画像件已归档）同样转成计数，不中止整轮——
+//! `Err` 只剩整轮不可达与底账读写失败。
 //!
 //! 指针族隔离：`lt:profile:` 键**不入**升级级的 `lt:e:` 对账扫描——
 //! 对账只认 type==semantic 且 sources 前缀 `lt:e:` 的行（画像件是 user
@@ -160,6 +166,9 @@ pub struct ProfileReport {
     pub skipped_unchanged: usize,
     pub skipped_llm_error: usize,
     pub skipped_parse_fail: usize,
+    /// 本库只有已归档的画像件（人已处置）：不更新、不复活、不调 LLM，
+    /// 水位照推进。
+    pub skipped_archived: usize,
     /// 敏感信息脱敏命中数（四管同款）：输入侧（记忆 title/body）+
     /// 产出侧（画像 body）的总和。
     pub redacted: usize,
@@ -231,6 +240,7 @@ pub async fn profile_pass(
         total.skipped_unchanged += rep.skipped_unchanged;
         total.skipped_llm_error += rep.skipped_llm_error;
         total.skipped_parse_fail += rep.skipped_parse_fail;
+        total.skipped_archived += rep.skipped_archived;
         total.redacted += rep.redacted;
     }
     Ok(total)
@@ -329,6 +339,20 @@ async fn profile_owner(
         return Ok(report);
     }
 
+    // 画像件探测提前到 LLM 之前：本库只有已归档的画像件 → 人已处置，
+    // 不更新、不复活、不调 LLM；水位照推进（下轮安静，直到输入再变）
+    let probe = probe_by_source(lt, &source, &scope).await?;
+    if matches!(probe, Probe::ArchivedOnly) {
+        report.skipped_archived += 1;
+        tracing::debug!(
+            owner,
+            "dream profile: profile row is archived; skip distilling"
+        );
+        lt.store.set_dream_state(&memo_key, &watermark).await?;
+        finish_with_event(lt, owner, &source, &report).await?;
+        return Ok(report);
+    }
+
     // 2. 输入侧脱敏 + 序列化（user 在前 feedback 在后，各按库序——确定）
     let mut red_n = 0usize;
     let members: Vec<serde_json::Value> = inputs
@@ -419,8 +443,12 @@ async fn profile_owner(
     new.validate()
         .context("LLM profile proposal failed validation")?;
 
-    // 4. 单键 upsert：探测 sources 精确含该键的既有条目（前缀探测 + 精确核对）
-    let existing = probe_by_source(lt, &source).await?;
+    // 4. 单键 upsert：画像件已在 LLM 调用之前探测（本人库、未归档优先）
+    let existing = match probe {
+        Probe::Row(m) => Some(*m),
+        // ArchivedOnly 已在 LLM 调用前返回
+        _ => None,
+    };
     // 后台嵌入句柄（同 encode/upgrade：写后 spawn，不串行等嵌入）
     let rt = tokio::runtime::Handle::current();
     match existing {
@@ -479,20 +507,38 @@ async fn profile_owner(
     Ok(report)
 }
 
-/// 探测 sources **精确含** `source` 的既有条目（`memories_by_source` 前缀
-/// 匹配——`lt:profile:a` 会误中 `lt:profile:ab`，逐条核对精确成员；与
-/// REST upsert-by-source 端点同款手法）。取首见（探测序确定）。
-async fn probe_by_source(lt: &Lingtai, source: &str) -> anyhow::Result<Option<Memory>> {
-    for id in lt.store.memories_by_source(source).await? {
-        if let Some(m) = lt.store.get_memory_quiet(&id).await?
-            && m.sources.iter().any(|s| s == source)
-        {
-            return Ok(Some(m));
-        }
-    }
-    Ok(None)
+/// 画像件探测结果（[`probe_by_source`]）。
+#[derive(Debug)]
+enum Probe {
+    /// 本库没有该键的行 → 新建。
+    Absent,
+    /// 本库只有已归档的行——人已处置，不更新、不复活。
+    ArchivedOnly,
+    /// 本库有未归档的行（首见）→ 幂等比对 / 版本链更新。
+    Row(Box<Memory>),
 }
 
+/// 探测**本库**（`scope` 精确相等）sources 精确含 `source` 的画像件
+/// （前缀取整行后逐条核对精确成员；别库的同键行不当锚，同库多行取首见
+/// 的未归档行）。一次静默查询，不触 recency。
+async fn probe_by_source(lt: &Lingtai, source: &str, scope: &str) -> anyhow::Result<Probe> {
+    let mut archived_only = false;
+    for m in lt.store.memories_by_source_prefix(source).await? {
+        if m.scope != scope || !m.sources.iter().any(|s| s == source) {
+            continue;
+        }
+        if m.status == MemoryStatus::Archived {
+            archived_only = true;
+            continue;
+        }
+        return Ok(Probe::Row(Box::new(m)));
+    }
+    Ok(if archived_only {
+        Probe::ArchivedOnly
+    } else {
+        Probe::Absent
+    })
+}
 /// 非零报告落 `dream.profile` 事件（全零空转轮不落——稳态安静）。
 /// 逐 owner 各落一条：payload 带 owner（additive 键）+ source 键。
 async fn finish_with_event(
@@ -512,6 +558,7 @@ async fn finish_with_event(
         "skipped_unchanged": report.skipped_unchanged,
         "skipped_llm_error": report.skipped_llm_error,
         "skipped_parse_fail": report.skipped_parse_fail,
+        "skipped_archived": report.skipped_archived,
         "redacted": report.redacted,
         "source": source,
     });

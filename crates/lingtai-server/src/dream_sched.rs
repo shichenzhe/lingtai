@@ -471,6 +471,7 @@ async fn dream_tick(st: DreamLoop, wake: Option<String>) -> anyhow::Result<()> {
                                 skipped_unchanged = rep.skipped_unchanged,
                                 skipped_llm_error = rep.skipped_llm_error,
                                 skipped_parse_fail = rep.skipped_parse_fail,
+                                skipped_archived = rep.skipped_archived,
                                 "dream profile pass done"
                             )
                         }
