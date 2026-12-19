@@ -1565,3 +1565,199 @@ async fn editing_original_rejudges_after_decline_memo() {
         "旧 memo 原位共存（不迁移不清理）"
     );
 }
+
+/// 存量指针行：直接经存储层落库（不经门面——2026-12-19 之前经写面
+/// 造出的行的形态），sources 是给定的单条指针。
+async fn pointer_row(lt: &Lingtai, scope: &str, pointer: &str) -> Memory {
+    lt.store
+        .add_memory(&NewMemory {
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: Some("存量指针宿主".into()),
+            body: "别库里的存量指针行，不该压制目标库的晋升或泛化。".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![pointer.to_string()],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// ⑯ 判重①只认目标库的指针行（L1）：alice 的语义记忆已被 mallory 库里
+/// 的存量伪造行以 `lt:promote:<id>` 指着——改前判重命中、alice 永远晋不
+/// 了升；改后照常晋升到 `project:lingtai`，伪造行原样。
+#[tokio::test]
+async fn l1_pointer_row_in_other_scope_does_not_mask_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    lt.store
+        .set_acl("project:lingtai", "alice", Role::Writer)
+        .await
+        .unwrap();
+    let orig = add_semantic(
+        &lt,
+        "personal:alice:lingtai",
+        "连接池治理",
+        "连接池耗尽时用 pgbouncer 缓解，并配置池上限与超时。",
+    )
+    .await;
+    let forged = pointer_row(&lt, "personal:mallory", &format!("lt:promote:{}", orig.id)).await;
+
+    let (_server, chat) =
+        chat_returning(r#"{"worth_sharing": true, "confidence": 0.9, "reason": "跨人通用"}"#).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (rep.l1.candidates, rep.l1.promoted, rep.l1.skipped_promoted),
+        (1, 1, 0),
+        "别库的指针行不算已晋升"
+    );
+
+    let promoted = memories_in(&lt, "project:lingtai", &MemoryStatus::Active).await;
+    assert_eq!(promoted.len(), 1, "产物落在目标库");
+    assert!(
+        promoted[0]
+            .sources
+            .contains(&format!("lt:promote:{}", orig.id))
+    );
+    let got = lt
+        .store
+        .get_memory_quiet(&forged.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (got.status.clone(), got.scope.as_str()),
+        (MemoryStatus::Active, "personal:mallory"),
+        "伪造行原样"
+    );
+}
+
+/// ⑰ 判重①只认映射到的 team 库的指针行（L2）：两个项目当年泛化到
+/// `team:old`，映射改到 `team:eng` 之后——改前两条候选都算「已泛化」、
+/// `team:eng` 永远拿不到泛化件；改后照常泛化一次，`team:old` 的旧产物
+/// 原样。
+#[tokio::test]
+async fn l2_pointer_rows_in_old_team_scope_do_not_mask_generalization_after_remap() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let _embedder_srv = attach_embedder(&lt).await;
+    lt.store
+        .set_project_team("lingtai", "team:old")
+        .await
+        .unwrap();
+    lt.store
+        .set_project_team("mcp-gateway", "team:old")
+        .await
+        .unwrap();
+    let a = add_semantic_at(
+        &lt,
+        "project:lingtai",
+        "限流治理",
+        "对外接口统一按令牌桶限流，突发上限两倍且秒级收敛。",
+        Some("2024-03-01T00:00:00Z"),
+    )
+    .await;
+    lt.store.upsert_vector(&a.id, 2, &[1.0, 0.0]).await.unwrap();
+    let b = add_semantic_at(
+        &lt,
+        "project:mcp-gateway",
+        "限流治理等价",
+        "网关对外接口统一按令牌桶限流，突发上限两倍并秒级收敛。",
+        Some("2025-04-02T00:00:00Z"),
+    )
+    .await;
+    lt.store
+        .upsert_vector(&b.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    let judge = r#"{"org_level": true, "confidence": 0.9, "reason": "跨项目通用"}"#;
+
+    // 第一轮：映射指向 team:old——等价对泛化成 team:old 里的一条产物
+    let (_s1, chat1) = chat_returning(judge).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat1),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!((rep.l2.candidates, rep.l2.generalized), (2, 1));
+    assert_eq!(
+        memories_in(&lt, "team:old", &MemoryStatus::Active)
+            .await
+            .len(),
+        1
+    );
+
+    // 映射改到 team:eng
+    lt.store
+        .set_project_team("lingtai", "team:eng")
+        .await
+        .unwrap();
+    lt.store
+        .set_project_team("mcp-gateway", "team:eng")
+        .await
+        .unwrap();
+
+    let (_s2, chat2) = chat_returning(judge).await;
+    let rep = promote_pass(
+        Arc::clone(&lt),
+        Some(chat2),
+        20,
+        CONF_FLOOR,
+        CONF_FLOOR,
+        DEDUP_SIM,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            rep.l2.candidates,
+            rep.l2.generalized,
+            rep.l2.skipped_promoted
+        ),
+        (2, 1, 1),
+        "旧 team 库的指针行不算已泛化——新 team 库照常泛化一次"
+    );
+    let eng = memories_in(&lt, "team:eng", &MemoryStatus::Active).await;
+    assert_eq!(eng.len(), 1, "team:eng 拿到泛化件");
+    let mut want = vec![
+        format!("lt:generalize:{}", a.id),
+        format!("lt:generalize:{}", b.id),
+    ];
+    want.sort();
+    let mut got = eng[0].sources.clone();
+    got.sort();
+    assert_eq!(got, want, "产物指向两条候选");
+    assert_eq!(
+        memories_in(&lt, "team:old", &MemoryStatus::Active)
+            .await
+            .len(),
+        1,
+        "旧产物原样"
+    );
+}

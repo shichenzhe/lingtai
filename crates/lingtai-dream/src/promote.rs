@@ -24,7 +24,8 @@
 //!    **超管旁路不获资格**：本 pass 只读原始 ACL 行，不构造 serve 的
 //!    ScopeView/超管判定，共享是成员的授权行为而非管理员的行政行为）。
 //! 3. **防重三路（LLM 前置）**：①已晋升指针——sources 前缀
-//!    `lt:promote:<id>` 任一命中 → `skipped_promoted`（ULID 定长，前缀
+//!    `lt:promote:<id>` 在**目标库** `project:<project>` 任一命中 →
+//!    `skipped_promoted`（别库的同键行是存量伪造，不算；ULID 定长，前缀
 //!    不误中他条）；②否决 memo——dream_state `pv:<id>:<hash16>`
 //!    （[`promote_memo_key`]）在场 → `declined`，hash16 内容寻址
 //!    （title+body 的 FNV-1a，复用编码级 [`content_hash16`] helper）：
@@ -55,8 +56,9 @@
 //!    slug → `team:<name>` 全形 scope；无映射 → `no_team_mapping`
 //!    跳过（不判不强造目标）。
 //! 3. **防重三路（同 L1 形）**：①已泛化指针——sources 前缀
-//!    `lt:generalize:<id>` 任一命中 → `skipped_promoted`（候选与等价
-//!    簇成员都挂指针，簇成员跨轮不重复泛化）；②泛化否决 memo
+//!    `lt:generalize:<id>` 在**映射到的 team 库**任一命中 →
+//!    `skipped_promoted`（候选与等价簇成员都挂指针，簇成员跨轮不重复
+//!    泛化；映射变更后旧 team 库的产物不算数）；②泛化否决 memo
 //!    `gv:<id>:<hash16>`（[`generalize_memo_key`]，内容寻址同
 //!    `pv:`——编辑后 hash 失配可重判）→ `declined`；③目标 team 库
 //!    knn 前置查重（top-1 余弦 ≥ `dedup_sim`，scope 精确 + active）
@@ -562,12 +564,14 @@ pub async fn promote_pass(
             report.l1.skipped_not_member += 1;
             continue;
         }
-        // 防重①：已晋升指针（任一 lt:promote:<id> 前缀命中）
-        if !lt
+        // 防重①：已晋升指针（目标库 `project:<project>` 里的 lt:promote:<id>
+        // 前缀命中——别库的同键行是存量伪造，不压制晋升）
+        if lt
             .store
             .memories_by_source_prefix(&format!("lt:promote:{}", m.id))
             .await?
-            .is_empty()
+            .iter()
+            .any(|row| row.scope == target)
         {
             report.l1.skipped_promoted += 1;
             continue;
@@ -739,13 +743,15 @@ pub async fn promote_pass(
             report.l2.no_team_mapping += 1;
             continue;
         };
-        // 防重①：已泛化指针（候选或作为簇成员被先行泛化——sources 多
-        // 指针使两者都命中）
-        if !lt
+        // 防重①：已泛化指针（映射到的 team 库里的 lt:generalize:<id> 前缀
+        // 命中——候选或作为簇成员被先行泛化，多指针使两者都命中；映射
+        // 改过之后旧 team 库里的产物不算数，新 team 库重新获得泛化）
+        if lt
             .store
             .memories_by_source_prefix(&format!("lt:generalize:{}", m.id))
             .await?
-            .is_empty()
+            .iter()
+            .any(|row| row.scope == *team)
         {
             report.l2.skipped_promoted += 1;
             continue;
