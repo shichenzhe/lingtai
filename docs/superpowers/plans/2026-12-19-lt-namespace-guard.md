@@ -30,7 +30,7 @@
 - 提交信息全文在 `/tmp/lt-n6-ctrl/msg-N.txt`（附录 A 收录）。提交后核对分支、父提交与 status。
 - 测试夹具里的 `lt:` 指针行一律经门面（`lt.add(NewMemory { … })`）或存储层造，不经写面。
 - PG 用例在未设 `LINGTAI_TEST_PG_DSN` 时由夹具跳过；全量门（`scripts/test-all.sh`）恒注入 DSN，由控制者在批次收口时跑。
-- 预期计数：lingtai-types +1、lingtai-store lib +1、server proposals 17 → 20、lingtai-mcp lib +1 与 tests/direct +1；ui-verify 管理控制台套件每形态 +1。
+- 预期计数：lingtai-types +1、lingtai-store lib +1、server proposals 17 → 20、lingtai-mcp lib +4 与 tests/direct +1（lib 的四条：下钻先判权后触 recency、特权与无身份下钻不触、多指针行被拒不触任何被指向行、缺 scope 的条目不放行）、server serve +1（任务 6：带 embedder 的三臂 recency）；ui-verify 管理控制台套件每形态 +1。
 
 ## 开工前冲突扫描（任务两两共享文件或接口）
 
@@ -2462,7 +2462,7 @@ Since 2026-12-19 the write faces reject the whole `lt:` pointer namespace outrig
 ````
 
 ````md
-**409** single-open-proposal mutex (body carries `existing_proposal_id`, the pending proposal row already open on the target in the target's scope, so the client can link to it; since 2026-12-19 a pending proposal row in another scope — which can only be a forged row — neither holds the mutex nor is named)
+**409** single-open-proposal mutex (body carries `existing_proposal_id`, the pending proposal row already open on the target in the target's scope, so the client can link to it; since 2026-12-19 a pending proposal row in another scope — a row forged before the guards, or a legitimate one whose target was moved to another scope afterwards — neither holds the mutex nor is named)
 ````
 
 
@@ -2473,7 +2473,7 @@ Since 2026-12-19 the write faces reject the whole `lt:` pointer namespace outrig
 ````
 
 ````md
-**409** 单开提案互斥（body 带 `existing_proposal_id`，即目标上、且在目标所在 scope 已在席的 pending 提案行 id，前端可跳转该提案；2026-12-19 起别的 scope 里的 pending 提案行——那只可能是伪造行——既不占互斥、也不被点名）
+**409** 单开提案互斥（body 带 `existing_proposal_id`，即目标上、且在目标所在 scope 已在席的 pending 提案行 id，前端可跳转该提案；2026-12-19 起别的 scope 里的 pending 提案行——守卫之前造出的伪造行，或目标事后被迁了 scope 的合法提案行——既不占互斥、也不被点名）
 ````
 
 
@@ -2686,7 +2686,7 @@ A write whose `sources` carries an entry starting with the `lt:` pointer namespa
 ````
 
 ````md
-- At most one open proposal per target in the target's scope (edit/deprecate alike; since 2026-12-19 the mutex query and the 409's `existing_proposal_id` count only a pending proposal row that shares the target's scope — a cross-scope row, which can only be forged, neither holds the mutex nor is named); audit events
+- At most one open proposal per target in the target's scope (edit/deprecate alike; since 2026-12-19 the mutex query and the 409's `existing_proposal_id` count only a pending proposal row that shares the target's scope — a cross-scope row — forged before the guards, or a legitimate one whose target was moved to another scope afterwards — neither holds the mutex nor is named); audit events
 ````
 
 
@@ -2697,7 +2697,7 @@ A write whose `sources` carries an entry starting with the `lt:` pointer namespa
 ````
 
 ````md
-- 每目标同时至多一条 open 提案，且在目标所在 scope（edit/deprecate 不分；2026-12-19 起互斥查询与 409 的 `existing_proposal_id` 只认与目标同 scope 的 pending 提案行——跨 scope 的行只可能是伪造行，既不占互斥、也不被点名）；审计事件
+- 每目标同时至多一条 open 提案，且在目标所在 scope（edit/deprecate 不分；2026-12-19 起互斥查询与 409 的 `existing_proposal_id` 只认与目标同 scope 的 pending 提案行——跨 scope 的行——守卫之前造出的伪造行，或目标事后被迁了 scope 的合法提案行——既不占互斥、也不被点名）；审计事件
 ````
 
 
@@ -2825,7 +2825,7 @@ Of these effects the `source_view` one is closed; the others stand for stock row
 
 ````md
 15. **Announced wire tightening on the write faces** (2026-12-19, the write-face pointer guard batch; the same day's widening from the two proposal families to the whole `lt:` namespace is item 16): a write whose `sources` carries a reserved pointer — an entry starting with `lt:`, the bare prefix and a nested prefix included — is rejected instead of being written (it used to land pending through save and `memory_add`, and active — or merged into the existing row — through upsert-by-source). REST save and upsert-by-source answer `400`, MCP `memory_add` (both forms) answers `invalid_params` — the check is made in the tool layer, so the `lingtai local` gateway does not turn it into the `internal_error` it gives an upstream rejection; the message names the offending entry and nothing is written. upsert-by-source rejects at the entry, before its existence probe. PATCH is unaffected (it reuses the row's existing `sources`). The proposal auto-review is unaffected: proposal rows are born only through `propose_*`. A forged row that predates these items stays in the ledger untouched: approval is still rejected by item 14's same-scope guard (422), and since item 16 its read paths are scope-bound too — the one-open-proposal mutex and the `proposal_target_pinned` backfill no longer reach across scopes for it; what remains is its place in its owner's review queue.
-16. **The `lt:` namespace reserved whole — three announced wire changes and one behaviour change** (2026-12-19, the `lt:` namespace guard batch): (a) item 15's tightening widens from the two proposal families to the whole `lt:` pointer namespace — a `sources` entry (REST save, MCP `memory_add` in both forms) or a `source` (upsert-by-source) starting with `lt:` answers `400` / `invalid_params` and nothing is written; a bare `lt:`, an unknown family and a nested prefix are rejected the same way, the check is a case-sensitive prefix match (`LT:` is an ordinary entry, and so is an entry carrying `lt:` in the middle), the message reads `sources entry uses a reserved pointer prefix (the lt: namespace is system-owned): {entry}`, and on MCP it is made in the tool layer, so the `lingtai local` gateway answers `invalid_params` as well. The namespace is system-owned — its rows come only from capture, the dream passes and `propose_*`; the domain choke point (`MemoryService::add` / `update`) keeps guarding the proposal families only, because the dream passes land the other families through it. Unchanged by it: PATCH adds no pointer (it reuses the row's `sources`), `lingtai memory import` writes `import:` keys only (a mirror entry's original `sources` are not sent), and `propose_*` and the dream passes land pointer rows as before. (b) upsert-by-source answers `400` when `source` is blank after trimming (``parameter `source` must not be empty``) — a blank prefix used to match the whole library; its existence probe is a quiet read from here on (a row that merely shares the prefix is no longer touched). (c) `source_view`'s `kind:"memory"` entries gain the additive key `scope` (the pointed row's scope; present only when the pointed row is in the store — an older wire without the key is unaffected). Behaviour change with an unchanged shape: on the direct `/mcp` form a super-admin's or a no-identity session's `source_view` drill-down no longer touches the pointed row's `last_accessed_at` (it used to) — the read-back is a quiet read and those sessions skip the per-entry check, so they no longer read the pointed row aloud; a normal user's permitted drill-down still counts as one access on the pointed row, a denied one touches nothing, and the gateway form is unchanged (its read-back goes through REST `GET /api/memories/{id}`). Also shape unchanged: a forged proposal row that predates item 15 no longer reaches across scopes on the read paths — the one-open-proposal mutex and the 409's `existing_proposal_id` count only a pending proposal in the target's scope, and `proposal_target_pinned` (single GET and list) reads `false` for a target in another scope; and the REST single-row GET's default branch now judges the read right before it reads a row aloud (a denied request touches no `last_accessed_at`; the 404 / 403 order and the success response are unchanged). No data is migrated: stock forged rows stay in the ledger, and the only effect left is a pending one's place in its owner's review queue (the admin of that scope archives it).
+16. **The `lt:` namespace reserved whole — three announced wire changes and several shape-unchanged behaviour changes** (2026-12-19, the `lt:` namespace guard batch): (a) item 15's tightening widens from the two proposal families to the whole `lt:` pointer namespace — a `sources` entry (REST save, MCP `memory_add` in both forms) or a `source` (upsert-by-source) starting with `lt:` answers `400` / `invalid_params` and nothing is written; a bare `lt:`, an unknown family and a nested prefix are rejected the same way, the check is a case-sensitive prefix match (`LT:` is an ordinary entry, and so is an entry carrying `lt:` in the middle), the message reads `sources entry uses a reserved pointer prefix (the lt: namespace is system-owned): {entry}`, and on MCP it is made in the tool layer, so the `lingtai local` gateway answers `invalid_params` as well. The namespace is system-owned — its rows come only from capture, the dream passes and `propose_*`; the domain choke point (`MemoryService::add` / `update`) keeps guarding the proposal families only, because the dream passes land the other families through it. Unchanged by it: PATCH adds no pointer (it reuses the row's `sources`), `lingtai memory import` writes `import:` keys only (a mirror entry's original `sources` are not sent), and `propose_*` and the dream passes land pointer rows as before. (b) upsert-by-source answers `400` when `source` is blank after trimming (``parameter `source` must not be empty``) — a blank prefix used to match the whole library; its existence probe is a quiet read from here on (a row that merely shares the prefix is no longer touched). (c) `source_view`'s `kind:"memory"` entries gain the additive key `scope` (the pointed row's scope; present only when the pointed row is in the store — an older wire without the key is unaffected). Behaviour change with an unchanged shape: on the direct `/mcp` form a super-admin's or a no-identity session's `source_view` drill-down no longer touches the pointed row's `last_accessed_at` (it used to) — the read-back is a quiet read and those sessions skip the per-entry check, so they no longer read the pointed row aloud; a normal user's permitted drill-down still counts as one access on the pointed row, a denied one touches nothing, and the gateway form is unchanged (its read-back goes through REST `GET /api/memories/{id}`). Also shape unchanged: a forged proposal row that predates item 15 no longer reaches across scopes on the read paths — the one-open-proposal mutex and the 409's `existing_proposal_id` count only a pending proposal in the target's scope, and `proposal_target_pinned` (single GET and list) reads `false` for a target in another scope; and the REST single-row GET's default branch now judges the read right before it reads a row aloud (a denied request touches no `last_accessed_at`; the 404 / 403 order and the success response are unchanged). No data is migrated: stock forged rows stay in the ledger, and the only effect left is a pending one's place in its owner's review queue (the admin of that scope archives it).
 ````
 
 
@@ -2837,7 +2837,7 @@ Of these effects the `source_view` one is closed; the others stand for stock row
 
 ````md
 15. **写面的预告性收紧**（2026-12-19，写面拒绝保留的提案指针批；同日由提案两族扩到整个 `lt:` 命名空间，见第 16 条）：`sources` 带保留指针的写入——以 `lt:` 打头的条目，含裸前缀与嵌套前缀——由「落库」改为拒绝（此前经 save 与 `memory_add` 落 pending，经 upsert-by-source 落 active 或并入既有行）。REST save 与 upsert-by-source 答 `400`，MCP `memory_add`（两形态）答 `invalid_params`——判定在工具层，`lingtai local` 网关不会像对上游拒绝那样把它包成 `internal_error`；文案点名该条目，零写入。upsert-by-source 在入口即拒，先于判存探测。PATCH 不受影响（沿用行上既有的 `sources`）。提案自动审不受影响：提案行只经 `propose_*` 出生。第 15 条之前落库的伪造行留在底账里不动：批准时仍被第 14 条的同 scope 守卫拒（422），且自第 16 条起读路径也按 scope 判——单开互斥与 `proposal_target_pinned` 回填都不再为它跨 scope 生效；剩下的只有它在本属主待审队列里的位置。
-16. **`lt:` 命名空间整族保留——三处通告式 wire 变化与一处行为变化**（2026-12-19，写面保留 `lt:` 命名空间批）：（a）第 15 条的收紧由提案两族扩到整个 `lt:` 指针命名空间——`sources` 条目（REST save、两形态的 MCP `memory_add`）或 `source`（upsert-by-source）以 `lt:` 打头即答 `400` / `invalid_params`、零写入；裸 `lt:`、未知族与嵌套前缀同样被拒，判定是区分大小写的前缀匹配（`LT:` 是普通条目，条目中部带 `lt:` 的也是），文案为 `sources entry uses a reserved pointer prefix (the lt: namespace is system-owned): {entry}`，MCP 的判定在工具层，所以 `lingtai local` 网关同样答 `invalid_params`。命名空间系统专属——它的行只出自 capture、dream 各 pass 与 `propose_*`；领域咽口（`MemoryService::add` / `update`）仍只守提案两族，因为 dream 各 pass 经它落其余族。不随之变的：PATCH 不新增指针（沿用行上既有的 `sources`）、`lingtai memory import` 只写 `import:` 键（镜像条目原有的 `sources` 不上送）、`propose_*` 与 dream 各 pass 照常落指针行。（b）upsert-by-source 的 `source` 去空白后为空答 `400`（``parameter `source` must not be empty``）——空白前缀此前会命中全库；它的判存探测自此走静默查询（只是前缀相同的行不再被触）。（c）`source_view` 的 `kind:"memory"` 条目多一个 additive 键 `scope`（被指向行的 scope；仅被指向行在场时携带——旧 wire 缺键不受影响）。形状不变的行为变化：直连 `/mcp` 形态下超管与无身份会话的 `source_view` 下钻不再触被指向行的 `last_accessed_at`（此前会触）——回表走静默读，这两类身份又不进逐条判权，所以不再回表响读被指向行；有读权的普通用户下钻仍算被指向行一次访问，被拒的下钻什么都不触，网关形态不变（回表仍经 REST `GET /api/memories/{id}`）。同样形状不变的还有：第 15 条之前落库的伪造提案行在读路径上不再跨 scope 生效——单开互斥与 409 的 `existing_proposal_id` 只认目标所在 scope 的 pending 提案，`proposal_target_pinned`（单条与列表）对别的 scope 里的目标读作 `false`；REST 单条 GET 的缺省分支自此先判读权、通过才响读（被拒的请求不触任何行的 `last_accessed_at`；404 / 403 次序与成功应答不变）。不做数据迁移：存量伪造行留在底账里，只剩 pending 形态在本属主待审队列里的位置这一种效应（该 scope 的 admin 归档即清）。
+16. **`lt:` 命名空间整族保留——三处通告式 wire 变化与若干处形状不变的行为变化**（2026-12-19，写面保留 `lt:` 命名空间批）：（a）第 15 条的收紧由提案两族扩到整个 `lt:` 指针命名空间——`sources` 条目（REST save、两形态的 MCP `memory_add`）或 `source`（upsert-by-source）以 `lt:` 打头即答 `400` / `invalid_params`、零写入；裸 `lt:`、未知族与嵌套前缀同样被拒，判定是区分大小写的前缀匹配（`LT:` 是普通条目，条目中部带 `lt:` 的也是），文案为 `sources entry uses a reserved pointer prefix (the lt: namespace is system-owned): {entry}`，MCP 的判定在工具层，所以 `lingtai local` 网关同样答 `invalid_params`。命名空间系统专属——它的行只出自 capture、dream 各 pass 与 `propose_*`；领域咽口（`MemoryService::add` / `update`）仍只守提案两族，因为 dream 各 pass 经它落其余族。不随之变的：PATCH 不新增指针（沿用行上既有的 `sources`）、`lingtai memory import` 只写 `import:` 键（镜像条目原有的 `sources` 不上送）、`propose_*` 与 dream 各 pass 照常落指针行。（b）upsert-by-source 的 `source` 去空白后为空答 `400`（``parameter `source` must not be empty``）——空白前缀此前会命中全库；它的判存探测自此走静默查询（只是前缀相同的行不再被触）。（c）`source_view` 的 `kind:"memory"` 条目多一个 additive 键 `scope`（被指向行的 scope；仅被指向行在场时携带——旧 wire 缺键不受影响）。形状不变的行为变化：直连 `/mcp` 形态下超管与无身份会话的 `source_view` 下钻不再触被指向行的 `last_accessed_at`（此前会触）——回表走静默读，这两类身份又不进逐条判权，所以不再回表响读被指向行；有读权的普通用户下钻仍算被指向行一次访问，被拒的下钻什么都不触，网关形态不变（回表仍经 REST `GET /api/memories/{id}`）。同样形状不变的还有：第 15 条之前落库的伪造提案行在读路径上不再跨 scope 生效——单开互斥与 409 的 `existing_proposal_id` 只认目标所在 scope 的 pending 提案，`proposal_target_pinned`（单条与列表）对别的 scope 里的目标读作 `false`；REST 单条 GET 的缺省分支自此先判读权、通过才响读（被拒的请求不触任何行的 `last_accessed_at`；404 / 403 次序与成功应答不变）。不做数据迁移：存量伪造行留在底账里，只剩 pending 形态在本属主待审队列里的位置这一种效应（该 scope 的 admin 归档即清）。
 ````
 
 
@@ -2916,6 +2916,630 @@ rtk proxy git -C <检出> status --short
 
 提交信息见附录 A 的第 5 条；提交后核对：分支是 `lt-namespace-guard`、父提交是上一步的提交、status 干净。
 
+### Task 6：终审修复波次：`source_view` 先全判后全触、单条 GET 响读后复判、upsert 三臂的 recency 用例、文档对码
+
+**Files:**
+- Modify: `crates/lingtai-mcp/src/lib.rs`（`source_view` 的下钻前置抽成 `permitted_pointees`：先全判、后逐行响读；缺 scope 的 memory 条目不放行）
+- Test: `crates/lingtai-mcp/src/lib_tests.rs`（+2 条：多指针行被拒不触任何被指向行；带 id 缺 scope 的条目被拒）
+- Test: `crates/lingtai-server/tests/serve.rs`（+1 条：配了 embedder 时只有重嵌的两臂触 recency）
+- Modify: `crates/lingtai-server/src/api/memories.rs`（单条 GET 响读后按现 scope 复判；upsert 更新臂删并入死分支；路由注释收三行）
+- Modify: `crates/lingtai-memory/src/service.rs`、`crates/lingtai-mcp/src/direct.rs`（三处注释随动）
+- Modify: `docs/api.md`、`docs/api.zh-CN.md`、`docs/architecture.md`、`docs/architecture.zh-CN.md`、`docs/frozen-contracts.md`、`docs/frozen-contracts.zh-CN.md`、`docs/deployment.md`、`docs/deployment.zh-CN.md`（两语成对）
+
+**Interfaces:**
+- Consumes:
+  - 既有：`authorize_row(&guard, id, scope, Role::Reader) -> Result<(), ErrorData>`、`guard.denied(&scope, Role)`
+- Produces:
+  - `fn permitted_pointees(guard: &ScopeGuard, entries: &[SourceEntry]) -> Result<Vec<String>, ErrorData>`（crate 私有）
+  - 语义：直连形态的 `source_view` 对非特权身份先判完全部 memory 条目再响读——被拒的下钻不触任何被指向行；带 id 缺 scope 的条目答 `internal_error`（不放行）
+
+- [ ] **Step 6.1：先写用例：两条 `source_view` 单元用例（此步在 mcp lib 上是红——`permitted_pointees` 尚不存在）与一条带 embedder 的 upsert 用例（如实钉住现状，落地即绿）**
+
+共 2 处：
+
+第 1 处 —— 文件：`crates/lingtai-mcp/src/lib_tests.rs`——找到下面这段锚点（须恰出现一次），在它**之后**插入下面的文本：
+
+````rust
+            assert_eq!(
+                last_accessed(&lt, &alice_mem.id).await,
+                None,
+                "{who}：下钻不触被指向行 last_accessed_at"
+            );
+        }
+    }
+````
+
+````rust
+
+    /// 多指针行被整体拒绝时不触任何被指向行：条目先全判、后逐行响读——排在
+    /// 被拒条目前面、本就可读的那一行也不触（「判一条触一条」会先触它）。
+    #[tokio::test]
+    async fn source_view_denied_drilldown_touches_no_pointee_of_a_multi_pointer_row() {
+        let (srv, lt, _dir) = server().await;
+        let bob = id("bob", false);
+        let own = seed(&lt, "personal:bob", "bob 自己的原件。", vec![]).await;
+        let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        let crafted = seed(
+            &lt,
+            "personal:bob",
+            "本人行带本人指针与植入的他人指针。",
+            vec![format!("lt:e:{}", own.id), format!("lt:e:{}", alice_mem.id)],
+        )
+        .await;
+        assert_eq!(
+            last_accessed(&lt, &own.id).await,
+            None,
+            "夹具自证：起初未触 recency"
+        );
+
+        assert_denied(
+            srv.source_view(
+                Parameters(SourceViewParams {
+                    id: crafted.id.clone(),
+                }),
+                bob.clone(),
+            )
+            .await,
+            "多指针行里的他人指针",
+        );
+        assert_eq!(
+            last_accessed(&lt, &own.id).await,
+            None,
+            "被拒的下钻不触任何被指向行——包括排在前面、本就可读的那一行"
+        );
+        assert_eq!(last_accessed(&lt, &alice_mem.id).await, None);
+
+        // 对照臂：只带本人指针的行放行，被指向行算一次访问
+        let legit = seed(
+            &lt,
+            "personal:bob",
+            "bob 自己的升格产物。",
+            vec![format!("lt:e:{}", own.id)],
+        )
+        .await;
+        srv.source_view(
+            Parameters(SourceViewParams {
+                id: legit.id.clone(),
+            }),
+            bob,
+        )
+        .await
+        .unwrap()
+        .0
+        .expect("本人指针聚合");
+        assert!(
+            last_accessed(&lt, &own.id).await.is_some(),
+            "放行的下钻触被指向行 recency"
+        );
+    }
+
+    /// 下钻前置对「带 id 缺 scope」的 memory 条目不放行（fail-closed）：它不是
+    /// 任何构造器的产物，但不判权的条目不得进应答；原件不在场的条目（两键都
+    /// 不带）没有可判、可触的行，照常跳过。
+    #[tokio::test]
+    async fn source_view_memory_entry_without_scope_is_refused() {
+        let (srv, lt, _dir) = server().await;
+        let bob = id("bob", false);
+        let guard = srv.access(&bob).await.unwrap();
+
+        async fn entry_of(srv: &MemServer, m: &Memory) -> SourceEntry {
+            let dto = srv.backend.get(&m.id).await.unwrap().expect("行在场");
+            SourceEntry::memory(&format!("lt:e:{}", m.id), &dto)
+        }
+        let own = seed(&lt, "personal:bob", "bob 自己的原件。", vec![]).await;
+        let alien = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        let own_entry = entry_of(&srv, &own).await;
+        let alien_entry = entry_of(&srv, &alien).await;
+        let mut scopeless = own_entry.clone();
+        scopeless.scope = None;
+
+        // 完整条目：本人行放行并点名；他人行拒绝
+        assert_eq!(
+            permitted_pointees(&guard, &[own_entry]).unwrap(),
+            vec![own.id.clone()]
+        );
+        assert!(
+            permitted_pointees(&guard, &[alien_entry]).is_err(),
+            "他人行拒绝"
+        );
+        // 原件不在场（memory_missing）：没有可判、可触的行
+        let missing =
+            SourceEntry::memory_missing("lt:e:01MISSING0000000000000", NOTE_MEMORY_MISSING);
+        assert!(permitted_pointees(&guard, &[missing]).unwrap().is_empty());
+        // 带 id 缺 scope：不放行
+        let err = permitted_pointees(&guard, &[scopeless]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{err}");
+    }
+
+````
+
+
+第 2 处 —— 文件：`crates/lingtai-server/tests/serve.rs`——找到下面这段锚点（须恰出现一次），在它**之后**插入下面的文本：
+
+````rust
+        assert_eq!(resp.status(), expect, "body: {body}");
+    }
+}
+````
+
+````rust
+
+/// 判存探测不触 recency；配了 embedder 时只有重嵌的两臂（新建 / 更新）经
+/// 响读刷新 last_accessed_at——内容相同与 stale 跳过两臂不重嵌、也不触。
+#[tokio::test]
+async fn upsert_by_source_touches_recency_only_where_it_reembeds() {
+    let dir = DataDir::new();
+    let server = MockServer::start().await;
+    // 只有重嵌的两臂会打嵌入端点：更新臂一次、新建臂一次
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    let m = upsert_seed(&lt, "file:memories/arms.md", "服务端正文").await;
+    assert_eq!(
+        last_accessed(&lt, &m.id).await,
+        None,
+        "夹具自证：播种不经读面"
+    );
+
+    // 内容相同 no-op：不重嵌、不触
+    let v = push_upsert(&app, "file:memories/arms.md", "服务端正文", fresh_mtime()).await;
+    assert_eq!(
+        (v["created"].as_bool(), v["skipped_stale"].as_bool()),
+        (Some(false), Some(false)),
+        "{v}"
+    );
+    assert_eq!(last_accessed(&lt, &m.id).await, None, "no-op 臂不触");
+
+    // stale 跳过：不重嵌、不触
+    let v = push_upsert(&app, "file:memories/arms.md", "过时的推送正文", 1000.0).await;
+    assert_eq!(v["skipped_stale"], true, "{v}");
+    assert_eq!(last_accessed(&lt, &m.id).await, None, "stale 跳过臂不触");
+
+    // 更新臂：落库后重嵌，重嵌是一次响读——现状如实
+    let v = push_upsert(
+        &app,
+        "file:memories/arms.md",
+        "第二版文件正文",
+        fresh_mtime(),
+    )
+    .await;
+    assert_eq!(
+        (v["created"].as_bool(), v["skipped_stale"].as_bool()),
+        (Some(false), Some(false)),
+        "{v}"
+    );
+    assert!(
+        last_accessed(&lt, &m.id).await.is_some(),
+        "更新臂重嵌经响读，触该行 last_accessed_at"
+    );
+
+    // 新建臂同理：新行一落库就带上访问时刻
+    let v = push_upsert(
+        &app,
+        "file:memories/arms-new.md",
+        "另一份文件正文",
+        fresh_mtime(),
+    )
+    .await;
+    assert_eq!(v["created"], true, "{v}");
+    assert!(
+        last_accessed(&lt, v["id"].as_str().unwrap())
+            .await
+            .is_some(),
+        "新建臂重嵌经响读"
+    );
+    server.verify().await;
+}
+
+/// upsert-by-source 的最小请求体（scope 同 upsert_seed），返回应答 JSON。
+async fn push_upsert(
+    app: &axum::Router,
+    source: &str,
+    body: &str,
+    mtime: f64,
+) -> serde_json::Value {
+    let resp = post_json(
+        app,
+        "/api/memories/upsert-by-source",
+        &format!(
+            r#"{{"source":"{source}","title":"服务端标题","body":"{body}","type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{mtime}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    json_body(resp).await
+}
+
+/// 行的最近访问时刻（静默读，自身不触 recency）。
+async fn last_accessed(lt: &Lingtai, id: &str) -> Option<String> {
+    lt.store
+        .get_memory_quiet(id)
+        .await
+        .unwrap()
+        .expect("条目在场")
+        .last_accessed_at
+}
+
+````
+
+
+Run:
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-server --test serve upsert_by_source_touches_recency_only
+```
+
+Expected: serve 用例 ok——现状即绿：no-op 与 stale 跳过两臂不触 `last_accessed_at`，更新臂与新建臂经重嵌的响读触（嵌入端点恰被打两次）。`cargo test -p lingtai-mcp --lib source_view` 此时编译失败（E0425：`permitted_pointees` 未定义）——预期的红，6.2 转绿。
+
+- [ ] **Step 6.2：转绿：下钻前置抽成 `permitted_pointees`（先全判、后由调用方逐行响读；带 id 缺 scope 的条目不放行），工具层循环换用它**
+
+共 2 处：
+
+第 1 处 —— 文件：`crates/lingtai-mcp/src/lib.rs`——找到下面这段锚点（须恰出现一次），在它**之前**插入下面的文本：
+
+````rust
+// ---- 工具入参 schema（参数名即跨任务契约） ----
+````
+
+````rust
+/// 非特权身份 `source_view` 的下钻前置：memory 条目先全判读权（按条目自带
+/// 的 scope），返回放行条目指向的行 id——调用方拿到它之后才逐行响读（下钻
+/// 算一次访问）。任一条无读权即整体拒绝，被指向的行一行都不触。
+fn permitted_pointees(
+    guard: &ScopeGuard,
+    entries: &[SourceEntry],
+) -> Result<Vec<String>, ErrorData> {
+    let mut permitted = Vec::new();
+    for e in entries {
+        if e.kind != "memory" {
+            continue;
+        }
+        match (e.id.as_deref(), e.scope.as_deref()) {
+            (Some(tid), Some(scope)) => {
+                authorize_row(guard, tid, scope, Role::Reader)?;
+                permitted.push(tid.to_string());
+            }
+            // 原件不在场的条目（memory_missing）：没有可判、可触的行
+            (None, None) => {}
+            // 带 id 缺 scope 不是任何构造器的产物：不判权的条目不得进应答
+            _ => {
+                return Err(ErrorData::internal_error(
+                    "source_view memory entry carries no scope; refusing to return it",
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(permitted)
+}
+
+````
+
+
+第 2 处 —— 文件：`crates/lingtai-mcp/src/lib.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+            // 记忆指针族条目逐条判读权（防 sources 手工植入他人指针后经聚合
+            // 下钻泄漏）：按条目自带的 scope 判，通过才回表触该行 recency——
+            // 下钻算被指向行一次访问，无读权的请求不触被指向行。
+            for e in &r.sources {
+                if e.kind != "memory" {
+                    continue;
+                }
+                if let (Some(tid), Some(scope)) = (e.id.as_deref(), e.scope.as_deref()) {
+                    authorize_row(&guard, tid, scope, Role::Reader)?;
+                    self.backend.get(tid).await.map_err(err_data)?;
+                }
+            }
+````
+
+````rust
+            // 记忆指针族条目先全判读权、后逐行响读（防 sources 手工植入他人
+            // 指针后经聚合下钻泄漏）：按条目自带的 scope 判——下钻算被指向行
+            // 一次访问，被拒的请求不触任何被指向行
+            for tid in permitted_pointees(&guard, &r.sources)? {
+                self.backend.get(&tid).await.map_err(err_data)?;
+            }
+````
+
+
+Run:
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-mcp
+```
+
+Expected: 全绿（lib 单测含新增两条 + direct / rest / smoke_stdio / handoffs / judge 五个集成测试二进制）。
+
+- [ ] **Step 6.3：加固与随动：单条 GET 响读后按现 scope 复判（闭合静默读与响读之间的 scope 迁移窗口——无专属用例，窗口造不出）；upsert 更新臂删掉判存改精确命中以来的并入死分支；路由注释收三行；三处注释随动**
+
+共 6 处：
+
+第 1 处 —— 文件：`crates/lingtai-server/src/api/memories.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+/// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对
+/// 在场条目出）。缺省分支先静默读、判 reader，通过后才 `lt.get` 触本行
+/// recency；带提案指针的行在 DTO 上回填 `proposal_target_pinned`（目标
+/// quiet 读，行不在或不在提案行的 scope 按 false——与列表面同语义）。
+/// `?at=` 是 additive 的 as-of 历史读（quiet、不带回填），在 DTO 之上组装
+/// `as_of` / `as_of_version`；空串 400、RFC3339 须带时区。键义见 docs/api.md。
+````
+
+````rust
+/// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对在场
+/// 条目出）；缺省分支静默读 → 判权 → 响读，提案行回填 `proposal_target_pinned`。
+/// `?at=` 是 additive 的 as-of 历史读（quiet、不带回填）。键义见 docs/api.md。
+````
+
+
+第 2 处 —— 文件：`crates/lingtai-server/src/api/memories.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+                match st.lt.get(&id).await {
+                    Ok(Some(m)) => {
+                        let mut dto = to_dto(&m);
+````
+
+````rust
+                match st.lt.get(&id).await {
+                    Ok(Some(m)) => {
+                        // 静默读与响读之间行被迁 scope：按响读到的现 scope 复判
+                        if let Some(d) = guard.denied(&m.scope, Role::Reader) {
+                            return d.rest();
+                        }
+                        let mut dto = to_dto(&m);
+````
+
+
+第 3 处 —— 文件：`crates/lingtai-server/src/api/memories.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+                let mut sources = old.sources.clone();
+                if !sources.contains(&req.source) {
+                    sources.push(req.source.clone());
+                }
+````
+
+````rust
+                // 判存按 source 精确命中才算既有行，sources 原样沿用
+                let sources = old.sources.clone();
+````
+
+
+第 4 处 —— 文件：`crates/lingtai-memory/src/service.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+        // upsert 更新臂并入的 source 出自客户端，是现状唯一会动 sources 的
+        // 编辑面；静默读旧值只为比对，不触行 recency
+````
+
+````rust
+        // 调用方并入的提案指针若不在旧值里即拒——现状的编辑面（PATCH、upsert
+        // 更新臂）都沿用旧 sources，这里是纵深；静默读旧值只为比对，不触行 recency
+````
+
+
+第 5 处 —— 文件：`crates/lingtai-mcp/src/direct.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+    /// / get_memory 透传的 store Err——进程内回溯的「基础设施失败」）折
+````
+
+````rust
+    /// / get_memory_quiet 透传的 store Err——进程内回溯的「基础设施失败」）折
+````
+
+
+第 6 处 —— 文件：`crates/lingtai-mcp/src/direct.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+                // 非条目也非查询）。get_memory 本就不管 status（archived
+                // 放行），无需额外改动。
+````
+
+````rust
+                // 非条目也非查询）。静默读同样不管 status（archived 放行），
+                // 无需额外改动。
+````
+
+
+Run:
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-server --test proposals &&
+CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-server --test serve upsert_by_source &&
+CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-memory --test proposals
+```
+
+Expected: 全绿。复判那一句与死分支的删除都没有专属用例：前者是只有竞态窗口里才可达的加固，后者删的是恒不成立的分支（既有 upsert 用例覆盖 sources 不变）。
+
+- [ ] **Step 6.4：提交代码与用例**
+
+```bash
+git -C <检出> add crates/lingtai-mcp/src/lib.rs crates/lingtai-mcp/src/lib_tests.rs crates/lingtai-server/tests/serve.rs crates/lingtai-server/src/api/memories.rs crates/lingtai-memory/src/service.rs crates/lingtai-mcp/src/direct.rs
+git -C <检出> commit -F /tmp/lt-n6-ctrl/msg-6a.txt
+rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
+rtk proxy git -C <检出> status --short
+```
+
+提交信息见附录 A 的第 6a 条；提交后核对：分支是 `lt-namespace-guard`、父提交是上一步的提交、status 干净。
+
+- [ ] **Step 6.5：文档两语成对改句：I-1（upsert 只有探测静默——配了 embedder 时重嵌的两臂仍触 recency）、M-1（被拒的下钻什么都不触——直连形态先全判后响读；网关形态逐条先判后读）、I-2（已知边界补直连 `memory_get` 与 REST 三条写面）、M-3（upsert-by-source 的跨 scope 存在性应答）、M-10（混版本：旧网关把上游 400 包成 `internal_error`——实测）。任务 5 审查的两条 Minor（跨 scope 行的出身、第 16 条标题）由 `fix5.js` 就地改 5.1 的片段与文档**
+
+共 14 处：
+
+第 1 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+and neither does the existing row on any upsert path (the probe used to touch it on every call; the update arm rewrites content and is not an access; since 2026-12-19).
+````
+
+````md
+and the probe itself no longer touches the existing row on any upsert path (it used to on every call; since 2026-12-19). One read side effect sits outside the probe: the create and update arms re-embed the row afterwards, and with an embedder configured that re-embed reads the row aloud, so those two arms still refresh its `last_accessed_at` (not in a deployment without an embedder); the unchanged and skipped-stale arms touch nothing either way.
+````
+
+
+第 2 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+，既有行在任何 upsert 路径上都不再被触（此前探测每次调用都触它；更新臂改写内容，不算一次访问；2026-12-19 起）。
+````
+
+````md
+，判存探测本身在任何 upsert 路径上都不再触既有行（此前探测每次调用都触它；2026-12-19 起）。探测之外仍有一处读旁效：新建臂与更新臂落库后会重嵌，配了 embedder 时重嵌是一次响读——这两臂仍会刷新该行的 `last_accessed_at`（没配 embedder 的部署里不触）；内容相同 no-op 与 stale 跳过两臂什么都不触。
+````
+
+
+第 3 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+only a permitted request then reads the pointed row aloud — a drill-down counts as one access on the pointed row, a denied one touches nothing.
+````
+
+````md
+only a permitted request then reads the pointed rows aloud — every entry is judged before any pointed row is read, a drill-down counts as one access on each pointed row, and a denied one touches nothing.
+````
+
+
+第 4 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+which touches the pointed row whenever the gateway's token may read it.
+````
+
+````md
+which touches the pointed row whenever the gateway's token may read it (entry by entry — each is judged by REST before it is read, so when a later entry is denied, the entries before it may already count as an access).
+````
+
+
+第 5 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+通过后才回表响读被指向行——下钻算被指向行一次访问，被拒的下钻什么都不触。
+````
+
+````md
+通过后才回表响读被指向行——先判完全部条目再响读，下钻算每个被指向行一次访问，被拒的下钻什么都不触。
+````
+
+
+第 6 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+网关 token 有读权即照触。
+````
+
+````md
+网关 token 有读权即对该条照触（逐条先判后读——靠后的条目被拒时，排在它前面的条目可能已各算一次访问）。
+````
+
+
+第 7 处 —— 文件：`docs/frozen-contracts.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+a normal user's permitted drill-down still counts as one access on the pointed row, a denied one touches nothing, and the gateway form is unchanged
+````
+
+````md
+a normal user's permitted drill-down still counts as one access on each pointed row, and a denied one touches nothing (every entry is judged before any pointed row is read aloud); the gateway form is unchanged
+````
+
+
+第 8 处 —— 文件：`docs/frozen-contracts.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+有读权的普通用户下钻仍算被指向行一次访问，被拒的下钻什么都不触，网关形态不变
+````
+
+````md
+有读权的普通用户下钻仍算每个被指向行一次访问，被拒的下钻什么都不触（先判完全部条目才响读）；网关形态不变
+````
+
+
+第 9 处 —— 文件：`docs/architecture.md`——找到下面这段锚点（须恰出现一次），在它**之后**插入下面的文本：
+
+````md
+(the `source_view` drill-down itself is covered — the item above).
+````
+
+````md
+- **two more places keep the same shape and are likewise unchanged**: on the direct form `memory_get` itself reads the row through `backend.get` and only then judges `reader` on it, so a request without read rights still touches the row it asked for (same reason as above — the backend contract has no quiet read; the gateway form goes through the REST single-row GET and is covered). On REST three write faces read aloud before the writer gate — `PATCH /api/memories/{id}` and the two proposal routes fetch the row with `lt.get` first — so a denied write request touches the target row's recency; the other by-id routes (status, reminder ack, versions, rollback) go through the quiet read.
+````
+
+
+第 10 处 —— 文件：`docs/architecture.zh-CN.md`——找到下面这段锚点（须恰出现一次），在它**之后**插入下面的文本：
+
+````md
+（`source_view` 的下钻本身已收——见上一条）。
+````
+
+````md
+- **同形态还有两处，同样没有改**：直连形态的 `memory_get` 本身先经 `backend.get` 取行、再对它判 `reader`——无读权的取行请求仍会触它点名的那一行（原因同上，后端契约没有静默读口；网关形态经 REST 单条 GET，已被覆盖）；REST 侧三条写面先响读、后过 writer 门——`PATCH /api/memories/{id}` 与两条提案路由都先 `lt.get` 取行——被拒的写请求会触目标行的 recency；其余按 id 的路由（status、reminder ack、versions、rollback）都走静默读。
+````
+
+
+第 11 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+the two proposal routes, `POST /api/conflicts/{id}/resolve`).
+````
+
+````md
+the two proposal routes, `POST /api/conflicts/{id}/resolve`). upsert-by-source has a face of its own: a key that hits an existing row in another scope while the caller lacks writer on the old scope answers `403`, where a new key answers `200` — so a writer can tell whether a `source` key exists in a library they cannot write.
+````
+
+
+第 12 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+两条提案路由、`POST /api/conflicts/{id}/resolve`）。
+````
+
+````md
+两条提案路由、`POST /api/conflicts/{id}/resolve`）。upsert-by-source 另有一面：`source` 键命中别的 scope 里的既有行、而调用者对那个旧 scope 没有 writer 权时答 `403`，新键答 `200`——写者据此能分辨某个 `source` 键在它无权写的库里是否存在。
+````
+
+
+第 13 处 —— 文件：`docs/deployment.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+(a row that merely shares the prefix is no longer touched).
+````
+
+````md
+(a row that merely shares the prefix is no longer touched). Mixed versions: an older `lingtai local` gateway still checks the two proposal families only and lets the other `lt:` families through to the new serve, whose `400` it wraps as MCP `internal_error` (`POST /api/memories failed: 400 Bad Request: …`) — the entry is still refused, only the error code is opaque; upgrade the gateways as well.
+````
+
+
+第 14 处 —— 文件：`docs/deployment.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+（只是前缀相同的行不再被触）。
+````
+
+````md
+（只是前缀相同的行不再被触）。混版本：旧版 `lingtai local` 网关仍只认提案两族，其余 `lt:` 族会放过工具层、由新 serve 答 `400`，网关把它包成 MCP `internal_error`（`POST /api/memories failed: 400 Bad Request: …`）——条目照样被拒，只是错误码不透明；网关也一并升级。
+````
+
+
+- [ ] **Step 6.6：提交文档与计划**
+
+```bash
+git -C <检出> add docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/superpowers/plans/2026-12-19-lt-namespace-guard.md
+git -C <检出> commit -F /tmp/lt-n6-ctrl/msg-6b.txt
+rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
+rtk proxy git -C <检出> status --short
+```
+
+提交信息见附录 A 的第 6b 条；提交后核对：分支是 `lt-namespace-guard`、父提交是上一步的提交、status 干净。
+
 ## 附录 A：提交信息
 
 ````
@@ -2962,4 +3586,21 @@ api：save / upsert-by-source 条目、提案段与两处 memory_add 行改整�
 architecture：§10 已知边界两条改写——存量伪造提案行的读路径已收、只剩「留在属主待审队列」一条；其余 `lt:` 族新造的伪造行已不可达、存量行在 dream / 合规面消费位的效应仍在（属主过滤、画像轮单 `?` 中止、SQLite 保留期豁免收紧留待下一批，未修）；新增「工具层持有行预检 `ensure_identity_row` 直连形态仍是先取行后判（后端契约无静默读口，不在本批）」与「超管 / 无身份的 `source_view` 下钻不再触被指向行 recency」两条；§7.3 自动审细节与 §8.2 单开互斥随动。
 frozen-contracts：第 15 条改整族口径，新增第 16 条记三类 wire 变化（`lt:` 整族保留、upsert `source` 空白 400、`source_view` memory 条目 additive 键 `scope`）、行为变化（超管 / 无身份的 `source_view` 下钻不触被指向行 recency）与不变项（PATCH 不新增指针、`lingtai memory import` 只写 `import:` 键、`propose_*` 与 dream 照常落指针行）。
 deployment 升级须知加本批一条（零迁移、无配置键 / 工具名 / 参数 / 事件变化；带 `lt:` 条目或 `source` 空白的请求开始答 400；存量 `lt:file:` 行不能再按键 upsert，接受）。CLAUDE.md 关键结构决策的括注与 configuration 的 auto_approve_min_confidence 行改整族口径。读数与状态段（milestones 新行、testing 全量标准校准与 ui-verify 计数、specs/README 状态）收口时另填。
+````
+
+````
+msg-6a.txt
+fix(mcp,server,memory): 终审修复波次——source_view 先全判后全触、单条 GET 响读后复判 scope、upsert 三臂的 recency 用例
+
+source_view（直连形态的非特权下钻）：逐条「判一条、触一条」改成先判完全部 memory 条目、再逐行响读——多指针行里靠后的条目被拒时，排在前面、本就可读的被指向行不再被触；下钻前置抽成 permitted_pointees，带 id 缺 scope 的 memory 条目不放行（答 internal_error；它不是任何构造器的产物，fail-closed），原件不在场的条目照常跳过。
+单条 GET：静默读与响读之间行被迁 scope 的窗口闭合——响读后按现 scope 复判一句（无专属用例，窗口造不出）。upsert 更新臂删掉判存改精确命中以来恒不成立的并入分支（sources 原样沿用）；get_memory 路由注释收三行；三处注释随动静默读。
+测试：lib 单测新增 source_view_denied_drilldown_touches_no_pointee_of_a_multi_pointer_row 与 source_view_memory_entry_without_scope_is_refused；server serve.rs 新增 upsert_by_source_touches_recency_only_where_it_reembeds——配了 embedder 时只有重嵌的两臂（新建 / 更新）经响读刷 last_accessed_at，内容相同与 stale 跳过两臂不触（文档此前写成「任何 upsert 路径都不触」，此为对码依据）。
+````
+
+````
+msg-6b.txt
+docs: 终审修复波次的两语订正——upsert 的 recency 表述、source_view 被拒不触的口径、已知边界补两处、混版本与存在性应答
+
+api：upsert 的判存探测静默化只说探测本身——配了 embedder 时新建臂与更新臂的重嵌是一次响读，仍刷 last_accessed_at；source_view「被拒的下钻什么都不触」在直连形态成立（先全判后响读），网关形态逐条先判后读；upsert-by-source 的跨 scope 存在性应答（旧 scope 无写权 403、新键 200）补进「存在性泄露」那一条。
+architecture：已知边界补同形态的两处——直连 memory_get 先取行后判权、REST 的 PATCH 与两条提案路由先 lt.get 后过 writer 门（后端契约没有静默读口，另批）。deployment：混版本实测——旧 lingtai local 网关放过非提案两族，新 serve 的 400 被它包成 internal_error（条目照样被拒，错误码不透明）。计划补任务 6。
 ````
