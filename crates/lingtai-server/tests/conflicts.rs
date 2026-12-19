@@ -686,3 +686,45 @@ async fn resolve_body_validation() {
     let row = lt.store.get_conflict(&cf.id).await.unwrap().unwrap();
     assert_eq!(row.status, ConflictStatus::Open);
 }
+
+/// 审阅队列的侧记忆快照是维护性读：列一次队列不触两侧行的
+/// `last_accessed_at`（快照照常在场）；随后的单条 GET 才触。
+#[tokio::test]
+async fn queue_snapshot_does_not_touch_side_recency() {
+    let data = DataDir::new();
+    let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
+    let bob_tok = create_user_token(&app, BOOTSTRAP, "bob").await;
+    let (cf, old_id, new_id) = seed_pair(&lt, "bob").await;
+
+    let (status, body) = get(&app, "/api/conflicts", Some(&bob_tok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ids(&body), vec![cf.id.as_str()], "{body}");
+    assert_eq!(body[0]["left_memory"]["id"], old_id.as_str(), "左快照在场");
+    assert_eq!(body[0]["right_memory"]["id"], new_id.as_str(), "右快照在场");
+    for (ctx, id) in [("左侧", &old_id), ("右侧", &new_id)] {
+        assert_eq!(
+            lt.store
+                .get_memory_quiet(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_accessed_at,
+            None,
+            "列队列不触{ctx}行 last_accessed_at"
+        );
+    }
+
+    // 对照锚：随后的单条 GET 才触
+    let (status, _) = get(&app, &format!("/api/memories/{old_id}"), Some(&bob_tok)).await;
+    assert_eq!(status, StatusCode::OK, "bob 读本人行");
+    assert!(
+        lt.store
+            .get_memory_quiet(&old_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at
+            .is_some(),
+        "单条 GET 触 recency（对照锚）"
+    );
+}

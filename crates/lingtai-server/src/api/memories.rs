@@ -6,6 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use lingtai_mcp::{MemoryAddRequest, MemoryDto, SessionCaptureEvent, capture_event};
+use lingtai_memory::Lingtai;
 use lingtai_store::backend::{MemoryOrder, Role, ScopeSel, TimeRange, normalize_bound};
 use lingtai_types::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch, is_reserved_pointer,
@@ -56,6 +57,39 @@ fn memory_not_found(id: &str) -> Response {
         Json(serde_json::json!({ "error": format!("memory {id} not found") })),
     )
         .into_response()
+}
+
+/// 三条写面（PATCH / edit-proposal / deprecate-proposal）的取行门：静默读（缺 id
+/// 404）→ 判 Writer（403）→ 通过后才响读（有写权的编辑触本行 recency 一次，行为
+/// 不变）→ 按响读到的现 scope 复判。被拒的请求不触任何行的 `last_accessed_at`。
+async fn row_for_write(lt: &Lingtai, guard: &ScopeGuard, id: &str) -> Result<Memory, Response> {
+    let quiet = match lt.store.get_memory_quiet(id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return Err(write_not_found(id)),
+        Err(e) => return Err(error_response(e)),
+    };
+    if let Some(d) = guard.denied(&quiet.scope, Role::Writer) {
+        return Err(d.rest());
+    }
+    match lt.get(id).await {
+        Ok(Some(m)) => {
+            // 静默读与响读之间行被迁 scope：按响读到的现 scope 复判
+            match guard.denied(&m.scope, Role::Writer) {
+                Some(d) => Err(d.rest()),
+                None => Ok(m),
+            }
+        }
+        // 静默读与响读之间被并发删除：与不在场同答
+        Ok(None) => Err(write_not_found(id)),
+        Err(e) => Err(error_response(e)),
+    }
+}
+
+/// 写面缺 id 的 404 应答（三条写面既有形态，正文 `memory {id}`）。
+fn write_not_found(id: &str) -> Response {
+    error_response(anyhow::Error::new(CoreError::NotFound(format!(
+        "memory {id}"
+    ))))
 }
 
 /// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对在场
@@ -243,20 +277,12 @@ pub(super) async fn patch_memory(
     };
     let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
     let lt = Arc::clone(&st.lt);
-    // 先取旧值（缺 id 404 语义保持）→ 写门（403，按条目 scope 判 writer）
-    // → 合并更新；merged 携带 get 时刻的 status（archived 守卫由 store 原子判）
-    let old = match lt.get(&id).await {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            return error_response(anyhow::Error::new(CoreError::NotFound(format!(
-                "memory {id}"
-            ))));
-        }
-        Err(e) => return error_response(e),
+    // 取行门（row_for_write：静默读 → 缺 id 404 → 写门 403 → 响读）→ 合并更新；
+    // merged 携带 get 时刻的 status（archived 守卫由 store 原子判）
+    let old = match row_for_write(&lt, &guard, &id).await {
+        Ok(m) => m,
+        Err(resp) => return resp,
     };
-    if let Some(d) = guard.denied(&old.scope, Role::Writer) {
-        return d.rest();
-    }
     let res: anyhow::Result<(MemoryDto, bool)> = async {
         // expires_at 传入即归一（fail-fast 400），不传保留
         // 旧值——TTL 写后可改（typo 抢救/续期正门）。
@@ -343,17 +369,8 @@ pub(super) async fn edit_proposal(
         Err(resp) => return resp,
     };
     let lt = Arc::clone(&st.lt);
-    let old = match lt.get(&id).await {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            return error_response(anyhow::Error::new(CoreError::NotFound(format!(
-                "memory {id}"
-            ))));
-        }
-        Err(e) => return error_response(e),
-    };
-    if let Some(d) = guard.denied(&old.scope, Role::Writer) {
-        return d.rest();
+    if let Err(resp) = row_for_write(&lt, &guard, &id).await {
+        return resp;
     }
     let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
     let patch = ProposalPatch {
@@ -426,17 +443,8 @@ pub(super) async fn deprecate_proposal(
         }
     };
     let lt = Arc::clone(&st.lt);
-    let old = match lt.get(&id).await {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            return error_response(anyhow::Error::new(CoreError::NotFound(format!(
-                "memory {id}"
-            ))));
-        }
-        Err(e) => return error_response(e),
-    };
-    if let Some(d) = guard.denied(&old.scope, Role::Writer) {
-        return d.rest();
+    if let Err(resp) = row_for_write(&lt, &guard, &id).await {
+        return resp;
     }
     let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
     match lt.propose_deprecate_reviewed(&id, &reason, &actor).await {
@@ -1593,7 +1601,6 @@ async fn scope_display_names(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_memory::Lingtai;
 
     /// 构造仅 scope 不同的最小 Memory（预取判定只消费 scope）。
     fn mem_in(scope: &str) -> Memory {

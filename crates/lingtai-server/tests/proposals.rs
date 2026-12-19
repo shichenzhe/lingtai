@@ -1554,3 +1554,120 @@ async fn upsert_probe_is_quiet_and_blank_source_is_rejected() {
         "探测不触候选行 recency"
     );
 }
+
+/// 三条写面（PATCH / edit-proposal / deprecate-proposal）的取行序：静默读 → 缺 id
+/// 404 → 判 Writer 403 → 通过后才响读。无写权的请求 403 且不触该行
+/// `last_accessed_at`；有写权照常 200 并触；不在场 404。
+#[tokio::test]
+async fn write_faces_authorize_before_touching_recency() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    // 三条路由各用一行（单开互斥：同一目标不能同时挂两条提案）；经存储层
+    // 直种：last_accessed_at 起初为空
+    let seed = |body: &str| NewMemory {
+        body: body.into(),
+        status: MemoryStatus::Active,
+        ..Default::default()
+    };
+    let t_patch = lt
+        .store
+        .add_memory(&seed("PATCH 的目标记忆，长度足够通过校验"))
+        .await
+        .unwrap()
+        .id;
+    let t_edit = lt
+        .store
+        .add_memory(&seed("编辑提案的目标记忆，长度足够通过校验"))
+        .await
+        .unwrap()
+        .id;
+    let t_deprecate = lt
+        .store
+        .add_memory(&seed("废弃提案的目标记忆，长度足够通过校验"))
+        .await
+        .unwrap()
+        .id;
+    let faces: [(&str, &str, String, &str); 3] = [
+        (
+            "PATCH",
+            "PATCH",
+            format!("/api/memories/{t_patch}"),
+            r#"{"pinned":true}"#,
+        ),
+        (
+            "edit-proposal",
+            "POST",
+            format!("/api/memories/{t_edit}/edit-proposal"),
+            r#"{"body":"改写后的记忆正文"}"#,
+        ),
+        (
+            "deprecate-proposal",
+            "POST",
+            format!("/api/memories/{t_deprecate}/deprecate-proposal"),
+            r#"{"reason":"内容已过时"}"#,
+        ),
+    ];
+    let targets = [
+        ("PATCH", &t_patch),
+        ("edit-proposal", &t_edit),
+        ("deprecate-proposal", &t_deprecate),
+    ];
+    for (ctx, id) in &targets {
+        assert_eq!(
+            last_accessed(&lt, id).await,
+            None,
+            "夹具自证：{ctx} 的目标行起初未触 recency"
+        );
+    }
+
+    // bob 对 personal:default 无写权：三条都是 403，且不触 recency
+    for (ctx, method, uri, body) in &faces {
+        let resp = bearer(&app, &bob, method, uri, body).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{ctx}：无写权 → 403");
+    }
+    for (ctx, id) in &targets {
+        assert_eq!(
+            last_accessed(&lt, id).await,
+            None,
+            "{ctx}：被拒的请求不触该行 last_accessed_at"
+        );
+    }
+
+    // 有写权（bootstrap）：三条都 200，各触一次
+    for (ctx, method, uri, body) in &faces {
+        let resp = bearer(&app, BOOTSTRAP, method, uri, body).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{ctx}：有写权 → 200");
+    }
+    for (ctx, id) in &targets {
+        assert!(
+            last_accessed(&lt, id).await.is_some(),
+            "{ctx}：有写权的编辑触该行 recency"
+        );
+    }
+
+    // 不在场：三条都 404
+    for (ctx, method, uri, body) in [
+        (
+            "PATCH",
+            "PATCH",
+            "/api/memories/01NOSUCHMEMORY00000000",
+            r#"{"pinned":true}"#,
+        ),
+        (
+            "edit-proposal",
+            "POST",
+            "/api/memories/01NOSUCHMEMORY00000000/edit-proposal",
+            r#"{"body":"改写后的记忆正文"}"#,
+        ),
+        (
+            "deprecate-proposal",
+            "POST",
+            "/api/memories/01NOSUCHMEMORY00000000/deprecate-proposal",
+            r#"{"reason":"内容已过时"}"#,
+        ),
+    ] {
+        let resp = bearer(&app, BOOTSTRAP, method, uri, body).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{ctx}：不在场 → 404");
+    }
+}

@@ -53,17 +53,17 @@ fn conflict_dto(r: &ConflictRecord) -> serde_json::Value {
 }
 
 /// 侧记忆快照（M107/R7-A——裁决去盲盒：`left_memory`/`right_memory`
-/// additive 可空键 = 两侧记忆体 [`super::to_dto`] 投影）。缺行/purged
-/// → `null`（前端显式呈现「已不在」——不隐藏矛盾证据链断裂）。
+/// additive 可空键 = 两侧记忆体 [`super::to_dto`] 投影；静默读——列队列
+/// 不触两侧行 recency）。缺行/purged → `null`（前端显式呈现「已不在」）。
 async fn side_memory(st: &AppState, id: &str) -> serde_json::Value {
-    match st.lt.store.get_memory(id).await {
+    match st.lt.store.get_memory_quiet(id).await {
         Ok(Some(m)) => serde_json::to_value(super::to_dto(&m)).unwrap_or(serde_json::Value::Null),
         _ => serde_json::Value::Null,
     }
 }
 
-/// 列表行投影（逐行附两侧快照——批量形态即逐 id `get_memory` 点查，
-/// limit ≤ 100 × 2 次本地点查量级可忽略；内联快照避免前端 N+1，
+/// 列表行投影（逐行附两侧快照——批量形态即逐 id `get_memory_quiet` 静默
+/// 点查，limit ≤ 100 × 2 次本地点查量级可忽略；内联快照避免前端 N+1，
 /// merge-UI 业界默认）。
 async fn conflict_row_dto(st: &AppState, r: &ConflictRecord) -> serde_json::Value {
     let mut v = conflict_dto(r);
