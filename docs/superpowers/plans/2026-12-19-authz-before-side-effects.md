@@ -30,7 +30,7 @@
 
 **Files:**
 - Modify: `crates/lingtai-mcp/src/lib.rs`（`MemoryBackend::get_quiet` 声明，加在 `get` 之后；新私有函数 `needs_row_gate`；`ensure_identity_row`；`memory_get`；`source_view` 的下钻循环抽成 `touch_pointees`）
-- Modify: `crates/lingtai-mcp/src/direct.rs`（`get_quiet` 实现；`propose_edit_as` / `propose_deprecate_as` 取行序）
+- Modify: `crates/lingtai-mcp/src/direct.rs`（`get_quiet` 实现；新助手 `gated_target`；`propose_edit_as` / `propose_deprecate_as` 的取行段换成一次调用）
 - Modify: `crates/lingtai-mcp/src/rest.rs`（`get_quiet` 实现——委托 `get`）
 - Test: `crates/lingtai-mcp/src/access_tests.rs`（8 条 → 11 条）、`crates/lingtai-mcp/tests/direct.rs`（47 条 → 48 条）、`crates/lingtai-mcp/tests/rest.rs`（47 条 → 48 条）
 
@@ -397,7 +397,7 @@ fn needs_row_gate(identity: &IdentityPart) -> bool {
     }
 ```
 
-(3g) `propose_edit_as`（`:757-763`）与 `propose_deprecate_as`（`:789-795`）开头的这六行（两处逐字相同）
+(3g) `propose_edit_as`（`:751-776`）与 `propose_deprecate_as`（`:778-799`）开头的取行段——两处逐字相同的这六行
 
 ```rust
         let target = self.lt.get(target_id).await?;
@@ -406,9 +406,19 @@ fn needs_row_gate(identity: &IdentityPart) -> bool {
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
 ```
 
-都替换为：
+都换成对新助手的一次调用：
 
 ```rust
+        self.gated_target(target_id, operator).await?;
+```
+
+助手加在 `propose_edit` 之后、`propose_edit_as` 的 rustdoc 之前：
+
+```rust
+    /// 提案族（edit / deprecate）的取目标门：静默读 → not found → owner 自查门 → 响读
+    /// （有权限的提案请求触目标行一次，行为不变；目标在两次读之间被删，由门面自己的
+    /// 静默读答 not found）——被 owner 门拒的请求不触目标行 recency。
+    async fn gated_target(&self, target_id: &str, operator: Option<&str>) -> Result<()> {
         let target = self
             .lt
             .store
@@ -416,12 +426,28 @@ fn needs_row_gate(identity: &IdentityPart) -> bool {
             .await?
             .ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
-        // owner 门通过后的响读：有权限的提案请求触目标行一次（行为不变）；目标在
-        // 两次读之间被删 → 由门面自己的静默读答 not found
         let _ = self.lt.get(target_id).await?;
+        Ok(())
+    }
 ```
 
-两个函数的 rustdoc「取目标 → not found → owner 自查门」改成「静默读 → not found → owner 自查门 → 响读」（`propose_deprecate_as` 的 rustdoc 写的是「门序与 operator 语义同 [`Self::propose_edit_as`]」，不用动）。
+`propose_edit_as` 的 rustdoc 三行
+
+```rust
+    /// 身份感知 edit 提案：取目标 → not found → owner 自查门（`operator`
+    /// 在场按会话身份判，缺省按配置 owner）→ 门面 reviewed 单点；actor
+    /// 记 operator 或 "agent"。
+```
+
+改成：
+
+```rust
+    /// 身份感知 edit 提案：静默读 → not found → owner 自查门（`operator`
+    /// 在场按会话身份判，缺省按配置 owner）→ 响读（[`Self::gated_target`]）
+    /// → 门面 reviewed 单点；actor 记 operator 或 "agent"。
+```
+
+（`propose_deprecate_as` 的 rustdoc 写的是「门序与 operator 语义同 [`Self::propose_edit_as`]」，不用动。）
 
 `crates/lingtai-mcp/src/rest.rs`：`impl MemoryBackend for RestBackend` 的 `get`（`:767-771`）之后加：
 
@@ -1248,7 +1274,7 @@ Expected: clippy 零告警。
 | M1 | `lib.rs` `ensure_identity_row` 的 `get_quiet` 改回 `get` | `access_tests::holding_row_precheck_authorizes_before_touching_recency` |
 | M2 | `lib.rs` `memory_get` 的行级门短路（`needs_row_gate` 恒 `false`） | `access_tests::memory_get_authorizes_before_touching_recency` |
 | M3 | `lib.rs` `touch_pointees` 读失败不降级（`if let Err(e) = … { warn }` 改成 `.expect("touch")`） | `access_tests::source_view_pointee_touch_failure_degrades_to_warn` |
-| M4 | `direct.rs` `propose_edit_as` / `propose_deprecate_as` 改回先响读后 owner 门（`get_memory_quiet` 换 `get` 并去掉尾部响读） | `tests/direct.rs` `propose_as_owner_gate_rejection_does_not_touch_target` |
+| M4 | `direct.rs` `gated_target` 改回先响读后 owner 门（`get_memory_quiet` 换 `get`，响读留在 owner 门之前） | `tests/direct.rs` `propose_as_owner_gate_rejection_does_not_touch_target` |
 | M5 | `rest.rs` `get_quiet` 改成恒 `Ok(None)` | `tests/rest.rs` `rest_backend_get_quiet_relays_single_get` |
 | M6 | `memories.rs` `row_for_write` 改回先响读后判（静默读换响读并删掉尾部响读） | `tests/proposals.rs` `write_faces_authorize_before_touching_recency` |
 | M7 | `conflicts.rs` `side_memory` 改回 `get_memory` | `tests/conflicts.rs` `queue_snapshot_does_not_touch_side_recency` |
