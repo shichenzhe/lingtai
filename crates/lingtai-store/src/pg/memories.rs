@@ -513,7 +513,7 @@ impl PgStore {
 
     /// edit 提案——SQLite 版逐步等价：单事务校验链（读目标
     /// → active / 非提案行 → 合并 patch → validate → 单开提案 jsonb 精确
-    /// 双前缀检查 → INSERT pending 提案行）。
+    /// 双前缀、同 scope 检查 → INSERT pending 提案行）。
     pub(crate) async fn propose_memory_edit(
         &self,
         target_id: &str,
@@ -549,13 +549,15 @@ impl PgStore {
         }
         let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
         let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        // 单开互斥只认与目标同 scope 的在席提案（跨 scope 的伪造行不占位）
         let open: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' AND m.scope = $3 \
              AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val) \
              WHERE je.val IN ($1, $2)))",
         )
         .bind(&edit_ptr)
         .bind(&dep_ptr)
+        .bind(&target.scope)
         .fetch_one(&mut *tx)
         .await
         .context("check open proposal")?;
@@ -619,13 +621,15 @@ impl PgStore {
         }
         let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
         let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        // 单开互斥只认与目标同 scope 的在席提案（跨 scope 的伪造行不占位）
         let open: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' AND m.scope = $3 \
              AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val) \
              WHERE je.val IN ($1, $2)))",
         )
         .bind(&edit_ptr)
         .bind(&dep_ptr)
+        .bind(&target.scope)
         .fetch_one(&mut *tx)
         .await
         .context("check open proposal")?;

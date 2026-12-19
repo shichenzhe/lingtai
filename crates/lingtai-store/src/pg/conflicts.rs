@@ -77,8 +77,8 @@ impl PgStore {
         rows.iter().map(row_to_conflict).collect()
     }
 
-    /// 目标记忆的在席提案行 id（sqlite 同形——jsonb 存在性双前缀判据，
-    /// 与 propose 单开互斥检查同源）。
+    /// 目标记忆的在席提案行 id（sqlite 同形——jsonb 存在性双前缀 + 与目标
+    /// 同 scope 判据，与 propose 单开互斥检查同源）。
     pub(crate) async fn open_proposal_for(
         &self,
         target_id: &str,
@@ -87,11 +87,13 @@ impl PgStore {
         let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
         let id: Option<String> = sqlx::query_scalar(
             "SELECT m.id FROM memories m WHERE m.status = 'pending' \
+             AND m.scope = (SELECT scope FROM memories WHERE id = $3) \
              AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val) \
                WHERE je.val IN ($1, $2)) LIMIT 1",
         )
         .bind(&edit_ptr)
         .bind(&dep_ptr)
+        .bind(target_id)
         .fetch_optional(&self.pool)
         .await
         .context("open proposal for")?;

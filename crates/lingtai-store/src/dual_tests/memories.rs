@@ -1291,6 +1291,49 @@ async fn open_proposal_for_resolves_pending_and_clears_after_archive() {
     }
 }
 
+/// 单开互斥与 `open_proposal_for` 只认与目标同 scope 的在席提案：跨 scope 的
+/// 伪造提案行（守卫之前的存量）不占互斥、也不被点名；同 scope 的照旧。
+#[tokio::test]
+async fn proposal_mutex_and_lookup_are_scope_bound() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let t = active_memory(b.as_ref(), "personal:u1").await;
+        // 跨 scope 的伪造行：pending、指针指向目标（守卫之前经写面造得出的形态）
+        b.add_memory(&NewMemory {
+            body: "跨 scope 的伪造提案行正文".into(),
+            scope: "personal:u2".into(),
+            sources: vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", t.id)],
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{name}] seed forged: {e}"));
+        assert!(
+            b.open_proposal_for(&t.id).await.unwrap().is_none(),
+            "[{name}] 跨 scope 的伪造行不被点名"
+        );
+        let p = b
+            .propose_memory_edit(
+                &t.id,
+                &patch_of("同 scope 的合法提案正文，长度足够通过校验"),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] 伪造行不占互斥：{e}"));
+        assert_eq!(p.scope, "personal:u1", "[{name}] 合法提案与目标同 scope");
+        assert_eq!(
+            b.open_proposal_for(&t.id).await.unwrap().as_deref(),
+            Some(p.id.as_str()),
+            "[{name}] 同 scope 的在席提案照旧点名"
+        );
+        // 同 scope 的在席提案照旧互斥（deprecate 也被 edit 挡住）
+        assert!(
+            b.propose_memory_deprecation(&t.id, "同 scope 在席提案互斥")
+                .await
+                .is_err(),
+            "[{name}] 同 scope 在席 → 互斥"
+        );
+    }
+}
+
 /// `list_conflicts` offset 分页：同过滤栈第二页 = 全集去首页。
 #[tokio::test]
 async fn list_conflicts_offset_pages_deterministically() {

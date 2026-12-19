@@ -525,7 +525,7 @@ impl SqliteStore {
 
     /// edit 提案：单事务——读目标 → 校验（active /
     /// 非提案行）→ 合并 patch 成提案 NewMemory（未传字段继承目标）→
-    /// validate → 单开提案检查（json_each 精确等值双前缀）→ 插提案行。
+    /// validate → 单开提案检查（json_each 精确等值双前缀、同 scope）→ 插提案行。
     pub(crate) fn propose_memory_edit(
         &self,
         target_id: &str,
@@ -556,10 +556,11 @@ impl SqliteStore {
         }
         let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
         let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        // 单开互斥只认与目标同 scope 的在席提案（跨 scope 的伪造行不占位）
         let open: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' AND m.scope = ?3 \
              AND EXISTS (SELECT 1 FROM json_each(m.sources) je WHERE je.value IN (?1, ?2)))",
-            params![edit_ptr, dep_ptr],
+            params![edit_ptr, dep_ptr, target.scope],
             |r| r.get(0),
         )?;
         if open {
@@ -617,10 +618,11 @@ impl SqliteStore {
         }
         let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
         let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        // 单开互斥只认与目标同 scope 的在席提案（跨 scope 的伪造行不占位）
         let open: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' AND m.scope = ?3 \
              AND EXISTS (SELECT 1 FROM json_each(m.sources) je WHERE je.value IN (?1, ?2)))",
-            params![edit_ptr, dep_ptr],
+            params![edit_ptr, dep_ptr, target.scope],
             |r| r.get(0),
         )?;
         if open {

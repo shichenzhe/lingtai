@@ -129,17 +129,18 @@ impl SqliteStore {
     }
 
     /// 目标记忆的在席提案行 id（pending + sources 含
-    /// `lt:edit:`/`lt:deprecate:` 指针）——与 propose 单开互斥检查同
-    /// 判据（json_each 双前缀 IN）。
+    /// `lt:edit:`/`lt:deprecate:` 指针 + 与目标同 scope）——与 propose 单开
+    /// 互斥检查同判据（json_each 双前缀 IN）。
     pub(crate) fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>> {
         let conn = self.inner.conn.lock().unwrap();
         let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
         let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
         conn.query_row(
             "SELECT m.id FROM memories m WHERE m.status = 'pending' \
+             AND m.scope = (SELECT scope FROM memories WHERE id = ?3) \
              AND EXISTS (SELECT 1 FROM json_each(m.sources) je \
                WHERE je.value IN (?1, ?2)) LIMIT 1",
-            params![edit_ptr, dep_ptr],
+            params![edit_ptr, dep_ptr, target_id],
             |r| r.get(0),
         )
         .optional()

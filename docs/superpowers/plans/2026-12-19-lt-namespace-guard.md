@@ -1251,7 +1251,10 @@ async fn proposal_mutex_and_lookup_are_scope_bound() {
             "[{name}] 跨 scope 的伪造行不被点名"
         );
         let p = b
-            .propose_memory_edit(&t.id, &patch_of("同 scope 的合法提案正文，长度足够通过校验"))
+            .propose_memory_edit(
+                &t.id,
+                &patch_of("同 scope 的合法提案正文，长度足够通过校验"),
+            )
             .await
             .unwrap_or_else(|e| panic!("[{name}] 伪造行不占互斥：{e}"));
         assert_eq!(p.scope, "personal:u1", "[{name}] 合法提案与目标同 scope");
