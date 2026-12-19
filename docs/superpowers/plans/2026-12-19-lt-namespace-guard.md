@@ -2875,10 +2875,10 @@ fix(mcp): source_view 的记忆指针族下钻先判权后触 recency——memor
 
 ````
 msg-5.txt
-docs: 写面整族保留 lt: 指针命名空间——api / architecture / frozen-contracts / deployment 两语随动
+docs: 写面整族保留 lt: 指针命名空间与伪造提案行读路径——api / architecture / frozen-contracts / deployment / configuration 两语随动
 
 api：save / upsert-by-source 条目、提案段与两处 memory_add 行改整族口径——`sources` 条目或 upsert 的 `source` 以 `lt:` 打头即拒（REST 400 / MCP 两形态 invalid_params，`lingtai local` 网关同样；判定在工具层，后端入口先于抽取与置信度判定、upsert 入口先于 writer 门与判存探测），文案点名条目、区分大小写；领域咽口 `MemoryService::add` / `update` 仍只守提案两族（dream 经它合法地落其余族），不变量拆成两句；指针族表后注明客户端写面不收任何 `lt:` 条目；upsert 的 `source` 空白 400 与判存探测静默查询；单条 GET 缺省分支先判权后响读；`source_view` 的 memory 条目 additive 键 `scope` 与下钻先判权后触 recency；单开互斥 / `existing_proposal_id` 与 `proposal_target_pinned` 回填同 scope。
 architecture：§10 已知边界两条改写——存量伪造提案行的读路径已收、只剩「留在属主待审队列」一条；其余 `lt:` 族新造的伪造行已不可达、存量行在 dream / 合规面消费位的效应仍在（属主过滤、画像轮单 `?` 中止、SQLite 保留期豁免收紧留待下一批，未修）；新增「工具层持有行预检 `ensure_identity_row` 直连形态仍是先取行后判（后端契约无静默读口，不在本批）」与「超管 / 无身份的 `source_view` 下钻不再触被指向行 recency」两条；§7.3 自动审细节与 §8.2 单开互斥随动。
 frozen-contracts：第 15 条改整族口径，新增第 16 条记三类 wire 变化（`lt:` 整族保留、upsert `source` 空白 400、`source_view` memory 条目 additive 键 `scope`）、行为变化（超管 / 无身份的 `source_view` 下钻不触被指向行 recency）与不变项（PATCH 不新增指针、`lingtai memory import` 只写 `import:` 键、`propose_*` 与 dream 照常落指针行）。
-deployment 升级须知加本批一条（零迁移、无配置键 / 工具名 / 参数 / 事件变化；带 `lt:` 条目或 `source` 空白的请求开始答 400；存量 `lt:file:` 行不能再按键 upsert，接受）。docs/specs/README 加规格行；CLAUDE.md 关键结构决策的括注与 configuration 的 auto_approve_min_confidence 行改整族口径。读数与状态段（milestones 新行、testing 全量标准校准与 ui-verify 计数、specs/README 状态）收口时另填。
+deployment 升级须知加本批一条（零迁移、无配置键 / 工具名 / 参数 / 事件变化；带 `lt:` 条目或 `source` 空白的请求开始答 400；存量 `lt:file:` 行不能再按键 upsert，接受）。CLAUDE.md 关键结构决策的括注与 configuration 的 auto_approve_min_confidence 行改整族口径。读数与状态段（milestones 新行、testing 全量标准校准与 ui-verify 计数、specs/README 状态）收口时另填。
 ````
