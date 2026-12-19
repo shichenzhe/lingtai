@@ -1292,13 +1292,14 @@ async fn open_proposal_for_resolves_pending_and_clears_after_archive() {
 }
 
 /// 单开互斥与 `open_proposal_for` 只认与目标同 scope 的在席提案：跨 scope 的
-/// 伪造提案行（守卫之前的存量）不占互斥、也不被点名；同 scope 的照旧。
+/// 伪造提案行（守卫之前的存量）不占互斥、也不被点名；同 scope 的照旧——edit 与
+/// deprecate 两族指针各验一遍（两条落库路径各有一个互斥查询）。
 #[tokio::test]
 async fn proposal_mutex_and_lookup_are_scope_bound() {
     let h = harness().await;
     for (name, b) in &h.cases {
+        // 一、edit 指针的伪造行：pending、指针指向目标（守卫之前经写面造得出的形态）
         let t = active_memory(b.as_ref(), "personal:u1").await;
-        // 跨 scope 的伪造行：pending、指针指向目标（守卫之前经写面造得出的形态）
         b.add_memory(&NewMemory {
             body: "跨 scope 的伪造提案行正文".into(),
             scope: "personal:u2".into(),
@@ -1330,6 +1331,39 @@ async fn proposal_mutex_and_lookup_are_scope_bound() {
                 .await
                 .is_err(),
             "[{name}] 同 scope 在席 → 互斥"
+        );
+        // 二、deprecate 指针的伪造行：deprecate 落库路径上的互斥查询同样只认同 scope
+        let t2 = active_memory(b.as_ref(), "personal:u1").await;
+        b.add_memory(&NewMemory {
+            body: "跨 scope 的伪造废弃提案行正文".into(),
+            scope: "personal:u2".into(),
+            sources: vec![format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{}", t2.id)],
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{name}] seed forged deprecate: {e}"));
+        assert!(
+            b.open_proposal_for(&t2.id).await.unwrap().is_none(),
+            "[{name}] 跨 scope 的伪造废弃行不被点名"
+        );
+        let p2 = b
+            .propose_memory_deprecation(&t2.id, "同 scope 的合法废弃提案理由")
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] 伪造废弃行不占互斥：{e}"));
+        assert_eq!(
+            p2.scope, "personal:u1",
+            "[{name}] 合法废弃提案与目标同 scope"
+        );
+        assert_eq!(
+            b.open_proposal_for(&t2.id).await.unwrap().as_deref(),
+            Some(p2.id.as_str()),
+            "[{name}] 同 scope 的在席废弃提案照旧点名"
+        );
+        assert!(
+            b.propose_memory_edit(&t2.id, &patch_of("被在席废弃提案挡住的编辑正文"))
+                .await
+                .is_err(),
+            "[{name}] 同 scope 在席废弃提案 → 互斥"
         );
     }
 }
