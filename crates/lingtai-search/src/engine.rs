@@ -686,9 +686,9 @@ impl SearchEngine {
         )
     }
 
-    /// 取 title+\n\n+body 嵌入并 [`StoreBackend::upsert_vector`]。embedder 为
-    /// `None` 时 `Ok(())` 空转；LLM 失败返回 `Err`（调用方 warn 降级，
-    /// 不阻断主路径——save 永不因嵌入失败而失败）。
+    /// 取 title+\n\n+body 嵌入并 [`StoreBackend::upsert_vector`]（取行走静默读——重嵌是
+    /// 维护性读，不触 `last_accessed_at`）。embedder 为 `None` 时 `Ok(())` 空转；LLM
+    /// 失败返回 `Err`（调用方 warn 降级，不阻断主路径——save 永不因嵌入失败而失败）。
     pub async fn embed_memory(&self, id: &str) -> anyhow::Result<()> {
         let embedder = self.embedder.read().unwrap().clone();
         let Some(embedder) = embedder else {
@@ -697,7 +697,7 @@ impl SearchEngine {
         let m = self
             .store
             .memories()
-            .get_memory(id)
+            .get_memory_quiet(id)
             .await?
             .ok_or_else(|| anyhow!("memory {id} not found for embedding"))?;
         let text = Self::embed_text(&m);

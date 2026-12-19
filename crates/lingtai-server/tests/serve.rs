@@ -2919,10 +2919,11 @@ async fn upsert_by_source_bad_payload_is_4xx_and_embed_failure_not_fatal() {
     }
 }
 
-/// 判存探测不触 recency；配了 embedder 时只有重嵌的两臂（新建 / 更新）经
-/// 响读刷新 last_accessed_at——内容相同与 stale 跳过两臂不重嵌、也不触。
+/// 判存探测与重嵌都不触 recency；配了 embedder 时重嵌的两臂（新建 / 更新）照常
+/// 打嵌入端点，但行上 `last_accessed_at` 仍为空（重嵌是维护性读）——内容相同与
+/// stale 跳过两臂不重嵌、也不触。
 #[tokio::test]
-async fn upsert_by_source_touches_recency_only_where_it_reembeds() {
+async fn upsert_by_source_reembed_does_not_touch_recency() {
     let dir = DataDir::new();
     let server = MockServer::start().await;
     // 只有重嵌的两臂会打嵌入端点：更新臂一次、新建臂一次
@@ -2956,7 +2957,7 @@ async fn upsert_by_source_touches_recency_only_where_it_reembeds() {
     assert_eq!(v["skipped_stale"], true, "{v}");
     assert_eq!(last_accessed(&lt, &m.id).await, None, "stale 跳过臂不触");
 
-    // 更新臂：落库后重嵌，重嵌是一次响读——现状如实
+    // 更新臂：落库后重嵌（静默读，不触）
     let v = push_upsert(
         &app,
         "file:memories/arms.md",
@@ -2969,12 +2970,13 @@ async fn upsert_by_source_touches_recency_only_where_it_reembeds() {
         (Some(false), Some(false)),
         "{v}"
     );
-    assert!(
-        last_accessed(&lt, &m.id).await.is_some(),
-        "更新臂重嵌经响读，触该行 last_accessed_at"
+    assert_eq!(
+        last_accessed(&lt, &m.id).await,
+        None,
+        "更新臂重嵌走静默读，不触该行 last_accessed_at"
     );
 
-    // 新建臂同理：新行一落库就带上访问时刻
+    // 新建臂同理：新行一落库不带访问时刻
     let v = push_upsert(
         &app,
         "file:memories/arms-new.md",
@@ -2983,11 +2985,10 @@ async fn upsert_by_source_touches_recency_only_where_it_reembeds() {
     )
     .await;
     assert_eq!(v["created"], true, "{v}");
-    assert!(
-        last_accessed(&lt, v["id"].as_str().unwrap())
-            .await
-            .is_some(),
-        "新建臂重嵌经响读"
+    assert_eq!(
+        last_accessed(&lt, v["id"].as_str().unwrap()).await,
+        None,
+        "新建臂重嵌走静默读——新行不带访问时刻"
     );
 
     // 对照：没配 embedder 的部署里重嵌空转——更新臂同样不触

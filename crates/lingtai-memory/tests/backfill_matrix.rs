@@ -52,6 +52,25 @@ impl Respond for CountingEmbeddings {
     }
 }
 
+/// 矩阵用的一条 active semantic 记忆（标题与正文按序号各不相同）。
+fn matrix_memory(i: usize) -> NewMemory {
+    NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: Some(format!("矩阵记忆{i}")),
+        body: format!("矩阵正文编号 {i}，各不相同"),
+        confidence: 0.9,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: None,
+    }
+}
+
 /// 缺行回填补齐记忆与活段（不可信段、PDF 分块键段不补）、幂等；缺行回填
 /// 不动已有向量；强制重嵌按 batch 分步、游标续跑到尾恰好全库不重不漏，
 /// 向量被新模型覆盖；全程不留占位行。
@@ -64,23 +83,8 @@ async fn backfill_and_reembed_matrix_across_backends() {
             .await
             .unwrap();
 
-        let mem = |i: usize| NewMemory {
-            type_: MemoryType::Semantic,
-            scope: "personal:hjx".into(),
-            title: Some(format!("矩阵记忆{i}")),
-            body: format!("矩阵正文编号 {i}，各不相同"),
-            confidence: 0.9,
-            status: MemoryStatus::Active,
-            tags: vec![],
-            sources: vec![],
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-            occurred_at: None,
-            pinned: None,
-        };
         for i in 0..3 {
-            lt.add(mem(i)).await.unwrap();
+            lt.add(matrix_memory(i)).await.unwrap();
         }
         let nt = |session_id: &str, untrusted: bool| NewTranscript {
             owner: "o1".into(),
@@ -267,5 +271,88 @@ async fn backfill_and_reembed_matrix_across_backends() {
         all.extend(skipped.iter().cloned());
         all.sort();
         assert_eq!(ids, all, "[{name}] 段底账恰是采过的五行（无占位行）");
+    }
+}
+
+/// 重嵌是维护性读：写入面的内联重嵌（门面 `embed_memory`）、缺行回填、强制重嵌三条
+/// 路取行都走静默读——配了 embedder 的部署里，被嵌过的行 `last_accessed_at` 仍为空
+/// （访问信号只来自真实的检索命中与读取）；响读一次之后才有值（对照锚）。
+#[tokio::test]
+async fn embed_paths_leave_last_accessed_untouched_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+
+        // 没配 embedder 时落两行（写路径不产生记忆向量——缺行由回填补）
+        let first = [
+            lt.add(matrix_memory(0)).await.unwrap(),
+            lt.add(matrix_memory(1)).await.unwrap(),
+        ];
+        let server = old_model().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        // 配了 embedder 之后落第三行并内联重嵌——MCP 直连 add / REST PATCH /
+        // dream 各 pass 走的都是这个门面入口（`lt.add` 自己不嵌记忆）
+        let third = lt.add(matrix_memory(2)).await.unwrap();
+        lt.embed_memory(&third.id).await.unwrap();
+
+        // 缺行回填补前两行
+        let rep = lt.backfill_embeddings(1).await.unwrap();
+        assert_eq!((rep.embedded, rep.errors), (2, 0), "[{name}] 回填两行");
+
+        // 强制重嵌全库：游标续跑到尾（至多十步——游标不前进时由条数断言兜住）
+        let mut cursor: Option<String> = None;
+        let mut reembedded = 0;
+        for _ in 0..10 {
+            let step = lt.reembed_step(10, cursor.as_deref()).await.unwrap();
+            assert_eq!(
+                (step.report.errors, step.report.segment_errors),
+                (0, 0),
+                "[{name}]"
+            );
+            reembedded += step.report.embedded;
+            match step.cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(reembedded, 3, "[{name}] 全库重嵌三行");
+
+        assert_eq!(
+            lt.store.get_all_vectors().await.unwrap().len(),
+            3,
+            "[{name}] 三行都有向量"
+        );
+        for (ctx, id) in [
+            ("内联重嵌", third.id.as_str()),
+            ("回填", first[0].id.as_str()),
+            ("回填", first[1].id.as_str()),
+        ] {
+            assert_eq!(
+                lt.store
+                    .get_memory_quiet(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .last_accessed_at,
+                None,
+                "[{name}] {ctx}过的行不触 last_accessed_at"
+            );
+        }
+
+        // 对照锚：响读一次之后才有值
+        lt.get(&third.id).await.unwrap().expect("行在场");
+        assert!(
+            lt.store
+                .get_memory_quiet(&third.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_accessed_at
+                .is_some(),
+            "[{name}] 响读触 recency（对照锚）"
+        );
     }
 }
