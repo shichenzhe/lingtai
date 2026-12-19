@@ -1251,6 +1251,7 @@ async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
     // 正向对照：非 `lt:` 打头的 source 照常新建
     let resp = upsert_source(&app, "file:a.md", "普通条目的正文，长度足够通过校验").await;
     assert_eq!(resp.status(), StatusCode::OK, "普通 source 照常 upsert");
+    assert_eq!(json_body(resp).await["created"], true, "新建");
 }
 
 /// 双用户链路（回归）：普通用户经写面造不出指向他人 scope 的提案行——

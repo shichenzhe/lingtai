@@ -98,7 +98,7 @@
     }
 
     /// 整族判定：已知六族、裸 `lt:` 与未知族都命中；条目中部、大写、缺冒号
-    /// 与普通串不命中；文案点名条目。
+    /// 与普通串不命中；文案逐字钉死。
     #[test]
     fn reserved_pointer_matches_whole_namespace() {
         use super::*;
@@ -132,11 +132,10 @@
         assert_eq!(reserved_pointer(&[]), None);
         let sources = ["file:a.md".to_string(), "lt:t:mac:s:ab".to_string()];
         assert_eq!(reserved_pointer(&sources), Some("lt:t:mac:s:ab"));
-        let msg = reserved_pointer_msg("lt:file:a.md");
-        assert!(
-            msg.starts_with("sources entry uses a reserved pointer prefix")
-                && msg.ends_with(": lt:file:a.md"),
-            "文案点名条目：{msg}"
+        assert_eq!(
+            reserved_pointer_msg("lt:file:a.md"),
+            "sources entry uses a reserved pointer prefix (the lt: namespace is system-owned): lt:file:a.md",
+            "文案逐字（协议层英文，点名条目）"
         );
         assert_eq!(POINTER_NAMESPACE_PREFIX, "lt:");
     }
@@ -382,6 +381,7 @@ async fn save_rejects_reserved_pointers() {
     // 正向对照：非 `lt:` 打头的 source 照常新建
     let resp = upsert_source(&app, "file:a.md", "普通条目的正文，长度足够通过校验").await;
     assert_eq!(resp.status(), StatusCode::OK, "普通 source 照常 upsert");
+    assert_eq!(json_body(resp).await["created"], true, "新建");
 ````
 
 
@@ -793,7 +793,7 @@ CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-mcp --test dire
 CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-server --test proposals reserved_pointer
 ```
 
-Expected: 依次：types 2 passed（既有提案用例 + `reserved_pointer_matches_whole_namespace`）；memory proposals 18 passed；mcp lib 1 passed；mcp rest 1 passed；mcp direct 3 passed（N5 两条 + `client_entries_reject_whole_lt_namespace`）；server proposals 3 passed（save / upsert 入口 / writer 门次序）。
+Expected: 依次：types 1 passed（`reserved_pointer_matches_whole_namespace`；既有用例名不含子串 `reserved_pointer`，另跑 `cargo test -p lingtai-types reserved_proposal_pointer` 1 passed）；memory proposals 19 passed（18 个 `#[tokio::test]` + 1 个普通 `#[test]`）；mcp lib 1 passed；mcp rest 1 passed；mcp direct 3 passed（N5 两条 + `client_entries_reject_whole_lt_namespace`）；server proposals 3 passed（save / upsert 入口 / writer 门次序）。
 
 - [ ] **Step 1.3：夹具随动：`lt:` 指针行一律经门面或存储层造——server tests 六个文件里拿 `lt:file:` / `lt:import:` 当普通 upsert 键的位换键；MCP 直连测试的两个播种辅助与冒烟测试的带指针行改经门面**
 
@@ -1359,6 +1359,8 @@ Expected: FAIL：「跨 scope 的伪造行不被点名」断言红（sqlite 用�
              AND EXISTS (SELECT 1 FROM json_each(m.sources) je \
                WHERE je.value IN (?1, ?2)) LIMIT 1",
             params![edit_ptr, dep_ptr, target_id],
+            |r| r.get(0),
+        )
 ````
 
 

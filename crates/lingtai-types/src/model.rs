@@ -1054,7 +1054,7 @@ mod tests {
     }
 
     /// 整族判定：已知六族、裸 `lt:` 与未知族都命中；条目中部、大写、缺冒号
-    /// 与普通串不命中；文案点名条目。
+    /// 与普通串不命中；文案逐字钉死。
     #[test]
     fn reserved_pointer_matches_whole_namespace() {
         use super::*;
@@ -1088,11 +1088,10 @@ mod tests {
         assert_eq!(reserved_pointer(&[]), None);
         let sources = ["file:a.md".to_string(), "lt:t:mac:s:ab".to_string()];
         assert_eq!(reserved_pointer(&sources), Some("lt:t:mac:s:ab"));
-        let msg = reserved_pointer_msg("lt:file:a.md");
-        assert!(
-            msg.starts_with("sources entry uses a reserved pointer prefix")
-                && msg.ends_with(": lt:file:a.md"),
-            "文案点名条目：{msg}"
+        assert_eq!(
+            reserved_pointer_msg("lt:file:a.md"),
+            "sources entry uses a reserved pointer prefix (the lt: namespace is system-owned): lt:file:a.md",
+            "文案逐字（协议层英文，点名条目）"
         );
         assert_eq!(POINTER_NAMESPACE_PREFIX, "lt:");
     }
