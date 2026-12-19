@@ -85,4 +85,5 @@
 3. pending / conflict 画像行的处置口径（现状：下一轮内容变化时被 `lt.update` 翻回 active）。
 4. 画像探测的前缀共享：用户名互为前缀时（`lt:profile:a` 命中 `lt:profile:ab`、`lt:profile:abc`），一次查询会多取回若干整行、在内存里滤掉；只在该 owner 输入变化的那一轮发生，先观察。
 5. 批 N 六级规格 §七 的其余条目不变：后端契约静默读口（`ensure_identity_row`、直连 `memory_get`）与 REST 三条写面的取行次序、重嵌改静默读、`/api/conflicts` 侧记忆快照、`source_view` 触 recency 失败降级、`memory_add` 的 `sources` 参数描述。
-6. 画像件在归纳调用期间被归档（窄窗）：探测在 LLM 调用之前、`lt.update` 在其后，中间被归档的行会让 update 撞归档守卫——整轮 `Err` 一次、水位不写，下一轮按已归档跳过（后面的 owner 延后一轮，不饿死）。要彻底闭合得在 update 处把 `IllegalTransition` 归入 `skipped_archived`（需要可注入的竞态夹具）；先观察。
+6. 画像轮探测与更新之间的窄窗（探测在 LLM 调用之前、`lt.update` 在其后）：① 期间画像件被归档——update 撞归档守卫，整轮 `Err` 一次、水位不写，下一轮按已归档跳过（后面的 owner 延后一轮，不饿死）；窗口内被 per-user purge 物理删行（NotFound）同样一次性自愈。② 期间人工编辑画像件、且编辑结果恰与 LLM 产出相同——「内容未变」比对的是探测时刻的快照，会多写一个内容相同的版本（覆盖人工编辑的行为改前改后一致，pinned 不受影响）。闭合路径（终审建议，本批不做）：`lt.update` 报 `IllegalTransition` 时重探测一次，`ArchivedOnly` → 计 `skipped_archived` + 写水位 + 落事件，否则上抛——生产侧改动很小，难的是测试夹具。
+7. 畸形 4+ 段 scope 的 episodic 原件成簇：提议按既有「三段收窄」裁定落在截断后的 scope（`upgrade.rs` 的 `proposal_scope`），与本批的精确相等两头都不过——原件不再被对账归档、同簇每轮重提（LLM 判 true 时每轮多一条提议；改前归档原件、只提一次）。前提是经 REST 直接构造的 4+ 段 scope（encode 永不产出）。修法二选一：截断分支改取 `majority_scope`（动既有「按三段收窄」裁定），或维持现状、接受这个窄边缘——等仓库主人裁定；本批只在代码处留一行指针。
