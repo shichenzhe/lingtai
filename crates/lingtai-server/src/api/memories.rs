@@ -59,11 +59,11 @@ fn memory_not_found(id: &str) -> Response {
 }
 
 /// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对
-/// 在场条目出）。缺省走 `lt.get` 触本行 recency，带提案指针的行在 DTO 上
-/// 回填 `proposal_target_pinned`（目标 quiet 读、行不在按 false——与列表
-/// 面同语义）。`?at=` 是 additive 的 as-of 历史读（quiet、不带回填），在
-/// DTO 之上组装 `as_of` / `as_of_version`；空串 400、RFC3339 须带时区。
-/// 细节与键义见 docs/api.md。
+/// 在场条目出）。缺省分支先静默读、判 reader，通过后才 `lt.get` 触本行
+/// recency；带提案指针的行在 DTO 上回填 `proposal_target_pinned`（目标
+/// quiet 读，行不在或不在提案行的 scope 按 false——与列表面同语义）。
+/// `?at=` 是 additive 的 as-of 历史读（quiet、不带回填），在 DTO 之上组装
+/// `as_of` / `as_of_version`；空串 400、RFC3339 须带时区。键义见 docs/api.md。
 pub(super) async fn get_memory(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,

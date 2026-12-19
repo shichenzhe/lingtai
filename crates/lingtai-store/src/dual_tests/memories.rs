@@ -1365,6 +1365,21 @@ async fn proposal_mutex_and_lookup_are_scope_bound() {
                 .is_err(),
             "[{name}] 同 scope 在席废弃提案 → 互斥"
         );
+        // 三、指针指向不存在的 id：目标不在场，恒不点名（哪怕伪造行就在目标本该
+        // 所在的 scope 里）——点名查询按目标的 scope 收窄
+        let ghost = "01GHOSTTARGET0000000000000";
+        b.add_memory(&NewMemory {
+            body: "指向不存在目标的伪造提案行正文".into(),
+            scope: "personal:u1".into(),
+            sources: vec![format!("{EDIT_PROPOSAL_POINTER_PREFIX}{ghost}")],
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{name}] seed ghost: {e}"));
+        assert!(
+            b.open_proposal_for(ghost).await.unwrap().is_none(),
+            "[{name}] 目标不在场 → 不点名"
+        );
     }
 }
 
