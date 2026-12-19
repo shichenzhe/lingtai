@@ -32,7 +32,7 @@
 - Modify: `crates/lingtai-mcp/src/lib.rs`（`MemoryBackend::get_quiet` 声明，加在 `get` 之后；新私有函数 `needs_row_gate`；`ensure_identity_row`；`memory_get`；`source_view` 的下钻循环抽成 `touch_pointees`）
 - Modify: `crates/lingtai-mcp/src/direct.rs`（`get_quiet` 实现；新助手 `gated_target`；`propose_edit_as` / `propose_deprecate_as` 的取行段换成一次调用）
 - Modify: `crates/lingtai-mcp/src/rest.rs`（`get_quiet` 实现——委托 `get`）
-- Test: `crates/lingtai-mcp/src/access_tests.rs`（8 条 → 11 条）、`crates/lingtai-mcp/tests/direct.rs`（47 条 → 48 条）、`crates/lingtai-mcp/tests/rest.rs`（47 条 → 48 条）
+- Test: `crates/lingtai-mcp/src/access_tests.rs`（8 条 → 11 条）、`crates/lingtai-mcp/tests/direct.rs`（49 条 → 50 条）、`crates/lingtai-mcp/tests/rest.rs`（48 条 → 49 条）
 
 **Interfaces:**
 - Consumes: 既有 `StoreBackend::get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>>`；`to_dto`（`direct.rs` 既有）；`MemIdentity { user, is_super }`；`IdentityPart(pub Option<MemIdentity>)`；`authorize_row(guard, id, scope, needed)`；`ScopeGuard::is_privileged()`；`permitted_pointees(guard, entries) -> Result<Vec<String>, ErrorData>`；`has_drilldown_pointer`。
@@ -311,7 +311,7 @@ Expected: 1 failed，红在「被 owner 门拒的提案请求不触目标行 las
         for id in ids {
             if let Err(e) = self.backend.get(id).await {
                 tracing::warn!(memory_id = %id, error = %format!("{e:#}"),
-                    "source_view drill-down touch failed; response returned untyped");
+                    "source_view drill-down touch failed; response returned, pointed row left untouched");
             }
         }
     }
@@ -536,7 +536,7 @@ async fn rest_backend_get_quiet_relays_single_get() {
 - [ ] **Step 5: 转绿**
 
 Run: `cargo test -p lingtai-mcp`
-Expected: 全绿——lib：`access_tests::` 11 条（原 8 + 新 3）、`lib_tests::` 既有全绿；`tests/direct.rs` 48 条；`tests/rest.rs` 48 条。报告里写出改前 / 改后的真实命中数（`cargo test -p lingtai-mcp -- --list | grep -c ': test'`）。
+Expected: 全绿——lib：`access_tests::` 11 条（原 8 + 新 3）、`lib_tests::` 既有全绿；`tests/direct.rs` 50 条；`tests/rest.rs` 49 条。报告里写出改前 / 改后的真实命中数（`cargo test -p lingtai-mcp -- --list | grep -c ': test'`）。
 
 - [ ] **Step 6: 格式与 lint**
 
@@ -776,7 +776,9 @@ async fn row_for_write(lt: &Lingtai, guard: &ScopeGuard, id: &str) -> Result<Mem
 
 /// 写面缺 id 的 404 应答（三条写面既有形态，正文 `memory {id}`）。
 fn write_not_found(id: &str) -> Response {
-    error_response(anyhow::Error::new(CoreError::NotFound(format!("memory {id}"))))
+    error_response(anyhow::Error::new(CoreError::NotFound(format!(
+        "memory {id}"
+    ))))
 }
 ```
 
@@ -912,9 +914,9 @@ fn matrix_memory(i: usize) -> NewMemory {
 (1b) 文件末尾追加：
 
 ```rust
-/// 重嵌是维护性读：内联重嵌（add 钩子）、缺行回填、强制重嵌三条路取行都走静默读
-/// ——配了 embedder 的部署里，被嵌过的行 `last_accessed_at` 仍为空（访问信号只来自
-/// 真实的检索命中与读取）；响读一次之后才有值（对照锚）。
+/// 重嵌是维护性读：写入面的内联重嵌（门面 `embed_memory`）、缺行回填、强制重嵌三条
+/// 路取行都走静默读——配了 embedder 的部署里，被嵌过的行 `last_accessed_at` 仍为空
+/// （访问信号只来自真实的检索命中与读取）；响读一次之后才有值（对照锚）。
 #[tokio::test]
 async fn embed_paths_leave_last_accessed_untouched_across_backends() {
     let h = harness().await;
@@ -924,24 +926,39 @@ async fn embed_paths_leave_last_accessed_untouched_across_backends() {
             .await
             .unwrap();
 
-        // 没配 embedder 时落两行（add 钩子的内联重嵌空转）
+        // 没配 embedder 时落两行（写路径不产生记忆向量——缺行由回填补）
         let first = [
             lt.add(matrix_memory(0)).await.unwrap(),
             lt.add(matrix_memory(1)).await.unwrap(),
         ];
         let server = old_model().await;
         lt.set_embedder(Some(embedder_for(&server.uri())));
-        // 配了 embedder 之后落第三行（add 钩子内联重嵌）
+        // 配了 embedder 之后落第三行并内联重嵌——MCP 直连 add / REST PATCH /
+        // dream 各 pass 走的都是这个门面入口（`lt.add` 自己不嵌记忆）
         let third = lt.add(matrix_memory(2)).await.unwrap();
+        lt.embed_memory(&third.id).await.unwrap();
 
         // 缺行回填补前两行
         let rep = lt.backfill_embeddings(1).await.unwrap();
         assert_eq!((rep.embedded, rep.errors), (2, 0), "[{name}] 回填两行");
 
-        // 强制重嵌全库（batch 够大，一步到尾）
-        let step = lt.reembed_step(10, None).await.unwrap();
-        assert_eq!(step.report.embedded, 3, "[{name}] 全库重嵌三行");
-        assert!(step.cursor.is_none(), "[{name}] 一步到尾");
+        // 强制重嵌全库：游标续跑到尾（至多十步——游标不前进时由条数断言兜住）
+        let mut cursor: Option<String> = None;
+        let mut reembedded = 0;
+        for _ in 0..10 {
+            let step = lt.reembed_step(10, cursor.as_deref()).await.unwrap();
+            assert_eq!(
+                (step.report.errors, step.report.segment_errors),
+                (0, 0),
+                "[{name}]"
+            );
+            reembedded += step.report.embedded;
+            match step.cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(reembedded, 3, "[{name}] 全库重嵌三行");
 
         assert_eq!(
             lt.store.get_all_vectors().await.unwrap().len(),
@@ -1243,7 +1260,7 @@ Expected: 1 failed，红在「图谱回表不触溯源行 last_accessed_at」。
 - [ ] **Step 4: 转绿**
 
 Run: `cargo test -p lingtai-dream --test cross_check && cargo test -p lingtai-graph`
-Expected: 全绿——`cross_check` 20 条、`graph_hits` 10 条（+ graph crate 其余既有）。
+Expected: 全绿——`cross_check` 20 条、`graph_hits` 测试二进制 11 条（+ graph crate 其余既有）。
 
 - [ ] **Step 5: 格式与 lint**
 

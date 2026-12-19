@@ -16,7 +16,7 @@
    - 直连 `DirectBackend::ack`（`direct.rs:811-820`）用静默读预取——ack 本身不触，它触 recency 的唯一来路是工具层预检的那次响读。REST `POST /api/memories/{id}/ack` 全程静默（`crates/lingtai-server/src/api/memories.rs:587-621`）。
    - 后端契约 `MemoryBackend`（`lib.rs:338-510`）17 个方法、没有静默读口；实现只有两个（`direct.rs:455`、`rest.rs:708`；crates / examples 全仓普查无第三个）。网关形态的 `backend.get` = REST `GET /api/memories/{id}`，其缺省分支自批 N 六级起是「静默读 → 判权 → 响读」；网关形态在工具层没有身份，守卫恒为信任态。
 4. REST 三条写面先响读、后过 writer 门（`crates/lingtai-server/src/api/memories.rs`）：`patch_memory`（`:248` 取行 → `:257` 判）、`edit_proposal`（`:346` → `:355`）、`deprecate_proposal`（`:429` → `:438`）。其余按 id 的路由都已走静默读预取（`:88`、`:507`、`:557`、`:602`、`:650`、`:695`）。
-5. 重嵌取行走响读：`SearchEngine::embed_memory`（`engine.rs:692-716`，`:698-701` `store.memories().get_memory(id)`）。调用位（非测试）十一处：写入面——`MemoryService` 的 add 钩子（`crates/lingtai-memory/src/service.rs:256`）、MCP 直连 add / upsert（`direct.rs:263`、`:738`）、REST PATCH / upsert-by-source（`memories.rs:309`、`:1345`）；dream 五处（`encode.rs:884`、`profile.rs:584`、`promote.rs:678`、`:872`、`upgrade.rs:302`）；离线回填两处（`crates/lingtai-search/src/engine/engine_backfill.rs:69`、`:134`）。十一处都是维护性读，不是用户访问。后果：配了 embedder 的部署里，新落库的行一落库就带 `last_accessed_at`（出生即得 recency 加成），没配的为空；跑一次回填，被回填的行「最近访问」全被刷成当下——真实的访问信号被抹平。评测标准仪器是纯 BM25、不配 embedder（testing §2.6），重嵌路径在它上面是空转。
+5. 重嵌取行走响读：`SearchEngine::embed_memory`（`engine.rs:692-716`，`:698-701` `store.memories().get_memory(id)`）。调用位（非测试）十一处：写入面——编辑提案批准应用后的内容重嵌（`crates/lingtai-memory/src/service.rs:256`）、MCP 直连 add / upsert-by-source 落库后的内联重嵌（`direct.rs:263`、`:738`）、REST PATCH / upsert-by-source（`memories.rs:309`、`:1345`）；dream 五处（`encode.rs:884`、`profile.rs:584`、`promote.rs:678`、`:872`、`upgrade.rs:302`）；离线回填两处（`crates/lingtai-search/src/engine/engine_backfill.rs:69`、`:134`）。十一处都是维护性读，不是用户访问。写路径并不普遍嵌记忆：REST save 与门面 `lt.add` 落库的行没有向量、`last_accessed_at` 为空，缺行由回填补（`tests/backfill_matrix.rs` 既有用例以此为前提）。后果：经 MCP 直连 `memory_add` / upsert、dream 各 pass 落库并内联重嵌的行一落库就带 `last_accessed_at`（出生即得 recency 加成），其余行要等回填；跑一次回填，被回填的行「最近访问」全被刷成当下——真实的访问信号被抹平。评测标准仪器是纯 BM25、不配 embedder（testing §2.6），重嵌路径在它上面是空转。
 6. 全仓响读普查（非测试代码，`Lingtai::get` 与 `StoreBackend::get_memory` 两条线，逐个分类）——除上面几处外还有：
    - **维护性读两处**：dream 横向对账取近邻全文（`crates/lingtai-dream/src/cross_check.rs:282`——每次写入后的对账会把至多 N 条近邻的「最近访问」刷成当下）；图谱命中的溯源状态回表（`crates/lingtai-graph/src/service.rs:210`——只取 status 与过期位，溯源行未必在命中集里）。
    - **检索回表三处**：REST `/api/search`（`crates/lingtai-server/src/api/search.rs:439`、`:474`）与 MCP 直连 `memory_search`（`direct.rs:533`）逐命中响读回填 Dto——触的正是命中行，与引擎的命中异步回写对同一批行各写一次（冗余，但不是「触了不该触的行」）；本批不动（§三、§七）。
@@ -45,7 +45,7 @@
 ## 三、边界
 
 - **须记档的行为变化**：
-  1. 配了 embedder 的部署里，新落库的行不再带 `last_accessed_at`（与没配 embedder 的部署一致）——出生即得的 recency 加成（缺省权重下 ×1.1 起、30 天衰减）消失，直到它被检索命中或被有权限地读取；
+  1. 配了 embedder 的部署里，落库时带内联重嵌的行（MCP 直连 `memory_add` / upsert-by-source、dream 各 pass 的产物、批准应用的编辑提案）不再带 `last_accessed_at`——与 REST save 落的行、没配 embedder 的部署一致；出生即得的 recency 加成（缺省权重下 ×1.1 起、30 天衰减）消失，直到它被检索命中或被有权限地读取；
   2. 回填不再抹平访问信号；
   3. 列审阅队列不再刷两侧行；
   4. MCP 直连形态的 `reminder_ack` 不再触目标行（对齐 REST ack）；
