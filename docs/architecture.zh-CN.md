@@ -1235,7 +1235,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
 
 - **候选 → 聚簇 → 资格**：窗口（最近 `upgrade_scan=2000` 条 active episodic）在**同 scope 门**下聚簇（候选按 scope 分桶——跨 scope 即跨租户的成员永不成簇），向量余弦 **> 0.80** 连边；无向量时降级为 BM25 互近邻（互为批内 top-5 且分数过一条低阈——粗筛，等价与否由 LLM 兜底裁决）。簇必须**跨 ≥2 个不同 session**（逐成员首个 `lt:t:` 指针的 session 段）才送判——单场景簇不具备资格。
 - LLM 判可泛化 → semantic 提议直接 active（**提议 scope 继承簇成员 project 段**——多成员不一致取字典序最小）+ `lt:e:<源id>` 指针入 sources + **同轮对账归档**原 episodic（`upgraded to <id>` 落款；type-guard：仅 episodic 被归档）——置顶原件不归档：debug 日志跳过（稳态下每个升级轮都会撞到，不进告警面），处置同非 episodic 目标（§3.6）。
-- 幂等：`lt:e:` 指针；对账扫描只认 semantic 型 + lt:e: 前缀（`lt:profile:` 不入扫描）；`ug:` false 簇记忆化（成员集不变 10 轮不重送）。
+- 幂等：`lt:e:` 指针；对账扫描只认 semantic 型 + lt:e: 前缀（`lt:profile:` 不入扫描）；`ug:` false 簇记忆化（成员集不变 10 轮不重送）。指针只在同库内被认：承载行在别的 scope 时，既不归档原件（对账要求承载行与目标同 scope），也不压制原件的升格（参与资格判重只认原件所在 scope 的 `lt:e:` 引用）。
 
 **merge**——等价归并。
 
@@ -1246,7 +1246,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
 
 - owners = transcripts DISTINCT owner ∪ memories personal 持有者 ∪ **team scope 持有者**（`team:` 前缀库取前两段，子 scope 归首段 team）。
 - 聚合轮：personal 轮聚合本人库；team 轮聚合 `team:<name>` 主库 ∪ `team:<name>:*` 子树（隐私边界：不含成员 personal 库）的 **user/feedback 型 active** 记忆，排除画像件自身防自引用。
-- 产出：LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（自动批准；内容不变 no-op；同 id 版本链可回滚——update 分支不落 approved 事件；逐 owner 一条 `dream.profile` 事件）。画像轮的 upsert 不冲掉置顶位——正文照常随画像轮演进，置顶一条画像行 = 画像全文常驻、不是冻结在某一版（§3.6）。
+- 产出：LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（自动批准；内容不变 no-op；同 id 版本链可回滚——update 分支不落 approved 事件；逐 owner 一条 `dream.profile` 事件）。画像轮的 upsert 不冲掉置顶位——正文照常随画像轮演进，置顶一条画像行 = 画像全文常驻、不是冻结在某一版（§3.6）。单键探测绑定 owner 自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行，且在归纳调用之前探测；画像件已归档是人的处置——不动，计 `skipped_archived`（事件同名键），水位照推进，不调 LLM，本轮接着处理下一位 owner；归纳调用进行期间才被归档的行仍会让本轮报错一次（下一轮按已归档跳过）。
 - 幂等：`pf:o:<owner>` 输入水位（max modified_at——状态翻转也推进水位）；team owner 直入 `pf:o:team:<name>` 命名空间；memo 仅在归纳落定后写（失败轮重试）。
 
 **entity**（第五位，profile 后同轮）。
@@ -1269,7 +1269,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
   - 成员默认通道当前生产消费方为零（L1 目标不落 team 子树；L2 相无资格门——设计使然，授权载体 = project_team 映射面）；纯函数测试锁定，属前瞻基建。
   - 防重三路：`lt:promote:<id>` 指针 / `pv:<id>:<hash16>` 内容寻址否决 memo（编辑救回）/ 目标库 knn top-1 ≥ `promote_dedup_sim=0.6`。
   - LLM 判 worth_sharing + confidence。
-- ≥ `promote_confidence_floor=0.7` → `project:<slug>` 新条 **active**（逐字复制、confidence 0.5、`memories.approved` + on-write 对账钩子）；低置信 → **pending** 进 /review；!worth → `pv:` memo。
+- ≥ `promote_confidence_floor=0.7` → `project:<slug>` 新条 **active**（逐字复制、confidence 0.5、`memories.approved` + on-write 对账钩子）；低置信 → **pending** 进 /review；!worth → `pv:` memo。已晋升 / 已泛化的指针防重只认目标库（`project:<slug>`；L2 是映射到的 team）里的指针行——别库的指针行不压制，映射改过的 team 重新获得泛化。
 - L2：两段 project 候选经 **project_team 归属表**解析 team 目标（无映射跳过），等价簇只作判定信号**零写入**，org_level+confidence ≥ `generalize_confidence_floor=0.8`（比 L1 严）→ team scope 新条（sources = 候选+簇成员各一条 `lt:generalize:<id>`），落点服从 `generalize_require_approval`（缺省 `true`）：**开关为 true 或置信度低于下限即落 pending 人审；只有开关置 `false` 且过线才 active**——落 pending 的 L2 产物同时跳过 on-write cross_check。
 - 判定/共享同一视图：LLM 看到的是脱敏后的**全文** title/body（`sanitize_for_judge`——任何长度不截断；被共享的与被判定的出自同一函数），落库的即脱敏全文。
 - **双活铁则**：原件永不改动、删原件不级联（`source_view` 可溯源）。事件 `dream.promote` 非全零轮一条。
@@ -1317,7 +1317,7 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 - 原始会话层加 `purged_at` 列（NULL = 活行；SQLite TEXT / PG TIMESTAMPTZ）。保留策略**默认启用**：`[transcripts] retention_days = 30`。缺省值 30 天来自用户裁定与业界锚点：Claude Code 本地 `cleanupPeriodDays` 30 天、云端 30 天，Codex Chronicle >6h，Copilot 90 天分层。提炼层长寿命不动，只有原始层短。
 - 过期是 tombstone 化而非物理删：单语句 `content` 置空 + `purged_at` 落时刻；行与全部元数据列留驻。
 - 指针不断链：`lt:t:` 行 id 消费面（`GET /api/transcripts/{id}`、MCP `source_view`）回 200 + `status=purged` 而非断链 404；新代内容寻址指针经 changed→purged 降级路径（同样不断）。
-- 两档豁免保内容：**被引用**（active 记忆 `sources` 的 `lt:t:` 指针含行 id——非 active 引用不豁免；两代指针都匹配：旧行 id 指针按 id、新代内容寻址指针按 session_id 段）与 **未提炼**（行 id 超 owner dream 水位 `enc:o:<owner>`，或无水位——从未提炼）。
+- 两档豁免保内容：**被引用**（active 记忆 `sources` 的 `lt:t:` 指针含行 id——非 active 引用不豁免；两代指针都匹配：旧行 id 指针按 id、新代内容寻址指针按 session_id 段）与 **未提炼**（行 id 超 owner dream 水位 `enc:o:<owner>`，或无水位——从未提炼）。被引用的匹配两后端都是元素级精确匹配（元素须以 `lt:t:` 打头；无前缀的 source、`LT:t:` 大小写变体、行 id 跨相邻两个元素切断、`_` / `%` 通配读法都不豁免）。
 - 调度器（retention_sched.rs，持调度角色；每 `[transcripts] interval_secs = 3600` 秒一 tick，钳 ≥60）单轮批 ≤500 最老先清、首轮前 warn 存量预警（旧库命运可见；export 是逃生舱）、有清理轮落 `transcripts.purged` 事件、tombstone 退出 dream encode 候选集。
 
 **events 分级保留（v26 `idx_events_kind_at` 索引；PG v27）。**
@@ -1491,7 +1491,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - **记忆边图谱（已退役）**：`memory_edges` 表与存量行留在库里、停写不删——没有任何读面（purge 与合规清除仍会删它的行，`PurgeCounts.edges` 键保留，读数可能恒为 0 或存量数）；连同 purge / 合规清除的删行一并移除整表，记为下一个 schema 版本的欠账。
 - **as-of 读**：last_accessed_at 排除出 as-of 语义（不入链——快照值是偶然值，如实返回）；时钟回拨可致链上 `at` 与 version_no 不同序（库内无守卫——as-of 以 `at` 为权威序）；system-time 单轴、非 business-time（Graphiti 语义对齐段见 §3.3）。
 - **写面守卫之前的伪造提案行**：2026-12-19 之前写面接受客户端自带的 `sources` 条目，以 `lt:edit:` / `lt:deprecate:` 打头即可在调用方有写权的任意 scope 里造出指向任意 id 的行。这些行留在底账里不动（不做数据迁移、不批量驳回）：改不了别的 scope 的记忆（apply 事务的同 scope 守卫答 422），且同日起读路径也按 scope 判。单开互斥与 409 的 `existing_proposal_id` 只认目标所在 scope 的 pending 提案行——跨 scope 的伪造行不再堵住目标所在 scope 的合法提案；`proposal_target_pinned` 回填（单条与列表同口径）在目标行不在提案行所在 scope 时读作 `false`——不为他人的行泄露那 1 bit。只剩一种效应：pending 形态的伪造行留在属主的待审队列里——队列就是它的清单，该 scope 的 admin 归档即清；经 upsert-by-source 造出的 active 形态（缺省落 active）不占互斥，像属主的任何一行一样可检索。存量巡检命令没有做（记后续账）。
-- **提案面之外，存量的 `lt:` 指针行仍被按前缀信任**：2026-12-19 起写面拒一切以 `lt:` 打头的条目——整个命名空间，含裸前缀、未知族与嵌套前缀；save、两形态的 `memory_add` 与 upsert-by-source 各在客户端入口判，领域咽口（`MemoryService::add` / `update`）仍只守提案两族——dream 各 pass 经它落其余族。所以客户端再也造不出其余族（`lt:t:`、`lt:e:`、`lt:promote:`、`lt:generalize:`、`lt:profile:` 等）的伪造行；那天之前造的留在底账里，下面这些 dream / 合规面的消费位仍按前缀判定、不看 scope，对这些存量行效应仍在。升格轮的 `reconcile_archived` 归档 `lt:e:` 指针指向的 episodic 原件——任意 scope；承载行自身须是 active 且 semantic（落 pending 的写入够不着——现实的出生路径是 upsert-by-source 送 `type=semantic`，或被自动审的写入），原件须 active 且未置顶，且这一轮只在配了主模型与小模型、`upgrade_scan > 0` 时才跑。升格 / 晋升 / 泛化的判重探测没有 scope 谓词也没有 status 谓词——pending 的伪造行就足以让这一轮把被指向的记忆当作「已蒸馏 / 已晋升」。画像轮的单键探测取 sources 恰含 `lt:profile:<用户>` 的 id 最小的行（用户段可以是 `team:<name>`），不看 scope 也不看状态，并就地更新——所以只在目标尚无画像件、或伪造行比目标的画像件更早时才生效：伪造行变成目标的画像件，落点迁到目标的 scope，正文是模型给目标归纳的（伪造者的正文只留作版本链第一版的快照）；id 按时间有序，目标已有画像件之后才造的伪造行探不到。承载行已被归档时更新被拒，错误在该 owner 处中止整轮画像——同轮里排在后面的 owner 一并不处理，水位不写，输入水位一旦前移此后每轮都重演，每轮白花一次归纳调用。转录保留期豁免认任意 active 行上的这类指针：PG 要求 `lt:t:` 打头的 source 里含转录 id 或 session id；SQLite 的 session 形态连 `lt:t:` 前缀都不要求。`source_view` 对记忆指针族的回表不再先于读权门触被指向的行（2026-12-19 起直连形态回表走静默读，工具层先按条目自带的 `scope` 逐条判；网关形态由 REST 单条 GET 的改动覆盖）——对存量行也已收。这些效应里 `source_view` 这一项已收，其余几项对存量行仍在——那天之前伪造的指针仍能归档或压制他人的行、把伪造行变成他人的画像件或卡住他人的画像轮、让他人的转录超期保留。按条目看，前提是目标的记忆 id、用户名或 session id，加上在某个 scope 上有写权（他人个人库里的 id 经 API 读不到，只能来自伪造者读得到的 scope 或别的途径）。基线既有。写面整族保留 `lt:` 已于 2026-12-19 落地——新造的伪造行已不可达，只剩存量行带着这些效应；上面这些消费位加属主过滤（encode 判重的先例）、画像轮的单 `?` 中止、SQLite 保留期豁免收紧到 `lt:t:` 前缀是下一批——本批没有做。
+- **提案面之外的存量 `lt:` 指针行：消费位已绑定属主，残留两面**（2026-12-19 消费位绑定批更新）：2026-12-19 起写面拒一切以 `lt:` 打头的条目——整个命名空间，含裸前缀、未知族与嵌套前缀；save、两形态的 `memory_add` 与 upsert-by-source 各在客户端入口判，领域咽口（`MemoryService::add` / `update`）仍只守提案两族——dream 各 pass 经它落其余族。所以客户端再也造不出其余族（`lt:t:`、`lt:e:`、`lt:promote:`、`lt:generalize:`、`lt:profile:` 等）的伪造行；那天之前造的留在底账里，dream / 合规面的消费位现在按 encode 判重的既有先例把每条指针绑定到承载行所在的库：升格轮的 `reconcile_archived` 只在承载行与目标同 scope 时归档 `lt:e:` 指向的原件（跨库指针 debug 级跳过——存量行每轮都会撞到）；参与资格判重只认原件所在 scope 的 `lt:e:` 引用，别库的指针不再压制升格；晋升 / 泛化的指针防重只认目标库（`project:<slug>`，或映射到的 team）里的指针行，别库的伪造行不再压制晋升，映射改过的 team 重新获得泛化；画像轮只探测自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行，画像件已归档则不动——计 `skipped_archived`、水位照推进、不调归纳、不再在单 `?` 处中止整轮；转录保留期的「被引用」豁免两后端都是元素级精确匹配（元素须以 `lt:t:` 打头，且含转录 id 或 `:<session_id>:`），SQLite 的两条现存绕过——无 `lt:t:` 前缀的 source、`LT:t:` 大小写变体——与 LIKE 对 `_` / `%` 的通配读法一并收掉。`source_view` 对记忆指针族的回表不再先于读权门触被指向的行（2026-12-19 起直连形态回表走静默读，工具层先按条目自带的 `scope` 逐条判；网关形态由 REST 单条 GET 的改动覆盖）。对存量行仍在的：保留期豁免没有绑定转录的 owner——任何库里的 active 行，只要它的 `lt:t:` 元素含那条转录的 id 或 session id，那条转录就超期保留（够得着的只有带目标转录 id 或 session id 的存量伪造行）；存量行本身既不清理也不驳回——巡检与批量处置等仓库主人的裁定。基线既有。
 - **`source_view` 下钻的 recency 对两类身份收窄**：2026-12-19 起直连形态对记忆指针族的回表走静默读，超管与无身份会话的下钻不再触被指向行的 `last_accessed_at`（此前会触——这两类身份不进工具层的逐条判权，也就不再回表响读被指向行）。有读权的普通用户下钻仍算被指向行一次访问；网关形态不变（回表仍经 REST `GET /api/memories/{id}`）。只读旁效，如实记档。
 - **工具层持有行预检在直连形态仍是「先取行、后判权」**：`ensure_identity_row`（多个工具共用——`source_view` / `memory_edit` / `memory_deprecate` / `reminder_ack` 的按 id 预检）先经 `backend.get` 取行、再对行所在 scope 判角色，而直连形态的 `backend.get` 是触 `last_accessed_at` 的响读——无读权的请求仍会触持有行的 recency（§4.4）。2026-12-19 这一批没有改：后端契约（`MemoryBackend`）没有静默读口，加口另批处理；网关形态由 REST 单条 GET 的改动覆盖（`source_view` 的下钻本身已收——见上一条）。
 - **同形态还有两处，同样没有改**：直连形态的 `memory_get` 本身先经 `backend.get` 取行、再对它判 `reader`——无读权的取行请求仍会触它点名的那一行（原因同上，后端契约没有静默读口；网关形态经 REST 单条 GET，已被覆盖）；REST 侧三条写面先响读、后过 writer 门——`PATCH /api/memories/{id}` 与两条提案路由都先 `lt.get` 取行——被拒的写请求会触目标行的 recency；其余按 id 的路由（status、reminder ack、versions、rollback）都走静默读。
@@ -1528,7 +1528,6 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - **写入面 / 导出的微边界**：
   - PATCH 的 `expires_at` 只能设值或保旧值——没有显式清空（改回永续）的通道；
   - CLI `lingtai memory export` 的目录树只映射 `personal:` / `team:` 两类 scope（`personal/<u>/…`、`team/<name>/…`）；`project:*` 等其余 scope 形态仅 warn 跳过、不导出；
-  - transcript 保留的「被引用」豁免谓词两后端有微差——SQLite 对整列 `sources` TEXT 做 LIKE 匹配（理论上可跨相邻两个 JSON 元素误配，session_id 含 `_` 时再宽一档），PG 经 `jsonb_array_elements_text` 逐元素匹配；该差异是有意为之且偏保守（误配的后果只是多留一行）。
 - **未关闭挂账**（如实记档；其中事件 payload 解码不对称与 engine.rs 超行数两条已于 2026-12-12 收口——两个事件读面在两后端上一律 fail-closed，七阶段管线移入 `engine/engine_stages.rs`）：
   - 质量审计的 `stale` 维度判据偏弱（首次行为门读数：stale 命中 0/2，trivial 为 2/2）——没有可对照的底账时 stale 是弱判据，这也是该 pass 保持纯读数的原因（decay / quality pass 已退役，本条留作历史）；
   - promote 轮的 on-write cross-check 失败数只走 `tracing::warn`，不进 `dream.promote` payload——无法从 events 回放；
