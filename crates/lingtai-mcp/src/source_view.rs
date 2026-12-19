@@ -138,7 +138,7 @@ pub struct MemoryBrief {
 /// - `kind="memory"`（记忆指针族关联记忆概要——`lt:e:` 簇指针/
 ///   `lt:promote:` L1 晋升件→个人库原件 / `lt:generalize:` L2 泛化件→
 ///   项目库原件（三前缀））：
-///   `{kind, pointer, id, type, title?, status, excerpt}`——status 为原件
+///   `{kind, pointer, id, type, title?, status, excerpt, scope}`——status 为原件
 ///   **行状态**（pending/active/conflict/archived——archived 亦可达
 ///   升格同轮归档的原件仍可下钻）或 missing（无行 + note，
 ///   id/type/title/excerpt 缺席）；excerpt = body 前
@@ -183,6 +183,10 @@ pub struct SourceEntry {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
+    /// 被指向行的 scope——工具层判读权用（回表走静默读，判权须先于触该行
+    /// recency）；仅 memory 条目携带。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     // ---- kind="error"专有键 ----
     /// 回溯基础设施失败的底层消息（传输错 / 5xx / 解码漂移 / direct 面
     /// 底账读失败——携带上游状态码与响应体）。
@@ -216,6 +220,7 @@ impl SourceEntry {
             type_: None,
             title: None,
             excerpt: None,
+            scope: None,
             error: None,
         }
     }
@@ -253,6 +258,7 @@ impl SourceEntry {
             type_: None,
             title: None,
             excerpt: None,
+            scope: None,
             error: None,
         }
     }
@@ -278,6 +284,7 @@ impl SourceEntry {
             type_: None,
             title: None,
             excerpt: None,
+            scope: None,
             error: None,
         }
     }
@@ -300,6 +307,7 @@ impl SourceEntry {
             type_: Some(row.type_.clone()),
             title: row.title.clone(),
             excerpt: Some(memory_excerpt(&row.body)),
+            scope: Some(row.scope.clone()),
             error: None,
         }
     }
@@ -319,6 +327,7 @@ impl SourceEntry {
             type_: None,
             title: None,
             excerpt: None,
+            scope: None,
             error: None,
         }
     }
@@ -341,6 +350,7 @@ impl SourceEntry {
             type_: None,
             title: None,
             excerpt: None,
+            scope: None,
             error: Some(msg.to_string()),
         }
     }

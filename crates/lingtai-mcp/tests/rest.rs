@@ -950,7 +950,7 @@ async fn rest_source_view_lte_resolves_active_original() {
     assert_eq!(
         keys,
         vec![
-            "excerpt", "id", "kind", "pointer", "status", "title", "type"
+            "excerpt", "id", "kind", "pointer", "scope", "status", "title", "type"
         ]
     );
     server.verify().await;

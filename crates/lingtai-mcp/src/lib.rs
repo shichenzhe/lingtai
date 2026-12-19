@@ -941,16 +941,16 @@ impl MemServer {
                     }
                 }
             }
-            // 记忆指针族条目按 id 回表逐条判读权（防 sources 手工植入他人指针后
-            // 经聚合下钻泄漏）。
+            // 记忆指针族条目逐条判读权（防 sources 手工植入他人指针后经聚合
+            // 下钻泄漏）：按条目自带的 scope 判，通过才回表触该行 recency——
+            // 下钻算被指向行一次访问，无读权的请求不触被指向行。
             for e in &r.sources {
                 if e.kind != "memory" {
                     continue;
                 }
-                if let Some(tid) = e.id.as_deref()
-                    && let Some(row) = self.backend.get(tid).await.map_err(err_data)?
-                {
-                    authorize_row(&guard, tid, &row.scope, Role::Reader)?;
+                if let (Some(tid), Some(scope)) = (e.id.as_deref(), e.scope.as_deref()) {
+                    authorize_row(&guard, tid, scope, Role::Reader)?;
+                    self.backend.get(tid).await.map_err(err_data)?;
                 }
             }
         }

@@ -827,6 +827,89 @@ mod m76_direct_clamp_tests {
         );
     }
 
+    /// 行的最近访问时刻（静默读，自身不触 recency）。
+    async fn last_accessed(lt: &Lingtai, id: &str) -> Option<String> {
+        lt.store
+            .get_memory_quiet(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at
+    }
+
+    /// 记忆指针族条目的下钻先判权后触 recency：本人行带 `lt:e:<他人行 id>` 时
+    /// 报错且不触被指向行；指向本人库里的行时照常聚合、下钻算被指向行一次
+    /// 访问；memory 条目带 additive 键 `scope`。
+    #[tokio::test]
+    async fn source_view_memory_entry_authorizes_before_touching_recency() {
+        let (srv, lt, _dir) = server().await;
+        let bob = id("bob", false);
+        let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        let crafted = seed(
+            &lt,
+            "personal:bob",
+            "本人行植入他人指针。",
+            vec![format!("lt:e:{}", alice_mem.id)],
+        )
+        .await;
+        assert_eq!(
+            last_accessed(&lt, &alice_mem.id).await,
+            None,
+            "夹具自证：起初未触 recency"
+        );
+
+        // 无读权：拒，且被指向行不被触 recency
+        assert_denied(
+            srv.source_view(
+                Parameters(SourceViewParams {
+                    id: crafted.id.clone(),
+                }),
+                bob.clone(),
+            )
+            .await,
+            "lt:e: 植入他人指针",
+        );
+        assert_eq!(
+            last_accessed(&lt, &alice_mem.id).await,
+            None,
+            "被拒的下钻不触被指向行 last_accessed_at"
+        );
+
+        // 有读权的普通用户（指向本人库里的行）：聚合照常、条目带 scope、
+        // 下钻算被指向行一次访问
+        let own = seed(&lt, "personal:bob", "bob 自己的原件。", vec![]).await;
+        let legit = seed(
+            &lt,
+            "personal:bob",
+            "bob 自己的升格产物。",
+            vec![format!("lt:e:{}", own.id)],
+        )
+        .await;
+        let r = srv
+            .source_view(
+                Parameters(SourceViewParams {
+                    id: legit.id.clone(),
+                }),
+                bob,
+            )
+            .await
+            .unwrap()
+            .0
+            .expect("本人指针聚合");
+        assert_eq!(r.sources.len(), 1);
+        assert_eq!(r.sources[0].id.as_deref(), Some(own.id.as_str()));
+        assert_eq!(r.sources[0].scope.as_deref(), Some("personal:bob"));
+        assert!(
+            last_accessed(&lt, &own.id).await.is_some(),
+            "有读权的下钻触被指向行 recency"
+        );
+        assert_eq!(
+            last_accessed(&lt, &alice_mem.id).await,
+            None,
+            "被拒的那次始终没触"
+        );
+    }
+
     /// 矩阵 6（零漂移锚）：IdentityPart(None) → 现状——memory_add 任意 scope
     /// 自由声明、缺省回填 default、memory_get 任意 id 自由（无鉴权/direct
     /// 单测形态全走本臂，R-M76-6）。

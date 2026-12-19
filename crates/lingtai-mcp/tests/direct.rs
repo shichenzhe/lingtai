@@ -919,7 +919,7 @@ async fn direct_source_view_lte_resolves_active_original() {
     assert_eq!(
         keys,
         vec![
-            "excerpt", "id", "kind", "pointer", "status", "title", "type"
+            "excerpt", "id", "kind", "pointer", "scope", "status", "title", "type"
         ]
     );
 }
@@ -1188,6 +1188,11 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<lingtai_types::model::Memory>> {
+        // 下钻回表走本口（静默读）：读失败同样注入——entry 须完整透传因果链
+        if id == self.poison_memory_id {
+            return Err(anyhow::anyhow!("injected read failure (poison memory row)")
+                .context("sqlite read memories"));
+        }
         lingtai_store::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
     }
     // M57 as-of 历史读（trait 义务——纯转发，毒针面只覆盖读路径）
@@ -2360,7 +2365,7 @@ async fn direct_source_view_store_failure_isolated_as_error_entry() {
     assert_eq!(r.sources[1].content.as_deref(), Some(content));
 }
 
-/// 底账读失败（lt:e: 分径，get_memory）同款隔离：毒簇指针 → error
+/// 底账读失败（lt:e: 分径，静默读回表）同款隔离：毒簇指针 → error
 /// entry，正常簇指针 kind=memory 条目并存。
 #[tokio::test]
 async fn direct_source_view_lte_store_failure_isolated_as_error_entry() {

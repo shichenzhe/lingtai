@@ -956,7 +956,7 @@ impl MemoryBackend for DirectBackend {
     /// 毒指针隔离）source_view 进程内解析：`get_memory` → 逐指针分径
     /// ——`lt:t:` 走 [`resolve_pointer`]（两代指针分径在 core 单点）；
     /// 记忆指针族（`lt:e:`/`lt:promote:`/`lt:generalize:`——三前缀
-    /// ）走 `get_memory` 按 id 取关联记忆行（语义原样延展：
+    /// ）走静默读按 id 取关联记忆行（不触该行 recency；语义原样延展：
     /// archived 亦可——溯源语义；不递归——概要；scope
     /// 无关——记忆行无 owner 分区，与 lt:t: 的 owner 门不同构）；无行 →
     /// missing + note。
@@ -1028,7 +1028,7 @@ impl MemoryBackend for DirectBackend {
                 // →个人库原件 / L2 泛化件→项目库原件）——按 id 回表同径
                 // 同语义，三前缀共用本分径链（剥离收口 lib
                 // memory_pointer_id 单点）。
-                match self.lt.get(tid).await {
+                match self.lt.store.get_memory_quiet(tid).await {
                     Ok(Some(row)) => SourceEntry::memory(ptr, &to_dto(&row)),
                     Ok(None) => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
                     // 底账读失败 → error entry 按指针隔离（同上，

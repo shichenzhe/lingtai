@@ -2081,9 +2081,9 @@ CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-mcp --lib sourc
 
 Expected: 编译失败（E0609：`SourceEntry` 没有 `scope` 字段）——红。
 
-- [ ] **Step 4.2：转绿：`SourceEntry` 加 `scope`（memory 构造带值、其余五处 None）；直连形态回表改静默读；工具层按条目 scope 判读权，通过后才 `backend.get`**
+- [ ] **Step 4.2：转绿：`SourceEntry` 加 `scope`（memory 构造带值、其余五处 None）；直连形态回表改静默读；工具层按条目 scope 判读权，通过后才 `backend.get`；存储层测试替身的读失败毒针加进 `get_memory_quiet`（回表改走静默读后原注入点失效，用例断言不动）**
 
-共 8 处：
+共 10 处：
 
 第 1 处 —— 文件：`crates/lingtai-mcp/src/source_view.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
@@ -2209,6 +2209,43 @@ match self.lt.store.get_memory_quiet(tid).await {
                     self.backend.get(tid).await.map_err(err_data)?;
                 }
             }
+````
+
+
+第 9 处 —— 文件：`crates/lingtai-mcp/tests/direct.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+    async fn get_memory_quiet(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
+    }
+````
+
+````rust
+    async fn get_memory_quiet(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<lingtai_types::model::Memory>> {
+        // 下钻回表走本口（静默读）：读失败同样注入——entry 须完整透传因果链
+        if id == self.poison_memory_id {
+            return Err(anyhow::anyhow!("injected read failure (poison memory row)")
+                .context("sqlite read memories"));
+        }
+        lingtai_store::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
+    }
+````
+
+
+第 10 处 —— 文件：`crates/lingtai-mcp/tests/direct.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+/// 底账读失败（lt:e: 分径，get_memory）同款隔离：毒簇指针 → error
+````
+
+````rust
+/// 底账读失败（lt:e: 分径，静默读回表）同款隔离：毒簇指针 → error
 ````
 
 
