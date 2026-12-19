@@ -4666,3 +4666,89 @@ async fn client_entries_reject_whole_lt_namespace() -> anyhow::Result<()> {
     srv.await?;
     Ok(())
 }
+
+/// 直连形态的提案门序：静默读 → not found → owner 门 → 响读。被 owner 门拒的
+/// 提案请求（操作者身份不是目标库的主人）不触目标行 recency；判过的请求照常落
+/// 提案、目标行触一次（行为不变）。
+#[tokio::test]
+async fn propose_as_owner_gate_rejection_does_not_touch_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::new(lt.clone(), "personal:default", "default", None);
+    let active = |scope: &str, body: &str| NewMemory {
+        scope: scope.to_string(),
+        body: body.to_string(),
+        status: MemoryStatus::Active,
+        ..Default::default()
+    };
+    let patch = || ProposalPatch {
+        title: None,
+        body: Some("改写后的正文。".into()),
+        tags: None,
+        confidence: None,
+    };
+    let target = lt
+        .add(active(
+            "personal:alice",
+            "alice 的一条现役记忆，正文长度足够。",
+        ))
+        .await
+        .unwrap();
+    let err = b
+        .propose_edit_as(&target.id, patch(), Some("bob"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("outside operator scope"),
+        "{err:#}"
+    );
+    let err = b
+        .propose_deprecate_as(&target.id, "bob 的废弃理由。", Some("bob"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("outside operator scope"),
+        "{err:#}"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&target.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at,
+        None,
+        "被 owner 门拒的提案请求不触目标行 last_accessed_at"
+    );
+
+    // 判过的请求：提案照常落（pending），目标行触一次——两条提案各用一行
+    // （单开互斥：同一目标不能同时挂两条提案）
+    let own_edit = lt
+        .add(active("personal:bob", "bob 的一条现役记忆，正文长度足够。"))
+        .await
+        .unwrap();
+    let prop = b
+        .propose_edit_as(&own_edit.id, patch(), Some("bob"))
+        .await
+        .unwrap();
+    assert_eq!(prop.status, "pending", "本人行提案照常落");
+    assert!(
+        lt.store
+            .get_memory_quiet(&own_edit.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at
+            .is_some(),
+        "有权限的提案请求触目标行一次（行为不变）"
+    );
+    let own_deprecate = lt
+        .add(active("personal:bob", "bob 的另一条现役记忆，正文足够。"))
+        .await
+        .unwrap();
+    let prop = b
+        .propose_deprecate_as(&own_deprecate.id, "bob 的废弃理由。", Some("bob"))
+        .await
+        .unwrap();
+    assert_eq!(prop.status, "pending", "本人行废弃提案照常落");
+}

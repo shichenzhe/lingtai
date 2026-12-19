@@ -202,6 +202,21 @@ impl DirectBackend {
         Ok(())
     }
 
+    /// 提案族（edit / deprecate）的取目标门：静默读 → not found → owner 自查门 → 响读
+    /// （有权限的提案请求触目标行一次，行为不变；目标在两次读之间被删，由门面自己的
+    /// 静默读答 not found）——被 owner 门拒的请求不触目标行 recency。
+    async fn gated_target(&self, target_id: &str, operator: Option<&str>) -> Result<()> {
+        let target = self
+            .lt
+            .store
+            .get_memory_quiet(target_id)
+            .await?
+            .ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
+        self.ensure_operator_scope(target_id, &target.scope, operator)?;
+        let _ = self.lt.get(target_id).await?;
+        Ok(())
+    }
+
     /// 抽取产物落库（R4-D1 主臂——调用方保证 `facts.len() >= 2`）：
     /// N 条逐条走 add_reviewed（恒 pending 门，auto-approve 照常生效），
     /// 每条 sources 追加同批锚 `extract-on-add:<8hex>`（同次反查键）；
@@ -610,6 +625,16 @@ impl MemoryBackend for DirectBackend {
         Ok(m.as_ref().map(to_dto))
     }
 
+    async fn get_quiet(&self, id: &str) -> Result<Option<MemoryDto>> {
+        Ok(self
+            .lt
+            .store
+            .get_memory_quiet(id)
+            .await?
+            .as_ref()
+            .map(to_dto))
+    }
+
     /// 与 serve REST 列表端点同口径（`list_memories_ranged` 全参形态，`view` =
     /// 工具层授权门给出的行级视图，range 恒 None）；exclude_expired=true：
     /// skill 语义 = 可用能力，TTL 过期即不可用（与目录面缺省隐身互为镜像）。
@@ -746,19 +771,16 @@ impl MemoryBackend for DirectBackend {
         self.propose_edit_as(target_id, patch, None).await
     }
 
-    /// 身份感知 edit 提案：取目标 → not found → owner 自查门（`operator`
-    /// 在场按会话身份判，缺省按配置 owner）→ 门面 reviewed 单点；actor
-    /// 记 operator 或 "agent"。
+    /// 身份感知 edit 提案：静默读 → not found → owner 自查门（`operator`
+    /// 在场按会话身份判，缺省按配置 owner）→ 响读（[`Self::gated_target`]）
+    /// → 门面 reviewed 单点；actor 记 operator 或 "agent"。
     async fn propose_edit_as(
         &self,
         target_id: &str,
         patch: ProposalPatch,
         operator: Option<&str>,
     ) -> Result<MemoryDto> {
-        let target = self.lt.get(target_id).await?;
-        let target =
-            target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
-        self.ensure_operator_scope(target_id, &target.scope, operator)?;
+        self.gated_target(target_id, operator).await?;
         // actor 身份联动——operator 在场记会话用户名（提案审计可追），
         // 缺省 "agent"
         let m = self
@@ -787,10 +809,7 @@ impl MemoryBackend for DirectBackend {
         reason: &str,
         operator: Option<&str>,
     ) -> Result<MemoryDto> {
-        let target = self.lt.get(target_id).await?;
-        let target =
-            target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
-        self.ensure_operator_scope(target_id, &target.scope, operator)?;
+        self.gated_target(target_id, operator).await?;
         let m = self
             .lt
             .propose_deprecate_reviewed(target_id, reason, operator.unwrap_or("agent"))

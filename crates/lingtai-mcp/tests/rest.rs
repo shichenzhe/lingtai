@@ -114,6 +114,43 @@ async fn rest_backend_get_404_is_none() {
     );
 }
 
+/// 静默读口在网关形态委托单条 GET（授权在 serve 的 REST 面）：同一条请求、
+/// 同样的 404 → None 约定。
+#[tokio::test]
+async fn rest_backend_get_quiet_relays_single_get() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01ARZQUIET000000000000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01ARZQUIET000000000000")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01NOPE2"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "memory 01NOPE2 not found"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+    assert_eq!(
+        b.get_quiet("01ARZQUIET000000000000")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "01ARZQUIET000000000000"
+    );
+    assert!(b.get_quiet("01NOPE2").await.unwrap().is_none());
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn rest_backend_get_percent_encodes_id() {
     let server = MockServer::start().await;

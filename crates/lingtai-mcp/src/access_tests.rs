@@ -608,3 +608,169 @@ async fn team_members_act_by_member_role_across_subtree() {
         1
     );
 }
+
+/// 行的最近访问时刻（静默读，自身不触 recency）。
+async fn last_accessed(lt: &Lingtai, id: &str) -> Option<String> {
+    lt.store
+        .get_memory_quiet(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_accessed_at
+}
+
+/// `memory_get` 先判权后响读：普通用户读他人行被拒且不触该行 recency；读本人行
+/// 照常返回并触（有读权的取行算一次访问）；超管读他人行照常并触（现状）；不在场
+/// 回 null。
+#[tokio::test]
+async fn memory_get_authorizes_before_touching_recency() {
+    let (srv, lt, _dir) = server().await;
+    let bob = id("bob", false);
+    let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。").await;
+    let bob_mem = seed(&lt, "personal:bob", "bob 自己的记忆原文。").await;
+    assert_eq!(
+        last_accessed(&lt, &alice_mem.id).await,
+        None,
+        "夹具自证：起初未触 recency"
+    );
+
+    // 他人行：拒绝，且不触
+    assert_denied(
+        srv.memory_get(get(&alice_mem.id), bob.clone()).await,
+        "读他人行",
+        "reader",
+    );
+    assert_eq!(
+        last_accessed(&lt, &alice_mem.id).await,
+        None,
+        "被拒的取行不触该行 last_accessed_at"
+    );
+
+    // 本人行：照常返回，触
+    let got = srv
+        .memory_get(get(&bob_mem.id), bob)
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(got.memory.id, bob_mem.id);
+    assert!(
+        last_accessed(&lt, &bob_mem.id).await.is_some(),
+        "有读权的取行触 recency"
+    );
+
+    // 超管：现状自由，响读并触
+    let root = id("root", true);
+    let got = srv
+        .memory_get(get(&alice_mem.id), root)
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(got.memory.id, alice_mem.id);
+    assert!(
+        last_accessed(&lt, &alice_mem.id).await.is_some(),
+        "超管响读触 recency（现状）"
+    );
+
+    // 不在场：null
+    let got = srv
+        .memory_get(get("01NOSUCHMEMORY00000000"), id("bob", false))
+        .await
+        .unwrap()
+        .0;
+    assert!(got.is_none(), "不在场 → null");
+}
+
+/// 持有行预检先判权后取行：普通用户对他人行调 `memory_edit` / `memory_deprecate` /
+/// `reminder_ack` / `source_view` 一律被拒。且不触该行 recency；对本人行——提案照常
+/// 落、目标行触一次（有写权的编辑是对目标的一次访问，行为不变），`reminder_ack`
+/// 不触（与 REST ack 同口径）。
+#[tokio::test]
+async fn holding_row_precheck_authorizes_before_touching_recency() {
+    let (srv, lt, _dir) = server().await;
+    let bob = id("bob", false);
+    let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。").await;
+    assert_denied(
+        srv.memory_edit(edit(&alice_mem.id), bob.clone()).await,
+        "改他人行",
+        "writer",
+    );
+    assert_denied(
+        srv.memory_deprecate(deprecate(&alice_mem.id), bob.clone())
+            .await,
+        "废弃他人行",
+        "writer",
+    );
+    assert_denied(
+        srv.reminder_ack(ack(&alice_mem.id), bob.clone()).await,
+        "确认他人提醒",
+        "admin",
+    );
+    assert_denied(
+        srv.source_view(
+            Parameters(SourceViewParams {
+                id: alice_mem.id.clone(),
+            }),
+            bob.clone(),
+        )
+        .await,
+        "回溯他人行",
+        "reader",
+    );
+    assert_eq!(
+        last_accessed(&lt, &alice_mem.id).await,
+        None,
+        "四个工具被拒后持有行仍未触 last_accessed_at"
+    );
+
+    // 本人行：提案照常落（pending 提案行），目标行触一次
+    let bob_mem = seed(&lt, "personal:bob", "bob 自己的记忆原文。").await;
+    let prop = srv
+        .memory_edit(edit(&bob_mem.id), bob.clone())
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(prop.status, "pending", "本人行提案照常落");
+    assert!(
+        last_accessed(&lt, &bob_mem.id).await.is_some(),
+        "有写权的提案请求触目标行一次（行为不变）"
+    );
+
+    // 本人已触发的提醒行：ack 照常，目标行不触
+    let due = seed_due_fired(&lt, "personal:bob", "bob 的一条到期提醒。").await;
+    let acked = srv.reminder_ack(ack(&due.id), bob).await.unwrap().0;
+    assert_eq!(acked.acked, 1, "ack 照常");
+    assert_eq!(
+        last_accessed(&lt, &due.id).await,
+        None,
+        "reminder_ack 不触目标行（与 REST ack 同口径）"
+    );
+}
+
+/// `source_view` 放行后的下钻响读只承担副作用：读失败降级 warn、不炸调用——
+/// 后端对被指向行答 500 时，下钻照常走完（打到了端点）且不上抛。
+#[tokio::test]
+async fn source_view_pointee_touch_failure_degrades_to_warn() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01POISONED0000000000000"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let srv = MemServer::new(
+        Arc::new(RestBackend {
+            base: reqwest::Url::parse(&server.uri()).unwrap(),
+            auth_token: None,
+            timeout: None,
+        }),
+        "personal:default",
+    );
+    srv.touch_pointees(&["01POISONED0000000000000".to_string()])
+        .await;
+    server.verify().await;
+}

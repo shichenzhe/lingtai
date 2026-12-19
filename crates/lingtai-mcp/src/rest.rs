@@ -770,6 +770,12 @@ impl MemoryBackend for RestBackend {
         self.get_graded(id).await.map_err(Into::into)
     }
 
+    async fn get_quiet(&self, id: &str) -> Result<Option<MemoryDto>> {
+        // 网关形态的授权在 serve 的 REST 面（单条 GET 缺省分支先判权后响读），
+        // 工具层对它没有身份——委托 get 即是「先判权」
+        self.get(id).await
+    }
+
     /// 中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/status/
     /// exclude_expired 由端点缺省承担），本面纯转发；scope 仅 Some 时入 query
     /// （None = 自由路径全库，不带段）。`view` 不消费：可见性由 serve 端按令牌叠加。

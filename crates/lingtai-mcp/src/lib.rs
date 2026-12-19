@@ -373,6 +373,10 @@ pub trait MemoryBackend: Send + Sync {
         view: Option<&ScopeView>,
     ) -> anyhow::Result<MemorySearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
+    /// 按 id 静默读（不触 `last_accessed_at`）——工具层授权探查专用：先静默读判权、
+    /// 通过后才响读。直连形态走 `get_memory_quiet`。网关形态委托 [`Self::get`]
+    /// （授权在 serve 的 REST 面）；行不在场 → `Ok(None)`。
+    async fn get_quiet(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     /// skill 目录面：active procedural 记忆专属列表——`lingtai skills` 目录与原生
     /// skills 供给面的后端契约（type=procedural + status=active + TTL 过期行隐身，
     /// offset=0；limit 由调用方钳制，scope 段语法透传；`view` 见 [`Self::search_as`]）。
@@ -696,9 +700,9 @@ impl MemServer {
             .map_err(err_data)
     }
 
-    /// 目标/持有行的角色预检（行级门共用）：普通用户先经 backend 取行，
-    /// 对行的 scope 判所需角色；行不在场 → 直过（not-found 语义由 backend
-    /// 既有契约承担）。超管与无身份零后端调用直过。
+    /// 目标/持有行的角色预检（行级门共用）：普通用户先经 backend 静默读取行、对行
+    /// 所在 scope 判所需角色——被拒的请求不触该行 recency；判过的请求由后续操作
+    /// 自己的取行触（`reminder_ack` 不触，与 REST ack 同口径）。超管与无身份直过。
     async fn ensure_identity_row(
         &self,
         guard: &ScopeGuard,
@@ -708,11 +712,28 @@ impl MemServer {
         if guard.is_privileged() {
             return Ok(());
         }
-        if let Some(row) = self.backend.get(id).await.map_err(err_data)? {
+        if let Some(row) = self.backend.get_quiet(id).await.map_err(err_data)? {
             authorize_row(guard, id, &row.scope, needed)?;
         }
         Ok(())
     }
+
+    /// `source_view` 放行条目的下钻响读：只承担副作用（下钻算被指向行一次访问），
+    /// 失败降级 warn、不炸已聚合成功的调用（检索命中回写同款）。
+    async fn touch_pointees(&self, ids: &[String]) {
+        for id in ids {
+            if let Err(e) = self.backend.get(id).await {
+                tracing::warn!(memory_id = %id, error = %format!("{e:#}"),
+                    "source_view drill-down touch failed; response returned, pointed row left untouched");
+            }
+        }
+    }
+}
+
+/// 工具层身份是否需要行级判权：非超管的会话身份；无身份（无鉴权的直连形态与
+/// 网关形态）与超管不需要——授权门对它们恒放行，与 [`ScopeGuard::is_privileged`] 同源。
+fn needs_row_gate(identity: &IdentityPart) -> bool {
+    identity.0.as_ref().is_some_and(|m| !m.is_super)
 }
 
 /// 非特权身份 `source_view` 的下钻前置：memory 条目先全判读权（按条目自带
@@ -906,7 +927,7 @@ impl MemServer {
     /// （存在可下钻指针 → true——`lt:t:` transcript 与记忆指针族
     /// `lt:e:`/`lt:promote:`/`lt:generalize:` 任一（两类）——
     /// 三前缀族；配 source_view 回溯，additive）。
-    /// 持有行须有读权（行不在场回 null；rest 面由 serve reader ACL 承担）。
+    /// 持有行须有读权——先静默读判权、通过后才响读（行不在场回 null；rest 面由 serve reader ACL 承担）。
     #[tool(
         name = "memory_get",
         description = "Get a memory by id. Returns null when not found. The response carries sources_readable: true when the memory has drill-down pointers (`lt:t:` transcript pointers, or memory pointers — `lt:e:` cluster entries, `lt:promote:` promotion originals, `lt:generalize:` generalization originals) — trace them with source_view."
@@ -916,12 +937,26 @@ impl MemServer {
         params: Parameters<MemoryGetParams>,
         identity: IdentityPart,
     ) -> Result<Json<Option<MemoryGetResponse>>, ErrorData> {
-        let got = self.backend.get(&params.0.id).await.map_err(err_data)?;
-        // 行级读权门（rest 面由 serve reader ACL 承担）；行不在场 →
-        // Ok(None) 现状（授权门不改变 not-found 契约，也不为其取快照）。
-        if let Some(memory) = &got {
-            let guard = self.access(&identity).await?;
-            authorize_row(&guard, &params.0.id, &memory.scope, Role::Reader)?;
+        let MemoryGetParams { id } = params.0;
+        // 行级读权门：非特权身份先静默读判权，通过后才响读（有读权的取行算一次
+        // 访问——行为不变）；超管与无身份直接响读（现状）。行不在场 → Ok(None)
+        // （授权门不改变 not-found 契约，也不为其取快照）。
+        let guard = if needs_row_gate(&identity) {
+            match self.backend.get_quiet(&id).await.map_err(err_data)? {
+                None => return Ok(Json(None)),
+                Some(row) => {
+                    let guard = self.access(&identity).await?;
+                    authorize_row(&guard, &id, &row.scope, Role::Reader)?;
+                    Some(guard)
+                }
+            }
+        } else {
+            None
+        };
+        let got = self.backend.get(&id).await.map_err(err_data)?;
+        // 静默读与响读之间行被迁 scope：按响读到的现 scope 复判
+        if let (Some(guard), Some(memory)) = (&guard, &got) {
+            authorize_row(guard, &id, &memory.scope, Role::Reader)?;
         }
         Ok(Json(got.map(|memory| MemoryGetResponse {
             sources_readable: has_drilldown_pointer(&memory.sources),
@@ -974,10 +1009,10 @@ impl MemServer {
             }
             // 记忆指针族条目先全判读权、后逐行响读（防 sources 手工植入他人
             // 指针后经聚合下钻泄漏）：按条目自带的 scope 判——下钻算被指向行
-            // 一次访问，被拒的请求不触任何被指向行
-            for tid in permitted_pointees(&guard, &r.sources)? {
-                self.backend.get(&tid).await.map_err(err_data)?;
-            }
+            // 一次访问，被拒的请求不触任何被指向行；这一次读只承担副作用，
+            // 失败降级 warn、不炸已聚合成功的调用
+            let permitted = permitted_pointees(&guard, &r.sources)?;
+            self.touch_pointees(&permitted).await;
         }
         Ok(resp)
     }
