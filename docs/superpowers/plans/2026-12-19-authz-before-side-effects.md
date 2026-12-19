@@ -182,7 +182,7 @@ async fn holding_row_precheck_authorizes_before_touching_recency() {
 }
 ```
 
-`crates/lingtai-mcp/tests/direct.rs` 文件末尾追加（头部的 `use lingtai_types::model::{MemoryStatus, MemoryType, NewHandoff, ProposalPatch};` 补进 `NewMemory`——按字母序排在 `NewHandoff` 之后）：
+`crates/lingtai-mcp/tests/direct.rs` 文件末尾追加（`NewMemory` 文件里已经导入过——`:171` 有一行 `use lingtai_types::model::{MemoryStatus as St, MemoryType as Ty, NewMemory};`，不要再加，加了是 E0252）：
 
 ```rust
 /// 直连形态的提案门序：静默读 → not found → owner 门 → 响读。被 owner 门拒的
@@ -412,7 +412,7 @@ fn needs_row_gate(identity: &IdentityPart) -> bool {
         self.gated_target(target_id, operator).await?;
 ```
 
-助手加在 `propose_edit` 之后、`propose_edit_as` 的 rustdoc 之前：
+助手加在固有实现块 `impl DirectBackend` 里 `ensure_operator_scope` 之后（`:204` 之后，与 owner 门同块；`propose_edit` 一族在 `impl MemoryBackend for DirectBackend` 块里——放那儿会报「不是 trait 的成员」）：
 
 ```rust
     /// 提案族（edit / deprecate）的取目标门：静默读 → not found → owner 自查门 → 响读
