@@ -1,0 +1,90 @@
+# 判权先于副作用的收尾 + recency 卫生（批 N 八级）
+
+> 状态：规格（2026-12-19；基线 main `9b9309e1`；分支 `authz-before-side-effects`；实施计划 `docs/superpowers/plans/2026-12-19-authz-before-side-effects.md`；读数见 §四）
+
+`last_accessed_at` 是检索加权的 recency 输入，而取它的读口有两个：响读（`get_memory`，先 `UPDATE last_accessed_at = now` 再 SELECT）与静默读（`get_memory_quiet`）。批 N 六级把 REST 单条 GET、`source_view` 的回表与 upsert 的判存探测改成了先判权、后响读，并记下三处同形态的欠账；本批把这些欠账收掉，并把四类「不是用户访问、却算了一次访问」的维护性读改成静默读：重嵌（含离线回填）、审阅队列的侧记忆快照、dream 横向对账的近邻回表、图谱命中的溯源状态回表。整批 wire 零变化——路由、状态码、应答体、MCP 工具 schema、存储契约都不动，动的只是取行次序与读口。
+
+## 一、事实（落笔前逐一核过；行号取自基线 main `9b9309e1`）
+
+1. recency 只认 `last_accessed_at`：`weight_parts`（`crates/lingtai-search/src/engine.rs:1400-1425`）——空值不加成，有值按 `w_r·exp(−天数/τ)`（缺省 0.1 / 30 天）。检索命中本身会异步回写（`engine.rs:1551-1564`，失败仅 warn）；`MemoryDto` 不带 `last_accessed_at`。
+2. 存储层两个读口：`get_memory`（`crates/lingtai-store/src/sqlite/memories.rs:13-29`——先 UPDATE 再 SELECT；PG 同义，`pg/memories.rs:61`）与 `get_memory_quiet`（不触；`backend/trait_def.rs:17-23`；窄视图 `views.rs:133` 同名转发）。
+3. MCP 工具层（直连形态的 `backend.get` 是响读——`crates/lingtai-mcp/src/direct.rs:607-611` → `Lingtai::get`）：
+   - `ensure_identity_row`（`crates/lingtai-mcp/src/lib.rs:702-715`）先 `backend.get` 取行、再 `authorize_row`；调用方四处：`source_view`（`:952`，Reader）、`memory_edit`（`:1067`，Writer）、`memory_deprecate`（`:1108`，Writer）、`reminder_ack`（`:1143`，Admin）。特权身份（超管 / 无身份）零后端调用直过。
+   - `memory_get`（`:913-930`）先 `backend.get`，行在场才取授权快照判 Reader。
+   - `source_view` 放行后逐个被指向行 `backend.get`（`:978-980`）——这一次读只承担副作用（下钻算被指向行一次访问），任一次 `Err` 让已聚合成功的调用整体报错。
+   - 直连 `DirectBackend::propose_edit_as` / `propose_deprecate_as`（`direct.rs:751-799`）：先 `lt.get`（响读）→ `ensure_operator_scope`（owner 门）→ 门面 `propose_*_reviewed`（门面自己用静默读，`crates/lingtai-memory/src/facade.rs:343`）。
+   - 直连 `DirectBackend::ack`（`direct.rs:811-820`）用静默读预取——ack 本身不触，它触 recency 的唯一来路是工具层预检的那次响读。REST `POST /api/memories/{id}/ack` 全程静默（`crates/lingtai-server/src/api/memories.rs:587-621`）。
+   - 后端契约 `MemoryBackend`（`lib.rs:338-510`）17 个方法、没有静默读口；实现只有两个（`direct.rs:455`、`rest.rs:708`；crates / examples 全仓普查无第三个）。网关形态的 `backend.get` = REST `GET /api/memories/{id}`，其缺省分支自批 N 六级起是「静默读 → 判权 → 响读」；网关形态在工具层没有身份，守卫恒为信任态。
+4. REST 三条写面先响读、后过 writer 门（`crates/lingtai-server/src/api/memories.rs`）：`patch_memory`（`:248` 取行 → `:257` 判）、`edit_proposal`（`:346` → `:355`）、`deprecate_proposal`（`:429` → `:438`）。其余按 id 的路由都已走静默读预取（`:88`、`:507`、`:557`、`:602`、`:650`、`:695`）。
+5. 重嵌取行走响读：`SearchEngine::embed_memory`（`engine.rs:692-716`，`:698-701` `store.memories().get_memory(id)`）。调用位（非测试）十一处：写入面——`MemoryService` 的 add 钩子（`crates/lingtai-memory/src/service.rs:256`）、MCP 直连 add / upsert（`direct.rs:263`、`:738`）、REST PATCH / upsert-by-source（`memories.rs:309`、`:1345`）；dream 五处（`encode.rs:884`、`profile.rs:584`、`promote.rs:678`、`:872`、`upgrade.rs:302`）；离线回填两处（`crates/lingtai-search/src/engine/engine_backfill.rs:69`、`:134`）。十一处都是维护性读，不是用户访问。后果：配了 embedder 的部署里，新落库的行一落库就带 `last_accessed_at`（出生即得 recency 加成），没配的为空；跑一次回填，被回填的行「最近访问」全被刷成当下——真实的访问信号被抹平。评测标准仪器是纯 BM25、不配 embedder（testing §2.6），重嵌路径在它上面是空转。
+6. 全仓响读普查（非测试代码，`Lingtai::get` 与 `StoreBackend::get_memory` 两条线，逐个分类）——除上面几处外还有：
+   - **维护性读两处**：dream 横向对账取近邻全文（`crates/lingtai-dream/src/cross_check.rs:282`——每次写入后的对账会把至多 N 条近邻的「最近访问」刷成当下）；图谱命中的溯源状态回表（`crates/lingtai-graph/src/service.rs:210`——只取 status 与过期位，溯源行未必在命中集里）。
+   - **检索回表三处**：REST `/api/search`（`crates/lingtai-server/src/api/search.rs:439`、`:474`）与 MCP 直连 `memory_search`（`direct.rs:533`）逐命中响读回填 Dto——触的正是命中行，与引擎的命中异步回写对同一批行各写一次（冗余，但不是「触了不该触的行」）；本批不动（§三、§七）。
+   - **刻意用响读的一处**：`lingtai eval --adopt` 用 `backend.get` 给 gold 集注入访问历史（`crates/lingtai-cli/src/cli/commands/eval/mod.rs:549`），不动。
+7. 审阅队列的侧记忆快照用响读：`crates/lingtai-server/src/api/conflicts.rs:58-64` `side_memory` → `store.get_memory`；`conflict_row_dto`（`:67-75`）每条矛盾取两侧行——列一次 `GET /api/conflicts` 就把两侧行的 recency 刷一遍。
+8. 既有用例锁着现状：`crates/lingtai-server/tests/serve.rs:2925` `upsert_by_source_touches_recency_only_where_it_reembeds`（断言「更新臂重嵌经响读，触该行 last_accessed_at」）；`crates/lingtai-mcp/src/lib_tests.rs:844`、`:917`、`:955`（批 N 六级：下钻先判权后触——放行条目照常触，本批保留）；`crates/lingtai-server/tests/proposals.rs:1383` `get_memory_authorizes_before_touching_recency`（单条 GET 的同款用例，助手 `last_accessed` 在 `:1120`）。
+9. 规模（行）：`crates/lingtai-search/src/engine.rs` 1862、`crates/lingtai-mcp/src/lib.rs` 1399、`crates/lingtai-server/src/api/memories.rs` 1667、`crates/lingtai-dream/src/cross_check.rs` 858、`crates/lingtai-graph/src/service.rs` 434；`crates/lingtai-mcp/src/lib_tests.rs` 2032（已超 2000——本批的 MCP 单元用例进 `src/access_tests.rs`，610 行）。
+10. 测试夹具（可直接复用）：MCP `src/access_tests.rs`（8 条用例；`server()` / `id(user, is_super)` / `seed(lt, scope, body)` / `seed_due_fired` / `get` / `edit` / `deprecate` / `ack` / `assert_denied`）；MCP `tests/direct.rs`（47 条；`DirectBackend::new`）、`tests/rest.rs`（47 条；wiremock、`dto_json`、`rest_backend_get_404_is_none`）；server `tests/proposals.rs`（`authed_test_app` / `create_user` / `bearer` / `json_body` / `last_accessed`）、`tests/conflicts.rs`（`seed_pair(&lt, owner)` 返回矛盾行与两侧行 id、`get(&app, path, token)`、`ids`、`create_user_token`）、`tests/serve.rs`（`state_with_embedder` / `upsert_seed` / `push_upsert` / `last_accessed`）；memory `tests/backfill_matrix.rs`（两后端矩阵 `harness().await`、wiremock 桩 embedder、`lt.backfill_embeddings` / `lt.reembed_step`）；dream `tests/cross_check.rs`（19 条；`knn_harness` / `active_memory` / `seed_vector` / `chat_returning`）；graph `tests/graph_hits.rs`（9 条；`seed_two_node` / `GraphService::new` / `set_entity_graph_query` / `search_graph_hits`）。
+
+## 二、设计
+
+1. **后端契约加静默读口**：`MemoryBackend::get_quiet(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>`（无缺省实现——编译期强制两形态覆盖；契约 17 → 18 个方法，≤ 20）。直连形态走 `lt.store.get_memory_quiet`；网关形态委托 `get`（授权在 serve 的 REST 面，单条 GET 缺省分支已先判权；工具层对网关形态不调它——无身份不走行级门）。
+2. **工具层「静默读 → 判权 → 响读」**：
+   - `ensure_identity_row` 的取行改 `get_quiet`：被拒的请求不触持有行；判过的请求由后续操作自己的取行触（`source_view` 的聚合、`memory_edit` / `memory_deprecate` 的门面前取行）；`reminder_ack` 从此两形态都不触（REST ack 既有口径——ack 是消费确认，不是检索）。
+   - `memory_get`：非特权身份先 `get_quiet` 判 Reader，通过后才 `get`；响读后按现 scope 复判（批 N 六级 REST 单条 GET 同款）。超管与无身份直接响读（现状）；行不在场回 null 且不为它取授权快照（现状）。
+   - `source_view` 放行后的逐行响读抽成 `touch_pointees`，失败降级为 warn（检索命中回写同款——只承担副作用的读不炸主路径）。
+   - 直连 `propose_edit_as` / `propose_deprecate_as`：静默读 → not found → owner 门 → 响读 → 门面。
+3. **REST 三条写面改序**：`PATCH /api/memories/{id}`、`POST …/edit-proposal`、`POST …/deprecate-proposal` 统一走一个助手 `row_for_write`：静默读（缺 id 404，应答体沿用三条写面既有形态）→ 判 Writer（403）→ 响读（缺 id 404）→ 按响读到的现 scope 复判 → 返回响读到的行（PATCH 的 `old` 即它，merged 携带 get 时刻 status 的 TOCTOU 收口不变）。
+4. **重嵌改静默读**：`embed_memory` 的取行换 `get_memory_quiet`；十一处调用位不动。
+5. **审阅队列快照改静默读**：`side_memory` 换 `get_memory_quiet`。
+6. **横向对账的近邻回表改静默读**：`cross_check` 取近邻全文换 `get_memory_quiet`。
+7. **图谱溯源回表改静默读**：`GraphService` 取溯源记忆 status / 过期位换 `get_memory_quiet`。
+
+**不变量**（改后成立，写进 architecture）：被拒的请求不触任何行的 `last_accessed_at`。触 recency 的只有三类——检索命中（引擎的命中异步回写；REST `/api/search` 与 MCP 直连 `memory_search` 逐命中回表的响读对同一批行重复写一次，已知冗余，§七）；有读权的单行读取（REST 单条 GET 缺省分支、MCP `memory_get`、`source_view` 对持有行与放行条目的下钻）；有写权的编辑取行（REST PATCH 与两条提案路由、MCP `memory_edit` / `memory_deprecate`）。其余一律静默：status / ack / versions / rollback、重嵌、回填、审阅队列快照、横向对账的近邻回表、图谱溯源回表。
+
+## 三、边界
+
+- **须记档的行为变化**：
+  1. 配了 embedder 的部署里，新落库的行不再带 `last_accessed_at`（与没配 embedder 的部署一致）——出生即得的 recency 加成（缺省权重下 ×1.1 起、30 天衰减）消失，直到它被检索命中或被有权限地读取；
+  2. 回填不再抹平访问信号；
+  3. 列审阅队列不再刷两侧行；
+  4. MCP 直连形态的 `reminder_ack` 不再触目标行（对齐 REST ack）；
+  5. 直连形态被 owner 门拒的提案请求不再触目标行；
+  6. `source_view` 放行后的下钻读失败不再让调用整体报错（降级 warn）；
+  7. dream 横向对账不再触近邻行；
+  8. 图谱命中不再触溯源行。
+- **不做**：检索回表三处逐命中响读（触的正是命中行——改静默要先找到不与异步回写赛跑的确定性断言，另开）；`memory_add` 的 `sources` 参数描述（prompt 面）；`/status` 对目标行再判 Admin + 留痕（批 N 四级遗留）；存量伪造行巡检与批量处置；畸形 4+ 段 scope 的修法；保留期豁免按 owner 绑定；画像轮窄窗；网关形态 `source` 的回表（仍经 REST 单条 GET，服务端已先判权）；按 id 的 404 / 403 之差（不在场恒 404 / null，不泄漏在场性——现状）。
+- **wire 零变化**：路由、状态码、应答体、MCP 工具 schema、存储契约签名、schema 与迁移都不动。`MemoryBackend` 加口是 lingtai-mcp 的 pub trait，仓内只有 direct / rest 两个实现位。
+- **静默读与响读之间的窄窗**：行在两次读之间被迁 scope——按响读到的现 scope 复判（与批 N 六级单条 GET 同款）；复判不过时那一行已被触一次，接受。
+- **行为门**：不涉及 LLM prompt / 解析。第 4 条是检索可见性变化，证据 = 调用面普查（事实 5）+ 桩 embedder 的两后端集成用例 + 排序函数不变（只换了时间戳的来路）；不跑真模型——标准仪器是纯 BM25、不配 embedder，重嵌路径在它上面是空转；混合检索矩阵臂（真 embedder）不重跑，如实记档。
+- **不动的面**：Web UI（`static/` 与 Web 路由文件零改动）、dream 各 pass 的产出（横向对账只换读口，判定与动作不变）、CLI。
+
+## 四、验收读数
+
+验收口径（读数收口时填在 §六）：
+
+- **尖端全量门**：`scripts/test-all.sh`（`--all-targets`，四段）在分支代码尖端上跑——预期用例数 2479 → 2489（+10：MCP 单元 3、MCP 集成 2〔direct 1 + rest 1〕、server 2、memory 两后端 1、dream 1、graph 1；按 `-- --list` 的真实命中数在计划里钉死），零失败；PG 臂真跑。
+- **变异核验**：每条新断言都能被点名的变异打红（清单见计划）。
+- **不重跑的面与依据**：ui-verify 与 accept-m3——`static/`、Web 路由文件、`scripts/`、`integrations/` 零 diff；accept-m3 走的 REST 面只有取行次序变化。收口时以 `git diff --stat` 的空输出为据。
+- **行为门**：不适用（§三）。
+
+## 五、对标（产品事实为「推断」，未逐条核过文档）
+
+| 议题 | 业界做法 | 本仓现状（改前） | 本批 |
+|---|---|---|---|
+| 授权与副作用 | 访问控制检查先于任何状态变更；拿到对象的引用不代表有权对它动手（OWASP API Security 的对象级授权一条） | 五处取行路径先读后判，被拒的请求也触 recency | 静默读 → 判权 → 响读 |
+| 维护性访问与用户访问 | 推荐系统把系统、爬虫、后台任务的访问从使用信号里剔除，埋点区分用户行为与后台作业 | 重嵌、回填、审阅队列快照、横向对账、图谱回表都算一次访问 | 维护性读走静默口 |
+| 失败隔离 | 只承担副作用的调用失败降级，不拖垮主结果（best-effort side effects） | 下钻触 recency 的读失败让整个 `source_view` 报错 | warn 降级 |
+
+## 六、执行轨迹与门
+
+（收口时填。）
+
+## 七、后续账
+
+1. 检索回表逐命中响读的冗余：REST `/api/search`（两处）与 MCP 直连 `memory_search` 回填 Dto 时各做一次同步响读，与引擎的命中异步回写对同一批行各写一次——每条命中多一次同步 UPDATE。改静默不影响 wire（`MemoryDto` 不带 `last_accessed_at`），但要先给「回表不触」找到不与异步回写赛跑的确定性断言（如可关掉命中回写的测试开关），另开一批。
+2. 「新鲜度」要不要按创建 / 修改时间算：本批之后 recency 只反映真实访问；想让新记忆自带出生加成是一个设计决定（`weight_parts` 的输入换成 `max(last_accessed_at, created_at)` 或单列一项），等仓库主人裁定。
+3. 混合检索矩阵臂（真 embedder）上的读数：本批没重跑，需要时按 testing §1.1 的配方补。
+4. `memory_add` 的 `sources` 参数描述（prompt 面，改它须附行为证据）。
+5. `/status` 对目标行再判 Admin + 留痕（批 N 四级遗留）。
+6. 批 N 七级规格 §七 的七条不变：保留期豁免按 owner 绑定、存量伪造行巡检与批量处置（等裁定）、pending / conflict 画像行口径、画像探测的前缀共享、画像轮探测与更新之间的窄窗、畸形 4+ 段 scope 与精确相等的交互（修法等裁定）、批 N 六级其余条目。
