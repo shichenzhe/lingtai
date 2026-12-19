@@ -1703,7 +1703,15 @@ async fn l2_pointer_rows_in_old_team_scope_do_not_mask_generalization_after_rema
     )
     .await
     .unwrap();
-    assert_eq!((rep.l2.candidates, rep.l2.generalized), (2, 1));
+    assert_eq!(
+        (
+            rep.l2.candidates,
+            rep.l2.generalized,
+            rep.l2.skipped_promoted
+        ),
+        (2, 1, 1),
+        "第一轮夹具：等价对泛化成 team:old 的一条产物，另一名簇成员计已泛化"
+    );
     assert_eq!(
         memories_in(&lt, "team:old", &MemoryStatus::Active)
             .await
