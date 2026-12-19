@@ -707,8 +707,8 @@ fn proposal_scope(cluster: &[Memory]) -> String {
     // base 再拼回三段：防御路径，第四段及以后静默丢弃（4+ 段无既有语义，
     // 与 gen 的 nth(2) 取段、反解的首段口径同为「按三段约定收窄」）。
     // 交互：提议与 4+ 段原件不同 scope，批准对账 / 判重的精确相等两头都
-    // 不过——原件不被归档、同簇每轮重提（窄边缘，见
-    // docs/specs/2026-12-19-lt-consumer-scope-guard.md §七）。
+    // 不过——原件不被归档、同簇每轮重提。窄边缘，处置等裁定——见规格
+    // `2026-12-19-lt-consumer-scope-guard` §七 第 7 条。
     let base = majority.split(':').take(2).collect::<Vec<_>>().join(":");
     format!("{base}:{}", projects[0])
 }

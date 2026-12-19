@@ -1246,7 +1246,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
 
 - owners = transcripts DISTINCT owner ∪ memories personal 持有者 ∪ **team scope 持有者**（`team:` 前缀库取前两段，子 scope 归首段 team）。
 - 聚合轮：personal 轮聚合本人库；team 轮聚合 `team:<name>` 主库 ∪ `team:<name>:*` 子树（隐私边界：不含成员 personal 库）的 **user/feedback 型 active** 记忆，排除画像件自身防自引用。
-- 产出：LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（自动批准；内容不变 no-op；同 id 版本链可回滚——update 分支不落 approved 事件；逐 owner 一条 `dream.profile` 事件）。画像轮的 upsert 不冲掉置顶位——正文照常随画像轮演进，置顶一条画像行 = 画像全文常驻、不是冻结在某一版（§3.6）。单键探测绑定 owner 自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行（pending / conflict 行照旧被更新——内容变化时会翻回 active，处置口径记后续账），且在归纳调用之前探测；画像件已归档是人的处置——不动，计 `skipped_archived`（事件同名键），水位照推进，不调 LLM，本轮接着处理下一位 owner；归纳调用进行期间才被归档的行仍会让本轮报错一次（下一轮按已归档跳过）。
+- 产出：LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（自动批准；内容不变 no-op；同 id 版本链可回滚——update 分支不落 approved 事件；逐 owner 一条 `dream.profile` 事件）。画像轮的 upsert 不冲掉置顶位——正文照常随画像轮演进，置顶一条画像行 = 画像全文常驻、不是冻结在某一版（§3.6）。单键探测绑定 owner 自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行（pending / conflict 行照旧被更新——内容变化时会翻回 active，处置口径记后续账），且在归纳调用之前探测（「内容未变」比对的是探测时刻取回的那一行）；画像件已归档是人的处置——不动，计 `skipped_archived`（事件同名键），水位照推进，不调 LLM，本轮接着处理下一位 owner；归纳调用进行期间才被归档的行仍会让本轮报错一次（下一轮按已归档跳过）。
 - 幂等：`pf:o:<owner>` 输入水位（max modified_at——状态翻转也推进水位）；team owner 直入 `pf:o:team:<name>` 命名空间；memo 仅在归纳落定后写（失败轮重试）。
 
 **entity**（第五位，profile 后同轮）。
