@@ -26,7 +26,7 @@ use lingtai_store::backend::{Event, MemoryOrder, ScopeView};
 use lingtai_store::tpointer_store::resolve_pointer;
 use lingtai_types::model::{
     CoreError, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
-    ProposalPatch, reserved_pointer_msg, reserved_proposal_pointer,
+    ProposalPatch, reserved_pointer, reserved_pointer_msg,
 };
 use lingtai_types::pointer::PointerResolution;
 use lingtai_types::query::TimeRange;
@@ -683,9 +683,10 @@ impl MemoryBackend for DirectBackend {
         // 产物 ≥2 条走 add_extracted（拆分非覆盖）；0/1 条（拆分无意义）
         // 与 LLM 失败（fail-open）均落原文单条现状路径。req 字段借用作
         // 式：type_ 已解析、其余在两臂各取所需（原文臂 move req 全字段）。
-        // 保留的提案指针在入口拒：REST save 与 MCP direct 形态都经这里，先于
-        // 抽取与置信度判定——被拒的请求不花 LLM 调用；领域咽口保留作纵深
-        if let Some(entry) = reserved_proposal_pointer(&req.sources) {
+        // 保留指针（lt: 命名空间）在入口拒：REST save 与 MCP direct 形态都经
+        // 这里，先于抽取与置信度判定——被拒的请求不花模型调用；领域咽口只守
+        // 提案两族，其余族由这里的入口守
+        if let Some(entry) = reserved_pointer(&req.sources) {
             return Err(CoreError::Invalid(reserved_pointer_msg(entry)).into());
         }
         let type_ = MemoryType::from_str(&req.type_)?;

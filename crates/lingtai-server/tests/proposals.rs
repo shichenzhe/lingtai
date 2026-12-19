@@ -1152,10 +1152,10 @@ async fn upsert_source(app: &axum::Router, source: &str, body: &str) -> axum::ht
     .await
 }
 
-/// REST save：`sources` 带保留提案指针 → 400、文案点名条目、零写入；
-/// 其余 `lt:` 指针族照常 201。
+/// REST save：`sources` 带保留指针（`lt:` 打头——提案两族与其余族、裸前缀）
+/// → 400、文案点名条目、零写入；条目中部、大写与缺冒号的相邻串照常 201。
 #[tokio::test]
-async fn save_rejects_reserved_proposal_pointers() {
+async fn save_rejects_reserved_pointers() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let t = make_target(&app, "写面拒绝用例的目标记忆，长度足够通过校验").await;
@@ -1164,6 +1164,10 @@ async fn save_rejects_reserved_proposal_pointers() {
         format!("lt:deprecate:{t}"),
         "lt:edit:".to_string(),
         format!("lt:edit:lt:deprecate:{t}"),
+        "lt:t:mac-1:s-1:0123456789abcdef".to_string(),
+        format!("lt:e:{t}"),
+        "lt:".to_string(),
+        "lt:x:1".to_string(),
     ] {
         let resp = save_sources(&app, &format!(r#"["{entry}"]"#)).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{entry} → 400");
@@ -1183,14 +1187,22 @@ async fn save_rejects_reserved_proposal_pointers() {
         "拒绝零写入，库内只有目标行"
     );
 
-    // 正向对照：多一个字符的相邻前缀照常入库
-    let resp = save_sources(&app, &format!(r#"["lt:edits:{t}"]"#)).await;
-    assert_eq!(resp.status(), StatusCode::CREATED, "lt:edits: 不是保留前缀");
+    // 正向对照：条目中部、大写与缺冒号的相邻串照常入库
+    let resp = save_sources(
+        &app,
+        &format!(r#"["file:lt:edit:{t}","LT:t:x","ltedits:{t}"]"#),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "非 lt: 打头的条目不是保留指针"
+    );
 }
 
-/// upsert-by-source：`source` 是保留提案指针 → 入口 400，先于判存探测——
-/// 新建臂到不了（零写入）；库里有同 source 的存量伪造行时更新臂也到不了，
-/// 且有无存量行同答（探不出存量行）。
+/// upsert-by-source：`source` 是保留指针（`lt:` 打头）→ 入口 400，先于判存
+/// 探测——新建臂到不了（零写入）；库里有同 source 的存量伪造行时更新臂也
+/// 到不了，且有无存量行同答（探不出存量行）。
 #[tokio::test]
 async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
     let dir = DataDir::new();
@@ -1204,6 +1216,9 @@ async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
         pointer.clone(),
         "lt:edit:".to_string(),
         format!("lt:deprecate:{t}"),
+        "lt:t:mac-1:s-1:0123456789abcdef".to_string(),
+        "lt:file:a.md".to_string(),
+        "lt:".to_string(),
     ] {
         let resp = upsert_source(&app, &source, body).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{source} → 400");
@@ -1233,14 +1248,9 @@ async fn upsert_by_source_rejects_reserved_pointer_at_entry() {
     let fresh = lt.get(&legacy.id).await.unwrap().unwrap();
     assert_eq!(fresh.body, legacy_body, "存量伪造行不被改写");
 
-    // 正向对照：其余 `lt:` 打头的 source 照常新建（入口只拒两个保留前缀）
-    let resp = upsert_source(&app, "lt:file:a.md", "普通条目的正文，长度足够通过校验").await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "lt: 打头的普通 source 照常 upsert"
-    );
-    assert_eq!(json_body(resp).await["created"], true, "新建");
+    // 正向对照：非 `lt:` 打头的 source 照常新建
+    let resp = upsert_source(&app, "file:a.md", "普通条目的正文，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK, "普通 source 照常 upsert");
 }
 
 /// 双用户链路（回归）：普通用户经写面造不出指向他人 scope 的提案行——
@@ -1346,7 +1356,7 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
         &bob,
         "POST",
         "/api/memories/upsert-by-source",
-        &call("lt:file:a.md"),
+        &call("file:a.md"),
     )
     .await;
     assert_eq!(

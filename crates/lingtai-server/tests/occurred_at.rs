@@ -125,7 +125,7 @@ async fn post_upsert_src(
 
 /// upsert-by-source 的请求外壳（source 固定，mtime 取 FRESH_MTIME）。
 async fn post_upsert(app: &axum::Router, body: &str) -> (StatusCode, serde_json::Value) {
-    post_upsert_src(app, "lt:file:occurred/seed.md", body).await
+    post_upsert_src(app, "file:occurred/seed.md", body).await
 }
 
 #[tokio::test]
@@ -417,7 +417,7 @@ async fn rest_upsert_occurred_at_create_update_and_invalid() {
     // create 分支：显式 null 等于缺省（创建时刻）
     let (s, v) = post_upsert_src(
         &app,
-        "lt:file:occurred/null.md",
+        "file:occurred/null.md",
         r#""body":"upsert create 分支显式 null 发生时间","occurred_at":null"#,
     )
     .await;

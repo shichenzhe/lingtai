@@ -989,7 +989,7 @@ async fn add_rejects_reserved_proposal_pointers() {
             .expect_err("写面带保留指针应拒");
         assert!(
             matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
-                if s == &reserved_pointer_msg(&entry)),
+                if s == &reserved_proposal_pointer_msg(&entry)),
             "Invalid 且文案点名条目：{err:#}"
         );
     }
@@ -1114,7 +1114,7 @@ async fn update_rejects_new_reserved_proposal_pointer() {
             .expect_err("新增保留指针应拒");
         assert!(
             matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
-                if s == &reserved_pointer_msg(&pointer)),
+                if s == &reserved_proposal_pointer_msg(&pointer)),
             "Invalid 且文案点名条目：{err:#}"
         );
     }
@@ -1162,7 +1162,7 @@ async fn update_rejects_new_reserved_proposal_pointer() {
         .expect_err("旧值有、再新增另一个保留指针应拒");
     assert!(
         matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
-            if s == &reserved_pointer_msg(&added)),
+            if s == &reserved_proposal_pointer_msg(&added)),
         "Invalid 且点名新增的那条：{err:#}"
     );
     let fresh = quiet_row(&lt, &legacy.id).await;

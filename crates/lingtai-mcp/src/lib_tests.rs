@@ -390,10 +390,10 @@ mod m76_direct_clamp_tests {
     }
 
     /// direct 形态的保留指针拒绝（判定在工具层，两形态同为 invalid_params；
-    /// 网关形态见 tests/rest.rs）：两族、裸前缀、嵌套前缀、两族并存、混在
-    /// 普通条目里都拒——invalid_params + 文案点名条目 + 零行；其余照常入库。
+    /// 网关形态见 tests/rest.rs）：提案两族与其余 `lt:` 族、裸前缀、嵌套前缀、
+    /// 混在普通条目里都拒——invalid_params + 文案点名条目 + 零行；其余照常入库。
     #[tokio::test]
-    async fn memory_add_rejects_reserved_proposal_pointers() {
+    async fn memory_add_rejects_reserved_pointers() {
         use lingtai_types::model::{
             DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg,
         };
@@ -409,6 +409,9 @@ mod m76_direct_clamp_tests {
             format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ"),
             EDIT_PROPOSAL_POINTER_PREFIX.to_string(),
             format!("{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}x"),
+            "lt:t:mac-1:s-1:0123456789abcdef".to_string(),
+            "lt:".to_string(),
+            "lt:x:1".to_string(),
         ] {
             let err = srv
                 .memory_add(add(vec![entry.clone()]), bob.clone())
@@ -441,7 +444,7 @@ mod m76_direct_clamp_tests {
         );
         assert!(
             err.message
-                .contains("reserved proposal pointer prefix: lt:deprecate:x"),
+                .contains(&reserved_pointer_msg("lt:deprecate:x")),
             "文案：{}",
             err.message
         );
@@ -463,9 +466,8 @@ mod m76_direct_clamp_tests {
             "两族并存也是 invalid_params"
         );
         assert!(
-            err.message.contains(&format!(
-                "reserved proposal pointer prefix: {EDIT_PROPOSAL_POINTER_PREFIX}"
-            )),
+            err.message
+                .contains(&reserved_pointer_msg(EDIT_PROPOSAL_POINTER_PREFIX)),
             "点名第一条保留指针：{}",
             err.message
         );
@@ -482,16 +484,30 @@ mod m76_direct_clamp_tests {
         let mut plain = add_params(None);
         plain.0.sources = Some(vec![]);
         srv.memory_add(plain, bob.clone()).await.unwrap();
-        // 正向对照：其余指针族与普通 source 照常入库
-        let sources = [
-            "lt:t:mac-1:s-1",
-            "lt:e:01ABCDEFGH2JKLMNOPQ",
-            "lt:edits:01ABCDEFGH2JKLMNOPQ",
-        ]
-        .map(String::from)
-        .to_vec();
+        // 其余 `lt:` 族同样拒（点名条目）
+        for entry in [
+            "lt:e:01ABCDEFGH2JKLMNOPQ".to_string(),
+            "lt:file:a.md".to_string(),
+            "lt:edits:01ABCDEFGH2JKLMNOPQ".to_string(),
+        ] {
+            let err = srv
+                .memory_add(add(vec![entry.clone()]), bob.clone())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{entry} 须被拒绝"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{entry}");
+            assert!(
+                err.message.contains(&reserved_pointer_msg(&entry)),
+                "文案：{}",
+                err.message
+            );
+        }
+        // 正向对照：条目中部、大写、缺冒号与普通 source 照常入库
+        let sources = ["file:lt:edit:01AB", "LT:t:mac-1:s-1", "lt", "file:a.md"]
+            .map(String::from)
+            .to_vec();
         let dto = srv.memory_add(add(sources.clone()), bob).await.unwrap().0;
-        assert_eq!(dto.sources, sources, "其余指针族照常入库");
+        assert_eq!(dto.sources, sources, "非保留条目照常入库");
     }
 
     /// 授权拒绝断言共用：invalid_params + 「身份无权」文案（不静默改写）。

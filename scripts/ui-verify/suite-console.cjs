@@ -39,6 +39,24 @@ module.exports = async (ctx) => {
     return page;
   };
 
+  /** 打开一条记忆的详情页，页面内对它的单条读取改写成带指针：`lt:` 条目写面
+   *  不收，指针行只能由系统侧产出——浏览器级夹具在页面边界补上（服务端数据不变）。 */
+  const openPointerDetail = async (key, id, sources) => {
+    const page = await newPage(browser, key);
+    await page.route(`**/api/memories/${id}`, async (route) => {
+      if (route.request().method() !== "GET") { await route.continue(); return; }
+      const resp = await route.fetch();
+      if (resp.status() !== 200) { await route.fulfill({ response: resp }); return; }
+      const body = await resp.json();
+      body.sources = sources;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.goto(base + `/?token=${boot}`);
+    await page.waitForSelector(".lt-sider nav");
+    await page.goto(base + `/app/memories/detail?id=${id}`);
+    return page;
+  };
+
   // ---- A. 标准弹框（用户页：新建 / 行内校验 / 重名 / 密钥 / 确认） ----
   {
     const page = await openApp("console-modal", "/app/users", "#btn-new");
@@ -2073,19 +2091,30 @@ module.exports = async (ctx) => {
   {
     const me = (await api("/api/me/profile")).json.username;
     const pointer = `lt:t:mac-1:sess-admin-1:${"a".repeat(16)}`;
-    const mem = await api("/api/memories", {
+    // 写面不收 `lt:` 打头的条目：400、文案点名条目
+    const refused = await api("/api/memories", {
       method: "POST",
       body: JSON.stringify({
         type: "semantic", title: "溯源记忆", body: "来自管理员会话的一条记忆。",
         scope: `personal:${me}`, sources: [pointer],
       }),
     });
-    if (mem.status >= 300) throw new Error("seed memory failed " + mem.status + " " + mem.text);
-    const page = await openApp(
-      "console-pointer",
-      `/app/memories/detail?id=${mem.json.id}`,
-      'a[href*="/app/transcripts/detail"]',
+    check(
+      "记忆写入：lt: 打头的 sources 条目被拒（400、文案点名条目）",
+      refused.status === 400 && String(refused.json?.error ?? "").includes(pointer),
+      JSON.stringify({ status: refused.status, error: refused.json?.error ?? refused.text }),
     );
+    // 指针行由系统侧产出：种一条普通记忆，页面内的单条读取补上指针
+    const mem = await api("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({
+        type: "semantic", title: "溯源记忆", body: "来自管理员会话的一条记忆。",
+        scope: `personal:${me}`,
+      }),
+    });
+    if (mem.status >= 300) throw new Error("seed memory failed " + mem.status + " " + mem.text);
+    const page = await openPointerDetail("console-pointer", mem.json.id, [pointer]);
+    await page.waitForSelector('a[href*="/app/transcripts/detail"]', { timeout: 15000 });
     const href = await page.evaluate(() =>
       document.querySelector('a[href*="/app/transcripts/detail"]')?.getAttribute("href") ?? "");
     check(
@@ -2114,15 +2143,15 @@ module.exports = async (ctx) => {
       body: JSON.stringify({
         type: "semantic", title: "他人会话的记忆", body: "来自达娜会话的一条记忆。",
         scope: "personal:dana",
-        sources: [`lt:t:mac-9:sess-dana-1:${"b".repeat(16)}`],
       }),
     });
     if (danaMem.status >= 300) throw new Error("seed dana memory failed " + danaMem.status + " " + danaMem.text);
-    const page2 = await openApp(
+    const page2 = await openPointerDetail(
       "console-pointer-other",
-      `/app/memories/detail?id=${danaMem.json.id}`,
-      'a[href*="/app/transcripts/detail"]',
+      danaMem.json.id,
+      [`lt:t:mac-9:sess-dana-1:${"b".repeat(16)}`],
     );
+    await page2.waitForSelector('a[href*="/app/transcripts/detail"]', { timeout: 15000 });
     const href2 = await page2.evaluate(() =>
       document.querySelector('a[href*="/app/transcripts/detail"]')?.getAttribute("href") ?? "");
     check("记忆详情：他人范围的溯源链接带 owner=范围所有者", href2.includes("owner=dana"), JSON.stringify({ href2 }));

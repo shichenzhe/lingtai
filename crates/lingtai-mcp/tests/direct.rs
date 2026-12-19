@@ -516,18 +516,26 @@ async fn row_of(
 }
 
 /// 一条 scope=personal:default、sources 如参的 episodic（回溯目标记忆）。
-async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String>) -> MemoryDto {
-    b.add(MemoryAddRequest {
-        type_: "episodic".into(),
+/// 指针行经门面播种（写面拒一切 `lt:` 条目）；与写面落点同态（pending）。
+async fn memory_with_sources(
+    b: &DirectBackend,
+    scope: &str,
+    sources: Vec<String>,
+) -> lingtai_types::model::Memory {
+    b.lt.add(NewMemory {
+        type_: MemoryType::Episodic,
         body: "编码自会话的记忆正文".into(),
         title: Some("会话记忆".into()),
-        scope: Some(scope.into()),
+        scope: scope.into(),
+        confidence: 0.5,
+        status: MemoryStatus::Pending,
         tags: vec![],
         sources,
         expires_at: None,
         trigger_at: None,
-        confidence: None,
+        fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -851,18 +859,25 @@ async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_type
 }
 
 /// 升格产物形态的持有记忆：semantic + sources 携指针（M30 升格同款）。
-async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto {
-    b.add(MemoryAddRequest {
-        type_: "semantic".into(),
+/// 指针行是系统侧产物，经门面播种（写面拒一切 `lt:` 条目）；与写面落点同态（pending）。
+async fn upgraded_semantic(
+    b: &DirectBackend,
+    sources: Vec<String>,
+) -> lingtai_types::model::Memory {
+    b.lt.add(NewMemory {
+        type_: MemoryType::Semantic,
         body: "升格所得语义记忆正文。".into(),
         title: Some("T2 语义".into()),
-        scope: Some("personal:default".into()),
+        scope: "personal:default".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Pending,
         tags: vec![],
         sources,
         expires_at: None,
         trigger_at: None,
-        confidence: None,
+        fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -2406,19 +2421,27 @@ async fn direct_source_view_lt_t_only_shape_unchanged_except_kind() {
 // ---- M44（R-M44-8）：source_view 记忆指针族扩展 lt:promote:/lt:generalize: ----
 
 /// 晋升/泛化产物形态的持有记忆（M44）：semantic + 目标库 scope
-/// （project:/team:）+ sources 携指针。
-async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -> MemoryDto {
-    b.add(MemoryAddRequest {
-        type_: "semantic".into(),
+/// （project:/team:）+ sources 携指针。指针行经门面播种（写面拒一切 `lt:`
+/// 条目）；与写面落点同态（pending）。
+async fn shared_semantic(
+    b: &DirectBackend,
+    scope: &str,
+    sources: Vec<String>,
+) -> lingtai_types::model::Memory {
+    b.lt.add(NewMemory {
+        type_: MemoryType::Semantic,
         body: "晋升/泛化所得语义记忆正文。".into(),
         title: Some("M44 语义".into()),
-        scope: Some(scope.into()),
+        scope: scope.into(),
+        confidence: 0.5,
+        status: MemoryStatus::Pending,
         tags: vec![],
         sources,
         expires_at: None,
         trigger_at: None,
-        confidence: None,
+        fired_at: None,
         occurred_at: None,
+        pinned: None,
     })
     .await
     .unwrap()
@@ -4346,7 +4369,7 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
                 serde_json::json!({
                     "type": "episodic",
                     "body": long_body(),
-                    "sources": ["lt:file:a.md"],
+                    "sources": ["file:a.md"],
                 })
                 .as_object()
                 .unwrap()
@@ -4534,4 +4557,107 @@ fn dto_wire_extracted_ids_additive() {
     dto.extracted_ids = Some(vec!["a".into(), "b".into()]);
     let v2 = serde_json::to_value(&dto).unwrap();
     assert_eq!(v2["extracted_ids"], serde_json::json!(["a", "b"]));
+}
+
+/// 客户端入口整族拒：`lt:` 打头的条目（各已知族、裸前缀、未知族）在工具层与
+/// 后端入口（REST save 所走的路径）都被拒——文案点名条目、零写入；条目中部、
+/// 大写、缺冒号与普通条目照常入库（领域咽口不在此列：dream 经它落指针行）。
+#[tokio::test]
+async fn client_entries_reject_whole_lt_namespace() -> anyhow::Result<()> {
+    use lingtai_types::model::{CoreError, reserved_pointer_msg};
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
+    let ms = MemServer::new(backend.clone(), "personal:default");
+    let (srv_tx, cli_tx) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await.unwrap().waiting().await.unwrap();
+    });
+    let client = ().serve(cli_tx).await?;
+    let body = "带指针的写入正文。";
+    let call = |sources: serde_json::Value| {
+        rmcp::model::CallToolRequestParams::new("memory_add").with_arguments(
+            serde_json::json!({
+                "type": "episodic",
+                "body": body,
+                "sources": sources,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+    };
+    for entry in [
+        "lt:t:mac-1:s-1:0123456789abcdef",
+        "lt:e:01ABCDEFGH2JKLMNOPQ",
+        "lt:file:a.md",
+        "lt:",
+        "lt:x:1",
+    ] {
+        // 工具层（MCP 两形态同答）
+        let err = match client.call_tool(call(serde_json::json!([entry]))).await {
+            Err(rmcp::ServiceError::McpError(e)) => e,
+            Err(other) => panic!("{entry} 须是工具错，实际：{other}"),
+            Ok(_) => panic!("{entry} 须经工具层被拒"),
+        };
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{entry} 须 invalid_params：{err}"
+        );
+        assert!(
+            err.message.contains(&reserved_pointer_msg(entry)),
+            "{entry} 文案点名条目：{}",
+            err.message
+        );
+        // 后端入口（绕过工具层；REST save 走这里）：混在普通条目里也拒
+        let err = backend
+            .add(MemoryAddRequest {
+                type_: "episodic".into(),
+                body: body.into(),
+                title: None,
+                scope: None,
+                tags: vec![],
+                sources: vec!["file:a.md".into(), entry.into()],
+                expires_at: None,
+                trigger_at: None,
+                confidence: None,
+                occurred_at: None,
+            })
+            .await
+            .expect_err("后端入口须拒");
+        assert!(
+            matches!(
+                err.downcast_ref::<CoreError>(),
+                Some(CoreError::Invalid(s)) if s == &reserved_pointer_msg(entry)
+            ),
+            "{entry}：Invalid 且点名条目：{err:#}"
+        );
+    }
+    assert!(
+        lt.store
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "拒绝零写入"
+    );
+
+    // 正向对照：非 `lt:` 打头的条目照常入库（应答原样带回 sources）
+    let sources = ["file:lt:edit:01AB", "LT:t:mac:s:ab", "lt", "file:a.md"]
+        .map(String::from)
+        .to_vec();
+    let got = client
+        .call_tool(call(serde_json::json!(sources.clone())))
+        .await?;
+    let v = got.structured_content.expect("memory_add 结构化输出");
+    assert_eq!(
+        v["sources"],
+        serde_json::json!(sources),
+        "非保留条目照常入库：{v}"
+    );
+
+    client.cancel().await?;
+    srv.await?;
+    Ok(())
 }

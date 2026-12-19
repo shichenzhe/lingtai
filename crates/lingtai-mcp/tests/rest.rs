@@ -2743,13 +2743,14 @@ async fn rest_backend_search_as_since_until_passthrough() {
 }
 
 /// 网关形态（`lingtai local` = MemServer + RestBackend）的保留指针拒绝：
-/// 判定在工具层——`sources` 带保留提案指针时不出上游（`POST /api/memories`
+/// 判定在工具层——`sources` 带 `lt:` 打头的保留指针时不出上游（`POST /api/memories`
 /// 零命中），答 INVALID_PARAMS 且文案点名条目；普通 source 照常出上游。
 /// 判定若只在领域咽口，网关会把上游 400 包成 internal_error。
 #[tokio::test]
 async fn rest_memory_add_rejects_reserved_pointer_in_tool_layer() -> anyhow::Result<()> {
     use lingtai_types::model::{
-        DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, reserved_pointer_msg,
+        DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, is_reserved_pointer,
+        reserved_pointer_msg,
     };
     let server = MockServer::start().await;
     let edit = format!("{EDIT_PROPOSAL_POINTER_PREFIX}01ABCDEFGH2JKLMNOPQ");
@@ -2761,6 +2762,8 @@ async fn rest_memory_add_rejects_reserved_pointer_in_tool_layer() -> anyhow::Res
             "{EDIT_PROPOSAL_POINTER_PREFIX}{DEPRECATE_PROPOSAL_POINTER_PREFIX}x"
         )],
         vec!["file:a.md".to_string(), "lt:deprecate:x".to_string()],
+        vec!["lt:t:mac-1:s-1:0123456789abcdef".to_string()],
+        vec!["lt:".to_string()],
     ];
     // 带保留指针的请求一次都不该出上游（命中即 verify 红）
     for sources in &cases {
@@ -2778,11 +2781,11 @@ async fn rest_memory_add_rejects_reserved_pointer_in_tool_layer() -> anyhow::Res
     }
     // 正向对照：普通 source 照常出上游（应答带上游回的 sources）
     let mut plain = dto_json("01JD6WQ0MV7Z2XK5N8YTF3ABCD");
-    plain["sources"] = serde_json::json!(["lt:file:a.md"]);
+    plain["sources"] = serde_json::json!(["file:a.md"]);
     Mock::given(method("POST"))
         .and(path("/api/memories"))
         .and(matchers::body_partial_json(serde_json::json!({
-            "sources": ["lt:file:a.md"]
+            "sources": ["file:a.md"]
         })))
         .respond_with(ResponseTemplate::new(201).set_body_json(plain))
         .expect(1)
@@ -2817,10 +2820,7 @@ async fn rest_memory_add_rejects_reserved_pointer_in_tool_layer() -> anyhow::Res
     for sources in &cases {
         let named = sources
             .iter()
-            .find(|s| {
-                s.starts_with(EDIT_PROPOSAL_POINTER_PREFIX)
-                    || s.starts_with(DEPRECATE_PROPOSAL_POINTER_PREFIX)
-            })
+            .find(|s| is_reserved_pointer(s))
             .expect("每条用例都带保留指针");
         let err = match client.call_tool(call(serde_json::json!(sources))).await {
             Err(rmcp::ServiceError::McpError(e)) => e,
@@ -2840,12 +2840,12 @@ async fn rest_memory_add_rejects_reserved_pointer_in_tool_layer() -> anyhow::Res
     }
 
     let got = client
-        .call_tool(call(serde_json::json!(["lt:file:a.md"])))
+        .call_tool(call(serde_json::json!(["file:a.md"])))
         .await?;
     let v = got.structured_content.expect("memory_add 结构化输出");
     assert_eq!(
         v["sources"],
-        serde_json::json!(["lt:file:a.md"]),
+        serde_json::json!(["file:a.md"]),
         "普通 source 照常出上游，应答原样带回：{v}"
     );
 

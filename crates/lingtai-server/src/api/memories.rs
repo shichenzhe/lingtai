@@ -8,8 +8,8 @@ use axum::response::{IntoResponse, Response};
 use lingtai_mcp::{MemoryAddRequest, MemoryDto, SessionCaptureEvent, capture_event};
 use lingtai_store::backend::{MemoryOrder, Role, ScopeSel, TimeRange, normalize_bound};
 use lingtai_types::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch,
-    is_reserved_proposal_pointer, reserved_pointer_msg,
+    CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch, is_reserved_pointer,
+    reserved_pointer_msg,
 };
 use serde::Deserialize;
 
@@ -1145,9 +1145,9 @@ pub(super) async fn upsert_by_source(
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    // source 是保留的提案指针即拒，先于判存探测：探测按 source 前缀扫全库，
-    // 不先拒会多出「某 source 上有没有别人的在途提案」的探测旁路
-    if is_reserved_proposal_pointer(&req.source) {
+    // source 是保留指针（lt: 命名空间）即拒，先于判存探测：探测按 source 前缀
+    // 扫全库，不先拒会多出「某 source 上有没有别人的行」的探测旁路
+    if is_reserved_pointer(&req.source) {
         return error_response(anyhow::Error::new(CoreError::Invalid(
             reserved_pointer_msg(&req.source),
         )));

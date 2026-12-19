@@ -285,7 +285,7 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         "POST",
         "/api/memories/upsert-by-source",
         &auth_json(&ids.alice),
-        r#"{"source":"lt:file:a.md","body":"越权 watch 推送","scope":"team:x","mtime":1}"#,
+        r#"{"source":"file:a.md","body":"越权 watch 推送","scope":"team:x","mtime":1}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -394,7 +394,7 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
         "POST",
         "/api/memories/upsert-by-source",
         &auth_json(&ids.bob),
-        r#"{"source":"lt:file:b.md","body":"writer 合法 watch 推送","mtime":1}"#,
+        r#"{"source":"file:b.md","body":"writer 合法 watch 推送","mtime":1}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1055,7 +1055,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
             confidence: 0.6,
             status: MemoryStatus::Active,
             tags: vec![],
-            sources: vec!["lt:file:steal.md".into()],
+            sources: vec!["file:steal.md".into()],
             expires_at: None,
             trigger_at: None,
             fired_at: None,
@@ -1073,7 +1073,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
         "POST",
         "/api/memories/upsert-by-source",
         &auth_json(&ids.bob),
-        r#"{"source":"lt:file:steal.md","body":"篡改后的正文","scope":"team:x","mtime":9999999999}"#,
+        r#"{"source":"file:steal.md","body":"篡改后的正文","scope":"team:x","mtime":9999999999}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -1097,7 +1097,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
         "POST",
         "/api/memories/upsert-by-source",
         &auth_json(&ids.root),
-        r#"{"source":"lt:file:steal.md","body":"管理员接管后的正文","scope":"team:x","mtime":9999999999}"#,
+        r#"{"source":"file:steal.md","body":"管理员接管后的正文","scope":"team:x","mtime":9999999999}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1185,7 +1185,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
             confidence: 0.8,
             status: MemoryStatus::Active,
             tags: vec![],
-            sources: vec!["lt:file:noauth.md".into()],
+            sources: vec!["file:noauth.md".into()],
             expires_at: None,
             trigger_at: None,
             fired_at: None,
@@ -1274,7 +1274,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
         "POST",
         "/api/memories/upsert-by-source",
         &[("content-type", "application/json".to_string())],
-        r#"{"source":"lt:file:noauth.md","body":"无鉴权 watch 推送（更新路径）","scope":"personal:hjx","mtime":9999999999}"#,
+        r#"{"source":"file:noauth.md","body":"无鉴权 watch 推送（更新路径）","scope":"personal:hjx","mtime":9999999999}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);

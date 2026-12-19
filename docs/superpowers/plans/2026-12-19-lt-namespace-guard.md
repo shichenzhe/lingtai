@@ -151,12 +151,14 @@
     /// 网关形态见 tests/rest.rs）：两族、裸前缀、嵌套前缀、两族并存、混在
     /// 普通条目里都拒——invalid_params + 文案点名条目 + 零行；其余照常入库。
     #[tokio::test]
+    async fn memory_add_rejects_reserved_proposal_pointers() {
 ````
 
 ````rust
     /// direct 形态的保留指针拒绝（判定在工具层，两形态同为 invalid_params；
     /// 网关形态见 tests/rest.rs）：提案两族与其余 `lt:` 族、裸前缀、嵌套前缀、
     /// 混在普通条目里都拒——invalid_params + 文案点名条目 + 零行；其余照常入库。
+    #[tokio::test]
     async fn memory_add_rejects_reserved_pointers() {
 ````
 
@@ -179,6 +181,7 @@
             "lt:t:mac-1:s-1:0123456789abcdef".to_string(),
             "lt:".to_string(),
             "lt:x:1".to_string(),
+        ] {
 ````
 
 
@@ -203,7 +206,9 @@
 ````
 
 ````rust
-            err.message.contains(&reserved_pointer_msg(EDIT_PROPOSAL_POINTER_PREFIX)),
+            err.message
+                .contains(&reserved_pointer_msg(EDIT_PROPOSAL_POINTER_PREFIX)),
+            "点名第一条保留指针：{}",
 ````
 
 
@@ -282,6 +287,7 @@ async fn save_rejects_reserved_pointers() {
 ````
 
 ````rust
+    for entry in [
         format!("lt:edit:{t}"),
         format!("lt:deprecate:{t}"),
         "lt:edit:".to_string(),
@@ -306,8 +312,17 @@ async fn save_rejects_reserved_pointers() {
 
 ````rust
     // 正向对照：条目中部、大写与缺冒号的相邻串照常入库
-    let resp = save_sources(&app, &format!(r#"["file:lt:edit:{t}","LT:t:x","ltedits:{t}"]"#)).await;
-    assert_eq!(resp.status(), StatusCode::CREATED, "非 lt: 打头的条目不是保留指针");
+    let resp = save_sources(
+        &app,
+        &format!(r#"["file:lt:edit:{t}","LT:t:x","ltedits:{t}"]"#),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "非 lt: 打头的条目不是保留指针"
+    );
+}
 ````
 
 
@@ -338,6 +353,7 @@ async fn save_rejects_reserved_pointers() {
 ````
 
 ````rust
+    for source in [
         pointer.clone(),
         "lt:edit:".to_string(),
         format!("lt:deprecate:{t}"),
@@ -555,7 +571,9 @@ async fn client_entries_reject_whole_lt_namespace() -> anyhow::Result<()> {
     );
 
     // 正向对照：非 `lt:` 打头的条目照常入库（应答原样带回 sources）
-    let sources = ["file:lt:edit:01AB", "LT:t:mac:s:ab", "lt", "file:a.md"].map(String::from).to_vec();
+    let sources = ["file:lt:edit:01AB", "LT:t:mac:s:ab", "lt", "file:a.md"]
+        .map(String::from)
+        .to_vec();
     let got = client
         .call_tool(call(serde_json::json!(sources.clone())))
         .await?;
@@ -636,7 +654,6 @@ pub fn reserved_pointer_msg(entry: &str) -> String {
 ````rust
     NewEvent, NewMemory, ProposalKind, ProposalPatch, is_reserved_proposal_pointer,
     proposal_kind_of, reserved_proposal_pointer, reserved_proposal_pointer_msg,
-};
 ````
 
 
@@ -735,10 +752,10 @@ use serde::Deserialize;
 ````
 
 ````rust
-use lingtai_types::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch,
-    is_reserved_pointer, reserved_pointer_msg,
+    CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch, is_reserved_pointer,
+    reserved_pointer_msg,
 };
+use serde::Deserialize;
 ````
 
 
@@ -888,24 +905,23 @@ async fn upgraded_semantic(
     b: &DirectBackend,
     sources: Vec<String>,
 ) -> lingtai_types::model::Memory {
-    b.lt
-        .add(NewMemory {
-            type_: MemoryType::Semantic,
-            body: "升格所得语义记忆正文。".into(),
-            title: Some("T2 语义".into()),
-            scope: "personal:default".into(),
-            confidence: 0.5,
-            status: MemoryStatus::Pending,
-            tags: vec![],
-            sources,
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-            occurred_at: None,
-            pinned: None,
-        })
-        .await
-        .unwrap()
+    b.lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        body: "升格所得语义记忆正文。".into(),
+        title: Some("T2 语义".into()),
+        scope: "personal:default".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Pending,
+        tags: vec![],
+        sources,
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: None,
+    })
+    .await
+    .unwrap()
 }
 ````
 
@@ -942,24 +958,23 @@ async fn shared_semantic(
     scope: &str,
     sources: Vec<String>,
 ) -> lingtai_types::model::Memory {
-    b.lt
-        .add(NewMemory {
-            type_: MemoryType::Semantic,
-            body: "晋升/泛化所得语义记忆正文。".into(),
-            title: Some("M44 语义".into()),
-            scope: scope.into(),
-            confidence: 0.5,
-            status: MemoryStatus::Pending,
-            tags: vec![],
-            sources,
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-            occurred_at: None,
-            pinned: None,
-        })
-        .await
-        .unwrap()
+    b.lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        body: "晋升/泛化所得语义记忆正文。".into(),
+        title: Some("M44 语义".into()),
+        scope: scope.into(),
+        confidence: 0.5,
+        status: MemoryStatus::Pending,
+        tags: vec![],
+        sources,
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: None,
+    })
+    .await
+    .unwrap()
 }
 ````
 

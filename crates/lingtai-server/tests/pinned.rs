@@ -258,28 +258,28 @@ async fn upsert_by_source_carries_pinned() {
     // (请求体, 这次是否新建, 这次之后库里置顶行应有几条)
     let calls = [
         (
-            r#"{"source":"lt:import:a","body":"第一版","scope":"personal:hjx","mtime":4102444801}"#,
+            r#"{"source":"import:a","body":"第一版","scope":"personal:hjx","mtime":4102444801}"#,
             true,
             0usize,
         ),
         (
-            r#"{"source":"lt:import:a","body":"第二版","scope":"personal:hjx","mtime":4102444802,"pinned":true}"#,
+            r#"{"source":"import:a","body":"第二版","scope":"personal:hjx","mtime":4102444802,"pinned":true}"#,
             false,
             1,
         ),
         (
-            r#"{"source":"lt:import:a","body":"第三版","scope":"personal:hjx","mtime":4102444803}"#,
+            r#"{"source":"import:a","body":"第三版","scope":"personal:hjx","mtime":4102444803}"#,
             false,
             1,
         ),
         (
-            r#"{"source":"lt:import:a","body":"第四版","scope":"personal:hjx","mtime":4102444804,"pinned":false}"#,
+            r#"{"source":"import:a","body":"第四版","scope":"personal:hjx","mtime":4102444804,"pinned":false}"#,
             false,
             0,
         ),
         // 新 source 带置顶新建：create 分支也取值
         (
-            r#"{"source":"lt:import:b","body":"乙条第一版","scope":"personal:hjx","mtime":4102444801,"pinned":true}"#,
+            r#"{"source":"import:b","body":"乙条第一版","scope":"personal:hjx","mtime":4102444801,"pinned":true}"#,
             true,
             1,
         ),

@@ -11,7 +11,7 @@ use lingtai_store::backend::VersionRow;
 use lingtai_types::model::{
     ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
     NewEvent, NewMemory, ProposalKind, ProposalPatch, is_reserved_proposal_pointer,
-    proposal_kind_of, reserved_pointer_msg, reserved_proposal_pointer,
+    proposal_kind_of, reserved_proposal_pointer, reserved_proposal_pointer_msg,
 };
 use lingtai_types::reasons;
 
@@ -68,7 +68,7 @@ impl<'a> MemoryService<'a> {
         // 所有写面汇于此（REST save / MCP memory_add 两形态 / upsert 新建臂 /
         // CLI / hooks）：保留的提案指针在落库前拒
         if let Some(entry) = reserved_proposal_pointer(&m.sources) {
-            return Err(CoreError::Invalid(reserved_pointer_msg(entry)).into());
+            return Err(CoreError::Invalid(reserved_proposal_pointer_msg(entry)).into());
         }
         let m = match m.expires_at {
             None => m,
@@ -196,7 +196,7 @@ impl<'a> MemoryService<'a> {
                 .iter()
                 .find(|s| is_reserved_proposal_pointer(s) && !old.sources.contains(s))
         {
-            return Err(CoreError::Invalid(reserved_pointer_msg(entry)).into());
+            return Err(CoreError::Invalid(reserved_proposal_pointer_msg(entry)).into());
         }
         let mem = self
             .store

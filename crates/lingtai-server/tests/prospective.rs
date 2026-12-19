@@ -574,7 +574,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
             confidence: 0.6,
             status: MemoryStatus::Active,
             tags: vec!["auto-memory".into()],
-            sources: vec!["lt:file:memories/prospective.md".into()],
+            sources: vec!["file:memories/prospective.md".into()],
             expires_at: None,
             trigger_at: Some("2030-01-01T00:00:00Z".into()),
             fired_at: Some("2026-11-01T00:00:00Z".into()),
@@ -595,7 +595,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
         "POST",
         "/api/memories/upsert-by-source",
         Some(format!(
-            r#"{{"source":"lt:file:memories/prospective.md","body":"第二版正文（不携两键）","mtime":{fresh}}}"#
+            r#"{{"source":"file:memories/prospective.md","body":"第二版正文（不携两键）","mtime":{fresh}}}"#
         )),
     )
     .await;
@@ -618,7 +618,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
         "POST",
         "/api/memories/upsert-by-source",
         Some(format!(
-            r#"{{"source":"lt:file:memories/prospective.md","body":"第三版正文（改挂新时刻）",
+            r#"{{"source":"file:memories/prospective.md","body":"第三版正文（改挂新时刻）",
                 "trigger_at":"2031-06-01T08:00:00+08:00","fired_at":"","mtime":{fresh}}}"#
         )),
     )
@@ -643,7 +643,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
         "POST",
         "/api/memories/upsert-by-source",
         Some(format!(
-            r#"{{"source":"lt:file:memories/prospective.md","body":"第四版正文（空串触发键）",
+            r#"{{"source":"file:memories/prospective.md","body":"第四版正文（空串触发键）",
                 "trigger_at":"","mtime":{fresh}}}"#
         )),
     )
@@ -662,7 +662,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
         "POST",
         "/api/memories/upsert-by-source",
         Some(format!(
-            r#"{{"source":"lt:file:memories/prospective.md","body":"第五版正文（非法触发键）",
+            r#"{{"source":"file:memories/prospective.md","body":"第五版正文（非法触发键）",
                 "trigger_at":"not-a-date","mtime":{fresh}}}"#
         )),
     )
@@ -679,7 +679,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
         "POST",
         "/api/memories/upsert-by-source",
         Some(format!(
-            r#"{{"source":"lt:file:memories/create-blank.md","body":"新建行（空串两键）",
+            r#"{{"source":"file:memories/create-blank.md","body":"新建行（空串两键）",
                 "trigger_at":"","fired_at":"","mtime":{fresh}}}"#
         )),
     )
@@ -697,7 +697,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
         "POST",
         "/api/memories/upsert-by-source",
         Some(format!(
-            r#"{{"source":"lt:file:memories/create-set.md","body":"新建行（带触发键）",
+            r#"{{"source":"file:memories/create-set.md","body":"新建行（带触发键）",
                 "trigger_at":"2032-01-01T00:00:00Z","mtime":{fresh}}}"#
         )),
     )
@@ -714,7 +714,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
         "POST",
         "/api/memories/upsert-by-source",
         Some(format!(
-            r#"{{"source":"lt:file:memories/create-bad.md","body":"新建行（非法触发键）",
+            r#"{{"source":"file:memories/create-bad.md","body":"新建行（非法触发键）",
                 "trigger_at":"bad","mtime":{fresh}}}"#
         )),
     )

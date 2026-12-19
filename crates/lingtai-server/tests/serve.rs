@@ -2572,7 +2572,7 @@ fn fresh_mtime() -> f64 {
         + 100.0
 }
 
-/// 播种一条带 `lt:file:` source 的 active 条目（模拟他机已推送）。
+/// 播种一条带 `file:` source 的 active 条目（模拟他机已推送）。
 async fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
@@ -2629,7 +2629,7 @@ async fn upsert_by_source_creates_then_updates_with_reembed() {
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
-        r#"{"source":"lt:file:memories/x.md","title":"文件标题","body":"第一版文件正文",
+        r#"{"source":"file:memories/x.md","title":"文件标题","body":"第一版文件正文",
             "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1763000000.0}"#,
     )
     .await;
@@ -2645,7 +2645,7 @@ async fn upsert_by_source_creates_then_updates_with_reembed() {
     assert_eq!(m.status, MemoryStatus::Active, "watch add 直接 active");
     assert_eq!(m.confidence, 0.6);
     assert_eq!(m.tags, vec!["auto-memory".to_string()]);
-    assert!(m.sources.contains(&"lt:file:memories/x.md".to_string()));
+    assert!(m.sources.contains(&"file:memories/x.md".to_string()));
     assert_eq!(m.title.as_deref(), Some("文件标题"));
     assert_eq!(m.body, "第一版文件正文");
     // add 路径已嵌入（wiremock expect(1) + 向量行存在双重证明）
@@ -2660,7 +2660,7 @@ async fn upsert_by_source_creates_then_updates_with_reembed() {
         &app,
         "/api/memories/upsert-by-source",
         &format!(
-            r#"{{"source":"lt:file:memories/x.md","title":"文件标题","body":"第二版文件正文",
+            r#"{{"source":"file:memories/x.md","title":"文件标题","body":"第二版文件正文",
                 "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
             fresh_mtime()
         ),
@@ -2692,13 +2692,13 @@ async fn upsert_by_source_rejects_stale_push_when_entry_newer() {
     // （LIST_LIMIT 截断）之外的盲推不再覆盖服务端较新内容
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
-    let m = upsert_seed(&lt, "lt:file:memories/stale.md", "服务端较新的正文").await;
+    let m = upsert_seed(&lt, "file:memories/stale.md", "服务端较新的正文").await;
 
     // mtime=1.0（远早于条目 modified_at）且 body 不同 → 陈旧推送
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
-        r#"{"source":"lt:file:memories/stale.md","title":"旧标题","body":"离线机器的过时正文",
+        r#"{"source":"file:memories/stale.md","title":"旧标题","body":"离线机器的过时正文",
             "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1.0}"#,
     )
     .await;
@@ -2724,13 +2724,13 @@ async fn upsert_by_source_updates_when_push_fresher() {
     // 仲裁放行路：请求 mtime 新于条目 modified_at → 照常 update（既有行为不变）
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
-    let m = upsert_seed(&lt, "lt:file:memories/fresh.md", "服务端过时正文").await;
+    let m = upsert_seed(&lt, "file:memories/fresh.md", "服务端过时正文").await;
 
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
         &format!(
-            r#"{{"source":"lt:file:memories/fresh.md","title":"新标题","body":"本地较新的正文",
+            r#"{{"source":"file:memories/fresh.md","title":"新标题","body":"本地较新的正文",
                 "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
             fresh_mtime()
         ),
@@ -2759,13 +2759,13 @@ async fn upsert_by_source_same_body_is_noop_without_bump() {
     // 同内容也绝不产生假更新 / 不 bump modified_at / 不留版本）
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
-    let m = upsert_seed(&lt, "lt:file:memories/same.md", "两侧一致正文").await;
+    let m = upsert_seed(&lt, "file:memories/same.md", "两侧一致正文").await;
 
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
         &format!(
-            r#"{{"source":"lt:file:memories/same.md","title":"两侧一致正文","body":"两侧一致正文",
+            r#"{{"source":"file:memories/same.md","title":"两侧一致正文","body":"两侧一致正文",
                 "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
             fresh_mtime()
         ),
@@ -2802,7 +2802,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
     // 语义（非合并）：请求给什么就是什么，缺省为空数组
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
-    let m = upsert_seed(&lt, "lt:file:memories/title.md", "第一版正文").await;
+    let m = upsert_seed(&lt, "file:memories/title.md", "第一版正文").await;
     assert_eq!(m.title.as_deref(), Some("服务端标题"));
 
     // 不带 title 字段（缺省 None）→ 保旧 title
@@ -2810,7 +2810,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
         &app,
         "/api/memories/upsert-by-source",
         &format!(
-            r#"{{"source":"lt:file:memories/title.md","body":"第二版正文（title 缺省）",
+            r#"{{"source":"file:memories/title.md","body":"第二版正文（title 缺省）",
                 "type":"episodic","scope":"personal:hjx","tags":["manual"],"mtime":{}}}"#,
             fresh_mtime()
         ),
@@ -2837,7 +2837,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
         &app,
         "/api/memories/upsert-by-source",
         &format!(
-            r#"{{"source":"lt:file:memories/title.md","title":"","body":"第三版正文（title 空串）",
+            r#"{{"source":"file:memories/title.md","title":"","body":"第三版正文（title 空串）",
                 "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
             fresh_mtime()
         ),
@@ -2857,7 +2857,7 @@ async fn upsert_by_source_update_preserves_absent_title_and_replaces_tags() {
         &app,
         "/api/memories/upsert-by-source",
         &format!(
-            r#"{{"source":"lt:file:memories/title.md","title":"文件新标题","body":"第四版正文（title 换新）",
+            r#"{{"source":"file:memories/title.md","title":"文件新标题","body":"第四版正文（title 换新）",
                 "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{}}}"#,
             fresh_mtime()
         ),
@@ -2883,7 +2883,7 @@ async fn upsert_by_source_bad_payload_is_4xx_and_embed_failure_not_fatal() {
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
-        r#"{"source":"lt:file:memories/y.md","title":"t","body":"嵌入失败不阻断的正文",
+        r#"{"source":"file:memories/y.md","title":"t","body":"嵌入失败不阻断的正文",
             "type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":1.0}"#,
     )
     .await;

@@ -124,7 +124,7 @@ async fn upsert_hit_lands_pending_miss_lands_active() {
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
-        &upsert_body("lt:file:notes/a.md", "team:eng", "团队库写入的正文。"),
+        &upsert_body("file:notes/a.md", "team:eng", "团队库写入的正文。"),
     )
     .await;
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
@@ -138,7 +138,7 @@ async fn upsert_hit_lands_pending_miss_lands_active() {
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
-        &upsert_body("lt:file:notes/b.md", "personal:hjx", "个人库写入的正文。"),
+        &upsert_body("file:notes/b.md", "personal:hjx", "个人库写入的正文。"),
     )
     .await;
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
@@ -159,7 +159,7 @@ async fn empty_gate_is_bit_for_bit_passthrough() {
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
-        &upsert_body("lt:file:notes/a.md", "team:eng", "空门下照常直落的正文。"),
+        &upsert_body("file:notes/a.md", "team:eng", "空门下照常直落的正文。"),
     )
     .await;
     let v = body_json(resp).await;
@@ -187,7 +187,7 @@ async fn upsert_update_branch_not_gated() {
             confidence: 0.6,
             status: MemoryStatus::Active,
             tags: vec![],
-            sources: vec!["lt:file:notes/c.md".into()],
+            sources: vec!["file:notes/c.md".into()],
             expires_at: None,
             trigger_at: None,
             fired_at: None,
@@ -200,7 +200,7 @@ async fn upsert_update_branch_not_gated() {
     let resp = post_json(
         &app,
         "/api/memories/upsert-by-source",
-        &upsert_body("lt:file:notes/c.md", "team:eng", "编辑后的新正文内容。"),
+        &upsert_body("file:notes/c.md", "team:eng", "编辑后的新正文内容。"),
     )
     .await;
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
@@ -278,7 +278,7 @@ async fn superuser_equally_gated() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer tok-m12-root")
                 .body(Body::from(upsert_body(
-                    "lt:file:notes/root.md",
+                    "file:notes/root.md",
                     "team:eng",
                     "超管推送的正文。",
                 )))

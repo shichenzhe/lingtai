@@ -379,8 +379,32 @@ pub fn reserved_proposal_pointer(sources: &[String]) -> Option<&str> {
 }
 
 /// 保留提案指针被拒时的文案（协议层英文；条目原样带入）。
-pub fn reserved_pointer_msg(entry: &str) -> String {
+pub fn reserved_proposal_pointer_msg(entry: &str) -> String {
     format!("sources entry uses a reserved proposal pointer prefix: {entry}")
+}
+
+/// `sources` 的系统指针命名空间：`lt:` 打头的条目只由系统侧写入（capture /
+/// dream / propose_*），客户端写面一律拒——按前缀判，裸 `lt:` 与未知族同样命中。
+pub const POINTER_NAMESPACE_PREFIX: &str = "lt:";
+
+/// 是否保留指针：以 `lt:` 打头即命中（含裸前缀、嵌套前缀与未知族）。
+pub fn is_reserved_pointer(source: &str) -> bool {
+    source.starts_with(POINTER_NAMESPACE_PREFIX)
+}
+
+/// `sources` 里第一条保留指针（客户端写面拒绝时取它点名）。
+pub fn reserved_pointer(sources: &[String]) -> Option<&str> {
+    sources
+        .iter()
+        .map(String::as_str)
+        .find(|s| is_reserved_pointer(s))
+}
+
+/// 保留指针被拒时的文案（协议层英文；条目原样带入）。
+pub fn reserved_pointer_msg(entry: &str) -> String {
+    format!(
+        "sources entry uses a reserved pointer prefix (the lt: namespace is system-owned): {entry}"
+    )
 }
 
 // ---- handoffs 交接单（跨用户会话交接通道） ----
@@ -1024,9 +1048,53 @@ mod tests {
             "返回命中的那条，不是首条"
         );
         assert!(
-            reserved_pointer_msg("lt:edit:01AB").contains("lt:edit:01AB"),
+            reserved_proposal_pointer_msg("lt:edit:01AB").contains("lt:edit:01AB"),
             "文案点名条目"
         );
+    }
+
+    /// 整族判定：已知六族、裸 `lt:` 与未知族都命中；条目中部、大写、缺冒号
+    /// 与普通串不命中；文案点名条目。
+    #[test]
+    fn reserved_pointer_matches_whole_namespace() {
+        use super::*;
+        let hit = |s: &str| is_reserved_pointer(s);
+        for s in [
+            "lt:edit:01AB",
+            "lt:deprecate:01CD",
+            "lt:t:mac-1:s-1:0123456789abcdef",
+            "lt:e:01AB",
+            "lt:file:a.md",
+            "lt:profile:default",
+            "lt:promote:01AB",
+            "lt:generalize:01AB",
+            "lt:edit:lt:deprecate:01AB",
+            "lt:",
+            "lt:x:1",
+        ] {
+            assert!(hit(s), "{s} 须命中");
+        }
+        for s in [
+            "file:a.md",
+            "file:lt:edit:01AB",
+            " lt:edit:01AB",
+            "LT:edit:01AB",
+            "lt",
+            "edits:01AB",
+            "",
+        ] {
+            assert!(!hit(s), "{s} 不得命中");
+        }
+        assert_eq!(reserved_pointer(&[]), None);
+        let sources = ["file:a.md".to_string(), "lt:t:mac:s:ab".to_string()];
+        assert_eq!(reserved_pointer(&sources), Some("lt:t:mac:s:ab"));
+        let msg = reserved_pointer_msg("lt:file:a.md");
+        assert!(
+            msg.starts_with("sources entry uses a reserved pointer prefix")
+                && msg.ends_with(": lt:file:a.md"),
+            "文案点名条目：{msg}"
+        );
+        assert_eq!(POINTER_NAMESPACE_PREFIX, "lt:");
     }
 }
 

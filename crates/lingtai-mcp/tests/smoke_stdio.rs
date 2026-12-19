@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use lingtai_mcp::{DirectBackend, MemServer, MemoryDto, RestBackend, render_skill_md};
 use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use rmcp::ServiceExt;
 use rmcp::model::{
     CallToolRequestParams, ReadResourceRequestParams, ResourceContents, SkillResources,
@@ -27,9 +28,10 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let lt = Arc::new(Lingtai::open(dir.path())?);
     // 对齐 run() 无鉴权装配（R-B15-2：缺省 auto-approve——add 即 active
-    // 可检索，测试往返语义与生产 local 网关一致）
+    // 可检索，测试往返语义与生产 local 网关一致）；lt 留在手上——带指针的行
+    // 经门面播种（memory_add 拒一切 lt: 条目）
     let backend = Arc::new(DirectBackend::new(
-        lt,
+        Arc::clone(&lt),
         "personal:hjx",
         "default",
         Some(lingtai_memory::AutoReviewPolicy {
@@ -188,19 +190,20 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     assert_eq!(got_v["sources_readable"], false, "{got_v}");
 
     // 带 lt:t: 指针的记忆：memory_get → sources_readable=true + source_view 回溯
-    // （direct 面：scope personal:hjx 反解 owner=hjx，会话无行 → missing+note）
-    let traced = client
-        .call_tool(
-            CallToolRequestParams::new("memory_add").with_arguments(args(serde_json::json!({
-                "type": "episodic",
-                "body": "带指针的记忆正文",
-                "sources": ["lt:t:mac-smoke:s-1:0123456789abcdef"],
-            }))),
-        )
+    // （direct 面：scope personal:hjx 反解 owner=hjx，会话无行 → missing+note）。
+    // 指针行是系统侧产物，经门面播种（memory_add 拒一切 lt: 条目）
+    let traced = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            body: "带指针的记忆正文".into(),
+            scope: "personal:hjx".into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            sources: vec!["lt:t:mac-smoke:s-1:0123456789abcdef".into()],
+            ..Default::default()
+        })
         .await?;
-    assert_ne!(traced.is_error, Some(true));
-    let traced_v = traced.structured_content.expect("memory_add 结构化输出");
-    let traced_id = traced_v["id"].as_str().expect("id").to_string();
+    let traced_id = traced.id;
 
     let got = client
         .call_tool(
