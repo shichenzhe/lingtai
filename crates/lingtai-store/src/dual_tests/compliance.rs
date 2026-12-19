@@ -1235,3 +1235,112 @@ async fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys_equivalent_
         assert_others(b, dir, name).await;
     }
 }
+
+/// 保留期「被引用豁免」只认**元素级精确**的 `lt:t:` 指针（双后端逐断言
+/// 等价）：合法两形态（旧行 id 指针、内容寻址指针）照旧豁免；四种形似
+/// 而非的引用不再豁免——①元素含 `:<session_id>:` 但没有 `lt:t:` 前缀
+/// （不以 `lt:` 打头，写面不拦）；②`LT:t:` 大小写变体（写面判定区分
+/// 大小写，不拦）；③行 id 恰被切断分布在相邻两个元素之间；④session id
+/// 里的 `_` 被当成单字符通配（`s_under` 对上 `sXunder`）。改前 ①②③ 在
+/// sqlite 上整列 LIKE 命中、④ 在两后端的 LIKE 模式下命中——持有者引用
+/// 的那条转录免于清理。
+#[tokio::test]
+async fn retention_exemption_requires_exact_lt_t_pointer_equivalent_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        // 七条过期行同属 default owner；造行序 = ULID 时序（2ms 间隔——
+        // 水位比较依赖 id 序 = 生成序）
+        let mut ids = Vec::new();
+        for (i, sess) in [
+            "s-by-id",
+            "s-by-session",
+            "s-bare",
+            "s-no-prefix",
+            "s-upper",
+            "s-split",
+            "s_under",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ids.push(
+                b.upsert_transcript_tristate_timed(
+                    &nt(sess, &format!("内容{i}")),
+                    Some("2026-10-19T00:00:00Z"),
+                )
+                .await
+                .unwrap()
+                .record
+                .id,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // 水位盖过全部行（已提炼——排除「未提炼」豁免的干扰）
+        b.set_dream_state("enc:o:default", ids.last().unwrap())
+            .await
+            .unwrap();
+
+        // 合法两形态：照旧豁免
+        let mut m = nm_scope("旧行 id 指针", "personal:default");
+        m.status = MemoryStatus::Active;
+        m.sources = vec![format!("lt:t:mac1:20261019:{}", ids[0])];
+        b.add_memory(&m).await.unwrap();
+        let mut m = nm_scope("内容寻址指针", "personal:default");
+        m.status = MemoryStatus::Active;
+        m.sources = vec!["lt:t:mac1:s-by-session:0123456789abcdef".to_string()];
+        b.add_memory(&m).await.unwrap();
+
+        // 形似而非的四种引用：不豁免
+        let mut m = nm_scope("无 lt:t: 前缀", "personal:default");
+        m.status = MemoryStatus::Active;
+        m.sources = vec!["x:mac1:s-no-prefix:0123456789abcdef".to_string()];
+        b.add_memory(&m).await.unwrap();
+        let mut m = nm_scope("大小写变体", "personal:default");
+        m.status = MemoryStatus::Active;
+        m.sources = vec!["LT:t:mac1:s-upper:0123456789abcdef".to_string()];
+        b.add_memory(&m).await.unwrap();
+        let mut m = nm_scope("行 id 跨元素切断", "personal:default");
+        m.status = MemoryStatus::Active;
+        m.sources = vec!["lt:t:mac1".to_string(), format!("x{}", ids[5])];
+        b.add_memory(&m).await.unwrap();
+        let mut m = nm_scope("下划线不当通配", "personal:default");
+        m.status = MemoryStatus::Active;
+        m.sources = vec!["lt:t:mac1:sXunder:0123456789abcdef".to_string()];
+        b.add_memory(&m).await.unwrap();
+
+        let now = "2026-11-28T12:00:00.000000000Z";
+        assert_eq!(
+            b.count_expired_transcripts(30, now).await.unwrap(),
+            5,
+            "{name}：预警口径——只有两条合法指针豁免"
+        );
+        assert_eq!(
+            b.purge_expired_transcripts_ids(30, 100, now)
+                .await
+                .unwrap()
+                .len(),
+            5,
+            "{name}：清理口径同预警"
+        );
+        for (i, why) in [(0, "旧行 id 指针"), (1, "内容寻址指针")] {
+            let row = b.get_transcript(&ids[i]).await.unwrap().unwrap();
+            assert!(
+                row.purged_at.is_none() && !row.content.is_empty(),
+                "{name}：{why} 豁免"
+            );
+        }
+        for (i, why) in [
+            (2, "无引用"),
+            (3, "无 lt:t: 前缀"),
+            (4, "LT:t: 大小写变体"),
+            (5, "行 id 跨元素切断"),
+            (6, "下划线不当通配"),
+        ] {
+            let row = b.get_transcript(&ids[i]).await.unwrap().unwrap();
+            assert!(
+                row.purged_at.is_some() && row.content.is_empty(),
+                "{name}：{why} 不豁免"
+            );
+        }
+    }
+}

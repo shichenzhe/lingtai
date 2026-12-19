@@ -14,21 +14,17 @@ impl SqliteStore {
     ///   FROM dream_state WHERE key='enc:o:'||owner), '')`——行 id 超
     ///   该 owner 行水位（或无水位 → COALESCE 空串，非空 ULID 恒 `>`
     ///   空串 → 谓词 false）即未提炼不清理；
-    /// - **被引用豁免**：NOT EXISTS active 记忆 sources 含
-    ///   `lt:t:` 指针，**双形态**：①旧行 id 指针
-    ///   （LIKE 锚定：`%"lt:t:%<id>%`——26 位 ULID 与内容寻址 16 位
-    ///   hex 域不同不误收）②内容寻址指针
-    ///   `lt:t:<machine>:<session_id>:<hash>`（LIKE 冒号双锚定：
-    ///   `%:<session_id>:%`——session 前有 machine 层不可前缀锚定；
-    ///   双冒号天然防 session 前缀包含误配〔`:conv-w01` 不会命中
+    /// - **被引用豁免**：NOT EXISTS active 记忆的 sources 元素是
+    ///   `lt:t:` 指针，**双形态**：①旧行 id 指针（元素含行 id——26 位
+    ///   ULID 与内容寻址 16 位 hex 域不同不误收）②内容寻址指针
+    ///   `lt:t:<machine>:<session_id>:<hash>`（元素含
+    ///   `:<session_id>:`——session 前有 machine 层不可前缀锚定；双冒号
+    ///   天然防 session 前缀包含误配〔`:conv-w01` 不会命中
     ///   `:conv-w012:`〕。同 session 多段共享豁免 = 粒度变粗，保守
-    ///   安全侧。session_id 含 `_` 时 LIKE 单字符通配可宽一档误配，
-    ///   同为保守侧，记档接受）。非 active 引用不豁免。
-    ///   **双后端形态微差**（终审 Minor-1）：sqlite 整列 LIKE（sources
-    ///   为 TEXT）理论上可跨 JSON 相邻元素边界误配（id 恰被切断分布在
-    ///   两元素间）——后果 = 多豁免一行不清，**保守安全侧**；PG 侧
-    ///   `RETENTION_CANDIDATES_WHERE` 走 `jsonb_array_elements_text`
-    ///   元素级精确匹配。语义同为「宁多留勿误清」。
+    ///   安全侧）。非 active 引用不豁免。元素级 + `instr` 精确子串——
+    ///   不用整列 LIKE（会跨相邻元素边界匹配，且 SQLite LIKE 对 ASCII
+    ///   大小写不敏感、把 session_id 里的 `_` 当通配，两条都是保留期
+    ///   绕过面）；与 PG `RETENTION_CANDIDATES_WHERE` 逐断言等价。
     const RETENTION_CANDIDATES: &str = "
       SELECT t.id FROM transcripts t
       WHERE t.purged_at IS NULL AND t.at < ?1
@@ -38,8 +34,12 @@ impl SqliteStore {
         AND NOT EXISTS (
           SELECT 1 FROM memories m
           WHERE m.status = 'active'
-            AND (m.sources LIKE '%\"lt:t:%' || t.id || '%'
-                 OR m.sources LIKE '%:' || t.session_id || ':%')
+            AND EXISTS (
+              SELECT 1 FROM json_each(m.sources) je
+              WHERE substr(je.value, 1, 5) = 'lt:t:'
+                AND (instr(je.value, t.id) > 0
+                     OR instr(je.value, ':' || t.session_id || ':') > 0)
+            )
         )";
 
     /// trait [`StoreBackend::purge_expired_transcripts_ids`] 的
