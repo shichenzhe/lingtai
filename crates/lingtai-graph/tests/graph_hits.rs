@@ -116,6 +116,43 @@ async fn graph_hits_matching_linearization_and_status() {
     assert_eq!(hits[0].src_status, "archived");
 }
 
+/// 溯源状态回表是维护性读：graph_hits 取溯源记忆的 status / 过期位走静默读——
+/// 命中之后溯源行的 `last_accessed_at` 仍为空（一次检索对命中行的 recency 回写只有
+/// 引擎的命中回写一处；图谱回表不另触）。
+#[tokio::test]
+async fn graph_hits_hydration_does_not_touch_recency() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(&dir.path().join("lingtai.db")).unwrap());
+    let svc = GraphService::new(store.clone());
+    let mem_id = seed_two_node(&*store).await;
+    svc.set_entity_graph_query(true, 1);
+    assert_eq!(
+        store
+            .get_memory_quiet(&mem_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at,
+        None,
+        "夹具自证：起初未触 recency"
+    );
+
+    let hits = svc.search_graph_hits("PostgreSQL", SCOPE, 1).await.unwrap();
+    assert_eq!(hits.len(), 1, "命中 = 溯源行已回表取状态");
+    assert_eq!(hits[0].src_status, "active");
+
+    assert_eq!(
+        store
+            .get_memory_quiet(&mem_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at,
+        None,
+        "图谱回表不触溯源行 last_accessed_at"
+    );
+}
+
 /// hops 语义（1 跳 vs 2 跳子图差）：alpha→beta→gamma 链上以 alpha
 /// 锚定——hops=1 只取直接边；hops=2 追加 beta 的出边；0/越界钳
 /// 制到 [1,2]（与 T1 `ensure_edge_hops`/serve `entity_graph_hops`

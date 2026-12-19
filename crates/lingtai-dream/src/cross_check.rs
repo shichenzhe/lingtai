@@ -276,10 +276,11 @@ pub async fn cross_check(
         tracing::debug!(memory_id = %new.id, "dream audit_write: below similarity gate; skip");
         return Outcome::Gated;
     }
-    // 命中行回表取全文（knn 只给 id/余弦分；行缺/状态漂移防御性丢弃）
+    // 命中行回表取全文（knn 只给 id/余弦分；行缺/状态漂移防御性丢弃）；静默读
+    // ——对账是维护性读，不触近邻行的 last_accessed_at
     let mut neighbors: Vec<Memory> = Vec::with_capacity(hits.len());
     for (id, _) in &hits {
-        match lt.store.get_memory(id).await {
+        match lt.store.get_memory_quiet(id).await {
             Ok(Some(m)) if m.status == MemoryStatus::Active => neighbors.push(m),
             Ok(_) => {
                 tracing::debug!(memory_id = %id,

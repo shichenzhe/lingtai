@@ -204,10 +204,11 @@ impl GraphService {
                 if let Some(cached) = status_cache.get(&rel.source_memory_id) {
                     cached.clone()
                 } else {
+                    // 溯源状态回表是维护性读：静默读，不触溯源行的 last_accessed_at
                     let (s, exp) = self
                         .store
                         .memories()
-                        .get_memory(&rel.source_memory_id)
+                        .get_memory_quiet(&rel.source_memory_id)
                         .await?
                         .map(|m| {
                             // 快审 F2（口径延伸）：TTL 过期记忆的

@@ -1287,3 +1287,44 @@ async fn supersede_pinned_old_downgrades_to_new_suspect() {
         );
     }
 }
+
+/// 近邻回表是维护性读：横向对账取近邻全文走静默读——对账走到裁决（coexist、
+/// 不动作）之后近邻行的 `last_accessed_at` 仍为空（访问信号只来自真实的检索命中
+/// 与读取，不来自 dream 的后台对账）。
+#[tokio::test]
+async fn neighbor_fetch_does_not_touch_recency() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    let old = active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let new = active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await;
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&old.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at,
+        None,
+        "夹具自证：起初未触 recency"
+    );
+
+    let (_server, chat) = chat_returning(r#"{"verdict":"coexist","reason":"依据"}"#).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::Coexist),
+        "走到裁决 = 近邻已回表"
+    );
+
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&old.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at,
+        None,
+        "对账取近邻全文不触该行 last_accessed_at"
+    );
+}
