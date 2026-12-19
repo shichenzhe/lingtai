@@ -30,7 +30,7 @@
 - 提交信息全文在 `/tmp/lt-n6-ctrl/msg-N.txt`（附录 A 收录）。提交后核对分支、父提交与 status。
 - 测试夹具里的 `lt:` 指针行一律经门面（`lt.add(NewMemory { … })`）或存储层造，不经写面。
 - PG 用例在未设 `LINGTAI_TEST_PG_DSN` 时由夹具跳过；全量门（`scripts/test-all.sh`）恒注入 DSN，由控制者在批次收口时跑。
-- 预期计数：lingtai-types +1、lingtai-store lib +1、server proposals 13 → 16、lingtai-mcp lib +1 与 tests/direct +1；ui-verify 管理控制台套件每形态 +1。
+- 预期计数：lingtai-types +1、lingtai-store lib +1、server proposals 17 → 20、lingtai-mcp lib +1 与 tests/direct +1；ui-verify 管理控制台套件每形态 +1。
 
 ## 开工前冲突扫描（任务两两共享文件或接口）
 
@@ -1909,7 +1909,7 @@ Run:
 CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-server --test proposals
 ```
 
-Expected: 16 passed（既有 13 + 新 3）。
+Expected: 20 passed（既有 17 + 新 3）。
 
 - [ ] **Step 3.3：提交**
 
@@ -2802,7 +2802,7 @@ fix(server): 取行路径判权先于副作用——单条 GET、置顶位回填
 单条 GET 缺省分支改成「静默读 → 判读权 → 通过后才响读」：此前先 lt.get 后判权，无读权的请求也会触该行 last_accessed_at；现在被拒的读取不触任何行，有读权的成功路径应答体不变，404 / 403 次序不变（不在场 404、在场才 403）。404 应答抽成 memory_not_found（缺省分支两处共用，正文不变）。
 置顶位回填（单条 GET 与列表）比对目标 scope：目标行不在提案行的 scope（存量伪造行）按无置顶位——此前只看目标行在不在，属主读自己库里的伪造行就能探到他人目标是否置顶。
 upsert-by-source：source 去空白后为空即 400（此前空串的前缀扫描命中全库并逐行触 recency）；判存探测由「取 id 后逐行响读」改为 memories_by_source_prefix 一次静默查询——候选行只是前缀相同，探测不该触它们的 recency；取首个精确命中的次序不变（两后端都按 id 升序）。
-测试（tests/proposals.rs，13 → 16）：get_memory_authorizes_before_touching_recency、pinned_backfill_ignores_cross_scope_target（含伪造行不占互斥、409 点名同 scope 在席提案）、upsert_probe_is_quiet_and_blank_source_is_rejected。
+测试（tests/proposals.rs，17 → 20）：get_memory_authorizes_before_touching_recency、pinned_backfill_ignores_cross_scope_target（含伪造行不占互斥、409 点名同 scope 在席提案）、upsert_probe_is_quiet_and_blank_source_is_rejected。
 ````
 
 ````
