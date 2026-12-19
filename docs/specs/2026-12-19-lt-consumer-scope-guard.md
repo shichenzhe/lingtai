@@ -85,3 +85,4 @@
 3. pending / conflict 画像行的处置口径（现状：下一轮内容变化时被 `lt.update` 翻回 active）。
 4. 画像探测的前缀共享：用户名互为前缀时（`lt:profile:a` 命中 `lt:profile:ab`、`lt:profile:abc`），一次查询会多取回若干整行、在内存里滤掉；只在该 owner 输入变化的那一轮发生，先观察。
 5. 批 N 六级规格 §七 的其余条目不变：后端契约静默读口（`ensure_identity_row`、直连 `memory_get`）与 REST 三条写面的取行次序、重嵌改静默读、`/api/conflicts` 侧记忆快照、`source_view` 触 recency 失败降级、`memory_add` 的 `sources` 参数描述。
+6. 画像件在归纳调用期间被归档（窄窗）：探测在 LLM 调用之前、`lt.update` 在其后，中间被归档的行会让 update 撞归档守卫——整轮 `Err` 一次、水位不写，下一轮按已归档跳过（后面的 owner 延后一轮，不饿死）。要彻底闭合得在 update 处把 `IllegalTransition` 归入 `skipped_archived`（需要可注入的竞态夹具）；先观察。

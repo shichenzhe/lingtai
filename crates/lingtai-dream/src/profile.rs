@@ -69,8 +69,10 @@
 //! 失败分类沿编码级（encode.rs）：ChatClient 不可达（连接错误，含 DNS）
 //! → 整轮 `Err`（含未处理的后续 owner；调度层 warn，下轮重试）；HTTP
 //! 4xx/5xx 与 JSON 解析/校验失败 → 计数跳过（事件照落、memo 不写）。
-//! 逐 owner 的已知失败类（画像件已归档）同样转成计数，不中止整轮——
-//! `Err` 只剩整轮不可达与底账读写失败。
+//! 逐 owner 的已知失败类（画像件已归档）同样转成计数，不中止整轮；此外
+//! `Err` 只剩整轮不可达、底账读写失败，以及一处窄窗——探测与更新之间
+//! 隔着归纳调用，期间被归档的行在 update 处报错中止本轮一次（下一轮按
+//! 已归档跳过）。
 //!
 //! 指针族隔离：`lt:profile:` 键**不入**升级级的 `lt:e:` 对账扫描——
 //! 对账只认 type==semantic 且 sources 前缀 `lt:e:` 的行（画像件是 user
@@ -539,6 +541,7 @@ async fn probe_by_source(lt: &Lingtai, source: &str, scope: &str) -> anyhow::Res
         Probe::Absent
     })
 }
+
 /// 非零报告落 `dream.profile` 事件（全零空转轮不落——稳态安静）。
 /// 逐 owner 各落一条：payload 带 owner（additive 键）+ source 键。
 async fn finish_with_event(
