@@ -4,7 +4,9 @@
 //! 纯状态翻转，批准后的联动归档收敛在此幂等对账，不走端点魔法）：
 //!
 //! 1. **对账**：扫 active 且 sources 含 `lt:e:` 指针的 semantic，逐指针取
-//!    原件——仍 active 且 `type==episodic`（type 守卫：`lt:e:` 误指或
+//!    原件——承载行与原件**同 scope**（跨库指针是存量伪造行或聚类门前的
+//!    历史提议，debug 级跳过）、仍 active 且 `type==episodic`（type 守卫：
+//!    `lt:e:` 误指或
 //!    类型被改的非 episodic 目标 warn 跳过不归档）则
 //!    `set_status(Archived, "dream", "upgraded to <semantic_id>")`
 //!    （门面调用，索引同步；旧行快照进版本链，可回滚）。
@@ -13,7 +15,8 @@
 //!    对账幂等，重入零副作用。
 //! 2. **窗口**：[`StoreBackend::recent_active_episodic`]（无水位，每轮取
 //!    最近 `scan` 条）；无 `lt:t:` 指针的 episodic 不参与升级（场景归属
-//!    无从判定）；`lt:e:<id>` 已被任一记忆 sources 引用者 skipped_dup
+//!    无从判定）；`lt:e:<id>` 已被同库记忆的 sources 引用者 skipped_dup
+//!    （别库的引用——存量伪造行、跨库历史提议——不算）
 //!    （提议同轮归档原件，原件退出 active 窗口天然不重提；人工驳回
 //!    提议并翻回原件后指针仍在 sources——dup 滤除防重提，机器不覆盖
 //!    人裁）。
@@ -165,10 +168,9 @@ pub async fn upgrade_pass(
                 "dream upgrade: no transcript pointer behind sources; not eligible");
             continue;
         }
-        let ptr = format!("lt:e:{}", m.id);
-        if !lt.store.memories_by_source(&ptr).await?.is_empty() {
+        if referenced_in_own_scope(&lt, m).await? {
             tracing::debug!(memory_id = %m.id,
-                "dream upgrade: already referenced by a memory's sources; skip");
+                "dream upgrade: already referenced by a memory's sources in its own scope; skip");
             report.skipped_dup += 1;
             continue;
         }
@@ -354,7 +356,8 @@ pub async fn upgrade_pass(
 }
 
 /// 批准对账（幂等）：扫 active 且 sources 含 `lt:e:` 指针的
-/// semantic，指针原件仍 active 且 `type==episodic`（type 守卫：`lt:e:` 误指/
+/// semantic，指针原件与承载行**同 scope**（跨库指针——存量伪造行、
+/// 聚类门前的历史提议——不认）且仍 active、`type==episodic`（type 守卫：`lt:e:` 误指/
 /// 类型被改的非 episodic 目标 warn 跳过——对账归档只针对 episodic 原件）
 /// 则归档（reason `upgraded to <semantic_id>`，旧行自动快照进
 /// memory_versions，可回滚）。（spec §B1 自动批准——推翻「升级永不自动生效」）
@@ -370,9 +373,14 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
         .store
         .list_memories(None, None, None, None, None, u32::MAX, 0)
         .await?;
-    let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType, bool)> = all
+    let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType, bool, String)> = all
         .iter()
-        .map(|m| (m.id.clone(), (m.status.clone(), m.type_.clone(), m.pinned)))
+        .map(|m| {
+            (
+                m.id.clone(),
+                (m.status.clone(), m.type_.clone(), m.pinned, m.scope.clone()),
+            )
+        })
         .collect();
     let mut archived = 0usize;
     for sem in &all {
@@ -383,9 +391,17 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
             let Some(id) = src.strip_prefix("lt:e:").filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let Some((status, type_, pinned)) = status_by_id.get(id) else {
+            let Some((status, type_, pinned, target_scope)) = status_by_id.get(id) else {
                 continue; // 指针悬空：幂等不动
             };
+            if target_scope != &sem.scope {
+                // 跨库指针（存量伪造行、聚类门前的历史提议）：归档只对同库
+                // 原件生效。存量行稳态下每轮都会撞到——debug 级，不进告警面
+                tracing::debug!(memory_id = %id, semantic_id = %sem.id,
+                    target_scope = %target_scope, semantic_scope = %sem.scope,
+                    "dream upgrade reconcile: lt:e: pointer crosses scope; skip archiving");
+                continue;
+            }
             if status != &MemoryStatus::Active {
                 // 原件非 active（已归档/conflict/pending）：幂等不动
                 continue;
@@ -413,7 +429,12 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
                 .await?;
             status_by_id.insert(
                 id.to_string(),
-                (MemoryStatus::Archived, type_.clone(), *pinned),
+                (
+                    MemoryStatus::Archived,
+                    type_.clone(),
+                    *pinned,
+                    target_scope.clone(),
+                ),
             );
             tracing::debug!(memory_id = %id, semantic_id = %sem.id,
                 "dream upgrade reconcile: episodic original archived");
@@ -421,6 +442,18 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
         }
     }
     Ok(archived)
+}
+
+/// `lt:e:<id>` 指针是否被**同库**行承载（参与资格判重）：跨库引用——
+/// 存量伪造行、聚类门前的历史提议——不压制本库原件的升格资格；任意
+/// 状态的承载行都算。
+async fn referenced_in_own_scope(lt: &Lingtai, episodic: &Memory) -> anyhow::Result<bool> {
+    Ok(lt
+        .store
+        .memories_by_source_prefix(&format!("lt:e:{}", episodic.id))
+        .await?
+        .iter()
+        .any(|row| row.scope == episodic.scope))
 }
 
 /// 窗口聚类（实现取简）：

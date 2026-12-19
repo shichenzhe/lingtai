@@ -1449,7 +1449,9 @@ async fn legacy_pending_cross_scope_proposal_is_not_cleaned() {
         (0, 0),
         "成员被存量提议引用 → dup 滤除，不产生新提议"
     );
-    assert_eq!(rep.skipped_dup, 2);
+    // 只认同库引用：alice 侧成员被滤除；bob 侧原件不再被 alice 库的提议
+    // 压制（重新获得升格资格——单候选不成簇，本轮仍不产提议）
+    assert_eq!(rep.skipped_dup, 1);
     assert_eq!(
         rep.reconciled_archived, 0,
         "M30 存量兼容：pending 提议不触发对账归档（人工批准前）"
@@ -1480,6 +1482,37 @@ async fn legacy_pending_cross_scope_proposal_is_not_cleaned() {
             "提议未批准，原件不得被对账归档"
         );
     }
+
+    // 人工批准这枚存量跨库提议之后：提议行所在库（alice）的原件照旧被
+    // 对账归档；bob 侧原件不被跨库指针归档（单候选不成簇，不触 LLM）
+    lt.set_status(&legacy.id, MemoryStatus::Active, "alice", "approve legacy")
+        .await
+        .unwrap();
+    let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat2, 50, false)
+        .await
+        .unwrap();
+    assert_eq!(rep.reconciled_archived, 1, "只归档同库原件");
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Archived,
+        "alice 库的原件照旧被对账归档"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&b.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Active,
+        "bob 库的原件不被跨库指针归档"
+    );
 }
 
 /// 把一条已有记忆置顶：照旧行重建待写入形态，只把置顶位置真。
@@ -1610,4 +1643,206 @@ async fn reconciliation_skips_pinned_originals() {
         log.contains(&pinned_orig.id) && log.contains("pinned"),
         "应有置顶原件跳过 debug 日志（含 id）：{log}"
     );
+}
+
+/// 一条 active semantic，sources 是指向 `targets` 各行 id 的 `lt:e:` 指针
+///（直接经存储层落库——存量行的形态不经门面）。
+async fn semantic_pointing(
+    lt: &Lingtai,
+    scope: &str,
+    title: &str,
+    body: &str,
+    targets: &[&Memory],
+) -> Memory {
+    lt.store
+        .add_memory(&NewMemory {
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: Some(title.into()),
+            body: body.into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: targets.iter().map(|m| format!("lt:e:{}", m.id)).collect(),
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// 批准对账只认同库指针：存量伪造行（mallory 库里的 active semantic，
+/// `lt:e:` 指向 bob 的原件）跑升格轮后，bob 的原件保持 active、伪造行
+/// 原样；同库对照——bob 库里指向另一条原件的 semantic 让那条原件照旧
+/// 被对账归档。改前：按 id 归档，不看 scope——伪造行指向谁、谁的原件
+/// 就被归档。
+#[tokio::test]
+async fn reconciliation_ignores_cross_scope_pointer_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t1 = upsert_transcript(&lt, "s-victim", "会话一内容").await;
+    std::thread::sleep(Duration::from_millis(2));
+    let t2 = upsert_transcript(&lt, "s-own", "会话二内容").await;
+    let victim = active_episodic_in_scope(
+        &lt,
+        "personal:bob",
+        "连接池治理乙",
+        "数据库连接经常耗尽，部署 pgbouncer 中间件缓解。",
+        &t1,
+    )
+    .await;
+    let own = active_episodic_in_scope(
+        &lt,
+        "personal:bob",
+        "索引治理",
+        "慢查询先看执行计划，再补覆盖索引并复查。",
+        &t2,
+    )
+    .await;
+    let forged = semantic_pointing(
+        &lt,
+        "personal:mallory",
+        "伪造的跨库规则",
+        "批 N 六级之前经写面造出的跨库指针行。",
+        &[&victim],
+    )
+    .await;
+    let _bob_rule = semantic_pointing(
+        &lt,
+        "personal:bob",
+        "索引治理规则",
+        "慢查询先看执行计划，再补覆盖索引并复查生效。",
+        &[&own],
+    )
+    .await;
+
+    // 单候选不成簇（clusters 只留 ≥2 名成员）：本轮不触 LLM
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+
+    assert_eq!(rep.reconciled_archived, 1, "只有同库原件被对账归档");
+    assert_eq!(
+        (rep.skipped_dup, rep.proposals_created),
+        (0, 0),
+        "跨库引用不算判重；单候选不成簇"
+    );
+    let got = lt
+        .store
+        .get_memory_quiet(&victim.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got.status,
+        MemoryStatus::Active,
+        "跨库指针不认：原件保持 active"
+    );
+    let got = lt.store.get_memory_quiet(&own.id).await.unwrap().unwrap();
+    assert_eq!(got.status, MemoryStatus::Archived, "同库指针照旧归档");
+    let got = lt
+        .store
+        .get_memory_quiet(&forged.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (got.status.clone(), got.scope.as_str()),
+        (MemoryStatus::Active, "personal:mallory"),
+        "伪造行原样"
+    );
+    assert!(
+        versions_of(dir.path(), &forged.id).is_empty(),
+        "伪造行不落版本"
+    );
+}
+
+/// 参与资格判重只认同库引用：bob 的两条近向量原件里有一条被 mallory
+/// 库的存量伪造行以 `lt:e:` 指着——改前它被判重滤除、剩下的单成员不
+/// 成簇，bob 的这条规则永远升不了格；改后两条都入候选、照常成簇，产物
+/// 落 bob 的库。
+#[tokio::test]
+async fn cross_scope_reference_does_not_mask_upgrade_eligibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let t1 = upsert_transcript(&lt, "s-b1", "会话一内容").await;
+    std::thread::sleep(Duration::from_millis(2));
+    let t2 = upsert_transcript(&lt, "s-b2", "会话二内容").await;
+    let b1 = active_episodic_in_scope(
+        &lt,
+        "personal:bob",
+        "连接池治理甲",
+        "数据库连接耗尽，用 pgbouncer 做中间件后缓解。",
+        &t1,
+    )
+    .await;
+    let b2 = active_episodic_in_scope(
+        &lt,
+        "personal:bob",
+        "连接池治理乙",
+        "数据库连接经常耗尽，部署 pgbouncer 中间件缓解。",
+        &t2,
+    )
+    .await;
+    lt.store
+        .upsert_vector(&b1.id, 2, &[0.99, 0.1])
+        .await
+        .unwrap();
+    lt.store
+        .upsert_vector(&b2.id, 2, &[0.98, 0.12])
+        .await
+        .unwrap();
+    let forged = semantic_pointing(
+        &lt,
+        "personal:mallory",
+        "伪造的跨库规则",
+        "批 N 六级之前经写面造出的跨库指针行。",
+        &[&b1],
+    )
+    .await;
+
+    let (_s, chat) = chat_returning(UPGRADE_TRUE).await;
+    let rep = upgrade_pass(Arc::clone(&lt), &chat, 50, false)
+        .await
+        .unwrap();
+
+    assert_eq!(rep.skipped_dup, 0, "跨库引用不算判重");
+    assert_eq!(
+        (rep.clusters_scanned, rep.proposals_created),
+        (1, 1),
+        "bob 的两条原件照常成簇升格"
+    );
+    let rule = semantics_of(&lt, MemoryStatus::Active)
+        .await
+        .into_iter()
+        .find(|m| m.scope == "personal:bob")
+        .expect("规则落在 bob 的库");
+    let mut want = vec![format!("lt:e:{}", b1.id), format!("lt:e:{}", b2.id)];
+    want.sort();
+    let mut got = rule.sources.clone();
+    got.sort();
+    assert_eq!(got, want, "产物指向簇内两条原件");
+    for m in [&b1, &b2] {
+        assert_eq!(
+            lt.store
+                .get_memory_quiet(&m.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MemoryStatus::Archived,
+            "同库规则的原件同轮被对账归档"
+        );
+    }
+    let got = lt
+        .store
+        .get_memory_quiet(&forged.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.status, MemoryStatus::Active, "伪造行原样");
 }
