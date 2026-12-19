@@ -715,6 +715,37 @@ impl MemServer {
     }
 }
 
+/// 非特权身份 `source_view` 的下钻前置：memory 条目先全判读权（按条目自带
+/// 的 scope），返回放行条目指向的行 id——调用方拿到它之后才逐行响读（下钻
+/// 算一次访问）。任一条无读权即整体拒绝，被指向的行一行都不触。
+fn permitted_pointees(
+    guard: &ScopeGuard,
+    entries: &[SourceEntry],
+) -> Result<Vec<String>, ErrorData> {
+    let mut permitted = Vec::new();
+    for e in entries {
+        if e.kind != "memory" {
+            continue;
+        }
+        match (e.id.as_deref(), e.scope.as_deref()) {
+            (Some(tid), Some(scope)) => {
+                authorize_row(guard, tid, scope, Role::Reader)?;
+                permitted.push(tid.to_string());
+            }
+            // 原件不在场的条目（memory_missing）：没有可判、可触的行
+            (None, None) => {}
+            // 带 id 缺 scope 不是任何构造器的产物：不判权的条目不得进应答
+            _ => {
+                return Err(ErrorData::internal_error(
+                    "source_view memory entry carries no scope; refusing to return it",
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(permitted)
+}
+
 // ---- 工具入参 schema（参数名即跨任务契约） ----
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -941,17 +972,11 @@ impl MemServer {
                     }
                 }
             }
-            // 记忆指针族条目逐条判读权（防 sources 手工植入他人指针后经聚合
-            // 下钻泄漏）：按条目自带的 scope 判，通过才回表触该行 recency——
-            // 下钻算被指向行一次访问，无读权的请求不触被指向行。
-            for e in &r.sources {
-                if e.kind != "memory" {
-                    continue;
-                }
-                if let (Some(tid), Some(scope)) = (e.id.as_deref(), e.scope.as_deref()) {
-                    authorize_row(&guard, tid, scope, Role::Reader)?;
-                    self.backend.get(tid).await.map_err(err_data)?;
-                }
+            // 记忆指针族条目先全判读权、后逐行响读（防 sources 手工植入他人
+            // 指针后经聚合下钻泄漏）：按条目自带的 scope 判——下钻算被指向行
+            // 一次访问，被拒的请求不触任何被指向行
+            for tid in permitted_pointees(&guard, &r.sources)? {
+                self.backend.get(&tid).await.map_err(err_data)?;
             }
         }
         Ok(resp)

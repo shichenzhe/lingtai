@@ -971,7 +971,7 @@ impl MemoryBackend for DirectBackend {
     /// `lt:promote:`/`lt:generalize:`）source 不进聚合。
     ///
     /// **M41毒指针隔离**：两分径的底账读失败（resolve_pointer
-    /// / get_memory 透传的 store Err——进程内回溯的「基础设施失败」）折
+    /// / get_memory_quiet 透传的 store Err——进程内回溯的「基础设施失败」）折
     /// kind=error entry 按指针隔离，不炸整聚合。direct 面无 Infra/Fatal
     /// 二分面：无 HTTP 越权信号（行级门在上折 missing），`Err` 恒基础设施
     /// 类（resolve_pointer 契约：Err 仅当底账读失败）。
@@ -1022,8 +1022,8 @@ impl MemoryBackend for DirectBackend {
             } else if let Some(tid) = memory_pointer_id(ptr) {
                 // lt:e: 簇指针——空 id 残形被 filter 拦下、走下方
                 // continue 跳过不进聚合（dream reconcile 同款跳过口径，
-                // 非条目也非查询）。get_memory 本就不管 status（archived
-                // 放行），无需额外改动。
+                // 非条目也非查询）。静默读同样不管 status（archived 放行），
+                // 无需额外改动。
                 // 族扩 lt:promote:/lt:generalize:（L1 晋升件
                 // →个人库原件 / L2 泛化件→项目库原件）——按 id 回表同径
                 // 同语义，三前缀共用本分径链（剥离收口 lib

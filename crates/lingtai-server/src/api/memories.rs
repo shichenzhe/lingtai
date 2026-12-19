@@ -58,12 +58,9 @@ fn memory_not_found(id: &str) -> Response {
         .into_response()
 }
 
-/// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对
-/// 在场条目出）。缺省分支先静默读、判 reader，通过后才 `lt.get` 触本行
-/// recency；带提案指针的行在 DTO 上回填 `proposal_target_pinned`（目标
-/// quiet 读，行不在或不在提案行的 scope 按 false——与列表面同语义）。
-/// `?at=` 是 additive 的 as-of 历史读（quiet、不带回填），在 DTO 之上组装
-/// `as_of` / `as_of_version`；空串 400、RFC3339 须带时区。键义见 docs/api.md。
+/// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对在场
+/// 条目出）；缺省分支静默读 → 判权 → 响读，提案行回填 `proposal_target_pinned`。
+/// `?at=` 是 additive 的 as-of 历史读（quiet、不带回填）。键义见 docs/api.md。
 pub(super) async fn get_memory(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -96,6 +93,10 @@ pub(super) async fn get_memory(
                 }
                 match st.lt.get(&id).await {
                     Ok(Some(m)) => {
+                        // 静默读与响读之间行被迁 scope：按响读到的现 scope 复判
+                        if let Some(d) = guard.denied(&m.scope, Role::Reader) {
+                            return d.rest();
+                        }
                         let mut dto = to_dto(&m);
                         // 目标 quiet 读（不触目标行 recency）；目标行不在、或不在提案
                         // 行的 scope（存量伪造行）都按无置顶位——不为他人的行泄露那 1
@@ -1231,10 +1232,8 @@ pub(super) async fn upsert_by_source(
                          keeping server version (skipped_stale)");
                     return Ok(UpsertAction::SkippedStale(old));
                 }
-                let mut sources = old.sources.clone();
-                if !sources.contains(&req.source) {
-                    sources.push(req.source.clone());
-                }
+                // 判存按 source 精确命中才算既有行，sources 原样沿用
+                let sources = old.sources.clone();
                 let merged = NewMemory {
                     type_,
                     scope,

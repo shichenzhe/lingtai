@@ -2919,6 +2919,108 @@ async fn upsert_by_source_bad_payload_is_4xx_and_embed_failure_not_fatal() {
     }
 }
 
+/// 判存探测不触 recency；配了 embedder 时只有重嵌的两臂（新建 / 更新）经
+/// 响读刷新 last_accessed_at——内容相同与 stale 跳过两臂不重嵌、也不触。
+#[tokio::test]
+async fn upsert_by_source_touches_recency_only_where_it_reembeds() {
+    let dir = DataDir::new();
+    let server = MockServer::start().await;
+    // 只有重嵌的两臂会打嵌入端点：更新臂一次、新建臂一次
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    let m = upsert_seed(&lt, "file:memories/arms.md", "服务端正文").await;
+    assert_eq!(
+        last_accessed(&lt, &m.id).await,
+        None,
+        "夹具自证：播种不经读面"
+    );
+
+    // 内容相同 no-op：不重嵌、不触
+    let v = push_upsert(&app, "file:memories/arms.md", "服务端正文", fresh_mtime()).await;
+    assert_eq!(
+        (v["created"].as_bool(), v["skipped_stale"].as_bool()),
+        (Some(false), Some(false)),
+        "{v}"
+    );
+    assert_eq!(last_accessed(&lt, &m.id).await, None, "no-op 臂不触");
+
+    // stale 跳过：不重嵌、不触
+    let v = push_upsert(&app, "file:memories/arms.md", "过时的推送正文", 1000.0).await;
+    assert_eq!(v["skipped_stale"], true, "{v}");
+    assert_eq!(last_accessed(&lt, &m.id).await, None, "stale 跳过臂不触");
+
+    // 更新臂：落库后重嵌，重嵌是一次响读——现状如实
+    let v = push_upsert(
+        &app,
+        "file:memories/arms.md",
+        "第二版文件正文",
+        fresh_mtime(),
+    )
+    .await;
+    assert_eq!(
+        (v["created"].as_bool(), v["skipped_stale"].as_bool()),
+        (Some(false), Some(false)),
+        "{v}"
+    );
+    assert!(
+        last_accessed(&lt, &m.id).await.is_some(),
+        "更新臂重嵌经响读，触该行 last_accessed_at"
+    );
+
+    // 新建臂同理：新行一落库就带上访问时刻
+    let v = push_upsert(
+        &app,
+        "file:memories/arms-new.md",
+        "另一份文件正文",
+        fresh_mtime(),
+    )
+    .await;
+    assert_eq!(v["created"], true, "{v}");
+    assert!(
+        last_accessed(&lt, v["id"].as_str().unwrap())
+            .await
+            .is_some(),
+        "新建臂重嵌经响读"
+    );
+    server.verify().await;
+}
+
+/// upsert-by-source 的最小请求体（scope 同 upsert_seed），返回应答 JSON。
+async fn push_upsert(
+    app: &axum::Router,
+    source: &str,
+    body: &str,
+    mtime: f64,
+) -> serde_json::Value {
+    let resp = post_json(
+        app,
+        "/api/memories/upsert-by-source",
+        &format!(
+            r#"{{"source":"{source}","title":"服务端标题","body":"{body}","type":"episodic","scope":"personal:hjx","tags":["auto-memory"],"mtime":{mtime}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    json_body(resp).await
+}
+
+/// 行的最近访问时刻（静默读，自身不触 recency）。
+async fn last_accessed(lt: &Lingtai, id: &str) -> Option<String> {
+    lt.store
+        .get_memory_quiet(id)
+        .await
+        .unwrap()
+        .expect("条目在场")
+        .last_accessed_at
+}
+
 /// T-C3 残留断言：连续提交 + 索引读（原泄漏复现形态——tantivy 池线程异步
 /// 收尾把 TempDir 的一次性清理挤掉）后，DataDir 守卫 drop 应把数据目录
 /// （lingtai.db + index/ + WAL 边车）整体清干净，不往 TMPDIR 漏目录。

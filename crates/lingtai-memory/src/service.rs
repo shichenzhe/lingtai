@@ -187,8 +187,8 @@ impl<'a> MemoryService<'a> {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
-        // upsert 更新臂并入的 source 出自客户端，是现状唯一会动 sources 的
-        // 编辑面；静默读旧值只为比对，不触行 recency
+        // 调用方并入的提案指针若不在旧值里即拒——现状的编辑面（PATCH、upsert
+        // 更新臂）都沿用旧 sources，这里是纵深；静默读旧值只为比对，不触行 recency
         if m.sources.iter().any(|s| is_reserved_proposal_pointer(s))
             && let Some(old) = self.store.memories().get_memory_quiet(id).await?
             && let Some(entry) = m

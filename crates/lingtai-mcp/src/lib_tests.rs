@@ -949,6 +949,106 @@ mod m76_direct_clamp_tests {
         }
     }
 
+    /// 多指针行被整体拒绝时不触任何被指向行：条目先全判、后逐行响读——排在
+    /// 被拒条目前面、本就可读的那一行也不触（「判一条触一条」会先触它）。
+    #[tokio::test]
+    async fn source_view_denied_drilldown_touches_no_pointee_of_a_multi_pointer_row() {
+        let (srv, lt, _dir) = server().await;
+        let bob = id("bob", false);
+        let own = seed(&lt, "personal:bob", "bob 自己的原件。", vec![]).await;
+        let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        let crafted = seed(
+            &lt,
+            "personal:bob",
+            "本人行带本人指针与植入的他人指针。",
+            vec![format!("lt:e:{}", own.id), format!("lt:e:{}", alice_mem.id)],
+        )
+        .await;
+        assert_eq!(
+            last_accessed(&lt, &own.id).await,
+            None,
+            "夹具自证：起初未触 recency"
+        );
+
+        assert_denied(
+            srv.source_view(
+                Parameters(SourceViewParams {
+                    id: crafted.id.clone(),
+                }),
+                bob.clone(),
+            )
+            .await,
+            "多指针行里的他人指针",
+        );
+        assert_eq!(
+            last_accessed(&lt, &own.id).await,
+            None,
+            "被拒的下钻不触任何被指向行——包括排在前面、本就可读的那一行"
+        );
+        assert_eq!(last_accessed(&lt, &alice_mem.id).await, None);
+
+        // 对照臂：只带本人指针的行放行，被指向行算一次访问
+        let legit = seed(
+            &lt,
+            "personal:bob",
+            "bob 自己的升格产物。",
+            vec![format!("lt:e:{}", own.id)],
+        )
+        .await;
+        srv.source_view(
+            Parameters(SourceViewParams {
+                id: legit.id.clone(),
+            }),
+            bob,
+        )
+        .await
+        .unwrap()
+        .0
+        .expect("本人指针聚合");
+        assert!(
+            last_accessed(&lt, &own.id).await.is_some(),
+            "放行的下钻触被指向行 recency"
+        );
+    }
+
+    /// 下钻前置对「带 id 缺 scope」的 memory 条目不放行（fail-closed）：它不是
+    /// 任何构造器的产物，但不判权的条目不得进应答；原件不在场的条目（两键都
+    /// 不带）没有可判、可触的行，照常跳过。
+    #[tokio::test]
+    async fn source_view_memory_entry_without_scope_is_refused() {
+        let (srv, lt, _dir) = server().await;
+        let bob = id("bob", false);
+        let guard = srv.access(&bob).await.unwrap();
+
+        async fn entry_of(srv: &MemServer, m: &Memory) -> SourceEntry {
+            let dto = srv.backend.get(&m.id).await.unwrap().expect("行在场");
+            SourceEntry::memory(&format!("lt:e:{}", m.id), &dto)
+        }
+        let own = seed(&lt, "personal:bob", "bob 自己的原件。", vec![]).await;
+        let alien = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        let own_entry = entry_of(&srv, &own).await;
+        let alien_entry = entry_of(&srv, &alien).await;
+        let mut scopeless = own_entry.clone();
+        scopeless.scope = None;
+
+        // 完整条目：本人行放行并点名；他人行拒绝
+        assert_eq!(
+            permitted_pointees(&guard, &[own_entry]).unwrap(),
+            vec![own.id.clone()]
+        );
+        assert!(
+            permitted_pointees(&guard, &[alien_entry]).is_err(),
+            "他人行拒绝"
+        );
+        // 原件不在场（memory_missing）：没有可判、可触的行
+        let missing =
+            SourceEntry::memory_missing("lt:e:01MISSING0000000000000", NOTE_MEMORY_MISSING);
+        assert!(permitted_pointees(&guard, &[missing]).unwrap().is_empty());
+        // 带 id 缺 scope：不放行
+        let err = permitted_pointees(&guard, &[scopeless]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{err}");
+    }
+
     /// 矩阵 6（零漂移锚）：IdentityPart(None) → 现状——memory_add 任意 scope
     /// 自由声明、缺省回填 default、memory_get 任意 id 自由（无鉴权/direct
     /// 单测形态全走本臂，R-M76-6）。
