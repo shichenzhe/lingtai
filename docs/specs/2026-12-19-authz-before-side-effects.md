@@ -2,7 +2,7 @@
 
 > 状态：规格（2026-12-19；基线 main `9b9309e1`；分支 `authz-before-side-effects`；实施计划 `docs/superpowers/plans/2026-12-19-authz-before-side-effects.md`；读数见 §四）
 
-`last_accessed_at` 是检索加权的 recency 输入，而取它的读口有两个：响读（`get_memory`，先 `UPDATE last_accessed_at = now` 再 SELECT）与静默读（`get_memory_quiet`）。批 N 六级把 REST 单条 GET、`source_view` 的回表与 upsert 的判存探测改成了先判权、后响读，并记下三处同形态的欠账；本批把这些欠账收掉，并把四类「不是用户访问、却算了一次访问」的维护性读改成静默读：重嵌（含离线回填）、审阅队列的侧记忆快照、dream 横向对账的近邻回表、图谱命中的溯源状态回表。整批 wire 零变化——路由、状态码、应答体、MCP 工具 schema、存储契约都不动，动的只是取行次序与读口。
+`last_accessed_at` 是检索加权的 recency 输入，而取它的读口有两个：响读（`get_memory`，先 `UPDATE last_accessed_at = now` 再 SELECT）与静默读（`get_memory_quiet`）。批 N 六级把 REST 单条 GET、`source_view` 的回表与 upsert 的判存探测改成了先判权、后响读，并记下三处同形态的欠账；本批把这些欠账收掉，并把四类「不是用户访问、却算了一次访问」的维护性读改成静默读：重嵌（含离线回填）、审阅队列的侧记忆快照、dream 横向对账的近邻回表、图谱命中的溯源状态回表。整批 wire 零变化——路由、状态码、应答体、MCP 工具 schema、存储契约都不动，动的只是取行次序与读口；唯一的例外记在 §三（`source_view` 下钻里那次只承担副作用的读失败，应答从整体报错变成正常聚合应答）。
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `9b9309e1`）
 
@@ -54,7 +54,7 @@
   7. dream 横向对账不再触近邻行；
   8. 图谱命中不再触溯源行。
 - **不做**：检索回表三处逐命中响读（触的正是命中行——改静默要先找到不与异步回写赛跑的确定性断言，另开）；`memory_add` 的 `sources` 参数描述（prompt 面）；`/status` 对目标行再判 Admin + 留痕（批 N 四级遗留）；存量伪造行巡检与批量处置；畸形 4+ 段 scope 的修法；保留期豁免按 owner 绑定；画像轮窄窗；网关形态 `source` 的回表（仍经 REST 单条 GET，服务端已先判权）；按 id 的 404 / 403 之差（不在场恒 404 / null，不泄漏在场性——现状）。
-- **wire 零变化**：路由、状态码、应答体、MCP 工具 schema、存储契约签名、schema 与迁移都不动。`MemoryBackend` 加口是 lingtai-mcp 的 pub trait，仓内只有 direct / rest 两个实现位。
+- **wire 零变化**：路由、状态码、应答体、MCP 工具 schema、存储契约签名、schema 与迁移都不动。`MemoryBackend` 加口是 lingtai-mcp 的 pub trait，仓内只有 direct / rest 两个实现位。例外一处：`source_view` 放行后的下钻读失败，应答由 `internal_error` 整体报错变成正常聚合应答（上面第 6 条）——失败路径上的应答变化，成功应答不变；冻结契约档案第 17 条 (d) 同记。
 - **静默读与响读之间的窄窗**：行在两次读之间被迁 scope——按响读到的现 scope 复判（与批 N 六级单条 GET 同款）；复判不过时那一行已被触一次，接受。
 - **行为门**：不涉及 LLM prompt / 解析。第 4 条是检索可见性变化，证据 = 调用面普查（事实 5）+ 桩 embedder 的两后端集成用例 + 排序函数不变（只换了时间戳的来路）；不跑真模型——标准仪器是纯 BM25、不配 embedder，重嵌路径在它上面是空转；混合检索矩阵臂（真 embedder）不重跑，如实记档。
 - **不动的面**：Web UI（`static/` 与 Web 路由文件零改动）、dream 各 pass 的产出（横向对账只换读口，判定与动作不变）、CLI。
