@@ -876,7 +876,7 @@ Expected: clippy 零告警。
 
 **Files:**
 - Modify: `crates/lingtai-search/src/engine.rs`（`embed_memory` 的取行 + rustdoc）
-- Test: `crates/lingtai-memory/tests/backfill_matrix.rs`（1 条 → 2 条，抽出共享夹具 `matrix_memory`）、`crates/lingtai-server/tests/serve.rs`（既有用例改名并改两处断言，条数不变 98）
+- Test: `crates/lingtai-memory/tests/backfill_matrix.rs`（1 条 → 2 条，抽出共享夹具 `matrix_memory`）、`crates/lingtai-server/tests/serve.rs`（既有用例改名并改两处断言，条数不变 104）
 
 **Interfaces:**
 - Consumes: 既有 `MemoriesRef::get_memory_quiet`（`crates/lingtai-store/src/views.rs:133`）。
@@ -998,7 +998,7 @@ async fn embed_paths_leave_last_accessed_untouched_across_backends() {
 }
 ```
 
-`crates/lingtai-server/tests/serve.rs`：既有用例（`:2919` 起，函数名在 `:2922`）五处改动——
+`crates/lingtai-server/tests/serve.rs`：既有用例（`:2922` 起，函数名在 `:2925`）五处改动——
 
 (1c) rustdoc 与函数名
 
@@ -1110,8 +1110,8 @@ Expected: clippy 零告警。
 
 **Files:**
 - Modify: `crates/lingtai-dream/src/cross_check.rs`（`:279-282` 近邻取行）
-- Modify: `crates/lingtai-graph/src/service.rs`（`:204-210` 溯源状态取行）
-- Test: `crates/lingtai-dream/tests/cross_check.rs`（19 条 → 20 条）、`crates/lingtai-graph/tests/graph_hits.rs`（9 条 → 10 条）
+- Modify: `crates/lingtai-graph/src/service.rs`（`:206-211` 溯源状态取行）
+- Test: `crates/lingtai-dream/tests/cross_check.rs`（19 条 → 20 条）、`crates/lingtai-graph/tests/graph_hits.rs`（10 条 → 11 条）
 
 **Interfaces:**
 - Consumes: 既有 `StoreBackend::get_memory_quiet`。
