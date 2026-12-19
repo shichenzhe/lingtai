@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust（edition 2024 / 1.91）、rusqlite（bundled，JSON1 `json_each`）、sqlx / PostgreSQL（`jsonb`）、wiremock（dream 集成测试的假 chat）。
 
-**Spec:** `docs/specs/2026-12-19-lt-consumer-scope-guard.md`
+**Spec:** `docs/archive/specs/2026-12-19-lt-consumer-scope-guard.md`
 
 ## Global Constraints
 

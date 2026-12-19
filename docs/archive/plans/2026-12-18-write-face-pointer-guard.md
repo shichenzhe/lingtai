@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust（edition 2024 / 1.91）、axum、rmcp、tokio 测试。
 
-**Spec:** `docs/specs/2026-12-18-write-face-pointer-guard.md`
+**Spec:** `docs/archive/specs/2026-12-18-write-face-pointer-guard.md`
 
 ## Global Constraints
 
@@ -1046,7 +1046,7 @@ rtk proxy git -C <检出> status --short
 - Modify: `docs/configuration.md`、`docs/configuration.zh-CN.md`（`auto_approve_min_confidence` 行）
 - Modify: `docs/frozen-contracts.md`、`docs/frozen-contracts.zh-CN.md`（第 14 条后加第 15 条）
 - Modify: `docs/specs/README.md`（现存文件表加本批行）
-- Modify: `docs/specs/2026-12-18-pinned-apply-precondition.md`（§七-1 补更正与去向）
+- Modify: `docs/archive/specs/2026-12-18-pinned-apply-precondition.md`（§七-1 补更正与去向）
 
 **Interfaces:**
 - Consumes:
@@ -1241,7 +1241,7 @@ and the guard keeps that scope equal to the target's.
 ````
 
 
-第 17 处 —— 文件：`docs/specs/2026-12-18-pinned-apply-precondition.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 17 处 —— 文件：`docs/archive/specs/2026-12-18-pinned-apply-precondition.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 `/status` 在 apply 前对目标行 scope 再判 Admin（403，顺带收掉存在性探测）；越权尝试留痕。
@@ -2409,7 +2409,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 21 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 21 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 对裸前缀（空 id 残形）与双前缀答 `None`——按它判会漏掉这两种形态，写面须按**前缀**拒。
@@ -2420,7 +2420,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 22 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 22 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 、upsert-by-source 新建臂（`api/memories.rs:1280`）、CLI、dream 五处。
@@ -2431,7 +2431,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 23 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 23 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 `update` 的其余调用方是 dream 的 profile 更新，不涉及提案指针。
@@ -2442,7 +2442,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 24 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 24 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 7. 错误映射现成：`CoreError::Invalid` → REST 400（`api/mod.rs:379`）、MCP `invalid_params`（`mcp/src/lib.rs:516`）。
@@ -2453,7 +2453,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 25 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 25 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 （静默读旧值只为比对，不触行 recency）；旧值自带的照常保留
@@ -2464,7 +2464,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 26 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 26 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 由「落 pending（或并入既有行）」变为 400 / 工具错，文案点名该条目。
@@ -2476,7 +2476,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 27 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 27 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 - 只拒两个提案指针前缀；`lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:` 与普通串照常。
@@ -2487,7 +2487,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 28 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 28 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 - 不做、记后续账：`/status` 在 apply 前对目标行再判 Admin（入站已拒，探测需要一枚存量伪造行）；越权尝试留痕（入站拒绝是入参校验失败，按业界惯例不进安全审计）；存量伪造行的巡检。
@@ -2499,7 +2499,7 @@ the guard makes that scope the target's; a mismatch answers 422 — the remainin
 ````
 
 
-第 29 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 29 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 - 整分支终审：见本节末。
@@ -3176,7 +3176,7 @@ Expected: 全 killed；survives 的逐条裁定（等价变异写明理由）
 
 共 14 处：
 
-第 1 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 1 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 **只保留提案两族**是裁定（终审 Minor M-9 入档）：它们是单开互斥与 apply 的判据；其余 `lt:` 族客户端可写，伪造只伤伪造者自己的行——指针回溯按承载行的属主 / 请求者收窄，dream 侧只动承载行（architecture 两语的已知边界）。
@@ -3187,7 +3187,7 @@ Expected: 全 killed；survives 的逐条裁定（等价变异写明理由）
 ````
 
 
-第 2 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 2 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 （`mcp/src/lib.rs:1012`、`direct.rs:261` / `:727`）
@@ -3198,7 +3198,7 @@ Expected: 全 killed；survives 的逐条裁定（等价变异写明理由）
 ````
 
 
-第 3 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 3 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 - 存量伪造行（终审 I-2）：不动数据；批准仍由 apply 守卫拦，但其余旁效对存量行持续成立——留属主待审队列、跨 scope 占目标的单开互斥（互斥查询不看 scope，目标所在 scope 的 admin 无权解除）、`proposal_target_pinned` 回填读目标（1 bit，归档也消不掉）。两条读路径的修复与巡检记 §七，紧随其后另开一批。
@@ -3209,7 +3209,7 @@ Expected: 全 killed；survives 的逐条裁定（等价变异写明理由）
 ````
 
 
-第 4 处 —— 文件：`docs/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 4 处 —— 文件：`docs/archive/specs/2026-12-18-write-face-pointer-guard.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
 顺带让带保留指针的长正文不再先花一次抽取调用（终审 Minor M-6）。领域咽口保留作纵深。次序同 REST save：授权门在前。
@@ -3223,7 +3223,7 @@ Expected: 全 killed；survives 的逐条裁定（等价变异写明理由）
 第 5 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
-but its other side effects remain — it sits in its owner's pending review queue, holds the one-open-proposal mutex on its target whichever scope that target is in, and the `proposal_target_pinned` backfill still reads the target for it (one bit). The read paths are on the follow-up list (spec `docs/specs/2026-12-18-write-face-pointer-guard.md` §7).
+but its other side effects remain — it sits in its owner's pending review queue, holds the one-open-proposal mutex on its target whichever scope that target is in, and the `proposal_target_pinned` backfill still reads the target for it (one bit). The read paths are on the follow-up list (spec `docs/archive/specs/2026-12-18-write-face-pointer-guard.md` §7).
 ````
 
 ````md
@@ -3234,7 +3234,7 @@ but its other side effects remain — a pending one sits in its owner's review q
 第 6 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````md
-但其余旁效还在——它留在属主的待审队列里、占着目标行上的单开互斥（不论目标在哪个 scope）、单条与列表的 `proposal_target_pinned` 回填仍会为它读目标（1 bit）。两条读路径的修复记在后续账（规格 `docs/specs/2026-12-18-write-face-pointer-guard.md` §七）。
+但其余旁效还在——它留在属主的待审队列里、占着目标行上的单开互斥（不论目标在哪个 scope）、单条与列表的 `proposal_target_pinned` 回填仍会为它读目标（1 bit）。两条读路径的修复记在后续账（规格 `docs/archive/specs/2026-12-18-write-face-pointer-guard.md` §七）。
 ````
 
 ````md

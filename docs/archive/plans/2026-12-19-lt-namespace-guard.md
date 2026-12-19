@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust（edition 2024 / 1.91）、axum、rmcp、sqlx / rusqlite、Playwright（`scripts/ui-verify`）。
 
-**Spec:** `docs/specs/2026-12-19-lt-namespace-guard.md`
+**Spec:** `docs/archive/specs/2026-12-19-lt-namespace-guard.md`
 
 ## Global Constraints
 
@@ -3532,7 +3532,7 @@ the two proposal routes, `POST /api/conflicts/{id}/resolve`). upsert-by-source h
 - [ ] **Step 6.6：提交文档与计划**
 
 ```bash
-git -C <检出> add docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/superpowers/plans/2026-12-19-lt-namespace-guard.md
+git -C <检出> add docs/api.md docs/api.zh-CN.md docs/architecture.md docs/architecture.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md docs/archive/plans/2026-12-19-lt-namespace-guard.md
 git -C <检出> commit -F /tmp/lt-n6-ctrl/msg-6b.txt
 rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
 rtk proxy git -C <检出> status --short
@@ -3686,7 +3686,7 @@ Expected: 全绿（对照臂在现状上即绿；G11——重嵌在没配 embedd
 - [ ] **Step 6.9：提交复审尾项（文档、注释与用例对照臂）**
 
 ```bash
-git -C <检出> add docs/api.md docs/api.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md crates/lingtai-memory/src/service.rs crates/lingtai-mcp/src/source_view.rs crates/lingtai-server/tests/serve.rs docs/superpowers/plans/2026-12-19-lt-namespace-guard.md
+git -C <检出> add docs/api.md docs/api.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md crates/lingtai-memory/src/service.rs crates/lingtai-mcp/src/source_view.rs crates/lingtai-server/tests/serve.rs docs/archive/plans/2026-12-19-lt-namespace-guard.md
 git -C <检出> commit -F /tmp/lt-n6-ctrl/msg-6c.txt
 rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
 rtk proxy git -C <检出> status --short

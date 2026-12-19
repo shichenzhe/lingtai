@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust（rusqlite / sqlx 双后端、axum handler、集成测试）；原生 ES Module 前端（零构建链）；`scripts/ui-verify.sh`（playwright-core 无头 Chromium）。
 
-**Spec:** `docs/specs/2026-12-18-pinned-apply-precondition.md`
+**Spec:** `docs/archive/specs/2026-12-18-pinned-apply-precondition.md`
 
 ## Global Constraints
 
@@ -1834,7 +1834,7 @@ Expected: 退出码 0；`231 / 231`，8d 四条两形态 PASS。
 - [ ] **Step 10：提交**
 
 ```bash
-git -C /private/tmp/lt-n4-wt add crates/lingtai-memory scripts/ui-verify/suite-pages.cjs docs/superpowers/plans/2026-12-18-pinned-apply-precondition.md
+git -C /private/tmp/lt-n4-wt add crates/lingtai-memory scripts/ui-verify/suite-pages.cjs docs/archive/plans/2026-12-18-pinned-apply-precondition.md
 git -C /private/tmp/lt-n4-wt commit -m "fix(review): 任务审查修复轮——写面自带的提案指针行不进用户写入面自动审（关掉「置信度自动批」绕过置顶前置条件的既有旁路，恒留 pending 人审）+ 用例；审计位注释点明两条自动路径都进不到置顶目标；浏览器级 8d 取提示文本改成等待与取值同一次页面内求值（去偶发假红窗口）（批 N 四级 任务 6）"
 git -C /private/tmp/lt-n4-wt log --oneline -2 | cut -c1-90
 git -C /private/tmp/lt-n4-wt status --short
@@ -2185,7 +2185,7 @@ Expected: M8 两条 killed（行为红同 Step 4）；全量门 `ALL PASS`、**2
 - [ ] **Step 15：提交**
 
 ```bash
-git -C /private/tmp/lt-n4-wt add crates/lingtai-store crates/lingtai-memory docs/superpowers/plans/2026-12-18-pinned-apply-precondition.md
+git -C /private/tmp/lt-n4-wt add crates/lingtai-store crates/lingtai-memory docs/archive/plans/2026-12-18-pinned-apply-precondition.md
 git -C /private/tmp/lt-n4-wt commit -m "fix(security): apply 事务内的「提案行与目标同 scope」守卫——写面 sources 可自带提案指针、批准权查的是提案行所在 scope，跨 scope 的伪造提案行被本 scope 的 admin 批准后会改写别处的记忆（基线既有的越界面）；两后端在目标读之后比对 scope（不同 → IllegalTransition / 422，提案与目标都不动）+ 双后端用例与门面回归用例；apply 的 rustdoc 压回 ≤3 行"
 git -C /private/tmp/lt-n4-wt log --oneline -2 | cut -c1-90
 git -C /private/tmp/lt-n4-wt status --short
@@ -2421,7 +2421,7 @@ Expected: M5 / M6 / M8a / M8b 全部 killed；全量门 `ALL PASS`、**2450 / 0 
 - [ ] **Step 13：提交**
 
 ```bash
-git -C /private/tmp/lt-n4-wt add crates docs/superpowers/plans/2026-12-18-pinned-apply-precondition.md
+git -C /private/tmp/lt-n4-wt add crates docs/archive/plans/2026-12-18-pinned-apply-precondition.md
 git -C /private/tmp/lt-n4-wt commit -m "fix(review): 整分支终审修复波次——详情页把置顶位快照与弹框文案放在同一段同步代码里（请求体不再在确认之后读 state.m）；自动审对预期的 Stale 单列 info 不升 warn；审计位注释口径收窄（知情确认以请求是否带键为准，不以 actor 为准）；apply 契约 / 请求体 rustdoc 压回 ≤3 行、指针指向架构与接口文档；修复轮用例补 memories.added 断言；门面新 rustdoc 前补空行"
 git -C /private/tmp/lt-n4-wt log --oneline -3 | cut -c1-90
 git -C /private/tmp/lt-n4-wt status --short
