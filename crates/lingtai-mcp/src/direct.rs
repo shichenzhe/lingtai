@@ -9,7 +9,7 @@
 //! （spec §A4-2）：`source`（source_view）进程内回溯——记忆行经
 //! `get_memory` 后逐 `lt:t:` 指针 `resolve_pointer`（两代指针分径在 core
 //! 单点），行级 owner 门自查（T2 修复的同款门：direct 面无 HTTP 层守卫
-//! 必须自带）。扩 `lt:e:` 簇指针：`get_memory` 按 id 取关联记忆行
+//! 必须自带）。扩 `lt:e:` 簇指针：静默读按 id 取关联记忆行
 //! （archived 亦可）聚合概要条目，不递归。
 //! 记忆指针族扩 `lt:promote:`/`lt:generalize:`（L1 晋升件→
 //! 个人库原件 / L2 泛化件→项目库原件），按 id 回表同径。

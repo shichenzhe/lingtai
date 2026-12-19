@@ -2098,7 +2098,7 @@ Expected: 编译失败（E0609：`SourceEntry` 没有 `scope` 字段）——红
 
 - [ ] **Step 4.2：转绿：`SourceEntry` 加 `scope`（memory 构造带值、其余五处 None）；直连形态回表改静默读；工具层按条目 scope 判读权，通过后才 `backend.get`；存储层测试替身的读失败毒针加进 `get_memory_quiet`（回表改走静默读后原注入点失效，用例断言不动）**
 
-共 10 处：
+共 13 处：
 
 第 1 处 —— 文件：`crates/lingtai-mcp/src/source_view.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
@@ -2261,6 +2261,87 @@ match self.lt.store.get_memory_quiet(tid).await {
 
 ````rust
 /// 底账读失败（lt:e: 分径，静默读回表）同款隔离：毒簇指针 → error
+````
+
+
+第 11 处 —— 文件：`crates/lingtai-mcp/src/direct.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+//! 必须自带）。扩 `lt:e:` 簇指针：`get_memory` 按 id 取关联记忆行
+````
+
+````rust
+//! 必须自带）。扩 `lt:e:` 簇指针：静默读按 id 取关联记忆行
+````
+
+
+第 12 处 —— 文件：`crates/lingtai-mcp/tests/direct.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+/// 委托包装（失败注入专用，沿 core lib.rs 测试 TouchFail 先例）：
+/// `latest_transcript_for` 命中 `poison_session`、`get_memory` 命中
+/// `poison_memory_id` → Err（注入口径），其余全量转发真实 sqlite 后端
+/// ——direct 面回溯的「基础设施失败」= 底账读失败（无 HTTP 层），注入即
+/// 模拟 rest 面 5xx 的同类。
+````
+
+````rust
+/// 委托包装（失败注入专用，沿 core lib.rs 测试 TouchFail 先例）：
+/// `latest_transcript_for` 命中 `poison_session`、`get_memory` 与
+/// `get_memory_quiet` 命中 `poison_memory_id` → Err（注入口径），其余全量
+/// 转发真实 sqlite 后端——direct 面回溯的「基础设施失败」= 底账读失败
+/// （无 HTTP 层），注入即模拟 rest 面 5xx 的同类。
+````
+
+
+第 13 处 —— 文件：`crates/lingtai-mcp/src/lib_tests.rs`——找到下面这段锚点（须恰出现一次），在它**之后**插入下面的文本：
+
+````rust
+            "被拒的那次始终没触"
+        );
+    }
+````
+
+````rust
+
+    /// 特权与无身份的下钻不触被指向行（直连形态的只读旁效，如实入档）：
+    /// 工具层对这两类身份不做逐条判权、也不回表响读，回表本身走静默读——
+    /// 此前回表是响读，会触一次。
+    #[tokio::test]
+    async fn source_view_privileged_drilldown_does_not_touch_recency() {
+        let (srv, lt, _dir) = server().await;
+        let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        let crafted = seed(
+            &lt,
+            "personal:bob",
+            "本人行植入他人指针。",
+            vec![format!("lt:e:{}", alice_mem.id)],
+        )
+        .await;
+        assert_eq!(
+            last_accessed(&lt, &alice_mem.id).await,
+            None,
+            "夹具自证：起初未触 recency"
+        );
+        for (who, root) in [("超管", id("root", true)), ("无身份", IdentityPart(None))] {
+            let r = srv
+                .source_view(
+                    Parameters(SourceViewParams {
+                        id: crafted.id.clone(),
+                    }),
+                    root,
+                )
+                .await
+                .unwrap()
+                .0;
+            assert!(r.is_some(), "{who}：下钻照常聚合");
+            assert_eq!(
+                last_accessed(&lt, &alice_mem.id).await,
+                None,
+                "{who}：下钻不触被指向行 last_accessed_at"
+            );
+        }
+    }
 ````
 
 

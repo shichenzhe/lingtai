@@ -910,6 +910,45 @@ mod m76_direct_clamp_tests {
         );
     }
 
+    /// 特权与无身份的下钻不触被指向行（直连形态的只读旁效，如实入档）：
+    /// 工具层对这两类身份不做逐条判权、也不回表响读，回表本身走静默读——
+    /// 此前回表是响读，会触一次。
+    #[tokio::test]
+    async fn source_view_privileged_drilldown_does_not_touch_recency() {
+        let (srv, lt, _dir) = server().await;
+        let alice_mem = seed(&lt, "personal:alice", "alice 的记忆原文。", vec![]).await;
+        let crafted = seed(
+            &lt,
+            "personal:bob",
+            "本人行植入他人指针。",
+            vec![format!("lt:e:{}", alice_mem.id)],
+        )
+        .await;
+        assert_eq!(
+            last_accessed(&lt, &alice_mem.id).await,
+            None,
+            "夹具自证：起初未触 recency"
+        );
+        for (who, root) in [("超管", id("root", true)), ("无身份", IdentityPart(None))] {
+            let r = srv
+                .source_view(
+                    Parameters(SourceViewParams {
+                        id: crafted.id.clone(),
+                    }),
+                    root,
+                )
+                .await
+                .unwrap()
+                .0;
+            assert!(r.is_some(), "{who}：下钻照常聚合");
+            assert_eq!(
+                last_accessed(&lt, &alice_mem.id).await,
+                None,
+                "{who}：下钻不触被指向行 last_accessed_at"
+            );
+        }
+    }
+
     /// 矩阵 6（零漂移锚）：IdentityPart(None) → 现状——memory_add 任意 scope
     /// 自由声明、缺省回填 default、memory_get 任意 id 自由（无鉴权/direct
     /// 单测形态全走本臂，R-M76-6）。

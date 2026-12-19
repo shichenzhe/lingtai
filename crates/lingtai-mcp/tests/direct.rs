@@ -1071,10 +1071,10 @@ async fn direct_source_view_mixed_kinds_return_both_entries() {
 // ---- M41（R-M41-1）：source_view 毒指针 per-entry 错误隔离（底账读失败注入） ----
 
 /// 委托包装（失败注入专用，沿 core lib.rs 测试 TouchFail 先例）：
-/// `latest_transcript_for` 命中 `poison_session`、`get_memory` 命中
-/// `poison_memory_id` → Err（注入口径），其余全量转发真实 sqlite 后端
-/// ——direct 面回溯的「基础设施失败」= 底账读失败（无 HTTP 层），注入即
-/// 模拟 rest 面 5xx 的同类。
+/// `latest_transcript_for` 命中 `poison_session`、`get_memory` 与
+/// `get_memory_quiet` 命中 `poison_memory_id` → Err（注入口径），其余全量
+/// 转发真实 sqlite 后端——direct 面回溯的「基础设施失败」= 底账读失败
+/// （无 HTTP 层），注入即模拟 rest 面 5xx 的同类。
 struct TraceFail {
     inner: Arc<dyn lingtai_store::backend::StoreBackend>,
     poison_session: String,
