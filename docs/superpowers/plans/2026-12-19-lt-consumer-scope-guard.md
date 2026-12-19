@@ -495,7 +495,7 @@ async fn reconciliation_ignores_cross_scope_pointer_rows() {
         &lt,
         "personal:mallory",
         "伪造的跨库规则",
-        "批 N 六级之前经写面造出的跨库指针行。",
+        "2026-12-19 之前经写面造出的跨库指针行。",
         &[&victim],
     )
     .await;
@@ -590,7 +590,7 @@ async fn cross_scope_reference_does_not_mask_upgrade_eligibility() {
         &lt,
         "personal:mallory",
         "伪造的跨库规则",
-        "批 N 六级之前经写面造出的跨库指针行。",
+        "2026-12-19 之前经写面造出的跨库指针行。",
         &[&b1],
     )
     .await;
@@ -722,7 +722,7 @@ Expected: 三处红：`reconciliation_ignores_cross_scope_pointer_rows`（「跨
 
 - [ ] **Step 2.2：转绿：`status_by_id` 的值带上 scope，取到目标后先比 scope；判重换成 `referenced_in_own_scope`（一次取整行、比 scope）**
 
-共 8 处：
+共 9 处：
 
 第 1 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
@@ -787,7 +787,18 @@ Expected: 三处红：`reconciliation_ignores_cross_scope_pointer_rows`（「跨
 ````
 
 
-第 5 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），在它**之前**插入下面的文本：
+第 5 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+    // 2. 窗口 + 参与资格滤除（无 lt:t: 指针不参与；已被 lt:e: 引用者 dup）
+````
+
+````rust
+    // 2. 窗口 + 参与资格滤除（无 lt:t: 指针不参与；已被同库 lt:e: 引用者 dup）
+````
+
+
+第 6 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），在它**之前**插入下面的文本：
 
 ````rust
 /// 窗口聚类（实现取简）：
@@ -809,7 +820,7 @@ async fn referenced_in_own_scope(lt: &Lingtai, episodic: &Memory) -> anyhow::Res
 ````
 
 
-第 6 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 7 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
     let mut status_by_id: HashMap<String, (MemoryStatus, MemoryType, bool)> = all
@@ -831,7 +842,7 @@ async fn referenced_in_own_scope(lt: &Lingtai, episodic: &Memory) -> anyhow::Res
 ````
 
 
-第 7 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 8 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
             let Some((status, type_, pinned)) = status_by_id.get(id) else {
@@ -854,7 +865,7 @@ async fn referenced_in_own_scope(lt: &Lingtai, episodic: &Memory) -> anyhow::Res
 ````
 
 
-第 8 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 9 处 —— 文件：`crates/lingtai-dream/src/upgrade.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
             status_by_id.insert(
@@ -929,8 +940,8 @@ rtk proxy git -C <检出> status --short
 
 ````rust
 
-/// 存量指针行：直接经存储层落库（不经门面——批 N 六级之前经写面造出
-/// 的行的形态），sources 是给定的单条指针。
+/// 存量指针行：直接经存储层落库（不经门面——2026-12-19 之前经写面
+/// 造出的行的形态），sources 是给定的单条指针。
 async fn pointer_row(lt: &Lingtai, scope: &str, pointer: &str) -> Memory {
     lt.store
         .add_memory(&NewMemory {
@@ -1311,8 +1322,8 @@ fn profile_body() -> String {
         .to_string()
 }
 
-/// 画像件探测绑定本人库：别库里的同键行（批 N 六级之前经写面造出的
-/// 存量伪造行）不当锚——default 的归纳产物落在自己的库，伪造行的
+/// 画像件探测绑定本人库：别库里的同键行（2026-12-19 之前经写面造出
+/// 的存量伪造行）不当锚——default 的归纳产物落在自己的库，伪造行的
 /// scope、正文、状态、modified_at 原样。改前：首见的伪造行被当作既有
 /// 画像件「更新」——default 的画像正文被写进 mallory 的行。
 #[tokio::test]

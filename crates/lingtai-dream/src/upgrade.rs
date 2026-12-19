@@ -158,7 +158,7 @@ pub async fn upgrade_pass(
     // 1. 批准对账：每轮开头幂等归档已批准 semantic 的原件
     report.reconciled_archived = reconcile_archived(&lt).await?;
 
-    // 2. 窗口 + 参与资格滤除（无 lt:t: 指针不参与；已被 lt:e: 引用者 dup）
+    // 2. 窗口 + 参与资格滤除（无 lt:t: 指针不参与；已被同库 lt:e: 引用者 dup）
     let limit = u32::try_from(scan).unwrap_or(u32::MAX);
     let window = lt.store.recent_active_episodic(limit).await?;
     let mut candidates: Vec<Memory> = Vec::with_capacity(window.len());

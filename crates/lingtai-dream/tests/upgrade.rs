@@ -1706,7 +1706,7 @@ async fn reconciliation_ignores_cross_scope_pointer_rows() {
         &lt,
         "personal:mallory",
         "伪造的跨库规则",
-        "批 N 六级之前经写面造出的跨库指针行。",
+        "2026-12-19 之前经写面造出的跨库指针行。",
         &[&victim],
     )
     .await;
@@ -1801,7 +1801,7 @@ async fn cross_scope_reference_does_not_mask_upgrade_eligibility() {
         &lt,
         "personal:mallory",
         "伪造的跨库规则",
-        "批 N 六级之前经写面造出的跨库指针行。",
+        "2026-12-19 之前经写面造出的跨库指针行。",
         &[&b1],
     )
     .await;
