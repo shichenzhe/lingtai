@@ -997,6 +997,9 @@ impl MemServer {
         if !guard.is_privileged()
             && let Some(r) = resp.0.as_mut()
         {
+            // 静默读与响读之间持有行被迁 scope：预检判的是静默读到的 scope，
+            // 这里按聚合到的现 scope 对持有行再判一次读权
+            authorize_row(&guard, &params.0.id, &r.memory.scope, Role::Reader)?;
             // 会话原文只对行主开放（与 REST 面「指针 owner 必须是请求者」同答）：
             // 持有行在他人个人库里时，按行 scope 反解的属主是库主而不是请求者，
             // transcript 条目一律折 missing——不留在场性、不出原文。
