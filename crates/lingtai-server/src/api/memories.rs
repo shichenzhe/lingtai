@@ -49,6 +49,15 @@ pub(super) struct GetMemoryQuery {
     at: Option<String>,
 }
 
+/// 单条不在场的 404 应答（缺省分支两处共用）。
+fn memory_not_found(id: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": format!("memory {id} not found") })),
+    )
+        .into_response()
+}
+
 /// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对
 /// 在场条目出）。缺省走 `lt.get` 触本行 recency，带提案指针的行在 DTO 上
 /// 回填 `proposal_target_pinned`（目标 quiet 读、行不在按 false——与列表
@@ -77,29 +86,36 @@ pub(super) async fn get_memory(
             .into_response();
     }
     match p.at.as_deref() {
-        // 缺省分支：lt.get 触本行 recency；提案行在 DTO 上回填目标置顶位
-        None => match st.lt.get(&id).await {
-            Ok(Some(m)) => {
-                if let Some(d) = guard.denied(&m.scope, Role::Reader) {
+        // 缺省分支：静默读 → 判读权 → 通过后才响读（lt.get 触本行 recency）——
+        // 无读权的请求不触任何行的 last_accessed_at；提案行在 DTO 上回填目标置顶位
+        None => match st.lt.store.get_memory_quiet(&id).await {
+            Ok(None) => memory_not_found(&id),
+            Ok(Some(quiet)) => {
+                if let Some(d) = guard.denied(&quiet.scope, Role::Reader) {
                     return d.rest();
                 }
-                let mut dto = to_dto(&m);
-                // 目标 quiet 读（不触目标行 recency），行不在按 false——与列
-                // 表面同一语义；非提案行不带键
-                if let Some((_, target)) = lingtai_types::model::proposal_kind_of(&m.sources) {
-                    let pinned = match st.lt.store.get_memory_quiet(&target).await {
-                        Ok(t) => t.map(|t| t.pinned).unwrap_or(false),
-                        Err(e) => return error_response(e),
-                    };
-                    dto.proposal_target_pinned = Some(pinned);
+                match st.lt.get(&id).await {
+                    Ok(Some(m)) => {
+                        let mut dto = to_dto(&m);
+                        // 目标 quiet 读（不触目标行 recency）；目标行不在、或不在提案
+                        // 行的 scope（存量伪造行）都按无置顶位——不为他人的行泄露那 1
+                        // bit；非提案行不带键
+                        if let Some((_, target)) =
+                            lingtai_types::model::proposal_kind_of(&m.sources)
+                        {
+                            let pinned = match st.lt.store.get_memory_quiet(&target).await {
+                                Ok(t) => t.filter(|t| t.scope == m.scope).map(|t| t.pinned),
+                                Err(e) => return error_response(e),
+                            };
+                            dto.proposal_target_pinned = Some(pinned.unwrap_or(false));
+                        }
+                        (StatusCode::OK, Json(dto)).into_response()
+                    }
+                    // 静默读与响读之间被并发删除：与不在场同答
+                    Ok(None) => memory_not_found(&id),
+                    Err(e) => error_response(e),
                 }
-                (StatusCode::OK, Json(dto)).into_response()
             }
-            Ok(None) => (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("memory {id} not found") })),
-            )
-                .into_response(),
             Err(e) => error_response(e),
         },
         // as-of 分支：归一 → store 直调（quiet）→ 门按命中形态的
@@ -935,8 +951,9 @@ pub(super) async fn list_memories(
             (mems, total)
         };
         // 提案行的目标置顶标注：REST 审核面渲染「目标已置顶」的依据——
-        // 目标行一次批取（无提案行零额外查询）；目标已删按 false；
-        // 普通行不带键（skip None → wire 零漂移）。
+        // 目标行一次批取（无提案行零额外查询）；目标已删、或目标不在提案行
+        // 的 scope（存量伪造行）都按 false；普通行不带键（skip None → wire
+        // 零漂移）。
         let mut dtos: Vec<MemoryDto> = mems.iter().map(to_dto).collect();
         let target_ids: Vec<String> = mems
             .iter()
@@ -945,16 +962,22 @@ pub(super) async fn list_memories(
             .into_iter()
             .collect();
         if !target_ids.is_empty() {
-            let pinned: std::collections::HashMap<String, bool> = lt
+            let targets: std::collections::HashMap<String, Memory> = lt
                 .store
                 .memories_by_ids(&target_ids)
                 .await?
                 .into_iter()
-                .map(|m| (m.id, m.pinned))
+                .map(|m| (m.id.clone(), m))
                 .collect();
             for (dto, m) in dtos.iter_mut().zip(mems.iter()) {
                 if let Some((_, t)) = lingtai_types::model::proposal_kind_of(&m.sources) {
-                    dto.proposal_target_pinned = Some(pinned.get(&t).copied().unwrap_or(false));
+                    dto.proposal_target_pinned = Some(
+                        targets
+                            .get(&t)
+                            .filter(|tgt| tgt.scope == m.scope)
+                            .map(|tgt| tgt.pinned)
+                            .unwrap_or(false),
+                    );
                 }
             }
         }
@@ -1152,6 +1175,14 @@ pub(super) async fn upsert_by_source(
             reserved_pointer_msg(&req.source),
         )));
     }
+    // source 空白即拒：前缀扫描对空串命中全库
+    if req.source.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "parameter `source` must not be empty" })),
+        )
+            .into_response();
+    }
     let type_ = match MemoryType::from_str(req.type_.as_deref().unwrap_or("episodic")) {
         Ok(t) => t,
         Err(e) => return error_response(anyhow::Error::new(e)),
@@ -1169,27 +1200,14 @@ pub(super) async fn upsert_by_source(
     }
     let actor = guard.actor().unwrap_or_else(|| "watch".to_string());
     let lt = Arc::clone(&st.lt);
-    // 判存（提到权限门外）：前缀扫描后逐条核对 sources **精确含**该 source
-    // （memories_by_source 是前缀匹配，`lt:file:a.md` 会误中 `lt:file:a.md2`）
-    let existing = {
-        let probed: anyhow::Result<Option<lingtai_types::model::Memory>> = async {
-            let ids = lt.store.memories_by_source(&req.source).await?;
-            let mut found = None;
-            for id in ids {
-                if let Some(m) = lt.get(&id).await.ok().flatten()
-                    && m.sources.iter().any(|s| s == &req.source)
-                {
-                    found = Some(m);
-                    break;
-                }
-            }
-            Ok(found)
-        }
-        .await;
-        match probed {
-            Ok(v) => v,
-            Err(e) => return error_response(e),
-        }
+    // 判存：前缀扫描取完整候选行，按 sources **精确含**该 source 取首个命中
+    // （前缀匹配，`file:a.md` 会误中 `file:a.md2`）。候选行走静默读——探测不触
+    // 它们的 recency（stale 跳过与内容相同 no-op 同样不触）
+    let existing = match lt.store.memories_by_source_prefix(&req.source).await {
+        Ok(rows) => rows
+            .into_iter()
+            .find(|m| m.sources.iter().any(|s| s == &req.source)),
+        Err(e) => return error_response(e),
     };
     // 目标 scope 与条目所在 scope 不同时，旧 scope 也
     // 须 writer——防 writer@目标库 以同 source 把他人 personal 库条目"接走"

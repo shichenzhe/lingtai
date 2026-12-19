@@ -1594,7 +1594,14 @@ async fn pinned_backfill_ignores_cross_scope_target() {
         .await
         .unwrap();
     // bob 读自己的行：指针照常解析，置顶位不外露
-    let resp = bearer(&app, &bob, "GET", &format!("/api/memories/{}", forged.id), "").await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "GET",
+        &format!("/api/memories/{}", forged.id),
+        "",
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK, "属主读自己的行");
     let v = json_body(resp).await;
     assert_eq!(v["proposal_target"], t.as_str(), "指针照常解析");
@@ -1609,13 +1616,14 @@ async fn pinned_backfill_ignores_cross_scope_target() {
     assert_eq!(row["proposal_target_pinned"], false, "列表同一口径");
     // 同 scope 的合法提案：照常落库（伪造行不占互斥）、照常答 true
     let resp = propose_edit(&app, &t, "同 scope 合法提案的修改内容，长度足够通过校验").await;
-    assert_eq!(resp.status(), StatusCode::OK, "伪造行不占互斥 → 合法提案落库");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "伪造行不占互斥 → 合法提案落库"
+    );
     let pid = json_body(resp).await["id"].as_str().unwrap().to_string();
-    let v = json_body(
-        bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{pid}"), "")
-            .await,
-    )
-    .await;
+    let v =
+        json_body(bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{pid}"), "").await).await;
     assert_eq!(v["proposal_target_pinned"], true, "同 scope → true");
     // 再提一条 → 409 点名同 scope 的在席提案（不是伪造行）
     let resp = propose_edit(&app, &t, "第二条合法提案的修改内容，长度足够通过校验").await;
@@ -1693,7 +1701,7 @@ Expected: 三条全红：`get_memory_authorizes_before_touching_recency`（「�
 第 1 处 —— 文件：`crates/lingtai-server/src/api/memories.rs`——找到下面这段锚点（须恰出现一次），在它**之前**插入下面的文本：
 
 ````rust
-/// DTO 之上组装 `as_of` / `as_of_version`；空串 400、RFC3339 须带时区。
+/// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对
 ````
 
 ````rust
@@ -1741,6 +1749,7 @@ fn memory_not_found(id: &str) -> Response {
 ````
 
 ````rust
+    match p.at.as_deref() {
         // 缺省分支：静默读 → 判读权 → 通过后才响读（lt.get 触本行 recency）——
         // 无读权的请求不触任何行的 last_accessed_at；提案行在 DTO 上回填目标置顶位
         None => match st.lt.store.get_memory_quiet(&id).await {
@@ -1755,7 +1764,9 @@ fn memory_not_found(id: &str) -> Response {
                         // 目标 quiet 读（不触目标行 recency）；目标行不在、或不在提案
                         // 行的 scope（存量伪造行）都按无置顶位——不为他人的行泄露那 1
                         // bit；非提案行不带键
-                        if let Some((_, target)) = lingtai_types::model::proposal_kind_of(&m.sources) {
+                        if let Some((_, target)) =
+                            lingtai_types::model::proposal_kind_of(&m.sources)
+                        {
                             let pinned = match st.lt.store.get_memory_quiet(&target).await {
                                 Ok(t) => t.filter(|t| t.scope == m.scope).map(|t| t.pinned),
                                 Err(e) => return error_response(e),
@@ -1821,7 +1832,7 @@ fn memory_not_found(id: &str) -> Response {
                 .memories_by_ids(&target_ids)
                 .await?
                 .into_iter()
-                .map(|m| (m.id, m))
+                .map(|m| (m.id.clone(), m))
                 .collect();
             for (dto, m) in dtos.iter_mut().zip(mems.iter()) {
                 if let Some((_, t)) = lingtai_types::model::proposal_kind_of(&m.sources) {
@@ -1890,11 +1901,7 @@ fn memory_not_found(id: &str) -> Response {
     // 判存：前缀扫描取完整候选行，按 sources **精确含**该 source 取首个命中
     // （前缀匹配，`file:a.md` 会误中 `file:a.md2`）。候选行走静默读——探测不触
     // 它们的 recency（stale 跳过与内容相同 no-op 同样不触）
-    let existing = match lt
-        .store
-        .memories_by_source_prefix(&req.source)
-        .await
-    {
+    let existing = match lt.store.memories_by_source_prefix(&req.source).await {
         Ok(rows) => rows
             .into_iter()
             .find(|m| m.sources.iter().any(|s| s == &req.source)),

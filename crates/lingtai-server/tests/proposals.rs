@@ -1374,3 +1374,183 @@ async fn upsert_reserved_pointer_is_rejected_before_the_writer_gate() {
     );
     assert!(rows_in(&lt, "personal:bob").await.is_empty(), "本人库零行");
 }
+
+// ---- 取行路径：判权先于副作用；存量伪造提案行的读路径 ----
+
+/// 单条 GET 缺省分支：静默读 → 判读权 → 通过后才响读。无读权的请求 403 且
+/// 不触该行 `last_accessed_at`；有读权照常 200 并触；不在场 404。
+#[tokio::test]
+async fn get_memory_authorizes_before_touching_recency() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    // 经存储层直种：last_accessed_at 起初为空
+    let t = lt
+        .store
+        .add_memory(&NewMemory {
+            body: "判权先于副作用的用例目标记忆，长度足够通过校验".into(),
+            status: MemoryStatus::Active,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(
+        last_accessed(&lt, &t).await,
+        None,
+        "夹具自证：起初未触 recency"
+    );
+
+    // bob 对 personal:default 无读权：403，且不触 recency
+    let resp = bearer(&app, &bob, "GET", &format!("/api/memories/{t}"), "").await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "无读权 → 403");
+    assert_eq!(
+        last_accessed(&lt, &t).await,
+        None,
+        "被拒的读取不触该行 last_accessed_at"
+    );
+
+    // 有读权：200、应答体照常、触 recency
+    let resp = bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{t}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], t.as_str());
+    assert_eq!(v["status"], "active");
+    assert!(
+        last_accessed(&lt, &t).await.is_some(),
+        "有读权的读取触 recency"
+    );
+
+    // 不在场：404
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        "/api/memories/01NOSUCHMEMORY00000000",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "不在场 → 404");
+}
+
+/// 置顶位回填只认同 scope 的目标：存量伪造提案行（跨 scope、指针指向他人置顶
+/// 目标）单条 GET 与列表都答 `proposal_target_pinned = false`——不为他人的行
+/// 泄露那 1 bit；伪造行不占互斥、不被点名，同 scope 的合法提案照常 true。
+#[tokio::test]
+async fn pinned_backfill_ignores_cross_scope_target() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    // 他人（bootstrap）的置顶目标
+    let t = make_target(&app, "置顶位回填的他人目标记忆，长度足够通过校验").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{t}"),
+        r#"{"pinned":true}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "置顶 PATCH → 200");
+    // 存量伪造提案行：bob 的库里、指针指向他人的目标
+    let forged = lt
+        .store
+        .add_memory(&NewMemory {
+            body: "存量伪造提案行的正文，长度足够通过校验".into(),
+            scope: "personal:bob".into(),
+            sources: vec![format!("lt:edit:{t}")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // bob 读自己的行：指针照常解析，置顶位不外露
+    let resp = bearer(
+        &app,
+        &bob,
+        "GET",
+        &format!("/api/memories/{}", forged.id),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "属主读自己的行");
+    let v = json_body(resp).await;
+    assert_eq!(v["proposal_target"], t.as_str(), "指针照常解析");
+    assert_eq!(v["proposal_target_pinned"], false, "他人目标的置顶位不外露");
+    let rows = json_body(bearer(&app, &bob, "GET", "/api/memories?status=pending", "").await).await;
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == forged.id.as_str())
+        .expect("伪造行在 bob 的 pending 列表");
+    assert_eq!(row["proposal_target_pinned"], false, "列表同一口径");
+    // 同 scope 的合法提案：照常落库（伪造行不占互斥）、照常答 true
+    let resp = propose_edit(&app, &t, "同 scope 合法提案的修改内容，长度足够通过校验").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "伪造行不占互斥 → 合法提案落库"
+    );
+    let pid = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let v =
+        json_body(bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{pid}"), "").await).await;
+    assert_eq!(v["proposal_target_pinned"], true, "同 scope → true");
+    // 再提一条 → 409 点名同 scope 的在席提案（不是伪造行）
+    let resp = propose_edit(&app, &t, "第二条合法提案的修改内容，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "同 scope 在席 → 409");
+    assert_eq!(
+        json_body(resp).await["existing_proposal_id"],
+        pid.as_str(),
+        "点名同 scope 的在席提案"
+    );
+}
+
+/// upsert 判存探测走静默读：前缀扫到的候选行（sources 仅前缀相同的邻居）不被触
+/// recency；`source` 空白即 400（空串的前缀扫描命中全库），零写入、零触碰。
+#[tokio::test]
+async fn upsert_probe_is_quiet_and_blank_source_is_rejected() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    // 前缀邻居：sources = ["file:a.md2"]，不是精确命中
+    let neighbor = lt
+        .store
+        .add_memory(&NewMemory {
+            body: "前缀邻居行的正文，长度足够通过校验".into(),
+            sources: vec!["file:a.md2".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        last_accessed(&lt, &neighbor.id).await,
+        None,
+        "夹具自证：邻居行起初未触 recency"
+    );
+
+    // source 空白 → 400、文案点名参数、零写入、不触任何行
+    for source in ["", "   "] {
+        let resp = upsert_source(&app, source, "空 source 的请求正文，长度足够通过校验").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{source:?} → 400");
+        let body = body_string(resp).await;
+        assert!(
+            body.contains("parameter `source` must not be empty"),
+            "文案点名参数：{body}"
+        );
+    }
+    assert_eq!(rows_in(&lt, "personal:default").await.len(), 1, "零写入");
+    assert_eq!(
+        last_accessed(&lt, &neighbor.id).await,
+        None,
+        "被拒的请求不触任何行"
+    );
+
+    // 精确 source 是新键 → 新建；邻居行（只是前缀相同）不被触 recency
+    let resp = upsert_source(&app, "file:a.md", "精确命中的新条目正文，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK, "新建 → 200");
+    assert_eq!(json_body(resp).await["created"], true, "新建");
+    assert_eq!(
+        last_accessed(&lt, &neighbor.id).await,
+        None,
+        "探测不触候选行 recency"
+    );
+}
