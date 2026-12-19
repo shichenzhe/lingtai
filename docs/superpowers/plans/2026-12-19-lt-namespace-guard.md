@@ -2923,7 +2923,7 @@ rtk proxy git -C <检出> status --short
 - Test: `crates/lingtai-mcp/src/lib_tests.rs`（+2 条：多指针行被拒不触任何被指向行；带 id 缺 scope 的条目被拒）
 - Test: `crates/lingtai-server/tests/serve.rs`（+1 条：配了 embedder 时只有重嵌的两臂触 recency）
 - Modify: `crates/lingtai-server/src/api/memories.rs`（单条 GET 响读后按现 scope 复判；upsert 更新臂删并入死分支；路由注释收三行）
-- Modify: `crates/lingtai-memory/src/service.rs`、`crates/lingtai-mcp/src/direct.rs`（三处注释随动）
+- Modify: `crates/lingtai-memory/src/service.rs`、`crates/lingtai-mcp/src/direct.rs`、`crates/lingtai-mcp/src/source_view.rs`（注释随动；`source_view.rs` 两处 rustdoc 的直连取行改静默读——复审尾项）
 - Modify: `docs/api.md`、`docs/api.zh-CN.md`、`docs/architecture.md`、`docs/architecture.zh-CN.md`、`docs/frozen-contracts.md`、`docs/frozen-contracts.zh-CN.md`、`docs/deployment.md`、`docs/deployment.zh-CN.md`（两语成对）
 
 **Interfaces:**
@@ -3540,6 +3540,160 @@ rtk proxy git -C <检出> status --short
 
 提交信息见附录 A 的第 6b 条；提交后核对：分支是 `lt-namespace-guard`、父提交是上一步的提交、status 干净。
 
+- [ ] **Step 6.7：文档三处措辞：冻结契约第 16 条的括注点明是直连形态（网关逐条读，括注在那里不成立）；`api.md:27` 的新句改大写起句；`source_view` 条目的「先判权后触」收窄到被指向行（直连形态的持有行预检仍是先取后判——已知边界）**
+
+共 5 处：
+
+第 1 处 —— 文件：`docs/frozen-contracts.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+a denied one touches nothing (every entry is judged before any pointed row is read aloud); the gateway form is unchanged
+````
+
+````md
+a denied one touches nothing (on the direct form every entry is judged before any pointed row is read aloud); the gateway form is unchanged
+````
+
+
+第 2 处 —— 文件：`docs/frozen-contracts.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+被拒的下钻什么都不触（先判完全部条目才响读）；网关形态不变
+````
+
+````md
+被拒的下钻什么都不触（直连形态先判完全部条目才响读）；网关形态不变
+````
+
+
+第 3 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+resolve`). upsert-by-source has a face of its own:
+````
+
+````md
+resolve`). Upsert-by-source has a face of its own:
+````
+
+
+第 4 处 —— 文件：`docs/api.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+Since 2026-12-19 the drill-down authorizes before it touches anything:
+````
+
+````md
+Since 2026-12-19 the drill-down authorizes before it touches a pointed row:
+````
+
+
+第 5 处 —— 文件：`docs/api.zh-CN.md`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````md
+2026-12-19 起下钻先判权后触：
+````
+
+````md
+2026-12-19 起下钻对被指向行先判权后触：
+````
+
+
+- [ ] **Step 6.8：注释两处与用例对照臂：`MemoryService::update` 的注释不再读成穷举（dream 画像轮是第三个调用方，自带 `lt:profile:` 键）；`source_view.rs` 两处 rustdoc 的直连取行改 `get_memory_quiet`；带 embedder 的 upsert 用例补「没配 embedder 时更新臂也不触」的对照臂（文档括注「没配 embedder 的部署里不触」的行为证据）**
+
+共 4 处：
+
+第 1 处 —— 文件：`crates/lingtai-memory/src/service.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+        // 调用方并入的提案指针若不在旧值里即拒——现状的编辑面（PATCH、upsert
+        // 更新臂）都沿用旧 sources，这里是纵深；静默读旧值只为比对，不触行 recency
+````
+
+````rust
+        // 调用方并入的提案指针若不在旧值里即拒——现状的调用方都不带新的提案
+        // 指针（PATCH、upsert 更新臂沿用旧 sources，dream 画像轮自带 lt:profile:），
+        // 这里是纵深；静默读旧值只为比对，不触行 recency
+````
+
+
+第 2 处 —— 文件：`crates/lingtai-mcp/src/source_view.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+    /// 三前缀）命中构造：入参为原件行 DTO（direct 面
+    /// `get_memory` / REST 面 `GET /api/memories/{id}` 的应答行——两形态
+````
+
+````rust
+    /// 三前缀）命中构造：入参为原件行 DTO（direct 面
+    /// `get_memory_quiet` / REST 面 `GET /api/memories/{id}` 的应答行——两形态
+````
+
+
+第 3 处 —— 文件：`crates/lingtai-mcp/src/source_view.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+/// `/api/memories/{id}` 聚合、direct 进程内 `resolve_pointer`/`get_memory`
+````
+
+````rust
+/// `/api/memories/{id}` 聚合、direct 进程内 `resolve_pointer`/`get_memory_quiet`
+````
+
+
+第 4 处 —— 文件：`crates/lingtai-server/tests/serve.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+        "新建臂重嵌经响读"
+    );
+    server.verify().await;
+}
+````
+
+````rust
+
+    // 对照：没配 embedder 的部署里重嵌空转——更新臂同样不触
+    let dir2 = DataDir::new();
+    let (lt2, app2) = state_with_embedder(dir2.path(), None);
+    let m2 = upsert_seed(&lt2, "file:memories/arms.md", "服务端正文").await;
+    let v = push_upsert(
+        &app2,
+        "file:memories/arms.md",
+        "第二版文件正文",
+        fresh_mtime(),
+    )
+    .await;
+    assert_eq!(v["created"], false, "{v}");
+    assert_eq!(
+        last_accessed(&lt2, &m2.id).await,
+        None,
+        "没配 embedder：更新臂不重嵌，也不触 last_accessed_at"
+    );
+    server.verify().await;
+}
+````
+
+
+Run:
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-server --test serve upsert_by_source_touches_recency_only &&
+CARGO_TARGET_DIR=/private/tmp/lt-n6-target cargo test -p lingtai-mcp --lib source_view
+```
+
+Expected: 全绿（对照臂在现状上即绿；G11——重嵌在没配 embedder 时也先取行——须被它杀）。
+
+- [ ] **Step 6.9：提交复审尾项（文档、注释与用例对照臂）**
+
+```bash
+git -C <检出> add docs/api.md docs/api.zh-CN.md docs/frozen-contracts.md docs/frozen-contracts.zh-CN.md crates/lingtai-memory/src/service.rs crates/lingtai-mcp/src/source_view.rs crates/lingtai-server/tests/serve.rs docs/superpowers/plans/2026-12-19-lt-namespace-guard.md
+git -C <检出> commit -F /tmp/lt-n6-ctrl/msg-6c.txt
+rtk proxy git -C <检出> log --oneline -1 | cut -c1-80
+rtk proxy git -C <检出> status --short
+```
+
+提交信息见附录 A 的第 6c 条；提交后核对：分支是 `lt-namespace-guard`、父提交是上一步的提交、status 干净。
+
 ## 附录 A：提交信息
 
 ````
@@ -3603,4 +3757,12 @@ docs: 终审修复波次的两语订正——upsert 的 recency 表述、source_
 
 api：upsert 的判存探测静默化只说探测本身——配了 embedder 时新建臂与更新臂的重嵌是一次响读，仍刷 last_accessed_at；source_view「被拒的下钻什么都不触」在直连形态成立（先全判后响读），网关形态逐条先判后读；upsert-by-source 的跨 scope 存在性应答（旧 scope 无写权 403、新键 200）补进「存在性泄露」那一条。
 architecture：已知边界补同形态的两处——直连 memory_get 先取行后判权、REST 的 PATCH 与两条提案路由先 lt.get 后过 writer 门（后端契约没有静默读口，另批）。deployment：混版本实测——旧 lingtai local 网关放过非提案两族，新 serve 的 400 被它包成 internal_error（条目照样被拒，错误码不透明）。计划补任务 6。
+````
+
+````
+msg-6c.txt
+docs+test: 终审修复波次的定向复审尾项——冻结契约括注点明直连形态、两处措辞、两处注释、upsert 用例补无 embedder 对照臂
+
+定向复审（opus）结论：修复波次全部处置、无新的 Critical / Important。本笔落它的四条 Minor 与两条批内陈旧引用：冻结契约第 16 条「先判完全部条目才响读」的括注点明是直连形态（网关逐条读）；api.md 新句改大写起句；source_view 条目的「先判权后触」收窄到被指向行（直连形态的持有行预检仍是先取后判，已知边界）；MemoryService::update 的注释不再读成穷举（dream 画像轮是第三个调用方，自带 lt:profile: 键）；source_view.rs 两处 rustdoc 的直连取行改 get_memory_quiet。
+测试：upsert_by_source_touches_recency_only_where_it_reembeds 补对照臂——没配 embedder 的部署里更新臂不重嵌、也不触 last_accessed_at（文档括注的行为证据；变异 G11 钉住）。计划的任务 6 补 6.7–6.9。
 ````

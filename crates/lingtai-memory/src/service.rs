@@ -187,8 +187,9 @@ impl<'a> MemoryService<'a> {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
-        // 调用方并入的提案指针若不在旧值里即拒——现状的编辑面（PATCH、upsert
-        // 更新臂）都沿用旧 sources，这里是纵深；静默读旧值只为比对，不触行 recency
+        // 调用方并入的提案指针若不在旧值里即拒——现状的调用方都不带新的提案
+        // 指针（PATCH、upsert 更新臂沿用旧 sources，dream 画像轮自带 lt:profile:），
+        // 这里是纵深；静默读旧值只为比对，不触行 recency
         if m.sources.iter().any(|s| is_reserved_proposal_pointer(s))
             && let Some(old) = self.store.memories().get_memory_quiet(id).await?
             && let Some(entry) = m

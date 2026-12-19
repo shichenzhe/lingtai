@@ -291,7 +291,7 @@ impl SourceEntry {
 
     /// kind="memory"（记忆指针族——`lt:e:`/`lt:promote:`/`lt:generalize:`，
     /// 三前缀）命中构造：入参为原件行 DTO（direct 面
-    /// `get_memory` / REST 面 `GET /api/memories/{id}` 的应答行——两形态
+    /// `get_memory_quiet` / REST 面 `GET /api/memories/{id}` 的应答行——两形态
     /// 同一投影），excerpt 按 [`memory_excerpt`] 截断。archived 亦经此
     /// 构造如实透出。
     pub(crate) fn memory(pointer: &str, row: &MemoryDto) -> Self {
@@ -357,7 +357,7 @@ impl SourceEntry {
 }
 
 /// `source_view` 的聚合响应（两 backend 同 schema——REST 走 T2 端点 +
-/// `/api/memories/{id}` 聚合、direct 进程内 `resolve_pointer`/`get_memory`
+/// `/api/memories/{id}` 聚合、direct 进程内 `resolve_pointer`/`get_memory_quiet`
 /// 聚合）：`{memory: {id, title?, type, scope}, sources: [...]}`——sources
 /// 元素形态见 [`SourceEntry`]（kind=transcript / memory / error 混排，
 /// 持有记忆 sources 序保持，非指针 source 不进聚合；error = 单指针回溯

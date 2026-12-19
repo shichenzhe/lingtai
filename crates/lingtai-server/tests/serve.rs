@@ -2989,6 +2989,24 @@ async fn upsert_by_source_touches_recency_only_where_it_reembeds() {
             .is_some(),
         "新建臂重嵌经响读"
     );
+
+    // 对照：没配 embedder 的部署里重嵌空转——更新臂同样不触
+    let dir2 = DataDir::new();
+    let (lt2, app2) = state_with_embedder(dir2.path(), None);
+    let m2 = upsert_seed(&lt2, "file:memories/arms.md", "服务端正文").await;
+    let v = push_upsert(
+        &app2,
+        "file:memories/arms.md",
+        "第二版文件正文",
+        fresh_mtime(),
+    )
+    .await;
+    assert_eq!(v["created"], false, "{v}");
+    assert_eq!(
+        last_accessed(&lt2, &m2.id).await,
+        None,
+        "没配 embedder：更新臂不重嵌，也不触 last_accessed_at"
+    );
     server.verify().await;
 }
 
