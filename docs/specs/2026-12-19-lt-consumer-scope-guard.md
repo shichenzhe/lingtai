@@ -33,7 +33,7 @@
 1. **批准对账只认同库指针**。`status_by_id` 的值加 scope；取到目标后先比 `sem.scope == target.scope`，不等 → `debug` 日志后 `continue`（与置顶原件同档：存量行稳态下每个升格轮都会撞到，不进告警面）。归档后的视图回写带上 scope。同库的其余判定（active、episodic、未置顶）与次序不变。
 2. **参与资格判重只认同库引用**。新私有函数 `referenced_in_own_scope(lt, episodic) -> anyhow::Result<bool>`：`memories_by_source_prefix("lt:e:<id>")` 一次取回前缀命中的整行（与 `memories_by_source` 同一元素级前缀语义、id 升序、静默——`backend/trait_def.rs:694-699` 的本意就是「免 N+1 回读」），存在 `row.scope == episodic.scope` 即 true。状态口径不变（任意状态的承载行都算）。
 3. **晋升 / 泛化判重①只认目标库的指针行**。L1：命中行须 `row.scope == target`（`project:<project>`）；L2：须 `row.scope == team`（映射的 team）。返回值已是完整行，不多取一次。
-4. **画像件探测绑定本人库，并提前到 LLM 调用之前**。`probe_by_source(lt, source, scope) -> anyhow::Result<Probe>`；`Probe { Absent, ArchivedOnly, Row(Memory) }`：`m.scope == scope` 且精确含键的行里取首见的**非归档**行；只有归档行 → `ArchivedOnly`。别库里的同键行不更新、不当锚；实现上用 `memories_by_source_prefix` 一次取回前缀命中的整行、在内存里比 scope（静默，不触 recency）。
+4. **画像件探测绑定本人库，并提前到 LLM 调用之前**。`probe_by_source(lt, source, scope) -> anyhow::Result<Probe>`；`Probe { Absent, ArchivedOnly, Row(Box<Memory>) }`（行装盒——否则 clippy `large_enum_variant`：`Memory` 约 328 字节，另两个变体不带数据）：`m.scope == scope` 且精确含键的行里取首见的**非归档**行；只有归档行 → `ArchivedOnly`。别库里的同键行不更新、不当锚；实现上用 `memories_by_source_prefix` 一次取回前缀命中的整行、在内存里比 scope（静默，不触 recency）。
 5. **归档的画像件不更新、不复活、不调 LLM、不中止整轮**。水位检查通过、输入非空之后、LLM 调用之前探测：`ArchivedOnly` → `skipped_archived += 1` → 写水位 → 落事件 → 返回报告。水位推进后下一轮安静，直到输入再变。
 6. **报告与可观测面**：`ProfileReport` 加 `skipped_archived: usize`；事件 payload 加同名键（additive）；调度层 `info` 日志加同名字段。模块文档的契约「返回 `Err` 仅当整轮不可达或底账读写失败」从此成立——已知的逐 owner 失败类只有归档一种，已在函数内转成计数。
 7. **保留期豁免两后端统一成「元素级 + `lt:t:` 前缀锚定 + 精确子串」**，两形态（旧行 id 指针、内容寻址指针）保留：
@@ -60,7 +60,7 @@
 
 验收口径（读数收口时填在 §六）：
 
-- **尖端全量门**：`scripts/test-all.sh`（`--all-targets`，四段）在分支代码尖端上跑——预期用例数 2471 → 2479（lingtai-store lib +1、lingtai-dream tests/upgrade 21 → 23、tests/promote 16 → 18、tests/profile 13 → 16），零失败；PG 臂真跑（保留期用例的 pg 臂在内）。
+- **尖端全量门**：`scripts/test-all.sh`（`--all-targets`，四段）在分支代码尖端上跑——预期用例数 2471 → 2479（lingtai-store lib +1、lingtai-dream tests/upgrade 18 → 20、tests/promote 16 → 18、tests/profile 13 → 16），零失败；PG 臂真跑（保留期用例的 pg 臂在内）。
 - **变异核验**：十五条（保留期 SQLite 3 + PG 2、升格 2、晋升 / 泛化 2、画像 6），每条 killed 须有 FAILED 的用例行；PG 臂两条带 DSN 跑；基线组不绿即中止。
 - **不重跑的面与依据**：ui-verify 与 accept-m3——`static/`、Web 路由文件、serve 的路由与应答零改动，收口时以 `git diff --stat` 的空输出为据，按面等价采纳。
 - **行为门**：不适用（§三）。

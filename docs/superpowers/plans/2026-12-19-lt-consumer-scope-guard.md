@@ -33,7 +33,7 @@
 - 测试夹具里的存量指针行一律直接经存储层落库（`lt.store.add_memory(&NewMemory { … })`），不经门面、不经写面。
 - PG 用例在未设 `LINGTAI_TEST_PG_DSN` 时由夹具跳过（`skip-warn`，用例数不变）；全量门（`scripts/test-all.sh`）恒注入 DSN，PG 臂由控制者在变异核验与全量门里复核。
 - 行为门不适用：不动 prompt、解析语义与检索排序，判定全在 LLM 输出之后的确定性代码里，由 mock chat 的集成用例覆盖。
-- 预期计数：lingtai-store lib +1（dual_tests::compliance 8 → 9）；lingtai-dream tests/upgrade 21 → 23、tests/promote 16 → 18、tests/profile 13 → 16。合计 +8，全量门 2471 → 2479。
+- 预期计数：lingtai-store lib +1（dual_tests::compliance 8 → 9）；lingtai-dream tests/upgrade 18 → 20、tests/promote 16 → 18、tests/profile 13 → 16。合计 +8，全量门 2471 → 2479。
 
 ## 开工前冲突扫描（任务两两共享文件或接口）
 
@@ -520,11 +520,25 @@ async fn reconciliation_ignores_cross_scope_pointer_rows() {
         (0, 0),
         "跨库引用不算判重；单候选不成簇"
     );
-    let got = lt.store.get_memory_quiet(&victim.id).await.unwrap().unwrap();
-    assert_eq!(got.status, MemoryStatus::Active, "跨库指针不认：原件保持 active");
+    let got = lt
+        .store
+        .get_memory_quiet(&victim.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got.status,
+        MemoryStatus::Active,
+        "跨库指针不认：原件保持 active"
+    );
     let got = lt.store.get_memory_quiet(&own.id).await.unwrap().unwrap();
     assert_eq!(got.status, MemoryStatus::Archived, "同库指针照旧归档");
-    let got = lt.store.get_memory_quiet(&forged.id).await.unwrap().unwrap();
+    let got = lt
+        .store
+        .get_memory_quiet(&forged.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (got.status.clone(), got.scope.as_str()),
         (MemoryStatus::Active, "personal:mallory"),
@@ -603,12 +617,22 @@ async fn cross_scope_reference_does_not_mask_upgrade_eligibility() {
     assert_eq!(got, want, "产物指向簇内两条原件");
     for m in [&b1, &b2] {
         assert_eq!(
-            lt.store.get_memory_quiet(&m.id).await.unwrap().unwrap().status,
+            lt.store
+                .get_memory_quiet(&m.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             MemoryStatus::Archived,
             "同库规则的原件同轮被对账归档"
         );
     }
-    let got = lt.store.get_memory_quiet(&forged.id).await.unwrap().unwrap();
+    let got = lt
+        .store
+        .get_memory_quiet(&forged.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(got.status, MemoryStatus::Active, "伪造行原样");
 }
 ````
@@ -664,12 +688,22 @@ async fn cross_scope_reference_does_not_mask_upgrade_eligibility() {
         .unwrap();
     assert_eq!(rep.reconciled_archived, 1, "只归档同库原件");
     assert_eq!(
-        lt.store.get_memory_quiet(&a.id).await.unwrap().unwrap().status,
+        lt.store
+            .get_memory_quiet(&a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         MemoryStatus::Archived,
         "alice 库的原件照旧被对账归档"
     );
     assert_eq!(
-        lt.store.get_memory_quiet(&b.id).await.unwrap().unwrap().status,
+        lt.store
+            .get_memory_quiet(&b.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         MemoryStatus::Active,
         "bob 库的原件不被跨库指针归档"
     );
@@ -683,7 +717,7 @@ Run:
 CARGO_TARGET_DIR=/private/tmp/lt-n7-target cargo test -p lingtai-dream --test upgrade
 ```
 
-Expected: 三处红：`reconciliation_ignores_cross_scope_pointer_rows`（「跨库指针不认：原件保持 active」不成立——改前按 id 归档）、`cross_scope_reference_does_not_mask_upgrade_eligibility`（「跨库引用不算判重」——改前 `skipped_dup` 为 1）、`legacy_pending_cross_scope_proposal_is_not_cleaned`（改前 `skipped_dup` 为 2）。其余 20 条照旧绿。
+Expected: 三处红：`reconciliation_ignores_cross_scope_pointer_rows`（「跨库指针不认：原件保持 active」不成立——改前按 id 归档）、`cross_scope_reference_does_not_mask_upgrade_eligibility`（「跨库引用不算判重」——改前 `skipped_dup` 为 1）、`legacy_pending_cross_scope_proposal_is_not_cleaned`（改前 `skipped_dup` 为 2）。17 passed / 3 failed；其余 17 条照旧绿。
 
 - [ ] **Step 2.2：转绿：`status_by_id` 的值带上 scope，取到目标后先比 scope；判重换成 `referenced_in_own_scope`（一次取整行、比 scope）**
 
@@ -848,7 +882,7 @@ CARGO_TARGET_DIR=/private/tmp/lt-n7-target cargo test -p lingtai-dream --test up
 CARGO_TARGET_DIR=/private/tmp/lt-n7-target cargo test -p lingtai-dream --lib
 ```
 
-Expected: 23 passed（既有 21 + 新 2）；lib 单测照旧全绿。
+Expected: 20 passed（既有 18 + 新 2）；lib 单测照旧全绿。
 
 - [ ] **Step 2.3：格式与 lint（落盘后 rustfmt 可能改了新片段的排版——按任务说明的交接项把定形采纳回片段）**
 
@@ -935,12 +969,7 @@ async fn l1_pointer_row_in_other_scope_does_not_mask_promotion() {
         "连接池耗尽时用 pgbouncer 缓解，并配置池上限与超时。",
     )
     .await;
-    let forged = pointer_row(
-        &lt,
-        "personal:mallory",
-        &format!("lt:promote:{}", orig.id),
-    )
-    .await;
+    let forged = pointer_row(&lt, "personal:mallory", &format!("lt:promote:{}", orig.id)).await;
 
     let (_server, chat) =
         chat_returning(r#"{"worth_sharing": true, "confidence": 0.9, "reason": "跨人通用"}"#).await;
@@ -957,19 +986,24 @@ async fn l1_pointer_row_in_other_scope_does_not_mask_promotion() {
     .await
     .unwrap();
     assert_eq!(
-        (
-            rep.l1.candidates,
-            rep.l1.promoted,
-            rep.l1.skipped_promoted
-        ),
+        (rep.l1.candidates, rep.l1.promoted, rep.l1.skipped_promoted),
         (1, 1, 0),
         "别库的指针行不算已晋升"
     );
 
     let promoted = memories_in(&lt, "project:lingtai", &MemoryStatus::Active).await;
     assert_eq!(promoted.len(), 1, "产物落在目标库");
-    assert!(promoted[0].sources.contains(&format!("lt:promote:{}", orig.id)));
-    let got = lt.store.get_memory_quiet(&forged.id).await.unwrap().unwrap();
+    assert!(
+        promoted[0]
+            .sources
+            .contains(&format!("lt:promote:{}", orig.id))
+    );
+    let got = lt
+        .store
+        .get_memory_quiet(&forged.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (got.status.clone(), got.scope.as_str()),
         (MemoryStatus::Active, "personal:mallory"),
@@ -1002,10 +1036,7 @@ async fn l2_pointer_rows_in_old_team_scope_do_not_mask_generalization_after_rema
         Some("2024-03-01T00:00:00Z"),
     )
     .await;
-    lt.store
-        .upsert_vector(&a.id, 2, &[1.0, 0.0])
-        .await
-        .unwrap();
+    lt.store.upsert_vector(&a.id, 2, &[1.0, 0.0]).await.unwrap();
     let b = add_semantic_at(
         &lt,
         "project:mcp-gateway",
@@ -1247,14 +1278,16 @@ rtk proxy git -C <检出> status --short
   - 既有（测试辅助，文件内已有）：`new_mem`、`seed_mixture`、`chat_returning`、`sent_user_messages`、`profile_event_payloads`、常量 `PROFILE_JSON`
   - 任务 3 之后的工作树（本任务不改 `upgrade.rs` / `promote.rs`）。
 - Produces:
-  - crate 私有：`enum Probe { Absent, ArchivedOnly, Row(Memory) }`；`probe_by_source(lt, source, scope) -> anyhow::Result<Probe>`（只认 `m.scope == scope` 且精确含键的行，取首见的未归档行；只有归档行 → `ArchivedOnly`）
+  - crate 私有：`enum Probe { Absent, ArchivedOnly, Row(Box<Memory>) }`；`probe_by_source(lt, source, scope) -> anyhow::Result<Probe>`（只认 `m.scope == scope` 且精确含键的行，取首见的未归档行；只有归档行 → `ArchivedOnly`）
   - pub：`ProfileReport` 新增字段 `skipped_archived: usize`（结构体仍是 `Copy`，其余字段不变）
   - 事件：`dream.profile` payload 多一个 additive 键 `skipped_archived`
   - 行为：本库只有已归档的画像件 → 不调 LLM、不更新、不复活，计 `skipped_archived`，水位推进（下一轮安静），事件照落；`profile_pass` 的 `Err` 语义不变
 
-- [ ] **Step 4.1：先写红：三条用例——别库的伪造行不当锚；归档画像件不中止整轮且不调 LLM；同库归档行与未归档行并存时更新落在未归档行**
+- [ ] **Step 4.1：先写红：三条用例，外加报告结构体的新字段——它只是让测试可编译的脚手架（此时恒 0，没有行为）：别库的伪造行不当锚；归档画像件不中止整轮且不调 LLM、后面的 owner 照常更新；同库归档行与未归档行并存时更新落在未归档行**
 
-文件：`crates/lingtai-dream/tests/profile.rs`——把下面的文本接在文件末尾（文件以换行结尾，文本以空行开头）：
+共 2 处：
+
+第 1 处 —— 文件：`crates/lingtai-dream/tests/profile.rs`——把下面的文本接在文件末尾（文件以换行结尾，文本以空行开头）：
 
 ````rust
 
@@ -1313,16 +1346,25 @@ async fn profile_probe_binds_to_own_library_and_ignores_forged_row_in_other_scop
         .expect("default 库里有了自己的画像件");
     assert_eq!(own.body, profile_body());
     assert_eq!(own.status, MemoryStatus::Active);
-    let got = lt.store.get_memory_quiet(&forged.id).await.unwrap().unwrap();
+    let got = lt
+        .store
+        .get_memory_quiet(&forged.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(got.scope, "personal:mallory");
     assert_eq!(got.body, "伪造的 default 画像，正文不该被改写。");
     assert_eq!(got.status, MemoryStatus::Active);
     assert_eq!(got.modified_at, forged.modified_at, "伪造行原样");
 }
 
+/// 第二轮换的画像：`profile` 正文与 `PROFILE_JSON` 不同。
+const PROFILE_JSON_CHANGED: &str =
+    "{\"profile\":\"偏好详尽的代码注释与完整的事故复盘，重视可回滚。\",\"tags\":[\"偏好\"]}";
+
 /// 归档的画像件不更新、不复活、不调 LLM、不中止整轮：alice 归档了自己
 /// 的画像件之后输入再变——她这一轮计 `skipped_archived`、水位推进、不
-/// 调 LLM；排在后面的 bob 同轮照常处理。改前：alice 的 `lt.update` 撞
+/// 调 LLM；排在后面的 bob 同轮照常更新。改前：alice 的 `lt.update` 撞
 /// 归档守卫报错，单 `?` 中止整轮，bob 饿死，下一轮重演。
 #[tokio::test]
 async fn profile_archived_row_skips_without_llm_and_does_not_starve_later_owners() {
@@ -1336,16 +1378,14 @@ async fn profile_archived_row_skips_without_llm_and_does_not_starve_later_owners
             .await
             .unwrap();
     }
-    let (server, chat) = chat_returning(PROFILE_JSON).await;
+    let (_server, chat) = chat_returning(PROFILE_JSON).await;
     let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
         .await
         .unwrap();
     assert_eq!(report.created, 2, "两位 owner 各自建了画像件");
 
     // alice 归档自己的画像件；之后两边的输入都再变
-    let alice_profile = rows_with_key(&lt, &profile_source("alice"))
-        .await
-        .remove(0);
+    let alice_profile = rows_with_key(&lt, &profile_source("alice")).await.remove(0);
     lt.set_status(
         &alice_profile.id,
         MemoryStatus::Archived,
@@ -1354,6 +1394,14 @@ async fn profile_archived_row_skips_without_llm_and_does_not_starve_later_owners
     )
     .await
     .unwrap();
+    // 归档本身会刷 modified_at——「原样」以归档后的行为基线
+    let alice_archived = lt
+        .store
+        .get_memory_quiet(&alice_profile.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_archived.status, MemoryStatus::Archived);
     for (scope, body) in [
         ("personal:alice", "alice 的偏好乙。"),
         ("personal:bob", "bob 的偏好乙。"),
@@ -1363,34 +1411,33 @@ async fn profile_archived_row_skips_without_llm_and_does_not_starve_later_owners
             .unwrap();
     }
 
-    let before = server.received_requests().await.unwrap().len();
+    // 第二轮换一份画像：内容变了才走更新分支（内容未变先短路，走不到
+    // 归档守卫）
+    let (server, chat) = chat_returning(PROFILE_JSON_CHANGED).await;
     let report = profile_pass(Arc::clone(&lt), &chat, "default", true)
         .await
         .unwrap();
     assert_eq!(report.skipped_archived, 1, "{report:?}");
-    assert_eq!(
-        report.skipped_unchanged, 1,
-        "排在 alice 后面的 bob 照常处理（假 chat 回同一份画像，内容未变）"
-    );
+    assert_eq!(report.updated, 1, "排在 alice 后面的 bob 照常更新");
     // alice 的这一轮没有调 LLM：本轮唯一的请求是 bob 的
     let sent = sent_user_messages(&server).await;
-    let new_sent = &sent[before..];
-    assert_eq!(new_sent.len(), 1, "本轮只有 bob 的一次调用");
-    assert!(new_sent[0].contains("bob 的偏好乙"));
-    assert!(!new_sent[0].contains("alice 的偏好乙"));
+    assert_eq!(sent.len(), 1, "本轮只有 bob 的一次调用");
+    assert!(sent[0].contains("bob 的偏好乙"));
+    assert!(!sent[0].contains("alice 的偏好乙"));
     // 归档行原样
-    let got = lt.store.get_memory_quiet(&alice_profile.id)
+    let got = lt
+        .store
+        .get_memory_quiet(&alice_profile.id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(got.status, MemoryStatus::Archived);
-    assert_eq!(got.body, alice_profile.body);
-    assert_eq!(got.modified_at, alice_profile.modified_at);
+    assert_eq!(got.body, alice_archived.body);
+    assert_eq!(got.modified_at, alice_archived.modified_at, "归档行原样");
     // 跳过进事件
     let alice_last = profile_event_payloads(dir.path())
         .into_iter()
-        .filter(|p| p["owner"] == "alice")
-        .last()
+        .rfind(|p| p["owner"] == "alice")
         .expect("alice 落了事件");
     assert_eq!(alice_last["skipped_archived"], 1);
 
@@ -1401,7 +1448,7 @@ async fn profile_archived_row_skips_without_llm_and_does_not_starve_later_owners
     assert_eq!(report, ProfileReport::default(), "{report:?}");
     assert_eq!(
         server.received_requests().await.unwrap().len(),
-        before + 1,
+        1,
         "安静轮零调用"
     );
 }
@@ -1421,6 +1468,8 @@ async fn profile_update_targets_non_archived_row_and_leaves_archived_row_alone()
     );
     m.sources = vec![profile_source("default")];
     let archived = lt.store.add_memory(&m).await.unwrap();
+    // 2ms 间隔钉死 id 序 = 生成序（同一毫秒内的 ULID 先后不定）
+    std::thread::sleep(std::time::Duration::from_millis(2));
     let mut m = new_mem(
         MemoryType::User,
         "personal:default",
@@ -1440,9 +1489,19 @@ async fn profile_update_targets_non_archived_row_and_leaves_archived_row_alone()
         (1, 0, 0),
         "{report:?}"
     );
-    let got = lt.store.get_memory_quiet(&active.id).await.unwrap().unwrap();
-    assert_eq!((got.status.clone(), got.body.as_str()), (MemoryStatus::Active, profile_body().as_str()));
-    let got = lt.store.get_memory_quiet(&archived.id)
+    let got = lt
+        .store
+        .get_memory_quiet(&active.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (got.status.clone(), got.body.as_str()),
+        (MemoryStatus::Active, profile_body().as_str())
+    );
+    let got = lt
+        .store
+        .get_memory_quiet(&archived.id)
         .await
         .unwrap()
         .unwrap();
@@ -1452,17 +1511,32 @@ async fn profile_update_targets_non_archived_row_and_leaves_archived_row_alone()
 }
 ````
 
+
+第 2 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+
+````rust
+    pub skipped_parse_fail: usize,
+````
+
+````rust
+    pub skipped_parse_fail: usize,
+    /// 本库只有已归档的画像件（人已处置）：不更新、不复活、不调 LLM，
+    /// 水位照推进。
+    pub skipped_archived: usize,
+````
+
+
 Run:
 
 ```bash
 CARGO_TARGET_DIR=/private/tmp/lt-n7-target cargo test -p lingtai-dream --test profile
 ```
 
-Expected: 三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row_in_other_scope`（改前把 mallory 的伪造行当既有画像件更新——答 `(0, 1)`）、`profile_archived_row_skips_without_llm_and_does_not_starve_later_owners`（改前第二轮 `unwrap()` 在 `IllegalTransition` 上 panic）、`profile_update_targets_non_archived_row_and_leaves_archived_row_alone`（同上，`lt.update` 撞归档守卫）。其余 13 条照旧绿。
+Expected: 13 passed / 3 failed（新字段已在、恒 0，所以是断言红而不是编译错）。三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row_in_other_scope`（改前把 mallory 的伪造行当既有画像件更新——答 `(0, 1)`）、`profile_archived_row_skips_without_llm_and_does_not_starve_later_owners`（改前第二轮 `unwrap()` 在 `IllegalTransition` 上 panic：alice 的 `lt.update` 撞归档守卫，整轮中止，bob 没被处理）、`profile_update_targets_non_archived_row_and_leaves_archived_row_alone`（同上）。其余 13 条照旧绿。
 
 - [ ] **Step 4.2：转绿：探测加 scope 参数并返回 `Probe`（未归档优先）；探测提前到 LLM 调用之前，`ArchivedOnly` 分支计数、写水位、落事件后返回；`ProfileReport` / 累加 / 事件 payload / 调度层日志加 `skipped_archived`；模块文档同步**
 
-共 10 处：
+共 9 处：
 
 第 1 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
@@ -1477,10 +1551,11 @@ Expected: 三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row
 ````rust
 //! 4. **单键 upsert**（幂等 = 内容不变不更新，版本链不动）：
 //!    探测**本人库**（scope 精确相等）sources **精确含**
-//!    `lt:profile:<库用户段>` 的既有条目（`memories_by_source` 是前缀
-//!    匹配，`lt:profile:default` 会误中 `lt:profile:default2`——逐条核对
+//!    `lt:profile:<库用户段>` 的既有条目（按前缀取整行——
+//!    `lt:profile:default` 会误中 `lt:profile:default2`，逐条核对
 //!    精确成员，与 REST upsert 端点同款；别库的同键行——存量伪造或
 //!    错位——不当锚；同库多行取首见的未归档行）。探测在 LLM 调用**之前**：
+//!    - 无 → `lt.add`（active user 型——政策：profile 自动批准
 ````
 
 
@@ -1517,20 +1592,6 @@ Expected: 三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row
 第 4 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
-    pub skipped_parse_fail: usize,
-````
-
-````rust
-    pub skipped_parse_fail: usize,
-    /// 本库只有已归档的画像件（人已处置）：不更新、不复活、不调 LLM，
-    /// 水位照推进。
-    pub skipped_archived: usize,
-````
-
-
-第 5 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
-
-````rust
         total.skipped_parse_fail += rep.skipped_parse_fail;
 ````
 
@@ -1540,7 +1601,7 @@ Expected: 三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row
 ````
 
 
-第 6 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 5 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
     if inputs.is_empty() {
@@ -1562,7 +1623,10 @@ Expected: 三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row
     let probe = probe_by_source(lt, &source, &scope).await?;
     if matches!(probe, Probe::ArchivedOnly) {
         report.skipped_archived += 1;
-        tracing::debug!(owner, "dream profile: profile row is archived; skip distilling");
+        tracing::debug!(
+            owner,
+            "dream profile: profile row is archived; skip distilling"
+        );
         lt.store.set_dream_state(&memo_key, &watermark).await?;
         finish_with_event(lt, owner, &source, &report).await?;
         return Ok(report);
@@ -1570,7 +1634,7 @@ Expected: 三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row
 ````
 
 
-第 7 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 6 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
     // 4. 单键 upsert：探测 sources 精确含该键的既有条目（前缀探测 + 精确核对）
@@ -1580,14 +1644,14 @@ Expected: 三处红：`profile_probe_binds_to_own_library_and_ignores_forged_row
 ````rust
     // 4. 单键 upsert：画像件已在 LLM 调用之前探测（本人库、未归档优先）
     let existing = match probe {
-        Probe::Row(m) => Some(m),
+        Probe::Row(m) => Some(*m),
         // ArchivedOnly 已在 LLM 调用前返回
         _ => None,
     };
 ````
 
 
-第 8 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 7 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
 /// 探测 sources **精确含** `source` 的既有条目（`memories_by_source` 前缀
@@ -1615,18 +1679,15 @@ enum Probe {
     /// 本库只有已归档的行——人已处置，不更新、不复活。
     ArchivedOnly,
     /// 本库有未归档的行（首见）→ 幂等比对 / 版本链更新。
-    Row(Memory),
+    Row(Box<Memory>),
 }
 
 /// 探测**本库**（`scope` 精确相等）sources 精确含 `source` 的画像件
-/// （前缀匹配后逐条核对精确成员；别库的同键行不当锚，同库多行取首见的
-/// 未归档行）。静读取行，不触 recency。
+/// （前缀取整行后逐条核对精确成员；别库的同键行不当锚，同库多行取首见
+/// 的未归档行）。一次静默查询，不触 recency。
 async fn probe_by_source(lt: &Lingtai, source: &str, scope: &str) -> anyhow::Result<Probe> {
     let mut archived_only = false;
-    for id in lt.store.memories_by_source(source).await? {
-        let Some(m) = lt.store.get_memory_quiet(&id).await? else {
-            continue;
-        };
+    for m in lt.store.memories_by_source_prefix(source).await? {
         if m.scope != scope || !m.sources.iter().any(|s| s == source) {
             continue;
         }
@@ -1634,7 +1695,7 @@ async fn probe_by_source(lt: &Lingtai, source: &str, scope: &str) -> anyhow::Res
             archived_only = true;
             continue;
         }
-        return Ok(Probe::Row(m));
+        return Ok(Probe::Row(Box::new(m)));
     }
     Ok(if archived_only {
         Probe::ArchivedOnly
@@ -1645,7 +1706,7 @@ async fn probe_by_source(lt: &Lingtai, source: &str, scope: &str) -> anyhow::Res
 ````
 
 
-第 9 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 8 处 —— 文件：`crates/lingtai-dream/src/profile.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
         "skipped_parse_fail": report.skipped_parse_fail,
@@ -1657,7 +1718,7 @@ async fn probe_by_source(lt: &Lingtai, source: &str, scope: &str) -> anyhow::Res
 ````
 
 
-第 10 处 —— 文件：`crates/lingtai-server/src/dream_sched.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
+第 9 处 —— 文件：`crates/lingtai-server/src/dream_sched.rs`——找到下面这段锚点（须恰出现一次），把它**替换**为下面的文本：
 
 ````rust
                                 skipped_unchanged = rep.skipped_unchanged,
@@ -1777,7 +1838,7 @@ rtk proxy git -C <检出> status --short
 ````
 
 ````markdown
-- **stock `lt:` pointer rows outside the proposal surface: consumers bind pointers to the owner's ledger; two faces are left** (updated 2026-12-19, the consumer scope-binding batch): since 2026-12-19 the write faces reject every entry starting with `lt:` — the whole namespace, a bare prefix, an unknown family and a nested prefix included; save, `memory_add` in both forms and upsert-by-source, each at its client entry — while the domain choke point (`MemoryService::add` / `update`) keeps guarding the proposal families only, because the dream passes land the other families through it. A client can therefore no longer forge a row of the other families; rows forged before that day stay in the ledger, and the dream / compliance consumers now bind each pointer to the carrying row's ledger, the way the encode dedup always has: the upgrade pass's `reconcile_archived` archives an `lt:e:` target only when the carrying row has the target's scope (a cross-scope pointer is skipped at debug level — stock rows recur every round); the upgrade eligibility dedup counts `lt:e:` references from the pointed memory's own scope only, so a pointer in another ledger no longer masks upgrade; the promote / generalize pointer guard counts pointer rows only in the target ledger (`project:<slug>`, or the mapped team), so a forged row in another ledger no longer suppresses promotion and a remapped team regains generalization; the profile pass probes its own ledger only (a row carrying the key in another ledger is neither taken as the anchor nor updated), takes the first non-archived row, and leaves an archived profile entry alone — `skipped_archived`, watermark advanced, no induction call, no abort at a single `?`; the transcript retention "referenced" exemption is an element-level exact match on both backends (the element must start with `lt:t:` and name the transcript id or hold `:<session_id>:`), which closes SQLite's two live bypasses — a source without the `lt:t:` prefix, an `LT:t:` case variant — together with LIKE wildcard readings of `_` / `%`. `source_view`'s read-back for the memory pointer families no longer touches the pointed row ahead of the read check (since 2026-12-19 the direct form reads back quietly and the tool layer judges each entry on its own `scope` first; the gateway form is covered by the REST single-row GET's change). What still stands for stock rows: the retention exemption is not bound to the transcript's owner — an active row in any ledger whose `lt:t:` element holds another owner's session id keeps that transcript past retention (it takes a stock forged row plus a colliding session id); and the stock rows themselves are neither cleaned nor rejected — inspection and bulk disposition await the repository owner's ruling. Pre-existing.
+- **stock `lt:` pointer rows outside the proposal surface: consumers bind pointers to the owner's ledger; two faces are left** (updated 2026-12-19, the consumer scope-binding batch): since 2026-12-19 the write faces reject every entry starting with `lt:` — the whole namespace, a bare prefix, an unknown family and a nested prefix included; save, `memory_add` in both forms and upsert-by-source, each at its client entry — while the domain choke point (`MemoryService::add` / `update`) keeps guarding the proposal families only, because the dream passes land the other families through it. A client can therefore no longer forge a row of the other families; rows forged before that day stay in the ledger, and the dream / compliance consumers now bind each pointer to the carrying row's ledger, the way the encode dedup always has: the upgrade pass's `reconcile_archived` archives an `lt:e:` target only when the carrying row has the target's scope (a cross-scope pointer is skipped at debug level — stock rows recur every round); the upgrade eligibility dedup counts `lt:e:` references from the pointed memory's own scope only, so a pointer in another ledger no longer masks upgrade; the promote / generalize pointer guard counts pointer rows only in the target ledger (`project:<slug>`, or the mapped team), so a forged row in another ledger no longer suppresses promotion and a remapped team regains generalization; the profile pass probes its own ledger only (a row carrying the key in another ledger is neither taken as the anchor nor updated), takes the first non-archived row, and leaves an archived profile entry alone — `skipped_archived`, watermark advanced, no induction call, no abort at a single `?`; the transcript retention "referenced" exemption is an element-level exact match on both backends (the element must start with `lt:t:` and name the transcript id or hold `:<session_id>:`), which closes SQLite's two live bypasses — a source without the `lt:t:` prefix, an `LT:t:` case variant — together with LIKE wildcard readings of `_` / `%`. `source_view`'s read-back for the memory pointer families no longer touches the pointed row ahead of the read check (since 2026-12-19 the direct form reads back quietly and the tool layer judges each entry on its own `scope` first; the gateway form is covered by the REST single-row GET's change). What still stands for stock rows: the retention exemption is not bound to the transcript's owner — an active row in any ledger whose `lt:t:` element names that transcript's id or session id keeps it past retention (reachable only through a stock forged row carrying the target's transcript id or session id); and the stock rows themselves are neither cleaned nor rejected — inspection and bulk disposition await the repository owner's ruling. Pre-existing.
 ````
 
 
@@ -1841,7 +1902,7 @@ rtk proxy git -C <检出> status --short
 ````
 
 ````markdown
-- **提案面之外的存量 `lt:` 指针行：消费位已绑定属主，残留两面**（2026-12-19 消费位绑定批更新）：2026-12-19 起写面拒一切以 `lt:` 打头的条目——整个命名空间，含裸前缀、未知族与嵌套前缀；save、两形态的 `memory_add` 与 upsert-by-source 各在客户端入口判，领域咽口（`MemoryService::add` / `update`）仍只守提案两族——dream 各 pass 经它落其余族。所以客户端再也造不出其余族（`lt:t:`、`lt:e:`、`lt:promote:`、`lt:generalize:`、`lt:profile:` 等）的伪造行；那天之前造的留在底账里，dream / 合规面的消费位现在按 encode 判重的既有先例把每条指针绑定到承载行所在的库：升格轮的 `reconcile_archived` 只在承载行与目标同 scope 时归档 `lt:e:` 指向的原件（跨库指针 debug 级跳过——存量行每轮都会撞到）；参与资格判重只认原件所在 scope 的 `lt:e:` 引用，别库的指针不再压制升格；晋升 / 泛化的指针防重只认目标库（`project:<slug>`，或映射到的 team）里的指针行，别库的伪造行不再压制晋升，映射改过的 team 重新获得泛化；画像轮只探测自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行，画像件已归档则不动——计 `skipped_archived`、水位照推进、不调归纳、不再在单 `?` 处中止整轮；转录保留期的「被引用」豁免两后端都是元素级精确匹配（元素须以 `lt:t:` 打头，且含转录 id 或 `:<session_id>:`），SQLite 的两条现存绕过——无 `lt:t:` 前缀的 source、`LT:t:` 大小写变体——与 LIKE 对 `_` / `%` 的通配读法一并收掉。`source_view` 对记忆指针族的回表不再先于读权门触被指向的行（2026-12-19 起直连形态回表走静默读，工具层先按条目自带的 `scope` 逐条判；网关形态由 REST 单条 GET 的改动覆盖）。对存量行仍在的：保留期豁免没有绑定转录的 owner——任何库里的 active 行，只要它的 `lt:t:` 元素含别的 owner 的 session id，那条转录就超期保留（需要存量伪造行加上撞号的 session id）；存量行本身既不清理也不驳回——巡检与批量处置等仓库主人的裁定。基线既有。
+- **提案面之外的存量 `lt:` 指针行：消费位已绑定属主，残留两面**（2026-12-19 消费位绑定批更新）：2026-12-19 起写面拒一切以 `lt:` 打头的条目——整个命名空间，含裸前缀、未知族与嵌套前缀；save、两形态的 `memory_add` 与 upsert-by-source 各在客户端入口判，领域咽口（`MemoryService::add` / `update`）仍只守提案两族——dream 各 pass 经它落其余族。所以客户端再也造不出其余族（`lt:t:`、`lt:e:`、`lt:promote:`、`lt:generalize:`、`lt:profile:` 等）的伪造行；那天之前造的留在底账里，dream / 合规面的消费位现在按 encode 判重的既有先例把每条指针绑定到承载行所在的库：升格轮的 `reconcile_archived` 只在承载行与目标同 scope 时归档 `lt:e:` 指向的原件（跨库指针 debug 级跳过——存量行每轮都会撞到）；参与资格判重只认原件所在 scope 的 `lt:e:` 引用，别库的指针不再压制升格；晋升 / 泛化的指针防重只认目标库（`project:<slug>`，或映射到的 team）里的指针行，别库的伪造行不再压制晋升，映射改过的 team 重新获得泛化；画像轮只探测自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行，画像件已归档则不动——计 `skipped_archived`、水位照推进、不调归纳、不再在单 `?` 处中止整轮；转录保留期的「被引用」豁免两后端都是元素级精确匹配（元素须以 `lt:t:` 打头，且含转录 id 或 `:<session_id>:`），SQLite 的两条现存绕过——无 `lt:t:` 前缀的 source、`LT:t:` 大小写变体——与 LIKE 对 `_` / `%` 的通配读法一并收掉。`source_view` 对记忆指针族的回表不再先于读权门触被指向的行（2026-12-19 起直连形态回表走静默读，工具层先按条目自带的 `scope` 逐条判；网关形态由 REST 单条 GET 的改动覆盖）。对存量行仍在的：保留期豁免没有绑定转录的 owner——任何库里的 active 行，只要它的 `lt:t:` 元素含那条转录的 id 或 session id，那条转录就超期保留（够得着的只有带目标转录 id 或 session id 的存量伪造行）；存量行本身既不清理也不驳回——巡检与批量处置等仓库主人的裁定。基线既有。
 ````
 
 
@@ -1893,7 +1954,7 @@ fix(dream): 升格轮的批准对账与参与资格判重只认同库指针
 行为变化（须记档）：`legacy_pending_cross_scope_proposal_is_not_cleaned` 的 `skipped_dup` 从 2 变 1——bob 侧原件不再被 alice 库的提议压制，重新获得升格资格（单候选不成簇，该用例本轮仍不产提议）；用例加延伸段：人工批准这枚存量跨库提议之后，alice 侧原件照旧被对账归档，bob 侧原件不动。
 存量行不动：跨库的指针行不删、不改状态、不落版本。
 
-测试（tests/upgrade.rs，21 → 23）：reconciliation_ignores_cross_scope_pointer_rows、cross_scope_reference_does_not_mask_upgrade_eligibility。夹具里的存量指针行直接经存储层落库。
+测试（tests/upgrade.rs，18 → 20）：reconciliation_ignores_cross_scope_pointer_rows、cross_scope_reference_does_not_mask_upgrade_eligibility。夹具里的存量指针行直接经存储层落库。
 ````
 
 ````
