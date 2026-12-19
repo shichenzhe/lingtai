@@ -1828,7 +1828,7 @@ rtk proxy git -C <检出> status --short
 ````
 
 ````markdown
-- Output: LLM summarization in Chinese → an **active user-type profile** upserted under the single key `lt:profile:<that ledger's user segment>` (auto-approved; no-op when content is unchanged; the same id's version chain is rollback-able — the update branch emits no approved event; one `dream.profile` event per owner). The upsert keeps the row's `pinned` (the whole-row overwrite writes the "keep" default): a pinned profile row's body still evolves with the profile round — pinning a profile row makes its full text resident, not frozen at one version (§3.6). The single-key probe is bound to the owner's own ledger (a row carrying the key in another ledger is neither taken as the anchor nor updated), takes the first non-archived row, and runs before the induction call; an archived profile entry is the user's call — left alone, counted as `skipped_archived` (event key of the same name), watermark advanced, no LLM call, and the round moves on to the next owner.
+- Output: LLM summarization in Chinese → an **active user-type profile** upserted under the single key `lt:profile:<that ledger's user segment>` (auto-approved; no-op when content is unchanged; the same id's version chain is rollback-able — the update branch emits no approved event; one `dream.profile` event per owner). The upsert keeps the row's `pinned` (the whole-row overwrite writes the "keep" default): a pinned profile row's body still evolves with the profile round — pinning a profile row makes its full text resident, not frozen at one version (§3.6). The single-key probe is bound to the owner's own ledger (a row carrying the key in another ledger is neither taken as the anchor nor updated), takes the first non-archived row, and runs before the induction call; an archived profile entry is the user's call — left alone, counted as `skipped_archived` (event key of the same name), watermark advanced, no LLM call, and the round moves on to the next owner; an entry archived while the induction call is in flight still aborts that round once (the next round skips it as archived).
 ````
 
 
@@ -1892,7 +1892,7 @@ rtk proxy git -C <检出> status --short
 ````
 
 ````markdown
-- 产出：LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（自动批准；内容不变 no-op；同 id 版本链可回滚——update 分支不落 approved 事件；逐 owner 一条 `dream.profile` 事件）。画像轮的 upsert 不冲掉置顶位——正文照常随画像轮演进，置顶一条画像行 = 画像全文常驻、不是冻结在某一版（§3.6）。单键探测绑定 owner 自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行，且在归纳调用之前探测；画像件已归档是人的处置——不动，计 `skipped_archived`（事件同名键），水位照推进，不调 LLM，本轮接着处理下一位 owner。
+- 产出：LLM 中文归纳 → `lt:profile:<该库用户段>` 单键 upsert 的 **active user 型画像**（自动批准；内容不变 no-op；同 id 版本链可回滚——update 分支不落 approved 事件；逐 owner 一条 `dream.profile` 事件）。画像轮的 upsert 不冲掉置顶位——正文照常随画像轮演进，置顶一条画像行 = 画像全文常驻、不是冻结在某一版（§3.6）。单键探测绑定 owner 自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行，且在归纳调用之前探测；画像件已归档是人的处置——不动，计 `skipped_archived`（事件同名键），水位照推进，不调 LLM，本轮接着处理下一位 owner；归纳调用进行期间才被归档的行仍会让本轮报错一次（下一轮按已归档跳过）。
 ````
 
 
