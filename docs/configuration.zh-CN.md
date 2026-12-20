@@ -228,7 +228,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关**（压缩唤醒一并关——标记留到重新开启后的首轮定时轮）；调度器开着时压缩边界的采集另会唤醒一轮，间隔不大于 60 秒时标记总由定时轮取走（architecture §7.1） |
-| `dream.default_user` | `default` | owner=="default" 的 dream 落库映射到的用户（同源映射三处消费：encode 落点 / profile 聚合 / 哪些 active 引用能让转录豁免清理——豁免只认转录属主自己 `personal:` scope 族里的引用；具名 owner 恒落 `personal:<owner>`，不受此键影响）。**升级提示（2026-12-20，保留期豁免按属主绑定）**：改过 `default_user` 的部署、或带存量跨属主 `lt:t:` 引用行的部署，升级后首轮清理会清掉此前被豁免的过期转录——不可逆。先导出：`lingtai memory export --with-transcripts`（缺省导出只覆盖记忆层；PG 形态用 `GET /api/export?with_transcripts=1` 或 per-user 导出）；首轮的 `pending = n` 预警不区分绑定收紧新增的那部分，且清理在同一轮紧随预警开始 |
+| `dream.default_user` | `default` | owner=="default" 的 dream 落库映射到的用户（同源映射，凡 owner 与 scope 互转的地方都读它：dream 的 encode 落点与 profile 聚合；serve 侧写入未带 scope 时的缺省 scope——直连形态的 `memory_add` 与提案、REST `POST /api/memories` 与 upsert-by-source——与直连面请求没有会话身份时的回落属主；以及哪些 active 引用能让转录豁免清理——豁免只认转录属主自己 `personal:` scope 族里的引用；具名 owner 恒落 `personal:<owner>`，不受此键影响）。**升级提示（2026-12-20，保留期豁免按属主绑定）**：改过 `default_user` 的部署、或带存量跨属主 `lt:t:` 引用行的部署，升级后首轮清理会清掉此前被豁免的过期转录——不可逆。先导出：`lingtai memory export --with-transcripts`（缺省导出只覆盖记忆层；PG 形态用 `GET /api/export?with_transcripts=1` 或 per-user 导出）；首轮的 `pending = n` 预警不区分绑定收紧新增的那部分，且清理在同一轮紧随预警开始 |
 | `dream.upgrade_scan` | 2000 | 每轮扫描的最近 active episodic 窗口条数；0 = 升级级关（含批准对账） |
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
 | `dream.redact` | true | LLM 管道双重过滤（输入侧：transcript 文本先脱敏再送出；产出侧：产出的记忆 title/body 入库前再脱敏）；false = 直通——此时送 LLM 的与落库的都是未脱敏全文 |
@@ -336,7 +336,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | ~~`search.exposure_log`~~ | — | **已移除**（2026-12-13，随检索反馈线一并退役）：每次检索落一条曝光事件，却全仓没有消费方——没有聚合、没有去偏、没有学习器，写了只为 30 天后被清掉。仍配此键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。存量 `memory.exposed` 事件由 `[events_retention]` 排空（§18） |
 | `search.confidence_hint` | true | 检索低置信元信号总开关（spec 2026-12-08-confidence-hint）：thin（返回 < 3 且查询非空）时响应附 additive `retrieval` 键 `{hint:"low", reasons, suggestion:"rephrase-or-graph"}`；**false = 恒缺席** |
 | `search.rerank_score_min` | 0.0 | rerank 分数门阈值：精排跑过且 top 分 < 此值 → reasons 加 `rerank_score`。**0 = 门关**——tei/cohere 分数域不同，按自配格式校准后开（未校准的门不如没有） |
-| `search.recency_weight` | 0.1 | w_r——融合分中的 recency 加成（`1 + w_r·exp(-days_ago/τ) + w_c·confidence`）；recency 信号 = recency 锚点——`last_accessed_at`（只反映真实访问：检索命中异步回写、有权限的单行读取、有权限的编辑取行；重嵌 / 回填 / 审阅队列快照等维护性读不写它）/ `created_at` / `modified_at` 里可解析的最晚一个（2026-12-20 起：新写的行自带最强加成、从写入时刻起衰减；三者都不可解析 = 无该项）。0 = 该因子关；负值钳 0 |
+| `search.recency_weight` | 0.1 | w_r——融合分中的 recency 加成（`1 + w_r·exp(-days_ago/τ) + w_c·confidence`）；recency 信号 = recency 锚点——`last_accessed_at`（只反映真实访问：检索命中异步回写、有权限的单行读取、有权限的编辑取行；重嵌 / 回填 / 审阅队列快照等维护性读不写它）/ `created_at` / `modified_at` 里可解析的最晚一个（2026-12-20 起：新写的行自带最强加成、从写入时刻起衰减；三者都不可解析 = 无该项）。**实测（2026-12-20，LoCoMo 记忆臂——testing §2.14）**：同龄库上锚点改动的效果 ≈「关掉 recency」加平局裁决；在合成重铺（年龄分化）的库上，缺省权重（0.1 / 30）下 recency 开比关在 k = 5 少中 17 题（超出随机带）、k = 20 少中 9 题——缺省值还没有在真实时间结构上量过，要调请带配对 A/B（逐题落盘口 `LINGTAI_EVAL_RETRIEVAL_DUMP`）。0 = 该因子关；负值钳 0 |
 | `search.confidence_weight` | 0.0 | w_c——实测有害因子（保持 0；非零组合压低词法 R@5/MRR） |
 | `search.recency_tau_days` | 30 | τ——recency 时间常数天（w_r>0 且 τ>0 才生效） |
 | `search.rrf_k` | 60 | RRF 融合常数（`1/(k+rank)` 求和；k 越大位次差越平缓）；0 钳 1；负值/非整数 TOML 解析即拒 |
