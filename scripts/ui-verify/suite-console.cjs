@@ -455,10 +455,18 @@ module.exports = async (ctx) => {
     await page.fill('#lt-modal-form [name="note"]', "负责基础设施");
     await page.click("#modal-ok");
     await waitClosed();
+    // 保存后的清单与信息条是异步刷新的（refresh → fetchLists → renderAll）：等两边
+    // 都出现新团队再读——此前紧跟 waitClosed 读，宿主高负载时偶红
+    const teamShown = await page.waitForFunction(() => {
+      const item = document.querySelector('.lt-teamlist [data-team="team:platform"]')?.textContent ?? "";
+      const info = document.querySelector("#team-info")?.textContent ?? "";
+      return item.includes("平台工程") && item.includes("team:platform")
+        && info.includes("平台工程") && info.includes("team:platform");
+    }, null, { timeout: 10000 }).then(() => true, () => false);
     const listItem = await page.evaluate(() => document.querySelector('.lt-teamlist [data-team="team:platform"]')?.textContent.replace(/\s+/g, " ").trim() ?? "");
     check(
       "新建团队：清单与右侧信息条显示名称 + 代码",
-      listItem.includes("平台工程") && listItem.includes("team:platform")
+      teamShown && listItem.includes("平台工程") && listItem.includes("team:platform")
         && (await page.textContent("#team-info")).includes("平台工程") && (await page.textContent("#team-info")).includes("team:platform"),
       listItem,
     );

@@ -1701,4 +1701,39 @@ mod tests {
         );
         assert!(res.is_err(), "预取读失败必须 fail-closed（Err → 500）");
     }
+    /// 批量失败项的结构化 `code` 按 `CoreError` 变体映射，`error` 原文照旧带出；
+    /// 认不出的（非 `CoreError`）与存储故障两变体都落 `error`（兜底）。
+    #[test]
+    fn batch_failure_code_by_variant() {
+        fn code(e: anyhow::Error) -> String {
+            batch_failure("01TEST", &e)["code"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+        let cases = [
+            (CoreError::NotFound("memory x".into()), "not_found"),
+            (CoreError::Invalid("bad".into()), "invalid"),
+            (
+                CoreError::IllegalTransition("no".into()),
+                "illegal_transition",
+            ),
+            (CoreError::Stale("changed".into()), "stale"),
+            (CoreError::Db("disk".into()), "error"),
+            (CoreError::Io(std::io::Error::other("disk io")), "error"),
+        ];
+        for (e, want) in cases {
+            assert_eq!(code(e.into()), want);
+        }
+        let other = batch_failure("01TEST", &anyhow::anyhow!("disk io error"));
+        assert_eq!(other["code"].as_str(), Some("error"));
+        assert_eq!(
+            (
+                other["ok"].as_bool(),
+                other["id"].as_str(),
+                other["error"].as_str()
+            ),
+            (Some(false), Some("01TEST"), Some("disk io error"))
+        );
+    }
 }
