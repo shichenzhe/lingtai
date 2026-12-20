@@ -228,7 +228,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关**（压缩唤醒一并关——标记留到重新开启后的首轮定时轮）；调度器开着时压缩边界的采集另会唤醒一轮，间隔不大于 60 秒时标记总由定时轮取走（architecture §7.1） |
-| `dream.default_user` | `default` | owner=="default" 的 dream 落库映射到的用户（同源映射两处消费：encode 落点 / profile 聚合；具名 owner 恒落 `personal:<owner>`，不受此键影响） |
+| `dream.default_user` | `default` | owner=="default" 的 dream 落库映射到的用户（同源映射三处消费：encode 落点 / profile 聚合 / 哪些 active 引用能让转录豁免清理——豁免只认转录属主自己 `personal:` scope 族里的引用；具名 owner 恒落 `personal:<owner>`，不受此键影响）。**升级提示（2026-12-20，保留期豁免按属主绑定）**：改过 `default_user` 的部署、或带存量跨属主 `lt:t:` 引用行的部署，升级后首轮清理会清掉此前被豁免的过期转录——不可逆。先导出：`lingtai memory export --with-transcripts`（缺省导出只覆盖记忆层；PG 形态用 `GET /api/export?with_transcripts=1` 或 per-user 导出）；首轮的 `pending = n` 预警不区分绑定收紧新增的那部分，且清理在同一轮紧随预警开始 |
 | `dream.upgrade_scan` | 2000 | 每轮扫描的最近 active episodic 窗口条数；0 = 升级级关（含批准对账） |
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
 | `dream.redact` | true | LLM 管道双重过滤（输入侧：transcript 文本先脱敏再送出；产出侧：产出的记忆 title/body 入库前再脱敏）；false = 直通——此时送 LLM 的与落库的都是未脱敏全文 |
