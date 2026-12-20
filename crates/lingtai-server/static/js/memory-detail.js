@@ -2,7 +2,7 @@
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at/pinned）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, proposalTag, targetPinnedTag } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, targetPinnedTag } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -142,9 +142,6 @@ function sourceLink(s, scope) {
     : code;
 }
 
-// 在途提案行：pending 且带提案指针——只有它转启用才应用提案（改写 / 下线
-// 目标行）；归档的提案行（已应用或被驳回）只是历史行，不做提案标注
-const isLiveProposal = (m) => m?.status === "pending" && !!m.proposal_kind && !!m.proposal_target;
 // 提案批准流程的点击序号：弹框前有一次重取的 await，只认最后一次点击
 let approveSeq = 0;
 
@@ -318,32 +315,26 @@ async function setStatus(status) {
     },
     archived: { title: t("mem.st.disable.title"), body: t("mem.st.archived.body"), danger: true, okText: t("mem.ok.disable") },
   }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: STATUS_NAME[status] ?? esc(status) }), okText: t("common.ok") };
-  // 在途提案行批准 = 改写 / 下线目标行：正文点明目标与置顶态，目标置顶转
-  // danger（置顶行上的提案不自动应用——人工裁决）；弹框前重取本行（置顶位
-  // 随本行回填、不触目标行 recency；重取失败沿用加载时的值）
+  // 在途提案行批准 = 改写 / 下线目标行：走共享的知情确认（审核页同一份）——
+  // 正文点明目标与置顶态、目标置顶转 danger（置顶行上的提案不自动应用——
+  // 人工裁决）、前置条件键带上确认框据以渲染的置顶态（键缺席按未置顶——
+  // 目标实为置顶则 409，重读后下一次确认必带 danger）；弹框前重取与让位
+  // 守卫都在 proposalApproval 里
   let expected = {};
   if (status === "active" && isLiveProposal(state.m)) {
-    const target = state.m.proposal_target;
     const seq = ++approveSeq;
-    const now = await api(`/api/memories/${encodeURIComponent(id)}`).catch(() => null);
-    // 重取期间让位：期间已有弹框开着（重复点击后先到的那份，或另点了回滚 /
-    // 编辑等入口——弹框各自是单实例，叠着开会让一次确认推动多份动作），或
-    // 本次点击已被更新的一次点击取代（响应错峰时取消后会复开）
-    if (seq !== approveSeq || document.querySelector("dialog[open]")) return;
-    if (now?.proposal_target_pinned !== undefined) {
-      state.m.proposal_target_pinned = now.proposal_target_pinned === true;
-    }
-    conf.body = t("rev.proposal.tip", { id: target });
-    conf.okText = t("rev.st.approve.ok");
-    // 知情确认的前置条件：批准在途提案时带上确认框据以渲染的目标置顶态
-    //（键缺席按未置顶——目标实为置顶则 409，重读后下一次确认必带 danger）。
-    // 这份快照与弹框文案在同一段同步代码里定下来：确认期间的任何重读都改
-    // 不了请求体——用户看到的与声明的一致
-    expected = { expected_target_pinned: state.m.proposal_target_pinned === true };
-    if (expected.expected_target_pinned) {
-      conf.body += `\n${t("rev.pinned.target.tip", { id: target })}`;
-      conf.danger = true;
-    }
+    const a = await proposalApproval({
+      id, m: state.m,
+      // 重取期间让位：期间已有弹框开着（另点了回滚 / 编辑等入口），或本次点击
+      // 已被更新的一次点击取代（响应错峰时取消后会复开）
+      stale: () => seq !== approveSeq || !!document.querySelector("dialog[open]"),
+    });
+    if (!a) return;
+    state.m.proposal_target_pinned = a.pinned;
+    conf.body = a.body;
+    conf.danger = a.danger;
+    conf.okText = a.okText;
+    expected = a.expected;
   }
   if (!(await confirmAction(conf))) return;
   await guard(async () => {

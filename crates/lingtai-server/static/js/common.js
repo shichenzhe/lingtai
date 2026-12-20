@@ -68,11 +68,17 @@ export function confirmAction({ title, body, danger = false, okText = t("common.
   });
 }
 
+// 在途提案行（详情页与审核页共用）：pending 且带提案指针——只有它转启用才
+// 应用提案。提案类型：deprecate 下线目标行，其余（edit）改写目标行。
+export const isLiveProposal = (m) => m?.status === "pending" && !!m.proposal_kind && !!m.proposal_target;
+const proposalTip = (m, id) => m?.proposal_kind === "deprecate"
+  ? t("rev.proposal.deprecate.tip", { id }) : t("rev.proposal.edit.tip", { id });
+
 // 提案 / 置顶标注 tag（审核面与详情页共用；m = MemoryDto 同形）：提案行
 // 「⚠ 提案」、行自身置顶「置顶行」、提案行且目标置顶「目标已置顶」（置顶
 // 行上的提案不自动应用、恒留人审）。尾随空格供标题格拼接。
 export const proposalTag = (m) => m.proposal_kind
-  ? `<span class="lt-tag gold" title="${esc(t("rev.proposal.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">⚠ ${t("rev.proposal.tag")}</span> `
+  ? `<span class="lt-tag gold" title="${esc(proposalTip(m, m.proposal_target?.slice(0, 8) ?? "?"))}">⚠ ${t("rev.proposal.tag")}</span> `
   : "";
 export const pinnedTag = (m) => m.pinned
   ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.tip"))}">📌 ${t("rev.pinned.tag")}</span> `
@@ -80,6 +86,30 @@ export const pinnedTag = (m) => m.pinned
 export const targetPinnedTag = (m) => m.proposal_kind && m.proposal_target_pinned === true
   ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.target.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">📌 ${t("rev.pinned.target.tag")}</span> `
   : "";
+
+/* 批准在途提案的知情确认（详情页与审核页共用）：弹框前重取本行——置顶位随
+   本行回填、不触目标行 recency（重取失败沿用加载时的值）；正文点明目标与
+   置顶态，目标置顶转 danger（置顶行上的提案不自动应用——人工裁决）。回
+   { expected, pinned, body, danger, okText }：expected = 请求体要带的前置条件
+   键。stale() 为真（重取期间已有弹框开着，或本次点击已被更新的一次取代）
+   → 回 null，调用方直接作废：确认框是单实例，叠着开会让一次确认推动多份动作。
+   这份快照与文案在重取之后的同一段同步代码里定下来——确认期间的任何重读
+   都改不了请求体，用户看到的与声明的一致。 */
+export async function proposalApproval({ id, m, stale }) {
+  const now = await api(`/api/memories/${encodeURIComponent(id)}`).catch(() => null);
+  if (stale()) return null;
+  const target = m.proposal_target;
+  const pinned = now?.proposal_target_pinned !== undefined
+    ? now.proposal_target_pinned === true : m.proposal_target_pinned === true;
+  const body = proposalTip(m, target);
+  return {
+    expected: { expected_target_pinned: pinned },
+    pinned,
+    body: pinned ? `${body}\n${t("rev.pinned.target.tip", { id: target })}` : body,
+    danger: pinned,
+    okText: t("rev.st.approve.ok"),
+  };
+}
 
 export function busy(btn) {
   const prev = btn.innerHTML;
