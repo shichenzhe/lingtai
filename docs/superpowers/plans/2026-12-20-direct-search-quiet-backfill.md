@@ -261,7 +261,7 @@ git -C /private/tmp/lt-n10-wt add crates/lingtai-mcp/src/direct.rs crates/lingta
 git -C /private/tmp/lt-n10-wt commit -F /tmp/lt-n10-ctrl/msg-1.txt
 ```
 
-> 执行期加强（Ruling R-10-3，2026-12-20）：Step 1 的源码标记用例在实现后加强——按两个检索入口（`search` / `search_as`）的函数体守「零 `.get(` 调用位」（`method_body` 帮助函数），REST 面 `crates/lingtai-server/src/api/search.rs` 的同款断言一并对齐（测试模块之前零 `.get(`）；上面代码块里的断言是初版，现行形态以代码与规格 §二 第 2 条为准（账本 R-10-3）。
+> 执行期加强（Ruling R-10-3，2026-12-20）：Step 1 的源码标记用例在实现后加强——按两个检索入口（`search` / `search_as`）与回填函数 `hit_dtos` 的函数体守「零 `.get(` 调用位」（`method_body` 帮助函数），REST 面 `crates/lingtai-server/src/api/search.rs` 的同款断言一并对齐（测试模块之前零 `.get(`）；上面代码块里的断言是初版，现行形态以代码与规格 §二 第 2 条为准（账本 R-10-3）。
 
 ---
 
