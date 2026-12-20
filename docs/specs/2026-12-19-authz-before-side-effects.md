@@ -113,7 +113,7 @@
 
 ## 七、后续账
 
-1. 检索回表逐命中响读的冗余：REST `/api/search`（两处）与 MCP 直连 `memory_search` 回填 Dto 时各做一次同步响读，与引擎的命中异步回写对同一批行各写一次——每条命中多一次同步 UPDATE。改静默不影响 wire（`MemoryDto` 不带 `last_accessed_at`），但要先给「回表不触」找到不与异步回写赛跑的确定性断言（如可关掉命中回写的测试开关），另开一批。
+1. 检索回表逐命中响读的冗余：REST `/api/search`（两处）与 MCP 直连 `memory_search` 回填 Dto 时各做一次同步响读，与引擎的命中异步回写对同一批行各写一次——每条命中多一次同步 UPDATE。改静默不影响 wire（`MemoryDto` 不带 `last_accessed_at`），但要先给「回表不触」找到不与异步回写赛跑的确定性断言（如可关掉命中回写的测试开关），另开一批。〔已闭合：REST 两处随批 N 九级（`2026-12-20-recency-creation-anchor.md`，单点 `hit_rows`）、直连 `memory_search` 随批 N 十级（`2026-12-20-direct-search-quiet-backfill.md`，单点 `hit_dtos`）；「回表不触」的确定性断言落在不经引擎、手工构造命中的单元用例上（回填后 `last_accessed_at` 仍为空），端到端用例只锁正向——经引擎的路径上响读与命中回写在 store 上的痕迹相同。〕
 2. 「新鲜度」要不要按创建 / 修改时间算：本批之后 recency 只反映真实访问；想让新记忆自带出生加成是一个设计决定（`weight_parts` 的输入换成 `max(last_accessed_at, created_at)` 或单列一项），等仓库主人裁定。
 3. 混合检索矩阵臂（真 embedder）上的读数：本批没重跑，需要时按 testing §1.1 的配方补。
 4. `memory_add` 的 `sources` 参数描述（prompt 面，改它须附行为证据）。

@@ -570,7 +570,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 **工具层授权**——serve `/mcp` 直连会话（静态 token、cookie、OAuth JWT 同等）按 REST 面同一套角色判定（`ScopeGuard`：显式 ACL 行 → 团队成员 → 个人库属主 → 库的档位）。拒绝是显式的，不静默改写——按角色的拒绝是工具错 `invalid_params`，文案以 `身份无权` 开头并点明缺的角色（`reader` / `writer` / `admin`）：
 
-- `memory_search`：没传 scope 时检索会话用户可见的全部行（本人库及其项目子 scope、有读权的团队 / 项目库、经 ACL 行开放的他人个人库）——与 REST `/api/search` 同一份答案；传了则对尾星剥离后的段基判 `reader`（去首尾空白，空值拒绝）；
+- `memory_search`：没传 scope 时检索会话用户可见的全部行（本人库及其项目子 scope、有读权的团队 / 项目库、经 ACL 行开放的他人个人库）——与 REST `/api/search` 同一份答案；传了则对尾星剥离后的段基判 `reader`（去首尾空白，空值拒绝）；2026-12-20 起命中行的回填走静默读（`hit_dtos`）——回填取到的行都是引擎按调用方视图过滤过的命中，可见性不因回填改变，检索也不再对命中行多写一次访问时刻（与 REST `/api/search` 同口径）；
 - `memory_get` / `source_view`：持有行与每个记忆指针条目，对其所在 scope 须有 `reader`。`lt:t:` 会话原文条目只在持有行落在调用方本人的个人库时才解析得出：团队 / 项目库的持有行照旧回 `missing`，他人个人库的持有行（只有显式 ACL 行才读得到）同样回 `missing`——会话原文只跟着库主走（与 REST `/api/transcripts` 同一条属主规则，但没有它的交接单窄放行）；
 - `memory_add`：没传 scope 仍落调用方本人的 `personal:<user>`，并过同一道 `writer` 门（本人库上有显式降权行时拒绝）；传了则对段基判 `writer`；尾星照旧不可存储；
 - `memory_edit` / `memory_deprecate`：目标行须有 `writer`（团队 / 项目库的提案——以及置顶目标的提案——恒留人审）；`reminder_ack`：目标行所在 scope 须有 `admin`。个人库上的 `memory_edit` / `memory_deprecate` / `reminder_ack` 另过一道 owner 自查门——他人个人库上的 ACL 行不足以让那里的行在这里被改（REST 面允许；`memory_add` 没有这道门）；
