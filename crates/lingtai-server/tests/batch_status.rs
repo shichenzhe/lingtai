@@ -95,6 +95,7 @@ async fn batch_approves_and_reports_per_item() {
     assert_eq!(results[0]["ok"], true, "第一条批准成功");
     assert_eq!(results[1]["id"], ghost);
     assert_eq!(results[1]["ok"], false, "幽灵 id 逐条 error");
+    assert_eq!(results[1]["code"], "not_found", "失败项带结构化码");
     assert_eq!(results[2]["ok"], true);
 
     // 生效验证：两条 active、幽灵不影响其余
@@ -137,7 +138,252 @@ async fn batch_denies_non_admin_on_foreign_scope() {
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["results"][0]["ok"], false, "越权条目逐条拒绝");
+    assert_eq!(v["results"][0]["code"], "forbidden", "越权项带结构化码");
     // 越权不生效
     let m = lt.store.get_memory_quiet(&ids[0]).await.unwrap().unwrap();
     assert_eq!(m.status, MemoryStatus::Pending);
+}
+
+/// 建 active 目标行（REST save 恒落 pending → /status 批准；proposals.rs 的
+/// `make_target` 同款），返回目标 id。
+async fn make_target(app: &axum::Router, body: &str) -> String {
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories",
+        &format!(r#"{{"type":"semantic","body":"{body}"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "建目标记忆应 201");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let id = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+        .as_str()
+        .expect("建号响应应含 id")
+        .to_string();
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "目标批准转 active 应 200");
+    id
+}
+
+/// 对目标提一条 edit 提案（提案正文固定），按需先把目标置顶；返回提案行 id。
+async fn make_proposal(app: &axum::Router, target: &str, pinned: bool) -> String {
+    if pinned {
+        let resp = bearer(
+            app,
+            BOOTSTRAP,
+            "PATCH",
+            &format!("/api/memories/{target}"),
+            r#"{"pinned":true}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "置顶 PATCH → 200");
+    }
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{target}/edit-proposal"),
+        r#"{"body":"批量前置条件验证的提案修改内容，长度足够通过校验"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "提案落库 → 200");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+        .as_str()
+        .expect("提案响应应含 id")
+        .to_string()
+}
+
+/// 批量翻转并取回结果体（整体恒 200）。
+async fn batch_json(app: &axum::Router, body: &serde_json::Value) -> serde_json::Value {
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories/status-batch",
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "批量应 200（部分失败不上 4xx）"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn result_of<'a>(v: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    v["results"]
+        .as_array()
+        .expect("results 数组")
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("结果项应在场：{id}"))
+}
+
+/// 批 N 十一级：批量面的知情确认前置条件。带 `expected_target_pinned: false`
+/// 时——目标置顶的在途提案逐条 stale（提案留 pending、目标不动）；同批的
+/// 普通待审行照常 active（键对非提案条目不生效、不报 invalid）；同批目标
+/// 未置顶的在途提案照常应用。不带键时置顶行上的提案照常应用（不带键的
+/// 批准与此前逐位相同）。失败项带结构化 `code`。
+#[tokio::test]
+async fn batch_carries_pinned_precondition_for_proposal_rows_only() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let t_pinned = make_target(&app, "批量前置条件·置顶目标的原始正文，长度足够通过校验").await;
+    let p_pinned = make_proposal(&app, &t_pinned, true).await;
+    let t_plain = make_target(&app, "批量前置条件·普通目标的原始正文，长度足够通过校验").await;
+    let p_plain = make_proposal(&app, &t_plain, false).await;
+    let plain = add_pending(&lt, 1, "personal:default").await.remove(0);
+
+    let v = batch_json(
+        &app,
+        &serde_json::json!({
+            "ids": [p_pinned, plain, p_plain],
+            "status": "active",
+            "expected_target_pinned": false,
+        }),
+    )
+    .await;
+    let stale = result_of(&v, &p_pinned);
+    assert_eq!(stale["ok"], false, "目标置顶的提案逐条失败：{stale}");
+    assert_eq!(stale["code"], "stale", "结构化码：{stale}");
+    assert!(
+        stale["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected unpinned"),
+        "文案点明期望：{stale}"
+    );
+    assert_eq!(
+        result_of(&v, &plain)["ok"],
+        true,
+        "普通待审行照常批准（键对它不生效）"
+    );
+    assert_eq!(
+        result_of(&v, &p_plain)["ok"],
+        true,
+        "目标未置顶的提案照常应用"
+    );
+
+    // 零副作用：置顶目标上的提案留 pending、目标未被改写；另两条已生效
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p_pinned)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Pending,
+        "提案留 pending"
+    );
+    let target = lt.store.get_memory_quiet(&t_pinned).await.unwrap().unwrap();
+    assert_eq!(
+        target.body, "批量前置条件·置顶目标的原始正文，长度足够通过校验",
+        "目标未被改写"
+    );
+    assert!(target.pinned, "置顶位不动");
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&plain)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Active,
+        "普通待审行已批准"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&t_plain)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        "批量前置条件验证的提案修改内容，长度足够通过校验",
+        "未置顶目标已改写"
+    );
+
+    // 不带键：置顶行上的提案照常应用（不带键的批准与此前逐位相同）
+    let v = batch_json(
+        &app,
+        &serde_json::json!({ "ids": [p_pinned], "status": "active" }),
+    )
+    .await;
+    assert_eq!(v["results"][0]["ok"], true, "不带键照常应用：{v}");
+    let target = lt.store.get_memory_quiet(&t_pinned).await.unwrap().unwrap();
+    assert_eq!(
+        target.body, "批量前置条件验证的提案修改内容，长度足够通过校验",
+        "置顶目标已被改写"
+    );
+    assert!(target.pinned, "置顶位保留");
+
+    // 判定只在「pending 提案行 × 目标 Active」时成立：归档的提案行带键批量
+    //「启用」仍走通用路径——归档行不能直接启用（既有的非法转换），带键也
+    // 不例外；归档过的提案不会被重新应用、目标仍是原始正文
+    let t_archived = make_target(
+        &app,
+        "批量前置条件·归档提案目标的原始正文，长度足够通过校验",
+    )
+    .await;
+    let p_archived = make_proposal(&app, &t_archived, false).await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{p_archived}/status"),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "提案驳回 → 200");
+    let v = batch_json(
+        &app,
+        &serde_json::json!({
+            "ids": [p_archived],
+            "status": "active",
+            "expected_target_pinned": false,
+        }),
+    )
+    .await;
+    let r = result_of(&v, &p_archived);
+    assert_eq!(
+        r["ok"], false,
+        "归档的提案行不能直接启用，带键也不例外：{v}"
+    );
+    assert_eq!(r["code"], "illegal_transition", "走的是通用路径：{r}");
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p_archived)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Archived,
+        "提案行不动"
+    );
+    let target = lt
+        .store
+        .get_memory_quiet(&t_archived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        target.body, "批量前置条件·归档提案目标的原始正文，长度足够通过校验",
+        "归档过的提案不会被重新应用——目标未被改写"
+    );
 }

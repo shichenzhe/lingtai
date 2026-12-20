@@ -10,7 +10,7 @@ use lingtai_memory::Lingtai;
 use lingtai_store::backend::{MemoryOrder, Role, ScopeSel, TimeRange, normalize_bound};
 use lingtai_types::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch, is_reserved_pointer,
-    reserved_pointer_msg,
+    proposal_approval_of, reserved_pointer_msg,
 };
 use serde::Deserialize;
 
@@ -465,19 +465,35 @@ pub(super) struct SetStatusRequest {
     expected_target_pinned: Option<bool>,
 }
 
-/// 批量状态翻转请求体（status-batch）：ids 上限 100（批 15 A4a）。
+/// 批量状态翻转请求体（status-batch）：ids 上限 100（批 15 A4a）。可选的
+/// `expected_target_pinned` 与单条面同义，但只作用于「批准在途提案」的条目——
+/// 批里的行异构（普通待审行与提案行混选），其余条目忽略该键。
 #[derive(Deserialize)]
 pub(super) struct StatusBatchRequest {
     ids: Vec<String>,
     status: String,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    expected_target_pinned: Option<bool>,
 }
 
-/// POST /api/memories/status-batch 批量状态翻转（批 15 A4a）：逐条
-/// 复用单条面的门（行级 admin 预取）与 `lt.set_status` 单条路径——M51
-/// 提案检测/版本链/审计事件原样生效；部分失败逐条上报互不阻断
-/// （整体恒 200）；空 ids / 超 100 / 非法 status → 400。
+/// 批量结果的失败项：`error` 原文照旧，另挂结构化 `code`（按 `CoreError`
+/// 变体；认不出的落 `error`）——前端按 code 计数，不解析文案。
+fn batch_failure(id: &str, e: &anyhow::Error) -> serde_json::Value {
+    let code = match e.downcast_ref::<CoreError>() {
+        Some(CoreError::NotFound(_)) => "not_found",
+        Some(CoreError::Invalid(_)) => "invalid",
+        Some(CoreError::IllegalTransition(_)) => "illegal_transition",
+        Some(CoreError::Stale(_)) => "stale",
+        _ => "error",
+    };
+    serde_json::json!({ "id": id, "ok": false, "error": e.to_string(), "code": code })
+}
+
+/// POST /api/memories/status-batch 批量状态翻转：逐条复用单条面的门与单条路径（提案检测 /
+/// 版本链 / 审计事件原样生效），部分失败逐条上报、整体恒 200；空 ids / 超 100 / 非法 status → 400。
+/// 期望键只交给「批准在途提案」的条目（判定与服务层 apply 分支同一单源 `proposal_approval_of`）。
 pub(super) async fn status_batch(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -512,21 +528,35 @@ pub(super) async fn status_batch(
     for id in &req.ids {
         // 预取 + 行级门（set_status 同款三分支：越权逐条 forbidden、
         // 缺 id 透传单条路径的 NotFound、读失败 fail-closed 记 error）
-        match prefetch_denied(lt.store.get_memory_quiet(id).await, &guard, Role::Admin) {
+        // 期望键只交给「批准在途提案」的条目——判定与服务层 apply 分支同一单源
+        let quiet = lt.store.get_memory_quiet(id).await;
+        let is_approval =
+            matches!(&quiet, Ok(Some(p)) if proposal_approval_of(p, &target).is_some());
+        match prefetch_denied(quiet, &guard, Role::Admin) {
             Ok(Some(_)) => results.push(serde_json::json!({
-                "id": id, "ok": false, "error": "forbidden",
+                "id": id, "ok": false, "error": "forbidden", "code": "forbidden",
             })),
-            Ok(None) => match lt.set_status(id, target.clone(), &actor, &reason).await {
-                Ok(m) => results.push(serde_json::json!({
-                    "id": id, "ok": true, "memory": to_dto(&m),
-                })),
-                Err(e) => results.push(serde_json::json!({
-                    "id": id, "ok": false, "error": e.to_string(),
-                })),
-            },
-            Err(e) => results.push(serde_json::json!({
-                "id": id, "ok": false, "error": e.to_string(),
-            })),
+            Ok(None) => {
+                let res = if is_approval {
+                    lt.set_status_with_expectation(
+                        id,
+                        target.clone(),
+                        &actor,
+                        &reason,
+                        req.expected_target_pinned,
+                    )
+                    .await
+                } else {
+                    lt.set_status(id, target.clone(), &actor, &reason).await
+                };
+                match res {
+                    Ok(m) => results.push(serde_json::json!({
+                        "id": id, "ok": true, "memory": to_dto(&m),
+                    })),
+                    Err(e) => results.push(batch_failure(id, &e)),
+                }
+            }
+            Err(e) => results.push(batch_failure(id, &e)),
         }
     }
     (
