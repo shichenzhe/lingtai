@@ -42,7 +42,7 @@
 1. **单元与契约**：
    - `weight_parts`：三个时间都在 → 取最晚；只有创建 / 修改时间（访问为 None）→ 按它算（改前是 `None`——红点）；访问晚于修改 → 按访问；修改晚于访问（时钟偏移或之后的编辑）→ 按修改；都不可解析 → `None`；recency 因子关 → `None`（红绿各一遍）。
    - `hit_rows`：取行后 `last_accessed_at` 仍为空；行不在场被跳过、顺序保持；`search.rs` 源码里不出现 `lt.get(&h.id)`（两个分支都经它取行）。
-   - 保留期：同属主 personal / 三段子 scope 的 active 引用仍豁免；他人库、`project:` / `team:` scope 的引用不再豁免；`default_user` 非 `"default"` 时 owner `"default"` 的转录只被 `personal:<default_user>` 族豁免；非 active 引用不豁免（既有）——两后端逐断言等价。
+   - 保留期：同属主 personal / 三段子 scope 的 active 引用仍豁免；他人库、`project:` / `team:` scope 的引用、前缀包含（`personal:defaultx` 对 owner `default`）、下划线通配对照（owner `b_ob` 对 `personal:bXb`）不再豁免；`default_user` 非 `"default"` 时 owner `"default"` 的转录只被 `personal:<default_user>` 族豁免；非 active 引用不豁免（既有）——两后端逐断言等价。
    - 逐题落盘：设了环境变量写出 `n` 行、第 `i` 行的 `idx == i`；不设不写、报告不变。
 2. **A/B（预登记，先于读数定死）**——LoCoMo 记忆臂、混合态（本机 omlx 的 bge-m3）、SQLite、每臂一份播种库的新副本：
    - 臂：A = 只带逐题落盘的二进制（锚点未改）；A′ = A 的第二份副本；B = 锚点改动后的二进制；B′ = B 的第二份副本。四臂都清空 `last_accessed_at`；A / A′ 的时间戳保持播种值（A 的二进制不读 `created_at` / `modified_at`，重铺与否对它等价），B / B′ 把 `created_at` 与 `modified_at` 按语料位置一并重铺到「现在」之前的 180 天（最老 180 天、最新 0 天）。另有第五臂 **B0** = B 的二进制 + 不重铺时间戳的库（新库场景，订正于看读数之前）：B0 对 A 另报一行 net，同规则判——`net(B0) < −max(噪声尺, 随机带)` 同样判不通过。

@@ -46,7 +46,8 @@
 **Files:**
 - Modify: `crates/lingtai-search/src/engine.rs`（`weight_parts` 旁新增 `recency_anchor_days_ago`；`weight_parts` 的 recency 输入改走它；两处 rustdoc 改写）
 - Modify: `crates/lingtai-search/src/vector.rs`（`recency_boost` 首参的文档：起算点是「recency 锚点」）、`crates/lingtai-store/src/backend/search_contract.rs`（`HitExplain` 的 rustdoc：`recency_boost` 缺失的条件从「从未访问」改成「锚点缺失」）
-- Test: `crates/lingtai-search/src/engine.rs`（测试模块内新增用例）
+- Modify（涟漪，实现时清点出来的）: `crates/lingtai-memory/tests/hybrid.rs`——七条用例靠「从未访问 → 无 recency 信号」造对照（`hybrid_recency_boost_ranks_recently_accessed_first_on_equal_rrf`、`hybrid_confidence_weight_ranks_high_confidence_first_on_equal_rrf`、`hybrid_type_weights_combined_with_search_weights_full_identity`、`explain_identity_fused_path`、`explain_degraded_pure_bm25_shape`、`bm25_pure_path_weighted_consistently`、`reweight_metadata_failure_keeps_bm25_order_no_panic`）：对照行的写入时间经新助手 `age_write_times(dir, id, 3650)` 回拨十年（τ = 30 天下加成在 f32 恰为 0.0），断言与意图不变；另加 `explain_recency_missing_when_anchor_unparseable`（三个时间都坏 → `recency_boost` 缺失、恒等式保持）；`crates/lingtai-search/src/engine/engine_stages.rs` 的注释随动。
+- Test: `crates/lingtai-search/src/engine.rs`（测试模块内新增两条用例）
 
 **Interfaces:**
 - Produces: `fn recency_anchor_days_ago(m: &Memory, now: chrono::DateTime<chrono::Utc>) -> Option<f64>`——锚点 = `last_accessed_at`、`created_at`、`modified_at` 三个 RFC3339 串里可解析者的最晚者；都不可解析 → `None`；天数为 `now` 与锚点各自取整到秒后的秒差 / 86_400（与现有的毫秒差 / 86_400_000 数值相等——精确平局不被毫秒差打破）。
@@ -84,21 +85,23 @@
 - [ ] **Step 4: 跑绿**；`cargo test -p lingtai-server --lib` 与检索相关的既有集成用例（`cargo test -p lingtai-server --test search` 等，按实际文件名）全绿。
 - [ ] **Step 5: 提交** `fix(server): REST 检索回表改静默读——命中行的访问时刻只由引擎的命中回写写`
 
-### Task 4: 保留期「被引用豁免」按属主绑定（派实现者，sonnet）
+### Task 4: 保留期「被引用豁免」按属主绑定（控制者内联实现；Ruling R-9-2 修订）
 
 **Files:**
-- Modify: `crates/lingtai-types/src/pointer.rs`（新增 `scope_of_owner`、`owner_of_scope_with_default`）
+- Modify: `crates/lingtai-types/src/pointer.rs`（新增 `scope_of_owner`、`owner_of_scope_with_default` 与一条往返单测；顶部补 `use crate::DEFAULT_OWNER;`）
 - Modify: `crates/lingtai-dream/src/common.rs`（两个同名函数改转调，签名与可见性不变）
 - Modify: `crates/lingtai-store/src/backend/trait_def.rs`（两方法加 `default_user: &str`；rustdoc 补属主绑定）
 - Modify: `crates/lingtai-store/src/views.rs`（窄视图转发）
-- Modify: `crates/lingtai-store/src/sqlite/compliance.rs`、`crates/lingtai-store/src/pg/compliance.rs`（候选谓词）
+- Modify: `crates/lingtai-store/src/sqlite/compliance.rs`（候选谓词常量改成函数 `retention_candidates(owner_bind)`，两个调用位加绑定）
+- Modify: `crates/lingtai-store/src/pg/compliance.rs`（候选谓词常量改成函数 `retention_candidates_where(trust)`，两个调用位加绑定）
 - Modify: `crates/lingtai-store/src/sqlite/backend_bridge.rs`、`crates/lingtai-store/src/pg/backend_bridge.rs`（桥接转发）
 - Modify: `crates/lingtai-server/src/retention_sched.rs`、`crates/lingtai-server/src/run.rs`（传 `cfg.dream.default_user`）
-- Modify（测试转发桥与调用位）: `crates/lingtai-memory/tests/hybrid.rs`、`crates/lingtai-mcp/tests/direct.rs`、`crates/lingtai-graph/tests/graph_hits.rs`、`crates/lingtai-store/src/sqlite/tests/export_purge.rs`、`crates/lingtai-store/src/pg/` 下的保留期单测
-- Test: `crates/lingtai-store/src/dual_tests/compliance.rs`（新增矩阵用例；既有两处调用位补 `"default"`）
+- Modify（测试转发桥三处）: `crates/lingtai-memory/tests/hybrid.rs`（`TouchFail`）、`crates/lingtai-mcp/tests/direct.rs`（`TraceFail` 与 `:807` 的调用位）、`crates/lingtai-graph/tests/graph_hits.rs`（`TouchFail`）
+- Modify（既有调用位补 `"default"`）: `crates/lingtai-store/src/dual_tests/compliance.rs`（七处：`count` 两处、`purge` 五处）、`crates/lingtai-store/src/sqlite/tests/export_purge.rs`（十处）
+- Test: `crates/lingtai-store/src/dual_tests/compliance.rs`（新增矩阵用例）、`crates/lingtai-types/src/pointer.rs`（单测）
 
 **Interfaces:**
-- Produces（types）:
+- Produces（types；`pointer.rs` 顶部的导入块变成 `use crate::DEFAULT_OWNER;` + 既有的 `use crate::model::TranscriptRecord;`）:
   ```rust
   /// owner → 落库 scope：`"default"`（未鉴权 / 单 token 部署的恒定 owner）→
   /// `personal:<default_user>`；具名 owner → `personal:<owner>`。dream 落库与
@@ -126,7 +129,45 @@
       })
   }
   ```
-- Produces（契约，两方法都不写缺省实现）:
+  单测（放进 `pointer.rs` 既有的 `mod tests`）:
+  ```rust
+  /// owner → scope → owner 往返：信任态 owner 随 `default_user` 落库又折回
+  /// `"default"`，具名 owner 自映射；三段子 scope 取首段。
+  #[test]
+  fn scope_of_owner_round_trips_with_default_user() {
+      let cases = [
+          ("default", "default", "personal:default"),
+          ("default", "dan", "personal:dan"),
+          ("alice", "dan", "personal:alice"),
+          ("b_ob", "default", "personal:b_ob"),
+      ];
+      for (owner, default_user, scope) in cases {
+          assert_eq!(scope_of_owner(owner, default_user), scope);
+          assert_eq!(
+              owner_of_scope_with_default(scope, default_user).as_deref(),
+              Some(owner)
+          );
+          assert_eq!(
+              owner_of_scope_with_default(&format!("{scope}:proj"), default_user).as_deref(),
+              Some(owner),
+              "三段子 scope 取首段 owner"
+          );
+      }
+      assert_eq!(owner_of_scope_with_default("team:dan", "dan"), None);
+      assert_eq!(owner_of_scope_with_default("personal::proj", "dan"), None);
+  }
+  ```
+- Produces（dream；两个函数体改成转调，rustdoc 末行注明「实现是 [`lingtai_types::pointer`] 的单源转调」）:
+  ```rust
+  pub fn scope_of_owner(owner: &str, default_user: &str) -> String {
+      lingtai_types::pointer::scope_of_owner(owner, default_user)
+  }
+
+  pub fn owner_of_scope_str(scope: &str, default_user: &str) -> Option<String> {
+      lingtai_types::pointer::owner_of_scope_with_default(scope, default_user)
+  }
+  ```
+- Produces（契约，两方法都不写缺省实现；rustdoc 的「被引用豁免」一条补「引用行须落在转录属主自己的库——`scope_of_owner(t.owner, default_user)` 或其三段子 scope」）:
   ```rust
   async fn purge_expired_transcripts_ids(
       &self,
@@ -143,50 +184,186 @@
       default_user: &str,
   ) -> anyhow::Result<u64>;
   ```
-- Produces（SQLite 候选谓词；`owner_bind` 是「信任态 owner」参数的序号，`owner_bind + 1` 是 `default_user` 的序号；SQL 文本里没有花括号，可用 `format!` 拼）:
-  ```text
+- Produces（SQLite：常量 `RETENTION_CANDIDATES` 改成关联函数；`owner_bind` 是「信任态 owner」参数的 `?N` 序号，`owner_bind + 1` 是 `default_user` 的序号。既有 rustdoc 的属主豁免一条之后补属主绑定一句，文件内指向 `[`Self::RETENTION_CANDIDATES`]` 的链接改成新名字）:
+  ```rust
+  fn retention_candidates(owner_bind: usize) -> String {
+      format!(
+          "
+      SELECT t.id FROM transcripts t
+      WHERE t.purged_at IS NULL AND t.at < ?1
+        AND t.id <= COALESCE(
+          (SELECT s.value FROM dream_state s WHERE s.key = 'enc:o:' || t.owner),
+          '')
         AND NOT EXISTS (
           SELECT 1 FROM memories m
           WHERE m.status = 'active'
             AND substr(m.scope, 1, 9) = 'personal:'
-            AND (substr(m.scope, 10) = CASE WHEN t.owner = ?{owner_bind} THEN ?{owner_bind + 1} ELSE t.owner END
-                 OR substr(m.scope, 10, length(CASE WHEN t.owner = ?{owner_bind} THEN ?{owner_bind + 1} ELSE t.owner END) + 1)
-                    = CASE WHEN t.owner = ?{owner_bind} THEN ?{owner_bind + 1} ELSE t.owner END || ':')
+            AND (substr(m.scope, 10) = CASE WHEN t.owner = ?{0} THEN ?{1} ELSE t.owner END
+                 OR substr(m.scope, 10, length(CASE WHEN t.owner = ?{0} THEN ?{1} ELSE t.owner END) + 1)
+                    = CASE WHEN t.owner = ?{0} THEN ?{1} ELSE t.owner END || ':')
             AND EXISTS (
               SELECT 1 FROM json_each(m.sources) je
               WHERE substr(je.value, 1, 5) = 'lt:t:'
                 AND (instr(je.value, t.id) > 0
                      OR instr(je.value, ':' || t.session_id || ':') > 0)
             )
-        )
+        )",
+          owner_bind,
+          owner_bind + 1
+      )
+  }
   ```
-  `purge_expired_transcripts_ids` 绑定序：`?1` cutoff、`?2` now、`?3` batch、`?4` `lingtai_types::DEFAULT_OWNER`、`?5` `default_user` → `owner_bind = 4`；`count_expired_transcripts` 绑定序：`?1` cutoff、`?2` `DEFAULT_OWNER`、`?3` `default_user` → `owner_bind = 2`。（乱序显式编号 + 按位绑定在 SQLite 上已探针验证。）
-- Produces（PG 候选谓词，同形；`{trust}` / `{trust + 1}` 是 `$n` 的序号）:
-  ```text
-     AND substr(m.scope, 1, 9) = 'personal:'
-     AND (substr(m.scope, 10) = CASE WHEN t.owner = ${trust} THEN ${trust + 1} ELSE t.owner END
-          OR substr(m.scope, 10, length(CASE WHEN t.owner = ${trust} THEN ${trust + 1} ELSE t.owner END) + 1)
-             = CASE WHEN t.owner = ${trust} THEN ${trust + 1} ELSE t.owner END || ':')
+  调用位：`purge_expired_transcripts_ids` 多一个参数 `default_user: &str`，语句里的 `Self::RETENTION_CANDIDATES` 换成 `Self::retention_candidates(4)`，绑定 `params![cutoff, now_rfc3339, batch, lingtai_types::DEFAULT_OWNER, default_user]`；`count_expired_transcripts` 同样多参数，`Self::retention_candidates(2)`，绑定 `params![cutoff, lingtai_types::DEFAULT_OWNER, default_user]`。
+- Produces（PG：模块级常量 `RETENTION_CANDIDATES_WHERE` 改成模块级函数；`trust` 是 `$n` 序号，purge 传 4、count 传 2；rustdoc 同步补属主绑定一句）:
+  ```rust
+  fn retention_candidates_where(trust: usize) -> String {
+      format!(
+          "t.purged_at IS NULL AND t.at < $1
+     AND t.id <= COALESCE(
+       (SELECT s.value FROM dream_state s
+        WHERE s.key = 'enc:o:' || t.owner),
+       '')
+     AND NOT EXISTS (
+       SELECT 1 FROM memories m
+       WHERE m.status = 'active'
+         AND substr(m.scope, 1, 9) = 'personal:'
+         AND (substr(m.scope, 10) = CASE WHEN t.owner = ${trust} THEN ${} ELSE t.owner END
+              OR substr(m.scope, 10, length(CASE WHEN t.owner = ${trust} THEN ${} ELSE t.owner END) + 1)
+                 = CASE WHEN t.owner = ${trust} THEN ${} ELSE t.owner END || ':')
+         AND EXISTS (
+           SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val)
+           WHERE starts_with(je.val, 'lt:t:')
+             AND (strpos(je.val, t.id) > 0
+                  OR strpos(je.val, ':' || t.session_id || ':') > 0)
+         )
+     )",
+          trust + 1,
+          trust + 1,
+          trust + 1
+      )
+  }
   ```
-  放在既有 `WHERE m.status = 'active'` 之后、`AND EXISTS (jsonb_array_elements_text …)` 之前。PG 绑定序：purge = cutoff `$1`、now `$2`、batch `$3`、`DEFAULT_OWNER` `$4`、`default_user` `$5`（`trust = 4`）；count = cutoff `$1`、`DEFAULT_OWNER` `$2`、`default_user` `$3`（`trust = 2`）。两处 `sqlx::query` 的 `.bind(...)` 顺序与序号一一对应。
-- Consumes: 服务端 `cfg.dream.default_user`（`crates/lingtai-server/src/config.rs` 的 `DreamCfg::default_user`）；`pub fn spawn_retention_scheduler(state: AppState, cfg: &TranscriptsCfg) -> tokio::task::JoinHandle<()>` 加第三个参数 `default_user: &str`（`RetentionLoop` 随之多一个 `default_user: String` 字段），`run.rs:719` 的调用位传 `&cfg.dream.default_user`。
-- 夹具助手（`lingtai_store::test_support`）：`nt(session_id, content)` → owner `default` 的转录；`nt_owner(owner, session_id, content)` → 指定 owner；`nm_scope(body, scope)` → 指定 scope 的 `NewMemory`；过期时间用 `upsert_transcript_tristate_timed(&nt, Some("2026-10-19T00:00:00Z"))` 给。
+  调用位：两处 `{RETENTION_CANDIDATES_WHERE}` 换成 `{}` + `retention_candidates_where(4)` / `(2)`；`.bind(i64::from(batch))` 之后补 `.bind(lingtai_types::DEFAULT_OWNER).bind(default_user)`，count 的 `.bind(cutoff_dt)` 之后同样补两个绑定。
+- Consumes: 服务端 `cfg.dream.default_user`（`crates/lingtai-server/src/config.rs` 的 `DreamCfg::default_user`）；`pub fn spawn_retention_scheduler(state: AppState, cfg: &TranscriptsCfg, default_user: &str) -> tokio::task::JoinHandle<()>`（`RetentionLoop` 多一个 `default_user: String` 字段，`tick` 多一个 `default_user: &str` 参数），`run.rs:719` 的调用位传 `&cfg.dream.default_user`。
+- 夹具助手（`lingtai_store::test_support`，dual test 文件经 `use super::harness::*;` 已在域内）：`nt_owner(owner, session_id, content)`、`nm_scope(body, scope)`（`status` 缺省 Pending——引用行要显式置 `Active`）、`harness()`（`cases` = sqlite + 可选 pg）、`b.set_dream_state(key, value)`、`b.upsert_transcript_tristate_timed(&nt, Some(at))`、`b.get_transcript(id)`。
 
-- [ ] **Step 1: 写红测（dual test，新用例）** `retention_exemption_binds_to_transcript_owner_across_backends`——七条过期行（`at = 2026-10-19T00:00:00Z`；造行序 = ULID 时序，2ms 间隔），每条只被一行 active 记忆按内容寻址指针 `lt:t:mac1:<session>:0123456789abcdef` 引用：
-  | 行 | 转录 owner | session | 引用行的 scope | `default_user = "default"` 时 |
-  |---|---|---|---|---|
-  | 0 | default | s-own | `personal:default` | 豁免 |
-  | 1 | default | s-sub | `personal:default:proj`（三段） | 豁免 |
-  | 2 | default | s-other | `personal:bob` | 清 |
-  | 3 | default | s-proj | `project:default` | 清 |
-  | 4 | alice | s-alice | `personal:alice` | 豁免 |
-  | 5 | default | s-prefix | `personal:defaultx`（前缀包含） | 清 |
-  | 6 | bob | s-under | `personal:bob`（只验 `_` 不当通配：另有 `personal:bXb` 行不引用任何行，不在表内） | 豁免 |
+- [ ] **Step 1: 写红测**（追加在 `crates/lingtai-store/src/dual_tests/compliance.rs` 文件末尾；与 types 的往返单测一起落）
+  ```rust
+  /// 保留期「被引用豁免」按属主绑定（双后端逐断言等价）：引用行必须落在
+  /// 转录属主自己的库——`scope_of_owner(t.owner, default_user)` 或其三段
+  /// 子 scope。改前任何 scope 的 active 引用都能豁免任何 owner 的转录。
+  /// 第二阶段同一库换 `default_user = "dan"`：owner `"default"` 的转录从此
+  /// 只被 `personal:dan` 族豁免。
+  #[tokio::test]
+  async fn retention_exemption_binds_to_transcript_owner_across_backends() {
+      let h = harness().await;
+      for (name, b) in &h.cases {
+          // (转录 owner, session, 引用行 scope, default_user = "default" 时豁免)
+          let table: [(&str, &str, &str, bool); 9] = [
+              ("default", "s-own", "personal:default", true),
+              ("default", "s-sub", "personal:default:proj", true),
+              ("default", "s-other", "personal:bob", false),
+              ("default", "s-proj", "project:default", false),
+              ("default", "s-team", "team:default", false),
+              ("alice", "s-alice", "personal:alice", true),
+              ("default", "s-prefix", "personal:defaultx", false),
+              ("b_ob", "s-literal", "personal:b_ob", true),
+              ("b_ob", "sXwild", "personal:bXb", false),
+          ];
+          // 造行序 = ULID 时序（2ms 间隔——水位比较依赖 id 序 = 生成序）
+          let mut ids = Vec::new();
+          for (i, (owner, sess, _, _)) in table.iter().enumerate() {
+              ids.push(
+                  b.upsert_transcript_tristate_timed(
+                      &nt_owner(owner, sess, &format!("内容{i}")),
+                      Some("2026-10-19T00:00:00Z"),
+                  )
+                  .await
+                  .unwrap()
+                  .record
+                  .id,
+              );
+              std::thread::sleep(std::time::Duration::from_millis(2));
+          }
+          for (i, (_, sess, scope, _)) in table.iter().enumerate() {
+              let mut m = nm_scope(&format!("引用{i}"), scope);
+              m.status = MemoryStatus::Active;
+              m.sources = vec![format!("lt:t:mac1:{sess}:0123456789abcdef")];
+              b.add_memory(&m).await.unwrap();
+          }
+          // 水位盖过每个 owner 的最后一条行（已提炼——排除「未提炼」豁免的干扰）
+          b.set_dream_state("enc:o:default", &ids[5]).await.unwrap();
+          b.set_dream_state("enc:o:alice", &ids[4]).await.unwrap();
+          b.set_dream_state("enc:o:b_ob", &ids[8]).await.unwrap();
 
-  水位：`enc:o:default` = 最后一条 default owner 的行 id、`enc:o:alice` = 第 4 行 id、`enc:o:bob` = 第 6 行 id（排除「未提炼」豁免的干扰）。第一阶段 `count_expired_transcripts(30, now, "default") == 3`、`purge_expired_transcripts_ids(30, 100, now, "default")` 长度 3，逐行断言 `purged_at` / `content` 与表一致。第二阶段（同一库接着跑）：`purge_expired_transcripts_ids(30, 100, now, "dan")` 长度 2（第 0、1 行——owner `default` 现在映射到 `personal:dan`，它们的引用行不再算数），第 4、6 行仍豁免。
-- [ ] **Step 2: 跑红** `cargo test -p lingtai-store --lib dual_tests::compliance::retention_exemption_binds -- --nocapture`（函数签名编译错 = 红；补上参数后再跑，第 2、3、5 行被豁免 = 断言红）。
-- [ ] **Step 3: 实现** types → dream 转调 → 契约与窄视图 → 两后端谓词与桥接 → 服务端 → 三处测试转发桥与其余调用位。
-- [ ] **Step 4: 跑绿**：`cargo test -p lingtai-store --lib`（dual tests 的 PG 臂需要 `LINGTAI_TEST_PG_DSN` 与 `LINGTAI_TEST_PGSEARCH_DSN`，由控制者在派单时给出 source 的 env 文件）、`cargo test -p lingtai-memory --test hybrid`、`cargo test -p lingtai-mcp --test direct`、`cargo test -p lingtai-graph --test graph_hits`、`cargo test -p lingtai-server --lib`、`cargo clippy -p lingtai-store -p lingtai-types -p lingtai-dream -p lingtai-server --all-targets -- -D warnings`、`cargo fmt --all -- --check`。
+          // 第一阶段：default_user = "default"
+          let now = "2026-11-28T12:00:00.000000000Z";
+          assert_eq!(
+              b.count_expired_transcripts(30, now, "default").await.unwrap(),
+              5,
+              "{name}：预警口径——他人库 / 非 personal / 前缀包含 / 下划线通配对照的引用不豁免"
+          );
+          let purged = b
+              .purge_expired_transcripts_ids(30, 100, now, "default")
+              .await
+              .unwrap();
+          assert_eq!(purged.len(), 5, "{name}：清理口径同预警");
+          let purged: std::collections::HashSet<&str> =
+              purged.iter().map(String::as_str).collect();
+          for (i, (_, _, scope, exempt)) in table.iter().enumerate() {
+              let row = b.get_transcript(&ids[i]).await.unwrap().unwrap();
+              assert_eq!(
+                  purged.contains(ids[i].as_str()),
+                  !*exempt,
+                  "{name}：第 {i} 行（{scope}）"
+              );
+              if *exempt {
+                  assert!(
+                      row.purged_at.is_none() && !row.content.is_empty(),
+                      "{name}：第 {i} 行豁免"
+                  );
+              } else {
+                  assert!(
+                      row.purged_at.is_some() && row.content.is_empty(),
+                      "{name}：第 {i} 行被清"
+                  );
+              }
+          }
+
+          // 第二阶段：同一库换 default_user = "dan"——owner "default" 的转录
+          // 只被 personal:dan 族豁免：第 0、1 行的引用行不再算数
+          let purged = b
+              .purge_expired_transcripts_ids(30, 100, now, "dan")
+              .await
+              .unwrap();
+          assert_eq!(purged.len(), 2, "{name}：第二阶段只清 owner default 的两条");
+          assert!(
+              purged.contains(&ids[0]) && purged.contains(&ids[1]),
+              "{name}：被清的是第 0、1 行：{purged:?}"
+          );
+          for i in [4usize, 7] {
+              let row = b.get_transcript(&ids[i]).await.unwrap().unwrap();
+              assert!(
+                  row.purged_at.is_none() && !row.content.is_empty(),
+                  "{name}：第二阶段第 {i} 行（具名 owner）仍豁免"
+              );
+          }
+          assert_eq!(
+              b.purge_expired_transcripts_ids(30, 100, now, "dan")
+                  .await
+                  .unwrap()
+                  .len(),
+              0,
+              "{name}：幂等"
+          );
+          assert_eq!(b.count_expired_transcripts(30, now, "dan").await.unwrap(), 0);
+      }
+  }
+  ```
+  行表怎么读：第 0、1 行是同属主的两段 / 三段 scope（豁免）；第 2 行他人库、第 3、4 行非 personal scope、第 6 行前缀包含（`personal:defaultx`）都不豁免；第 5 行是具名 owner（豁免）；第 7、8 行验 owner 里的 `_` 按字面——`personal:b_ob` 豁免、`personal:bXb` 不豁免（LIKE 写法下后者会被 `_` 通配误豁免）。
+- [ ] **Step 2: 跑红** `cargo test -p lingtai-store --lib dual_tests::compliance::retention_exemption_binds -- --nocapture`（PG 臂要先 `source` 含两路 DSN 的 env 文件）——先因签名编译红（E0061）；契约与调用位补上参数、谓词未改时再跑：九行全被引用豁免，`count` 得 0 对 5 的断言红。
+- [ ] **Step 3: 实现** types（两个函数 + 单测）→ dream 转调 → 契约与窄视图 → 两后端谓词与桥接 → 服务端 → 三处测试转发桥与其余调用位。
+- [ ] **Step 4: 跑绿**：`cargo test -p lingtai-types`、`cargo test -p lingtai-dream`、`cargo test -p lingtai-store --lib`（`export_purge.rs` 是 lib 内联测试模块，含在内）、`cargo test -p lingtai-memory --test hybrid`、`cargo test -p lingtai-mcp --test direct`、`cargo test -p lingtai-graph --test graph_hits`、`cargo test -p lingtai-server --lib`、`cargo clippy -p lingtai-types -p lingtai-dream -p lingtai-store -p lingtai-memory -p lingtai-mcp -p lingtai-graph -p lingtai-server --all-targets -- -D warnings`、`cargo fmt --all -- --check`。
 - [ ] **Step 5: 提交** `fix(store): 保留期「被引用豁免」按属主绑定——引用行须落在转录属主自己的 scope 族`
 
 ### Task 5: 文档两语（控制者用替换脚本落，逐锚点恰好命中一次）
@@ -205,7 +382,7 @@
 
 ### Task 6: 门与收口（控制者）
 
-- [ ] 变异核验（独立检出 + 独立缓存）：M1 锚点只看创建时间；M2 锚点只看访问时刻（回退）；M3 `hit_rows` 改回 `lt.get`（响读）；M4 explain 分支绕过 `hit_rows` 直接 `lt.get(&h.id)`（逐调用位——由源码标记断言杀）；M4b 无 explain 分支同样绕过；M5 SQLite 谓词去掉属主条件；M6 PG 谓词去掉属主条件；M7 属主条件改成 `LIKE :scope || '%'`（下划线通配陷阱）；M8 信任态 owner 比较对象写成 `default_user`（而不是 `DEFAULT_OWNER`）；M9 `dump_lines` 的 `idx` 从 1 起；M10 落盘口不看环境变量恒写——每条都要有点名用例的 FAILED 行。
+- [ ] 变异核验（独立检出 + 独立缓存）：M1 锚点只看创建时间；M2 锚点只看访问时刻（回退）；M3 `hit_rows` 改回 `lt.get`（响读）；M4 explain 分支绕过 `hit_rows` 直接 `lt.get(&h.id)`（逐调用位——由源码标记断言杀）；M4b 无 explain 分支同样绕过；M5 SQLite 谓词去掉属主条件；M6 PG 谓词去掉属主条件；M7 属主条件改成 `LIKE :scope || '%'`（下划线通配陷阱）；M8 信任态 owner 比较对象写成 `default_user`（而不是 `DEFAULT_OWNER`）；M9 `dump_lines` 的 `idx` 从 1 起；M10 落盘口不看环境变量恒写；M11 保留期属主条件去掉三段子 scope 的冒号后继支（只认两段精确相等）——每条都要有点名用例的 FAILED 行。
 - [ ] 尖端全量门 `scripts/test-all.sh`（完成标记 `== test-all EXIT rc=0 ==`；读数 = `^test result:` 行求和 + `Running` 段计数）。
 - [ ] ui-verify：`static/`、`ui.rs` / `auth.rs` 的 Web 路由、OAuth 流零 diff 则不跑（记依据）。
 - [ ] 收口记档：规格头与 §六、规格索引、里程碑两语、testing 校准句两语。
