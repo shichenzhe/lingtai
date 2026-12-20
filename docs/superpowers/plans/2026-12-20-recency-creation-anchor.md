@@ -28,7 +28,7 @@
 **Files:**
 - Modify: `crates/lingtai-cli/src/cli/commands/eval/metrics.rs`（`ScoredCase` 加 `serde::Serialize`；新增纯函数 `dump_lines`）
 - Modify: `crates/lingtai-cli/src/cli/commands/eval/mod.rs`（检索打分循环结束处接落盘）
-- Test: `crates/lingtai-cli/src/cli/commands/eval/metrics.rs`（单测）、`crates/lingtai-cli/src/cli/commands/eval/tests/`（既有夹具上加一条端到端用例）
+- Test: `crates/lingtai-cli/src/cli/commands/eval/metrics.rs`（文件内 `dump_tests` 模块：纯函数一条）、`crates/lingtai-cli/src/cli/commands/eval/tests/retrieval_dump.rs`（新：路径解析一条 + 进程内端到端一条；在 `tests/mod.rs` 注册）
 
 **Interfaces:**
 - Produces: `pub(super) fn dump_lines(cases: &[ScoredCase]) -> String`——每条用例一行 JSON：`{"idx":<下标>,"subset":"<子集>","gold":[…],"ranked":[…]}`，行间 `\n` 分隔、末尾带 `\n`；空输入 → 空串。
@@ -36,9 +36,9 @@
 
 - [ ] **Step 1: 写红测（纯函数）** `dump_lines_one_json_object_per_case_with_idx`：两条用例（子集名、gold、ranked 各不相同）→ 输出恰两行、每行能被 `serde_json` 解析、第 `i` 行的 `idx == i`、`gold` / `ranked` / `subset` 与输入逐项相等；空输入 → `""`。
 - [ ] **Step 2: 跑红** `cargo test -p lingtai-cli dump_lines` → 编译错（函数不存在）。
-- [ ] **Step 3: 实现** `ScoredCase` derive `serde::Serialize`；`dump_lines` 用 `serde_json::to_string` 写 `DumpedCase { idx, subset, gold, ranked }`。
+- [ ] **Step 3: 实现** `ScoredCase` derive `serde::Serialize`；`dump_lines` 用 `serde_json::to_string` 写 `DumpedCase { idx, subset, gold, ranked }`（接线见 Step 5）。
 - [ ] **Step 4: 跑绿**。
-- [ ] **Step 5: 端到端用例**（沿用既有 eval 夹具）：设 `LINGTAI_EVAL_RETRIEVAL_DUMP` 跑一次内置套件（查询数取最小）→ 文件行数 == 进打分的查询数、每行 `idx` 连续从 0 起、`ranked` 都非空；不设 → 路径上没有文件、报告 JSON 与不设时相同。eval 测试经 `tests/mod.rs` 的 `cli_exe()` 起子进程跑命令——环境变量用 `Command::env` 传给子进程；若沿用的助手只继承当前环境，就照 `tests/serve_toml.rs:158–174` 的「存旧值 → 设 → 跑 → 还原」写法。
+- [ ] **Step 5: 端到端用例**（`eval/tests/retrieval_dump.rs`，进程内——落盘路径作参数传给 `eval_body_sow(..., Some(&path))`，不碰进程环境变量）：路径设了 → 文件行数 == 进打分的查询数、每行 `idx` 连续从 0 起、`ranked` 都非空；路径传 `None` → 路径上没有文件、报告去掉 `latency` 后与设了的那一遍相同。夹具目录用 `tempfile::tempdir()`（目录须先在场——落盘口对写不了的路径响亮报错，这本身是要的行为；首版用 `TempSubdir`〔目录由被测代码建〕而该用例不给 `--data-dir`，ENOENT）。另两条：`dump_lines_one_json_object_per_case_with_idx`（纯函数逐行形状）、`retrieval_dump_path_reads_non_empty_env_value`（未设 / 空串 → None，非空 → 路径）。接线：`execute()` 读 `LINGTAI_EVAL_RETRIEVAL_DUMP` → `retrieval_dump_path` → `eval_body_sow` / `run_eval` / `run_eval_with_bin` 末尾加参 `retrieval_dump: Option<&Path>`，打分循环后 `write_retrieval_dump`（既有调用位 `tests/pipeline.rs`、`tests/wire_e2e.rs` 各补 `None`）。
 - [ ] **Step 6: 提交** `feat(eval): 检索逐题明细落盘口——LINGTAI_EVAL_RETRIEVAL_DUMP`
 
 ### Task 2: recency 锚点取最近访问、创建、修改里最晚的一个（控制者内联实现；A/B 门在后）
