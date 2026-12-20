@@ -332,10 +332,18 @@ async fn batch_carries_pinned_precondition_for_proposal_rows_only() {
         "置顶目标已被改写"
     );
     assert!(target.pinned, "置顶位保留");
+}
 
-    // 判定只在「pending 提案行 × 目标 Active」时成立：归档的提案行带键批量
-    //「启用」仍走通用路径——归档行不能直接启用（既有的非法转换），带键也
-    // 不例外；归档过的提案不会被重新应用、目标仍是原始正文
+/// 批 N 十一级：判定只在「pending 提案行 × 目标 Active」时成立——非在途的
+/// 提案行（指针还在）不算批准，带键也走通用路径：归档的提案行不能直接启用
+/// （既有的非法转换），单条面带键仍答 400；conflict 的提案行带键批量启用
+/// 照常成功、不会被当成批准重新应用。
+#[tokio::test]
+async fn non_pending_proposal_rows_take_the_generic_path() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 归档的提案行：批量带键启用 → 通用路径的非法转换
     let t_archived = make_target(
         &app,
         "批量前置条件·归档提案目标的原始正文，长度足够通过校验",
@@ -366,6 +374,13 @@ async fn batch_carries_pinned_precondition_for_proposal_rows_only() {
         "归档的提案行不能直接启用，带键也不例外：{v}"
     );
     assert_eq!(r["code"], "illegal_transition", "走的是通用路径：{r}");
+    // 两条路径的拒绝同变体、不同文案——apply 事务自己也拒非在途的提案行
+    //（「proposal X is not pending」），文案是区分走没走错路的唯一可观察差异
+    let err = r["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("cannot become active") && !err.contains("is not pending"),
+        "拒绝出自通用路径而不是 apply 事务：{err}"
+    );
     assert_eq!(
         lt.store
             .get_memory_quiet(&p_archived)
@@ -385,5 +400,67 @@ async fn batch_carries_pinned_precondition_for_proposal_rows_only() {
     assert_eq!(
         target.body, "批量前置条件·归档提案目标的原始正文，长度足够通过校验",
         "归档过的提案不会被重新应用——目标未被改写"
+    );
+
+    // 单条面：带键落通用路径仍答 400（既有语义不变——拒而不静默忽略）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{p_archived}/status"),
+        r#"{"status":"active","expected_target_pinned":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "单条面带键 → 400");
+
+    // conflict 的提案行（指针还在）：带键批量启用照常成功——不算批准、目标不动
+    let t_conflict = make_target(
+        &app,
+        "批量前置条件·冲突提案目标的原始正文，长度足够通过校验",
+    )
+    .await;
+    let p_conflict = make_proposal(&app, &t_conflict, false).await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{p_conflict}/status"),
+        r#"{"status":"conflict"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "提案行置冲突 → 200");
+    let v = batch_json(
+        &app,
+        &serde_json::json!({
+            "ids": [p_conflict],
+            "status": "active",
+            "expected_target_pinned": false,
+        }),
+    )
+    .await;
+    assert_eq!(
+        result_of(&v, &p_conflict)["ok"],
+        true,
+        "conflict 的提案行启用走通用路径、照常成功：{v}"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p_conflict)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Active,
+        "提案行已启用"
+    );
+    let target = lt
+        .store
+        .get_memory_quiet(&t_conflict)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        target.body, "批量前置条件·冲突提案目标的原始正文，长度足够通过校验",
+        "不算批准——目标未被改写"
     );
 }
