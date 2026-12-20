@@ -68,17 +68,20 @@
 ### Task 3: REST 检索回表两处改静默读（控制者内联实现）
 
 **Files:**
-- Modify: `crates/lingtai-server/src/api/search.rs`（两处逐命中循环各抽成自由函数；取行走 `lt.store.get_memory_quiet`）
+- Modify: `crates/lingtai-server/src/api/search.rs`（取行循环抽成一个自由函数 `hit_rows`，两个分支各自整形；文件内新增测试模块）
 - Test: `crates/lingtai-server/src/api/search.rs` 文件内新增 `#[cfg(test)] mod tests`（api 目录的既有惯例是文件内联测试模块——`memories.rs:1601`、`transcripts.rs:542` 等）
 
 **Interfaces:**
-- Produces: `pub(crate) async fn hit_dtos(lt: &Lingtai, hits: &[SearchHit]) -> anyhow::Result<Vec<MemoryDto>>` 与 `pub(crate) async fn hit_dtos_explain(lt: &Lingtai, hits: &[SearchHit]) -> anyhow::Result<Vec<serde_json::Value>>`——行不在场跳过（与现状同）；explain 形态把 `h.explain` 并入每条（与现状同）。
+- Produces: `pub(crate) async fn hit_rows<'a>(lt: &Lingtai, hits: &'a [SearchHit]) -> anyhow::Result<Vec<(&'a SearchHit, lingtai_types::model::Memory)>>`——逐命中走存储层静默读 `lt.store.get_memory_quiet`，行不在场跳过（与现状同），顺序同 `hits`。
 - Consumes: `crate::api::to_dto`（search.rs 里经 `super::to_dto` 引入；不动）、`StoreBackend::get_memory_quiet`（批 N 八级已在）。`SearchHit` 是 `lingtai_store::backend::SearchHit`（search.rs 经 `lingtai_search::index::SearchHit` 用到；字段 `id` / `score` / `snippet` / `explain: Option<HitExplain>` / `sources`）。
+- 两个分支的整形留在 handler 里：无 explain 分支 `dtos.push(to_dto(&m))`；explain 分支 `serde_json::to_value(to_dto(&m))` 后按 `h.explain` 并入 `explain` 键——应答形状不变。
 
-- [ ] **Step 1: 写红测** `hit_dtos_backfill_is_a_quiet_read`：临时 SQLite 库落一行 active 记忆、`last_accessed_at` 为空 → 造一条指向它的 `SearchHit` → `hit_dtos` 返回 1 条 Dto（id 相符）且 `lt.store.get_memory_quiet(id).last_accessed_at == None`；`hit_dtos_explain` 返回 1 条 Value、`explain` 键随 `h.explain` 在场 / 缺席；指向不存在的 id → 空集。
-- [ ] **Step 2: 跑红**（函数不存在）。
-- [ ] **Step 3: 实现**：两个 handler 分支改调这两个函数；`crates/lingtai-server/src/api/search.rs` 里不再有逐命中的 `lt.get(`。
-- [ ] **Step 4: 跑绿**；`cargo test -p lingtai-server --lib` 与 `cargo test -p lingtai-server --test search*`（既有检索用例）全绿。
+- [ ] **Step 1: 写红测**（search.rs 的测试模块）
+  - `hit_rows_backfill_is_a_quiet_read`：临时 SQLite 库落一行 active 记忆（`last_accessed_at` 为空）→ 造一条指向它的 `SearchHit`（`score: 0.0`、`snippet` 空、`explain: None`、`sources` 空）→ `hit_rows` 返回 1 条、id 相符，且 `lt.store.get_memory_quiet(id).last_accessed_at == None`；指向不存在的 id → 空集；两条命中（一条在场、一条不在场）→ 只回在场那条、顺序保持。
+  - `search_handler_backfill_goes_through_hit_rows`：`include_str!("search.rs")` 里不出现 `lt.get(&h.id)`（两处回表都经 `hit_rows`——逐调用位守卫，与 `static/` 的源码标记断言同款）。
+- [ ] **Step 2: 跑红** `cargo test -p lingtai-server --lib api::search::tests`（函数不存在；源码标记断言在改之前是红的——两处 `lt.get(&h.id)` 还在）。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 跑绿**；`cargo test -p lingtai-server --lib` 与检索相关的既有集成用例（`cargo test -p lingtai-server --test search` 等，按实际文件名）全绿。
 - [ ] **Step 5: 提交** `fix(server): REST 检索回表改静默读——命中行的访问时刻只由引擎的命中回写写`
 
 ### Task 4: 保留期「被引用豁免」按属主绑定（派实现者，sonnet）
@@ -202,7 +205,7 @@
 
 ### Task 6: 门与收口（控制者）
 
-- [ ] 变异核验（独立检出 + 独立缓存）：M1 锚点只看创建时间；M2 锚点只看访问时刻（回退）；M3 `hit_dtos` 改回 `lt.get`；M4 `hit_dtos_explain` 改回 `lt.get`；M5 SQLite 谓词去掉属主条件；M6 PG 谓词去掉属主条件；M7 属主条件改成 `LIKE :scope || '%'`（下划线通配陷阱）；M8 信任态 owner 比较对象写成 `default_user`（而不是 `DEFAULT_OWNER`）；M9 `dump_lines` 的 `idx` 从 1 起；M10 落盘口不看环境变量恒写——每条都要有点名用例的 FAILED 行。
+- [ ] 变异核验（独立检出 + 独立缓存）：M1 锚点只看创建时间；M2 锚点只看访问时刻（回退）；M3 `hit_rows` 改回 `lt.get`（响读）；M4 explain 分支绕过 `hit_rows` 直接 `lt.get(&h.id)`（逐调用位——由源码标记断言杀）；M4b 无 explain 分支同样绕过；M5 SQLite 谓词去掉属主条件；M6 PG 谓词去掉属主条件；M7 属主条件改成 `LIKE :scope || '%'`（下划线通配陷阱）；M8 信任态 owner 比较对象写成 `default_user`（而不是 `DEFAULT_OWNER`）；M9 `dump_lines` 的 `idx` 从 1 起；M10 落盘口不看环境变量恒写——每条都要有点名用例的 FAILED 行。
 - [ ] 尖端全量门 `scripts/test-all.sh`（完成标记 `== test-all EXIT rc=0 ==`；读数 = `^test result:` 行求和 + `Running` 段计数）。
 - [ ] ui-verify：`static/`、`ui.rs` / `auth.rs` 的 Web 路由、OAuth 流零 diff 则不跑（记依据）。
 - [ ] 收口记档：规格头与 §六、规格索引、里程碑两语、testing 校准句两语。
