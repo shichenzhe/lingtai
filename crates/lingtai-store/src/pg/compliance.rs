@@ -7,7 +7,7 @@ impl PgStore {
     /// trait
     /// [`StoreBackend::purge_expired_transcripts_ids`] 的 PG 实现：单语句
     /// `UPDATE ... RETURNING t.id`（候选谓词与 SQLite
-    /// `RETENTION_CANDIDATES` 同语义——两档豁免内嵌：dream 水位
+    /// `retention_candidates` 同语义——两档豁免内嵌：dream 水位
     /// `enc:o:<owner>` COALESCE 空串即全豁免；active 记忆 sources 的
     /// `lt:t:` 指针双形态，sources 是 JSONB 须经
     /// `jsonb_array_elements_text` 元素级匹配——LIKE 直打列上无
@@ -20,6 +20,7 @@ impl PgStore {
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<Vec<String>> {
         let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
         let cutoff_dt = chrono::DateTime::parse_from_rfc3339(&cutoff)
@@ -32,14 +33,17 @@ impl PgStore {
             "UPDATE transcripts SET content = '', purged_at = $2
              WHERE id IN (
                SELECT t.id FROM transcripts t
-               WHERE {RETENTION_CANDIDATES_WHERE}
+               WHERE {}
                ORDER BY t.at ASC, t.id ASC LIMIT $3
              )
              RETURNING id",
+            retention_candidates_where(4),
         ))
         .bind(cutoff_dt)
         .bind(now_dt)
         .bind(i64::from(batch))
+        .bind(lingtai_types::DEFAULT_OWNER)
+        .bind(default_user)
         .fetch_all(&self.pool)
         .await
         .context("purge expired transcripts returning ids")?;
@@ -53,6 +57,7 @@ impl PgStore {
         &self,
         retention_days: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<u64> {
         let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
         let cutoff_dt = chrono::DateTime::parse_from_rfc3339(&cutoff)
@@ -61,10 +66,13 @@ impl PgStore {
         let n: i64 = sqlx::query_scalar(&format!(
             "SELECT count(*) FROM (
                SELECT t.id FROM transcripts t
-               WHERE {RETENTION_CANDIDATES_WHERE}
+               WHERE {}
              ) sub",
+            retention_candidates_where(2),
         ))
         .bind(cutoff_dt)
+        .bind(lingtai_types::DEFAULT_OWNER)
+        .bind(default_user)
         .fetch_one(&self.pool)
         .await
         .context("count expired transcripts")?;
@@ -505,7 +513,7 @@ impl PgStore {
 
 /// transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
-/// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
+/// 与实际清理」语义漂移，对齐 SQLite `retention_candidates` 的同款
 /// 收口；$1 = cutoff）。两档豁免内嵌：dream 水位 `enc:o:<owner>`
 /// （COALESCE 空串 = 无水位全豁免）；active 记忆 sources 的 `lt:t:`
 /// 指针**双形态**：旧行 id 指针（元素含行 id）+ 内容寻址指针
@@ -513,8 +521,15 @@ impl PgStore {
 /// 同 session 多段共享豁免——保守安全侧）。sources 是 JSONB，须经
 /// `jsonb_array_elements_text` 元素级匹配；子串用 `strpos` 精确判——
 /// 不把 `t.id` / `t.session_id` 拼进 LIKE 模式（`_` / `%` 会成通配，
-/// 宽一档误配成豁免）；与 SQLite 侧逐断言等价。
-const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
+/// 宽一档误配成豁免）。**被引用豁免按属主绑定**：引用行须落在转录属主
+/// 自己的库——`personal:<user>` 或其三段子 scope，user = 信任态 owner
+/// （`$trust`）落 `personal:<default_user>`（`$trust + 1`）、其余 owner
+/// 自映射；前缀判定用 `substr` 等值不走 LIKE（owner 里的 `_` / `%` 按字面）。
+/// `trust` 是信任态 owner 的参数序号（purge 传 4、count 传 2）。与 SQLite
+/// 侧逐断言等价。
+fn retention_candidates_where(trust: usize) -> String {
+    format!(
+        "t.purged_at IS NULL AND t.at < $1
    AND t.id <= COALESCE(
      (SELECT s.value FROM dream_state s
       WHERE s.key = 'enc:o:' || t.owner),
@@ -522,10 +537,19 @@ const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
    AND NOT EXISTS (
      SELECT 1 FROM memories m
      WHERE m.status = 'active'
+       AND substr(m.scope, 1, 9) = 'personal:'
+       AND (substr(m.scope, 10) = CASE WHEN t.owner = ${trust} THEN ${} ELSE t.owner END
+            OR substr(m.scope, 10, length(CASE WHEN t.owner = ${trust} THEN ${} ELSE t.owner END) + 1)
+               = CASE WHEN t.owner = ${trust} THEN ${} ELSE t.owner END || ':')
        AND EXISTS (
          SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val)
          WHERE starts_with(je.val, 'lt:t:')
            AND (strpos(je.val, t.id) > 0
                 OR strpos(je.val, ':' || t.session_id || ':') > 0)
        )
-   )";
+   )",
+        trust + 1,
+        trust + 1,
+        trust + 1
+    )
+}

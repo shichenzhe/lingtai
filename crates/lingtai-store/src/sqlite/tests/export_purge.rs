@@ -581,7 +581,10 @@ fn purge_expired_transcripts_semantics() {
     s.add_memory(&m_cc).unwrap();
 
     let now = "2026-11-28T12:00:00.000000000Z";
-    let n = s.purge_expired_transcripts_ids(30, 100, now).unwrap().len();
+    let n = s
+        .purge_expired_transcripts_ids(30, 100, now, "default")
+        .unwrap()
+        .len();
     assert_eq!(n, 1, "仅 normal 过期且无豁免");
 
     let purged = s.get_transcript(&r_normal.id).unwrap().unwrap();
@@ -596,7 +599,9 @@ fn purge_expired_transcripts_semantics() {
     }
     // 幂等：tombstone 行不再入候选
     assert_eq!(
-        s.purge_expired_transcripts_ids(30, 100, now).unwrap().len(),
+        s.purge_expired_transcripts_ids(30, 100, now, "default")
+            .unwrap()
+            .len(),
         0
     );
 
@@ -627,7 +632,7 @@ fn purge_expired_transcripts_semantics() {
     );
 
     // count 与 purge 同口径（预警面）：此刻仅剩 0（已清）
-    assert_eq!(s.count_expired_transcripts(30, now).unwrap(), 0);
+    assert_eq!(s.count_expired_transcripts(30, now, "default").unwrap(), 0);
 }
 
 /// 边界：非 active 引用不豁免（deprecated 记忆的
@@ -663,18 +668,24 @@ fn purge_expired_transcripts_exemptions_and_batching() {
 
     let now = "2026-11-28T12:00:00.000000000Z";
     // 预警口径：bob 豁免不计；dep/bare 各计 1
-    assert_eq!(s.count_expired_transcripts(30, now).unwrap(), 2);
+    assert_eq!(s.count_expired_transcripts(30, now, "default").unwrap(), 2);
     // batch=1 分轮：两轮各清 1，第三轮 0（收敛）
     assert_eq!(
-        s.purge_expired_transcripts_ids(30, 1, now).unwrap().len(),
+        s.purge_expired_transcripts_ids(30, 1, now, "default")
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(
-        s.purge_expired_transcripts_ids(30, 1, now).unwrap().len(),
+        s.purge_expired_transcripts_ids(30, 1, now, "default")
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(
-        s.purge_expired_transcripts_ids(30, 1, now).unwrap().len(),
+        s.purge_expired_transcripts_ids(30, 1, now, "default")
+            .unwrap()
+            .len(),
         0
     );
     // bob 行未动（无水位全豁免）
@@ -716,7 +727,9 @@ fn purge_expired_transcripts_ids_form() {
     s.set_dream_state("enc:o:default", &r2.id).unwrap();
 
     let now = "2026-11-28T12:00:00.000000000Z";
-    let ids = s.purge_expired_transcripts_ids(30, 100, now).unwrap();
+    let ids = s
+        .purge_expired_transcripts_ids(30, 100, now, "default")
+        .unwrap();
     assert_eq!(ids.len(), 2, "仅 r1/r2 过期且无豁免：{ids:?}");
     assert!(ids.contains(&r1.id) && ids.contains(&r2.id), "{ids:?}");
     assert!(!ids.contains(&r_new.id), "未到期不入 id 集：{ids:?}");
@@ -728,12 +741,14 @@ fn purge_expired_transcripts_ids_form() {
     }
     // 幂等重跑空集
     assert!(
-        s.purge_expired_transcripts_ids(30, 100, now)
+        s.purge_expired_transcripts_ids(30, 100, now, "default")
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        s.purge_expired_transcripts_ids(30, 100, now).unwrap().len(),
+        s.purge_expired_transcripts_ids(30, 100, now, "default")
+            .unwrap()
+            .len(),
         0
     );
 }

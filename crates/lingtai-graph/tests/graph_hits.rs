@@ -1148,12 +1148,14 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::purge_expired_transcripts_ids(
             self.inner.as_ref(),
             retention_days,
             batch,
             now_rfc3339,
+            default_user,
         )
         .await
     }
@@ -1161,11 +1163,13 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         &self,
         retention_days: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<u64> {
         lingtai_store::backend::StoreBackend::count_expired_transcripts(
             self.inner.as_ref(),
             retention_days,
             now_rfc3339,
+            default_user,
         )
         .await
     }

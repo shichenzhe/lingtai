@@ -365,10 +365,19 @@ impl StoreBackend for SqliteStore {
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
-        let (days, batch, now) = (retention_days, batch, now_rfc3339.to_string());
-        on_blocking_pool(move || store.purge_expired_transcripts_ids(days, batch, &now)).await
+        let (days, batch, now, default_user) = (
+            retention_days,
+            batch,
+            now_rfc3339.to_string(),
+            default_user.to_string(),
+        );
+        on_blocking_pool(move || {
+            store.purge_expired_transcripts_ids(days, batch, &now, &default_user)
+        })
+        .await
     }
 
     /// trait [`StoreBackend::count_expired_transcripts`] 桥接。
@@ -376,10 +385,15 @@ impl StoreBackend for SqliteStore {
         &self,
         retention_days: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<u64> {
         let store = self.clone();
-        let (days, now) = (retention_days, now_rfc3339.to_string());
-        on_blocking_pool(move || store.count_expired_transcripts(days, &now)).await
+        let (days, now, default_user) = (
+            retention_days,
+            now_rfc3339.to_string(),
+            default_user.to_string(),
+        );
+        on_blocking_pool(move || store.count_expired_transcripts(days, &now, &default_user)).await
     }
 
     /// trait [`StoreBackend::tombstone_transcript_sessions`]

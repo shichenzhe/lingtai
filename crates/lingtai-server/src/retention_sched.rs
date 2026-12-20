@@ -5,7 +5,8 @@
 //!
 //! 两档豁免在候选谓词单点收口：
 //! - **被引用豁免**：仍被 active 记忆 sources 的 `lt:t:` 行 id 指针引用
-//!   → 不清理（业界「被使用不删」信号；非 active 引用不豁免）；
+//!   → 不清理（业界「被使用不删」信号；非 active 引用、他人库 / 非 personal
+//!   scope 的引用不豁免——引用行须落在转录属主自己的库）；
 //! - **dream 水位豁免**：行 id 超 owner 行水位 `enc:o:<owner>`（或无
 //!   水位）→ 未提炼，不清理。
 //!
@@ -41,6 +42,9 @@ const PURGE_BATCH: u32 = 500;
 struct RetentionLoop {
     state: Arc<AppState>,
     days: u32,
+    /// 信任态 owner `"default"` 的转录落库用户（`[dream] default_user`）——
+    /// 「被引用豁免」按属主绑定时的映射输入。
+    default_user: String,
 }
 
 /// 启动保留清理循环（run() 挂点）。`retention_days = 0` → 不 spawn
@@ -49,6 +53,7 @@ struct RetentionLoop {
 pub fn spawn_retention_scheduler(
     state: AppState,
     cfg: &TranscriptsCfg,
+    default_user: &str,
 ) -> tokio::task::JoinHandle<()> {
     if cfg.retention_days == 0 {
         return tokio::spawn(async {
@@ -58,6 +63,7 @@ pub fn spawn_retention_scheduler(
     let days = cfg.retention_days;
     let interval = cfg.interval_secs.max(60);
     let state = Arc::new(state);
+    let default_user = default_user.to_string();
     sched::spawn_tick_loop(
         "retention",
         interval,
@@ -68,20 +74,35 @@ pub fn spawn_retention_scheduler(
                 interval_secs = interval,
                 "transcripts retention scheduler started（M83：过期会话 tombstone 化，被引用/未提炼豁免）"
             );
-            Some(RetentionLoop { state, days })
+            Some(RetentionLoop {
+                state,
+                days,
+                default_user,
+            })
         },
-        |st: &mut RetentionLoop, first: bool| sched::boxed(tick(&st.state, st.days, first)),
+        |st: &mut RetentionLoop, first: bool| {
+            sched::boxed(tick(&st.state, st.days, &st.default_user, first))
+        },
     )
 }
 
 /// 单轮：首轮先 COUNT 存量预警，再批量清理 + 事件落账
 /// （有清理才落）。
-async fn tick(state: &Arc<AppState>, days: u32, first: bool) -> anyhow::Result<()> {
+async fn tick(
+    state: &Arc<AppState>,
+    days: u32,
+    default_user: &str,
+    first: bool,
+) -> anyhow::Result<()> {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     if first {
         // 存量预警：旧库升级（或大额积压）时首轮可见命运面——只报
         // 真会被清的量（同豁免口径 COUNT）
-        let n = state.lt.store.count_expired_transcripts(days, &now).await?;
+        let n = state
+            .lt
+            .store
+            .count_expired_transcripts(days, &now, default_user)
+            .await?;
         if n > 0 {
             tracing::warn!(
                 pending = n,
@@ -95,7 +116,7 @@ async fn tick(state: &Arc<AppState>, days: u32, first: bool) -> anyhow::Result<(
     let purged_ids = state
         .lt
         .store
-        .purge_expired_transcripts_ids(days, PURGE_BATCH, &now)
+        .purge_expired_transcripts_ids(days, PURGE_BATCH, &now, default_user)
         .await?;
     // 保留清理的索引联动——被 tombstone 化的段同步出
     // 索引（段向量行 + tantivy 段文档，[`Lingtai::deindex_transcript`]；

@@ -2,6 +2,7 @@
 //! 寻址 hash16）与 scope/日期面解析判定。展示语义 resolver 复合
 //! StoreBackend（resolver 本体在 lingtai-store::tpointer_store）。
 
+use crate::DEFAULT_OWNER;
 use crate::model::TranscriptRecord;
 
 /// content 的 FNV-1a 64 十六进制（16 位定宽小写）——内容寻址判重键，
@@ -75,6 +76,32 @@ pub fn owner_of_scope(scope: &str) -> Option<&str> {
         .strip_prefix("personal:")
         .and_then(|rest| rest.split(':').next())
         .filter(|o| !o.is_empty())
+}
+
+/// owner → 落库 scope：`"default"`（未鉴权 / 单 token 部署的恒定 owner）→
+/// `personal:<default_user>`；具名 owner → `personal:<owner>`。dream 落库与
+/// 保留期豁免的属主绑定共用的单源（[`owner_of_scope_with_default`] 的逆）。
+pub fn scope_of_owner(owner: &str, default_user: &str) -> String {
+    if owner == DEFAULT_OWNER {
+        format!("personal:{default_user}")
+    } else {
+        format!("personal:{owner}")
+    }
+}
+
+/// [`scope_of_owner`] 的逆：`personal:<user>[:<project>]` 取首段 user；首段 ==
+/// `default_user` → owner `"default"`，否则自映射；非 personal scope / 空首段 → None。
+pub fn owner_of_scope_with_default(scope: &str, default_user: &str) -> Option<String> {
+    let user = scope
+        .strip_prefix("personal:")?
+        .split(':')
+        .next()
+        .filter(|u| !u.is_empty())?;
+    Some(if user == default_user {
+        DEFAULT_OWNER.to_string()
+    } else {
+        user.to_string()
+    })
 }
 
 /// RFC3339 时间键的日期面前缀：前 10 字符 = `YYYY-MM-DD`（4、7 位是
@@ -201,6 +228,32 @@ mod tests {
         assert_eq!(owner_of_scope("team:eng"), None);
         assert_eq!(owner_of_scope("personal:"), None, "空 owner 段 → None");
         assert_eq!(owner_of_scope(""), None);
+    }
+
+    /// owner → scope → owner 往返：信任态 owner 随 `default_user` 落库又折回
+    /// `"default"`，具名 owner 自映射；三段子 scope 取首段。
+    #[test]
+    fn scope_of_owner_round_trips_with_default_user() {
+        let cases = [
+            ("default", "default", "personal:default"),
+            ("default", "dan", "personal:dan"),
+            ("alice", "dan", "personal:alice"),
+            ("b_ob", "default", "personal:b_ob"),
+        ];
+        for (owner, default_user, scope) in cases {
+            assert_eq!(scope_of_owner(owner, default_user), scope);
+            assert_eq!(
+                owner_of_scope_with_default(scope, default_user).as_deref(),
+                Some(owner)
+            );
+            assert_eq!(
+                owner_of_scope_with_default(&format!("{scope}:proj"), default_user).as_deref(),
+                Some(owner),
+                "三段子 scope 取首段 owner"
+            );
+        }
+        assert_eq!(owner_of_scope_with_default("team:dan", "dan"), None);
+        assert_eq!(owner_of_scope_with_default("personal::proj", "dan"), None);
     }
 
     /// 日期面形状门：前 10 字符 `YYYY-MM-DD`；畸形/过短 → None 不猜日期。

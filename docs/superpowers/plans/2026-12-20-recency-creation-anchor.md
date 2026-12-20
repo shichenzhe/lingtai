@@ -292,9 +292,15 @@
               b.add_memory(&m).await.unwrap();
           }
           // 水位盖过每个 owner 的最后一条行（已提炼——排除「未提炼」豁免的干扰）
-          b.set_dream_state("enc:o:default", &ids[5]).await.unwrap();
-          b.set_dream_state("enc:o:alice", &ids[4]).await.unwrap();
-          b.set_dream_state("enc:o:b_ob", &ids[8]).await.unwrap();
+          for owner in ["default", "alice", "b_ob"] {
+              let last = table
+                  .iter()
+                  .rposition(|(o, _, _, _)| *o == owner)
+                  .unwrap();
+              b.set_dream_state(&format!("enc:o:{owner}"), &ids[last])
+                  .await
+                  .unwrap();
+          }
 
           // 第一阶段：default_user = "default"
           let now = "2026-11-28T12:00:00.000000000Z";
@@ -341,7 +347,7 @@
               purged.contains(&ids[0]) && purged.contains(&ids[1]),
               "{name}：被清的是第 0、1 行：{purged:?}"
           );
-          for i in [4usize, 7] {
+          for i in [5usize, 7] {
               let row = b.get_transcript(&ids[i]).await.unwrap().unwrap();
               assert!(
                   row.purged_at.is_none() && !row.content.is_empty(),

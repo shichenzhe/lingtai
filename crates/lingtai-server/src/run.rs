@@ -716,7 +716,11 @@ async fn serve_loop(
         webhook_sched::spawn_webhook_scheduler(state.clone(), &cfg);
         // transcripts 保留清理调度器同块（retention_days=0 在
         // spawn 内自短路；硬默认 30 天生效）
-        retention_sched::spawn_retention_scheduler(state.clone(), &cfg.transcripts);
+        retention_sched::spawn_retention_scheduler(
+            state.clone(),
+            &cfg.transcripts,
+            &cfg.dream.default_user,
+        );
         // prospective 到期触发扫描调度器同块（scan_secs=0 在
         // spawn 内自短路；缺省 60 开——无到期行零事件零日志）
         due_sched::spawn_due_scheduler(state.clone(), &cfg.prospective);

@@ -24,27 +24,43 @@ impl SqliteStore {
     ///   安全侧）。非 active 引用不豁免。元素级 + `instr` 精确子串——
     ///   不用整列 LIKE（会跨相邻元素边界匹配，且 SQLite LIKE 对 ASCII
     ///   大小写不敏感、把 session_id 里的 `_` 当通配，两条都是保留期
-    ///   绕过面）；与 PG `RETENTION_CANDIDATES_WHERE` 逐断言等价。
-    const RETENTION_CANDIDATES: &str = "
-      SELECT t.id FROM transcripts t
-      WHERE t.purged_at IS NULL AND t.at < ?1
-        AND t.id <= COALESCE(
-          (SELECT s.value FROM dream_state s WHERE s.key = 'enc:o:' || t.owner),
-          '')
-        AND NOT EXISTS (
-          SELECT 1 FROM memories m
-          WHERE m.status = 'active'
-            AND EXISTS (
-              SELECT 1 FROM json_each(m.sources) je
-              WHERE substr(je.value, 1, 5) = 'lt:t:'
-                AND (instr(je.value, t.id) > 0
-                     OR instr(je.value, ':' || t.session_id || ':') > 0)
-            )
-        )";
+    ///   绕过面）；与 PG `retention_candidates_where` 逐断言等价。
+    /// - **属主绑定**：引用行须落在转录属主自己的库——`m.scope` 是
+    ///   `personal:<user>` 或其三段子 scope，user = 信任态 owner（参数
+    ///   `?{owner_bind}`）落 `personal:<default_user>`（`?{owner_bind+1}`）、
+    ///   其余 owner 自映射；前缀判定用 `substr` 等值不走 LIKE（owner 里的
+    ///   `_` / `%` 按字面）。`owner_bind` 是信任态 owner 的参数序号（purge
+    ///   传 4——`?1` cutoff、`?2` now、`?3` batch 在前；count 传 2）。
+    fn retention_candidates(owner_bind: usize) -> String {
+        format!(
+            "
+            SELECT t.id FROM transcripts t
+            WHERE t.purged_at IS NULL AND t.at < ?1
+              AND t.id <= COALESCE(
+                (SELECT s.value FROM dream_state s WHERE s.key = 'enc:o:' || t.owner),
+                '')
+              AND NOT EXISTS (
+                SELECT 1 FROM memories m
+                WHERE m.status = 'active'
+                  AND substr(m.scope, 1, 9) = 'personal:'
+                  AND (substr(m.scope, 10) = CASE WHEN t.owner = ?{0} THEN ?{1} ELSE t.owner END
+                       OR substr(m.scope, 10, length(CASE WHEN t.owner = ?{0} THEN ?{1} ELSE t.owner END) + 1)
+                          = CASE WHEN t.owner = ?{0} THEN ?{1} ELSE t.owner END || ':')
+                  AND EXISTS (
+                    SELECT 1 FROM json_each(m.sources) je
+                    WHERE substr(je.value, 1, 5) = 'lt:t:'
+                      AND (instr(je.value, t.id) > 0
+                           OR instr(je.value, ':' || t.session_id || ':') > 0)
+                  )
+              )",
+            owner_bind,
+            owner_bind + 1
+        )
+    }
 
     /// trait [`StoreBackend::purge_expired_transcripts_ids`] 的
     /// SQLite 实现：单语句 `UPDATE ... RETURNING id`（SQLite 3.35+；谓词/
-    /// 序/批次见 [`Self::RETENTION_CANDIDATES`] 常量），保留清理联动按返回
+    /// 序/批次见 [`Self::retention_candidates`]），保留清理联动按返回
     /// id 集同步清段向量/段索引文档（[`crate::Lingtai::deindex_transcript`]）。
     /// 返回顺序不保证（IN 子查询序不外溢），消费方按集语义使用；幂等重跑
     /// 恒空集。
@@ -53,6 +69,7 @@ impl SqliteStore {
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<Vec<String>> {
         let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
         let conn = self.inner.conn.lock().unwrap();
@@ -60,12 +77,19 @@ impl SqliteStore {
             "UPDATE transcripts SET content = '', purged_at = ?2
                  WHERE id IN ({} ORDER BY t.at ASC, t.id ASC LIMIT ?3)
                  RETURNING id",
-            Self::RETENTION_CANDIDATES
+            Self::retention_candidates(4)
         ))?;
         let ids = stmt
-            .query_map(params![cutoff, now_rfc3339, batch], |r| {
-                r.get::<_, String>(0)
-            })?
+            .query_map(
+                params![
+                    cutoff,
+                    now_rfc3339,
+                    batch,
+                    lingtai_types::DEFAULT_OWNER,
+                    default_user
+                ],
+                |r| r.get::<_, String>(0),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("purge expired transcripts (ids 形态 RETURNING 行回读)")?;
         Ok(ids)
@@ -77,13 +101,14 @@ impl SqliteStore {
         &self,
         retention_days: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<u64> {
         let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
         let conn = self.inner.conn.lock().unwrap();
         let n: i64 = conn
             .query_row(
-                &format!("SELECT count(*) FROM ({})", Self::RETENTION_CANDIDATES),
-                params![cutoff],
+                &format!("SELECT count(*) FROM ({})", Self::retention_candidates(2)),
+                params![cutoff, lingtai_types::DEFAULT_OWNER, default_user],
                 |r| r.get(0),
             )
             .context("count expired transcripts")?;

@@ -804,7 +804,7 @@ async fn source_view_direct_returns_purged_placeholder() {
     let now = "2026-11-28T12:00:00.000000000Z";
     let n = lt
         .store
-        .purge_expired_transcripts_ids(30, 100, now)
+        .purge_expired_transcripts_ids(30, 100, now, "default")
         .await
         .unwrap()
         .len();
@@ -1486,12 +1486,14 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::purge_expired_transcripts_ids(
             self.inner.as_ref(),
             retention_days,
             batch,
             now_rfc3339,
+            default_user,
         )
         .await
     }
@@ -1499,11 +1501,13 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         &self,
         retention_days: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<u64> {
         lingtai_store::backend::StoreBackend::count_expired_transcripts(
             self.inner.as_ref(),
             retention_days,
             now_rfc3339,
+            default_user,
         )
         .await
     }

@@ -62,12 +62,14 @@ async fn purge_expired_transcripts_semantics_pg() {
 
     let now = "2026-11-28T12:00:00.000000000Z";
     assert_eq!(
-        b.count_expired_transcripts(30, now).await.unwrap(),
+        b.count_expired_transcripts(30, now, "default")
+            .await
+            .unwrap(),
         1,
         "预警口径：仅 normal 会清"
     );
     assert_eq!(
-        b.purge_expired_transcripts_ids(30, 100, now)
+        b.purge_expired_transcripts_ids(30, 100, now, "default")
             .await
             .unwrap()
             .len(),
@@ -84,7 +86,7 @@ async fn purge_expired_transcripts_semantics_pg() {
     }
     // 幂等
     assert_eq!(
-        b.purge_expired_transcripts_ids(30, 100, now)
+        b.purge_expired_transcripts_ids(30, 100, now, "default")
             .await
             .unwrap()
             .len(),
@@ -147,7 +149,10 @@ async fn purge_expired_transcripts_ids_form_pg() {
     b.set_dream_state("enc:o:default", &ids[1]).await.unwrap();
 
     let now = "2026-11-28T12:00:00.000000000Z";
-    let purged = b.purge_expired_transcripts_ids(30, 100, now).await.unwrap();
+    let purged = b
+        .purge_expired_transcripts_ids(30, 100, now, "default")
+        .await
+        .unwrap();
     assert_eq!(purged.len(), 2, "仅前两条过期且无豁免：{purged:?}");
     assert!(
         purged.contains(&ids[0]) && purged.contains(&ids[1]),
@@ -161,7 +166,7 @@ async fn purge_expired_transcripts_ids_form_pg() {
     }
     // 幂等空集
     assert!(
-        b.purge_expired_transcripts_ids(30, 100, now)
+        b.purge_expired_transcripts_ids(30, 100, now, "default")
             .await
             .unwrap()
             .is_empty()
@@ -1310,12 +1315,14 @@ async fn retention_exemption_requires_exact_lt_t_pointer_equivalent_across_backe
 
         let now = "2026-11-28T12:00:00.000000000Z";
         assert_eq!(
-            b.count_expired_transcripts(30, now).await.unwrap(),
+            b.count_expired_transcripts(30, now, "default")
+                .await
+                .unwrap(),
             5,
             "{name}：预警口径——只有两条合法指针豁免"
         );
         assert_eq!(
-            b.purge_expired_transcripts_ids(30, 100, now)
+            b.purge_expired_transcripts_ids(30, 100, now, "default")
                 .await
                 .unwrap()
                 .len(),
@@ -1342,5 +1349,123 @@ async fn retention_exemption_requires_exact_lt_t_pointer_equivalent_across_backe
                 "{name}：{why} 不豁免"
             );
         }
+    }
+}
+
+/// 保留期「被引用豁免」按属主绑定（双后端逐断言等价）：引用行必须落在
+/// 转录属主自己的库——`scope_of_owner(t.owner, default_user)` 或其三段
+/// 子 scope。改前任何 scope 的 active 引用都能豁免任何 owner 的转录。
+/// 第二阶段同一库换 `default_user = "dan"`：owner `"default"` 的转录从此
+/// 只被 `personal:dan` 族豁免。
+#[tokio::test]
+async fn retention_exemption_binds_to_transcript_owner_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        // (转录 owner, session, 引用行 scope, default_user = "default" 时豁免)
+        let table: [(&str, &str, &str, bool); 9] = [
+            ("default", "s-own", "personal:default", true),
+            ("default", "s-sub", "personal:default:proj", true),
+            ("default", "s-other", "personal:bob", false),
+            ("default", "s-proj", "project:default", false),
+            ("default", "s-team", "team:default", false),
+            ("alice", "s-alice", "personal:alice", true),
+            ("default", "s-prefix", "personal:defaultx", false),
+            ("b_ob", "s-literal", "personal:b_ob", true),
+            ("b_ob", "sXwild", "personal:bXb", false),
+        ];
+        // 造行序 = ULID 时序（2ms 间隔——水位比较依赖 id 序 = 生成序）
+        let mut ids = Vec::new();
+        for (i, (owner, sess, _, _)) in table.iter().enumerate() {
+            ids.push(
+                b.upsert_transcript_tristate_timed(
+                    &nt_owner(owner, sess, &format!("内容{i}")),
+                    Some("2026-10-19T00:00:00Z"),
+                )
+                .await
+                .unwrap()
+                .record
+                .id,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for (i, (_, sess, scope, _)) in table.iter().enumerate() {
+            let mut m = nm_scope(&format!("引用{i}"), scope);
+            m.status = MemoryStatus::Active;
+            m.sources = vec![format!("lt:t:mac1:{sess}:0123456789abcdef")];
+            b.add_memory(&m).await.unwrap();
+        }
+        // 水位盖过每个 owner 的最后一条行（已提炼——排除「未提炼」豁免的干扰）
+        for owner in ["default", "alice", "b_ob"] {
+            let last = table.iter().rposition(|(o, _, _, _)| *o == owner).unwrap();
+            b.set_dream_state(&format!("enc:o:{owner}"), &ids[last])
+                .await
+                .unwrap();
+        }
+
+        // 第一阶段：default_user = "default"
+        let now = "2026-11-28T12:00:00.000000000Z";
+        assert_eq!(
+            b.count_expired_transcripts(30, now, "default")
+                .await
+                .unwrap(),
+            5,
+            "{name}：预警口径——他人库 / 非 personal / 前缀包含 / 下划线通配对照的引用不豁免"
+        );
+        let purged = b
+            .purge_expired_transcripts_ids(30, 100, now, "default")
+            .await
+            .unwrap();
+        assert_eq!(purged.len(), 5, "{name}：清理口径同预警");
+        let purged: std::collections::HashSet<&str> = purged.iter().map(String::as_str).collect();
+        for (i, (_, _, scope, exempt)) in table.iter().enumerate() {
+            let row = b.get_transcript(&ids[i]).await.unwrap().unwrap();
+            assert_eq!(
+                purged.contains(ids[i].as_str()),
+                !*exempt,
+                "{name}：第 {i} 行（{scope}）"
+            );
+            if *exempt {
+                assert!(
+                    row.purged_at.is_none() && !row.content.is_empty(),
+                    "{name}：第 {i} 行豁免"
+                );
+            } else {
+                assert!(
+                    row.purged_at.is_some() && row.content.is_empty(),
+                    "{name}：第 {i} 行被清"
+                );
+            }
+        }
+
+        // 第二阶段：同一库换 default_user = "dan"——owner "default" 的转录
+        // 只被 personal:dan 族豁免：第 0、1 行的引用行不再算数
+        let purged = b
+            .purge_expired_transcripts_ids(30, 100, now, "dan")
+            .await
+            .unwrap();
+        assert_eq!(purged.len(), 2, "{name}：第二阶段只清 owner default 的两条");
+        assert!(
+            purged.contains(&ids[0]) && purged.contains(&ids[1]),
+            "{name}：被清的是第 0、1 行：{purged:?}"
+        );
+        for i in [5usize, 7] {
+            let row = b.get_transcript(&ids[i]).await.unwrap().unwrap();
+            assert!(
+                row.purged_at.is_none() && !row.content.is_empty(),
+                "{name}：第二阶段第 {i} 行（具名 owner）仍豁免"
+            );
+        }
+        assert_eq!(
+            b.purge_expired_transcripts_ids(30, 100, now, "dan")
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "{name}：幂等"
+        );
+        assert_eq!(
+            b.count_expired_transcripts(30, now, "dan").await.unwrap(),
+            0
+        );
     }
 }

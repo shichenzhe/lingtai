@@ -229,8 +229,9 @@ impl StoreBackend for PgStore {
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<Vec<String>> {
-        self.purge_expired_transcripts_ids(retention_days, batch, now_rfc3339)
+        self.purge_expired_transcripts_ids(retention_days, batch, now_rfc3339, default_user)
             .await
     }
 
@@ -238,8 +239,9 @@ impl StoreBackend for PgStore {
         &self,
         retention_days: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<u64> {
-        self.count_expired_transcripts(retention_days, now_rfc3339)
+        self.count_expired_transcripts(retention_days, now_rfc3339, default_user)
             .await
     }
 

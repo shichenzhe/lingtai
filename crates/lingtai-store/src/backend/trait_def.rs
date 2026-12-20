@@ -390,7 +390,9 @@ pub trait StoreBackend: Send + Sync {
     /// id 同步清理，[`crate::Lingtai::deindex_transcript`]）。两档豁免
     /// 内嵌候选谓词：
     /// - **被引用豁免**：存在 `status='active'` 且 `sources` 含
-    ///   指向该行的 `lt:t:` 行 id 指针 → 跳过（非 active 引用不豁免）；
+    ///   指向该行的 `lt:t:` 行 id 指针、且引用行落在转录属主自己的库
+    ///   （`scope_of_owner(t.owner, default_user)` 或其三段子 scope）→
+    ///   跳过（非 active 引用、他人库 / 非 personal scope 的引用不豁免）；
     /// - **dream 水位豁免**：行 id > 该 owner 行水位
     ///   `enc:o:<owner>`（或无水位）→ 未提炼，跳过。
     /// 候选序 `at ASC, id ASC`（最老先清）至多 `batch` 条/轮；单语句
@@ -402,16 +404,18 @@ pub trait StoreBackend: Send + Sync {
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<Vec<String>>;
 
     /// 首轮存量预警计数：与
     /// [`Self::purge_expired_transcripts_ids`] 同候选谓词的 COUNT（同豁免
-    /// 口径——预警只报真会被清的量），供 serve 启动日志打「将清 N 条
-    /// 存量」。
+    /// 口径，含属主绑定——预警只报真会被清的量），供 serve 启动日志打
+    /// 「将清 N 条存量」。
     async fn count_expired_transcripts(
         &self,
         retention_days: u32,
         now_rfc3339: &str,
+        default_user: &str,
     ) -> anyhow::Result<u64>;
 
     /// 按 `(owner, machine, session_id)` 精确 tombstone：
