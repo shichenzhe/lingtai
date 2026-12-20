@@ -334,6 +334,73 @@ async fn batch_carries_pinned_precondition_for_proposal_rows_only() {
     assert!(target.pinned, "置顶位保留");
 }
 
+/// 批 N 十一级：批量面带 `expected_target_pinned: true` = 知情批准置顶行上的提案
+/// （Web UI 的知情确认带的就是确认时看到的置顶态）——提案应用、目标改写、置顶位
+/// 不动；键的值不是布尔 → 整个请求在提取器上被拒、零副作用。
+#[tokio::test]
+async fn batch_informed_approval_applies_a_proposal_on_a_pinned_target() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let t_pinned = make_target(&app, "批量知情批准·置顶目标的原始正文，长度足够通过校验").await;
+    let p_pinned = make_proposal(&app, &t_pinned, true).await;
+
+    // 非布尔：请求在提取器上被拒（与单条面同码），提案与目标都不动
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories/status-batch",
+        &format!(
+            r#"{{"ids":["{}"],"status":"active","expected_target_pinned":"yes"}}"#,
+            p_pinned
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "非布尔的期望键 → 422"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p_pinned)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Pending,
+        "被拒的请求零副作用：提案留 pending"
+    );
+
+    let v = batch_json(
+        &app,
+        &serde_json::json!({
+            "ids": [p_pinned],
+            "status": "active",
+            "expected_target_pinned": true,
+        }),
+    )
+    .await;
+    let r = result_of(&v, &p_pinned);
+    assert_eq!(r["ok"], true, "知情批准置顶行上的提案：{r}");
+    let target = lt.store.get_memory_quiet(&t_pinned).await.unwrap().unwrap();
+    assert_eq!(
+        target.body, "批量前置条件验证的提案修改内容，长度足够通过校验",
+        "目标已改写"
+    );
+    assert!(target.pinned, "置顶位不动");
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p_pinned)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Archived,
+        "提案行已归档（apply 的既有语义：改写目标后提案行归档）"
+    );
+}
+
 /// 批 N 十一级：判定只在「pending 提案行 × 目标 Active」时成立——非在途的
 /// 提案行（指针还在）不算批准，带键也走通用路径：归档的提案行不能直接启用
 /// （既有的非法转换），单条面带键仍答 400；conflict 的提案行带键批量启用

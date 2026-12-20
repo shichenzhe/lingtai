@@ -796,8 +796,8 @@ module.exports = async (ctx) => {
     await select([plain3, bPlain.p, bPinned.p]);
     await rpage.click('button[data-batch="active"]');
     const batchConf = await peekDialog();
-    check("审核页：批量批准的确认正文报在途提案条数与置顶行提案条数、转 danger",
-      batchConf.text.includes("将把选中的 3 条记忆置为启用") && batchConf.text.includes("其中 2 条是在途提案")
+    check("审核页：批量批准的确认正文第一行报实际发出的条数、报在途提案条数与置顶行提案条数、转 danger",
+      batchConf.text.includes("将把选中的 2 条记忆置为启用") && batchConf.text.includes("其中 2 条是在途提案")
         && batchConf.text.includes("1 条的目标是置顶行，不随批量批准") && batchConf.danger === true, JSON.stringify(batchConf));
     // 取消后选中态保留（选择集在页面状态里）——再点一次并确认
     await rpage.click('button[data-batch="active"]');
@@ -848,6 +848,30 @@ module.exports = async (ctx) => {
       rvStaleTips.length === 1 && /1 条的目标置顶状态已变化/.test(rvStaleTips[0] ?? "") && rvStaleTag
         && (await api(`/api/memories/${sCase.p}`)).json.status === "pending", JSON.stringify({ rvStaleTips, rvStaleTag }));
 
+      // stale 与成功混合：一条 stale、一条成功 → stale 单独提示，成功的条数照样
+      // 报数（此前这个形态只出 stale 提示，另一条成功与否不可见）
+      const mxMate = await mk("审核页 · 批量 stale 混成功的普通行");
+      const mxCase = await mkProposal("审核页 · 批量 stale 混成功的目标", false);
+      await openReview([mxCase.p, mxMate]);
+      await select([mxCase.p, mxMate]);
+      await patchPin(mxCase.t, true); // 页面行数据仍是「未置顶」→ 确认后该条 stale
+      await rpage.click('button[data-batch="active"]');
+      const mxConf = await peekDialog();
+      await rpage.click('button[data-batch="active"]');
+      await rpage.waitForSelector("#lt-confirm[open]");
+      await rpage.click("#lt-confirm [data-ok]");
+      await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+        mxMate, { timeout: 15000 }).catch(() => null);
+      await rpage.waitForTimeout(400); // 两条提示若不同步连发，稳定后再取
+      const mxTips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
+      check("审核页：批量里一条 stale、一条成功 → stale 单独提示，成功的条数照样报数",
+        mxTips.length === 2 && mxTips.some((x) => /1 条的目标置顶状态已变化/.test(x))
+          && mxTips.some((x) => /批量完成：1 条已处理/.test(x))
+          && (await api(`/api/memories/${mxMate}`)).json.status === "active"
+          && (await api(`/api/memories/${mxCase.p}`)).json.status === "pending",
+        JSON.stringify({ mxConf, mxTips }));
+
+
     // 选中的只有目标置顶的提案：不出确认框、直接提示、不发批量请求
     const onlyPinned = await mkProposal("审核页 · 仅置顶行提案的批量", true);
     await openReview([onlyPinned.p]);
@@ -868,10 +892,20 @@ module.exports = async (ctx) => {
     const prDep = await api(`/api/memories/${tDep}/deprecate-proposal`, { method: "POST",
       body: JSON.stringify({ reason: "内容过时应废弃" }) });
     if (prDep.status >= 300) throw new Error("proposal seed failed " + prDep.status + " " + prDep.text);
-    await openReview([prDep.json.id]);
+    await openReview([prDep.json.id, onlyPinned.p]);
     const rvOnDep = await peekConfirm(prDep.json.id);
     check("审核页：下线类提案的确认正文是「下线目标」、不是「改写」",
       rvOnDep.text.includes(`批准将下线目标 #${tDep}`) && !rvOnDep.text.includes("改写"), JSON.stringify(rvOnDep));
+
+      // 提案 tag 的 tooltip 按类型取动词（与确认正文同一个函数）；编辑类拿仍在
+      // 待审面的 onlyPinned 那条对照
+      const rvTagSel = (id) => `tr:has(button[data-id="${id}"]) span.lt-tag[title^="批准将"]`;
+      const rvDepTip = await rpage.$eval(rvTagSel(prDep.json.id), (el) => el.title).catch(() => null);
+      const rvEditTip = await rpage.$eval(rvTagSel(onlyPinned.p), (el) => el.title).catch(() => null);
+      check("审核页：提案 tag 的 tooltip 按类型取动词——下线类「批准将下线目标」、编辑类「批准将改写目标」",
+        rvDepTip === `批准将下线目标 #${tDep.slice(0, 8)}` && rvEditTip === `批准将改写目标 #${onlyPinned.t.slice(0, 8)}`,
+        JSON.stringify({ rvDepTip, rvEditTip }));
+
 
     // 重入保护：把弹框前重取扣住，期间连点两次「批准」。确认框是同一个实例，
     // 两份流程都在的话一次确认会双双落地——先点的那份让位，所以只发一次
@@ -903,15 +937,30 @@ module.exports = async (ctx) => {
     // 跨页选中：选择集跨页保留——不在当前页的选中条目批量前逐条重取后再判
     //（待审面缺省按修改时间降序：先建的行落在后页）
     const xOld = await mkProposal("审核页 · 跨页置顶目标", true); // 先建 → 第 2 页
-    let xFill0 = null; // 填充行的第一条（仍在第 1 页——翻回时的在场锚点）
+    let xFillLast = null; // 最新的填充行（确定在第 1 页——翻回时的在场锚点；最旧的那条与 xOld.p 同在第 2 页）
     for (let i = 0; i < 105; i++) {
-      const id = await mk(`审核页 · 跨页填充 ${i}`);
-      if (i === 0) xFill0 = id;
+      xFillLast = await mk(`审核页 · 跨页填充 ${i}`);
     }
     const xNew = await mkProposal("审核页 · 跨页未置顶目标", false);
     const xPlain = await mk("审核页 · 跨页普通行");
+    // 翻页并等到位：先等页码变成期望页、再等目标行在场。只等行的话，翻页前就
+    // 在旧页上的行（最旧的填充行与 xOld.p 同在第 2 页）会让等待空转——实测翻页请求被
+    // 延迟时 32 毫秒即返回、页码未变，随后的批量落在哪一页取决于时序
+    // 页码可读才返回：上一小节的批量会触发整页重读，加载态下不渲染分页器
+    const rvPageNo = () => rpage.waitForFunction(() => {
+      const el = document.querySelector('button[data-seg="pending"][data-dir="1"]')?.parentElement?.querySelector("span");
+      const m = /(\d+)/.exec(el?.textContent ?? "");
+      return m ? Number(m[1]) : null;
+    }, null, { timeout: 15000 }).then((h) => h.jsonValue());
     const turnTo = async (dir, id) => {
+      const from = await rvPageNo();
+      if (!Number.isInteger(from)) throw new Error("pager not rendered");
       await rpage.click(`button[data-seg="pending"][data-dir="${dir}"]`);
+      await rpage.waitForFunction((want) => {
+        const el = document.querySelector('button[data-seg="pending"][data-dir="1"]')?.parentElement?.querySelector("span");
+        const m = /(\d+)/.exec(el?.textContent ?? "");
+        return !!m && Number(m[1]) === want;
+      }, from + dir, { timeout: 15000 });
       await rpage.waitForFunction((x) => !!document.querySelector(`button[data-status="active"][data-id="${x}"]`),
         id, { timeout: 15000 });
     };
@@ -923,8 +972,8 @@ module.exports = async (ctx) => {
     gets.length = 0;
     await rpage.click('button[data-batch="active"]');
     const xConf = await peekDialog();
-    check("审核页：跨页选中的置顶行提案也进知情确认——确认正文点明两类条数、转 danger",
-      xConf.text.includes("将把选中的 3 条记忆置为启用") && xConf.text.includes("其中 2 条是在途提案")
+    check("审核页：跨页选中的置顶行提案也进知情确认——第一行报实际发出的条数、确认正文点明两类条数、转 danger",
+      xConf.text.includes("将把选中的 2 条记忆置为启用") && xConf.text.includes("其中 2 条是在途提案")
         && xConf.text.includes("1 条的目标是置顶行，不随批量批准") && xConf.danger === true, JSON.stringify(xConf));
     check("审核页：跨页批量只重取不在当前页的选中条目（当前页的行不回查）",
       gets.filter((u) => u === `/api/memories/${xOld.p}`).length === 1
@@ -966,7 +1015,8 @@ module.exports = async (ctx) => {
       xPost2 = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
     }
     check("审核页：当前页只选普通行时，别页选中的置顶行提案不进不带键的批量——仍在途、目标未被改写",
-      xStill2 && xConf2.text.includes("1 条的目标是置顶行，不随批量批准") && xConf2.danger === true
+      xStill2 && xConf2.text.includes("将把选中的 1 条记忆置为启用")
+        && xConf2.text.includes("1 条的目标是置顶行，不随批量批准") && xConf2.danger === true
         && !!xPost2 && JSON.stringify(xPost2.body.ids) === JSON.stringify([xPlain2])
         && xPost2.body.expected_target_pinned === undefined
         && (await api(`/api/memories/${xOld.p}`)).json.status === "pending"
@@ -982,7 +1032,7 @@ module.exports = async (ctx) => {
     if (xStill) {
       await turnTo(1, xOld.p);
       await select([xOld.p]);
-      await turnTo(-1, xFill0);
+      await turnTo(-1, xFillLast);
       const xFailPath = `/api/memories/${xOld.p}`;
       allow4xx.add(xFailPath); // 有意制造的 500：在「无 4xx-5xx」守卫上放行本路径，用完即撤
       let xArm = true;
@@ -1002,6 +1052,48 @@ module.exports = async (ctx) => {
         && posts.length === postsBeforeX
         && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
       JSON.stringify({ xStill, xFailTip, xFailDialog, posts: posts.length - postsBeforeX }));
+
+      // 重取不在当前页的选中条目期间连点批量：两份流程只有一份走到确认——一次
+      // 确认只发一次批量请求、不出「读取失败」提示（让位守卫 batchSeq；单条入口
+      // 的同款断言在前）。前置：别页那条提案仍在待审面。新行靠翻页两次刷进
+      // 当前页（整页导航会丢选择集）
+      const xStill3 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
+      let xRace = { second: null, posts: -1, reopened: -1, tips: null, first: null };
+      if (xStill3) {
+        const xMate = await mk("审核页 · 跨页连点的同页普通行"); // 最新 → 第 1 页首位
+        await turnTo(1, xOld.p);
+        await turnTo(-1, xMate);
+        await select([xMate]); // 选择集 = {xOld.p（第 2 页）, xMate}
+        await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
+        let xGate;
+        const xHold = new Promise((r) => { xGate = r; });
+        await rpage.route(`**/api/memories/${xOld.p}`, async (route) => {
+          if (route.request().method() !== "GET") { await route.continue(); return; }
+          await xHold; await route.continue();
+        });
+        const xPb = posts.length;
+        const xBatch = 'button[data-batch="active"]';
+        await rpage.click(xBatch);
+        xRace.second = await rpage.click(xBatch, { timeout: 5000 })
+          .then(() => "clicked", (e) => `blocked: ${String(e.message).split("\n")[0]}`);
+        xGate();
+        await rpage.waitForSelector("#lt-confirm[open]");
+        xRace.first = await rpage.textContent("#lt-confirm .lt-confirm-text");
+        await rpage.click("#lt-confirm [data-ok]");
+        await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+          xMate, { timeout: 15000 }).catch(() => null);
+        await rpage.waitForTimeout(400);
+        xRace.posts = posts.filter((x, i) => i >= xPb && x.url === "/api/memories/status-batch").length;
+        xRace.reopened = await rpage.$$eval("dialog[open]", (d) => d.length);
+        xRace.tips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
+        await rpage.unroute(`**/api/memories/${xOld.p}`);
+      }
+      check("审核页：重取不在当前页的选中条目期间连点批量 → 一次确认只发一次批量请求、不出「读取失败」提示、之后不复开",
+        xStill3 && xRace.second === "clicked" && xRace.posts === 1 && xRace.reopened === 0
+          && !!xRace.tips && !xRace.tips.some((x) => /读取失败/.test(x))
+          && /将把选中的 1 条记忆置为启用/.test(xRace.first ?? "")
+          && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
+        JSON.stringify(xRace));
     await rpage.context().close();
     // 9) 裁决队列：置顶旧条被新条压过的矛盾对——冲突无 REST 写入口，沿实体图
     // 先例停服直插 sqlite 再起服；展开后置顶旧条栏带「置顶行」tag、新条栏无
