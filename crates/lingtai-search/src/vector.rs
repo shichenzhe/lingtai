@@ -196,11 +196,11 @@ impl TypeWeights {
 /// - `days_ago ≤ 0`（锚点刚发生，或时钟偏移出的未来值）按 0 天计
 ///   （防 exp 正向放大）；
 /// - `w_r ≤ 0` 或 `τ ≤ 0` → 0.0（键 0=关；τ=0 兼作除零守卫）。
-pub fn recency_boost(last_accessed_days_ago: f64, w_r: f64, tau: f64) -> f64 {
+pub fn recency_boost(days_ago: f64, w_r: f64, tau: f64) -> f64 {
     if w_r <= 0.0 || tau <= 0.0 {
         return 0.0;
     }
-    let days = last_accessed_days_ago.max(0.0);
+    let days = days_ago.max(0.0);
     w_r * (-days / tau).exp()
 }
 
@@ -406,7 +406,7 @@ mod tests {
         );
         // w_c = 0 → confidence 不参与
         approx(weighted_score(1.0, 1.0, 0.3, 0.0), 1.3);
-        // boost = 0（未访问/关闭）→ 只剩 confidence 因子
+        // boost = 0（recency 关 / 锚点衰减到 0）→ 只剩 confidence 因子
         approx(weighted_score(1.0, 0.5, 0.0, 0.2), 1.1);
         // rrf = 0 → 0（乘性因子不无中生有）
         assert_eq!(weighted_score(0.0, 1.0, 0.5, 0.2), 0.0);

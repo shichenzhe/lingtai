@@ -3077,8 +3077,8 @@ async fn hybrid_confidence_weight_ranks_high_confidence_first_on_equal_rrf() {
 /// BM25 路 rank1 + 向量近查询 → 向量路 rank1 → rrf 2/61），B =
 /// semantic 单路弱命中（零 BM25 词重叠、向量路 rank2 → rrf 1/62）→
 /// 缺省（identity）A 严格在前。conf 双参（confidence 因子可造差）；
-/// 均未访问（recency 信号由用例按需 get 刷新）。core 门面缺省
-/// search_weights 全 0。
+/// 不带访问时刻。core 门面缺省 search_weights 全 0——recency 项
+/// 不参与。
 async fn type_seed(conf_a: f64, conf_b: f64) -> (Lingtai, tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
@@ -3277,8 +3277,9 @@ const TYPE_TF1_BODY: &str =
 
 /// 纯 BM25 type 语料（embedder 缺席——降级态之一）：A = episodic
 /// BM25 强命中、B = semantic 弱命中 → 缺省（identity）A 严格在前；
-/// semantic 提权后 B 反超。conf 同 0.9、均未访问；core 门面缺省
-/// search_weights 全 0——本组用例的 type 因子独立于 search_weights。
+/// semantic 提权后 B 反超。conf 同 0.9、不带访问时刻；core 门面缺省
+/// search_weights 全 0——本组用例的 type 因子独立于 search_weights
+/// （recency 项不参与）。
 async fn pure_bm25_type_seed() -> (Lingtai, tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();

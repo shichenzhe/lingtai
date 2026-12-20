@@ -1438,7 +1438,7 @@ impl SearchEngine {
     }
 
     /// 纯 BM25 路径的加权重排（与融合路口径一致）：按 MemFilter 拉候选元数据
-    /// （confidence / last_accessed_at）乘因子后稳定降序。全 0 或空命中 →
+    /// （confidence 与 recency 锚点的三个时间字段）乘因子后稳定降序。全 0 或空命中 →
     /// 原样返回（零额外开销；explain 请求时仍附分解——rrf=原分、因子
     /// 缺失/0）；元数据加载失败 → warn 降级为不加权（检索绝不因加权
     /// 元数据缺失而失败——降级铁则）。`pure_ctx` 为行过滤前的
