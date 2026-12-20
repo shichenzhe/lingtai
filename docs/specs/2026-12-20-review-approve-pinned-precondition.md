@@ -19,17 +19,21 @@
 ## 二、设计
 
 1. **批量面加可选键**：`StatusBatchRequest` 加 `expected_target_pinned: Option<bool>`（通告式 additive）。语义 = 单条面同义，但**只作用于「本次是批准在途提案」的条目**（预取到的行是 pending 提案行 × target=Active）；其余条目忽略该键——批里的行是异构的（普通待审行与提案行混选），调用方无法逐条声明，照单条面那样拒绝会让整批普通行失败。不带键 = 与此前逐位相同。判定单源：`lingtai_types::model::proposal_approval_of(row: &Memory, target: &MemoryStatus) -> Option<ProposalKind>`（pending 提案行 × target=Active 时给出提案类型，其余 `None`）——服务层 `set_status_with_expectation` 的 apply 分支改用它判（原来是同一条内联条件，重构等价由 `tests/proposals.rs` 既有 21 条守），批量 handler 用同一个函数决定期望键对哪一条生效（两处各写一遍会漂移）。
-2. **失败项加结构化码**：批量结果里 `ok:false` 的项加 `code`（`forbidden` / `not_found` / `invalid` / `illegal_transition` / `stale` / `error`，按 `CoreError` 变体；`error` 原文不变）。前端按 `code` 计数「置顶态已变」的条目，不解析文案。
+2. **失败项加结构化码**：批量结果里 `ok:false` 的项加 `code`（`forbidden` / `not_found` / `invalid` / `illegal_transition` / `stale` / `error`；`forbidden` 出自行级门的字面量，其余按 `CoreError` 变体映射、`Db` / `Io` 落兜底 `error`；`error` 原文不变）。前端按 `code` 计数「置顶态已变」的条目，不解析文案。
 3. **知情确认抽成共享函数**（`common.js`）：`isLiveProposal(m)` 与 `proposalApproval({ id, m, stale })`——弹框前重取本行（置顶位随本行回填、不触目标行 recency；重取失败沿用调用方给的加载时值）、按提案类型取文案、目标置顶转 danger，返回 `{ expected, pinned, body, danger, okText }`（`body` 是整段确认正文）；让位由调用方的 `stale()` 判（本次点击已被更新的一次取代，或已有弹框开着）。详情页改用它，行为逐位不变（C2 段既有断言守）。
 4. **审核页单条批准**：行是在途提案且 status=active → 走共享确认、请求带键；409 → 提示「置顶状态已变化」并重读本页。普通待审行与 conflict 段照旧。
 5. **审核页批量批准**（status=active 时）：
    - 选中的在途提案里，目标置顶的（按加载时的置顶位）**不进批量**：确认正文点明「k 条的目标是置顶行，不随批量批准——请逐条打开详情页裁决」，确认转 danger；选中的只有这一类时不发请求，直接给这句提示。取消确认时选中态保留（选择集在页面状态里）；确认后与此前一样清空整个选中集——被排除的那 k 条靠重读留在待审面。
    - 其余在途提案随批量，请求带 `expected_target_pinned: false`（批里没有「目标未置顶的在途提案」时不带键——wire 逐位不变）；确认正文点明「其中 n 条是在途提案——批准会改写或下线目标行」（n 含被排除的那 k 条），不转 danger。
    - 结果里 `code === "stale"` 的条目单独提示「m 条的目标置顶状态已变化、未批准——列表已刷新，请逐条裁决」并重读，不计进通用的失败计数；其余失败照旧报「成功 a 条、失败 b 条」（a、b 都按实际发出的条数算）。
+   - **跨页选中**（任务审查后补）：待审段的选择集跨页保留，原先的判法只扫当前页的行——跨页选中的提案行不被排除、不带期望键，当前页没有别的提案时批里不带键，别页选中的置顶行提案会随批量被直接应用。现在批量前对不在当前页行里的选中条目逐条重取（`GET /api/memories/{id}`）后再判提案与置顶位，当前页的行仍用加载时的置顶位；任一条重取失败则整批不发、提示刷新后重试（状态未知的行不进批量）；重取期间被更新的一次批量点击取代、或已有弹框开着时让位。
 6. **裁决键盘流的可见性**：队列行的左右 id 单元格对置顶的一侧带「置顶行」tag（数据已在 `/api/conflicts` 的 `left_memory` / `right_memory` 里，零新请求）；`.side-h` 加 `flex-wrap`。
 7. **提案动词**：`rev.proposal.tip` 拆成 `rev.proposal.edit.tip`「批准将改写目标 #{id}」与 `rev.proposal.deprecate.tip`「批准将下线目标 #{id}」，共享函数与 `proposalTag` 的 tooltip 按 `proposal_kind` 取键（缺 kind 时回落 edit 文案）。批量确认里的「改写 / 下线」用新键 `rev.batch.proposal.tip`。
 
 ## 三、边界
+
+- **判定单源里的 `row.status == Pending` 是纵深防御**：存储层 `apply_memory_proposal` 自带 pending 校验，归档臂上两条路径的拒绝同变体 `IllegalTransition`、只有文案不同；真实的行为差异在单条面非在途提案行带键（400 对 422）与 conflict 提案行批量启用（成功对 `illegal_transition`），由 `non_pending_proposal_rows_take_the_generic_path` 三臂守。
+- **重构的一处异常路径窄缝（裁定接受）**：`set_status_with_expectation` 现在先读行再判目标状态——「目标非 Active × 带键 × 存储读失败」时基线答 400、现在答 500；读成功时逐位等价，两种应答都是拒绝。
 
 - 不带键的批量批准与此前逐位相同（含置顶行上的提案被应用）——curl 调用方与老前端不受影响；新前端对老服务端：键被忽略，置顶行提案仍被前端排除在批量外，单条带键但服务端不检查（降级为无前置条件，与冻结契约第 14 条同型）。
 - 键在批量面只对在途提案条目生效（忽略而非拒绝），单条面不变（仍 400）。
@@ -39,23 +43,27 @@
 
 ## 四、验收口径（读数收口时填在 §六）
 
-- TDD：先写用例再实现；新断言配的变异在修前尖端（基线 `42bbf2ab` 的服务端与前端）上实跑。改动前跑红：服务端 `tests/batch_status.rs` 1 过 3 红（既有两条红在 `code` 为 Null，新用例红在置顶行上的提案随批量被应用）；页面套件 118 / 132（14 条新断言红，其余全绿）。
-- 服务端（`crates/lingtai-server/tests/batch_status.rs`）：
-  1. 新用例 `batch_carries_pinned_precondition_for_proposal_rows_only`——批量带 `expected_target_pinned: false`：目标置顶的在途提案 → 该条 `ok:false, code:"stale"`、文案点明期望，提案留 pending、目标正文与置顶位不动；同批普通待审行照常 active（键被忽略、不报 `invalid`）；同批目标未置顶的在途提案照常应用。不带键：目标置顶的在途提案照常应用（与此前逐位相同）、置顶位保留。归档的提案行带键批量「启用」：走通用路径、答 `illegal_transition`（归档行不能直接启用——带键也不例外），提案行不动、归档过的提案不会被重新应用。
-  2. 既有两条各加一行 `code` 断言：幽灵 id → `not_found`；越权 → `forbidden`。
-  3. 判定单源是纯重构：`tests/proposals.rs` 21 / 0（含批 N 四级的 `status_expected_target_pinned_answers_409_on_mismatch`）、`lingtai-memory --test proposals` 19 / 0 照过。
-- 前端（`scripts/ui-verify/suite-pages.cjs`，页面套件 118 → 132；新段顶层标识符带 `rv` 前缀避开既有声明）：
-  4. 审核页单条批准在途提案（目标未置顶）：确认正文点明目标、确认键「批准」、不转 danger；弹框前重取本行恰一次、不回查目标行；请求体 `{"status":"active","expected_target_pinned":false}`。
-  5. 审核页单条批准目标置顶的提案：确认正文带置顶提示、转 danger；请求体带 `expected_target_pinned: true`，提案应用。
-  6. 审核页单条批准普通待审行：通用文案、不转 danger；请求体 `{"status":"active"}`（wire 逐位不变）。
-  7. 409：弹框前重取说「未置顶」、重取到确认之间目标被置顶 → 请求带确认时看到的置顶态（`false`）、服务端答 409 → 页面提示并重读本页，行上带「目标已置顶」tag。
-  8. 批量批准（选中 = 普通行 + 目标未置顶的提案 + 目标置顶的提案）：确认正文三行（「将把选中的 3 条记忆置为启用」「其中 2 条是在途提案」「1 条的目标是置顶行，不随批量批准」）、转 danger；请求体 `ids` 不含置顶行提案、带 `expected_target_pinned: false`；置顶行提案重读后仍在待审面、目标未被改写，未置顶目标的提案已应用。
-  9. 批量（只有目标未置顶的提案）：确认正文报在途提案条数、不转 danger。
-  10. 批量 stale：加载后目标才被置顶 → 该条 `stale`，页面单独提示并重读（行上带「目标已置顶」tag），提案仍在途。
-  11. deprecate 提案的确认正文是「批准将下线目标 #id」、不含「改写」。
-  12. 审核页连点让位：重取期间连点两次「批准」→ 第二次点得下去、只出一份弹框、取消后不复开、未发请求（改动前：第一份弹框立刻罩住页面，第二次点不下去）。
-  13. 裁决队列行未展开时置顶的一侧带「置顶行」tag（恰一个）。
-  14. 详情页 C2 段既有断言全部照过（共享函数抽取后行为不变）。
+- TDD：先写用例再实现；新断言配的变异在修前尖端上实跑。改动前跑红（基线 `42bbf2ab` 的前端 + 最终套件；二进制是本批工作树构建的，起跑前 `strings` 核过内嵌的静态根）：页面套件 118 / 139——23 条新断言里 21 条红（另两条是普通待审行的不变性断言）、其余全绿、无截断。跨页修复另有修复前跑红（`973794dd` 的前端 + 最终套件）：134 / 139——5 条跨页断言红。
+- 服务端（`crates/lingtai-server/tests/batch_status.rs`，共 5 条）：
+  1. 新用例 `batch_carries_pinned_precondition_for_proposal_rows_only`——批量带 `expected_target_pinned: false`：目标置顶的在途提案 → 该条 `ok:false, code:"stale"`、文案点明期望，提案留 pending、目标正文与置顶位不动；同批普通待审行照常 active（键被忽略、不报 `invalid`）；同批目标未置顶的在途提案照常应用。不带键：目标置顶的在途提案照常应用（与此前逐位相同）、置顶位保留。
+  2. 新用例 `non_pending_proposal_rows_take_the_generic_path`（服务端任务审查后补）——非在途的提案行（指针还在）不算批准、带键也走通用路径：归档的提案行带键批量启用 → `illegal_transition` 且拒绝文案出自通用路径；单条面带键 → 400；conflict 的提案行（经 `POST /status {"status":"conflict"}` 造出）带键批量启用 → 成功、提案行转 active、目标不动。
+  3. 既有两条各加一行 `code` 断言：幽灵 id → `not_found`；越权 → `forbidden`。
+  4. 判定单源是纯重构：`tests/proposals.rs` 21 / 0（含批 N 四级的 `status_expected_target_pinned_answers_409_on_mismatch`）、`lingtai-memory --test proposals` 19 / 0 照过。
+- 前端（`scripts/ui-verify/suite-pages.cjs`，页面套件 116 → 139；C2 段末新增一段 22 条 + 段 9 一条 = 23 条新断言；新段顶层标识符带 `rv` / `x` 前缀避开既有声明）：
+  5. 审核页单条批准在途提案（目标未置顶）：确认正文点明目标、确认键「批准」、不转 danger；弹框前重取本行恰一次、不回查目标行；请求体 `{"status":"active","expected_target_pinned":false}`。
+  6. 审核页单条批准目标置顶的提案：确认正文带置顶提示、转 danger；请求体带 `expected_target_pinned: true`，提案应用。
+  7. 审核页单条批准普通待审行：通用文案、不转 danger；请求体 `{"status":"active"}`（wire 逐位不变）。
+  8. 409：弹框前重取说「未置顶」、重取到确认之间目标被置顶 → 请求带确认时看到的置顶态（`false`）、服务端答 409 → 页面提示并重读本页，行上带「目标已置顶」tag。
+  9. 加载后目标才被置顶 → 弹框前重取拿到置顶态：确认带置顶提示、转 danger、请求带 `true`、提案应用。
+  10. 批量批准（选中 = 普通行 + 目标未置顶的提案 + 目标置顶的提案）：确认正文三行、转 danger；请求体 `ids` 不含置顶行提案、带 `expected_target_pinned: false`；置顶行提案重读后仍在待审面、目标未被改写，未置顶目标的提案已应用。
+  11. 批量（只有目标未置顶的提案）：确认正文报在途提案条数、不转 danger。
+  12. 批量 stale：加载后目标才被置顶 → 该条 `stale`，页面只出一条提示（不分成败样式一并数）并重读，提案仍在途。
+  13. 选中的只有目标置顶的提案：不出确认框、直接提示「不随批量批准」、未发批量请求。
+  14. deprecate 提案的确认正文是「批准将下线目标 #id」、不含「改写」。
+  15. 审核页连点让位（确认路径——确认框按 id 复用同一个实例，取消路径对让位守卫失效不敏感）：重取期间连点两次「批准」→ 第二次点得下去、一次确认只发一次状态请求、之后不复开。
+  16. 跨页选中 ×5（前端任务审查后补）：第 1 页选未置顶目标的提案 + 普通行、第 2 页选置顶目标的提案 → 确认正文点明两类条数、转 danger；只重取不在当前页的选中条目（当前页的行不回查）；请求体不含别页的置顶行提案、其余提案带「期望未置顶」、别页那条仍在途；当前页只选普通行（不带键的形态）时别页选中的置顶行提案不进批量、仍在途、目标未被改写；不在当前页的选中条目重取失败 → 整批不发（提示、不出确认框、未发请求）。
+  17. 裁决队列行未展开时置顶的一侧带「置顶行」tag（恰一个）。
+  18. 详情页 C2 段既有断言全部照过（共享函数抽取后行为不变）。
 - 变异清单与判决收口时填 §六。
 - 门：全量门 + ui-verify（`--build`，两形态三套件）+ `static_ui` 的 i18n 守卫。
 

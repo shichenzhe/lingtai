@@ -740,7 +740,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 
 **治理与 dream 的豁免。** 置顶是人定下的常驻决定，自动线在它面前停下：
 
-- 置顶目标上的提案不自动应用：自动审的域门槛（`in_auto_domain`）排除置顶目标——`memory_edit` / `memory_deprecate` 与 REST 两条提案路由即使在开着自动审的个人库里也留 pending，与团队 / 项目库、procedural 同类（两个工具的 description 带 "Pinned memories, team/project libraries and procedural memories always need a human reviewer."）。人审通过后的应用保留置顶位（SET 清单不含 `pinned`）。应用本身带前置条件：Web UI 批准时带上确认框里渲染的目标置顶态（`expected_target_pinned`），自动审恒带「未置顶」——存储层在 apply 事务内比对（读后比对、同款条件下沉目标 UPDATE 的 WHERE、0 行臂重读区分过期与归档），REST 面不符答 409、自动审面留 pending。三道互为纵深：READ COMMITTED 下 UPDATE 之前取的行锁（版本快照的 `SELECT … FOR UPDATE`）等并发写者提交后取回已提交的行版本，WHERE 条件在其上评估——关掉读后到更新之间窗口的正是这一道（读后比对用的是取锁之前的快照；另两道在单进程下不可达）。
+- 置顶目标上的提案不自动应用：自动审的域门槛（`in_auto_domain`）排除置顶目标——`memory_edit` / `memory_deprecate` 与 REST 两条提案路由即使在开着自动审的个人库里也留 pending，与团队 / 项目库、procedural 同类（两个工具的 description 带 "Pinned memories, team/project libraries and procedural memories always need a human reviewer."）。人审通过后的应用保留置顶位（SET 清单不含 `pinned`）。应用本身带前置条件：Web UI 三个批准入口（详情页、审核页单条、审核页批量）都带上确认框里渲染的目标置顶态（`expected_target_pinned`；批量的键只对「批准在途提案」的条目生效），自动审恒带「未置顶」——存储层在 apply 事务内比对（读后比对、同款条件下沉目标 UPDATE 的 WHERE、0 行臂重读区分过期与归档），REST 面不符答 409、自动审面留 pending。三道互为纵深：READ COMMITTED 下 UPDATE 之前取的行锁（版本快照的 `SELECT … FOR UPDATE`）等并发写者提交后取回已提交的行版本，WHERE 条件在其上评估——关掉读后到更新之间窗口的正是这一道（读后比对用的是取锁之前的快照；另两道在单进程下不可达）。
 - dream 不自动归档置顶行——三个归档点都不动它：等价对归并整对跳过（两行都不归档、不计数，稳态每轮安静——debug 日志一条是唯一痕迹）；cross_check 的 supersede 在旧条置顶时降级为 new_suspect（来源不对称门之后的第三道门——新条进人审、旧条不动）；upgrade 的同轮对账跳过置顶原件（debug 日志，处置同非 episodic 目标）。
 - 不豁免：会话记录 Rewrite 的软失效联动照常把置顶的旧 source 行推入 **conflict**（来源被证明有变，常驻内容也不该继续注入——恢复 active 后置顶位回归）。
 
@@ -963,7 +963,7 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 | UI 表单 | 记忆库页的新建表单经上面的 REST 写入路径落 **pending**（无置信度输入——系统判定）；其余表单都是编辑 / 裁决 / 回滚 |
 | `POST /api/capture` | transcripts/事件（非记忆写入）；经 Lingtai 门面 `capture_transcript` 单点——三态判定（Unchanged/Growth/Rewrite，纯字节比较）+ Rewrite 且 `[dream] invalidate_on_rewrite`（缺省 true）时旧 source 记忆**软失效**置 conflict（`memories.invalidated` 事件审计；调用方 = `lingtai session ingest`、会话结束 hook 投递进程与手写请求，serve 侧 ingest 调度器进程内直调同一门面方法；REST 恒 204） |
 
-**常设语义修订**：(1) **缺省检索可见集仅 active**——pending 退出全部四条检索路（tantivy / pg_search / PG KNN / MCP+REST 透传）的缺省召回；显式 `status=pending` 查询留给审核/CLI 管理面；到期触发门在两后端本就带 `status='active'`。(2) L2 泛化（`[dream] generalize_require_approval`，缺省 true）落 **pending** 人审——全团队信任边界加一道人工门（pending 跳过 on-write cross_check；置 `false` 恢复置信度路线）。(3) 批量裁决：`POST /api/memories/status-batch`（≤100 个 id，逐条结果）。(4) promote 判定/共享同一视图：判定器看全文，落库的是脱敏全文（无截断分离）。(5) （历史条目——link pass 已于 2026-12-14 退役）link 裁决以 chunk 内局部 `idx` 回显为锚——位置对齐已退役。
+**常设语义修订**：(1) **缺省检索可见集仅 active**——pending 退出全部四条检索路（tantivy / pg_search / PG KNN / MCP+REST 透传）的缺省召回；显式 `status=pending` 查询留给审核/CLI 管理面；到期触发门在两后端本就带 `status='active'`。(2) L2 泛化（`[dream] generalize_require_approval`，缺省 true）落 **pending** 人审——全团队信任边界加一道人工门（pending 跳过 on-write cross_check；置 `false` 恢复置信度路线）。(3) 批量裁决：`POST /api/memories/status-batch`（≤100 个 id，逐条结果；失败项带结构化 `code`；可选键 `expected_target_pinned` 只对批准在途提案的条目生效——判定与服务层 apply 分支同一单源 `proposal_approval_of`）。(4) promote 判定/共享同一视图：判定器看全文，落库的是脱敏全文（无截断分离）。(5) （历史条目——link pass 已于 2026-12-14 退役）link 裁决以 chunk 内局部 `idx` 回显为锚——位置对齐已退役。
 
 ### 5.2 require_approval 写入门禁
 
@@ -1382,7 +1382,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 **过门禁自编辑形态（agent 只走提案）。**
 
 - 批准经两扇门进同一门面 apply 分支——人工（`POST /{id}/status` / UI 状态按钮，Admin 门不变）与自动（个人库的 edit / deprecate 提案，自动审策略在场时同调用内应用、actor 记 `auto`；置顶目标的提案不经自动门——恒走人审，§3.6）。Lingtai 门面在该处检测提案行并**单事务** apply：edit 先版本链快照再全量改写 + 重嵌；deprecate 把目标置 conflict（「过时勿信但可追溯」）；提案行同事务归档；驳回只归档提案行，目标不动。
-该事务在落任何写入之前有两道守卫：提案行须与目标同 scope（合法提案行恒创建在目标所在 scope，跨 scope 的指针即伪造行——批准权查的是提案行所在 scope，客户端自带的指针只可能是写面开始拒绝保留提案指针（`MemoryService::add` / `update`）之前的伪造行；守卫让那个 scope 恒等于目标所在 scope；不符答 422——这类行其余的旁效见 §10 已知边界），以及可选的期望置顶态（`expected_target_pinned`——Web UI 批准时带上，自动审恒带「未置顶」；不符答 409、两行都不动；不带键时行为逐位不变〔返回行、事件、拒绝文案〕，SQL 多一个恒真谓词）。拒绝形态：提案行非 pending / 无指针 / 目标在别的 scope / 目标已归档 → `IllegalTransition`（422）；提案行或目标行缺失 → `NotFound`（404）；置顶前置条件不符 → `Stale`（409）——都不动两行。并发保证以库缺省隔离级别 `READ COMMITTED` 为前提——仓内没有钉死（一律 `pool.begin()` 取库缺省）；缺省更严时并发置顶会让 apply 的行锁等待以 40001 收场 → 500：fail-closed，但不是 409。
+该事务在落任何写入之前有两道守卫：提案行须与目标同 scope（合法提案行恒创建在目标所在 scope，跨 scope 的指针即伪造行——批准权查的是提案行所在 scope，客户端自带的指针只可能是写面开始拒绝保留提案指针（`MemoryService::add` / `update`）之前的伪造行；守卫让那个 scope 恒等于目标所在 scope；不符答 422——这类行其余的旁效见 §10 已知边界），以及可选的期望置顶态（`expected_target_pinned`——Web UI 三个批准入口带上〔详情页与审核页单条重取后带确认时看到的置顶态；审核页批量把目标置顶的提案排除在批量外、其余带「未置顶」〕，自动审恒带「未置顶」；不符答 409、两行都不动；不带键时行为逐位不变〔返回行、事件、拒绝文案〕，SQL 多一个恒真谓词）。拒绝形态：提案行非 pending / 无指针 / 目标在别的 scope / 目标已归档 → `IllegalTransition`（422）；提案行或目标行缺失 → `NotFound`（404）；置顶前置条件不符 → `Stale`（409）——都不动两行。并发保证以库缺省隔离级别 `READ COMMITTED` 为前提——仓内没有钉死（一律 `pool.begin()` 取库缺省）；缺省更严时并发置顶会让 apply 的行锁等待以 40001 收场 → 500：fail-closed，但不是 409。
 - 每目标同时至多一条 open 提案，且在目标所在 scope（edit/deprecate 不分；2026-12-19 起互斥查询与 409 的 `existing_proposal_id` 只认与目标同 scope 的 pending 提案行——跨 scope 的行——守卫之前造出的伪造行，或目标事后被迁了 scope 的合法提案行——既不占互斥、也不被点名）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文；两类 applied 事件另带 `target_pinned`（应用时目标的置顶位——`true` 记应用时目标已置顶——不出自两条内置自动路径——只来自它们之外的批准；知情确认是请求的属性，不是 actor 的属性）。
 - 信任边界（如实记）：direct 面 team/project 目标操作员可提案（受信操作员原则——批准门仍在 Admin）；personal 目标有镜像 source_view 的 owner 自查门。
 
