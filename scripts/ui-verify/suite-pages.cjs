@@ -794,11 +794,16 @@ module.exports = async (ctx) => {
     const bPinned = await mkProposal("审核页 · 批量置顶目标", true);
     await openReview([plain3, bPlain.p, bPinned.p]);
     await select([plain3, bPlain.p, bPinned.p]);
+    gets.length = 0; // 批量前后的单条读取都记在 gets 里
     await rpage.click('button[data-batch="active"]');
     const batchConf = await peekDialog();
     check("审核页：批量批准的确认正文第一行报实际发出的条数、报在途提案条数与置顶行提案条数、转 danger",
       batchConf.text.includes("将把选中的 2 条记忆置为启用") && batchConf.text.includes("其中 2 条是在途提案")
         && batchConf.text.includes("1 条的目标是置顶行，不随批量批准") && batchConf.danger === true, JSON.stringify(batchConf));
+    // 当前页的行用加载时的置顶位、不回查（回查会让「加载后才置顶」的行在确认前就被排除，
+    // 走不到 stale 那条路）——别页选中的才重取，见跨页那几条
+    check("审核页：批量前不重取当前页的选中条目（当前页的行用加载时的置顶位）",
+      ![plain3, bPlain.p, bPinned.p].some((id) => gets.includes(`/api/memories/${id}`)), JSON.stringify(gets));
     // 取消后选中态保留（选择集在页面状态里）——再点一次并确认
     await rpage.click('button[data-batch="active"]');
     await rpage.waitForSelector("#lt-confirm[open]");
