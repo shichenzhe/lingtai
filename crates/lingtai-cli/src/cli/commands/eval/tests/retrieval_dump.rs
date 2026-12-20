@@ -1,6 +1,7 @@
-//! 逐题明细落盘口（`LINGTAI_EVAL_RETRIEVAL_DUMP`）：路径解析的纯函数，
-//! 与进程内端到端——同一 wiremock 假 serve、同一数据集下，给了路径就写、
-//! 不给不写且报告不变。
+//! 逐题明细落盘口（`LINGTAI_EVAL_RETRIEVAL_DUMP`）：路径解析的纯函数、
+//! 进程内端到端（同一 wiremock 假 serve、同一数据集下，给了路径就写、
+//! 不给不写且报告不变；写不了带着路径报错），与命令行级接线
+//! （环境变量 → 真二进制写文件）。
 
 use super::*;
 
@@ -81,7 +82,12 @@ fn retrieval_dump_is_written_only_when_asked() {
         for (i, line) in lines.iter().enumerate() {
             let v: serde_json::Value = serde_json::from_str(line).expect("每行独立 JSON");
             assert_eq!(v["idx"], i, "idx 自 0 连续");
-            assert!(v["gold"].is_array() && v["ranked"].is_array(), "{line}");
+            assert!(v["gold"].is_array(), "{line}");
+            let ranked = v["ranked"].as_array().unwrap_or_else(|| panic!("{line}"));
+            assert!(
+                !ranked.is_empty(),
+                "ranked 非空——空结果行会让配对分析建立在缺数据上：{line}"
+            );
         }
 
         let mut a = serde_json::to_value(&plain).unwrap();
@@ -90,4 +96,75 @@ fn retrieval_dump_is_written_only_when_asked() {
         b.as_object_mut().unwrap().remove("latency");
         assert_eq!(a, b, "落盘口不改变报告");
     });
+}
+
+/// 写不了（目录不在场）→ 带着路径报错中止，不静默丢：错误链里带落盘
+/// 文件名与那个不存在的目录，路径上没有文件。
+#[test]
+fn retrieval_dump_write_failure_is_loud() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let ds = dataset_n(6);
+        let hits: Vec<_> = ds
+            .memories
+            .iter()
+            .map(|m| dto_json(&echo_id(&m.body)))
+            .collect();
+        let server = MockServer::start().await;
+        mount_eval_surface(&server, hits, 0).await;
+        let backend = mock_backend(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir").join("retrieval.jsonl");
+
+        let err = eval_body_sow(
+            &backend,
+            &ds,
+            "synth",
+            &[5],
+            "bm25",
+            0,
+            None,
+            0,
+            None,
+            None,
+            SowMode::Memory,
+            false,
+            &[],
+            Some(&missing),
+        )
+        .await
+        .expect_err("目录不在场 → 报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("retrieval.jsonl"), "错误里带文件名：{msg}");
+        assert!(msg.contains("no-such-dir"), "错误里带那个目录：{msg}");
+        assert!(!missing.exists());
+    });
+}
+
+/// 命令行级接线：环境变量 `LINGTAI_EVAL_RETRIEVAL_DUMP` 设了 → 真 CLI
+/// 二进制跑完把逐题明细写到那个路径。进程内用例不经过 `execute()`，
+/// 「环境变量 → 写文件」这根接线只有这里守。
+#[test]
+fn retrieval_dump_is_written_by_the_cli_when_env_is_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retrieval.jsonl");
+    let out = std::process::Command::new(cli_exe())
+        .args(["eval", "--suite", "synth-zh-10", "--json", "--data-dir"])
+        .arg(dir.path().join("data"))
+        .env("LINGTAI_EVAL_RETRIEVAL_DUMP", &path)
+        .output()
+        .expect("起真 CLI 二进制");
+    assert!(
+        out.status.success(),
+        "eval 应成功：{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&path).expect("环境变量设了 → 文件写出");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 10, "synth-zh-10 打分 10 道：{text}");
+    for (i, line) in lines.iter().enumerate() {
+        let v: serde_json::Value = serde_json::from_str(line).expect("每行独立 JSON");
+        assert_eq!(v["idx"], i, "idx 自 0 连续");
+    }
 }

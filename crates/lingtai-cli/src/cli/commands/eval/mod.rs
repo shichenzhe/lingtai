@@ -345,6 +345,21 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
     format!("skipped {count} queries (HTTP 400, syntax-class; e.g. \"{example}\")")
 }
 
+/// 逐题明细落盘路径（`LINGTAI_EVAL_RETRIEVAL_DUMP`）：未设 / 空串 →
+/// None（零漂移）；设了即每道打完分的查询写一行 JSON——检索 A/B
+/// 逐题配对的数据源。
+fn retrieval_dump_path(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let v = v?;
+    (!v.is_empty()).then(|| PathBuf::from(v))
+}
+
+/// 逐题明细整文件写出（创建 / 截断）。写不了带着路径报错——落盘是
+/// 点名要的，静默丢会让配对分析建立在缺数据上。
+fn write_retrieval_dump(path: &Path, cases: &[ScoredCase]) -> Result<()> {
+    std::fs::write(path, metrics::dump_lines(cases))
+        .with_context(|| format!("写逐题明细落盘文件失败（{}）", path.display()))
+}
+
 /// 评测本体（serve 已就绪）：播种/复用 → 采纳注入（--adopt）→ 语料
 /// 异质化 → warmup 收敛等待（--warmup-secs）→ 逐查询打分 → 指标 +
 /// 顺带断言。`source` = dataset.source（synth | 外部文件路径）。
@@ -360,21 +375,6 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
 /// 零播种零检索），再在既有逐查询循环内串行追加 生成→judge 两步
 /// （缺 answer 查询按查询跳过，见循环内注释）。
 ///
-/// 逐题明细落盘路径（`LINGTAI_EVAL_RETRIEVAL_DUMP`）：未设 / 空串 →
-/// None（零漂移）；设了即每道打完分的查询写一行 JSON——检索 A/B
-/// 逐题配对的数据源。
-fn retrieval_dump_path(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let v = v?;
-    (!v.is_empty()).then(|| PathBuf::from(v))
-}
-
-/// 逐题明细整文件写出（创建 / 截断）。写不了带着路径报错——落盘是
-/// 点名要的，静默丢会让配对分析建立在缺数据上。
-fn write_retrieval_dump(path: &Path, cases: &[ScoredCase]) -> Result<()> {
-    std::fs::write(path, metrics::dump_lines(cases))
-        .with_context(|| format!("write retrieval dump {}", path.display()))
-}
-
 /// eval 本体在 [`eval_body_sow`]（播种形态参数化）；本口是
 /// `SowMode::Memory` 的薄包装——既有调用面（测试/直调）签名与行为零
 /// 漂移（缺省 `--sow memory` 的现行路径）。生产链走 `eval_body_sow`

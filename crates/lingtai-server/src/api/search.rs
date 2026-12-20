@@ -596,6 +596,14 @@ mod tests {
             vec![a.id.as_str(), b.id.as_str()],
             "不在场的行跳过，顺序同命中序"
         );
+        // 全部不在场 → 空集（索引里还挂着、底账已抹掉的命中不炸请求）
+        assert!(
+            hit_rows(&lt, &[hit("01missing0000000000000000000")])
+                .await
+                .unwrap()
+                .is_empty(),
+            "全部不在场 → 空集"
+        );
         for (_, m) in &rows {
             let fresh = lt.store.get_memory_quiet(&m.id).await.unwrap().unwrap();
             assert_eq!(fresh.last_accessed_at, None, "回表不写访问时刻：{}", m.id);

@@ -1355,8 +1355,9 @@ async fn retention_exemption_requires_exact_lt_t_pointer_equivalent_across_backe
 /// 保留期「被引用豁免」按属主绑定（双后端逐断言等价）：引用行必须落在
 /// 转录属主自己的库——`scope_of_owner(t.owner, default_user)` 或其三段
 /// 子 scope。改前任何 scope 的 active 引用都能豁免任何 owner 的转录。
-/// 第二阶段同一库换 `default_user = "dan"`：owner `"default"` 的转录从此
-/// 只被 `personal:dan` 族豁免。
+/// 第二阶段同一库换 `default_user = "dan"`：owner `"default"` 的转录不再被
+/// `personal:default` 族豁免；第三阶段是它的正向对照——`personal:dan` 里的
+/// 引用豁免 owner `"default"` 的新转录，换回 `"default"` 就不豁免。
 #[tokio::test]
 async fn retention_exemption_binds_to_transcript_owner_across_backends() {
     let h = harness().await;
@@ -1371,7 +1372,7 @@ async fn retention_exemption_binds_to_transcript_owner_across_backends() {
             ("alice", "s-alice", "personal:alice", true),
             ("default", "s-prefix", "personal:defaultx", false),
             ("b_ob", "s-literal", "personal:b_ob", true),
-            ("b_ob", "sXwild", "personal:bXb", false),
+            ("b_ob", "sXwild", "personal:bXob", false),
         ];
         // 造行序 = ULID 时序（2ms 间隔——水位比较依赖 id 序 = 生成序）
         let mut ids = Vec::new();
@@ -1466,6 +1467,44 @@ async fn retention_exemption_binds_to_transcript_owner_across_backends() {
         assert_eq!(
             b.count_expired_transcripts(30, now, "dan").await.unwrap(),
             0
+        );
+
+        // 第三阶段：新落一条 owner "default" 的过期转录，引用行在
+        // personal:dan（水位抬到它）——default_user = "dan" 时豁免
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let dan = b
+            .upsert_transcript_tristate_timed(
+                &nt_owner("default", "s-dan", "内容dan"),
+                Some("2026-10-19T00:00:00Z"),
+            )
+            .await
+            .unwrap()
+            .record
+            .id;
+        let mut m = nm_scope("引用dan", "personal:dan");
+        m.status = MemoryStatus::Active;
+        m.sources = vec!["lt:t:mac1:s-dan:0123456789abcdef".to_string()];
+        b.add_memory(&m).await.unwrap();
+        b.set_dream_state("enc:o:default", &dan).await.unwrap();
+        assert_eq!(
+            b.count_expired_transcripts(30, now, "dan").await.unwrap(),
+            0,
+            "{name}：第三阶段——personal:dan 的引用豁免 owner default 的转录"
+        );
+        assert_eq!(
+            b.purge_expired_transcripts_ids(30, 100, now, "dan")
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "{name}：第三阶段清理口径同预警"
+        );
+        assert_eq!(
+            b.count_expired_transcripts(30, now, "default")
+                .await
+                .unwrap(),
+            1,
+            "{name}：第三阶段——default_user = \"default\" 时 personal:dan 是他人的库，不豁免"
         );
     }
 }

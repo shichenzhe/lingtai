@@ -4,11 +4,9 @@
 pub const DEFAULT_OWNER: &str = lingtai_types::DEFAULT_OWNER;
 
 /// owner → episodic 落库 scope：`"default"`（未鉴权 / 单 token 部署）→
-/// `personal:<default_user>`（default_user 是公开可配键，配置过非
-/// "default" 值的部署 encode 落点不得漂移）；具名 owner →
-/// `personal:<owner>`。逆映射 [`owner_of_scope_str`] 与本品两口互逆同源；
-/// 实现是 [`lingtai_types::pointer`] 里同名函数的转调（保留期豁免的属主绑定
-/// 与本品同一单源）。
+/// `personal:<default_user>`（default_user 是公开可配键，配置过非 "default"
+/// 值的部署 encode 落点不得漂移）；具名 owner → `personal:<owner>`。与
+/// [`owner_of_scope_str`] 互逆；实现是 [`lingtai_types::pointer`] 的单源转调。
 pub fn scope_of_owner(owner: &str, default_user: &str) -> String {
     lingtai_types::pointer::scope_of_owner(owner, default_user)
 }
@@ -16,8 +14,7 @@ pub fn scope_of_owner(owner: &str, default_user: &str) -> String {
 /// [`scope_of_owner`] 的逆：`personal:<user>[:<project>]` strip 前缀后取
 /// **首段** user（三段子 scope 取首段——取整段会把它当成另一个 owner）；
 /// 首段 == default_user → owner "default"，否则自映射；非 personal scope
-/// （team: 等）/ 空首段 → None。实现是 [`lingtai_types::pointer`] 里
-/// `owner_of_scope_with_default` 的转调。
+/// （team: 等）/ 空首段 → None。实现是 [`lingtai_types::pointer`] 的单源转调。
 pub fn owner_of_scope_str(scope: &str, default_user: &str) -> Option<String> {
     lingtai_types::pointer::owner_of_scope_with_default(scope, default_user)
 }
