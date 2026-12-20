@@ -25,6 +25,7 @@ const state = {
 };
 // 批准流程的点击序号：弹框前有一次重取的 await，只认最后一次点击
 let approveSeq = 0;
+let batchSeq = 0; // 批量流程里「重取不在当前页的选中条目」期间的让位序号
 
 const app = init({
   active: "/app/review", area: t("common.area.default"), crumb: t("rev.crumb"),
@@ -338,7 +339,25 @@ async function batchSetStatus(status) {
   //「确认时目标未置顶」，确认期间目标被置顶的由服务端逐条答 stale
   let expected;
   if (status === "active") {
-    const props = state.pending.rows.filter((m) => state.selected.has(m.id) && isLiveProposal(m));
+    // 选择集跨页保留：不在当前页行里的选中条目批量前逐条重取后再判（当前页
+    // 的行用加载时的置顶位）；读不到就整批不发——状态未知的行不进批量
+    const onPage = state.pending.rows.filter((m) => state.selected.has(m.id));
+    const onPageIds = new Set(onPage.map((m) => m.id));
+    const offPage = ids.filter((id) => !onPageIds.has(id));
+    const seq = ++batchSeq;
+    const offRows = [];
+    for (const id of offPage) {
+      const m = await api(`/api/memories/${encodeURIComponent(id)}`).catch(() => null);
+      if (seq !== batchSeq) return; // 重取期间又被更新的一次批量点击取代
+      if (!m) {
+        message(t("rev.batch.reread.fail", { n: offPage.length }), false);
+        return;
+      }
+      offRows.push(m);
+    }
+    // 已有弹框开着（另一份流程已到确认）：这份让位
+    if (offPage.length && document.querySelector("dialog[open]")) return;
+    const props = [...onPage, ...offRows].filter(isLiveProposal);
     const pinnedProps = props.filter((m) => m.proposal_target_pinned === true);
     if (props.length) conf.body += `\n${t("rev.batch.proposal.tip", { n: props.length })}`;
     if (pinnedProps.length) {
@@ -370,9 +389,10 @@ async function batchSetStatus(status) {
         ok: ids.length - fails.length,
         fail: rest.length,
         first: rest[0]?.error ?? "",
-      }));
-    } else if (!fails.length) {
-      message(t("rev.batch.done", { n: ids.length }));
+      }), false); // 失败提示用错误样式（此前落在成功样式上）
+    } else if (ids.length > fails.length) {
+      // 有条目 stale 时成功条目照样报数（stale 已单独提示、不计进失败）
+      message(t("rev.batch.done", { n: ids.length - fails.length }));
     }
     state.selected.clear();
     await reload();
