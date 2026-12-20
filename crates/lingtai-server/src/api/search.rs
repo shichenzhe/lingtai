@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lingtai_dream::encode::DEFAULT_OWNER;
 use lingtai_mcp::MemoryDto;
+use lingtai_memory::Lingtai;
 use lingtai_search::index::MemFilter;
 use lingtai_store::backend::{ScopeSel, TimeRange};
 use lingtai_types::model::MemoryType;
@@ -434,13 +435,11 @@ pub(super) async fn search(
         // 同构（Dto 直接序列化，不经 Value 转手）；transcript_hits/
         // graph_hits 两 additive 键仅非空时在场
         let res: anyhow::Result<Vec<MemoryDto>> = async {
-            let mut dtos = Vec::with_capacity(hits.len());
-            for h in &hits {
-                if let Some(m) = lt.get(&h.id).await? {
-                    dtos.push(to_dto(&m));
-                }
-            }
-            Ok(dtos)
+            Ok(hit_rows(&lt, &hits)
+                .await?
+                .into_iter()
+                .map(|(_, m)| to_dto(&m))
+                .collect())
         }
         .await;
         return match res {
@@ -470,16 +469,14 @@ pub(super) async fn search(
     // （MCP wire 不动——REST-only 扩展）
     let res: anyhow::Result<Vec<serde_json::Value>> = async {
         let mut dtos = Vec::with_capacity(hits.len());
-        for h in &hits {
-            if let Some(m) = lt.get(&h.id).await? {
-                let mut v = serde_json::to_value(to_dto(&m))?;
-                if let Some(e) = &h.explain {
-                    v.as_object_mut()
-                        .unwrap()
-                        .insert("explain".into(), serde_json::to_value(e)?);
-                }
-                dtos.push(v);
+        for (h, m) in hit_rows(&lt, &hits).await? {
+            let mut v = serde_json::to_value(to_dto(&m))?;
+            if let Some(e) = &h.explain {
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("explain".into(), serde_json::to_value(e)?);
             }
+            dtos.push(v);
         }
         Ok(dtos)
     }
@@ -530,5 +527,99 @@ pub(super) async fn search(
             (StatusCode::OK, Json(body)).into_response()
         }
         Err(e) => error_response(e),
+    }
+}
+
+/// `/api/search` 命中行的回表单点（无 explain / explain 两个应答分支共用）：
+/// 逐命中走存储层静默读——命中行的访问时刻只由引擎的命中回写写，回表不再
+/// 多一次同步 UPDATE。行不在场跳过（索引与底账瞬时不一致），顺序同命中序。
+pub(crate) async fn hit_rows<'a>(
+    lt: &Lingtai,
+    hits: &'a [lingtai_store::backend::SearchHit],
+) -> anyhow::Result<
+    Vec<(
+        &'a lingtai_store::backend::SearchHit,
+        lingtai_types::model::Memory,
+    )>,
+> {
+    let mut rows = Vec::with_capacity(hits.len());
+    for h in hits {
+        if let Some(m) = lt.store.get_memory_quiet(&h.id).await? {
+            rows.push((h, m));
+        }
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hit_rows;
+    use lingtai_memory::Lingtai;
+    use lingtai_store::backend::SearchHit;
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
+
+    /// 回表是静默读：取行后命中行的 `last_accessed_at` 仍为空（访问时刻只由
+    /// 引擎的命中回写写）；行不在场跳过、顺序同命中序。
+    #[tokio::test]
+    async fn hit_rows_backfill_is_a_quiet_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let nm = |body: &str| NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: body.into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        };
+        let a = lt.add(nm("连接经常耗尽的问题排查汇总")).await.unwrap();
+        let b = lt.add(nm("另一条只用来验顺序的记忆正文")).await.unwrap();
+        let hit = |id: &str| SearchHit {
+            id: id.to_string(),
+            score: 0.0,
+            snippet: String::new(),
+            explain: None,
+            sources: vec![],
+        };
+        let hits = vec![hit("01missing0000000000000000000"), hit(&a.id), hit(&b.id)];
+
+        let rows = hit_rows(&lt, &hits).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|(h, _)| h.id.as_str()).collect::<Vec<_>>(),
+            vec![a.id.as_str(), b.id.as_str()],
+            "不在场的行跳过，顺序同命中序"
+        );
+        for (_, m) in &rows {
+            let fresh = lt.store.get_memory_quiet(&m.id).await.unwrap().unwrap();
+            assert_eq!(fresh.last_accessed_at, None, "回表不写访问时刻：{}", m.id);
+        }
+    }
+
+    /// 两个应答分支的回表都经 `hit_rows`：测试模块之前的源码里不再出现逐命中的
+    /// 响读 `lt.get(&h.id)`（逐调用位守卫，与 `static/` 的源码标记断言同款）。
+    #[test]
+    fn search_handler_backfill_goes_through_hit_rows() {
+        let src = include_str!("search.rs");
+        assert!(
+            src.contains("\n#[cfg(test)]\nmod tests"),
+            "测试模块在文件末尾——下面的切分才有意义"
+        );
+        let handler_src = src.split("\n#[cfg(test)]\n").next().unwrap();
+        assert!(
+            !handler_src.contains("lt.get(&h.id)"),
+            "检索回表不得走响读 lt.get——改走 hit_rows（静默读）"
+        );
+        assert_eq!(
+            handler_src.matches("hit_rows(&lt, &hits)").count(),
+            2,
+            "无 explain 与 explain 两个分支各经 hit_rows 取行一次"
+        );
     }
 }
