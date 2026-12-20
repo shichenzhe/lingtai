@@ -70,7 +70,7 @@ impl PgStore {
         row.map(|r| row_to_memory(&r)).transpose()
     }
 
-    /// 按 id 原样读取（不触 last_accessed_at——授权探查专用无副作用读；
+    /// 按 id 原样读取（不触 last_accessed_at——授权探查与检索回表的无副作用读；
     /// 与 sqlite 侧 `get_memory_quiet` 等价）。
     pub(crate) async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
         let row = sqlx::query(&format!("SELECT {MEMORY_COLS} FROM memories WHERE id = $1"))

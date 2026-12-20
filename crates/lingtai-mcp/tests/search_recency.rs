@@ -1,5 +1,5 @@
 //! 直连形态检索命中的访问时刻：`search_as` 回填之后，命中行的 `last_accessed_at`
-//! 在时间预算内被写上（引擎的异步命中回写）——直连面上访问时刻只剩这一条来源。
+//! 在时间预算内被写上（引擎的异步命中回写）——直连检索面上访问时刻只剩这一条来源。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,8 +8,9 @@ use lingtai_mcp::{DirectBackend, MemoryAddRequest, MemoryBackend};
 use lingtai_memory::Lingtai;
 use lingtai_types::model::MemoryStatus;
 
-/// 只锁正向：回写与请求返回之间没有先后保证，所以不断言「请求刚返回时还没写」。
-/// 检索之前先断言访问时刻为空——没有这条前置，等待循环在回写失效时一步不入、照样转绿。
+/// 只锁正向：回写与请求返回之间没有先后保证，所以不断言「请求刚返回时还没写」；本用例对
+/// 「回填静默 / 响读」没有判别力（两条写路径在 store 上的痕迹相同），判别由 `direct.rs` 的单元
+/// 用例与源码标记承担。检索之前先断言访问时刻为空——没有它，回写失效时等待循环照样转绿。
 #[tokio::test]
 async fn direct_search_hit_access_time_is_written_back_asynchronously() {
     let dir = tempfile::tempdir().unwrap();

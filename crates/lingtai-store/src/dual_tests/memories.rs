@@ -98,6 +98,42 @@ async fn roundtrip_memory() {
     }
 }
 
+/// 静默读不写访问时刻——两个检索面的命中行回填都压在这个原语上：新建行经 `get_memory_quiet`
+/// 读回同一行、`last_accessed_at` 仍为空（返回值与经 `list_memories` 读回的落库值都看），
+/// 同一行随后响读才写上（对照）。SQLite 侧的白盒专项见 `sqlite/tests/schema_status.rs`。
+#[tokio::test]
+async fn get_memory_quiet_does_not_stamp_last_accessed_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let m = b.add_memory(&nm("静默读用例")).await.unwrap();
+        let quiet = b.get_memory_quiet(&m.id).await.unwrap();
+        assert_eq!(
+            quiet.as_ref().map(|x| x.body.as_str()),
+            Some("静默读用例"),
+            "[{name}] 静默读取到同一行"
+        );
+        assert_eq!(
+            quiet.as_ref().and_then(|x| x.last_accessed_at.as_deref()),
+            None,
+            "[{name}] 静默读的返回值不带访问时刻"
+        );
+        let stored = b
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap();
+        let stored = stored.iter().find(|x| x.id == m.id).unwrap();
+        assert_eq!(
+            stored.last_accessed_at, None,
+            "[{name}] 静默读不写 last_accessed_at"
+        );
+        let loud = b.get_memory(&m.id).await.unwrap().unwrap();
+        assert!(
+            loud.last_accessed_at.is_some(),
+            "[{name}] 对照：同一行响读才写访问时刻"
+        );
+    }
+}
+
 /// 批量回写命中时间双后端等价——只动传入 id、空切片空转、
 /// 未知 id 静默；时间戳 RFC3339 可解析且贴 now（1 天窗内）。
 /// 经 list_memories 读回（不经 get，避免其自带单条刷新污染观察）。

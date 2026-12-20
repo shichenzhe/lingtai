@@ -373,9 +373,9 @@ pub trait MemoryBackend: Send + Sync {
         view: Option<&ScopeView>,
     ) -> anyhow::Result<MemorySearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
-    /// 按 id 静默读（不触 `last_accessed_at`）——工具层授权探查专用：先静默读判权、
-    /// 通过后才响读。直连形态走 `get_memory_quiet`。网关形态委托 [`Self::get`]
-    /// （授权在 serve 的 REST 面）；行不在场 → `Ok(None)`。
+    /// 按 id 静默读（不触 `last_accessed_at`）：工具层授权探查（先静默读判权、通过后才响读）
+    /// 与直连检索回填取行用。只有直连形态真静默（走 `get_memory_quiet`）；网关形态委托
+    /// [`Self::get`]（授权在 serve 的 REST 面，会触访问时刻）；行不在场 → `Ok(None)`。
     async fn get_quiet(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     /// skill 目录面：active procedural 记忆专属列表——`lingtai skills` 目录与原生
     /// skills 供给面的后端契约（type=procedural + status=active + TTL 过期行隐身，

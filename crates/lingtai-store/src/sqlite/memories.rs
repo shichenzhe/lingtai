@@ -28,7 +28,7 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
-    /// 按 id 原样读取（不触 last_accessed_at——授权探查专用无副作用读）。
+    /// 按 id 原样读取（不触 last_accessed_at——授权探查与检索回表的无副作用读）。
     pub(crate) fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
         let conn = self.inner.conn.lock().unwrap();
         conn.query_row(

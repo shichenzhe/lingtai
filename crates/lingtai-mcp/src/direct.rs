@@ -1175,6 +1175,10 @@ mod hit_dtos_tests {
         }
     }
 
+    /// 响读的调用拼写——后端契约与门面的 `get`（`.get(` / `::get(`）与 store 的 `get_memory(`；
+    /// 静默读口 `get_quiet(` / `get_memory_quiet(` 不落在这三种拼写上。
+    const READ_ALOUD: [&str; 3] = [".get(", "::get(", "get_memory("];
+
     /// 取 `sig` 起到方法体闭合（4 空格缩进的 `}`）之间的源码——rustfmt 保证方法体内
     /// 的闭合括号至少 8 空格缩进，4 空格的只会是方法自己的。
     fn method_body<'a>(src: &'a str, sig: &str) -> &'a str {
@@ -1186,7 +1190,7 @@ mod hit_dtos_tests {
 
     /// 检索回填经 `hit_dtos`：`search_as` 恰经 `self.hit_dtos(&hits)` 回填一次（逐调用位守卫，
     /// 与 REST 面 `api/search.rs` 的同款断言对称），且两个检索入口（`search` 与它委托的
-    /// `search_as`）连同回填函数 `hit_dtos` 的函数体里没有任何 `.get(` 调用位——响读都落在这条上。
+    /// `search_as`）连同回填函数 `hit_dtos` 的函数体里没有任何响读拼写（[`READ_ALOUD`]）。
     #[test]
     fn search_as_backfill_goes_through_hit_dtos() {
         let src = include_str!("direct.rs");
@@ -1196,10 +1200,25 @@ mod hit_dtos_tests {
             "async fn search_as(",
             "async fn hit_dtos(",
         ] {
-            assert!(
-                !method_body(handler_src, sig).contains(".get("),
-                "{sig} 的函数体里出现了 .get( 调用位——检索入口不得响读；命中行回填只经 hit_dtos（静默读）"
+            // 签名恰一次 + 花括号平衡：截取守错了函数体（注释里出现同名签名、原始字符串里
+            // 出现 4 空格的 `}`）时报截取本身，不让守卫静默变绿
+            assert_eq!(
+                handler_src.matches(sig).count(),
+                1,
+                "{sig} 在生产段应恰出现一次——多了就守错函数体"
             );
+            let body = method_body(handler_src, sig);
+            assert_eq!(
+                body.matches('{').count(),
+                body.matches('}').count(),
+                "{sig} 的方法体截取处花括号不平衡——截取被提前结束了"
+            );
+            for pat in READ_ALOUD {
+                assert!(
+                    !body.contains(pat),
+                    "{sig} 的函数体里出现了响读拼写 {pat}——检索入口与回填函数不得响读；命中行回填只经 hit_dtos（静默读）"
+                );
+            }
         }
         assert_eq!(
             handler_src.matches("self.hit_dtos(&hits)").count(),
