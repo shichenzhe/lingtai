@@ -1390,14 +1390,11 @@ impl SearchEngine {
         Ok(hits)
     }
 
-    /// 单条加权因子分解（公式 `base * (1 + recency_boost + w_c·conf)`
-    /// 的部件形态，供 explain 与两路加权共用）：
-    /// - 记忆不在候选集（索引与底账瞬时不一致的防御路径）→ `(None, 0)`
-    ///   （final = base，因子按缺失/0 呈现）；
-    /// - 从未访问（`last_accessed_at` NULL/不可解析）或 recency 因子关
-    ///   （w_r≤0 或 τ≤0）→ `None`（无信号不加成，与 [`crate::vector::recency_boost`]
-    ///   对 INFINITY 天的 0.0 结果数值等价——恒等式两侧一致）；
-    /// - confidence 贡献 `w_c·conf`（w_c=0 → 0，恒在场）。
+    /// 单条加权因子分解（公式 `base * (1 + recency_boost + w_c·conf)` 的部件形态，
+    /// 供 explain 与两路加权共用）：记忆不在候选集（索引与底账瞬时不一致的防御路径）
+    /// → `(None, 0)`；recency 锚点缺失（[`Self::recency_anchor_days_ago`]）或因子关
+    /// （w_r≤0 或 τ≤0）→ `None`——无信号不加成，数值上等于 [`crate::vector::recency_boost`]
+    /// 对 INFINITY 天的 0.0（恒等式两侧一致）；confidence 贡献 `w_c·conf`（w_c=0 → 0，恒在场）。
     fn weight_parts(
         m: Option<&Memory>,
         w: &crate::vector::SearchWeights,
@@ -1407,25 +1404,35 @@ impl SearchEngine {
             return (None, 0.0);
         };
         let boost = if w.recency_enabled() {
-            m.last_accessed_at
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| {
-                    // 双输入取整到秒：精确平局不被毫秒差打破，
-                    // 排序的 id 次键才有触发面（跨进程确定性）
-                    let now_s = chrono::DateTime::<chrono::Utc>::from_timestamp(now.timestamp(), 0)
-                        .unwrap_or(now);
-                    let t_utc = t.with_timezone(&chrono::Utc);
-                    let t_s = chrono::DateTime::<chrono::Utc>::from_timestamp(t_utc.timestamp(), 0)
-                        .unwrap_or(t_utc);
-                    let days_ago = (now_s - t_s).num_milliseconds() as f64 / 86_400_000.0;
-                    recency_boost(days_ago, w.recency_weight, w.recency_tau_days) as f32
-                })
+            Self::recency_anchor_days_ago(m, now).map(|days_ago| {
+                recency_boost(days_ago, w.recency_weight, w.recency_tau_days) as f32
+            })
         } else {
             None
         };
         let cw = w.confidence_weight as f32 * m.confidence as f32;
         (boost, cw)
+    }
+
+    /// recency 锚点到 `now` 的天数：锚点 = `last_accessed_at` / `created_at` /
+    /// `modified_at` 里可解析者的最晚一个（最近被用到、写下或改过），都不可解析 → None。
+    /// 双输入取整到秒：精确平局不被毫秒差打破，排序的 id 次键才有触发面。
+    fn recency_anchor_days_ago(m: &Memory, now: chrono::DateTime<chrono::Utc>) -> Option<f64> {
+        let secs = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|t| t.with_timezone(&chrono::Utc).timestamp())
+        };
+        let anchor = [
+            m.last_accessed_at.as_deref(),
+            Some(m.created_at.as_str()),
+            Some(m.modified_at.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(secs)
+        .max()?;
+        Some((now.timestamp() - anchor) as f64 / 86_400.0)
     }
 
     /// 纯 BM25 路径的加权重排（与融合路口径一致）：按 MemFilter 拉候选元数据
@@ -1753,6 +1760,156 @@ mod tests {
         let (b, _) = SearchEngine::weight_parts(Some(&m), &w, now_b);
         assert_eq!(a, b, "亚秒 now 差不得改变 boost");
         assert!(a.is_some(), "recency 开启时 boost 在场");
+    }
+
+    // ---- recency 锚点 = 最近访问 / 创建 / 修改里最晚的一个 ----
+
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType};
+
+    /// 锚点用例的记忆行：只有三个时间戳随用例变，其余取定值。
+    fn anchor_row(created: &str, modified: &str, accessed: Option<&str>) -> Memory {
+        Memory {
+            id: "m1".into(),
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("规则".into()),
+            body: "b".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            created_at: created.into(),
+            modified_at: modified.into(),
+            last_accessed_at: accessed.map(str::to_string),
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: "2026-11-15T00:00:00.000000000Z".into(),
+            pinned: false,
+        }
+    }
+
+    fn anchor_now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    /// 锚点取 `last_accessed_at` / `created_at` / `modified_at` 里可解析者的
+    /// 最晚者：只有写入时间（访问为 None）也有加成（改前无加成）；访问与
+    /// 修改谁晚按谁；都不可解析 → 无信号；recency 因子关 → 无信号。
+    #[test]
+    fn recency_anchor_takes_latest_of_access_creation_and_modification() {
+        use super::SearchEngine;
+        use crate::vector::SearchWeights;
+        let now = anchor_now();
+        let w = SearchWeights {
+            recency_weight: 0.1,
+            recency_tau_days: 30.0,
+            ..Default::default()
+        };
+        let boost_of =
+            |m: &Memory, w: &SearchWeights| SearchEngine::weight_parts(Some(m), w, now).0;
+        let ten_days = (0.1 * (-10.0f64 / 30.0).exp()) as f32;
+
+        // 只有写入时间（刚落库的行）：按写入时刻算——改前是 None
+        assert_eq!(
+            boost_of(
+                &anchor_row("2026-11-01T00:00:00Z", "2026-12-20T00:00:00Z", None),
+                &w
+            ),
+            Some(0.1),
+            "锚点 = 修改时刻（与 now 同刻）→ 最强加成"
+        );
+        // 访问晚于修改 → 按访问
+        assert_eq!(
+            boost_of(
+                &anchor_row(
+                    "2026-11-01T00:00:00Z",
+                    "2026-12-01T00:00:00Z",
+                    Some("2026-12-10T00:00:00Z")
+                ),
+                &w
+            ),
+            Some(ten_days)
+        );
+        // 修改晚于访问 → 按修改
+        assert_eq!(
+            boost_of(
+                &anchor_row(
+                    "2026-11-01T00:00:00Z",
+                    "2026-12-10T00:00:00Z",
+                    Some("2026-12-01T00:00:00Z")
+                ),
+                &w
+            ),
+            Some(ten_days)
+        );
+        // 都不可解析 → 无信号
+        assert_eq!(
+            boost_of(
+                &anchor_row("not-a-time", "not-a-time", Some("not-a-time")),
+                &w
+            ),
+            None
+        );
+        // recency 因子关 → 无信号（既有行为）
+        assert_eq!(
+            boost_of(
+                &anchor_row("2026-11-01T00:00:00Z", "2026-12-20T00:00:00Z", None),
+                &SearchWeights::default()
+            ),
+            None
+        );
+    }
+
+    /// 手算：三个都在时取最晚；访问不可解析时退到写入时间；只有访问时刻
+    /// 可解析时与既有算法（访问时刻取整到秒的毫秒差 / 86_400_000）逐位相等。
+    #[test]
+    fn recency_anchor_days_ago_hand_computed() {
+        use super::SearchEngine;
+        let now = anchor_now();
+        let days = |m: &Memory| SearchEngine::recency_anchor_days_ago(m, now);
+        assert_eq!(
+            days(&anchor_row(
+                "2026-11-01T00:00:00Z",
+                "2026-12-05T00:00:00Z",
+                Some("2026-12-10T00:00:00Z")
+            )),
+            Some(10.0)
+        );
+        assert_eq!(
+            days(&anchor_row(
+                "2026-11-01T00:00:00Z",
+                "2026-12-10T00:00:00Z",
+                Some("2026-12-05T00:00:00Z")
+            )),
+            Some(10.0)
+        );
+        assert_eq!(
+            days(&anchor_row(
+                "2026-11-01T00:00:00Z",
+                "2026-12-10T00:00:00Z",
+                Some("not-a-time")
+            )),
+            Some(10.0)
+        );
+        let legacy = anchor_row(
+            "not-a-time",
+            "not-a-time",
+            Some("2026-12-10T00:00:00.250+00:00"),
+        );
+        let old = {
+            let t = chrono::DateTime::parse_from_rfc3339("2026-12-10T00:00:00.250+00:00")
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+            let now_s =
+                chrono::DateTime::<chrono::Utc>::from_timestamp(now.timestamp(), 0).unwrap();
+            let t_s = chrono::DateTime::<chrono::Utc>::from_timestamp(t.timestamp(), 0).unwrap();
+            (now_s - t_s).num_milliseconds() as f64 / 86_400_000.0
+        };
+        assert_eq!(days(&legacy), Some(old), "与既有算法逐位相等");
+        assert_eq!(days(&anchor_row("not-a-time", "not-a-time", None)), None);
     }
 
     // ---- M60：改写次行协议解析（R-M60-1/2）----

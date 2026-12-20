@@ -27,10 +27,10 @@ pub struct SearchHit {
 /// 单条命中的检索可解释分解：BM25/向量两路各路排名、
 /// RRF 融合分、加权因子与最终分。恒等式
 /// `final = rrf × (1 + recency_boost? + confidence_w) × type_w`
-/// （`recency_boost` 缺失即 0、`type_w` 缺失即 1——因子关闭/从未访问/
+/// （`recency_boost` 缺失即 0、`type_w` 缺失即 1——因子关闭/锚点缺失/
 /// identity 时字段不出现，与加权公式一致；type 项同入分解）。
 /// 降级路字段缺失形态：无 embedder（纯 BM25 路）→ `vec_rank`
-/// 缺失；从未访问 → `recency_boost` 缺失；被 over-fetch/行过滤滤掉的
+/// 缺失；recency 锚点缺失 → `recency_boost` 缺失；被 over-fetch/行过滤滤掉的
 /// 条目不出现（explain 只在最终返回集上组装）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct HitExplain {
@@ -42,7 +42,8 @@ pub struct HitExplain {
     pub vec_rank: Option<u32>,
     /// RRF 融合分（纯 BM25 降级路 = 原始 BM25 分）。
     pub rrf: f32,
-    /// recency 加成 `w_r·exp(-days/τ)`（因子关/从未访问 → None）。
+    /// recency 加成 `w_r·exp(-days/τ)`（因子关 / 锚点缺失 → None；锚点 =
+    /// 最近访问、创建、修改的最晚者）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recency_boost: Option<f32>,
     /// confidence 加权贡献 `w_c·conf`（权重关 → 0；恒在场）。

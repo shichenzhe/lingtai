@@ -296,8 +296,9 @@ impl SearchEngine {
     pub(super) fn stage_fuse(plan: &mut SearchPlan<'_>, by_id: &HashMap<&str, &Memory>) {
         // RRF 融合 → recency/confidence 加权重排（rerank 之前——
         // 精排窗取**加权后**的前 RERANK_TOP 条）。乘性因子
-        // `rrf * (1 + w_r·exp(-days/τ) + w_c·conf)`：从未访问（无
-        // last_accessed_at）→ recency 无信号不加成；全 0 → 原序原分。
+        // `rrf * (1 + w_r·exp(-days/τ) + w_c·conf)`：days 自 recency 锚点
+        // （最近访问 / 创建 / 修改）起算，锚点缺失 → 无信号不加成；
+        // 全 0 → 原序原分。
         let bm25_ids: Vec<String> = plan.bm25.iter().map(|h| h.id.clone()).collect();
         let vec_ids: Vec<String> = plan.scored.iter().map(|(_, id)| id.clone()).collect();
         let rrf_k = plan.tuning.rrf_k;

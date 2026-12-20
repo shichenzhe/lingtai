@@ -191,8 +191,9 @@ impl TypeWeights {
     }
 }
 
-/// recency 加权（纯函数）：`w_r * exp(-days_ago / τ)`（指数时间衰减）。
-/// - `days_ago ≤ 0`（刚访问，或时钟偏移出的未来值）按 0 天计
+/// recency 加权（纯函数）：`w_r * exp(-days_ago / τ)`（指数时间衰减）；
+/// `days_ago` 自 recency 锚点起算（最近访问、创建、修改的最晚者）。
+/// - `days_ago ≤ 0`（锚点刚发生，或时钟偏移出的未来值）按 0 天计
 ///   （防 exp 正向放大）；
 /// - `w_r ≤ 0` 或 `τ ≤ 0` → 0.0（键 0=关；τ=0 兼作除零守卫）。
 pub fn recency_boost(last_accessed_days_ago: f64, w_r: f64, tau: f64) -> f64 {

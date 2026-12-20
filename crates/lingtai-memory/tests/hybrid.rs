@@ -2781,6 +2781,24 @@ fn approx_f32(a: f32, b: f32) {
     assert!((a - b).abs() < 1e-4, "{a} vs {b}");
 }
 
+/// 把一行的写入时间（`created_at` / `modified_at`）回拨到 `days_ago` 天前。
+/// recency 锚点 = 最近访问 / 创建 / 修改的最晚者——「落库后从未被访问的
+/// 旧行」要三个时间都老，才有别于刚落库或刚被访问的行（τ = 30 天下回拨
+/// 3650 天的加成在 f32 下恰为 0.0）。经第二个连接写：库是 WAL，门面的
+/// 后续读（候选元数据每次检索从底账拉）看得到。
+fn age_write_times(dir: &std::path::Path, id: &str, days_ago: i64) {
+    let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+    let old = (chrono::Utc::now() - chrono::Duration::days(days_ago))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let n = conn
+        .execute(
+            "UPDATE memories SET created_at = ?1, modified_at = ?1 WHERE id = ?2",
+            rusqlite::params![old, id],
+        )
+        .unwrap();
+    assert_eq!(n, 1, "恰回拨这一行");
+}
+
 /// 同 RRF 分平手语料（hybrid 融合路）：A 仅 BM25 路 rank1（正文含查询
 /// 短语、无向量行 → 向量路不可见），B 仅向量路 rank1（零 BM25 词重叠、
 /// 向量近查询）→ 各 1/61 精确平手，融合序 a 路（BM25）在前。conf 双参。
@@ -2965,11 +2983,13 @@ async fn weights_off_keeps_raw_order_and_scores() {
 #[tokio::test]
 async fn hybrid_recency_boost_ranks_recently_accessed_first_on_equal_rrf() {
     // 同 RRF 分（各路各一条 rank1，精确平手）：B 被 get 刷新
-    // last_accessed_at、A 从未访问 → 显式注入权重（0.2/0.2/30）下 B
-    // 反超；分值 = rrf * (1 + w_r·exp(0/τ) + w_c·conf)。注入与缺省
-    // 无关：core 门面缺省保持全 0（自 M5 未变）；serve 侧缺省见
-    // SearchCfg::default（M12 校准 0.1/0/τ30 + rrf_k 60）。
-    let (lt, _dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+    // last_accessed_at、A 是落库后从未被访问的旧行（写入时间回拨十年）
+    // → 显式注入权重（0.2/0.2/30）下 B 反超；分值 = rrf * (1 +
+    // w_r·exp(-days/τ) + w_c·conf)。注入与缺省无关：core 门面缺省保持
+    // 全 0（自 M5 未变）；serve 侧缺省见 SearchCfg::default（M12 校准
+    // 0.1/0/τ30 + rrf_k 60）。
+    let (lt, dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+    age_write_times(dir.path(), &a_id, 3650);
     lt.apply_search_tuning(SearchTuning {
         search_weights: lingtai_search::vector::SearchWeights {
             recency_weight: 0.2,
@@ -2978,7 +2998,8 @@ async fn hybrid_recency_boost_ranks_recently_accessed_first_on_equal_rrf() {
         },
         ..lt.search_tuning()
     });
-    // 只触 B：get 单条刷新 last_accessed_at（A 保持 NULL → 无 recency 信号）
+    // 只触 B：get 单条刷新 last_accessed_at（A 的访问时刻保持 NULL，锚点
+    // 停在十年前的写入时间 → 加成衰减到 0）
     let _ = lt.get(&b_id).await.unwrap();
     let hits = lt
         .hybrid_search(QUERY, &MemFilter::default(), 10)
@@ -2987,7 +3008,7 @@ async fn hybrid_recency_boost_ranks_recently_accessed_first_on_equal_rrf() {
     assert_eq!(
         hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
         vec![b_id.as_str(), a_id.as_str()],
-        "同 RRF 分下，最近访问过的 B 应排到从未访问的 A 前"
+        "同 RRF 分下，最近访问过的 B 应排到落库后从未被访问的旧行 A 前"
     );
     approx_f32(hits[0].score, (1.0 / 61.0) * (1.0 + 0.2 + 0.2 * 0.9));
     approx_f32(hits[1].score, (1.0 / 61.0) * (1.0 + 0.2 * 0.9));
@@ -3023,9 +3044,12 @@ async fn hybrid_tau_zero_disables_recency_factor_only() {
 #[tokio::test]
 async fn hybrid_confidence_weight_ranks_high_confidence_first_on_equal_rrf() {
     // confidence 加权：A（BM25 路）conf 0.1、B（向量路）conf 1.0，
-    // 均未访问 → 同 RRF 分精确平手被 w_c 因子打破，B 前
-    // （全 0 时不参与的对照见 weights_off 用例的融合路段）。
-    let (lt, _dir, a_id, b_id) = tie_seed_fused(0.1, 1.0).await;
+    // 两行写入时间都回拨十年（recency 对两行同为 0，只剩 w_c）→
+    // 同 RRF 分精确平手被 w_c 因子打破，B 前（全 0 时不参与的对照见
+    // weights_off 用例的融合路段）。
+    let (lt, dir, a_id, b_id) = tie_seed_fused(0.1, 1.0).await;
+    age_write_times(dir.path(), &a_id, 3650);
+    age_write_times(dir.path(), &b_id, 3650);
     lt.apply_search_tuning(SearchTuning {
         search_weights: lingtai_search::vector::SearchWeights {
             recency_weight: 0.2,
@@ -3124,14 +3148,15 @@ async fn hybrid_type_weights_promote_target_type_rows() {
 /// **且** type_weights 非 identity（semantic ×2.5）同开——recency /
 /// confidence / type 三因子同时生效，断言完整恒等式
 /// `final = fused × (1 + recency_boost? + w_c·conf) × w_type`：
-/// A（episodic 双路强命中，conf 0.1，从未访问 → b=0）=
-/// (2/61) × (1 + 0.2×0.1) × 1；B（semantic 单路弱命中，conf 0.9，
+/// A（episodic 双路强命中，conf 0.1，落库后从未被访问、写入时间回拨
+/// 十年 → b≈0）= (2/61) × (1 + 0.2×0.1) × 1；B（semantic 单路弱命中，conf 0.9，
 /// get 刷新 → b≈w_r·exp(0/τ)=0.2）= (1/62) × (1 + 0.2 + 0.2×0.9)
 /// × 2.5。①②只分因子锁（weights 全 0 / type identity），本用例锁
 /// 组合分支（同乘链完整不串扰）。
 #[tokio::test]
 async fn hybrid_type_weights_combined_with_search_weights_full_identity() {
-    let (lt, _dir, a_id, b_id) = type_seed(0.1, 0.9).await;
+    let (lt, dir, a_id, b_id) = type_seed(0.1, 0.9).await;
+    age_write_times(dir.path(), &a_id, 3650);
     lt.apply_search_tuning(SearchTuning {
         search_weights: lingtai_search::vector::SearchWeights {
             recency_weight: 0.2,
@@ -3147,7 +3172,8 @@ async fn hybrid_type_weights_combined_with_search_weights_full_identity() {
         },
         ..lt.search_tuning()
     });
-    // 只触 B：get 单条刷新 last_accessed_at（A 保持 NULL → 无 recency 信号）
+    // 只触 B：get 单条刷新 last_accessed_at（A 的访问时刻保持 NULL，锚点
+    // 停在十年前的写入时间 → 加成衰减到 0）
     let _ = lt.get(&b_id).await.unwrap();
     let hits = lt
         .hybrid_search(QUERY, &MemFilter::default(), 10)
@@ -3158,7 +3184,7 @@ async fn hybrid_type_weights_combined_with_search_weights_full_identity() {
         vec![b_id.as_str(), a_id.as_str()],
         "组合分支：三因子同开下 semantic ×2.5 的弱命中 B 反超"
     );
-    // A：b=0（未访问）、cw=0.2×0.1、w_type=1
+    // A：b≈0（旧行，加成衰减到 0）、cw=0.2×0.1、w_type=1
     approx_f32(hits[1].score, (2.0 / 61.0) * (1.0 + 0.2 * 0.1));
     // B：b=0.2（刚访问 exp(0/τ)=1）、cw=0.2×0.9、w_type=2.5
     approx_f32(hits[0].score, (1.0 / 62.0) * (1.0 + 0.2 + 0.2 * 0.9) * 2.5);
@@ -3488,10 +3514,12 @@ async fn reweight_metadata_failure_degrades_type_factor_with_recency() {
 async fn bm25_pure_path_weighted_consistently() {
     // 无 embedder 的纯 BM25 路（embedder None / 嵌入失败降级）同样加权
     // （一致性）：BM25 精确平手（等长同构正文、同词频）下——
-    // ① recency：B 被 get 刷新、A 未访问 → B 反超；
+    // ① recency：B 被 get 刷新、A 是落库后从未被访问的旧行（写入时间
+    //    回拨十年）→ B 反超；
     // ② confidence：conf 甲 0.1 / 乙 1.0 → 乙反超；
     // ③ 全 0 → 平手保持写入序（A 先，等价旧行为）。
-    let (lt, _dir, _a_id, b_id) = bm25_tie_seed(0.9).await;
+    let (lt, dir, a_id, b_id) = bm25_tie_seed(0.9).await;
+    age_write_times(dir.path(), &a_id, 3650);
     lt.apply_search_tuning(SearchTuning {
         search_weights: lingtai_search::vector::SearchWeights {
             recency_weight: 0.2,
@@ -3660,13 +3688,15 @@ async fn reweight_metadata_failure_keeps_bm25_order_no_panic() {
     let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
         .await
         .unwrap();
-    // 同分平手语料（等长同构正文）+ 温和权重 + 只触 B：B 有 recency 信号
+    // 同分平手语料（等长同构正文）+ 温和权重 + 只触 B：B 有 recency 信号；
+    // A 的写入时间回拨十年（落库后从未被访问的旧行 → 加成衰减到 0）
     let mut ma = sem(None, "连接耗尽排查记录甲篇", "personal:hjx");
     ma.confidence = 0.9;
     let mut mb = sem(None, "连接耗尽排查记录乙篇", "personal:hjx");
     mb.confidence = 0.9;
     let a = lt.add(ma).await.unwrap();
     let b = lt.add(mb).await.unwrap();
+    age_write_times(dir.path(), &a.id, 3650);
     lt.apply_search_tuning(SearchTuning {
         search_weights: lingtai_search::vector::SearchWeights {
             recency_weight: 0.2,
@@ -4235,10 +4265,13 @@ async fn hybrid_scope_prefix_subtree_and_acl_combination() {
 /// 融合路恒等式：`final = rrf × (1 + recency_boost? + confidence_w)`，
 /// 与 M5-T1 加权公式 `rrf×(1 + w_r·exp(-days/τ) + w_c·conf)` 一致核对。
 /// 语料复用 tie_seed（A 仅 BM25 路 rank1、B 仅向量路 rank1 → 各
-/// rrf = 1/61）；B 被 get 刷新（recency 在场）、A 从未访问（缺失形态）。
+/// rrf = 1/61）；B 被 get 刷新（recency 在场）、A 是落库后从未被访问的
+/// 旧行（写入时间回拨十年 → 加成衰减到 0；锚点缺失形态另见
+/// `explain_recency_missing_when_anchor_unparseable`）。
 #[tokio::test]
 async fn explain_identity_fused_path() {
-    let (lt, _dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+    let (lt, dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+    age_write_times(dir.path(), &a_id, 3650);
     lt.apply_search_tuning(SearchTuning {
         search_weights: lingtai_search::vector::SearchWeights {
             recency_weight: 0.2,
@@ -4279,10 +4312,12 @@ async fn explain_identity_fused_path() {
             .unwrap()
     };
     let (ea, eb) = (by(&a_id), by(&b_id));
-    // A：BM25 路 rank1、向量路缺席；从未访问 → recency_boost 缺失
+    // A：BM25 路 rank1、向量路缺席；落库后从未被访问、写入时间在十年前
+    // → 锚点 = 写入时间，加成衰减到 0（字段在场）
     assert_eq!(ea.bm25_rank, Some(1));
     assert_eq!(ea.vec_rank, None, "A 不在向量路 → 字段缺失");
-    assert_eq!(ea.recency_boost, None, "从未访问 → 字段缺失");
+    let a_boost = ea.recency_boost.expect("旧行按写入时间算，字段在场");
+    assert!(a_boost.abs() < 1e-6, "旧行的加成衰减到 0：{a_boost}");
     assert!((ea.confidence_w - 0.2 * 0.9).abs() < 1e-6);
     // B：向量路 rank1、BM25 路缺席；刚访问 → boost = w_r·exp(0) = 0.2
     assert_eq!(eb.vec_rank, Some(1));
@@ -4295,10 +4330,11 @@ async fn explain_identity_fused_path() {
 }
 
 /// 降级路（无 embedder，纯 BM25）：vec_rank 恒缺失；bm25_rank 在场
-/// （BM25 路真序）；从未访问 → recency_boost 缺失；恒等式保持。
+/// （BM25 路真序）；落库后从未被访问的旧行加成衰减到 0；恒等式保持。
 #[tokio::test]
 async fn explain_degraded_pure_bm25_shape() {
-    let (lt, _dir, a_id, b_id) = bm25_tie_seed(0.9).await;
+    let (lt, dir, a_id, b_id) = bm25_tie_seed(0.9).await;
+    age_write_times(dir.path(), &a_id, 3650);
     lt.apply_search_tuning(SearchTuning {
         search_weights: lingtai_search::vector::SearchWeights {
             recency_weight: 0.2,
@@ -4328,19 +4364,76 @@ async fn explain_degraded_pure_bm25_shape() {
     }
     ranks.sort_unstable();
     assert_eq!(ranks, vec![1, 2], "bm25_rank 覆盖 1..=2（真序）");
-    // B（刚访问）反超在前、A（从未访问）recency 缺失
+    // B（刚访问）反超在前、A（旧行，落库后从未被访问）加成衰减到 0
     assert_eq!(hits[0].id, b_id);
-    assert_eq!(
+    let a_boost = hits
+        .iter()
+        .find(|h| h.id == a_id)
+        .unwrap()
+        .explain
+        .as_ref()
+        .unwrap()
+        .recency_boost
+        .expect("旧行按写入时间算，字段在场");
+    assert!(a_boost.abs() < 1e-6, "旧行的加成衰减到 0：{a_boost}");
+    assert!((hits[0].explain.as_ref().unwrap().recency_boost.unwrap() - 0.2).abs() < 1e-6);
+}
+
+/// 锚点缺失形态：三个时间都不可解析（迁移 / 时钟带坏的行）→
+/// `recency_boost` 缺失、final = rrf × (1 + confidence_w)——无信号不加成，
+/// 检索不因坏时间串失败。
+#[tokio::test]
+async fn explain_recency_missing_when_anchor_unparseable() {
+    let (lt, dir, a_id, b_id) = tie_seed_fused(0.9, 0.9).await;
+    lt.apply_search_tuning(SearchTuning {
+        search_weights: lingtai_search::vector::SearchWeights {
+            recency_weight: 0.2,
+            confidence_weight: 0.2,
+            recency_tau_days: 30.0,
+        },
+        ..lt.search_tuning()
+    });
+    let _ = lt.get(&b_id).await.unwrap(); // 只触 B
+    // 破坏 A 的三个时间（访问时刻落库后本就为 NULL）
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE memories SET created_at = 'not-a-time', modified_at = 'not-a-time',
+                last_accessed_at = NULL WHERE id = ?1",
+            rusqlite::params![a_id],
+        )
+        .unwrap();
+    assert_eq!(n, 1, "恰破坏 A 这一行");
+    drop(conn);
+
+    let hits = lt
+        .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
+        .await
+        .unwrap()
+        .hits;
+    assert_eq!(hits.len(), 2);
+    for h in &hits {
+        let e = h.explain.as_ref().unwrap();
+        let rhs = e.rrf * (1.0 + e.recency_boost.unwrap_or(0.0) + e.confidence_w);
+        assert!(
+            (e.final_score - rhs).abs() < 1e-5,
+            "恒等式破坏：{e:?}（final {} vs {rhs}）",
+            e.final_score
+        );
+    }
+    let by = |id: &str| {
         hits.iter()
-            .find(|h| h.id == a_id)
+            .find(|h| h.id == id)
             .unwrap()
             .explain
-            .as_ref()
+            .clone()
             .unwrap()
-            .recency_boost,
-        None
-    );
-    assert!((hits[0].explain.as_ref().unwrap().recency_boost.unwrap() - 0.2).abs() < 1e-6);
+    };
+    let (ea, eb) = (by(&a_id), by(&b_id));
+    assert_eq!(ea.recency_boost, None, "锚点缺失 → 字段缺失");
+    assert!((ea.final_score - (1.0 / 61.0) * 1.18).abs() < 1e-5);
+    assert!((eb.recency_boost.unwrap() - 0.2).abs() < 1e-6);
+    assert!((eb.final_score - (1.0 / 61.0) * 1.38).abs() < 1e-5);
 }
 
 /// 权重全 0（门面缺省）：final = rrf = score、recency_boost 缺失、
