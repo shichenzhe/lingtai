@@ -610,9 +610,9 @@ mod tests {
         }
     }
 
-    /// 两个应答分支的回表都经 `hit_rows`，且测试模块之前的源码里没有任何响读拼写
-    /// （`.get(` / `::get(` / `get_memory(`——门面的 `get`、store 的 `get_memory` 等任何入口都落在这
-    /// 三种上；只守一个字面串时换个写法就漏。逐调用位守卫，与 `static/` 的源码标记断言同款）。
+    /// 两个应答分支的回表都经 `hit_rows`，且测试模块之前的源码里没有三种响读拼写（`.get(` / `::get(` /
+    /// `get_memory(`——门面的 `get`、store 的 `get_memory` 等任何入口都落在这三种上；只守一个字面串时
+    /// 换个写法就漏），另一个写者 `touch_accessed(` 也零出现（只属于引擎的命中回写）。逐调用位守卫，与 `static/` 的同款。
     #[test]
     fn search_handler_backfill_goes_through_hit_rows() {
         let src = include_str!("search.rs");
@@ -621,10 +621,10 @@ mod tests {
             "测试模块在文件末尾——下面的切分才有意义"
         );
         let handler_src = src.split("\n#[cfg(test)]\n").next().unwrap();
-        for pat in [".get(", "::get(", "get_memory("] {
+        for pat in [".get(", "::get(", "get_memory(", "touch_accessed("] {
             assert!(
                 !handler_src.contains(pat),
-                "测试模块之前的源码里出现了响读拼写 {pat}——检索回表不得响读，只经 hit_rows（静默读）"
+                "测试模块之前的源码里出现了 {pat}——检索回表不得响读，也不得自己写访问时刻；回填只经 hit_rows（静默读）"
             );
         }
         assert_eq!(

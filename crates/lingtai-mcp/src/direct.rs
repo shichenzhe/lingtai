@@ -1177,19 +1177,29 @@ mod hit_dtos_tests {
 
     /// 检索回填经 `hit_dtos`：`search_as` 恰经 `self.hit_dtos(&hits)` 回填一次（逐调用位守卫，与
     /// REST 面 `api/search.rs` 的同款断言对称），且生产段里三种响读拼写（`.get(` / `::get(` / `get_memory(`）
-    /// 恰是已知的三处 `self.lt.get(`：提案门取目标行、契约 `get` 的实现、`source_view` 取持有行。
+    /// 恰是已知的三处 `self.lt.get(`，另一个写者 `touch_accessed(` 零出现（只属于引擎的命中回写）。
     #[test]
     fn search_as_backfill_goes_through_hit_dtos() {
         let src = include_str!("direct.rs");
+        assert_eq!(
+            src.matches("\n#[cfg(test)]\n").count(),
+            2,
+            "两个测试模块都在文件尾——生产段中间插 cfg(test) 项会让它之后的生产代码脱检"
+        );
         let handler_src = src.split("\n#[cfg(test)]\n").next().unwrap();
         // 按生产段计数、不截取函数体：响读挪进辅助函数、落在原始字符串之后都躲得过截取，躲不过
         // 计数。新增一处响读要先过目（哪一类访问、为什么算一次访问）再改这里的数；注释里也别写
-        // 这三种拼写——计数分不清注释与代码。
-        for (pat, want) in [(".get(", 3), ("::get(", 0), ("get_memory(", 0)] {
+        // 这些拼写，与读记忆无关的同名取值（如映射的同步 get）会误红——出现时改写成不落在计数上的调用。
+        for (pat, want) in [
+            (".get(", 3),
+            ("::get(", 0),
+            ("get_memory(", 0),
+            ("touch_accessed(", 0),
+        ] {
             assert_eq!(
                 handler_src.matches(pat).count(),
                 want,
-                "生产段的响读拼写 {pat} 出现次数变了（应为 {want}）——检索路径上命中行的回填只经 hit_dtos（静默读）"
+                "生产段的 {pat} 出现次数变了（应为 {want}）——检索路径上命中行的访问时刻只由引擎的命中回写写，回填只经 hit_dtos（静默读）"
             );
         }
         assert_eq!(
