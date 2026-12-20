@@ -19,7 +19,7 @@
 1. `search_as` 的回填抽成 `DirectBackend::hit_dtos(&self, hits: &[SearchHit]) -> Result<Vec<MemoryDto>>`：逐 id 经 `get_quiet` 回填，行不在场跳过、顺序同命中序——与 REST 面 `hit_rows` 同口径。
 2. 用例（三处各锁一件事）：
    - **单元**（`direct.rs` 的测试模块，不经引擎）：建两行 → 手工构造命中（含一个不在场的 id）→ `hit_dtos` → 断言顺序与跳过、全部不在场 → 空集、两行的 `last_accessed_at` 仍为空。这是「回填是静默读」的确定性证据。
-   - **源码标记**：`search_as` 恰经 `self.hit_dtos(&hits)` 回填一次（逐调用位守卫），且 `direct.rs` 生产段里三种响读拼写（`.get(` / `::get(` / `get_memory(`——后端契约与门面的 `get`、store 的 `get_memory`；静默读口 `get_quiet(` / `get_memory_quiet(` 不落在其上）的命中数恰为已知的三处 `self.lt.get(`：提案门 `gated_target` 取目标行、契约 `get` 的实现、`source_view` 取持有行。REST 面 `api/search.rs` 的同款断言一并对齐：测试模块之前的源码里三种拼写零出现。〔执行期演训三次。初版只守 `self.get(&hit.id)` 一个字面串——变异「保留 `hit_dtos` 调用、另加一轮逐命中响读」存活（Ruling R-10-3；任务审查 Minor 1 同时点到）。第二版按 `search` / `search_as` / `hit_dtos` 三个函数体截取守 `.get(`——整分支终审 Important 1 指出 `get_memory(` 拼写不在其上（修前实测存活；UFCS 的 `::get(` 同理），我加的「花括号平衡」截取自检又被自己配的变异量出洞（原始字符串里的 `}` 恰好抵消函数体未闭合的 `{`）。第三版改成按生产段计数（Ruling R-10-4）——不依赖截取，响读挪进辅助函数、落在原始字符串之后都抓得到；代价是直连面将来合法新增响读位时要改计数（那正是该过目的改动），生产段的注释里也不能出现这三种拼写。〕
+   - **源码标记**：`search_as` 恰经 `self.hit_dtos(&hits)` 回填一次（逐调用位守卫），且 `direct.rs` 生产段里三种响读拼写（`.get(` / `::get(` / `get_memory(`——后端契约与门面的 `get`、store 的 `get_memory`；静默读口 `get_quiet(` / `get_memory_quiet(` 不落在其上）的命中数恰为已知的三处 `self.lt.get(`：提案门 `gated_target` 取目标行、契约 `get` 的实现、`source_view` 取持有行；另一个写者 `touch_accessed(` 零出现（只属于引擎的命中回写）；`#[cfg(test)]` 项恰两个（两个测试模块都在文件尾——生产段中间插 cfg(test) 项会让它之后的生产代码脱检）。REST 面 `api/search.rs` 的同款断言一并对齐：测试模块之前的源码里这四种拼写零出现。〔执行期演训三版。初版只守 `self.get(&hit.id)` 一个字面串——变异「保留 `hit_dtos` 调用、另加一轮逐命中响读」存活（Ruling R-10-3；任务审查 Minor 1 同时点到）。第二版按 `search` / `search_as` / `hit_dtos` 三个函数体截取守 `.get(`——整分支终审 Important 1 指出 `get_memory(` 拼写不在其上（修前实测存活；UFCS 的 `::get(` 同理）；补上三种拼写与两道截取自检（`896c4af0`）之后，我配的变异「响读落在多行原始字符串之后」仍存活——字符串里的 `}` 恰好抵消函数体未闭合的 `{`。第三版改成按生产段计数（Ruling R-10-4）——不依赖截取，响读挪进辅助函数、落在原始字符串之后、换拼写都抓得到；代价是直连面将来合法新增响读位时要改计数（那正是该过目的改动），生产段的注释里不能出现这些拼写，与读记忆无关的同名取值（映射的同步 get）会误红。定向复审之后清单再加一项：检索路径不得自己调 `touch_accessed`（另一个写者）。〕
    - **端到端正向**（新测试目标 `crates/lingtai-mcp/tests/search_recency.rs`）：建行 → 置 active → 检索之前访问时刻为空（前置断言——没有它，等待循环在回写失效时一步不入、照样转绿）→ `search` 命中（夹具自证）→ 10 秒预算内访问时刻落库（引擎的命中回写）。
 3. 文档两语：architecture「谁写 `last_accessed_at`」一条（直连面由「仍多写一次」改成「已静默」）；api 的 MCP `memory_search` 条目补一句；frozen-contracts 加第 19 条（wire 零变化的一处形状不变的行为变化，闭合第 17 条 (c) 与第 18 条 (b) 点名的冗余）；批 N 八级规格 §七 第 1 条、批 N 九级规格 §七 第 6 条标「已闭合」；里程碑两语新行；testing 校准句。
 
@@ -27,7 +27,7 @@
 
 - 不动 wire、配置、读权门与检索排序；不碰网关形态（`RestBackend::search` 走 REST `/api/search`，已静默）。
 - REST 面只动同款源码标记断言（`api/search.rs` 的测试模块，纯测试）；`hit_rows` 的实现与两个应答分支不动。
-- 守卫是文本计数、不是安全边界：响读若经 `direct.rs` 之外的新方法间接发生（门面新增一个响读方法、检索路径去调用它），不在这道守卫内。行为级守卫（计数包装 + `Lingtai::open_with_backend`，断言一次直连检索不触发 `get_memory`）本批不做——store 契约 126 个方法，仓内已有三处各约 220 行的手写转发包装，再加一处只为一条断言不划算；记后续账（§六）。
+- 守卫是文本计数、不是安全边界。计数看不到的三种形态：响读经 `direct.rs` 之外的新方法间接发生（门面新增一个响读方法、检索路径去调用它）；从检索路径调 `direct.rs` 里既有的响读包装（`source` / `gated_target`——调用位不带三种拼写）；补偿式改动（加一处响读、同时拿掉一处既有的，计数不变）。行为级守卫（计数包装 + `Lingtai::open_with_backend`，断言一次直连检索不触发 `get_memory`——数的是一次检索里 store 被响读了几次，三种形态都盖得住）本批不做：store 契约 126 个方法，仓内已有三处手写的全转发包装（`lingtai-graph/tests/graph_hits.rs`、`lingtai-mcp/tests/direct.rs`、`lingtai-memory/tests/hybrid.rs`，各约 1,200 行、逐个转发 126 个方法），契约扩形时每处都要随动，再加一处只为一条断言不划算；记后续账（§六 第 1 条）。
 - 不动 `source_view` 的下钻响读（下钻算被指向行一次访问，有意为之）。
 - 回填不复判 scope（§一 第 4 条）。
 - 不做：网关形态带非超管身份时的 `get_quiet` 分叉（批 N 八级 §七 第 7 条）、直连提案路径的角色门（同 §七 第 8 条）。
@@ -35,8 +35,8 @@
 ## 四、验收
 
 - 单元 / 源码标记 / 端到端三条用例先红后绿（红点：实现之前 `hit_dtos` 不存在；源码标记在回填仍是响读时不成立）。
-- 变异全部被杀（最终尖端上十六条，清单与判决见 §五）。计划四条：回填改回响读（单元红）；`search_as` 绕过 `hit_dtos` 内联响读（源码标记红）；行不在场改成报错（单元红）；顺序反转（单元红）。执行期追加十二条：回填改回响读的换写法形态（单元红——初版源码标记抓不到；静默性的证据由不经引擎的单元用例独立承担）；源码标记红七条——保留 `hit_dtos` 调用、另加一轮逐命中响读（初版守卫下存活），委托入口 `search` 里加响读，store 层拼写 `get_memory(` 与 UFCS 拼写 `::get(`（第二版守卫下存活），响读落在多行原始字符串之后（第二版下存活——截取式守卫的洞），响读挪进辅助函数；REST 面两条（`.get(` 与 `get_memory(` 拼写，REST 面源码标记红）；纯 BM25 路的引擎命中回写去掉（端到端红——证端到端用例不是空锁）；`get_memory_quiet` 改回响读的 SQLite 臂与 PG 臂各一条（两后端专项用例红）。端到端用例对「回填静默 / 响读」没有判别力（响读与引擎回写在 store 上的痕迹相同）——回填类变异下它照样绿，只锁正向。
-- 全量门四段 ALL PASS；较上一校准净增 3 例、测试目标 +1。ui-verify 与 accept-m3 不重跑（`static/`、Web 路由文件、`scripts/`、`integrations/`、配置示例、`Cargo.toml` / `Cargo.lock` 对基线零 diff）。
+- 变异全部被杀（最终尖端上二十一条，清单与判决见 §五）。计划四条：回填改回响读（单元红）；`search_as` 绕过 `hit_dtos` 内联响读（源码标记红）；行不在场改成报错（单元红）；顺序反转（单元红）。执行期追加十七条——回填改回响读的换写法形态一条（单元红；初版源码标记抓不到，静默性的证据由不经引擎的单元用例独立承担）；直连面清单红七条（M2b 保留 `hit_dtos` 调用、另加一轮逐命中响读——初版守卫下存活；M2c 委托入口里加响读；M2d store 层拼写 `get_memory(` 与 M2e UFCS 拼写 `::get(`——补三种拼写之前存活；M2g 响读落在多行原始字符串之后——截取式守卫下存活；M2h 响读挪进辅助函数；M2i 检索路径直接调 `touch_accessed`）；直连面切分断言红一条（M2j 生产段中间插 cfg(test) 项）；REST 面标记红三条（M6 `.get(`、M6b `get_memory(`、M6c `touch_accessed`）；端到端红一条（M5 纯 BM25 路的引擎命中回写去掉——证端到端用例不是空锁）；两后端专项用例红四条（M7a / M7b `get_memory_quiet` 改回响读的SQLite 臂与 PG 臂——杀在返回值断言；M7c / M7d 改成「原样读、再回写」的 SQLite 臂与 PG 臂——杀在落库值断言）。端到端用例对「回填静默 / 响读」没有判别力（响读与引擎回写在 store 上的痕迹相同）——回填类变异下它照样绿，只锁正向。
+- 全量门四段 ALL PASS；较上一校准净增 4 例、测试目标 +1。ui-verify 与 accept-m3 不重跑（`static/`、Web 路由文件、`scripts/`、`integrations/`、配置示例、`Cargo.toml` / `Cargo.lock` 对基线零 diff）。
 
 ## 五、门与审查链
 
