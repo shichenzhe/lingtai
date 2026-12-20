@@ -165,6 +165,7 @@
 - 普通用户无 `scope=` 走行级可见路径（over-fetch 3× → 融合 → 内存谓词 → 截断）；超管/无鉴权走原路径；
 - 缺省命中集**仅 active 行**——pending / conflict / archived 永不出现（本面没有 `status=`；`include_expired=true` 只解除 active 行的 TTL 隐身）；
 - 结果偏弱时带 additive 顶层 `retrieval` 键（`[search] confidence_hint`，缺省 true）：`{hint: "low", reasons: [...], suggestion: "rephrase-or-graph"}`——返回命中不足 3 条时 `reasons: ["thin"]`；置信时缺席。
+- 2026-12-20 起命中行回填走静默读（单点 `hit_rows`）：逐命中取行不再写 `last_accessed_at`——该面上只有引擎的命中回写写它；底账里已不在的命中行跳过（索引与底账瞬时不一致），应答形状不变。带 `explain` 时 `recency_boost` 自 recency 锚点（访问 / 创建 / 修改的最晚者）起算，行的三个时间都不可解析或 `recency_weight = 0` 时缺席；
 
 ### 1.3 检索反馈（已退役）
 

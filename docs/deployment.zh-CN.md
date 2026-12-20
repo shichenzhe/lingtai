@@ -280,7 +280,7 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 
 1. **需要活得比保留期长的内容**走 `lingtai memory export`/per-user export（逃生舱；PG 形态下 CLI 形式不适用——用 `GET /api/export?with_transcripts=1` 或 per-user 导出，见 §6.1；且其目录树只覆盖 `personal:` / `team:` 两类 scope）——过期行留元数据与指针链占位但内容不可恢复。
 2. 调度器首轮清理前会以 `warn` 打存量计数（旧库命运可见——先看日志再判断是否丢数据）。
-3. 两档豁免全自动（active `lt:t:` 引用、dream 未提炼行），无需运维介入。
+3. 两档豁免全自动（active `lt:t:` 引用、dream 未提炼行），无需运维介入；2026-12-20 起被引用豁免按属主绑定（引用行须在转录属主自己的 `personal:` scope 族——信任态 owner `default` 对应 `personal:<[dream] default_user>`），他人库里的引用不再让转录免清。
 4. 要恢复旧的永续行为设 `retention_days = 0`（调度器完全不 spawn）。
 5. 清理可观测面 = `transcripts.purged` 事件（payload：purged/retention_days/batch）。
 6. per-user `full` 档抹除（§6.3）仍物理删 transcripts（含 tombstone 行）——两机制正交。

@@ -305,7 +305,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 原始会话层保留策略——**缺省启用**（30 天；业界锚点：Claude Code 本地转录 `cleanupPeriodDays` 30 天默认、云端 30 天）。
 
 - 过期是 **tombstone 化而非物理删除**：`content` 置空、`purged_at` 落清理时刻，行与元数据留驻（id/machine/project/session_id/agent/at/owner）——`lt:t:` 行 id 指针解析为 `purged` 占位（200），不会断链 404。
-- 两档豁免保活：**被引用**（active 记忆的 `sources` 含指向该行的 `lt:t:` 行 id 指针；二代内容寻址指针在清理后落 changed→purged 降级路径，同样不断链）与 **dream 未提炼**（行 id 超出该 owner 水位 `enc:o:<owner>`，或无水位）。
+- 两档豁免保活：**被引用**（active 记忆的 `sources` 含指向该行的 `lt:t:` 行 id 指针；二代内容寻址指针在清理后落 changed→purged 降级路径，同样不断链）与 **dream 未提炼**（行 id 超出该 owner 水位 `enc:o:<owner>`，或无水位）。2026-12-20 起被引用豁免按属主绑定——引用行须落在转录属主自己的 `personal:` scope 族（`personal:<owner>`，信任态 owner `default` 映射 `personal:<default_user>`，都可带第三段）；他人库与 `project:` / `team:` scope 不豁免。保留期调度器从 `[dream] default_user` 取值。
 - 调度器只在持调度角色运行，单轮批 ≤500（最老先清），有清理的轮落一条 `transcripts.purged` 事件。
 - 首轮清理前 warn 存量预警（旧库命运可见；需要保留的原文先经 `lingtai memory export` / per-user export 导出）。
 
@@ -336,7 +336,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | ~~`search.exposure_log`~~ | — | **已移除**（2026-12-13，随检索反馈线一并退役）：每次检索落一条曝光事件，却全仓没有消费方——没有聚合、没有去偏、没有学习器，写了只为 30 天后被清掉。仍配此键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。存量 `memory.exposed` 事件由 `[events_retention]` 排空（§18） |
 | `search.confidence_hint` | true | 检索低置信元信号总开关（spec 2026-12-08-confidence-hint）：thin（返回 < 3 且查询非空）时响应附 additive `retrieval` 键 `{hint:"low", reasons, suggestion:"rephrase-or-graph"}`；**false = 恒缺席** |
 | `search.rerank_score_min` | 0.0 | rerank 分数门阈值：精排跑过且 top 分 < 此值 → reasons 加 `rerank_score`。**0 = 门关**——tei/cohere 分数域不同，按自配格式校准后开（未校准的门不如没有） |
-| `search.recency_weight` | 0.1 | w_r——融合分中的 recency 加成（`1 + w_r·exp(-days_ago/τ) + w_c·confidence`）；recency 信号 = `last_accessed_at`（只反映真实访问：检索命中异步回写、有权限的单行读取、有权限的编辑取行；重嵌 / 回填 / 审阅队列快照等维护性读不写它）。0 = 该因子关；负值钳 0 |
+| `search.recency_weight` | 0.1 | w_r——融合分中的 recency 加成（`1 + w_r·exp(-days_ago/τ) + w_c·confidence`）；recency 信号 = recency 锚点——`last_accessed_at`（只反映真实访问：检索命中异步回写、有权限的单行读取、有权限的编辑取行；重嵌 / 回填 / 审阅队列快照等维护性读不写它）/ `created_at` / `modified_at` 里可解析的最晚一个（2026-12-20 起：新写的行自带最强加成、从写入时刻起衰减；三者都不可解析 = 无该项）。0 = 该因子关；负值钳 0 |
 | `search.confidence_weight` | 0.0 | w_c——实测有害因子（保持 0；非零组合压低词法 R@5/MRR） |
 | `search.recency_tau_days` | 30 | τ——recency 时间常数天（w_r>0 且 τ>0 才生效） |
 | `search.rrf_k` | 60 | RRF 融合常数（`1/(k+rank)` 求和；k 越大位次差越平缓）；0 钳 1；负值/非整数 TOML 解析即拒 |

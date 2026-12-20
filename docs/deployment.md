@@ -281,7 +281,7 @@ The raw-session layer auto-expires **on by default** (`[transcripts] retention_d
 
 1. **Content that must outlive retention** belongs in `lingtai memory export` / per-user export (the escape hatch; on PG the CLI form does not apply — use `GET /api/export?with_transcripts=1` or the per-user export, §6.1 — and its tree covers only `personal:` / `team:` scopes) — expired rows keep metadata and pointer-chain placeholders but lose content irrecoverably.
 2. The first scheduler round logs a `warn` with the pending count before cleaning (legacy-library visibility — read it before assuming data loss).
-3. Both exemptions are automatic (active `lt:t:` references, dream-unencoded rows), no operator action needed.
+3. Both exemptions are automatic (active `lt:t:` references, dream-unencoded rows), no operator action needed; since 2026-12-20 the referenced exemption is bound to the transcript's owner (the referencing row must be in the owner's own `personal:` scope family — for the trust-mode owner `default`, `personal:<[dream] default_user>`), so a reference sitting in another user's ledger no longer keeps a transcript alive.
 4. To restore the old keep-forever behavior set `retention_days = 0` (the scheduler is not spawned at all).
 5. Cleanup observability = `transcripts.purged` events (payload: purged/retention_days/batch).
 6. The per-user `full`-tier purge (§6.3) still physically deletes transcripts including tombstoned rows — the two mechanisms are orthogonal.
