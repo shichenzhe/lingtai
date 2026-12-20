@@ -88,6 +88,19 @@ async fn search_hit_access_time_is_written_back_asynchronously() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
+    // 夹具自证：检索之前该行还没有访问时刻（建行与置 active 都走静默读）。
+    // 日前任一路径回归成响读，下面的等待循环会一步不入、照样转绿。
+    assert!(
+        lt.store
+            .get_memory_quiet(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accessed_at
+            .is_none(),
+        "检索之前访问时刻应为空"
+    );
+
     // q = 网关限流
     let resp = req(
         &app,

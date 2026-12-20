@@ -187,7 +187,11 @@ fn retrieval_dump_idx_follows_source_rows_when_a_query_is_skipped() {
                 format!("idx{want}"),
                 "与源数据集的行对齐：{line}"
             );
-            assert_eq!(v["gold"].as_array().map(Vec::len), Some(1), "{line}");
+            assert_eq!(
+                v["gold"],
+                serde_json::json!([echo_id(&ds.memories[want].body)]),
+                "gold 是源数据集该行的 gold 记忆 id：{line}"
+            );
         }
     });
 }

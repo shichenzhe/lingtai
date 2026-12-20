@@ -25,10 +25,9 @@ impl SqliteStore {
     ///   不用整列 LIKE（会跨相邻元素边界匹配，且 SQLite LIKE 对 ASCII
     ///   大小写不敏感、把 session_id 里的 `_` 当通配，两条都是保留期
     ///   绕过面）；与 PG `retention_candidates_where` 逐断言等价。
-    /// - **属主绑定**：引用行须落在转录属主自己的库——`m.scope` 是
-    ///   `personal:<user>` 或其三段子 scope，user = 信任态 owner（`?{owner_bind}`）
-    ///   落 `personal:<default_user>`（`?{owner_bind+1}`）、其余自映射；前缀判定
-    ///   `substr` 等值不走 LIKE。`owner_bind` = 信任态 owner 的参数序号（purge 4 / count 2）。
+    /// - **属主绑定**：引用行须落在转录属主自己的库——`m.scope` 是 `personal:<user>` 或其
+    ///   三段子 scope（`substr` 等值判前缀、不走 LIKE），user = 信任态 owner 落 `personal:<default_user>`
+    ///   （`?{owner_bind}` / `?{owner_bind+1}`；`owner_bind` = 信任态 owner 的参数序号，purge 4 / count 2）。
     fn retention_candidates(owner_bind: usize) -> String {
         format!(
             "

@@ -521,11 +521,9 @@ impl PgStore {
 /// 同 session 多段共享豁免——保守安全侧）。sources 是 JSONB，须经
 /// `jsonb_array_elements_text` 元素级匹配；子串用 `strpos` 精确判——
 /// 不把 `t.id` / `t.session_id` 拼进 LIKE 模式（`_` / `%` 会成通配，
-/// 宽一档误配成豁免）。**被引用豁免按属主绑定**：引用行须落在转录属主
-/// 自己的库——`personal:<user>` 或其三段子 scope，user = 信任态 owner
-/// （`$trust`）落 `personal:<default_user>`（`$trust + 1`）、其余自映射；
-/// 前缀判定 `substr` 等值不走 LIKE；`trust` = 信任态 owner 的参数序号
-/// （purge 传 4、count 传 2）。与 SQLite 侧逐断言等价。
+/// 宽一档误配成豁免）。**被引用豁免按属主绑定**：引用行须落在转录属主自己的库——`personal:<user>`
+/// 或其三段子 scope（`substr` 等值判前缀、不走 LIKE），user = 信任态 owner（`$trust`；`trust` = 其参数
+/// 序号，purge 4 / count 2）落 `personal:<default_user>`（`$trust + 1`）、其余自映射。与 SQLite 侧逐断言等价。
 fn retention_candidates_where(trust: usize) -> String {
     format!(
         "t.purged_at IS NULL AND t.at < $1
