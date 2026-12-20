@@ -4,7 +4,7 @@
 
 **Goal:** 让 recency 反映「最近被用到或最近才写下」，去掉 REST 检索回表的冗余响读，并让保留期的「被引用豁免」只认转录属主自己库里的引用。
 
-**Architecture:** 排序锚点的改动落在 `lingtai-search` 的 `weight_parts` 单点（两路加权与纯 BM25 重排共用）；REST 回表在 `lingtai-server` 抽成两个自由函数改走存储层静默读；保留期的属主绑定落在两后端的候选谓词，owner→scope 映射的单源下沉到 `lingtai-types`。评测仪器补一个逐题明细落盘口，供本批与日后的检索 A/B 做逐题配对。
+**Architecture:** 排序锚点的改动落在 `lingtai-search` 的 `weight_parts` 单点（两路加权与纯 BM25 重排共用）；REST 回表在 `lingtai-server` 抽成单点取行函数 `hit_rows`（两个分支各自整形）改走存储层静默读；保留期的属主绑定落在两后端的候选谓词，owner→scope 映射的单源下沉到 `lingtai-types`。评测仪器补一个逐题明细落盘口，供本批与日后的检索 A/B 做逐题配对。
 
 **Tech Stack:** Rust（edition 2024）、SQLite / PG 双后端、serde_json、tokio。
 
