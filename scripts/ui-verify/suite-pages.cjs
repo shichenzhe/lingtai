@@ -797,8 +797,8 @@ module.exports = async (ctx) => {
     gets.length = 0; // 批量前后的单条读取都记在 gets 里
     await rpage.click('button[data-batch="active"]');
     const batchConf = await peekDialog();
-    check("审核页：批量批准的确认正文第一行报实际发出的条数、报在途提案条数与置顶行提案条数、转 danger",
-      batchConf.text.includes("将把选中的 2 条记忆置为启用") && batchConf.text.includes("其中 2 条是在途提案")
+    check("审核页：批量批准的确认正文第一行报实际发出的条数、第二行只报实际随批的在途提案、报置顶行提案条数、转 danger",
+    batchConf.text.includes("将把选中的 2 条记忆置为启用") && batchConf.text.includes("其中 1 条是在途提案")
         && batchConf.text.includes("1 条的目标是置顶行，不随批量批准") && batchConf.danger === true, JSON.stringify(batchConf));
     // 当前页的行用加载时的置顶位、不回查（回查会让「加载后才置顶」的行在确认前就被排除，
     // 走不到 stale 那条路）——别页选中的才重取，见跨页那几条
@@ -977,8 +977,8 @@ module.exports = async (ctx) => {
     gets.length = 0;
     await rpage.click('button[data-batch="active"]');
     const xConf = await peekDialog();
-    check("审核页：跨页选中的置顶行提案也进知情确认——第一行报实际发出的条数、确认正文点明两类条数、转 danger",
-      xConf.text.includes("将把选中的 2 条记忆置为启用") && xConf.text.includes("其中 2 条是在途提案")
+    check("审核页：跨页选中的置顶行提案也进知情确认——第一行报实际发出的条数、第二行只报实际随批的在途提案、第三行点明置顶行提案条数、转 danger",
+    xConf.text.includes("将把选中的 2 条记忆置为启用") && xConf.text.includes("其中 1 条是在途提案")
         && xConf.text.includes("1 条的目标是置顶行，不随批量批准") && xConf.danger === true, JSON.stringify(xConf));
     check("审核页：跨页批量只重取不在当前页的选中条目（当前页的行不回查）",
       gets.filter((u) => u === `/api/memories/${xOld.p}`).length === 1
@@ -1019,9 +1019,10 @@ module.exports = async (ctx) => {
         xPlain2, { timeout: 15000 });
       xPost2 = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
     }
-    check("审核页：当前页只选普通行时，别页选中的置顶行提案不进不带键的批量——仍在途、目标未被改写",
-      xStill2 && xConf2.text.includes("将把选中的 1 条记忆置为启用")
-        && xConf2.text.includes("1 条的目标是置顶行，不随批量批准") && xConf2.danger === true
+    // 随批的没有在途提案就不出第二行（第二行说的是「其中」——第一行实际发出的那几条里）
+    check("审核页：当前页只选普通行时，别页选中的置顶行提案不进不带键的批量——仍在途、目标未被改写；随批没有在途提案就不出第二行",
+    xStill2 && xConf2.text.includes("将把选中的 1 条记忆置为启用") && !xConf2.text.includes("在途提案")
+    && xConf2.text.includes("1 条的目标是置顶行，不随批量批准") && xConf2.danger === true
         && !!xPost2 && JSON.stringify(xPost2.body.ids) === JSON.stringify([xPlain2])
         && xPost2.body.expected_target_pinned === undefined
         && (await api(`/api/memories/${xOld.p}`)).json.status === "pending"
@@ -1099,6 +1100,113 @@ module.exports = async (ctx) => {
           && /将把选中的 1 条记忆置为启用/.test(xRace.first ?? "")
           && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
         JSON.stringify(xRace));
+
+      // 两份重取一败一成：被取代的那份若先失败，不得多出「读取失败」提示（batchSeq
+      // 让位在失败分支之前）；取代的那份照常开确认。前置：上一条的批量已发出并清空
+      // 选择集、别页那条提案仍在待审面
+      const xUntil = async (cond, ms = 5000) => {
+        const t0 = Date.now();
+        while (!cond() && Date.now() - t0 < ms) await rpage.waitForTimeout(20);
+        return cond();
+      };
+      const xStill4 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
+      let xTwo = { second: null, held: 0, dialogs: -1, tips: null, first: null, posts: -1 };
+      if (xStill4) {
+        const xMate2 = await mk("审核页 · 跨页一败一成的同页普通行"); // 最新 → 第 1 页首位
+        await turnTo(1, xOld.p);
+        await select([xOld.p]);
+        await turnTo(-1, xMate2);
+        await select([xMate2]); // 选择集 = {xOld.p（第 2 页）, xMate2}
+        await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
+        const xPath2 = `/api/memories/${xOld.p}`;
+        allow4xx.add(xPath2); // 有意制造的 500：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+        const xHeld = [];
+        let xGate2;
+        const xHold2 = new Promise((r) => { xGate2 = r; });
+        await rpage.route(`**${xPath2}`, async (route) => {
+          if (route.request().method() !== "GET") { await route.continue(); return; }
+          const nth = xHeld.push(route) - 1;
+          await xHold2;
+          if (nth === 0) { // 第一份流程的重取失败、第二份照常
+            await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "reread probe" }) });
+          } else {
+            await route.continue();
+          }
+        });
+        const xPb2 = posts.length;
+        const xBatch2 = 'button[data-batch="active"]';
+        await rpage.click(xBatch2);
+        xTwo.second = await rpage.click(xBatch2, { timeout: 5000 })
+          .then(() => "clicked", (e) => `blocked: ${String(e.message).split("\n")[0]}`);
+        await xUntil(() => xHeld.length >= 2);
+        xTwo.held = xHeld.length;
+        xGate2();
+        await rpage.waitForSelector("#lt-confirm[open]");
+        xTwo.dialogs = await rpage.$$eval("dialog[open]", (d) => d.length);
+        xTwo.first = await rpage.textContent("#lt-confirm .lt-confirm-text");
+        xTwo.tips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
+        await rpage.click("#lt-confirm [data-ok]");
+        await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+          xMate2, { timeout: 15000 }).catch(() => null);
+        await rpage.waitForTimeout(400);
+        xTwo.posts = posts.filter((x, i) => i >= xPb2 && x.url === "/api/memories/status-batch").length;
+        await rpage.unroute(`**${xPath2}`);
+        allow4xx.delete(xPath2);
+      }
+      check("审核页：重取期间连点批量、两份重取一败一成 → 只出一份确认、不出「读取失败」提示、只发一次批量请求",
+        xStill4 && xTwo.second === "clicked" && xTwo.held === 2 && xTwo.dialogs === 1 && xTwo.posts === 1
+          && !!xTwo.tips && !xTwo.tips.some((x) => /读取失败/.test(x))
+          && /将把选中的 1 条记忆置为启用/.test(xTwo.first ?? "")
+          && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
+        JSON.stringify(xTwo));
+
+      // 重取期间别的流程先开了框（这里是单条批准的确认）：批量让位——放行后仍只有
+      // 那一个框、正文没被改写成批量的，确认后只发单条那一次状态请求、不发批量
+      // 请求（dialog[open] 让位守卫；batchSeq 管不了这个触发源）。前置同上
+      const xStill5 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
+      let xYield = { solo: null, first: null, dialogs: -1, after: null, status: null, batch: -1, reopened: -1 };
+      if (xStill5) {
+        const xYMate = await mk("审核页 · 跨页让位的同页普通行"); // 随批的那一条：没有它，批量只剩被排除的置顶行提案、走不到确认框
+        const xSolo = await mkProposal("审核页 · 跨页让位的同页提案", false); // 最新 → 第 1 页首位
+        xYield.solo = xSolo.p;
+        await turnTo(1, xOld.p);
+        await select([xOld.p]);
+        await turnTo(-1, xSolo.p);
+        await select([xYMate]); // 选择集 = {xOld.p（第 2 页）, xYMate}——放行后若不让位，会开出「将把选中的 1 条…」的批量确认
+        await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
+        let xGate3;
+        const xHold3 = new Promise((r) => { xGate3 = r; });
+        await rpage.route(`**/api/memories/${xOld.p}`, async (route) => {
+          if (route.request().method() !== "GET") { await route.continue(); return; }
+          await xHold3; await route.continue();
+        });
+        const xPb3 = posts.length;
+        await rpage.click('button[data-batch="active"]'); // 批量：卡在重取别页那条
+        await rpage.click(`button[data-status="active"][data-id="${xSolo.p}"]`); // 单条批准先开框
+        await rpage.waitForSelector("#lt-confirm[open]");
+        xYield.first = await rpage.textContent("#lt-confirm .lt-confirm-text");
+        xGate3(); // 放行批量的重取
+        await rpage.waitForTimeout(400);
+        xYield.dialogs = await rpage.$$eval("dialog[open]", (d) => d.length);
+        xYield.after = await rpage.textContent("#lt-confirm .lt-confirm-text");
+        await rpage.click("#lt-confirm [data-ok]");
+        await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+          xSolo.p, { timeout: 15000 }).catch(() => null);
+        await rpage.waitForTimeout(400);
+        const xSent = posts.slice(xPb3);
+        xYield.status = xSent.filter((x) => x.url.endsWith("/status"));
+        xYield.batch = xSent.filter((x) => x.url === "/api/memories/status-batch").length;
+        xYield.reopened = await rpage.$$eval("dialog[open]", (d) => d.length);
+        await rpage.unroute(`**/api/memories/${xOld.p}`);
+      }
+      check("审核页：重取期间单条批准先开了确认框 → 批量让位（仍只有一个框、正文没被改写、确认后只发单条那一次状态请求、不发批量请求）",
+        xStill5 && xYield.first !== null && /批准将改写目标/.test(xYield.first) && !/将把选中的/.test(xYield.first)
+          && xYield.dialogs === 1 && xYield.after === xYield.first
+          && JSON.stringify(xYield.status) === JSON.stringify([{ url: `/api/memories/${xYield.solo}/status`,
+            body: { status: "active", expected_target_pinned: false } }])
+          && xYield.batch === 0 && xYield.reopened === 0
+          && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
+        JSON.stringify(xYield));
     await rpage.context().close();
     // 9) 裁决队列：置顶旧条被新条压过的矛盾对——冲突无 REST 写入口，沿实体图
     // 先例停服直插 sqlite 再起服；展开后置顶旧条栏带「置顶行」tag、新条栏无
