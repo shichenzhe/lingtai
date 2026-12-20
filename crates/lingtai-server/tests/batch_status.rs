@@ -332,6 +332,41 @@ async fn batch_carries_pinned_precondition_for_proposal_rows_only() {
         "置顶目标已被改写"
     );
     assert!(target.pinned, "置顶位保留");
+
+    // 键只对「批准在途提案」生效：把在途提案行置 conflict 的批量带键，键不生效——
+    // 提案行转 conflict、目标不动。目标取置顶行：判定若不看目标状态（把非批准的
+    // 翻转也当成批准），带键的这条会被拒成 invalid
+    let t_c = make_target(
+        &app,
+        "批量前置条件·非批准翻转目标的原始正文，长度足够通过校验",
+    )
+    .await;
+    let p_c = make_proposal(&app, &t_c, true).await;
+    let v = batch_json(
+        &app,
+        &serde_json::json!({ "ids": [p_c], "status": "conflict", "expected_target_pinned": false }),
+    )
+    .await;
+    assert_eq!(
+        result_of(&v, &p_c)["ok"],
+        true,
+        "非批准的翻转带键：键不生效 {v}"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p_c)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Conflict,
+        "提案行转 conflict"
+    );
+    let target = lt.store.get_memory_quiet(&t_c).await.unwrap().unwrap();
+    assert_eq!(
+        target.body, "批量前置条件·非批准翻转目标的原始正文，长度足够通过校验",
+        "目标不动"
+    );
 }
 
 /// 批 N 十一级：批量面带 `expected_target_pinned: true` = 知情批准置顶行上的提案
