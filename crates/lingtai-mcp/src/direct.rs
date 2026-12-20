@@ -22,7 +22,7 @@ use anyhow::Result;
 use lingtai_identity::{AuthContext, ScopeGuard};
 use lingtai_memory::Lingtai;
 use lingtai_search::index::MemFilter;
-use lingtai_store::backend::{Event, MemoryOrder, ScopeView};
+use lingtai_store::backend::{Event, MemoryOrder, ScopeView, SearchHit};
 use lingtai_store::tpointer_store::resolve_pointer;
 use lingtai_types::model::{
     CoreError, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -351,6 +351,18 @@ impl DirectBackend {
         teams.dedup();
         Ok(teams)
     }
+
+    /// 检索命中行的回填：逐 id 静默读（[`MemoryBackend::get_quiet`]），行不在场
+    /// 跳过、顺序同命中序——回填不再对命中行多写一次访问时刻。
+    async fn hit_dtos(&self, hits: &[SearchHit]) -> Result<Vec<MemoryDto>> {
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            if let Some(dto) = self.get_quiet(&hit.id).await? {
+                out.push(dto);
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn to_dto(m: &Memory) -> MemoryDto {
@@ -546,13 +558,9 @@ impl MemoryBackend for DirectBackend {
             .hybrid_search_outcome(query, &filter, view, 20)
             .await?;
         let hits = outcome.hits;
-        // 命中后逐 id 经 get 回填 Dto（顺带刷新 last_accessed_at）
-        let mut out = Vec::with_capacity(hits.len());
-        for hit in hits {
-            if let Some(dto) = self.get(&hit.id).await? {
-                out.push(dto);
-            }
-        }
+        // 命中后逐 id 静默读回填 Dto（命中行的访问时刻只由引擎的命中回写写——
+        // 与 REST `/api/search` 的 `hit_rows` 同口径；读权门在检索的行级视图里）
+        let out = self.hit_dtos(&hits).await?;
         // （spec 2026-11-24）graph_hits additive 块——scope 锚定
         // （精确 personal，[`lingtai_graph::graph_hits_anchor`] 单点，与
         // REST `/api/search` 同口径）→ 门面 `search_graph_hits`（enabled
@@ -1088,5 +1096,100 @@ mod ctor_tests {
         let b = DirectBackend::with_defaults(lt);
         assert_eq!(b.default_scope, "personal:default");
         assert_eq!(b.owner, "default");
+    }
+}
+
+#[cfg(test)]
+mod hit_dtos_tests {
+    use super::DirectBackend;
+    use lingtai_memory::Lingtai;
+    use lingtai_store::backend::SearchHit;
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
+    use std::sync::Arc;
+
+    fn seed(body: &str) -> NewMemory {
+        NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: body.into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        }
+    }
+
+    /// 回填是静默读：不经引擎、直接喂命中——取行后两行的 `last_accessed_at`
+    /// 仍为空（访问时刻只由引擎的命中回写写）；不在场的行跳过、顺序同命中序。
+    #[tokio::test]
+    async fn hit_dtos_backfill_is_a_quiet_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let ra = lt.add(seed("连接经常耗尽的问题排查汇总")).await.unwrap();
+        let rb = lt.add(seed("另一条只用来验顺序的记忆正文")).await.unwrap();
+        let backend = DirectBackend::with_defaults(Arc::clone(&lt));
+        for id in [&ra.id, &rb.id] {
+            let row = lt.store.get_memory_quiet(id).await.unwrap().unwrap();
+            assert_eq!(
+                row.last_accessed_at, None,
+                "夹具自证：回填之前访问时刻为空：{id}"
+            );
+        }
+        let hit = |id: &str| SearchHit {
+            id: id.to_string(),
+            score: 0.0,
+            snippet: String::new(),
+            explain: None,
+            sources: vec![],
+        };
+        let hits = vec![
+            hit("01missing0000000000000000000"),
+            hit(&ra.id),
+            hit(&rb.id),
+        ];
+
+        let out = backend.hit_dtos(&hits).await.unwrap();
+        assert_eq!(
+            out.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec![ra.id.as_str(), rb.id.as_str()],
+            "不在场的行跳过，顺序同命中序"
+        );
+        // 全部不在场 → 空集（索引里还挂着、底账已抹掉的命中不炸请求）
+        assert!(
+            backend
+                .hit_dtos(&[hit("01missing0000000000000000000")])
+                .await
+                .unwrap()
+                .is_empty(),
+            "全部不在场 → 空集"
+        );
+        for id in [&ra.id, &rb.id] {
+            let fresh = lt.store.get_memory_quiet(id).await.unwrap().unwrap();
+            assert_eq!(fresh.last_accessed_at, None, "回填不写访问时刻：{id}");
+        }
+    }
+
+    /// 检索回填经 `hit_dtos`：第一个测试模块之前的源码里不再出现逐命中的响读，
+    /// `search_as` 恰经 `self.hit_dtos(&hits)` 回填一次（逐调用位守卫，与 REST 面
+    /// `api/search.rs` 的同款断言对称）。
+    #[test]
+    fn search_as_backfill_goes_through_hit_dtos() {
+        let src = include_str!("direct.rs");
+        let handler_src = src.split("\n#[cfg(test)]\n").next().unwrap();
+        assert!(
+            !handler_src.contains("self.get(&hit.id)"),
+            "检索回填不得走响读 self.get——改走 hit_dtos（静默读）"
+        );
+        assert_eq!(
+            handler_src.matches("self.hit_dtos(&hits)").count(),
+            1,
+            "search_as 恰经 hit_dtos 回填一次"
+        );
     }
 }

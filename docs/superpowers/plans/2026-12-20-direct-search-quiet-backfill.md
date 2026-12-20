@@ -202,7 +202,7 @@ async fn direct_search_hit_access_time_is_written_back_asynchronously() {
             Instant::now() < deadline,
             "命中回写应在时间预算内落库（10 秒）"
         );
-        tokio::time::sleep(Duration::from_ms(20)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 ```
