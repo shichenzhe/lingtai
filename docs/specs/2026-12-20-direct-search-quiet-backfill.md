@@ -1,0 +1,45 @@
+# 检索回表冗余响读的收尾：直连 `memory_search` 回填改静默读（批 N 十级）
+
+> 状态：规格（2026-12-20；基线 main `e225cb94`；分支 `direct-search-quiet-backfill`；实施计划 `docs/superpowers/plans/2026-12-20-direct-search-quiet-backfill.md`；门读数与审查链见 §五）。
+>
+> 起因：批 N 八级规格 `2026-12-19-authz-before-side-effects.md` §七 第 1 条（检索回表逐命中响读的冗余——REST 两处已随批 N 九级闭合）与批 N 九级规格 §七 第 6 条（直连半边留给下一批）。仓库主人 2026-12-20 对批 N 九级的收口报告答「继续」——合并放行、接着清后续账，这一条是其中唯一直接可做的代码项。
+
+## 一、事实（落笔前逐一核过；行号取自基线 main `e225cb94`）
+
+1. 直连形态 `crates/lingtai-mcp/src/direct.rs` 的 `search_as`（`:502`）：取数口是 `self.lt.hybrid_search_outcome(query, &filter, view, 20)`；命中后 `for hit in hits { if let Some(dto) = self.get(&hit.id).await? { out.push(dto) } }`（`:551–555`，注释写明「顺带刷新 last_accessed_at」）。`DirectBackend::get`（`:627`）= `self.lt.get(id)`——响读，会写 `last_accessed_at`。引擎在检索内部已对同一批命中行做过一次异步回写（`touch_hits_async`），所以直连面每条命中多一次同步写。
+2. 改静默不影响 wire：回填产物 `MemoryDto`（`to_dto`，`direct.rs:356`）不带 `last_accessed_at`。
+3. **读权门不在回填里**：工具层 `memory_search`（`crates/lingtai-mcp/src/lib.rs:897`）先 `authorize_scope(p.scope, &guard, Role::Reader)`，再把 `guard.scope_view()` 交给后端；`search_as` 把它作为 `view` 传给 `hybrid_search_outcome`。行级可见性在引擎的检索过滤里判——非超管身份得到 `ScopeView`（`crates/lingtai-identity/src/guard.rs:315`），超管与无鉴权为 `None`（全可见）。`DirectBackend::get` 自身不判任何权。回填取到的行都是引擎按调用方的视图过滤过的命中，回填改静默读不改变谁能看到什么。
+4. 回填不复判 scope（既有性质，本批不动）：检索时刻判过可见性之后、回填取行之前，行可能被迁 scope——改前的响读同样不复判，REST 面的 `hit_rows`（`crates/lingtai-server/src/api/search.rs:536`）也不复判。
+5. 现成的静默读口：后端契约 `MemoryBackend::get_quiet`（批 N 八级加；直连形态 = `self.lt.store.get_memory_quiet(id)`，`direct.rs:632`）。
+6. 全仓响读调用位清点（生产代码 16 处，脚本逐文件扫 `lt.get(` / `.get_memory(` / `backend.get(` / `self.get(`）：除这一处之外都是——响读口自身的实现（store 桥接、`views.rs`、`Lingtai::get`）、REST 单条 GET 缺省分支与写面取行门 `row_for_write`（有读 / 写权的取行算访问）、工具层判权后的取行（`memory_get`、直连提案门 `gated_target`、`DirectBackend::source` 取持有行、`source_view` 下钻 `touch_pointees`——有意触被指向行）、评测的 adopt 注入（有意触访问时刻）、网关形态 `get_quiet` 对 `get` 的委托（批 N 八级 §七 第 7 条的已知边界）。**没有别的回表冗余**。
+7. REST 面的同款做法（批 N 九级，`search.rs:536` 起）：回表抽成 `hit_rows`（逐命中 `get_memory_quiet`，行不在场跳过）；单元用例手工构造 `SearchHit`、不经引擎——不与异步回写赛跑；源码标记断言守逐调用位；端到端用例只锁正向（命中后访问时刻在预算内由回写落库）。
+
+## 二、设计
+
+1. `search_as` 的回填抽成 `DirectBackend::hit_dtos(&self, hits: &[SearchHit]) -> Result<Vec<MemoryDto>>`：逐 id 经 `get_quiet` 回填，行不在场跳过、顺序同命中序——与 REST 面 `hit_rows` 同口径。
+2. 用例（三处各锁一件事）：
+   - **单元**（`direct.rs` 的测试模块，不经引擎）：建两行 → 手工构造命中（含一个不在场的 id）→ `hit_dtos` → 断言顺序与跳过、全部不在场 → 空集、两行的 `last_accessed_at` 仍为空。这是「回填是静默读」的确定性证据。
+   - **源码标记**：`direct.rs` 第一个测试模块之前的源码里不出现 `self.get(&hit.id)`，`search_as` 恰经 `self.hit_dtos(&hits)` 回填一次——逐调用位守卫。
+   - **端到端正向**（新测试目标 `crates/lingtai-mcp/tests/search_recency.rs`）：建行 → 置 active → 检索之前访问时刻为空（前置断言——没有它，等待循环在回写失效时一步不入、照样转绿）→ `search` 命中（夹具自证）→ 10 秒预算内访问时刻落库（引擎的命中回写）。
+3. 文档两语：architecture「谁写 `last_accessed_at`」一条（直连面由「仍多写一次」改成「已静默」）；api 的 MCP `memory_search` 条目补一句；frozen-contracts 加第 19 条（wire 零变化的一处形状不变的行为变化，闭合第 17 条 (c) 与第 18 条 (b) 点名的冗余）；批 N 八级规格 §七 第 1 条、批 N 九级规格 §七 第 6 条标「已闭合」；里程碑两语新行；testing 校准句。
+
+## 三、边界
+
+- 不动 wire、配置、读权门与检索排序；不碰网关形态（`RestBackend::search` 走 REST `/api/search`，已静默）。
+- 不动 `source_view` 的下钻响读（下钻算被指向行一次访问，有意为之）。
+- 回填不复判 scope（§一 第 4 条）。
+- 不做：网关形态带非超管身份时的 `get_quiet` 分叉（批 N 八级 §七 第 7 条）、直连提案路径的角色门（同 §七 第 8 条）。
+
+## 四、验收
+
+- 单元 / 源码标记 / 端到端三条用例先红后绿（红点：实现之前 `hit_dtos` 不存在；源码标记在回填仍是响读时不成立）。
+- 变异四条全部被杀：回填改回响读（单元红）；`search_as` 绕过 `hit_dtos` 内联响读（源码标记红）；行不在场改成报错（单元红）；顺序反转（单元红）。
+- 全量门四段 ALL PASS；较上一校准净增 3 例、测试目标 +1。ui-verify 与 accept-m3 不重跑（`static/`、Web 路由文件、`scripts/`、`integrations/`、配置示例、`Cargo.toml` / `Cargo.lock` 对基线零 diff）。
+
+## 五、门与审查链
+
+（收口时填。）
+
+## 六、后续账
+
+（收口时填；批 N 八级 §七 与批 N 九级 §七 的其余条目不变。）
