@@ -358,6 +358,15 @@ pub fn proposal_kind_of(sources: &[String]) -> Option<(ProposalKind, String)> {
     found
 }
 
+/// 批准在途提案的判定单源（服务层 apply 分支与 REST 批量面共用）：pending
+/// 提案行 × 目标状态 Active 时给出提案类型，其余 `None`。
+pub fn proposal_approval_of(row: &Memory, target: &MemoryStatus) -> Option<ProposalKind> {
+    if *target != MemoryStatus::Active || row.status != MemoryStatus::Pending {
+        return None;
+    }
+    proposal_kind_of(&row.sources).map(|(kind, _)| kind)
+}
+
 /// 是否提案行（目标行嵌套提案检查与门面批准分支共用）。
 pub fn is_proposal_memory(sources: &[String]) -> bool {
     proposal_kind_of(sources).is_some()

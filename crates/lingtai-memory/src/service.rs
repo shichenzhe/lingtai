@@ -11,7 +11,7 @@ use lingtai_store::backend::VersionRow;
 use lingtai_types::model::{
     ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
     NewEvent, NewMemory, ProposalKind, ProposalPatch, is_reserved_proposal_pointer,
-    proposal_kind_of, reserved_proposal_pointer, reserved_proposal_pointer_msg,
+    proposal_approval_of, reserved_proposal_pointer, reserved_proposal_pointer_msg,
 };
 use lingtai_types::reasons;
 
@@ -236,11 +236,10 @@ impl<'a> MemoryService<'a> {
         expected_target_pinned: Option<bool>,
     ) -> Result<Memory> {
         // 提案批准流单点：pending 提案行 × target=Active → 单事务 apply
-        // （返回目标行）；其余转换走既有路径。
-        if status == MemoryStatus::Active
-            && let Some(p) = self.store.memories().get_memory_quiet(id).await?
-            && p.status == MemoryStatus::Pending
-            && let Some((kind, _)) = proposal_kind_of(&p.sources)
+        // （返回目标行）；其余转换走既有路径。判定单源 proposal_approval_of
+        // （REST 批量面据同一函数决定期望键对哪一条生效）。
+        if let Some(p) = self.store.memories().get_memory_quiet(id).await?
+            && let Some(kind) = proposal_approval_of(&p, &status)
         {
             let apply_reason = match kind {
                 ProposalKind::Edit => reasons::EDIT_PROPOSAL_APPLY,
