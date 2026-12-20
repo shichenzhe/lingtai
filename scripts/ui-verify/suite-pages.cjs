@@ -830,13 +830,14 @@ module.exports = async (ctx) => {
     await rpage.click('button[data-batch="active"]');
     await rpage.waitForSelector("#lt-confirm[open]");
     await rpage.click("#lt-confirm [data-ok]");
+    // 提示不分成败样式一并数（通用失败提示此前是成功样式——一并计入条数）
     const tipsNow = () => rpage.waitForFunction(() => {
-      const els = [...document.querySelectorAll("#lt-message .item.err")];
+      const els = [...document.querySelectorAll("#lt-message .item")];
       return els.length ? els.map((e) => e.textContent.trim()) : null;
     }, null, { timeout: 15000 }).then((h) => h.jsonValue()).catch(() => []);
     await tipsNow();
     await rpage.waitForTimeout(300); // 两条提示若同步连发，稳定后再取一次
-    const rvStaleTips = await rpage.$$eval("#lt-message .item.err", (els) => els.map((e) => e.textContent.trim()));
+    const rvStaleTips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
     const rvStaleTag = await rpage.waitForFunction((id) =>
       [...document.querySelectorAll(`tr:has(button[data-id="${id}"]) .lt-tag`)].some((s) => s.textContent.includes("目标已置顶")),
       sCase.p, { timeout: 15000 }).then(() => true).catch(() => false);
@@ -898,6 +899,103 @@ module.exports = async (ctx) => {
     check("审核页：重取期间连点「批准」→ 第二次点得下去、只出一份弹框、一次确认只发一次状态请求、之后不复开",
       second === "clicked" && posts.length === postsBefore + 1 && reopened === 0,
       JSON.stringify({ second, posts: posts.length - postsBefore, reopened }));
+
+    // 跨页选中：选择集跨页保留——不在当前页的选中条目批量前逐条重取后再判
+    //（待审面缺省按修改时间降序：先建的行落在后页）
+    const xOld = await mkProposal("审核页 · 跨页置顶目标", true); // 先建 → 第 2 页
+    let xFill0 = null; // 填充行的第一条（仍在第 1 页——翻回时的在场锚点）
+    for (let i = 0; i < 105; i++) {
+      const id = await mk(`审核页 · 跨页填充 ${i}`);
+      if (i === 0) xFill0 = id;
+    }
+    const xNew = await mkProposal("审核页 · 跨页未置顶目标", false);
+    const xPlain = await mk("审核页 · 跨页普通行");
+    const turnTo = async (dir, id) => {
+      await rpage.click(`button[data-seg="pending"][data-dir="${dir}"]`);
+      await rpage.waitForFunction((x) => !!document.querySelector(`button[data-status="active"][data-id="${x}"]`),
+        id, { timeout: 15000 });
+    };
+    await openReview([xNew.p, xPlain]);
+    await select([xNew.p, xPlain]); // 第 1 页：未置顶目标的提案 + 普通行
+    await turnTo(1, xOld.p); // 第 2 页：置顶目标的提案
+    await select([xOld.p]);
+    await turnTo(-1, xNew.p); // 翻回第 1 页（选择集保留）
+    gets.length = 0;
+    await rpage.click('button[data-batch="active"]');
+    const xConf = await peekDialog();
+    check("审核页：跨页选中的置顶行提案也进知情确认——确认正文点明两类条数、转 danger",
+      xConf.text.includes("将把选中的 3 条记忆置为启用") && xConf.text.includes("其中 2 条是在途提案")
+        && xConf.text.includes("1 条的目标是置顶行，不随批量批准") && xConf.danger === true, JSON.stringify(xConf));
+    check("审核页：跨页批量只重取不在当前页的选中条目（当前页的行不回查）",
+      gets.filter((u) => u === `/api/memories/${xOld.p}`).length === 1
+        && !gets.includes(`/api/memories/${xNew.p}`) && !gets.includes(`/api/memories/${xPlain}`), JSON.stringify(gets));
+    // 取消后选择态保留——再点一次并确认
+    await rpage.click('button[data-batch="active"]');
+    await rpage.waitForSelector("#lt-confirm[open]");
+    await rpage.click("#lt-confirm [data-ok]");
+    await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+      xNew.p, { timeout: 15000 });
+    const xPost = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
+    check("审核页：跨页批量的请求体不含别页的置顶行提案、其余提案带「期望未置顶」；别页那条仍在途、目标未被改写",
+      !!xPost && JSON.stringify([...xPost.body.ids].sort()) === JSON.stringify([xNew.p, xPlain].sort())
+        && xPost.body.expected_target_pinned === false
+        && (await api(`/api/memories/${xOld.p}`)).json.status === "pending"
+        && (await api(`/api/memories/${xOld.t}`)).json.body !== PROPOSAL_BODY
+        && (await api(`/api/memories/${xNew.t}`)).json.body === PROPOSAL_BODY, JSON.stringify(xPost));
+
+    // 危险形态：当前页只选了普通行（批里没有别的提案 → 不带键）——别页选中的
+    // 置顶行提案若漏判，会随批量被直接应用
+    const xPlain2 = await mk("审核页 · 跨页普通行二");
+    await openReview([xPlain2]);
+    await select([xPlain2]);
+    await turnTo(1, xOld.p);
+    await select([xOld.p]);
+    await turnTo(-1, xPlain2);
+    await rpage.click('button[data-batch="active"]');
+    const xConf2 = await peekDialog();
+    await rpage.click('button[data-batch="active"]');
+    await rpage.waitForSelector("#lt-confirm[open]");
+    await rpage.click("#lt-confirm [data-ok]");
+    await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+      xPlain2, { timeout: 15000 });
+    const xPost2 = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
+    check("审核页：当前页只选普通行时，别页选中的置顶行提案不进不带键的批量——仍在途、目标未被改写",
+      xConf2.text.includes("1 条的目标是置顶行，不随批量批准") && xConf2.danger === true
+        && !!xPost2 && JSON.stringify(xPost2.body.ids) === JSON.stringify([xPlain2])
+        && xPost2.body.expected_target_pinned === undefined
+        && (await api(`/api/memories/${xOld.p}`)).json.status === "pending"
+        && (await api(`/api/memories/${xOld.t}`)).json.body !== PROPOSAL_BODY,
+      JSON.stringify({ xConf2, xPost2 }));
+
+    // 重取失败 → 整批不发（状态未知的行不进批量）。前置：别页那条提案仍在
+    // 待审面（上一条断言若已红——它被应用掉了——这里直接判红，不截断后面的段）
+    const xStill = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
+    const postsBeforeX = posts.length;
+    let xFailTip = null;
+    let xFailDialog = -1;
+    if (xStill) {
+      await turnTo(1, xOld.p);
+      await select([xOld.p]);
+      await turnTo(-1, xFill0);
+      const xFailPath = `/api/memories/${xOld.p}`;
+      allow4xx.add(xFailPath); // 有意制造的 500：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+      let xArm = true;
+      await rpage.route(`**/api/memories/${xOld.p}`, async (route) => {
+        if (!xArm || route.request().method() !== "GET") { await route.continue(); return; }
+        xArm = false;
+        await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "reread probe" }) });
+      });
+      await rpage.click('button[data-batch="active"]');
+      xFailTip = await errTip();
+      xFailDialog = await rpage.$$eval("#lt-confirm[open]", (d) => d.length);
+      await rpage.unroute(`**/api/memories/${xOld.p}`);
+      allow4xx.delete(xFailPath);
+    }
+    check("审核页：不在当前页的选中条目重取失败 → 整批不发（提示、不出确认框、未发批量请求）",
+      xStill && /读取失败——未执行批量/.test(xFailTip ?? "") && xFailDialog === 0
+        && posts.length === postsBeforeX
+        && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
+      JSON.stringify({ xStill, xFailTip, xFailDialog, posts: posts.length - postsBeforeX }));
     await rpage.context().close();
     // 9) 裁决队列：置顶旧条被新条压过的矛盾对——冲突无 REST 写入口，沿实体图
     // 先例停服直插 sqlite 再起服；展开后置顶旧条栏带「置顶行」tag、新条栏无
