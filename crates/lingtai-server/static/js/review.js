@@ -17,6 +17,9 @@ const state = {
   pending: seg(), conflicts: seg(), queue: seg(),
   // pending 段批量选择集（M101 C2——checkbox 批量批准/驳回）
   selected: new Set(),
+  // 批量流程核对选中条目的期间（重取不在当前页的选中条目）：两个批量按钮
+  // 禁用，批量入口单飞
+  batchBusy: false,
   // M107/R7-A 键盘流：qexp = 展开对比的 conflict id；kbd = 键盘选中
   // open 行 id；pre = 预选动作 {cid, action, keep}（1/2/d 预选、Enter 执行）
   qexp: null,
@@ -25,7 +28,6 @@ const state = {
 };
 // 批准流程的点击序号：弹框前有一次重取的 await，只认最后一次点击
 let approveSeq = 0;
-let batchSeq = 0; // 批量流程里「重取不在当前页的选中条目」期间的让位序号
 
 const app = init({
   active: "/app/review", area: t("common.area.default"), crumb: t("rev.crumb"),
@@ -125,8 +127,9 @@ function memCard(title, sg, key, page, extraNote, selectable) {
   ${selectable ? `
   <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
     <span class="text-body-3">${t("rev.batch.selected", { n: state.selected.size })}</span>
-    <button class="lt-btn sm primary" data-batch="active" ${state.selected.size ? "" : "disabled"}>${t("rev.batch.approve")}</button>
-    <button class="lt-btn sm danger" data-batch="archived" ${state.selected.size ? "" : "disabled"}>${t("rev.batch.archive")}</button>
+    ${state.batchBusy ? `<span class="text-body-3" data-batch-checking><span class="spin" style="display:inline-block; vertical-align:-2px; width:11px; height:11px"></span> ${t("rev.batch.checking")}</span>` : ""}
+    <button class="lt-btn sm primary" data-batch="active" ${state.selected.size && !state.batchBusy ? "" : "disabled"}>${t("rev.batch.approve")}</button>
+    <button class="lt-btn sm danger" data-batch="archived" ${state.selected.size && !state.batchBusy ? "" : "disabled"}>${t("rev.batch.archive")}</button>
   </div>` : ""}
 </div>`;
 }
@@ -321,43 +324,83 @@ async function setStatus(id, status) {
   });
 }
 
-// pending 段批量批准/驳回（M101 C2）：status-batch 恒 200 语义——
-// 部分失败逐条上报（fail 计数 + 前若干条 error 文案）；一页最多
-// PAGE=100 行恰为服务端 BATCH_LIMIT=100，选中超限防御性截断。
-async function batchSetStatus(status) {
-  let ids = [...state.selected];
-  if (!ids.length) return;
-  if (ids.length > 100) {
-    message(t("rev.batch.toomany", { n: ids.length }));
-    return;
+// 不在当前页行里、也还没重取到的选中条目（选择集跨页保留）
+function offPageSelected(rows) {
+  const onPage = new Set(state.pending.rows.map((m) => m.id));
+  return [...state.selected].filter((id) => !onPage.has(id) && !rows.has(id));
+}
+
+// 批量前重取不在当前页的选中条目：并行读，读到的行按 id 回表。404 = 行已不在
+//（读接口「不存在 404；403 只对在场条目出」）——从选择集里清掉、计入 gone 后跳过：
+// 别页的行已不在待审面就渲染不出它的勾选框，留着会让每次批量都读失败，直到整页
+// 刷新。其它失败抛出，由调用方整批不发（状态未知的行不进批量）。读完按当时的
+// 选择集再算一遍没读过的别页选中条目，直到没有——核对期间新勾选的别页行补读；
+// 每一轮要么读到一个行、要么移出一个行、要么抛出，必然收敛。
+async function rereadOffPage() {
+  const rows = new Map();
+  let gone = 0;
+  for (let todo = offPageSelected(rows); todo.length; todo = offPageSelected(rows)) {
+    const got = await Promise.all(todo.map((id) =>
+      api(`/api/memories/${encodeURIComponent(id)}`).then((m) => [id, m], (e) => [id, e])));
+    for (const [id, r] of got) {
+      if (!(r instanceof Error)) rows.set(id, r);
+      else if (r.status === 404) {
+        state.selected.delete(id);
+        gone++;
+      } else throw r;
+    }
   }
+  return { rows, gone };
+}
+
+// 确认正文里点名用：行标题（缺标题取正文头，同列表行），超过 24 字截断；
+// 最多列三条，多了带总数
+function namesOf(rows) {
+  const names = rows.slice(0, 3).map((m) => {
+    const s = m.title?.trim() || (m.body ?? "").slice(0, 46) || t("rev.untitled");
+    return s.length > 24 ? `${s.slice(0, 24)}…` : s;
+  });
+  return rows.length > 3
+    ? t("rev.batch.pinned.more", { titles: names.join(t("rev.batch.pinned.sep")), n: rows.length })
+    : names.join(t("rev.batch.pinned.sep"));
+}
+
+// pending 段批量批准/驳回（M101 C2）：status-batch 恒 200 语义——
+// 部分失败逐条上报（fail 计数 + 前若干条 error 文案）；单批上限 100 数的是
+// 实际发出的条数（批准时在剔除之后判）。
+async function batchSetStatus(status) {
+  if (!state.selected.size || state.batchBusy) return; // 核对期间单飞
   const conf = status === "active"
-    ? { title: t("rev.batch.approve.title"), body: t("rev.batch.approve.body", { n: ids.length }), okText: t("rev.batch.approve.ok") }
-    : { title: t("rev.batch.archive.title"), body: t("rev.batch.archive.body", { n: ids.length }), danger: true, okText: t("rev.batch.archive.ok") };
-  // 批准时的在途提案（详情页同口径的知情确认，批量的形态）：目标置顶的不随
-  // 批量——置顶行上的提案恒留人审，逐条点行内「批准」或打开详情页裁决；其余
-  // 随批量并声明「确认时目标未置顶」，确认期间目标被置顶的由服务端逐条答 stale
+    ? { title: t("rev.batch.approve.title"), body: "", okText: t("rev.batch.approve.ok") }
+    : { title: t("rev.batch.archive.title"), body: t("rev.batch.archive.body", { n: state.selected.size }), danger: true, okText: t("rev.batch.archive.ok") };
+  let ids;
   let expected;
   if (status === "active") {
-    // 选择集跨页保留：不在当前页行里的选中条目批量前逐条重取后再判（当前页
-    // 的行用加载时的置顶位）；读不到就整批不发——状态未知的行不进批量
-    const onPage = state.pending.rows.filter((m) => state.selected.has(m.id));
-    const onPageIds = new Set(onPage.map((m) => m.id));
-    const offPage = ids.filter((id) => !onPageIds.has(id));
-    const seq = ++batchSeq;
-    const offRows = [];
-    for (const id of offPage) {
-      const m = await api(`/api/memories/${encodeURIComponent(id)}`).catch(() => null);
-      if (seq !== batchSeq) return; // 重取期间又被更新的一次批量点击取代
-      if (!m) {
-        message(t("rev.batch.reread.fail"), false);
-        return;
-      }
-      offRows.push(m);
+    // 批准时的在途提案（详情页同口径的知情确认，批量的形态）：目标置顶的不随
+    // 批量——置顶行上的提案恒留人审，逐条点行内「批准」或打开详情页裁决；其余
+    // 随批量并声明「确认时目标未置顶」，确认期间目标被置顶的由服务端逐条答 stale。
+    // 不在当前页的选中条目批量前重取后再判（当前页的行用加载时的置顶位）；
+    // 核对期间两个批量按钮禁用
+    state.batchBusy = true;
+    render();
+    let rows;
+    let gone;
+    try {
+      ({ rows, gone } = await rereadOffPage());
+    } catch {
+      message(t("rev.batch.reread.fail"), false);
+      return;
+    } finally {
+      state.batchBusy = false;
+      render();
     }
-    // 已有弹框开着（另一份流程已到确认）：这份让位
-    if (offPage.length && document.querySelector("dialog[open]")) return;
-    const props = [...onPage, ...offRows].filter(isLiveProposal);
+    if (gone) message(t("rev.batch.gone", { n: gone }), false);
+    // 已有弹框开着（重取期间别的流程到了确认）：这份让位
+    if (document.querySelector("dialog[open]")) return;
+    ids = [...state.selected]; // 以重取完成后的选择集为准（核对期间取消勾选的不进批量）
+    const byId = new Map(state.pending.rows.map((m) => [m.id, m]));
+    for (const m of rows.values()) byId.set(m.id, m);
+    const props = ids.map((id) => byId.get(id)).filter(isLiveProposal);
     const pinnedProps = props.filter((m) => m.proposal_target_pinned === true);
     if (pinnedProps.length) {
       const skip = new Set(pinnedProps.map((m) => m.id));
@@ -366,15 +409,32 @@ async function batchSetStatus(status) {
         message(t("rev.batch.pinned.skip", { n: pinnedProps.length }), false);
         return;
       }
-      conf.body = t("rev.batch.approve.body", { n: ids.length }); // 第一行报实际发出的条数（被排除的不计）
     }
-    // 第二行只报实际随批的在途提案（被排除的不计）——与第一行同一口径
-    if (props.length > pinnedProps.length) conf.body += `\n${t("rev.batch.proposal.tip", { n: props.length - pinnedProps.length })}`;
+    if (ids.length > 100) {
+      message(t("rev.batch.toomany", { n: ids.length }));
+      return;
+    }
+    conf.body = t("rev.batch.approve.body", { n: ids.length }); // 第一行报实际发出的条数（被排除的不计）
+    // 随批的在途提案按类分报——改写与下线轻重不同，各报一行，没有的那类不出
+    const sent = new Set(ids);
+    const batchProps = props.filter((m) => sent.has(m.id));
+    const edits = batchProps.filter((m) => m.proposal_kind !== "deprecate").length;
+    const retires = batchProps.length - edits;
+    if (edits) conf.body += `\n${t("rev.batch.proposal.edit", { n: edits })}`;
+    if (retires) conf.body += `\n${t("rev.batch.proposal.deprecate", { n: retires })}`;
     if (pinnedProps.length) {
+      // 被排除的条数一行、点名一行（最多三条，多了带总数）
       conf.body += `\n${t("rev.batch.pinned.skip", { n: pinnedProps.length })}`;
+      conf.body += `\n${t("rev.batch.pinned.names", { titles: namesOf(pinnedProps) })}`;
       conf.danger = true;
     }
-    if (props.length > pinnedProps.length) expected = { expected_target_pinned: false };
+    if (batchProps.length) expected = { expected_target_pinned: false };
+  } else {
+    ids = [...state.selected];
+    if (ids.length > 100) {
+      message(t("rev.batch.toomany", { n: ids.length }));
+      return;
+    }
   }
   if (!(await confirmAction(conf))) return;
   await guard(async () => {
