@@ -637,6 +637,228 @@ module.exports = async (ctx) => {
       reenable.text.includes("状态转为启用") && !reenable.text.includes("改写目标") && reenable.danger === false,
       JSON.stringify(reenable));
     await page.context().close();
+    // 10) 审核页批准入口的知情确认（批 N 十一级）：单条批准在途提案 = 详情页
+    // 同一份确认（点明目标与置顶态、目标置顶转 danger、请求带前置条件键）；
+    // 普通待审行不带键；409 提示并重读；批量批准——目标置顶的提案不进批量、
+    // 其余提案带「期望未置顶」、确认期间目标被置顶的逐条 stale 并提示
+    const tPlain = await mk("审核页 · 未置顶目标的提案目标");
+    await approve(tPlain);
+    const prPlain = await api(`/api/memories/${tPlain}/edit-proposal`, {
+      method: "POST",
+      body: JSON.stringify({ body: "审核页单条批准验证的提案修改内容，长度足够通过校验" }),
+    });
+    if (prPlain.status >= 300) throw new Error("proposal seed failed " + prPlain.status + " " + prPlain.text);
+    const plain2 = await mk("审核页 · 普通待审行");
+    const rpage = await newPage(browser, "review-approve");
+    await rpage.goto(base + `/?token=${rootTok}`);
+    await rpage.waitForSelector(".lt-sider nav");
+    const posts = [];
+    const gets = [];
+    rpage.on("request", (req) => {
+      if (req.method() === "GET") gets.push(req.url().replace(base, ""));
+      if (req.method() === "POST" && /\/api\/memories\/(status-batch|[^/]+\/status)$/.test(req.url())) {
+        posts.push({ url: req.url().replace(base, ""), body: JSON.parse(req.postData() ?? "{}") });
+      }
+    });
+    // 审核页加载到指定行都在场（待审段按页取）
+    const openReview = async (ids) => {
+      await rpage.goto(base + "/app/review");
+      await rpage.waitForSelector("td.rowlink");
+      await rpage.waitForFunction((want) => want.every((id) =>
+        document.querySelector(`button[data-status="active"][data-id="${id}"]`)), ids, { timeout: 15000 });
+    };
+    // 读当前打开的确认框 → 取消（不发请求）；peekConfirm = 点某行的「批准」+ 读
+    const peekDialog = async () => {
+      await rpage.waitForSelector("#lt-confirm[open]");
+      const out = {
+        text: await rpage.textContent("#lt-confirm .lt-confirm-text"),
+        danger: await rpage.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
+        ok: await rpage.$eval("#lt-confirm [data-ok]", (b) => b.textContent.trim()),
+      };
+      await rpage.click("#lt-confirm [data-cancel]");
+      await rpage.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+      return out;
+    };
+    const peekConfirm = async (id) => {
+      await rpage.click(`button[data-status="active"][data-id="${id}"]`);
+      return peekDialog();
+    };
+    // 点「批准」→ 确认 → 等该行离开待审面
+    const approveRow = async (id) => {
+      await rpage.click(`button[data-status="active"][data-id="${id}"]`);
+      await rpage.waitForSelector("#lt-confirm[open]");
+      await rpage.click("#lt-confirm [data-ok]");
+      await rpage.waitForFunction((x) => !document.querySelector(`button[data-status="active"][data-id="${x}"]`),
+        id, { timeout: 15000 });
+    };
+    // 轻提示（2.8 秒后自动移除——等待与取文本是同一次页面内求值）
+    const errTip = () => rpage.waitForFunction(() =>
+      document.querySelector("#lt-message .item.err")?.textContent ?? null, null, { timeout: 15000 })
+      .then((h) => h.jsonValue()).catch(() => "");
+    const PROPOSAL_BODY = "审核页批量批准验证的提案修改内容，长度足够通过校验";
+    // 建一条 active 目标（按需置顶）并对它提一条 edit 提案
+    const mkProposal = async (title, pinned) => {
+      const t = await mk(title);
+      await approve(t);
+      if (pinned) await patchPin(t, true);
+      const r = await api(`/api/memories/${t}/edit-proposal`, { method: "POST", body: JSON.stringify({ body: PROPOSAL_BODY }) });
+      if (r.status >= 300) throw new Error("proposal seed failed " + r.status + " " + r.text);
+      return { t, p: r.json.id };
+    };
+    await openReview([pr.json.id, prPlain.json.id, plain2]);
+    gets.length = 0;
+    const rvPlain = await peekConfirm(prPlain.json.id);
+    check("审核页：单条批准在途提案 → 确认正文点明目标、确认键为「批准」、未置顶不转 danger；弹框前重取本行、不回查目标行",
+      rvPlain.text.includes(`批准将改写目标 #${tPlain}`) && !rvPlain.text.includes("已置顶")
+        && rvPlain.ok === "批准" && rvPlain.danger === false
+        && gets.filter((u) => u === `/api/memories/${prPlain.json.id}`).length === 1
+        && !gets.includes(`/api/memories/${tPlain}`),
+      JSON.stringify({ rvPlain, gets }));
+    await approveRow(prPlain.json.id);
+    check("审核页：单条批准在途提案的请求体带确认时看到的置顶态（未置顶）",
+      JSON.stringify(posts.at(-1)) === JSON.stringify({ url: `/api/memories/${prPlain.json.id}/status`,
+        body: { status: "active", expected_target_pinned: false } }), JSON.stringify(posts.at(-1)));
+    const rvPinned = await peekConfirm(pr.json.id);
+    check("审核页：单条批准目标置顶的提案 → 确认正文点明目标与置顶态、转 danger",
+      rvPinned.text.includes(`批准将改写目标 #${tTarget}`) && rvPinned.text.includes("已置顶")
+        && rvPinned.danger === true && rvPinned.ok === "批准", JSON.stringify(rvPinned));
+    await approveRow(pr.json.id);
+    check("审核页：知情批准置顶行上的提案 → 请求体带 expected_target_pinned: true、提案应用",
+      JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active", expected_target_pinned: true })
+        && (await api(`/api/memories/${tTarget}`)).json.body === "提案修改后的全新内容，长度足够通过校验",
+      JSON.stringify(posts.at(-1)));
+    const rvRow = await peekConfirm(plain2);
+    check("审核页：普通待审行走通用确认文案、不提目标、不转 danger",
+      rvRow.text.includes("批准生效") && !rvRow.text.includes("改写目标") && rvRow.danger === false, JSON.stringify(rvRow));
+    await approveRow(plain2);
+    check("审核页：普通待审行的批准请求体不带前置条件键（wire 逐位不变）",
+      JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active" }), JSON.stringify(posts.at(-1)));
+
+    // 409：弹框前重取说「未置顶」，重取到确认之间目标被置顶——带确认时看到的
+    // 置顶态发出去，服务端答 409，页面提示并重读本页
+    const rvRace = await mkProposal("审核页 · 竞态目标", false);
+    await openReview([rvRace.p]);
+    let rvRaceArmed = true;
+    await rpage.route(`**/api/memories/${rvRace.p}`, async (route) => {
+      if (!rvRaceArmed || route.request().method() !== "GET") { await route.continue(); return; }
+      rvRaceArmed = false;
+      const resp = await route.fetch();
+      await patchPin(rvRace.t, true);
+      await route.fulfill({ response: resp });
+    });
+    let rvRaceStatus = 0;
+    const rvOnRace = async (resp) => {
+      if (resp.request().method() === "POST" && resp.url().endsWith(`/api/memories/${rvRace.p}/status`)) rvRaceStatus = resp.status();
+    };
+    rpage.on("response", rvOnRace);
+    const rvRacePath = `/api/memories/${rvRace.p}/status`;
+    allow4xx.add(rvRacePath); // 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+    await rpage.click(`button[data-status="active"][data-id="${rvRace.p}"]`);
+    await rpage.waitForSelector("#lt-confirm[open]");
+    const rvRaced = await rpage.textContent("#lt-confirm .lt-confirm-text");
+    await rpage.click("#lt-confirm [data-ok]");
+    const rvRaceTip = await errTip();
+    const rvRaceTag = await rpage.waitForFunction((id) =>
+      [...document.querySelectorAll(`tr:has(button[data-id="${id}"]) .lt-tag`)].some((s) => s.textContent.includes("目标已置顶")),
+      rvRace.p, { timeout: 15000 }).then(() => true).catch(() => false);
+    rpage.off("response", rvOnRace);
+    await rpage.unroute(`**/api/memories/${rvRace.p}`);
+    allow4xx.delete(rvRacePath);
+    check("审核页：重取到确认之间目标被置顶 → 批准请求带确认时看到的置顶态、服务端答 409",
+      !rvRaced.includes("已置顶") && rvRaceStatus === 409
+        && JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active", expected_target_pinned: false }),
+      JSON.stringify({ rvRaceStatus, rvRaced, post: posts.at(-1) }));
+    check("审核页：409 → 页面提示置顶状态已变并重读本页（行上带「目标已置顶」tag）",
+      /置顶状态已变化/.test(rvRaceTip ?? "") && rvRaceTag, JSON.stringify({ rvRaceTip, rvRaceTag }));
+
+    // 批量批准：目标置顶的提案不进批量（留在待审面）、其余提案带「期望未置顶」
+    const select = async (ids) => { for (const id of ids) await rpage.check(`input[data-sel="${id}"]`); };
+    const plain3 = await mk("审核页 · 批量普通行");
+    const bPlain = await mkProposal("审核页 · 批量未置顶目标", false);
+    const bPinned = await mkProposal("审核页 · 批量置顶目标", true);
+    await openReview([plain3, bPlain.p, bPinned.p]);
+    await select([plain3, bPlain.p, bPinned.p]);
+    await rpage.click('button[data-batch="active"]');
+    const batchConf = await peekDialog();
+    check("审核页：批量批准的确认正文报在途提案条数与置顶行提案条数、转 danger",
+      batchConf.text.includes("将把选中的 3 条记忆置为启用") && batchConf.text.includes("其中 2 条是在途提案")
+        && batchConf.text.includes("1 条的目标是置顶行，不随批量批准") && batchConf.danger === true, JSON.stringify(batchConf));
+    // 取消后选中态保留（选择集在页面状态里）——再点一次并确认
+    await rpage.click('button[data-batch="active"]');
+    await rpage.waitForSelector("#lt-confirm[open]");
+    await rpage.click("#lt-confirm [data-ok]");
+    await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`), bPlain.p, { timeout: 15000 });
+    const batchPost = posts.filter((p) => p.url === "/api/memories/status-batch").at(-1);
+    check("审核页：批量批准的请求体不含置顶行上的提案、其余提案带「期望未置顶」",
+      !!batchPost && [...batchPost.body.ids].sort().join() === [plain3, bPlain.p].sort().join()
+        && batchPost.body.expected_target_pinned === false && batchPost.body.status === "active",
+      JSON.stringify(batchPost));
+    // 重读后置顶行上的提案回到待审面（软等待：被应用了就是断言红，不截断后面的断言）
+    const stayed = await rpage.waitForFunction((id) => !!document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+      bPinned.p, { timeout: 15000 }).then(() => true, () => false);
+    const stillPinned = await api(`/api/memories/${bPinned.p}`);
+    const bTarget = await api(`/api/memories/${bPlain.t}`);
+    const qTarget = await api(`/api/memories/${bPinned.t}`);
+    check("审核页：批量后置顶行上的提案仍在待审面与在途、目标未被改写；未置顶目标的提案已应用",
+      stayed && stillPinned.json.status === "pending" && qTarget.json.body !== PROPOSAL_BODY && bTarget.json.body === PROPOSAL_BODY,
+      JSON.stringify({ stayed, status: stillPinned.json.status, q: qTarget.json.body, b: bTarget.json.body }));
+
+    // 批量 stale：加载后目标才被置顶——确认时行数据仍是「未置顶」，服务端对该条
+    // 答 stale，页面单独提示并重读（行上带「目标已置顶」tag）
+    const sCase = await mkProposal("审核页 · 批量竞态目标", false);
+    await openReview([sCase.p]);
+    await patchPin(sCase.t, true);
+    await select([sCase.p]);
+    await rpage.click('button[data-batch="active"]');
+    const rvStaleConf = await peekDialog();
+    await rpage.click('button[data-batch="active"]');
+    await rpage.waitForSelector("#lt-confirm[open]");
+    await rpage.click("#lt-confirm [data-ok]");
+    const rvStaleTip = await errTip();
+    const rvStaleTag = await rpage.waitForFunction((id) =>
+      [...document.querySelectorAll(`tr:has(button[data-id="${id}"]) .lt-tag`)].some((s) => s.textContent.includes("目标已置顶")),
+      sCase.p, { timeout: 15000 }).then(() => true).catch(() => false);
+    check("审核页：批量批准的确认正文报在途提案条数、目标未置顶不转 danger",
+      rvStaleConf.text.includes("其中 1 条是在途提案") && !rvStaleConf.text.includes("不随批量批准") && rvStaleConf.danger === false,
+      JSON.stringify(rvStaleConf));
+    check("审核页：批量里确认期间目标被置顶 → 该条 stale、页面单独提示并重读（提案仍在途）",
+      /1 条的目标置顶状态已变化/.test(rvStaleTip ?? "") && rvStaleTag
+        && (await api(`/api/memories/${sCase.p}`)).json.status === "pending", JSON.stringify({ rvStaleTip, rvStaleTag }));
+
+    // 下线类提案的动词（批准 = 下线目标行，不是「改写」）
+    const tDep = await mk("审核页 · 下线提案目标");
+    await approve(tDep);
+    const prDep = await api(`/api/memories/${tDep}/deprecate-proposal`, { method: "POST",
+      body: JSON.stringify({ reason: "内容过时应废弃" }) });
+    if (prDep.status >= 300) throw new Error("proposal seed failed " + prDep.status + " " + prDep.text);
+    await openReview([prDep.json.id]);
+    const rvOnDep = await peekConfirm(prDep.json.id);
+    check("审核页：下线类提案的确认正文是「下线目标」、不是「改写」",
+      rvOnDep.text.includes(`批准将下线目标 #${tDep}`) && !rvOnDep.text.includes("改写"), JSON.stringify(rvOnDep));
+
+    // 重入保护：把弹框前重取扣住，期间连点两次「批准」→ 只出一份弹框，取消后
+    // 不复开、未发请求（改动前：第一份弹框立刻打开并罩住页面，第二次点击点不下去）
+    let depGate;
+    const depHold = new Promise((r) => { depGate = r; });
+    await rpage.route(`**/api/memories/${prDep.json.id}`, async (route) => {
+      if (route.request().method() !== "GET") { await route.continue(); return; }
+      await depHold; await route.continue();
+    });
+    const postsBefore = posts.length;
+    const depSel = `button[data-status="active"][data-id="${prDep.json.id}"]`;
+    await rpage.click(depSel);
+    const second = await rpage.click(depSel, { timeout: 5000 })
+      .then(() => "clicked", (e) => `blocked: ${String(e.message).split("\n")[0]}`);
+    depGate();
+    const rvTwice = await peekDialog();
+    await rpage.waitForTimeout(600);
+    const reopened = await rpage.$$eval("dialog[open]", (d) => d.length);
+    // 路由不在放行后撤：处理函数还在途时 unroute 会让路由被自动处理
+    await rpage.unroute(`**/api/memories/${prDep.json.id}`);
+    check("审核页：重取期间连点「批准」→ 只出一份弹框（取消后不复开）、未发请求",
+      second === "clicked" && reopened === 0 && posts.length === postsBefore,
+      JSON.stringify({ second, reopened, posts: posts.length - postsBefore, dialog: rvTwice }));
+    await rpage.context().close();
     // 9) 裁决队列：置顶旧条被新条压过的矛盾对——冲突无 REST 写入口，沿实体图
     // 先例停服直插 sqlite 再起服；展开后置顶旧条栏带「置顶行」tag、新条栏无
     const cLeft = await mk("裁决 · 置顶旧条");
@@ -653,6 +875,12 @@ module.exports = async (ctx) => {
     await qpage.waitForSelector(".lt-sider nav");
     await qpage.goto(base + "/app/review");
     await qpage.waitForSelector(`button[data-qexp="${CID}"]`);
+    // 展开前：行内 id 单元格对置顶的一侧带「置顶行」tag（键盘流不展开也能看到）
+    const rowPins = await qpage.$$eval(`tr[data-cid="${CID}"] td:nth-child(3) .lt-tag`, (ts) =>
+      ts.map((x) => ({ text: x.textContent.trim(), tip: x.title })));
+    check("裁决队列：未展开的行内置顶一侧带「置顶行」tag（键盘流可见）",
+      rowPins.length === 1 && rowPins[0].text.includes("置顶行") && rowPins[0].tip === "人工置顶的常驻行",
+      JSON.stringify(rowPins));
     await qpage.click(`button[data-qexp="${CID}"]`);
     const sides = await (
       await qpage.waitForFunction((cid) => {
