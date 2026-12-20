@@ -418,7 +418,7 @@
 - Modify: `docs/architecture.md`、`docs/architecture.zh-CN.md`（排序公式的 Δdays 定义与 recency 定性；保留期豁免的描述；§10「谁写 `last_accessed_at`」一条里去掉 REST 检索回表的冗余读、补「回表静默」）
 - Modify: `docs/api.md`、`docs/api.zh-CN.md`（`/api/search` 条目：命中行的访问时刻由引擎命中回写）
 - Modify: `docs/configuration.md`、`docs/configuration.zh-CN.md`（`search.recency_weight` 一行：recency 锚点 = 最近访问与创建时间的较晚者）
-- Modify: `docs/testing.md`、`docs/testing.zh-CN.md`（§1.4 补 `LINGTAI_EVAL_RETRIEVAL_DUMP`；§2 新小节记本批 A/B 读数；全量标准校准句）
+- Modify: `docs/testing.md`、`docs/testing.zh-CN.md`（§1.4 补 `LINGTAI_EVAL_RETRIEVAL_DUMP`；§1.5 每臂副本铁律补「锚点也读写入时刻」的做法；§2.6 的检索不稳定机理段补 2026-12-20 更新——任务 2 审查的跨任务面提示，对码时补进本清单；§2 新小节记本批 A/B 读数；全量标准校准句）
 - Modify: `docs/deployment.md`、`docs/deployment.zh-CN.md`（保留期豁免口径，若该处有描述）
 - Modify: `docs/frozen-contracts.md`、`docs/frozen-contracts.zh-CN.md`（第 18 条：recency 锚点、检索回表静默读、保留期豁免按属主绑定）
 - Modify: `docs/specs/README.md`（新规格行）、`docs/milestones.md`、`docs/milestones.zh-CN.md`（新行）

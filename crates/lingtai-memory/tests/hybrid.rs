@@ -2799,6 +2799,23 @@ fn age_write_times(dir: &std::path::Path, id: &str, days_ago: i64) {
     assert_eq!(n, 1, "恰回拨这一行");
 }
 
+/// 把库里**全部**行的写入时间回拨 3650 天（recency 加成在 f32 下恰为 0.0）。
+/// 跨实例逐位比分的用例用：recency 锚点读写入时刻，两个实例各在自己的
+/// 墙钟时刻落库，「落库到检索隔了几秒」又各自不同——不回拨的话两实例的
+/// 加成在末位上不等，逐位比对按时序偶红（实测约七分之一）。
+fn age_all_write_times(dir: &std::path::Path) {
+    let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+    let old = (chrono::Utc::now() - chrono::Duration::days(3650))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let n = conn
+        .execute(
+            "UPDATE memories SET created_at = ?1, modified_at = ?1",
+            rusqlite::params![old],
+        )
+        .unwrap();
+    assert!(n >= 2, "语料至少两行，实际回拨 {n} 行");
+}
+
 /// 同 RRF 分平手语料（hybrid 融合路）：A 仅 BM25 路 rank1（正文含查询
 /// 短语、无向量行 → 向量路不可见），B 仅向量路 rank1（零 BM25 词重叠、
 /// 向量近查询）→ 各 1/61 精确平手，融合序 a 路（BM25）在前。conf 双参。
@@ -3195,7 +3212,9 @@ async fn hybrid_type_weights_combined_with_search_weights_full_identity() {
 /// （rrf 快照 / 因子分解 / final_score）全同。search_weights 关
 ///（core 缺省）与开（serve 缺省 0.1/0/τ30）两态都验：循环内乘 1
 /// 不漂移；「循环内乘 1」进块路径（weights 关 + type identity 时
-/// 整块短路，与 M36 前路径相同）。
+/// 整块短路，与 M36 前路径相同）。开权重的那一半跨实例逐位比分，
+/// 两库的写入时间先回拨十年——recency 锚点读写入时刻，加成须恰为
+/// 0.0 两实例的因子才逐位相同（`age_all_write_times`）。
 #[tokio::test]
 async fn hybrid_type_weights_identity_is_byte_identical() {
     // 同实例两跑（search_weights 全 0：recency 因子关，touch 回写
@@ -3231,7 +3250,11 @@ async fn hybrid_type_weights_identity_is_byte_identical() {
         confidence_weight: 0.0,
         recency_tau_days: 30.0,
     };
-    let (lt_plain, _d1, _, _) = type_seed(0.9, 0.9).await;
+    // 两库的写入时间都回拨十年：recency 锚点读写入时刻，不回拨的话
+    // 加成随「落库到检索隔了几秒」在末位上变、逐位比对偶红；回拨后
+    // 加成恰为 0.0，位级比分的对象仍只是「进块 ×1」本身
+    let (lt_plain, d1, _, _) = type_seed(0.9, 0.9).await;
+    age_all_write_times(d1.path());
     lt_plain.apply_search_tuning(SearchTuning {
         search_weights: w,
         ..lt_plain.search_tuning()
@@ -3240,7 +3263,8 @@ async fn hybrid_type_weights_identity_is_byte_identical() {
         .hybrid_search_explain(QUERY, &MemFilter::default(), None, 10)
         .await
         .unwrap();
-    let (lt_id, _d2, _, _) = type_seed(0.9, 0.9).await;
+    let (lt_id, d2, _, _) = type_seed(0.9, 0.9).await;
+    age_all_write_times(d2.path());
     lt_id.apply_search_tuning(SearchTuning {
         search_weights: w,
         ..lt_id.search_tuning()
@@ -3387,7 +3411,10 @@ async fn pure_bm25_type_weights_identity_is_byte_identical() {
         confidence_weight: 0.0,
         recency_tau_days: 30.0,
     };
-    let (lt_plain, _d1, _, _) = pure_bm25_type_seed().await;
+    // 两库的写入时间都回拨十年（同上：recency 锚点读写入时刻，跨实例
+    // 逐位比对要先让加成恰为 0.0）
+    let (lt_plain, d1, _, _) = pure_bm25_type_seed().await;
+    age_all_write_times(d1.path());
     lt_plain.apply_search_tuning(SearchTuning {
         search_weights: w,
         ..lt_plain.search_tuning()
@@ -3396,7 +3423,8 @@ async fn pure_bm25_type_weights_identity_is_byte_identical() {
         .hybrid_search_explain("连接", &MemFilter::default(), None, 10)
         .await
         .unwrap();
-    let (lt_id, _d2, _, _) = pure_bm25_type_seed().await;
+    let (lt_id, d2, _, _) = pure_bm25_type_seed().await;
+    age_all_write_times(d2.path());
     lt_id.apply_search_tuning(SearchTuning {
         search_weights: w,
         ..lt_id.search_tuning()
