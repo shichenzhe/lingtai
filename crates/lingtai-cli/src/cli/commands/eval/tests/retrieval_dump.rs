@@ -81,8 +81,17 @@ fn retrieval_dump_is_written_only_when_asked() {
         assert_eq!(lines.len(), ds.cases.len(), "每道打分的查询一行：{text}");
         for (i, line) in lines.iter().enumerate() {
             let v: serde_json::Value = serde_json::from_str(line).expect("每行独立 JSON");
-            assert_eq!(v["idx"], i, "idx 自 0 连续");
-            assert!(v["gold"].is_array(), "{line}");
+            assert_eq!(
+                v["idx"], i,
+                "没有跳过的题：idx 就是源数据集的行下标、自 0 连续"
+            );
+            // 与源数据集的行对齐：这一行的子集名与 gold 条数就是第 i 道题的
+            assert_eq!(v["subset"], ds.cases[i].subset, "{line}");
+            assert_eq!(
+                v["gold"].as_array().map(Vec::len),
+                Some(ds.cases[i].gold.len()),
+                "{line}"
+            );
             let ranked = v["ranked"].as_array().unwrap_or_else(|| panic!("{line}"));
             assert!(
                 !ranked.is_empty(),

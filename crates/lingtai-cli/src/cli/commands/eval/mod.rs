@@ -913,6 +913,7 @@ async fn eval_body_sow(
             ),
         };
         scored.push(ScoredCase {
+            idx: i,
             subset: c.subset.clone(),
             gold: gold.clone(),
             ranked,
@@ -927,6 +928,7 @@ async fn eval_body_sow(
                     Ok(h) => {
                         let ranked: Vec<String> = h.into_iter().map(|m| m.id).collect();
                         bisect_cases[bi].1.push(ScoredCase {
+                            idx: i,
                             subset: c.subset.clone(),
                             gold: gold.clone(),
                             ranked,
@@ -1039,6 +1041,7 @@ async fn eval_body_sow(
     let to_owned = |v: Vec<&ScoredCase>| -> Vec<ScoredCase> {
         v.into_iter()
             .map(|c| ScoredCase {
+                idx: c.idx,
                 subset: c.subset.clone(),
                 gold: c.gold.clone(),
                 ranked: c.ranked.clone(),

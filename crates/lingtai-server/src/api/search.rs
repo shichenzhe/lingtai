@@ -533,7 +533,7 @@ pub(super) async fn search(
 /// `/api/search` 命中行的回表单点（无 explain / explain 两个应答分支共用）：
 /// 逐命中走存储层静默读——命中行的访问时刻只由引擎的命中回写写，回表不再
 /// 多一次同步 UPDATE。行不在场跳过（索引与底账瞬时不一致），顺序同命中序。
-pub(crate) async fn hit_rows<'a>(
+async fn hit_rows<'a>(
     lt: &Lingtai,
     hits: &'a [lingtai_store::backend::SearchHit],
 ) -> anyhow::Result<

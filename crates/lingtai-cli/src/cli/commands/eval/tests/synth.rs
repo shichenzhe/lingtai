@@ -139,6 +139,7 @@ fn strip_para_query(q: &str) -> String {
 #[test]
 fn metrics_math_exact() {
     let mk = |subset: &str, gold: &[&str], ranked: &[&str]| ScoredCase {
+        idx: 0,
         subset: subset.to_string(),
         gold: gold.iter().map(|s| s.to_string()).collect(),
         ranked: ranked.iter().map(|s| s.to_string()).collect(),

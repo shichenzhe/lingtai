@@ -26,11 +26,9 @@ impl SqliteStore {
     ///   大小写不敏感、把 session_id 里的 `_` 当通配，两条都是保留期
     ///   绕过面）；与 PG `retention_candidates_where` 逐断言等价。
     /// - **属主绑定**：引用行须落在转录属主自己的库——`m.scope` 是
-    ///   `personal:<user>` 或其三段子 scope，user = 信任态 owner（参数
-    ///   `?{owner_bind}`）落 `personal:<default_user>`（`?{owner_bind+1}`）、
-    ///   其余 owner 自映射；前缀判定用 `substr` 等值不走 LIKE（owner 里的
-    ///   `_` / `%` 按字面）。`owner_bind` 是信任态 owner 的参数序号（purge
-    ///   传 4——`?1` cutoff、`?2` now、`?3` batch 在前；count 传 2）。
+    ///   `personal:<user>` 或其三段子 scope，user = 信任态 owner（`?{owner_bind}`）
+    ///   落 `personal:<default_user>`（`?{owner_bind+1}`）、其余自映射；前缀判定
+    ///   `substr` 等值不走 LIKE。`owner_bind` = 信任态 owner 的参数序号（purge 4 / count 2）。
     fn retention_candidates(owner_bind: usize) -> String {
         format!(
             "

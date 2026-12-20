@@ -583,8 +583,8 @@ pub struct BackupCfg {
 /// 早期 0.2/0.2 温和缺省已退役）：hybrid 融合分（及纯 BM25 降级
 /// 路径分）乘 `1 + w_r·exp(-days_ago/τ) + w_c·confidence` 后重排
 /// ——只改相对序，不改召回集与 wire。任一键 ≤0 = 对应因子关闭
-/// （"0=关"；负值钳 0）；recency 信号取 last_accessed_at（命中异步
-/// 回写 + get 单条刷新同源）。τ 缺省 30：单独开 recency_weight
+/// （"0=关"；负值钳 0）；recency 信号取 recency 锚点——最近访问 /
+/// 创建 / 修改里可解析的最晚者。τ 缺省 30：单独开 recency_weight
 /// 即得可用时间常数，无需同时配 τ。
 /// rerank 精排文本上下文（`[search] rerank_context`；日期源
 /// = 事件时间）：

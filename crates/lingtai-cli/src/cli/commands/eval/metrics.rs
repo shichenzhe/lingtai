@@ -15,14 +15,17 @@ pub(super) struct SubsetMetrics {
     pub(super) mrr: f64,
 }
 
-/// 打完分的单条查询（ranked 为检索返回序的 id 列表）。
+/// 打完分的单条查询（ranked 为检索返回序的 id 列表）；`idx` 是它在源
+/// 数据集里的查询行下标——被跳过的查询不进来，下标因此可以不连续。
 pub(super) struct ScoredCase {
+    pub(super) idx: usize,
     pub(super) subset: String,
     pub(super) gold: Vec<String>,
     pub(super) ranked: Vec<String>,
 }
 
-/// 逐题明细的一行：`idx` = 在打分序列里的下标（与源数据集的查询行对齐）。
+/// 逐题明细的一行：`idx` = 源数据集里的查询行下标（跳过的题下标缺席；
+/// 与 QA 面 `per_query` 同口径）。
 #[derive(serde::Serialize)]
 pub(super) struct DumpedCase<'a> {
     pub(super) idx: usize,
@@ -35,9 +38,9 @@ pub(super) struct DumpedCase<'a> {
 /// 换行分隔、末尾带换行——检索 A/B 逐题配对的数据源；空输入 → 空串。
 pub(super) fn dump_lines(cases: &[ScoredCase]) -> String {
     let mut out = String::new();
-    for (idx, c) in cases.iter().enumerate() {
+    for c in cases {
         let line = serde_json::to_string(&DumpedCase {
-            idx,
+            idx: c.idx,
             subset: &c.subset,
             gold: &c.gold,
             ranked: &c.ranked,
@@ -133,6 +136,7 @@ mod bisect_tests {
 
     fn case(gold: &[&str], ranked: &[&str]) -> ScoredCase {
         ScoredCase {
+            idx: 0,
             subset: "s".into(),
             gold: gold.iter().map(|s| s.to_string()).collect(),
             ranked: ranked.iter().map(|s| s.to_string()).collect(),
@@ -183,18 +187,21 @@ mod bisect_tests {
 mod dump_tests {
     use super::*;
 
-    /// 逐题明细：每条用例一行独立 JSON（`idx` = 在打分序列里的下标、
-    /// `subset` / `gold` / `ranked` 逐项等于输入），行间换行分隔、末尾
-    /// 带换行；空输入 → 空串。
+    /// 逐题明细：每条用例一行独立 JSON（`idx` = 源数据集的查询行下标——
+    /// 中间被跳过的题不占号，所以可以是 0 与 2；`subset` / `gold` /
+    /// `ranked` 逐项等于输入），行间换行分隔、末尾带换行；空输入 → 空串。
     #[test]
     fn dump_lines_one_json_object_per_case_with_idx() {
         let cases = vec![
             ScoredCase {
+                idx: 0,
                 subset: "lexical".into(),
                 gold: vec!["g0".into()],
                 ranked: vec!["g0".into(), "x".into()],
             },
             ScoredCase {
+                // 源数据集第 2 行——第 1 行是被跳过的题，不在这份明细里
+                idx: 2,
                 subset: "paraphrase".into(),
                 gold: vec!["g1".into(), "g2".into()],
                 ranked: vec![],
@@ -205,7 +212,10 @@ mod dump_tests {
         assert!(out.ends_with('\n'));
         for (i, line) in out.lines().enumerate() {
             let v: serde_json::Value = serde_json::from_str(line).expect("每行是独立 JSON 对象");
-            assert_eq!(v["idx"], i, "idx = 打分序列下标");
+            assert_eq!(
+                v["idx"], cases[i].idx,
+                "idx = 源数据集的行下标，不是明细里的位置 {i}"
+            );
             assert_eq!(v["subset"], cases[i].subset);
             assert_eq!(v["gold"], serde_json::json!(cases[i].gold));
             assert_eq!(v["ranked"], serde_json::json!(cases[i].ranked));

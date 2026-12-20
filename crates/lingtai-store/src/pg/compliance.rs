@@ -523,10 +523,9 @@ impl PgStore {
 /// 不把 `t.id` / `t.session_id` 拼进 LIKE 模式（`_` / `%` 会成通配，
 /// 宽一档误配成豁免）。**被引用豁免按属主绑定**：引用行须落在转录属主
 /// 自己的库——`personal:<user>` 或其三段子 scope，user = 信任态 owner
-/// （`$trust`）落 `personal:<default_user>`（`$trust + 1`）、其余 owner
-/// 自映射；前缀判定用 `substr` 等值不走 LIKE（owner 里的 `_` / `%` 按字面）。
-/// `trust` 是信任态 owner 的参数序号（purge 传 4、count 传 2）。与 SQLite
-/// 侧逐断言等价。
+/// （`$trust`）落 `personal:<default_user>`（`$trust + 1`）、其余自映射；
+/// 前缀判定 `substr` 等值不走 LIKE；`trust` = 信任态 owner 的参数序号
+/// （purge 传 4、count 传 2）。与 SQLite 侧逐断言等价。
 fn retention_candidates_where(trust: usize) -> String {
     format!(
         "t.purged_at IS NULL AND t.at < $1

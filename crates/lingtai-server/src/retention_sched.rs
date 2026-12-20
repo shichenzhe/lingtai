@@ -72,7 +72,7 @@ pub fn spawn_retention_scheduler(
             tracing::info!(
                 retention_days = days,
                 interval_secs = interval,
-                "transcripts retention scheduler started（M83：过期会话 tombstone 化，被引用/未提炼豁免）"
+                "transcripts retention scheduler started（M83：过期会话 tombstone 化，被同属主引用/未提炼豁免）"
             );
             Some(RetentionLoop {
                 state,
@@ -108,7 +108,7 @@ async fn tick(
                 pending = n,
                 retention_days = days,
                 "transcripts 保留策略生效（M83 硬默认）：上述存量会话将在本轮及后续轮被清理\
-                 （content 清空、元数据留行；被 active 记忆引用或未提炼的豁免；\
+                 （content 清空、元数据留行；被同属主 active 记忆引用或未提炼的豁免；\
                  需要原文请先经 export 导出）"
             );
         }

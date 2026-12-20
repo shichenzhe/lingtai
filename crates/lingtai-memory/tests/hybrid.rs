@@ -2800,9 +2800,8 @@ fn age_write_times(dir: &std::path::Path, id: &str, days_ago: i64) {
 }
 
 /// 把库里**全部**行的写入时间回拨 3650 天（recency 加成在 f32 下恰为 0.0）。
-/// 跨实例逐位比分的用例用：recency 锚点读写入时刻，两个实例各在自己的
-/// 墙钟时刻落库，「落库到检索隔了几秒」又各自不同——不回拨的话两实例的
-/// 加成在末位上不等，逐位比对按时序偶红（实测约七分之一）。
+/// 跨实例逐位比分的用例用：recency 锚点读写入时刻，两实例各在自己的墙钟
+/// 时刻落库，加成在末位上不等——回拨后因子逐位相同（不回拨约七分之一偶红）。
 fn age_all_write_times(dir: &std::path::Path) {
     let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
     let old = (chrono::Utc::now() - chrono::Duration::days(3650))
