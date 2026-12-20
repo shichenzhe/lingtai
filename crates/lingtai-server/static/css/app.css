@@ -653,7 +653,7 @@ dialog.lt-palette::backdrop { background: rgba(0, 0, 0, .35); }
   background: var(--ant-bg-container); padding: 10px 12px; min-width: 0;
 }
 .conflict-side .side-h {
-  display: flex; gap: 8px; align-items: center;
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
   font-weight: 600; margin-bottom: 8px;
 }
 .conflict-side .side-title { margin: 8px 0 4px; font-size: 13.5px; }

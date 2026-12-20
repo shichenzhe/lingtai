@@ -3,7 +3,7 @@
 // 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
 // 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；
 //        POST /api/memories/{id}/status（批准/归档快操作）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, scopeHtml, proposalTag, pinnedTag, targetPinnedTag } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, scopeHtml, isLiveProposal, proposalApproval, proposalTag, pinnedTag, targetPinnedTag } from "./common.js";
 import { t } from "./i18n.js";
 
 // 三段分页（批 15b A4b）：每页条数 + limit+1 探测下一页存在性
@@ -23,6 +23,8 @@ const state = {
   kbd: null,
   pre: null,
 };
+// 批准流程的点击序号：弹框前有一次重取的 await，只认最后一次点击
+let approveSeq = 0;
 
 const app = init({
   active: "/app/review", area: t("common.area.default"), crumb: t("rev.crumb"),
@@ -208,8 +210,9 @@ function queueCard(sg) {
         <tr${open ? ` class="expandable${state.kbd === c.id ? " kbd-selected" : ""}" data-cid="${esc(c.id)}" title="${t("rev.queue.expand")}"` : ""}>
           <td>${open ? `<span class="caret${expandedRow ? " open" : ""}">▶</span>` : ""}</td>
           <td>${KIND_TAG[c.kind] ?? esc(c.kind)}</td>
-          <td><code>${esc(c.left_id.slice(0, 12))}</code>${
-            c.right_id ? ` <span class="text-body-3">/</span> <code>${esc(c.right_id.slice(0, 12))}</code>` : ""}</td>
+          <td><code>${esc(c.left_id.slice(0, 12))}</code>${c.left_memory?.pinned ? " " + pinnedTag(c.left_memory) : ""}${
+            c.right_id ? ` <span class="text-body-3">/</span> <code>${esc(c.right_id.slice(0, 12))}</code>${
+              c.right_memory?.pinned ? " " + pinnedTag(c.right_memory) : ""}` : ""}</td>
           <td>${CQ_STATUS[c.status] ?? esc(c.status)}${
             c.resolution ? `<div class="text-body-3" style="margin-top:2px">${esc(c.resolution)}</div>` : ""}</td>
           <td style="max-width:320px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${esc(c.evidence ?? "")}">
@@ -280,13 +283,38 @@ async function setStatus(id, status) {
     active: { title: t("rev.st.approve.title"), body: t("rev.st.approve.body", { id: esc(id.slice(0, 12)) }), okText: t("rev.st.approve.ok") },
     archived: { title: t("rev.st.archive.title"), body: t("rev.st.archive.body", { id: esc(id.slice(0, 12)) }), danger: true, okText: t("rev.st.archive.ok") },
   }[status];
+  // 在途提案行的批准走共享的知情确认（详情页同一份）：正文点明目标与置顶态、
+  // 目标置顶转 danger、请求带前置条件键；普通待审行照旧
+  let expected = {};
+  const row = fromConflict ? null : state.pending.rows.find((m) => m.id === id);
+  if (status === "active" && isLiveProposal(row)) {
+    const seq = ++approveSeq;
+    const a = await proposalApproval({
+      id, m: row,
+      stale: () => seq !== approveSeq || !!document.querySelector("dialog[open]"),
+    });
+    if (!a) return;
+    conf.body = a.body;
+    conf.danger = a.danger;
+    conf.okText = a.okText;
+    expected = a.expected;
+  }
   if (!(await confirmAction(conf))) return;
   await guard(async () => {
     const body = { status };
     if (fromConflict && status === "active") body.reason = "veto:review";
-    await api(`/api/memories/${encodeURIComponent(id)}/status`, {
-      method: "POST", body: JSON.stringify(body),
-    });
+    try {
+      await api(`/api/memories/${encodeURIComponent(id)}/status`, {
+        method: "POST", body: JSON.stringify({ ...body, ...expected }),
+      });
+    } catch (e) {
+      // 409 = 目标置顶态与确认时看到的不符：提示并重读本页（行上的「目标已
+      // 置顶」tag 与下一次确认文案跟上），由用户重新裁决；其余错误照常上横幅
+      if (e.status !== 409) throw e;
+      message(t("mem.st.stale"), false);
+      await reload();
+      return;
+    }
     message(status === "active" ? t("rev.st.done.active") : t("rev.st.done.archived"));
     await reload();
   });
@@ -296,7 +324,7 @@ async function setStatus(id, status) {
 // 部分失败逐条上报（fail 计数 + 前若干条 error 文案）；一页最多
 // PAGE=100 行恰为服务端 BATCH_LIMIT=100，选中超限防御性截断。
 async function batchSetStatus(status) {
-  const ids = [...state.selected];
+  let ids = [...state.selected];
   if (!ids.length) return;
   if (ids.length > 100) {
     message(t("rev.batch.toomany", { n: ids.length }));
@@ -305,20 +333,45 @@ async function batchSetStatus(status) {
   const conf = status === "active"
     ? { title: t("rev.batch.approve.title"), body: t("rev.batch.approve.body", { n: ids.length }), okText: t("rev.batch.approve.ok") }
     : { title: t("rev.batch.archive.title"), body: t("rev.batch.archive.body", { n: ids.length }), danger: true, okText: t("rev.batch.archive.ok") };
+  // 批准时的在途提案（详情页同口径的知情确认，批量的形态）：目标置顶的不随
+  // 批量——置顶行上的提案恒留人审，逐条打开详情页批准；其余随批量并声明
+  //「确认时目标未置顶」，确认期间目标被置顶的由服务端逐条答 stale
+  let expected;
+  if (status === "active") {
+    const props = state.pending.rows.filter((m) => state.selected.has(m.id) && isLiveProposal(m));
+    const pinnedProps = props.filter((m) => m.proposal_target_pinned === true);
+    if (props.length) conf.body += `\n${t("rev.batch.proposal.tip", { n: props.length })}`;
+    if (pinnedProps.length) {
+      const skip = new Set(pinnedProps.map((m) => m.id));
+      ids = ids.filter((id) => !skip.has(id));
+      if (!ids.length) {
+        message(t("rev.batch.pinned.skip", { n: pinnedProps.length }), false);
+        return;
+      }
+      conf.body += `\n${t("rev.batch.pinned.skip", { n: pinnedProps.length })}`;
+      conf.danger = true;
+    }
+    if (props.length > pinnedProps.length) expected = { expected_target_pinned: false };
+  }
   if (!(await confirmAction(conf))) return;
   await guard(async () => {
     const r = await api("/api/memories/status-batch", {
       method: "POST",
-      body: JSON.stringify({ ids, status, reason: "review batch" }),
+      body: JSON.stringify({ ids, status, reason: "review batch", ...expected }),
     });
+    // stale 单独报（目标置顶态与加载时不符、未批准——重读后逐条裁决），不计进
+    // 通用失败；其余失败照旧逐条上报
     const fails = (r.results ?? []).filter((x) => !x.ok);
-    if (fails.length) {
+    const stale = fails.filter((x) => x.code === "stale");
+    const rest = fails.filter((x) => x.code !== "stale");
+    if (stale.length) message(t("rev.batch.stale", { n: stale.length }), false);
+    if (rest.length) {
       message(t("rev.batch.fail", {
         ok: ids.length - fails.length,
-        fail: fails.length,
-        first: fails[0]?.error ?? "",
+        fail: rest.length,
+        first: rest[0]?.error ?? "",
       }));
-    } else {
+    } else if (!fails.length) {
       message(t("rev.batch.done", { n: ids.length }));
     }
     state.selected.clear();
