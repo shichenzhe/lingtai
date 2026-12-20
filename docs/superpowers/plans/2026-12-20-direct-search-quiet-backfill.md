@@ -25,7 +25,7 @@
 ### Task 1: 直连回填抽成 `hit_dtos`（静默读）+ 三条用例
 
 **Files:**
-- Modify: `crates/lingtai-mcp/src/direct.rs:25`（import）、`:549–555`（`search_as` 的回填）、`:462–471`（`impl DirectBackend` 固有块末尾、`my_teams_of` 之后——新方法 `hit_dtos`）、文件末尾（新测试模块）
+- Modify: `crates/lingtai-mcp/src/direct.rs:25`（import）、`:549–555`（`search_as` 的回填）、`:109–354`（`impl DirectBackend` 固有块末尾、`my_teams_of` 之后——新方法 `hit_dtos`）、文件末尾（新测试模块）
 - Create: `crates/lingtai-mcp/tests/search_recency.rs`
 
 **Interfaces:**
@@ -228,7 +228,7 @@ use lingtai_store::backend::{Event, MemoryOrder, ScopeView, SearchHit};
         let out = self.hit_dtos(&hits).await?;
 ```
 
-加在既有的 `impl DirectBackend { … }` 固有块（`:109–471`，`gated_target` / `add_extracted` / `my_teams_of` 所在块）的末尾、`my_teams_of` 之后：
+加在既有的 `impl DirectBackend { … }` 固有块（`:109–354`，`gated_target` / `add_extracted` / `my_teams_of` 所在块）的末尾、`my_teams_of` 之后：
 
 ```rust
     /// 检索命中行的回填：逐 id 静默读（[`MemoryBackend::get_quiet`]），行不在场
