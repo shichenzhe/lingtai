@@ -335,8 +335,8 @@ async function batchSetStatus(status) {
     ? { title: t("rev.batch.approve.title"), body: t("rev.batch.approve.body", { n: ids.length }), okText: t("rev.batch.approve.ok") }
     : { title: t("rev.batch.archive.title"), body: t("rev.batch.archive.body", { n: ids.length }), danger: true, okText: t("rev.batch.archive.ok") };
   // 批准时的在途提案（详情页同口径的知情确认，批量的形态）：目标置顶的不随
-  // 批量——置顶行上的提案恒留人审，逐条打开详情页批准；其余随批量并声明
-  //「确认时目标未置顶」，确认期间目标被置顶的由服务端逐条答 stale
+  // 批量——置顶行上的提案恒留人审，逐条点行内「批准」或打开详情页裁决；其余
+  // 随批量并声明「确认时目标未置顶」，确认期间目标被置顶的由服务端逐条答 stale
   let expected;
   if (status === "active") {
     // 选择集跨页保留：不在当前页行里的选中条目批量前逐条重取后再判（当前页
@@ -368,7 +368,8 @@ async function batchSetStatus(status) {
       }
       conf.body = t("rev.batch.approve.body", { n: ids.length }); // 第一行报实际发出的条数（被排除的不计）
     }
-    if (props.length) conf.body += `\n${t("rev.batch.proposal.tip", { n: props.length })}`;
+    // 第二行只报实际随批的在途提案（被排除的不计）——与第一行同一口径
+    if (props.length > pinnedProps.length) conf.body += `\n${t("rev.batch.proposal.tip", { n: props.length - pinnedProps.length })}`;
     if (pinnedProps.length) {
       conf.body += `\n${t("rev.batch.pinned.skip", { n: pinnedProps.length })}`;
       conf.danger = true;
