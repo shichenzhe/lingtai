@@ -610,8 +610,9 @@ mod tests {
         }
     }
 
-    /// 两个应答分支的回表都经 `hit_rows`：测试模块之前的源码里不再出现逐命中的
-    /// 响读 `lt.get(&h.id)`（逐调用位守卫，与 `static/` 的源码标记断言同款）。
+    /// 两个应答分支的回表都经 `hit_rows`，且测试模块之前的源码里没有任何 `.get(` 调用位——
+    /// `lt.get` 等任何形态的响读都落在这条上（只守一个字面串时换个写法就漏；逐调用位
+    /// 守卫，与 `static/` 的源码标记断言同款）。
     #[test]
     fn search_handler_backfill_goes_through_hit_rows() {
         let src = include_str!("search.rs");
@@ -621,8 +622,8 @@ mod tests {
         );
         let handler_src = src.split("\n#[cfg(test)]\n").next().unwrap();
         assert!(
-            !handler_src.contains("lt.get(&h.id)"),
-            "检索回表不得走响读 lt.get——改走 hit_rows（静默读）"
+            !handler_src.contains(".get("),
+            "测试模块之前的源码里出现了 .get( 调用位——检索回表不得响读，只经 hit_rows（静默读）"
         );
         assert_eq!(
             handler_src.matches("hit_rows(&lt, &hits)").count(),

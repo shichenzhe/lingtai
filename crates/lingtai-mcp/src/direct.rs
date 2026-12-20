@@ -1175,17 +1175,28 @@ mod hit_dtos_tests {
         }
     }
 
-    /// 检索回填经 `hit_dtos`：第一个测试模块之前的源码里不再出现逐命中的响读，
-    /// `search_as` 恰经 `self.hit_dtos(&hits)` 回填一次（逐调用位守卫，与 REST 面
-    /// `api/search.rs` 的同款断言对称）。
+    /// 取 `sig` 起到方法体闭合（4 空格缩进的 `}`）之间的源码——rustfmt 保证方法体内
+    /// 的闭合括号至少 8 空格缩进，4 空格的只会是方法自己的。
+    fn method_body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let start = src.find(sig).expect("方法在场");
+        let rest = &src[start..];
+        let end = rest.find("\n    }\n").expect("方法体闭合在场");
+        &rest[..end + "\n    }".len()]
+    }
+
+    /// 检索回填经 `hit_dtos`：`search_as` 恰经 `self.hit_dtos(&hits)` 回填一次（逐调用位守卫，
+    /// 与 REST 面 `api/search.rs` 的同款断言对称），且两个检索入口（`search` 与它委托的
+    /// `search_as`）的函数体里没有任何 `.get(` 调用位——任何形态的响读都落在这条上。
     #[test]
     fn search_as_backfill_goes_through_hit_dtos() {
         let src = include_str!("direct.rs");
         let handler_src = src.split("\n#[cfg(test)]\n").next().unwrap();
-        assert!(
-            !handler_src.contains("self.get(&hit.id)"),
-            "检索回填不得走响读 self.get——改走 hit_dtos（静默读）"
-        );
+        for sig in ["async fn search(", "async fn search_as("] {
+            assert!(
+                !method_body(handler_src, sig).contains(".get("),
+                "{sig} 的函数体里出现了 .get( 调用位——检索入口不得响读；命中行回填只经 hit_dtos（静默读）"
+            );
+        }
         assert_eq!(
             handler_src.matches("self.hit_dtos(&hits)").count(),
             1,
