@@ -944,28 +944,34 @@ module.exports = async (ctx) => {
         && (await api(`/api/memories/${xNew.t}`)).json.body === PROPOSAL_BODY, JSON.stringify(xPost));
 
     // 危险形态：当前页只选了普通行（批里没有别的提案 → 不带键）——别页选中的
-    // 置顶行提案若漏判，会随批量被直接应用
+    // 置顶行提案若漏判，会随批量被直接应用。前置：别页那条仍在待审面（上一条
+    // 断言若已红——它被应用掉了——这里直接判红，不截断后面的段）
     const xPlain2 = await mk("审核页 · 跨页普通行二");
-    await openReview([xPlain2]);
-    await select([xPlain2]);
-    await turnTo(1, xOld.p);
-    await select([xOld.p]);
-    await turnTo(-1, xPlain2);
-    await rpage.click('button[data-batch="active"]');
-    const xConf2 = await peekDialog();
-    await rpage.click('button[data-batch="active"]');
-    await rpage.waitForSelector("#lt-confirm[open]");
-    await rpage.click("#lt-confirm [data-ok]");
-    await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
-      xPlain2, { timeout: 15000 });
-    const xPost2 = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
+    const xStill2 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
+    let xConf2 = null;
+    let xPost2 = null;
+    if (xStill2) {
+      await openReview([xPlain2]);
+      await select([xPlain2]);
+      await turnTo(1, xOld.p);
+      await select([xOld.p]);
+      await turnTo(-1, xPlain2);
+      await rpage.click('button[data-batch="active"]');
+      xConf2 = await peekDialog();
+      await rpage.click('button[data-batch="active"]');
+      await rpage.waitForSelector("#lt-confirm[open]");
+      await rpage.click("#lt-confirm [data-ok]");
+      await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+        xPlain2, { timeout: 15000 });
+      xPost2 = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
+    }
     check("审核页：当前页只选普通行时，别页选中的置顶行提案不进不带键的批量——仍在途、目标未被改写",
-      xConf2.text.includes("1 条的目标是置顶行，不随批量批准") && xConf2.danger === true
+      xStill2 && xConf2.text.includes("1 条的目标是置顶行，不随批量批准") && xConf2.danger === true
         && !!xPost2 && JSON.stringify(xPost2.body.ids) === JSON.stringify([xPlain2])
         && xPost2.body.expected_target_pinned === undefined
         && (await api(`/api/memories/${xOld.p}`)).json.status === "pending"
         && (await api(`/api/memories/${xOld.t}`)).json.body !== PROPOSAL_BODY,
-      JSON.stringify({ xConf2, xPost2 }));
+      JSON.stringify({ xStill2, xConf2, xPost2 }));
 
     // 重取失败 → 整批不发（状态未知的行不进批量）。前置：别页那条提案仍在
     // 待审面（上一条断言若已红——它被应用掉了——这里直接判红，不截断后面的段）
