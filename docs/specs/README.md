@@ -10,7 +10,7 @@
 | `2026-12-11-webui-management-console.md` | WebUI 管理控制台整批与 round10 欠账（含未清条目） | 仍有欠账条目 |
 | `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档 + 会话结束 hook 根治的落地记档 + 第五批登录失败限流与审计的记档 + 第六批登录限流遗留项与客户端地址取值的记档 + 第七批 BM25 大小写两后端对齐的记档（§十五）+ 第八批 SQLite 形态磁盘索引提交不再逐文件 fsync 的记档（§十六）（速修八批与 hook 根治都已合入本地 main，未推送；第七批在分支 `fix-bm25-case-fold` 上、第八批在叠于其上的 `fix-sqlite-index-commit` 上完成，按先七后八的顺序合入；安全三项的复核结论在 §九，各批的审查处置、读数与遗留裁定在 §十 ～ §十六） | 仍有欠账条目 |
 | `2026-12-19-authz-before-side-effects.md` | 批 N 八级：判权先于副作用的收尾（后端契约静默读口、工具层与 REST 写面改序）+ recency 卫生（重嵌、审阅队列快照、横向对账近邻回表、图谱溯源回表四类维护性读改静默读）——规格；执行轨迹与门读数在 §六 | 已合入本地 main、未推送（2026-12-20，合并 `a5d1cd85`，合并点门按树等价采纳；门读数、审查链与合入记档见规格 §六） |
-| `2026-12-20-recency-creation-anchor.md` | 批 N 九级：recency 定稿（锚点取最近访问 / 创建 / 修改里最晚的一个，五臂 A/B 裁定——R-8-10 定稿）+ REST `/api/search` 回表两处改静默读（单点 `hit_rows`）+ 保留期「被引用豁免」按属主绑定（owner↔scope 映射单源下沉 `lingtai_types::pointer`）+ 评测逐题明细落盘口 `LINGTAI_EVAL_RETRIEVAL_DUMP`——规格；执行轨迹、A/B 读数与门读数在 §六 | 分支 `recency-creation-anchor` 上、未合并（门读数与审查链见规格 §六） |
+| `2026-12-20-recency-creation-anchor.md` | 批 N 九级：recency 定稿（锚点取最近访问 / 创建 / 修改里最晚的一个，五臂 A/B 裁定——R-8-10 定稿）+ REST `/api/search` 回表两处改静默读（单点 `hit_rows`）+ 保留期「被引用豁免」按属主绑定（owner↔scope 映射单源下沉 `lingtai_types::pointer`）+ 评测逐题明细落盘口 `LINGTAI_EVAL_RETRIEVAL_DUMP`——规格；执行轨迹、A/B 读数与门读数在 §六 | 分支 `recency-creation-anchor` 上已收口、未合并（全量门 2503 / 0 / 100，变异 24 / 24；门读数与审查链见规格 §六） |
 
 ## 约定
 
