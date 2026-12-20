@@ -10,7 +10,7 @@
 2. 批 N 八级之后写 `last_accessed_at` 的只有真实访问（检索命中异步回写 `touch_hits_async`、有读权的单行读取、经 `row_for_write` 的写面取行）与 REST 检索回表的冗余响读；维护性读已全部静默。
 3. 动态后果：命中回写让每一问的 top-k 命中行在后续各问里恒带 ×1.1。被检索过的旧行相对新落库、尚未被命中的行有 10% 的乘性优势——RRF（k=60）下新行要在相关度位次上领先约 6 位才能反超（`1.1/(60+r) = 1/(60+r′)` 在 r′≈10 处给出 r≈4）。改前配了 embedder 的部署里新行因内联重嵌的响读偶然带出生加成，批 N 八级收掉之后这份优势没有了。
 4. REST `/api/search` 两处回表（`crates/lingtai-server/src/api/search.rs:439` 无 explain 分支、`:474` explain 分支）逐命中 `lt.get`（响读：先 UPDATE 再 SELECT），与 `touch_hits_async` 对同一批行各写一次。`MemoryDto` 不带 `last_accessed_at`，改静默读 wire 不变。
-5. `Memory` 模型有 `created_at`（RFC3339 串）与 `last_accessed_at`，没有 `modified_at` 字段（库表有该列 `modified_at`）。
+5. `Memory` 模型有 `created_at`、`modified_at`、`last_accessed_at` 三个 RFC3339 串。落库时 `created_at == modified_at`；此后 `modified_at` 只被「对这一行的写」刷新——内容更新、状态迁移（含冲突 / 归档 / 还原）、触发器命中、导入 upsert（SQLite：`crates/lingtai-store/src/sqlite/memories.rs:85` / `:137` / `:752` / `:771`、`conflicts.rs:219` / `:243`、`triggers.rs:118`；PG 同形）。命中回写与单行响读只动 `last_accessed_at`（`sqlite/memories.rs:16` / `:50`）；向量与梦境水位在别的表。
 6. 保留期豁免（两后端的候选谓词 `crates/lingtai-store/src/sqlite/compliance.rs` 的 `RETENTION_CANDIDATES`、`pg/compliance.rs` 的 `RETENTION_CANDIDATES_WHERE`）：`NOT EXISTS (memories m WHERE m.status = 'active' AND m.sources 含指向该行的 lt:t: 指针或 ':<session_id>:' 段)`——**不绑属主**：任何 scope 的 active 行都能豁免任何 owner 的转录。
 7. `lt:t:` 指针的唯一生产位是 `crates/lingtai-dream/src/encode.rs` 的 `transcript_source`；产出行的 scope 是 `personal:<owner>` 或三段 `personal:<owner>:<project>`（`scope_of_owner`：owner == `"default"` → `personal:<default_user>`）。晋升 / 泛化 / 升格只产 `lt:promote:` / `lt:generalize:` / `lt:e:`；REST 与 MCP 写面拒收 `lt:` 打头的 sources（批 N 五、六级）→ 合法的 `lt:t:` 引用行只可能在转录属主自己的 personal scope 族里，跨属主引用只来自存量伪造行。
 8. `scope_of_owner` / `owner_of_scope_str` 定义在 `crates/lingtai-dream/src/common.rs`（store 不依赖 dream）；`lingtai_types::pointer::owner_of_scope` 是逆映射的现有单点。服务端的 `default_user` 在 `cfg.dream.default_user`（`crates/lingtai-server/src/config.rs:364`）。
@@ -20,8 +20,8 @@
 
 ## 二、设计
 
-1. **recency 锚点 = 最近访问与创建时间的较晚者**（§一 第 1、3 条）。`weight_parts` 取 `anchor = max(last_accessed_at, created_at)`：两个都可解析取较晚者；访问时刻缺失或不可解析 → 用创建时间；创建时间也不可解析 → `None`（无信号不加成，与现状同）。`w_r` / `τ` 缺省不动，命中回写不动（那是真实访问）。
-   - 语义：recency 反映「这条记忆最近有没有被用到**或** recently 才写下来」。新行与最近被命中过的行同权起步；创建超过约 90 天且从未被访问的行加成只有约 0.5%（0.1·exp(−90/30)），与批 N 八级之后的行为没有可测差别——老库的排序不变。
+1. **recency 锚点 = 最近访问、创建、修改三者里最晚的一个**（§一 第 1、3、5 条）。`weight_parts` 取 `anchor = max(last_accessed_at, created_at, modified_at)`：三个里可解析者取最晚；都不可解析 → `None`（无信号不加成，与现状同）。`w_r` / `τ` 缺省不动，命中回写不动（那是真实访问）。
+   - 语义：recency 反映「这条记忆最近有没有被用到、写下或改过」。新行与最近被命中过的行同权起步；落库之后没再被动过、也没被访问的行，超过约 90 天后加成只有约 0.5%（0.1·exp(−90/30)），与批 N 八级之后的行为没有可测差别——老库的排序基本不变（差别只来自近 90 天内被写过而没被访问过的行）。
    - 评测仪器补一个逐题明细落盘口（§一 第 10 条）：环境变量 `LINGTAI_EVAL_RETRIEVAL_DUMP=<路径>` 设了即把每道打完分的查询追加写成一行 JSON（`idx` / `subset` / `gold` / `ranked`），不设 = 零漂移。它是本批 A/B 的配对数据源，也是日后检索 A/B 的常备仪器。
 2. **REST 检索回表两处改静默读**（§一 第 4 条）。两处循环各抽成一个自由函数（`hit_dtos`、`hit_dtos_explain`），取行走 `lt.store.get_memory_quiet`；行不在场仍跳过、应答形状不变。命中行的那次访问时刻由 `touch_hits_async` 写，不再多一次同步 UPDATE。
 3. **保留期「被引用豁免」按属主绑定**（§一 第 6–9 条）。引用行必须落在转录属主自己的库：`m.scope = scope_of_owner(t.owner, default_user)` 或以它加 `:` 为前缀（三段子 scope）。
@@ -33,19 +33,19 @@
 ## 三、边界
 
 - 不动 `recency_weight` / `recency_tau_days` / `confidence_weight` 缺省，不动 RRF 与召回窗，不给命中回写加开关。
-- `modified_at` 不进锚点：`Memory` 模型没有这个字段，要动模型、两后端列映射与 DTO——记 §七。有权限的 REST PATCH 本就经 `row_for_write` 触一次访问时刻。
+- 锚点按写入时刻算、不按内容是否变化算：状态迁移（含 dream 升格轮的翻回）与触发器命中同样刷新 `modified_at`，也就刷新 recency。
 - 不做：网关形态带非超管身份时的 `needs_row_gate` / `is_privileged` 分叉（批 N 八级 §七 第 7 条）、直连提案路径的角色门（同 §七 第 8 条）、存量伪造行巡检与批量处置、`memory_add` 的 `sources` 参数描述（prompt 面，要行为门）。
 - A/B 只跑 SQLite 记忆臂：加权发生在引擎的融合之后，与存储后端无关。
 
 ## 四、验收读数
 
 1. **单元与契约**：
-   - `weight_parts`：只有创建时间 → 按创建时间算加成；访问时刻晚于创建 → 按访问时刻；创建晚于访问（时钟偏移）→ 按创建；两者都缺 → `None`；recency 因子关 → `None`（红绿各一遍）。
+   - `weight_parts`：三个时间都在 → 取最晚；只有创建 / 修改时间（访问为 None）→ 按它算（改前是 `None`——红点）；访问晚于修改 → 按访问；修改晚于访问（时钟偏移或之后的编辑）→ 按修改；都不可解析 → `None`；recency 因子关 → `None`（红绿各一遍）。
    - `hit_dtos` / `hit_dtos_explain`：取行后 `last_accessed_at` 仍为空；行不在场被跳过；explain 对象并入。
    - 保留期：同属主 personal / 三段子 scope 的 active 引用仍豁免；他人库、`project:` / `team:` scope 的引用不再豁免；`default_user` 非 `"default"` 时 owner `"default"` 的转录只被 `personal:<default_user>` 族豁免；非 active 引用不豁免（既有）——两后端逐断言等价。
    - 逐题落盘：设了环境变量写出 `n` 行、第 `i` 行的 `idx == i`；不设不写、报告不变。
 2. **A/B（预登记，先于读数定死）**——LoCoMo 记忆臂、混合态（本机 omlx 的 bge-m3）、SQLite、每臂一份播种库的新副本：
-   - 臂：A = 只带逐题落盘的二进制（锚点未改）；A′ = A 的第二份副本；B = 锚点改动后的二进制；B′ = B 的第二份副本。四臂都清空 `last_accessed_at`；A / A′ 的 `created_at` 保持播种值，B / B′ 把 `created_at` 按语料位置重铺到「现在」之前的 180 天（最老 180 天、最新 0 天）。
+   - 臂：A = 只带逐题落盘的二进制（锚点未改）；A′ = A 的第二份副本；B = 锚点改动后的二进制；B′ = B 的第二份副本。四臂都清空 `last_accessed_at`；A / A′ 的时间戳保持播种值，B / B′ 把 `created_at` 与 `modified_at` 按语料位置一并重铺到「现在」之前的 180 天（最老 180 天、最新 0 天）。
    - 逐题配对（只用四臂都打分的题）：k = 5 / 20 各算 `net = #(B 中 A 不中) − #(A 中 B 不中)`；噪声尺 = `|net(A′ 对 A)|` 与 `|net(B′ 对 B)|` 的较大者，随机带 = `2·sqrt(A 与 B 之间翻转的题数)`。
    - **裁定规则**：`net(B) ≥ −max(噪声尺, 随机带)`（R@5 与 R@20 都满足）→ **采用锚点改动**；R@5 或 R@20 有一项 `net(B) < −max(噪声尺, 随机带)` → **不采用**，回退代码、把读数记进 §七。分组读数（按 gold 的重铺年龄分 ≤30 / 31–90 / 91–180 天）只记档不裁决——预期方向是新证据组升、老证据组降。
    - 内置套件 `synth-zh-100` 的纯 BM25 与混合态两读数，锚点改动前后各跑一遍，记档（不设通过线：播种时全库同龄，锚点改动只把 1/3 行的访问加成摊成全库同权）。
@@ -55,7 +55,7 @@
 
 | 维度 | 业界主流（推断） | 本仓改前 | 本批之后 |
 |---|---|---|---|
-| recency 起算 | 记忆系统：访问时刻、建立时即置为当时；检索引擎：文档创建 / 修改时间 | 只有访问时刻；新行无加成（批 N 八级之前配了 embedder 时有偶然的出生加成） | 访问与创建取较晚者 |
+| recency 起算 | 记忆系统：访问时刻、建立时即置为当时；检索引擎：文档创建 / 修改时间 | 只有访问时刻；新行无加成（批 N 八级之前配了 embedder 时有偶然的出生加成） | 访问、创建、修改取最晚者 |
 | 检索命中是否刷新近因 | 记忆系统刷新；检索引擎无此概念 | 刷新（异步回写） | 不变 |
 | 检索时的额外写 | 无 | REST 回表多一次同步 UPDATE | 去掉 |
 | 保留期豁免的归属 | 不适用 | 任何人的引用都能豁免 | 只认属主自己库里的引用 |
@@ -66,6 +66,6 @@
 
 ## 七、后续账
 
-1. `modified_at` 要不要进 recency 锚点（要先把该列提到 `Memory` 模型上；dream 应用编辑提案后的重嵌不触访问时刻）。
+1. 锚点要不要收窄到「内容变化」：现状是任何对行的写（状态迁移、触发器命中、置顶切换）都刷新 recency——按写入时刻算简单且可预期，收到读数说明它有害之前不动。
 2. 批 N 八级规格 §七 第 4–8 条不变：`memory_add` 的 `sources` 参数描述、`/status` 对目标行再判 Admin + 留痕、批 N 七级其余条目、网关带身份的分叉、直连提案路径的角色门。
 3. 批 N 七级规格 §七 第 2–7 条不变：存量伪造行巡检与批量处置、pending / conflict 画像行口径、画像探测前缀共享、画像轮探测与更新之间的窄窗、畸形 4+ 段 scope。

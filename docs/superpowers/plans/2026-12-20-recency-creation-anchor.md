@@ -41,7 +41,7 @@
 - [ ] **Step 5: 端到端用例**（沿用既有 eval 夹具）：设 `LINGTAI_EVAL_RETRIEVAL_DUMP` 跑一次内置套件（查询数取最小）→ 文件行数 == 进打分的查询数、每行 `idx` 连续从 0 起、`ranked` 都非空；不设 → 路径上没有文件、报告 JSON 与不设时相同。eval 测试经 `tests/mod.rs` 的 `cli_exe()` 起子进程跑命令——环境变量用 `Command::env` 传给子进程；若沿用的助手只继承当前环境，就照 `tests/serve_toml.rs:158–174` 的「存旧值 → 设 → 跑 → 还原」写法。
 - [ ] **Step 6: 提交** `feat(eval): 检索逐题明细落盘口——LINGTAI_EVAL_RETRIEVAL_DUMP`
 
-### Task 2: recency 锚点取最近访问与创建时间的较晚者（控制者内联实现；A/B 门在后）
+### Task 2: recency 锚点取最近访问、创建、修改里最晚的一个（控制者内联实现；A/B 门在后）
 
 **Files:**
 - Modify: `crates/lingtai-search/src/engine.rs`（`weight_parts` 旁新增 `recency_anchor_days_ago`；`weight_parts` 的 recency 输入改走它；两处 rustdoc 改写）
@@ -49,20 +49,20 @@
 - Test: `crates/lingtai-search/src/engine.rs`（测试模块内新增用例）
 
 **Interfaces:**
-- Produces: `fn recency_anchor_days_ago(m: &Memory, now: chrono::DateTime<chrono::Utc>) -> Option<f64>`——锚点 = `last_accessed_at` 与 `created_at` 两个 RFC3339 串里可解析者的较晚者；都不可解析 → `None`；天数为 `now` 与锚点各自取整到秒后的毫秒差 / 86_400_000（沿用现有取整方式——精确平局不被毫秒差打破）。
+- Produces: `fn recency_anchor_days_ago(m: &Memory, now: chrono::DateTime<chrono::Utc>) -> Option<f64>`——锚点 = `last_accessed_at`、`created_at`、`modified_at` 三个 RFC3339 串里可解析者的最晚者；都不可解析 → `None`；天数为 `now` 与锚点各自取整到秒后的秒差 / 86_400（与现有的毫秒差 / 86_400_000 数值相等——精确平局不被毫秒差打破）。
 - Consumes: `crate::vector::SearchWeights`（不动）、`crate::vector::recency_boost`（不动）。
 
-- [ ] **Step 1: 写红测** `recency_anchor_takes_later_of_access_and_creation`：`now = 2026-12-20T00:00:00Z`、`w_r = 0.1`、`τ = 30`、`w_c = 0`——
-  - 只有创建时间（`2026-12-20T00:00:00Z`，访问为 None）→ `boost == Some(0.1)`（改前是 `None`——红点）；
-  - 访问晚于创建（创建 12-01、访问 12-10）→ boost 等于按 10 天算的值（`0.1·exp(−10/30)`）；
-  - 创建晚于访问（访问 12-01、创建 12-10）→ boost 等于按 10 天算的值；
-  - 两者都 None → `None`；创建时间不可解析（`"not-a-time"`）且访问 None → `None`；
+- [ ] **Step 1: 写红测** `recency_anchor_takes_latest_of_access_creation_and_modification`：`now = 2026-12-20T00:00:00Z`、`w_r = 0.1`、`τ = 30`、`w_c = 0`——
+  - 只有创建 / 修改时间（`2026-12-20T00:00:00Z`，访问为 None）→ `boost == Some(0.1)`（改前是 `None`——红点）；
+  - 访问晚于修改（修改 12-01、访问 12-10）→ boost 等于按 10 天算的值（`0.1·exp(−10/30)`）；
+  - 修改晚于访问（访问 12-01、修改 12-10）→ boost 等于按 10 天算的值；
+  - 三个都不可解析 → `None`；
   - recency 因子关（`w_r = 0`）→ `None`（既有行为）。
-  另一条 `recency_anchor_days_ago_hand_computed`：两字段都在时取较晚者；访问不可解析、创建可解析 → 用创建。
+  另一条 `recency_anchor_days_ago_hand_computed`：三个都在时取最晚；访问不可解析、创建 / 修改可解析 → 用它们；与既有算法（访问时刻的毫秒差 / 86_400_000）在只有访问时刻可解析时逐位相等。
 - [ ] **Step 2: 跑红** `cargo test -p lingtai-search recency_anchor`。
 - [ ] **Step 3: 实现**。
 - [ ] **Step 4: 跑绿**；`cargo test -p lingtai-search` 全绿（既有 `weight_parts_second_granularity_stable` 不动）。
-- [ ] **Step 5: 提交** `fix(search): recency 锚点取最近访问与创建时间的较晚者——新行与最近被命中的行同权起步`
+- [ ] **Step 5: 提交** `fix(search): recency 锚点取最近访问、创建、修改里最晚的一个——新行与最近被命中的行同权起步`
 - [ ] **Step 6: A/B 行为门**（控制者；规则预登记在规格 §四 第 2 条；臂在 Task 1 的二进制与本任务二进制上各建一次；读数记进规格 §六）。
 
 ### Task 3: REST 检索回表两处改静默读（控制者内联实现）
