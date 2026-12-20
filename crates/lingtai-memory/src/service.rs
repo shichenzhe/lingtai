@@ -237,8 +237,10 @@ impl<'a> MemoryService<'a> {
     ) -> Result<Memory> {
         // 提案批准流单点：pending 提案行 × target=Active → 单事务 apply
         // （返回目标行）；其余转换走既有路径。判定单源 proposal_approval_of
-        // （REST 批量面据同一函数决定期望键对哪一条生效）。
-        if let Some(p) = self.store.memories().get_memory_quiet(id).await?
+        // （REST 批量面据同一函数决定期望键对哪一条生效）；目标非 Active 时
+        // 不读行——短路只决定要不要读，判定仍在单源里。
+        if status == MemoryStatus::Active
+            && let Some(p) = self.store.memories().get_memory_quiet(id).await?
             && let Some(kind) = proposal_approval_of(&p, &status)
         {
             let apply_reason = match kind {

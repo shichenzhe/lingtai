@@ -350,7 +350,7 @@ async function batchSetStatus(status) {
       const m = await api(`/api/memories/${encodeURIComponent(id)}`).catch(() => null);
       if (seq !== batchSeq) return; // 重取期间又被更新的一次批量点击取代
       if (!m) {
-        message(t("rev.batch.reread.fail", { n: offPage.length }), false);
+        message(t("rev.batch.reread.fail"), false);
         return;
       }
       offRows.push(m);
@@ -359,7 +359,6 @@ async function batchSetStatus(status) {
     if (offPage.length && document.querySelector("dialog[open]")) return;
     const props = [...onPage, ...offRows].filter(isLiveProposal);
     const pinnedProps = props.filter((m) => m.proposal_target_pinned === true);
-    if (props.length) conf.body += `\n${t("rev.batch.proposal.tip", { n: props.length })}`;
     if (pinnedProps.length) {
       const skip = new Set(pinnedProps.map((m) => m.id));
       ids = ids.filter((id) => !skip.has(id));
@@ -367,6 +366,10 @@ async function batchSetStatus(status) {
         message(t("rev.batch.pinned.skip", { n: pinnedProps.length }), false);
         return;
       }
+      conf.body = t("rev.batch.approve.body", { n: ids.length }); // 第一行报实际发出的条数（被排除的不计）
+    }
+    if (props.length) conf.body += `\n${t("rev.batch.proposal.tip", { n: props.length })}`;
+    if (pinnedProps.length) {
       conf.body += `\n${t("rev.batch.pinned.skip", { n: pinnedProps.length })}`;
       conf.danger = true;
     }
