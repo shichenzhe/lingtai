@@ -47,7 +47,7 @@
 - Modify: `crates/lingtai-search/src/engine.rs`（`weight_parts` 旁新增 `recency_anchor_days_ago`；`weight_parts` 的 recency 输入改走它；两处 rustdoc 改写）
 - Modify: `crates/lingtai-search/src/vector.rs`（`recency_boost` 首参的文档：起算点是「recency 锚点」）、`crates/lingtai-store/src/backend/search_contract.rs`（`HitExplain` 的 rustdoc：`recency_boost` 缺失的条件从「从未访问」改成「锚点缺失」）
 - Modify（涟漪，实现时清点出来的）: `crates/lingtai-memory/tests/hybrid.rs`——七条用例靠「从未访问 → 无 recency 信号」造对照（`hybrid_recency_boost_ranks_recently_accessed_first_on_equal_rrf`、`hybrid_confidence_weight_ranks_high_confidence_first_on_equal_rrf`、`hybrid_type_weights_combined_with_search_weights_full_identity`、`explain_identity_fused_path`、`explain_degraded_pure_bm25_shape`、`bm25_pure_path_weighted_consistently`、`reweight_metadata_failure_keeps_bm25_order_no_panic`）：对照行的写入时间经新助手 `age_write_times(dir, id, 3650)` 回拨十年（τ = 30 天下加成在 f32 恰为 0.0），断言与意图不变；另加 `explain_recency_missing_when_anchor_unparseable`（三个时间都坏 → `recency_boost` 缺失、恒等式保持）；`crates/lingtai-search/src/engine/engine_stages.rs` 的注释随动。
-- Test: `crates/lingtai-search/src/engine.rs`（测试模块内新增两条用例）
+- Test: `crates/lingtai-search/src/engine/recency_anchor_tests.rs`（新测试模块，`#[cfg(test)] mod recency_anchor_tests;`——两条用例与助手 `anchor_row` / `anchor_now`；engine.rs 内联测试模块会把它顶过生产文件 2000 行硬上限）
 
 **Interfaces:**
 - Produces: `fn recency_anchor_days_ago(m: &Memory, now: chrono::DateTime<chrono::Utc>) -> Option<f64>`——锚点 = `last_accessed_at`、`created_at`、`modified_at` 三个 RFC3339 串里可解析者的最晚者；都不可解析 → `None`；天数为 `now` 与锚点各自取整到秒后的秒差 / 86_400（与现有的毫秒差 / 86_400_000 数值相等——精确平局不被毫秒差打破）。
