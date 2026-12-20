@@ -17,6 +17,7 @@ mod encode_quality;
 mod loader;
 mod pipeline;
 mod qa;
+mod retrieval_dump;
 mod seeding;
 mod serve_spawn;
 mod serve_toml;

@@ -261,6 +261,8 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         && eval_extra_transcript_channel(
             &std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default(),
         );
+    // 逐题明细落盘口（A/B 逐题配对；未设 = 零漂移）
+    let retrieval_dump = retrieval_dump_path(std::env::var_os("LINGTAI_EVAL_RETRIEVAL_DUMP"));
     let report = rt.block_on(run_eval(
         &dataset,
         &origin,
@@ -274,6 +276,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         sow,
         transcript_channel_on,
         bisect.as_deref().unwrap_or(&[]),
+        retrieval_dump.as_deref(),
     ))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -357,6 +360,21 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
 /// 零播种零检索），再在既有逐查询循环内串行追加 生成→judge 两步
 /// （缺 answer 查询按查询跳过，见循环内注释）。
 ///
+/// 逐题明细落盘路径（`LINGTAI_EVAL_RETRIEVAL_DUMP`）：未设 / 空串 →
+/// None（零漂移）；设了即每道打完分的查询写一行 JSON——检索 A/B
+/// 逐题配对的数据源。
+fn retrieval_dump_path(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let v = v?;
+    (!v.is_empty()).then(|| PathBuf::from(v))
+}
+
+/// 逐题明细整文件写出（创建 / 截断）。写不了带着路径报错——落盘是
+/// 点名要的，静默丢会让配对分析建立在缺数据上。
+fn write_retrieval_dump(path: &Path, cases: &[ScoredCase]) -> Result<()> {
+    std::fs::write(path, metrics::dump_lines(cases))
+        .with_context(|| format!("write retrieval dump {}", path.display()))
+}
+
 /// eval 本体在 [`eval_body_sow`]（播种形态参数化）；本口是
 /// `SowMode::Memory` 的薄包装——既有调用面（测试/直调）签名与行为零
 /// 漂移（缺省 `--sow memory` 的现行路径）。生产链走 `eval_body_sow`
@@ -390,6 +408,7 @@ async fn eval_body(
         // memory 臂不消费通道旗标（打分恒 ids 映射）——占位 false
         false,
         &[],
+        None,
     )
     .await
 }
@@ -417,6 +436,7 @@ async fn eval_body_sow(
     sow: SowMode,
     transcript_channel_on: bool,
     bisect: &[String],
+    retrieval_dump: Option<&Path>,
 ) -> Result<EvalReport> {
     // QA-judge 前置守卫：有效 answer 为 0 才拒（不进管线——
     // execute 层同款早失败，此处兜底测试/直调路径）；部分缺失放行，
@@ -1006,6 +1026,11 @@ async fn eval_body_sow(
         (None, SowMode::Memory) => (true, 0),
     };
 
+    // 逐题明细落盘：调用方给了路径才写，报告不受影响
+    if let Some(path) = retrieval_dump {
+        write_retrieval_dump(path, &scored)?;
+    }
+
     // 向量行数（embedding 态读数有效性的旁证）
     let vectors = fetch_vectors(backend).await;
 
@@ -1170,6 +1195,7 @@ async fn run_eval(
     sow: SowMode,
     transcript_channel_on: bool,
     bisect: &[String],
+    retrieval_dump: Option<&Path>,
 ) -> Result<EvalReport> {
     let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
     run_eval_with_bin(
@@ -1186,6 +1212,7 @@ async fn run_eval(
         sow,
         transcript_channel_on,
         bisect,
+        retrieval_dump,
     )
     .await
 }
@@ -1208,6 +1235,7 @@ async fn run_eval_with_bin(
     sow: SowMode,
     transcript_channel_on: bool,
     bisect: &[String],
+    retrieval_dump: Option<&Path>,
 ) -> Result<EvalReport> {
     let work = tempfile::tempdir()?;
     // --data-dir 分派：给出时数据目录 = 该路径（不存在先建；跑完不删
@@ -1256,6 +1284,7 @@ async fn run_eval_with_bin(
         sow,
         transcript_channel_on,
         bisect,
+        retrieval_dump,
     )
     .await;
     shutdown_child(&mut child).await;

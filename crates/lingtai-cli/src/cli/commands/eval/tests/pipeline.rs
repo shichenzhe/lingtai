@@ -283,6 +283,7 @@ fn pg_dsn_pipeline_rejects_nonempty_transcripts() {
             SowMode::Pipeline,
             false, // D 形态（守卫先于打分，值无关——通道未配）
             &[],
+            None,
         )
         .await
         .unwrap_err()
@@ -427,6 +428,7 @@ fn pipeline_sow_posts_segments_and_scores_via_transcript_hits() {
             SowMode::Pipeline,
             true, // T 形态：mock 回 transcript_hits = 通道开（段打分轨）
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -547,6 +549,7 @@ fn pipeline_qa_context_appends_transcript_fulltext_after_hits() {
             SowMode::Pipeline,
             true,  // H 形态：hits + transcript_hits 并出（通道开）
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -858,6 +861,7 @@ fn pipeline_channel_off_scores_via_pointer_backtrack() {
             SowMode::Pipeline,
             false,
             &[],
+            None,
         )
         .await
         .unwrap();

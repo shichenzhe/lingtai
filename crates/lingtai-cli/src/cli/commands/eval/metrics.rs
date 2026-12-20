@@ -22,6 +22,33 @@ pub(super) struct ScoredCase {
     pub(super) ranked: Vec<String>,
 }
 
+/// 逐题明细的一行：`idx` = 在打分序列里的下标（与源数据集的查询行对齐）。
+#[derive(serde::Serialize)]
+pub(super) struct DumpedCase<'a> {
+    pub(super) idx: usize,
+    pub(super) subset: &'a str,
+    pub(super) gold: &'a [String],
+    pub(super) ranked: &'a [String],
+}
+
+/// 逐题明细落盘的正文（JSON Lines）：每条用例一行独立 JSON 对象、行间
+/// 换行分隔、末尾带换行——检索 A/B 逐题配对的数据源；空输入 → 空串。
+pub(super) fn dump_lines(cases: &[ScoredCase]) -> String {
+    let mut out = String::new();
+    for (idx, c) in cases.iter().enumerate() {
+        let line = serde_json::to_string(&DumpedCase {
+            idx,
+            subset: &c.subset,
+            gold: &c.gold,
+            ranked: &c.ranked,
+        })
+        .expect("ScoredCase 只有字符串与下标，序列化不会失败");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
 /// 子集指标：recall@k = |gold ∩ top-k| / |gold| 的均值；MRR = 首个 gold
 /// 命中名次倒数的均值（缺席计 0）。
 pub(super) fn subset_metrics(cases: &[ScoredCase], ks: &[usize]) -> SubsetMetrics {
@@ -149,5 +176,40 @@ mod bisect_tests {
         let pts = bisect_points(&tiny, ks);
         assert_eq!(pts[1].delta_prev_mrr, 0.0);
         assert!(pts[1].noise, "带内差异标 noise（|delta| < 3.2pp）");
+    }
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::*;
+
+    /// 逐题明细：每条用例一行独立 JSON（`idx` = 在打分序列里的下标、
+    /// `subset` / `gold` / `ranked` 逐项等于输入），行间换行分隔、末尾
+    /// 带换行；空输入 → 空串。
+    #[test]
+    fn dump_lines_one_json_object_per_case_with_idx() {
+        let cases = vec![
+            ScoredCase {
+                subset: "lexical".into(),
+                gold: vec!["g0".into()],
+                ranked: vec!["g0".into(), "x".into()],
+            },
+            ScoredCase {
+                subset: "paraphrase".into(),
+                gold: vec!["g1".into(), "g2".into()],
+                ranked: vec![],
+            },
+        ];
+        let out = dump_lines(&cases);
+        assert_eq!(out.matches('\n').count(), 2, "每条用例一行：{out:?}");
+        assert!(out.ends_with('\n'));
+        for (i, line) in out.lines().enumerate() {
+            let v: serde_json::Value = serde_json::from_str(line).expect("每行是独立 JSON 对象");
+            assert_eq!(v["idx"], i, "idx = 打分序列下标");
+            assert_eq!(v["subset"], cases[i].subset);
+            assert_eq!(v["gold"], serde_json::json!(cases[i].gold));
+            assert_eq!(v["ranked"], serde_json::json!(cases[i].ranked));
+        }
+        assert_eq!(dump_lines(&[]), "");
     }
 }
