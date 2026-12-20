@@ -107,6 +107,91 @@ fn retrieval_dump_is_written_only_when_asked() {
     });
 }
 
+/// 中间一道题被跳过（检索 400）时明细的 `idx` 跟着源数据集的行走、不
+/// 回填（与 QA 面 `per_query` 同口径）——打分循环给 `idx` 的必须是源
+/// 下标；事后按 `idx` 对齐源数据集靠它。
+#[test]
+fn retrieval_dump_idx_follows_source_rows_when_a_query_is_skipped() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let ds = Dataset {
+            turns: Vec::new(),
+            memories: (0..4)
+                .map(|i| MemSeed {
+                    type_: "episodic",
+                    title: None,
+                    body: format!("lt-idx-body-{i:03}：落盘 idx 语料编号 {i:03}。"),
+                    tags: vec![],
+                })
+                .collect(),
+            cases: (0..4)
+                .map(|i| CaseSeed {
+                    query: format!("落盘 idx 查询 {i}"),
+                    subset: format!("idx{i}"),
+                    gold: vec![i],
+                    answer: None,
+                })
+                .collect(),
+        };
+        let hits: Vec<_> = ds
+            .memories
+            .iter()
+            .map(|m| dto_json(&echo_id(&m.body)))
+            .collect();
+        let server = MockServer::start().await;
+        mount_eval_surface(&server, hits, 0).await;
+        // 源数据集第 1 行的题检索 400（查询语法类跳过面）：
+        // with_priority(1) 盖过 mount_eval_surface 的通用 search mock
+        Mock::given(method("GET"))
+            .and(path("/api/search"))
+            .and(query_param("q", &ds.cases[1].query))
+            .respond_with(ResponseTemplate::new(400).set_body_string("query syntax"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retrieval.jsonl");
+        let report = eval_body_sow(
+            &mock_backend(&server),
+            &ds,
+            "external",
+            &[5],
+            "bm25",
+            0,
+            None,
+            0,
+            None,
+            None,
+            SowMode::Memory,
+            false,
+            &[],
+            Some(&path),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report.dataset.skipped_queries, 1,
+            "夹具自证：第 1 行的题被跳过"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "跳过的题不占行：{text}");
+        for (line, want) in lines.iter().zip([0usize, 2, 3]) {
+            let v: serde_json::Value = serde_json::from_str(line).expect("每行独立 JSON");
+            assert_eq!(
+                v["idx"], want,
+                "idx = 源数据集的行下标，跳过之后不回填：{line}"
+            );
+            assert_eq!(
+                v["subset"],
+                format!("idx{want}"),
+                "与源数据集的行对齐：{line}"
+            );
+            assert_eq!(v["gold"].as_array().map(Vec::len), Some(1), "{line}");
+        }
+    });
+}
+
 /// 写不了（目录不在场）→ 带着路径报错中止，不静默丢：错误链里带落盘
 /// 文件名与那个不存在的目录，路径上没有文件。
 #[test]
