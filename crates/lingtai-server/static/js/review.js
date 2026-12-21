@@ -355,12 +355,12 @@ async function rereadOffPage() {
   return { rows, gone };
 }
 
-// 确认正文里点名用：行标题归一空白后超过 24 个码点截断（按码点——不切开表情这类
-// 代理对；归一——多行标题 / 正文不断开点名行）；最多列三条，多了带总数。顺序同
-// 请求体的条目顺序（勾选的先后）。items = 被点名的那几行
+// 确认正文里点名用：行标题归一空白并去首尾后超过 24 个码点截断（按码点——不切开
+// 表情这类代理对；归一——多行标题 / 正文不断开点名行，正文头不以空白起止）；最多
+// 列三条，多了带总数。顺序同请求体的条目顺序（勾选的先后）。items = 被点名的那几行
 function namesOf(items) {
   const names = items.slice(0, 3).map((m) => {
-    const cps = [...headOf(m).replace(/\s+/g, " ")];
+    const cps = [...headOf(m).replace(/\s+/g, " ").trim()];
     return cps.length > 24 ? `${cps.slice(0, 24).join("")}…` : cps.join("");
   });
   return items.length > 3
