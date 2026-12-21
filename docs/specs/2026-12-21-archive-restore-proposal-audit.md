@@ -8,7 +8,7 @@
 
 1. **归档行的「启用」是死路**：`crates/lingtai-server/static/js/memory-detail.js:197` 对 `status === "archived"` 的行渲染 `#btn-enable`「启用」，`:241` 绑到 `setStatus("active")`，确认后发 `POST /api/memories/{id}/status`。转移矩阵 `MemoryStatus::transition_allowed`（`crates/lingtai-types/src/model.rs:78–85`）拒绝 `Archived → Active / Pending / Conflict`，落库侧答 `IllegalTransition`，REST 面 422。
 2. **归档行的复活正门是版本链回滚**：`rollback_memory`（`crates/lingtai-store/src/sqlite/memories.rs:470–525`，PG 在 `pg/memories.rs:447`）同一事务内先把当前行快照入链（reason `rollback to version N`），再用目标版本的快照整体覆盖内容字段——含 `status`。回滚端点 `POST /api/memories/{id}/rollback/{version_no}` 既有（`api/memories.rs:719–743`）。
-3. **禁用确认的文案跟着不实**：`mem.st.archived.body`「禁用后该记忆不再参与检索，可在详情页再启用。」（`static/js/i18n.js:363`；英文 `:1388`「…it can be re-enabled on the detail page」）。
+3. **禁用确认的文案跟着不实**（两处）：详情页 `mem.st.archived.body`「禁用后该记忆不再参与检索，可在详情页再启用。」（`static/js/i18n.js:363`；英文 `:1388`「…it can be re-enabled on the detail page」）；审核页行内「归档」的确认正文 `rev.st.archive.body`「…禁用后不再参与检索，可在详情页再启用。」（`:455`；英文 `:1494`「…it can be re-enabled on the detail page」）——后一处是实现时由守卫全文扫出的（规格初稿只记了第一处）。
 4. **既有浏览器级断言建立在死路上**：`scripts/ui-verify/suite-pages.cjs:620` 以 `#btn-enable` 出现等「批准后重读完成、提案行已归档」，`:636`「归档的提案行点「启用」走通用确认文案、不转 danger」。
 5. **提案行的终态与它的版本链**：提案被批准应用后，提案行归档并保留提案指针——`apply_memory_proposal` 尾段先快照后改（SQLite `sqlite/memories.rs:767–774`，PG `pg/memories.rs:795–805`），提案行快照的 reason 是字面量 `"proposal applied"`（两处各自硬编码，`lingtai_types::reasons` 里没有对应常量）。目标行版本链的 reason 是 `reasons::EDIT_PROPOSAL_APPLY` / `DEPRECATE_PROPOSAL_APPLY`（`"edit proposal apply"` / `"deprecate proposal apply"`）。被驳回的提案行（审核页归档、批量驳回、REST）走通用 `set_status`，reason 是调用方给的串。
 6. **版本链读面详情页已有**：`GET /api/memories/{id}/versions` 答 `[{version_no, actor, reason, at, snapshot}]` 升序（`api/memories.rs:661–714`），快照含 `status`；详情页 `reload()` 并行取本行、版本链与 scope 名（`memory-detail.js:148–163`），版本链取数失败降级 `[]`，渲染时按 `version_no` 降序（新在前，`:174`）。
@@ -28,7 +28,7 @@
 5. **审计位**（服务端 additive）：应用事件 payload 加两个键——`expected_target_pinned`（知情位：请求带了前置条件键就是那个布尔值，没带是 `null`）与 `reason`（调用方给的 reason 原文）。入口怎么读：`actor` 为 `"auto"` 是自动审；人工面里 `reason` 是 `"review batch"`（Web UI 批量）或 `"status change via REST (batch)"`（REST 批量缺省）即批量面，其余是单条面。订阅面的 id 键投影把两个新键都滤掉——事件 wire 对订阅方不变，审计面看得到。
 6. **审计页摘要前置治理位**：两个应用类型的摘要不再走通用 JSON 截断——先是位 tag：`target_pinned === true` → 「目标已置顶」；`expected_target_pinned` 为 `true` / `false` → 「知情确认」，为 `null` → 「无知情确认」，键缺席（本批之前写入的存量事件）→ 不出；其后是「提案 <id 前 12 位> → 目标 <id 前 12 位>」。其它类型照旧。展开行照旧看全量载荷。
 7. **`"proposal applied"` 单源**：提为 `lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED`，两后端 apply 尾段改用常量，types 的单元用例钉 wire 字面量（存量版本链可读）。前端在 `common.js` 导出同值常量 `PROPOSAL_APPLIED_REASON`，`static_ui.rs` 加一条源码标记守卫钉住它与 types 常量逐字一致。
-8. **文案**：`mem.btn.enable` 退役（两表同删），`mem.st.archived.body` 改为「可在详情页恢复到禁用前的状态」；新增恢复流程五键（按钮、确认标题、确认正文、确认键、完成提示）、恢复未应用提案的备注一键、提案终态三键（未应用 tag、已应用 tag、两类已应用 tooltip 与未应用 tooltip）、非在途 tooltip 一键、审计摘要四键。
+8. **文案**：`mem.btn.enable` 退役（两表同删），`mem.st.archived.body` 改为「可在详情页恢复到禁用前的状态」，审核页行内「归档」的确认正文 `rev.st.archive.body` 同口径（「可在详情页恢复到禁用前的状态」）；新增恢复流程五键（按钮、确认标题、确认正文、确认键、完成提示）、恢复未应用提案的备注一键、提案终态三键（未应用 tag、已应用 tag、两类已应用 tooltip 与未应用 tooltip）、非在途 tooltip 一键、审计摘要四键。
 
 ## 三、边界
 
@@ -40,7 +40,7 @@
 - 审核页没有归档段，不出「已应用 / 未应用」；列表页没有版本链数据，不加终态标注。
 - 审计页只改摘要；`/api/audit` 不加 payload 过滤参数。
 - 矛盾段提案行的「批准」按钮照旧（只把它自己转为启用），本批只把 tooltip 改成如实——按钮该不该在那儿记 §七。
-- `i18n.js` 净增约三十二行（存量超限）。
+- `i18n.js` 净增二十八行（2080 → 2108；存量超限）。
 
 ## 四、验收口径（读数收口时填在 §六）
 
@@ -48,20 +48,20 @@ TDD：套件先行，在未改的实现上跑红（新断言红、既有断言�
 
 **服务端**（`cargo test`，两后端等价矩阵随全量门）：
 
-- `crates/lingtai-memory/tests/proposals.rs` 的 `applied_events_carry_target_pinned` 扩展：知情位三态——带键 `true`、不带键（`null`）、自动审（`false`，actor `auto`，reason 是判定留痕）；`reason` 取调用方原文；两个应用类型同形。
+- `crates/lingtai-memory/tests/proposals.rs` 新用例 `applied_events_carry_informed_consent_and_reason`：知情位三态——带键 `true`、不带键（`null`）、自动审（`false`，actor `auto`，reason 是判定留痕）；`reason` 取调用方原文；两个应用类型同形（规格初稿写的是「扩展 `applied_events_carry_target_pinned`」——实现时另起一条用例，原用例不动）。
 - `crates/lingtai-types/src/reasons.rs`：`PROPOSAL_ROW_ARCHIVED` 的 wire 字面量用例（存量版本链可读）与「非编辑类」判定。
-- `crates/lingtai-server/tests/static_ui.rs` 加一条源码标记守卫：`common.js` 导出的前端常量与 types 常量逐字一致；`memory-detail.js` 不再出现 `btn-enable`；`i18n.js` 两表不再有 `mem.btn.enable`。
-- 订阅面不受影响由既有投影用例守着（应用事件经 `/api/events` 的 id 键投影）。
+- `crates/lingtai-server/tests/proposals.rs` 新用例 `applied_event_is_auditable_in_full_but_projected_for_subscribers`：同一个应用事件在审计面 `GET /api/audit?kind=memory.edit_applied` 是全量 payload（含知情位与 reason），在订阅面 `/api/events` 只剩 id 键投影（恰 `target_id` 一键）。规格初稿写的是「由既有投影用例守着」——既有用例不覆盖新键，补了这一条（写于实现之后，判别力由变异给，见 §六）。
+- `crates/lingtai-server/tests/static_ui.rs` 加一条源码标记守卫 `archived_rows_restore_via_rollback_and_share_the_applied_reason`：`common.js` 导出的前端常量与 types 常量逐字一致；`memory-detail.js` 恰一个 `id="btn-restore"`、含 `/rollback/`、不再出现 `btn-enable`；`i18n.js` 两表不再有 `mem.btn.enable`、`mem.btn.restore` 两语都在；全文不再有「可在详情页再启用」/「can be re-enabled on the detail page」（两处禁用确认文案一起守）。
 
 **浏览器级**（`scripts/ui-verify/suite-pages.cjs` 详情页段尾新增一段；`suite-console.cjs` 审计段尾）：
 
 1. **已应用的提案行**（详情页）：批准落地后头部带「已应用」tag、tooltip 点明目标行 id、改写与撤销去处；不带「提案」tag；既无「恢复」也无「启用」按钮。既有两条随动——「批准后的提案行不再带提案标注」改为「带『已应用』」，「归档的提案行点「启用」走通用确认文案」退役（死路没了）。
 2. **被驳回的提案行**：经 REST 归档一条在途提案 → 详情页头部「未应用」tag；有「恢复」无「启用」；点「恢复」→ 确认正文点明恢复后重新进入待审面、带版本号与状态名、不转 danger；确认 → 发的是回滚请求（不是 `/status`）且 200，行回到待审、头部重新带「提案」tag、不出终态标注，审核页待审面出现该行，提示「已恢复」。
 3. **普通归档行**：经 REST 归档一条启用行 → 详情页有「恢复」无「启用」；确认正文写明恢复为「启用」与版本号；确认 → 回滚 200、行回到启用、无「恢复」按钮；全程没有 `/status` POST。
-4. **禁用确认文案**：启用行详情页点「禁用」→ 确认正文含「恢复」、不含「再启用」。
-5. **没有可恢复的版本**：直插一条无版本记录的归档行 → 详情页既无「恢复」也无「启用」。
+4. **禁用确认文案**（两处）：启用行详情页点「禁用」→ 确认正文含「恢复」、不含「再启用」；审核页待审段行内点「归档」→ 同（只读文案后取消，不发请求）。
+5. **没有可恢复的版本**：把该行版本链应答改写成两种形态——空链（取数失败的降级同形）与每条快照都是归档态 / 解析失败——详情页都不出「恢复」（也不出「启用」）；同一行放行真实版本链后「恢复」回来（对照，证明红是改写造成的）。规格初稿写的是「直插一条无版本记录的归档行」——直插要停服起服、会打乱后面的审核页段，改用 route 改写（R-13-5）。
 6. **矛盾态的提案行**：在途提案经 REST 置矛盾 → 审核页矛盾段该行的提案 tag tooltip 不含「批准将改写目标」、含「不会被应用」；详情页头部带提案 tag、tooltip 同。
-7. **审计页摘要**：种三类应用事件——知情批准置顶目标上的提案（`target_pinned: true`、知情位 `true`）、不带键批准（知情位 `null`）、Web UI 批量批准（`reason` 为 `review batch`）；筛「编辑提案已应用」→ 对应行的摘要带位 tag 与提案 / 目标短 id，位 tag 的有无与正反逐条对上；展开行载荷含 `expected_target_pinned` 与 `reason`；把应答改写成存量形态（键缺席）的一行不出知情 tag。
+7. **审计页摘要**：种两类应用事件——知情批准置顶目标上的提案（`target_pinned: true`、知情位 `true`）与不带键批准（知情位 `null`）；筛「编辑提案已应用」→ 对应行的摘要带位 tag 与提案 / 目标短 id，位 tag 的有无与正反逐条对上；展开行载荷含 `expected_target_pinned` 与 `reason`（Web UI 审核页的批准恒发 `reason` `review batch`）；把应答改写成存量形态（键缺席）的一行不出知情 tag。规格初稿写的是三类（含「Web UI 批量批准」一类）——批量面的 reason 只是调用方给的串，已由 REST 层分流用例覆盖，浏览器级不另种（R-13-6）。
 8. **英文文案**：切到英文后「恢复」按钮与「已应用」tag 是英文（防漏译上屏裸键）。
 
 红证据（套件先行，在未改的实现上跑）与变异清单见 §六。变异判决口径同批 N 十一 / 十二级（点名用例或页面套件里至少一条断言 FAILED = killed；只有异常红 = ERROR；汇总行的失败数大于零而取不到失败项 = ERROR，不许静默判存活）。

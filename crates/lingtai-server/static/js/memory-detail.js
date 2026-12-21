@@ -2,7 +2,8 @@
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at/pinned）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, targetPinnedTag } from "./common.js";
+//        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚）
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -171,9 +172,11 @@ function render() {
   }
   if (!state.m) { $("page-body").innerHTML = `<div class="lt-empty">${t("mem.notfound")}</div>`; return; }
   const m = state.m;
-  const vers = [...state.vers].sort((a, b) => b.version_no - a.version_no);
-  // 提案标注（审核面同款）：在途提案行「⚠ 提案」+ 目标置顶「目标已置顶」
-  const propTags = isLiveProposal(m) ? (proposalTag(m) + targetPinnedTag(m)).trimEnd() : "";
+  const vers = sortedVersions();
+  const propTags = proposalHeadTags(m, vers);
+  // 归档行的恢复目标：归档前最后一版；已应用的提案行是终局，不给恢复
+  const applied = m.status === "archived" && !!m.proposal_kind ? proposalApplied(vers) : false;
+  const restoreTo = m.status === "archived" && !applied ? restoreVersion(vers) : null;
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(m.title?.trim()) || t("mem.untitled")}</span>
@@ -194,7 +197,7 @@ function render() {
         <button class="lt-btn sm" id="btn-pin">📌 ${m.pinned ? t("mem.btn.unpin") : t("mem.btn.pin")}</button>
         ${m.status === "pending" ? `<button class="lt-btn primary sm" id="btn-approve">${t("mem.btn.approve")}</button>` : ""}
         ${m.status === "active" ? `<button class="lt-btn danger sm" id="btn-archive">${t("mem.btn.archive")}</button>` : ""}
-        ${m.status === "archived" ? `<button class="lt-btn primary sm" id="btn-enable">${t("mem.btn.enable")}</button>` : ""}
+        ${restoreTo ? `<button class="lt-btn primary sm" id="btn-restore">${t("mem.btn.restore")}</button>` : ""}
       </div>
     </div>
   </div>
@@ -238,7 +241,7 @@ function render() {
   };
   const ap = $("btn-approve"); if (ap) ap.onclick = () => setStatus("active");
   const ar = $("btn-archive"); if (ar) ar.onclick = () => setStatus("archived");
-  const en = $("btn-enable"); if (en) en.onclick = () => setStatus("active");
+  const rs = $("btn-restore"); if (rs) rs.onclick = () => restore(rs);
   $("btn-back").onclick = () => { location.href = "/app/memories"; };
   for (const b of document.querySelectorAll("[data-diff]")) {
     b.onclick = () => {
@@ -304,6 +307,58 @@ function openEdit() {
       await reload();
     },
   });
+}
+
+// 版本链新在前（展示与「最新一条」的判定共用）
+const sortedVersions = () => [...state.vers].sort((a, b) => b.version_no - a.version_no);
+
+// 头部提案标注：不带指针的行不出；在途 = 提案 tag + 目标置顶 tag；归档 = 终态
+// 标注（已应用 / 未应用，按版本链判）；其它状态（矛盾 / 启用）= 提案 tag——
+// tooltip 说明它不会被应用
+function proposalHeadTags(m, vers) {
+  if (!m.proposal_kind) return "";
+  if (isLiveProposal(m)) return (proposalTag(m) + targetPinnedTag(m)).trimEnd();
+  if (m.status === "archived") return proposalEndTag(m, proposalApplied(vers)).trimEnd();
+  return proposalTag(m).trimEnd();
+}
+
+// 归档的提案行是否已应用：版本链新在前第一条的 reason 是应用的归档快照；
+// 版本链为空（含取数失败降级）判不出 → null
+function proposalApplied(vers) {
+  if (!vers.length) return null;
+  return vers[0].reason === PROPOSAL_APPLIED_REASON;
+}
+
+// 归档行的恢复目标：新在前第一条快照状态在场且不是归档态的版本——回滚到它
+// 就是回到归档前；没有这样的版本 → null（不出恢复入口）
+function restoreVersion(vers) {
+  return vers.find((x) => {
+    const s = snapOf(x)?.status;
+    return !!s && s !== "archived";
+  }) ?? null;
+}
+
+// 归档行「恢复」：确认框写明恢复成哪种状态与版本号（未应用的提案行另点明
+// 恢复后重新待审），确认后发既有的回滚端点
+async function restore(btn) {
+  const m = state.m;
+  const v = restoreVersion(sortedVersions());
+  if (!v) return;
+  const status = snapOf(v)?.status;
+  const conf = {
+    title: t("mem.restore.title"),
+    body: t("mem.restore.body", { status: STATUS_NAME[status] ?? esc(status), v: v.version_no }),
+    okText: t("mem.btn.restore"),
+  };
+  if (m.proposal_kind) conf.body += `\n${t("mem.restore.proposal.note")}`;
+  if (!(await confirmAction(conf))) return;
+  const done = busy(btn);
+  await guard(async () => {
+    await api(`/api/memories/${encodeURIComponent(id)}/rollback/${v.version_no}`, { method: "POST" });
+    message(t("mem.restore.done"));
+    await reload();
+  });
+  done();
 }
 
 async function setStatus(status) {

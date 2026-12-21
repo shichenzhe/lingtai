@@ -2083,3 +2083,62 @@ fn ui_verify_checks_script_syntax_before_build() {
         "带 import 的 .js 须复制成 .mjs 再查——裸 node --check 对它恒回 0"
     );
 }
+
+/// 归档面的前端常量与后端常量同源、死路退役：详情页据版本链
+/// 最新一条的 reason 判提案行「已应用」——前端常量须与 `lingtai_types::reasons::
+/// PROPOSAL_ROW_ARCHIVED` 逐字一致；归档行的「启用」（必答 422）不再出现在
+/// 详情页与文案表里，入口是「恢复」（发既有的回滚端点）。
+#[test]
+fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    let reasons =
+        std::fs::read_to_string("../lingtai-types/src/reasons.rs").expect("reasons.rs readable");
+    // marker 之后第一个双引号串
+    let quoted_after = |src: &str, marker: &str| -> String {
+        let at = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("缺标记 {marker:?}"));
+        let rest = &src[at..];
+        let start = rest.find('"').expect("标记后应有双引号串") + 1;
+        rest[start..start + rest[start..].find('"').expect("串未闭合")].to_string()
+    };
+    let front = quoted_after(&common, "export const PROPOSAL_APPLIED_REASON = ");
+    let back = quoted_after(&reasons, "pub const PROPOSAL_ROW_ARCHIVED: &str = ");
+    assert_eq!(
+        front, back,
+        "前端判「已应用」的 reason 须与 types 常量逐字一致"
+    );
+    assert_eq!(
+        back, "proposal applied",
+        "存量版本链里的字面量——改值即读不出已应用的提案行"
+    );
+
+    let detail =
+        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
+    assert_eq!(
+        detail.matches("id=\"btn-restore\"").count(),
+        1,
+        "详情页应有恰一个「恢复」按钮"
+    );
+    assert!(detail.contains("/rollback/"), "「恢复」发既有的回滚端点");
+    assert!(
+        !detail.contains("btn-enable"),
+        "归档行的「启用」是必答 422 的死路——不得复活"
+    );
+
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    assert!(
+        !i18n.contains("\"mem.btn.enable\""),
+        "「启用」键随死路退役（两表同删）"
+    );
+    assert!(
+        i18n.matches("\"mem.btn.restore\"").count() >= 2,
+        "i18n 缺双语键 mem.btn.restore"
+    );
+    for retired in ["可在详情页再启用", "can be re-enabled on the detail page"] {
+        assert!(
+            !i18n.contains(retired),
+            "禁用确认文案残留「可再启用」：{retired:?}"
+        );
+    }
+}

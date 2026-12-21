@@ -73,13 +73,32 @@ export function confirmAction({ title, body, danger = false, okText = t("common.
 export const isLiveProposal = (m) => m?.status === "pending" && !!m.proposal_kind && !!m.proposal_target;
 const proposalTip = (m, id) => m?.proposal_kind === "deprecate"
   ? t("rev.proposal.deprecate.tip", { id }) : t("rev.proposal.edit.tip", { id });
+// 提案被应用后提案行归档快照的 reason——与 lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED
+// 同值（static_ui 守卫钉两端逐字一致）：详情页据版本链最新一条判「已应用」
+export const PROPOSAL_APPLIED_REASON = "proposal applied";
 
 // 提案 / 置顶标注 tag（审核面与详情页共用；m = MemoryDto 同形）：提案行
 // 「⚠ 提案」、行自身置顶「置顶行」、提案行且目标置顶「目标已置顶」（置顶
-// 行上的提案不自动应用、恒留人审）。尾随空格供标题格拼接。
+// 行上的提案不自动应用、恒留人审）。尾随空格供标题格拼接。提案 tag 的
+// tooltip 按状态取：在途是将来时「批准将改写 / 下线目标」；其它状态上的提案
+// 行不会被应用——将来时对它不成立。
 export const proposalTag = (m) => m.proposal_kind
-  ? `<span class="lt-tag gold" title="${esc(proposalTip(m, m.proposal_target?.slice(0, 8) ?? "?"))}">⚠ ${t("rev.proposal.tag")}</span> `
+  ? `<span class="lt-tag gold" title="${esc(isLiveProposal(m)
+    ? proposalTip(m, m.proposal_target?.slice(0, 8) ?? "?") : t("rev.proposal.dormant.tip"))}">⚠ ${t("rev.proposal.tag")}</span> `
   : "";
+// 提案行的终态标注（带提案指针的归档行；applied 由详情页按版本链判）：true
+// 「已应用」——终局，撤销去处是目标行的版本链；false「未应用」——可恢复；
+// null 判不出（版本链为空）不出标注
+export const proposalEndTag = (m, applied) => {
+  if (applied == null) return "";
+  const id = m?.proposal_target?.slice(0, 8) ?? "?";
+  if (!applied) {
+    return `<span class="lt-tag default" title="${esc(t("rev.proposal.unapplied.tip"))}">${t("rev.proposal.unapplied.tag")}</span> `;
+  }
+  const tip = m?.proposal_kind === "deprecate"
+    ? t("rev.proposal.applied.deprecate.tip", { id }) : t("rev.proposal.applied.edit.tip", { id });
+  return `<span class="lt-tag green" title="${esc(tip)}">${t("rev.proposal.applied.tag")}</span> `;
+};
 export const pinnedTag = (m) => m.pinned
   ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.tip"))}">📌 ${t("rev.pinned.tag")}</span> `
   : "";

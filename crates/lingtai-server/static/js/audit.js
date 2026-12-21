@@ -1,5 +1,6 @@
 // 审计事件浏览（超管门）：分类 + 类型两级下拉（类型按分类分组，全是中文
 // 名称，线值在悬停提示）+ 操作者补全 + 时间窗 + 分页；行点击展开载荷。
+// 两个提案应用类型的摘要把治理位（目标置顶位、知情位）前置。
 // 数据面：GET /api/audit?kind&actor&since&until&limit&offset——包络
 // {events,total,kinds}（kinds = 审计白名单回显：类型下拉只列其中条目）；
 // 名称单源 GET /api/events/kinds。只选分类不带类型时，把该分类下的审计
@@ -30,6 +31,22 @@ const toIso = (v) => {
 const brief = (p) => {
   const s = JSON.stringify(p ?? {});
   return s.length > 60 ? `${s.slice(0, 60)}…` : s;
+};
+// 行摘要：两个应用类型前置治理位——目标置顶位、知情位（带键的批准 → 知情确认；
+// 没带键 → 无知情确认；载荷里没有这个键的存量事件不出），再是提案与目标的短
+// id；其余类型照旧走通用截断。返回 HTML（载荷里的值都经 esc）
+const APPLIED_KINDS = new Set(["memory.edit_applied", "memory.deprecate_applied"]);
+const briefOf = (e) => {
+  const p = e.payload && typeof e.payload === "object" ? e.payload : {};
+  if (!APPLIED_KINDS.has(e.kind)) return esc(brief(p));
+  const bits = [];
+  if (p.target_pinned === true) bits.push(`<span class="lt-tag gold">${t("audit.brief.pinned")}</span>`);
+  const informed = p.expected_target_pinned;
+  if (informed === true || informed === false) bits.push(`<span class="lt-tag green">${t("audit.brief.informed")}</span>`);
+  else if (informed === null) bits.push(`<span class="lt-tag default">${t("audit.brief.uninformed")}</span>`);
+  const short = (v) => `<code>${esc(String(v ?? "").slice(0, 12))}</code>`;
+  bits.push(t("audit.brief.applied", { proposal: short(p.proposal_id), target: short(p.target_id) }));
+  return bits.join(" ");
 };
 
 // 分类下拉只列「审计白名单里有类型」的分类；类型选项 = 目录 ∩ 审计白名单
@@ -100,7 +117,7 @@ function render() {
           <td><span data-kind="${esc(e.kind)}" title="${esc(e.kind)}">${esc(kindTitle(e.kind))}</span></td>
           <td title="${esc(e.actor || "")}">${esc(actorTitle(e.actor)) || "—"}</td>
           <td style="max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
-            ${esc(brief(e.payload))}</td>
+            ${briefOf(e)}</td>
         </tr>
         ${expanded === e.id
           ? `<tr data-detail="${esc(e.id)}"><td colspan="4" class="detail-cell">
