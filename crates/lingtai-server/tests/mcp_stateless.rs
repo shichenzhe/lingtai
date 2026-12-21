@@ -1408,7 +1408,7 @@ async fn subscription_receives_resources_list_changed_on_memory_change() {
     )
     .expect("ack 应携 subscriptionId");
     // ③ 直插 supply-relevant 事件（memories.approved——M95 kind 集
-    //    四类之一；payload 对齐 core 落库真实形状 {memory_id, pipeline,
+    //    供给相关五类之一；payload 对齐 core 落库真实形状 {memory_id, pipeline,
     //    reason}——encode.rs:588）+ 等通知（≤3 轮——见上尾锚竞态注）
     let mid = seed_row(
         &fx.lt,
@@ -1653,7 +1653,7 @@ async fn subscription_per_uri_receives_resource_updated_on_invalidated_batch() {
 /// 事件（对 bob 不可见——行级可见性视图不含他人库）→ 流上无
 /// list_changed 帧；再播种 bob 的 personal:bob approved 事件 → 收到帧。
 /// 锁的是「订阅者的通知面 = 本人供给面」——无身份链时 listen 对全域
-/// 四 kind 事件照发（跨租户可见性泄露面）。
+/// 供给相关 kind 的事件照发（跨租户可见性泄露面）。
 #[tokio::test]
 async fn listen_supplies_visible_events_only() {
     let fx = authed_fixture("default");

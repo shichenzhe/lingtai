@@ -2267,8 +2267,8 @@ async fn rest_backend_list_events_since_relays_cursor_read() {
 }
 
 /// （M95 终审 F-2b）scan 位根治锁：路由按 kind 过滤后 rows 是幸存行、
-/// `next` 才是原始扫描位——两页 mock（页 1 = 3 条非四 kind 行 + next =
-/// 页尾 id〔原始扫描位，**不在** rows 内〕；页 2 = 1 条四 kind 行 +
+/// `next` 才是原始扫描位——两页 mock（页 1 = 3 条非供给相关 kind 行 + next =
+/// 页尾 id〔原始扫描位，**不在** rows 内〕；页 2 = 1 条供给相关 kind 行 +
 /// next = 该行 id）→ 断言中继返回行集的同时 scan 位越过页 1 全部行
 /// （tuple 第二分量 = 页 1 尾 id ≠ 页 1 幸存行批尾——旧「取 rows 批末
 /// id」形态在此会钝滞，本测试锁死回归）。
@@ -2303,8 +2303,8 @@ async fn rest_backend_list_events_since_scan_cursor_skips_filtered_region() {
         .expect(1)
         .mount(&server)
         .await;
-    // 页 2：after=原始扫描位 → 1 条四 kind 行 + next = 该行 id（原始批尾
-    // 即本行——四 kind 行不被滤，scan = 行 id）
+    // 页 2：after=原始扫描位 → 1 条供给相关 kind 行 + next = 该行 id（原始批尾
+    // 即本行——供给相关 kind 行不被滤，scan = 行 id）
     Mock::given(method("GET"))
         .and(path("/api/events"))
         .and(query_param("after", "01RAWTAIL0000000000000000000001"))
@@ -2344,13 +2344,13 @@ async fn rest_backend_list_events_since_scan_cursor_skips_filtered_region() {
         rows.last().map(|e| e.id.as_str()),
         "scan 位 ≠ rows 批末（旧形态在此钝滞——根治锁）"
     );
-    // 页 2：从原始扫描位续读 → 四 kind 行 + scan = 行 id
+    // 页 2：从原始扫描位续读 → 供给相关 kind 行 + scan = 行 id
     let (rows, scan) = b
         .list_events_since(Some("01RAWTAIL0000000000000000000001"), 200)
         .await
         .unwrap();
     assert_eq!(rows.len(), 1, "页 2 恰 1 条");
-    assert_eq!(rows[0].kind, "memories.approved", "页 2 为四 kind 行");
+    assert_eq!(rows[0].kind, "memories.approved", "页 2 为供给相关 kind 行");
     assert_eq!(
         scan.as_deref(),
         Some("01APPROVED0000000000000000000001"),

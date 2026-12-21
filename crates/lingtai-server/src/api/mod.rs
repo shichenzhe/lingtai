@@ -180,7 +180,7 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         )
         // 只读统计端点（wire 唯一授权扩展，既有契约不动）
         .route("/api/stats", get(stats))
-        // （O-4 裁定）事件游标读——仅记忆变更四类 kind，payload 投影
+        // （O-4 裁定）事件游标读——仅记忆变更五类 kind，payload 投影
         // 为 id 键白名单（memory_id/target_id/memory_ids），无正文/无用户
         // 输入回显/无管理面配置字段；MCP 订阅 listen 循环（rest 形态）的
         // 数据面。authed 恒可读（stats 同款已认证全局门，本树 auth_mw

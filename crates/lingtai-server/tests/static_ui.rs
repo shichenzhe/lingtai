@@ -2153,3 +2153,46 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
         );
     }
 }
+
+/// 审计页回滚摘要的前后端线值同源：前端判回滚事件的 kind 线值须与
+/// `lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK` 逐字一致；摘要走共享的
+/// 状态名映射、文案键两表都在；详情页与审核页不再各留一份状态名映射。
+#[test]
+fn audit_rollback_brief_follows_the_rolled_back_kind() {
+    let audit = std::fs::read_to_string("static/js/audit.js").expect("audit.js readable");
+    let marker = "const ROLLBACK_KIND = ";
+    let at = audit
+        .find(marker)
+        .unwrap_or_else(|| panic!("audit.js 缺 {marker:?}"));
+    let rest = &audit[at..];
+    let start = rest.find('"').expect("标记后应有双引号串") + 1;
+    let front = &rest[start..start + rest[start..].find('"').expect("串未闭合")];
+    assert_eq!(
+        front,
+        lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK,
+        "前端判回滚事件的 kind 线值须与事件常量逐字一致"
+    );
+    assert_eq!(
+        front, "memories.rolled_back",
+        "落库的事件线值——改值即审计页摘要落回通用截断、订阅方按旧值收不到"
+    );
+    assert!(
+        audit.contains("t(\"audit.brief.rollback\", {")
+            && audit.contains("statusName(p.from_status)")
+            && audit.contains("statusName(p.to_status)"),
+        "回滚摘要应取文案键 audit.brief.rollback，状态名走共享映射：{audit}"
+    );
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    assert_eq!(
+        i18n.matches("\"audit.brief.rollback\":").count(),
+        2,
+        "文案键 audit.brief.rollback 两表各一条"
+    );
+    for f in ["static/js/memory-detail.js", "static/js/review.js"] {
+        let s = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f} readable: {e}"));
+        assert!(
+            !s.contains("const STATUS_NAME"),
+            "{f} 不再各留一份状态名映射（用 common.js 的 statusName）"
+        );
+    }
+}
