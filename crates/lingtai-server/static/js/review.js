@@ -127,9 +127,9 @@ function memCard(title, sg, key, page, extraNote, selectable) {
     : `<div class="lt-empty">${extraNote ?? t("rev.empty.short")}</div>`}${rows.length || sg.page > 1 ? pager : ""}
   </div>
   ${selectable ? `
-  <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
+  <div data-batch-bar${state.batchBusy ? ' aria-busy="true"' : ""} style="display:flex; justify-content:flex-end; align-items:center; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
     <span class="text-body-3">${t("rev.batch.selected", { n: state.selected.size })}</span>
-    ${state.batchBusy ? `<span class="text-body-3" data-batch-checking><span class="spin" style="display:inline-block; vertical-align:-2px; width:11px; height:11px"></span> ${t("rev.batch.checking")}</span>` : ""}
+    ${state.batchBusy ? `<span class="text-body-3" data-batch-checking role="status"><span class="spin"></span> ${t("rev.batch.checking")}</span>` : ""}
     <button class="lt-btn sm primary" data-batch="active" ${state.selected.size && !state.batchBusy ? "" : "disabled"}>${t("rev.batch.approve")}</button>
     <button class="lt-btn sm danger" data-batch="archived" ${state.selected.size && !state.batchBusy ? "" : "disabled"}>${t("rev.batch.archive")}</button>
   </div>` : ""}
@@ -355,12 +355,13 @@ async function rereadOffPage() {
   return { rows, gone };
 }
 
-// 确认正文里点名用：行标题超过 24 字截断；最多列三条，多了带总数。顺序同请求体
-// 的条目顺序（勾选的先后）。items = 被点名的那几行
+// 确认正文里点名用：行标题归一空白后超过 24 个码点截断（按码点——不切开表情这类
+// 代理对；归一——多行标题 / 正文不断开点名行）；最多列三条，多了带总数。顺序同
+// 请求体的条目顺序（勾选的先后）。items = 被点名的那几行
 function namesOf(items) {
   const names = items.slice(0, 3).map((m) => {
-    const s = headOf(m);
-    return s.length > 24 ? `${s.slice(0, 24)}…` : s;
+    const cps = [...headOf(m).replace(/\s+/g, " ")];
+    return cps.length > 24 ? `${cps.slice(0, 24).join("")}…` : cps.join("");
   });
   return items.length > 3
     ? t("rev.batch.pinned.more", { titles: names.join(t("rev.batch.pinned.sep")), n: items.length })
@@ -384,10 +385,10 @@ async function batchSetStatus(status) {
     // 不在当前页的选中条目批量前重取后再判（当前页的行用加载时的置顶位）；
     // 核对期间两个批量按钮禁用
     state.batchBusy = true;
-    render();
     let rows;
     let gone;
     try {
+      render();
       ({ rows, gone } = await rereadOffPage());
     } catch {
       message(t("rev.batch.reread.fail"), false);
@@ -407,6 +408,11 @@ async function batchSetStatus(status) {
     if (!ids.length) { goneTip(); return; } // 核对期间选中的行都没了：没有要发的，不出确认框
     const byId = new Map(state.pending.rows.map((m) => [m.id, m]));
     for (const m of rows.values()) byId.set(m.id, m);
+    // 状态未知的行（当前页行与重取到的行都对不上）不当普通行发：整批不发
+    if (ids.some((id) => !byId.has(id))) {
+      message(t("rev.batch.reread.fail"), false);
+      return;
+    }
     const props = ids.map((id) => byId.get(id)).filter(isLiveProposal);
     const pinnedProps = props.filter((m) => m.proposal_target_pinned === true);
     if (pinnedProps.length) {
