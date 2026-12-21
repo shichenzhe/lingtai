@@ -2222,26 +2222,36 @@ module.exports = async (ctx) => {
     const page = await openApp("console-audit-brief", "/app/audit", "#toolbar");
     await page.selectOption('#toolbar select[name="kind"]', "memory.edit_applied");
     await page.click('#toolbar button[type="submit"]');
-    await page.waitForSelector(`tr[data-x="${informedEv.id}"]`, { timeout: 10000 });
-    const brief = (id) => page.$eval(`tr[data-x="${id}"] td:nth-child(4)`, (td) => ({
-      tags: [...td.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim()),
-      code: [...td.querySelectorAll("code")].map((c) => c.textContent.trim()),
-    }));
+    // 软等待：限时内成立 → true，超时 → false（不抛）——条件不成立落在断言上，
+    // 不让套件异常中止（与页面套件 8e 段同口径）
+    const eventually = (fn, arg, ms = 10000) =>
+      page.waitForFunction(fn, arg, { timeout: ms }).then(() => true, () => false);
+    const brief = (id) => page.evaluate((x) => {
+      const td = document.querySelector(`tr[data-x="${x}"] td:nth-child(4)`);
+      if (!td) return { tags: [], code: [], row: false };
+      return {
+        tags: [...td.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim()),
+        code: [...td.querySelectorAll("code")].map((c) => c.textContent.trim()),
+        row: true,
+      };
+    }, id);
+    const rowsShown = await eventually((ids) => ids.every((x) => !!document.querySelector(`tr[data-x="${x}"]`)),
+      [informedEv.id, plainEv.id]);
     const ib = await brief(informedEv.id);
     check("审计摘要：知情批准置顶目标的应用事件——「目标已置顶」「知情确认」两个位 tag 在前，其后是提案与目标的短 id",
-      ib.tags.join("|") === "目标已置顶|知情确认" && ib.code.length === 2
+      rowsShown && ib.tags.join("|") === "目标已置顶|知情确认" && ib.code.length === 2
         && ib.code[0] === informedP.slice(0, 12) && ib.code[1] === pinnedT.slice(0, 12),
       JSON.stringify(ib));
     const pb = await brief(plainEv.id);
     check("审计摘要：不带键的批准——摘要带「无知情确认」，不出「目标已置顶」",
-      pb.tags.join("|") === "无知情确认" && pb.code.join() === [plainP.slice(0, 12), plainT.slice(0, 12)].join(),
+      rowsShown && pb.tags.join("|") === "无知情确认" && pb.code.join() === [plainP.slice(0, 12), plainT.slice(0, 12)].join(),
       JSON.stringify(pb));
     // 展开行：全量载荷含知情位与调用方 reason
     await page.click(`tr[data-x="${informedEv.id}"]`);
-    await page.waitForSelector(`tr[data-detail="${informedEv.id}"]`);
-    const detail = await page.textContent(`tr[data-detail="${informedEv.id}"] pre`);
+    const detailShown = await eventually((id) => !!document.querySelector(`tr[data-detail="${id}"] pre`), informedEv.id);
+    const detail = detailShown ? await page.textContent(`tr[data-detail="${informedEv.id}"] pre`) : "";
     check("审计摘要：展开行的载荷含知情位与调用方 reason",
-      detail.includes('"expected_target_pinned": true') && detail.includes('"reason": "review batch"'),
+      detailShown && detail.includes('"expected_target_pinned": true') && detail.includes('"reason": "review batch"'),
       detail.slice(0, 200));
     await page.screenshot({ path: path.join(shots, "console-audit-brief.png"), fullPage: true });
     // 存量形态：把审计应答里的知情位键摘掉再查——摘要不出任何知情 tag
@@ -2253,13 +2263,14 @@ module.exports = async (ctx) => {
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     });
     await page.click('#toolbar button[type="submit"]');
-    await page.waitForFunction((id) => {
+    // 等这一行重读完成且不出知情 tag——等待条件与断言条件对齐
+    const legacyDone = await eventually((id) => {
       const td = document.querySelector(`tr[data-x="${id}"] td:nth-child(4)`);
       return !!td && ![...td.querySelectorAll(".lt-tag")].some((s) => s.textContent.includes("知情"));
-    }, plainEv.id, { timeout: 10000 });
+    }, plainEv.id);
     const legacy = await brief(plainEv.id);
     check("审计摘要：存量应用事件（载荷没有知情位键）——摘要不出任何知情 tag、短 id 照旧",
-      legacy.tags.length === 0 && legacy.code.join() === pb.code.join(), JSON.stringify(legacy));
+      legacyDone && legacy.tags.length === 0 && legacy.code.join() === pb.code.join(), JSON.stringify(legacy));
     await page.context().close();
   }
 };

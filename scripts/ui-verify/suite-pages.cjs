@@ -775,11 +775,20 @@ module.exports = async (ctx) => {
       check("归档面：审核页行内「归档」的确认文案同样说「恢复」、不说「再启用」",
         rowArchiveConf.text.includes("恢复") && !rowArchiveConf.text.includes("再启用"), rowArchiveConf.text);
 
-      // 普通归档行：有「恢复」无「启用」；确认写明恢复为启用与版本号；确认后
-      // 回滚 200、行回到启用；全程没有状态翻转请求
+      // 普通归档行：有「恢复」无「启用」；确认写明恢复为启用与版本号——版本是
+      // 归档前那一版（归档行还能被编辑，编辑落下的归档态快照是链上最新一条，
+      // 恢复目标要跳过它）；确认后回滚 200、行回到启用；全程没有状态翻转请求
       const plain = await mk("归档面 · 普通归档行");
       await approve(plain);
       await setRow(plain, "archived");
+      // 归档之后这条行被编辑一次（详情页的编辑按钮对归档行也在）——链上多一条
+      // 归档态快照，成为最新一条
+      const editAfterArchive = await api(`/api/memories/${plain}`, { method: "PATCH", body: JSON.stringify({ title: "归档面 · 归档后改的标题" }) });
+      const plainChain = (await api(`/api/memories/${plain}/versions`)).json;
+      // 夹具读数：最新一条是编辑落下的归档态快照；归档前那一版 = 链上最后一条非归档快照
+      const plainLatest = plainChain.at(-1)?.version_no;
+      const plainLatestState = plainChain.at(-1)?.snapshot?.status;
+      const plainVersion = plainChain.filter((x) => x.snapshot?.status && x.snapshot.status !== "archived").at(-1)?.version_no;
       posts.length = 0;
       rollbackStatus = null;
       await openDetail(plain);
@@ -791,11 +800,12 @@ module.exports = async (ctx) => {
         await dpage.click("#btn-restore");
         if (await dialogOpen()) plainConf = await readDialog();
       }
-      const plainVersion = (await api(`/api/memories/${plain}/versions`)).json.length;
-      check("归档面：普通归档行的恢复确认写明恢复为启用、带链上最新版本号；不转 danger、不提提案",
-        !!plainConf && plainConf.text.includes("恢复为启用") && plainConf.text.includes(`第 ${plainVersion} 版`)
-          && !plainConf.text.includes("提案") && plainConf.danger === false,
-        JSON.stringify({ ...(plainConf ?? { text: "确认框没有出现" }), plainVersion }));
+      check("归档面：普通归档行的恢复确认写明恢复为启用、版本是归档前那一版（跳过归档后编辑落下的最新一条）；不转 danger、不提提案",
+        editAfterArchive.status === 200 && plainLatestState === "archived" && plainVersion < plainLatest
+          && !!plainConf && plainConf.text.includes("恢复为启用") && plainConf.text.includes(`第 ${plainVersion} 版`)
+          && !plainConf.text.includes(`第 ${plainLatest} 版`) && !plainConf.text.includes("提案") && plainConf.danger === false,
+        JSON.stringify({ edit: editAfterArchive.status, plainVersion, plainLatest, plainLatestState,
+          ...(plainConf ?? { text: "确认框没有出现" }) }));
       if (plainConf) {
         await dpage.click("#lt-confirm [data-ok]");
         await waitClosed();

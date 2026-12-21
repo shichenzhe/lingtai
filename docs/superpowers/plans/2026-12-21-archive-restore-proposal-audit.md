@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 事件 wire 对订阅方不变：应用事件只 additive 加键，`/api/events`、webhook 与 MCP 订阅面的 id 键投影不动。
+- 事件 wire 对订阅方只 additive：应用事件只加键不删不改；`/api/events` 的 id 键投影不动（经它取数的 MCP rest 网关看不到新键），webhook 投原始 payload、新键以 additive 形式到达。
 - 没有新端点、没有 DTO 扩形；「恢复」发既有的 `POST /api/memories/{id}/rollback/{version_no}`。
 - `lingtai-store` 契约不动；两后端的提案行归档快照 reason 取同一个 types 常量，值与存量字面量逐字一致（`"proposal applied"`——存量版本链可读）。
 - `"proposal applied"` 是保留 reason：状态裁决的通用路径带上它即 `Invalid`（单条 400、批量逐条 `invalid`），只许 apply 事务写。

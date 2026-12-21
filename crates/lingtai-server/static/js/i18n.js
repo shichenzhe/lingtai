@@ -1403,7 +1403,7 @@ const dicts = {
     "mem.restore.title": "Restore confirmation",
     "mem.restore.body": "Restore to {status} (v{v})? The current state will be chained as a new version and can be rolled back again.",
     "mem.restore.done": "Restored",
-    "mem.restore.proposal.note": "This proposal was not applied — once restored it returns it to the review queue, and approving it again rewrites or retires the target.",
+    "mem.restore.proposal.note": "This proposal was not applied — once restored it returns to the review queue, and approving it again rewrites or retires the target.",
     "mem.ok.disable": "Disable",
     "mem.st.fallback.title": "Status change",
     "mem.st.fallback.body": "Change to {status}?",

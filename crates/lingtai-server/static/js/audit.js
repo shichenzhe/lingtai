@@ -37,7 +37,7 @@ const brief = (p) => {
 // id；其余类型照旧走通用截断。返回 HTML（载荷里的值都经 esc）
 const APPLIED_KINDS = new Set(["memory.edit_applied", "memory.deprecate_applied"]);
 const briefOf = (e) => {
-  const p = e.payload && typeof e.payload === "object" ? e.payload : {};
+  const p = e.payload && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload : {};
   if (!APPLIED_KINDS.has(e.kind)) return esc(brief(p));
   const bits = [];
   if (p.target_pinned === true) bits.push(`<span class="lt-tag gold">${t("audit.brief.pinned")}</span>`);
