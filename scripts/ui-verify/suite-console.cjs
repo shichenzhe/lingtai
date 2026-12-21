@@ -2179,7 +2179,7 @@ module.exports = async (ctx) => {
     await page2.context().close();
   }
 
-  // ---- 审计摘要的治理位（批 N 十三级）：两个应用类型的摘要把目标置顶位与
+  // ---- 审计摘要的治理位：两个应用类型的摘要把目标置顶位与
   // 知情位前置，再是提案与目标的短 id；存量事件（没有知情位键）不出知情 tag ----
   {
     const mkRow = async (title) => {

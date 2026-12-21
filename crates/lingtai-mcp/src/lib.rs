@@ -579,8 +579,8 @@ fn skill_uri(id: &str) -> String {
 /// - `memories.invalidated`：`{machine, session, memory_ids[], overflow}`
 ///   （rewrite 联动软失效批量，lingtai-memory `invalidate_transcript_memories`——数组形状唯一来源）
 /// - `memory.edit_applied` / `memory.deprecate_applied`：`{proposal_id,
-///   target_id, actor, target_pinned}`（提案批准单点 lingtai-memory `set_status`
-///   apply 分支——target = 被改/被弃记忆行；`target_pinned` 是应用时的置顶位）
+///   target_id, actor, target_pinned, expected_target_pinned, reason}`（提案批准
+///   单点 lingtai-memory `set_status` apply 分支——后三个键：置顶位、知情位、调用方 reason）
 ///
 /// 单事件多 id（invalidated 批量）→ 多个 URI；同 URI 重复由调用方去重
 /// （accepted 集命中判定天然幂等，通知帧量由 Minor-5 批收集控制）。

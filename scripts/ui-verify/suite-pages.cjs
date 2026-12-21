@@ -630,7 +630,7 @@ module.exports = async (ctx) => {
       rereadDone && applied.some((x) => x.includes("已应用")) && !applied.some((x) => x.includes("提案"))
         && !applied.some((x) => x.includes("置顶")), JSON.stringify(applied));
     await page.context().close();
-    // 8e) 归档面与提案行终态（批 N 十三级）：归档行的主操作是「恢复」（回滚到
+    // 8e) 归档面与提案行终态：归档行的主操作是「恢复」（回滚到
     // 归档前最后一版），「启用」退役；已应用的提案行是终局——不提供恢复；
     // 被驳回的提案行可恢复、恢复后重新待审；版本链判不出就不出标注与入口；
     // 矛盾态的提案行 tooltip 如实（不会被应用）。段内的等待都是软等待——条件
@@ -685,8 +685,9 @@ module.exports = async (ctx) => {
       check("归档面：已应用的提案行没有「恢复」与「启用」按钮",
         !has(done, "btn-restore") && !has(done, "btn-enable"), JSON.stringify(done.buttons));
       const doneTip = done.tags.find(([tx]) => tx.includes("已应用"))?.[1] ?? "";
-      check("归档面：「已应用」的 tooltip 点明目标行已被改写与撤销去处",
-        doneTip.includes(`目标行 #${tTarget2.slice(0, 8)} 已被改写`) && doneTip.includes("目标行的版本链回滚"), doneTip);
+      check("归档面：「已应用」的 tooltip 以历史陈述点明当次改写了哪个目标行与撤销去处",
+        doneTip.includes(`当次改写了目标行 #${tTarget2.slice(0, 8)}`) && doneTip.includes("目标行的版本链回滚")
+          && !doneTip.includes("已被改写"), doneTip);
       check("归档面：「已应用」行头部带「已应用」标注、不出「提案」标注",
         done.tags.some(([tx]) => tx.includes("已应用")) && !done.tags.some(([tx]) => tx.includes("提案")), JSON.stringify(done.tags));
       check("归档面：「已应用」行来源区的提案指针链接到目标行",
@@ -709,6 +710,21 @@ module.exports = async (ctx) => {
         JSON.stringify({ pin: pinRes.status, title: titleRes.status, latestReason, tags: afterEdit.tags, buttons: afterEdit.buttons }));
       // 夹具收尾：取消置顶（后面的段按待审面取行，不碰这条归档行）
       await api(`/api/memories/${pr2.json.id}`, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+      // 已应用提案行的版本链：回到非归档状态的回滚不提供（终局——同页的「回滚到此版」
+      // 不能把已应用的提案变回在途）；归档后编辑落下的归档态快照照常可回退；卡片带说明。
+      // 重开详情页——页面上的版本链要与下面的接口读数是同一条链
+      await openDetail(pr2.json.id);
+      const pr2Chain = (await api(`/api/memories/${pr2.json.id}/versions`)).json;
+      const rbOffered = await dpage.$$eval("[data-rb]", (els) => els.map((b) => Number(b.dataset.rb)));
+      const openSnaps = pr2Chain.filter((x) => x.snapshot?.status && x.snapshot.status !== "archived").map((x) => x.version_no);
+      const archivedSnaps = pr2Chain.filter((x) => x.snapshot?.status === "archived").map((x) => x.version_no);
+      const finalNote = await dpage.textContent("#page-body");
+      check("归档面：已应用的提案行版本链不提供回到非归档状态的回滚（归档后的内容修改仍可回退），卡片带说明",
+        openSnaps.length > 0 && archivedSnaps.length > 0
+          && openSnaps.every((x) => !rbOffered.includes(x)) && archivedSnaps.every((x) => rbOffered.includes(x))
+          && rbOffered.length === archivedSnaps.length
+          && finalNote.includes("已应用的提案是终局") && finalNote.includes("目标行的版本链回滚"),
+        JSON.stringify({ openSnaps, archivedSnaps, rbOffered }));
 
       // 被驳回的提案行（未应用）：头部「未应用」；有「恢复」无「启用」；确认
       // 点明恢复为待审、带版本号、恢复后重新待审；确认后发回滚、行回到待审
@@ -783,6 +799,7 @@ module.exports = async (ctx) => {
       await setRow(plain, "archived");
       // 归档之后这条行被编辑一次（详情页的编辑按钮对归档行也在）——链上多一条
       // 归档态快照，成为最新一条
+      const pinAfterArchive = await api(`/api/memories/${plain}`, { method: "PATCH", body: JSON.stringify({ pinned: true }) });
       const editAfterArchive = await api(`/api/memories/${plain}`, { method: "PATCH", body: JSON.stringify({ title: "归档面 · 归档后改的标题" }) });
       const plainChain = (await api(`/api/memories/${plain}/versions`)).json;
       // 夹具读数：最新一条是编辑落下的归档态快照；归档前那一版 = 链上最后一条非归档快照
@@ -793,8 +810,9 @@ module.exports = async (ctx) => {
       rollbackStatus = null;
       await openDetail(plain);
       const archived = await head();
-      check("归档面：普通归档行有「恢复」无「启用」，头部不出提案标注",
-        has(archived, "btn-restore") && !has(archived, "btn-enable") && archived.tags.length === 2, JSON.stringify(archived));
+      check("归档面：普通归档行有「恢复」无「启用」，头部不出提案类标注",
+        has(archived, "btn-restore") && !has(archived, "btn-enable")
+          && archived.tags.every(([tx]) => !tx.includes("提案") && !tx.includes("应用")), JSON.stringify(archived));
       let plainConf = null;
       if (has(archived, "btn-restore")) {
         await dpage.click("#btn-restore");
@@ -806,6 +824,11 @@ module.exports = async (ctx) => {
           && !plainConf.text.includes(`第 ${plainLatest} 版`) && !plainConf.text.includes("提案") && plainConf.danger === false,
         JSON.stringify({ edit: editAfterArchive.status, plainVersion, plainLatest, plainLatestState,
           ...(plainConf ?? { text: "确认框没有出现" }) }));
+      check("归档面：恢复确认点明将撤回归档后的修改（含置顶位）与归档原因（人工归档的行不出自动提炼的警示）",
+        pinAfterArchive.status === 200 && !!plainConf && plainConf.text.includes("将撤回归档后的修改：标题")
+          && plainConf.text.includes("置顶位回到归档前")
+          && plainConf.text.includes("归档原因：status change via REST") && !plainConf.text.includes("自动提炼"),
+        JSON.stringify({ pin: pinAfterArchive.status, ...(plainConf ?? { text: "确认框没有出现" }) }));
       if (plainConf) {
         await dpage.click("#lt-confirm [data-ok]");
         await waitClosed();
@@ -819,6 +842,10 @@ module.exports = async (ctx) => {
           && posts[0] === `/api/memories/${plain}/rollback/${plainVersion}`
           && revived.buttons.includes("btn-archive") && !revived.buttons.includes("btn-restore"),
         JSON.stringify({ posts, rollbackStatus, buttons: revived.buttons }));
+
+      const plainAfter = backToActive ? (await api(`/api/memories/${plain}`)).json : null;
+      check("归档面：归档后置顶过的行恢复后置顶位回到归档前",
+        !!plainAfter && plainAfter.pinned === false, JSON.stringify({ pinned: plainAfter?.pinned ?? "（行没回到启用）" }));
 
       // 禁用确认文案：说可在详情页恢复，不再说「再启用」
       let disableConf = { text: "（行没有回到启用，禁用按钮不在）" };
@@ -860,6 +887,49 @@ module.exports = async (ctx) => {
       check("归档面：同一行放行真实版本链后「恢复」回来",
         (await head()).buttons.includes("btn-restore"), "");
 
+      // 自动提炼归档的行：dream 归档没有翻案记忆（置顶是唯一豁免）——恢复确认
+      // 带警示。浏览器级造不出 dream 的归档留痕（REST 的 actor 是账号），把版本链
+      // 应答里归档那条快照改写成 actor=dream；放行真实应答后警示消失（对照）
+      await dpage.route(versionUrl, async (route) => {
+        const resp = await route.fetch();
+        const body = await resp.json();
+        for (const x of body) if (x.snapshot?.status && x.snapshot.status !== "archived") {
+          x.actor = "dream"; x.reason = "upgraded to 01mdreamsemantic";
+        }
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+      });
+      await openDetail(plain);
+      let dreamConf = null;
+      if (await eventually(() => !!document.querySelector("#page-body .actions-row #btn-restore"), null)) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) {
+          dreamConf = await readDialog();
+          await dpage.click("#lt-confirm [data-cancel]");
+          await waitClosed();
+        }
+      }
+      check("归档面：自动提炼归档的行——恢复确认带归档原因与「可能再次归档、要长期保留请同时置顶」的警示",
+        !!dreamConf && dreamConf.text.includes("归档原因：upgraded to 01mdreamsemantic")
+          && dreamConf.text.includes("自动提炼") && dreamConf.text.includes("可能再次归档")
+          && dreamConf.text.includes("同时置顶") && dreamConf.danger === false,
+        dreamConf?.text ?? "确认框没有出现");
+      await dpage.unroute(versionUrl);
+      await openDetail(plain);
+      const plainAgain = await head();
+      let plainConfAgain = null;
+      if (has(plainAgain, "btn-restore")) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) {
+          plainConfAgain = await readDialog();
+          await dpage.click("#lt-confirm [data-cancel]");
+          await waitClosed();
+        }
+      }
+      check("归档面：同一行放行真实版本链后恢复确认不再带自动提炼的警示（对照）",
+        !!plainConfAgain && !plainConfAgain.text.includes("自动提炼")
+          && plainConfAgain.text.includes("归档原因：status change via REST"),
+        plainConfAgain?.text ?? "确认框没有出现");
+
       // 矛盾态的提案行：详情页带「提案」tag、tooltip 说不会被应用；审核页
       // 矛盾段同一文案
       const tTarget4 = await mk("归档面 · 矛盾态提案的目标");
@@ -883,6 +953,25 @@ module.exports = async (ctx) => {
       // 全选，多一条在途行会改变那一页的选择集
       await setRow(prU, "archived");
       await setRow(prC, "archived");
+
+      // 版本链「回滚到此版」的确认点明状态变化：带指针的归档行回滚到待审态快照 =
+      // 重新是在途提案——不能只像是一次无变化的内容回退（取消，不发请求）
+      await openDetail(prU);
+      posts.length = 0;
+      let rbConf = null;
+      if (await eventually(() => !!document.querySelector("[data-rb]"), null)) {
+        const vno = await dpage.$eval("[data-rb]", (b) => b.dataset.rb);
+        await dpage.click(`[data-rb="${vno}"]`);
+        if (await dialogOpen()) {
+          rbConf = await readDialog();
+          await dpage.click("#lt-confirm [data-cancel]");
+          await waitClosed();
+        }
+      }
+      check("归档面：版本链「回滚到此版」的确认点明状态将变为待审、带指针的行追加「重新进入待审面」的备注；取消不发请求",
+        !!rbConf && rbConf.text.includes("状态也将由「禁用」变为「待审」") && rbConf.text.includes("重新进入待审面")
+          && posts.length === 0,
+        JSON.stringify({ ...(rbConf ?? { text: "确认框没有出现" }), posts }));
 
       // 英文：标注与按钮都是英文（防漏译上屏裸键）
       await dpage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);

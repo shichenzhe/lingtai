@@ -204,6 +204,7 @@ function render() {
 </div>
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("mem.versions.title", { n: esc(state.vers.length) })}</span></div>
+  ${applied ? `<div class="lt-card-body" style="padding-bottom:0">${t("mem.versions.final.note")}</div>` : ""}
   <div class="lt-card-body p0">${vers.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
       <thead><tr><th>${t("mem.versions.h.version")}</th><th>${t("mem.versions.h.at")}</th><th>${t("mem.versions.h.actor")}</th><th>${t("mem.versions.h.reason")}</th><th style="text-align:right">${t("mem.versions.h.op")}</th></tr></thead>
@@ -215,7 +216,7 @@ function render() {
           <td class="text-body-3">${esc(v.reason ?? "—")}</td>
           <td style="text-align:right">
             <button class="lt-btn sm" data-diff="${v.version_no}">${t("mem.versions.diff")}</button>
-            <button class="lt-btn sm danger-ghost" data-rb="${v.version_no}">${t("mem.versions.rollback")}</button>
+            ${rollbackOffered(v) ? `<button class="lt-btn sm danger-ghost" data-rb="${v.version_no}">${t("mem.versions.rollback")}</button>` : ""}
           </td>
         </tr>
         ${state.openDiff === v.version_no
@@ -261,6 +262,13 @@ function render() {
       if (tgt && state.m) {
         const parts = diffSummary(tgt, state.m).map((c) => `${FIELD_LABEL()[c.k]} ${c.n}`);
         if (parts.length) body = `${t("mem.rb.summary")}: ${parts.join("; ")}\n${body}`;
+        // 回滚连同状态一起覆盖——目标快照的状态与当前不同就点明（提案行的批准 /
+        // 归档不改内容，只看内容摘要会像是无变化）；带指针的行回到待审 = 重新是在途
+        // 提案，追加备注
+        if (tgt.status && tgt.status !== state.m.status) {
+          body += `\n${t("mem.rb.status.change", statusVars(state.m.status, tgt.status))}`;
+          if (state.m.proposal_kind && tgt.status === "pending") body += `\n${t("mem.restore.proposal.note")}`;
+        }
       }
       if (!(await confirmAction({
         title: t("mem.rb.title"),
@@ -309,7 +317,7 @@ function openEdit() {
   });
 }
 
-// 版本链新在前（展示与「最新一条」的判定共用）
+// 版本链新在前（展示与终态判定共用）
 const sortedVersions = () => [...state.vers].sort((a, b) => b.version_no - a.version_no);
 
 // 头部提案标注：不带指针的行不出；在途 = 提案 tag + 目标置顶 tag；归档 = 终态
@@ -340,19 +348,50 @@ function restoreVersion(vers) {
   }) ?? null;
 }
 
-// 归档行「恢复」：确认框写明恢复成哪种状态与版本号（未应用的提案行另点明
+// 状态名插值（受控文案；快照缺 status 时回落原值）
+const statusVars = (from, to, v) => ({
+  status: STATUS_NAME[from] ?? esc(from),
+  from: STATUS_NAME[from] ?? esc(from),
+  to: STATUS_NAME[to] ?? esc(to),
+  v,
+});
+const DREAM_ACTOR = "dream";
+
+// 版本链的「回滚到此版」对哪些版本提供：已应用的提案行是终局——回到非归档态
+// 的回滚不提供（会让它重新在途、同一次改写可再发生）；归档后的内容修改仍可回退
+const rollbackOffered = (v) => {
+  const m = state.m;
+  const s = snapOf(v)?.status;
+  const final = m.status === "archived" && !!m.proposal_kind && proposalApplied(sortedVersions()) === true;
+  return !(final && s && s !== "archived");
+};
+
+// 归档行「恢复」：确认框写明恢复成哪种状态与版本号、将撤回的归档后修改、
+// 归档原因（未应用的提案行另点明恢复后重新待审；dream 归档的行警示会被重判）
 // 恢复后重新待审），确认后发既有的回滚端点
 async function restore(btn) {
   const m = state.m;
   const v = restoreVersion(sortedVersions());
   if (!v) return;
-  const status = snapOf(v)?.status;
+  const snap = snapOf(v);
+  const status = snap?.status;
+  const lines = [];
+  // 归档后这条行被改过（详情页的编辑 / 置顶按钮对归档行也在）——恢复会把
+  // 这些修改连同置顶位一起撤回，先说清楚
+  const undone = diffSummary(snap ?? {}, m).map((c) => `${FIELD_LABEL()[c.k]} ${c.n}`);
+  if (typeof snap?.pinned === "boolean" && snap.pinned !== m.pinned) undone.push(t("mem.restore.undo.pin"));
+  if (undone.length) lines.push(t("mem.restore.undo", { changes: undone.join("; ") }));
+  lines.push(t("mem.restore.body", statusVars(status, null, v.version_no)));
+  // 归档操作的留痕就是目标快照自己的 reason / actor：dream 归档的行没有翻案
+  // 记忆（置顶是唯一豁免）——恢复后下一轮提炼可能再次归档
+  if (v.reason) lines.push(t("mem.restore.archived.by", { reason: esc(v.reason) }));
+  if (v.actor === DREAM_ACTOR) lines.push(t("mem.restore.dream.note"));
+  if (m.proposal_kind) lines.push(t("mem.restore.proposal.note"));
   const conf = {
     title: t("mem.restore.title"),
-    body: t("mem.restore.body", { status: STATUS_NAME[status] ?? esc(status), v: v.version_no }),
+    body: lines.join("\n"),
     okText: t("mem.btn.restore"),
   };
-  if (m.proposal_kind) conf.body += `\n${t("mem.restore.proposal.note")}`;
   if (!(await confirmAction(conf))) return;
   const done = busy(btn);
   await guard(async () => {

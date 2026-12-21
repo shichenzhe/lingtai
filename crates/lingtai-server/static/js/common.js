@@ -74,7 +74,7 @@ export const isLiveProposal = (m) => m?.status === "pending" && !!m.proposal_kin
 const proposalTip = (m, id) => m?.proposal_kind === "deprecate"
   ? t("rev.proposal.deprecate.tip", { id }) : t("rev.proposal.edit.tip", { id });
 // 提案被应用后提案行归档快照的 reason——与 lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED
-// 同值（static_ui 守卫钉两端逐字一致）：详情页据版本链最新一条判「已应用」
+// 同值（static_ui 守卫钉两端逐字一致）：详情页据版本链里有没有应用快照判「已应用」
 export const PROPOSAL_APPLIED_REASON = "proposal applied";
 
 // 提案 / 置顶标注 tag（审核面与详情页共用；m = MemoryDto 同形）：提案行
