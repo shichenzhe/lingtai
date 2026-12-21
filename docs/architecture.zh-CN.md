@@ -1527,6 +1527,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - v1 不做联动清理——边界如实记档，不静默吸收；
   - 唯一由 purge 主动改写而非容忍的面：幸存交接单指向被抹除父单的 `parent_handoff_id` 在 DELETE 前置空（parent 是审计元数据，置空同属悬空容忍家族；他人交接单不因别人的 purge 被 FK 卡死）；
   - 另一接受边界：匿名化白名单外的 events payload 键（`memory.feedback` 的 `query`、登录对的 `machine` 标签）原样保留：actor 链路已被 `human:purged:<sha8>` 改写切断，但 payload 文本在超管审计浏览（`/api/audit`，全量 payload——api.zh-CN.md §1.8）里仍可读；`memory.feedback` 是已退役种类，只剩存量行，且不在留存白名单内。
+- **WebUI 的提示条压在开着的模态之下**（跨面的存量行为）：提示条（`.lt-message`）是普通 fixed 层（z-index 2000、2.8 秒后移除），而经 `showModal()` 打开的 `<dialog>` 在 top layer——任何「先出提示条、随后立刻弹模态」的流程里，提示条都被遮罩压暗、模态关掉之前就散了。要在确认框里让用户知情的，写进确认正文（2026-12-21 起审核页批量批准对「已不在的选中行」如此；不出确认框的路径仍走提示条）。全局修法——提示条进 top layer（Popover API）或模态开着时挂进模态——在 UI 待办里。
 - **写入面 / 导出的微边界**：
   - PATCH 的 `expires_at` 只能设值或保旧值——没有显式清空（改回永续）的通道；
   - CLI `lingtai memory export` 的目录树只映射 `personal:` / `team:` 两类 scope（`personal/<u>/…`、`team/<name>/…`）；`project:*` 等其余 scope 形态仅 warn 跳过、不导出；
