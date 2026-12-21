@@ -802,10 +802,9 @@ async fn applied_events_carry_target_pinned() {
     assert_eq!(applied[0].1["target_pinned"], false, "未置顶目标 → false");
 }
 
-/// 应用的审计位：applied 事件带知情位 `expected_target_pinned`
-/// ——带键的知情批准是那个布尔值、不带键是 null；并带调用方的 `reason`
-/// 原文。入口由此可读：自动审的 actor 是 "auto"、恒带「期望未置顶」、
-/// reason 是判定留痕。
+/// 应用的审计位：applied 事件带知情位 `expected_target_pinned`（带键的知情
+/// 批准是那个布尔值、不带键是 null）与调用方 `reason` 原文；自动审的 actor
+/// 是 "auto"、恒带「期望未置顶」、reason 是判定留痕。
 #[tokio::test]
 async fn applied_events_carry_informed_consent_and_reason() {
     let dir = tempdir();
@@ -919,9 +918,8 @@ impl ProposalJudge for PinningJudge {
 }
 
 /// 保留 reason：`PROPOSAL_ROW_ARCHIVED` 是提案行「已应用」的事实源（版本链里
-/// 应用归档快照的 reason），只许 apply 事务写——通用状态路径带上它即拒，
-/// 否则未应用的提案行可被标成已应用。`Invalid` 且文案点名 reason，行与版本链
-/// 都不动；守卫不依赖行是否带指针；apply 分支写的是自己的 reason、不受影响。
+/// 应用归档快照的 reason），只许 apply 事务写——通用状态路径带上它即拒（未应用
+/// 的提案行否则可被标成已应用）：`Invalid` 且点名 reason，行与版本链都不动。
 #[tokio::test]
 async fn generic_status_path_rejects_reserved_applied_reason() {
     let dir = tempdir();

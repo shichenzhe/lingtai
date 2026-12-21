@@ -110,9 +110,8 @@ mod tests {
         );
     }
 
-    /// 提案行归档快照 reason 的 wire 字面量（存量版本链可读）+ 判定归属
-    ///（非编辑类——是状态翻转）。
-    /// + 判定归属（非编辑类）。
+    /// 提案行归档快照 reason 的 wire 字面量（存量版本链可读）
+    /// + 判定归属（非编辑类——是状态翻转）。
     #[test]
     fn proposal_row_archived_constant() {
         assert_eq!(PROPOSAL_ROW_ARCHIVED, "proposal applied");

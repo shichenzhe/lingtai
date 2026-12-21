@@ -2084,10 +2084,9 @@ fn ui_verify_checks_script_syntax_before_build() {
     );
 }
 
-/// 归档面的前端常量与后端常量同源、死路退役：详情页据版本链
-/// 最新一条的 reason 判提案行「已应用」——前端常量须与 `lingtai_types::reasons::
-/// PROPOSAL_ROW_ARCHIVED` 逐字一致；归档行的「启用」（必答 422）不再出现在
-/// 详情页与文案表里，入口是「恢复」（发既有的回滚端点）。
+/// 归档面的前后端常量同源、死路退役：「已应用」的前端常量须与
+/// `lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED` 逐字一致；归档行的「启用」
+///（必答 422）不再出现在详情页与文案表里，入口是「恢复」（发既有的回滚端点）。
 #[test]
 fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
