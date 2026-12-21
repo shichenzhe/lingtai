@@ -11,6 +11,8 @@ import { t } from "./i18n.js";
 // 过滤后行集上取，前端只消费 hasMore）
 const PAGE = 100;
 const QPAGE = 50;
+// 行标题（列表格与批量确认的点名共用）：缺标题取正文头，再没有出「无题」
+const headOf = (m) => m.title?.trim() || (m.body ?? "").slice(0, 46) || t("rev.untitled");
 const seg = () => ({ rows: [], offset: 0, page: 1, hasMore: false });
 const state = {
   loading: false,
@@ -103,7 +105,7 @@ function memCard(title, sg, key, page, extraNote, selectable) {
       <thead><tr>${headCell}<th>${t("rev.h.title")}</th><th>${t("rev.h.type")}</th><th>${t("rev.h.scope")}</th>
         <th>${t("rev.h.source")}</th><th>${t("rev.h.at")}</th><th style="text-align:right">${t("rev.h.op")}</th></tr></thead>
       <tbody>${rows.map((m) => {
-        const head = m.title?.trim() || (m.body ?? "").slice(0, 46) || t("rev.untitled");
+        const head = headOf(m);
         const selCell = selectable
           ? `<td><input type="checkbox" data-sel="${esc(m.id)}" ${state.selected.has(m.id) ? "checked" : ""}></td>`
           : "";
@@ -353,11 +355,11 @@ async function rereadOffPage() {
   return { rows, gone };
 }
 
-// 确认正文里点名用：行标题（缺标题取正文头，同列表行），超过 24 字截断；
-// 最多列三条，多了带总数
+// 确认正文里点名用：行标题超过 24 字截断；最多列三条，多了带总数。顺序同请求体
+// 的条目顺序（勾选的先后）
 function namesOf(rows) {
   const names = rows.slice(0, 3).map((m) => {
-    const s = m.title?.trim() || (m.body ?? "").slice(0, 46) || t("rev.untitled");
+    const s = headOf(m);
     return s.length > 24 ? `${s.slice(0, 24)}…` : s;
   });
   return rows.length > 3
@@ -394,10 +396,15 @@ async function batchSetStatus(status) {
       state.batchBusy = false;
       render();
     }
-    if (gone) message(t("rev.batch.gone", { n: gone }), false);
     // 已有弹框开着（重取期间别的流程到了确认）：这份让位
     if (document.querySelector("dialog[open]")) return;
+    // 重取答 404 的行已跳过：出确认框时写进正文（提示条在模态遮罩之下、2.8 秒
+    // 即散，传不到）；不出确认框的早退路径走提示条
+    const goneTip = () => {
+      if (gone) message(t("rev.batch.gone", { n: gone }), false);
+    };
     ids = [...state.selected]; // 以重取完成后的选择集为准（核对期间取消勾选的不进批量）
+    if (!ids.length) { goneTip(); return; } // 核对期间选中的行都没了：没有要发的，不出确认框
     const byId = new Map(state.pending.rows.map((m) => [m.id, m]));
     for (const m of rows.values()) byId.set(m.id, m);
     const props = ids.map((id) => byId.get(id)).filter(isLiveProposal);
@@ -406,15 +413,18 @@ async function batchSetStatus(status) {
       const skip = new Set(pinnedProps.map((m) => m.id));
       ids = ids.filter((id) => !skip.has(id));
       if (!ids.length) {
+        goneTip();
         message(t("rev.batch.pinned.skip", { n: pinnedProps.length }), false);
         return;
       }
     }
     if (ids.length > 100) {
+      goneTip();
       message(t("rev.batch.toomany", { n: ids.length }));
       return;
     }
     conf.body = t("rev.batch.approve.body", { n: ids.length }); // 第一行报实际发出的条数（被排除的不计）
+    if (gone) conf.body += `\n${t("rev.batch.gone", { n: gone })}`; // 跳过的行紧跟第一行
     // 随批的在途提案按类分报——改写与下线轻重不同，各报一行，没有的那类不出
     const sent = new Set(ids);
     const batchProps = props.filter((m) => sent.has(m.id));
