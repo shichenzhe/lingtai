@@ -1383,7 +1383,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 
 - 批准经两扇门进同一门面 apply 分支——人工（`POST /{id}/status` / UI 状态按钮，Admin 门不变）与自动（个人库的 edit / deprecate 提案，自动审策略在场时同调用内应用、actor 记 `auto`；置顶目标的提案不经自动门——恒走人审，§3.6）。Lingtai 门面在该处检测提案行并**单事务** apply：edit 先版本链快照再全量改写 + 重嵌；deprecate 把目标置 conflict（「过时勿信但可追溯」）；提案行同事务归档；驳回只归档提案行，目标不动。
 该事务在落任何写入之前有两道守卫：提案行须与目标同 scope（合法提案行恒创建在目标所在 scope，跨 scope 的指针即伪造行——批准权查的是提案行所在 scope，客户端自带的指针只可能是写面开始拒绝保留提案指针（`MemoryService::add` / `update`）之前的伪造行；守卫让那个 scope 恒等于目标所在 scope；不符答 422——这类行其余的旁效见 §10 已知边界），以及可选的期望置顶态（`expected_target_pinned`——Web UI 三个批准入口带上〔详情页与审核页单条重取后带确认时看到的置顶态；审核页批量把目标置顶的提案排除在批量外、其余带「未置顶」〕，自动审恒带「未置顶」；不符答 409、两行都不动；不带键时行为逐位不变〔返回行、事件、拒绝文案〕，SQL 多一个恒真谓词）。拒绝形态：提案行非 pending / 无指针 / 目标在别的 scope / 目标已归档 → `IllegalTransition`（422）；提案行或目标行缺失 → `NotFound`（404）；置顶前置条件不符 → `Stale`（409）——都不动两行。并发保证以库缺省隔离级别 `READ COMMITTED` 为前提——仓内没有钉死（一律 `pool.begin()` 取库缺省）；缺省更严时并发置顶会让 apply 的行锁等待以 40001 收场 → 500：fail-closed，但不是 409。
-- 每目标同时至多一条 open 提案，且在目标所在 scope（edit/deprecate 不分；2026-12-19 起互斥查询与 409 的 `existing_proposal_id` 只认与目标同 scope 的 pending 提案行——跨 scope 的行——守卫之前造出的伪造行，或目标事后被迁了 scope 的合法提案行——既不占互斥、也不被点名）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文；两类 applied 事件另带 `target_pinned`（应用时目标的置顶位——`true` 记应用时目标已置顶——不出自两条内置自动路径——只来自它们之外的批准；知情确认是请求的属性，不是 actor 的属性）。
+- 每目标同时至多一条 open 提案，且在目标所在 scope（edit/deprecate 不分；2026-12-19 起互斥查询与 409 的 `existing_proposal_id` 只认与目标同 scope 的 pending 提案行——跨 scope 的行——守卫之前造出的伪造行，或目标事后被迁了 scope 的合法提案行——既不占互斥、也不被点名）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文；两类 applied 事件另带 `target_pinned`（应用时目标的置顶位——`true` 记应用时目标已置顶——不出自两条内置自动路径——只来自它们之外的批准；知情确认是请求的属性，不是 actor 的属性）。2026-12-21 起两类 applied 事件另带 `expected_target_pinned`（知情位——请求带的那个布尔值，没带键是 `null`）与 `reason`（调用方原文）：additive 键，`/api/events` 的投影滤掉、webhook 收得到；提案行的归档快照落保留 reason `"proposal applied"`（`lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED`——通用状态路径拒绝调用方带上它），Web UI 据它判「已应用」。
 - 信任边界（如实记）：direct 面 team/project 目标操作员可提案（受信操作员原则——批准门仍在 Admin）；personal 目标有镜像 source_view 的 owner 自查门。
 
 ### 8.3 per-user 生命周期：导出与分层抹除
@@ -1547,6 +1547,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - LDAP 37/38 计数基准差（EX-7）与 architecture.zh-CN 超清单（EX-8）维持 informational 记录；agent-memory-hub spec §12.20 孤悬属过程档案历史不回改（EX-9）；
   - 测试文件编号面（~1807 处，EX-10）不在「生产代码无编号注释残留」验收射程内，仅触碰区就地清；store `redact_dsn` 保持 pub（生产消费实证 >0，EX-11）；examples/generate_devqa.rs 2077 行非生产 crate 代码（EX-12）；
   - 文本截断原语单源 `lingtai_types::text`（`truncate_chars`/`truncate_chars_ellipsis` 两语义族）；lingtai-llm 与 lingtai-ingest 各保留一处本地镜像（零 workspace 依赖/独立叶两依赖红线，注释留单源指针）。
+- **归档行：恢复是回滚，「已应用」读自版本链**（2026-12-21 起，归档行的恢复入口批次）：状态面拒绝 `archived → active`（422），Web UI 详情页归档行上的「恢复」回滚到最新一条非归档快照——会连同置顶位一起撤回归档后的编辑（确认框列出），dream 归档的行会被下一轮 upgrade 重归档（该面没有翻案记忆——merge 面有 `filter_rejected`；置顶是唯一豁免——确认框警示）；回滚不落审计事件（留痕只有版本链）、不重嵌向量（向量停在编辑后的内容直到下次回填）；恢复请求不带「仍为归档态」的前置条件。「已应用」= 提案行版本链里有 apply 事务落的快照（reason `"proposal applied"`——保留 reason，通用状态路径拒绝）；已应用的提案行既不出「恢复」、也不提供会离开归档态的版本链回滚（REST 回滚端点本身不拦），经版本链手动回滚到待审再被驳回的行仍读作「已应用」。列表页没有终态标注（那里没有版本链数据）。
 
 **远期候选**：
 
