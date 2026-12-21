@@ -1161,9 +1161,9 @@ module.exports = async (ctx) => {
         JSON.stringify(xLive));
 
       // 别页选中的行已不在（重取答 404——读接口「不存在 404；403 只对在场条目出」）：
-      // 该行跳过并从选择集清掉，其余照常出确认、提示「已不在」、不出「读取失败」；
-      // 取消后再点批量不再重读它（别页的幽灵选中没法取消勾选——不清掉会让每次批量
-      // 都读失败，直到整页刷新）。前置同上
+      // 该行跳过并从选择集清掉，其余照常出确认，确认正文第二行报「已不在」（提示条在
+      // 模态遮罩之下、传不到）；不出「读取失败」。取消后再点批量不再重读它（别页的
+      // 幽灵选中没法取消勾选——不清掉会让每次批量都读失败，直到整页刷新）。前置同上
       const xStill7 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
       let xGone = { first: null, tips: null, second: null, rereads: -1, post: null, mate: null };
       if (xStill7) {
@@ -1200,14 +1200,64 @@ module.exports = async (ctx) => {
           xGMate, { timeout: 15000 }).catch(() => null);
         xGone.post = posts.filter((x, i) => i >= xGPb && x.url === "/api/memories/status-batch").at(-1);
       }
-      check("审核页：不在当前页的选中条目重取答 404 → 该行跳过并从选择集清掉、其余照常出确认、提示「已不在」且不出「读取失败」；取消后再点批量不再重读它",
-        xStill7 && /1 条选中的行已不在/.test((xGone.tips ?? []).join("|"))
+      check("审核页：不在当前页的选中条目重取答 404 → 该行跳过并从选择集清掉、其余照常出确认、确认正文第二行报「已不在」且不出「读取失败」；取消后再点批量不再重读它",
+        xStill7 && (xGone.first ?? "").split("\n")[0] === "将把选中的 1 条记忆置为启用。"
+          && (xGone.first ?? "").split("\n")[1] === "1 条选中的行已不在——已跳过"
           && !/读取失败/.test((xGone.tips ?? []).join("|"))
-          && /将把选中的 1 条记忆置为启用/.test(xGone.first ?? "") && !/不随批量/.test(xGone.first ?? "")
-          && /将把选中的 1 条记忆置为启用/.test(xGone.second ?? "") && !/不随批量/.test(xGone.second ?? "")
+          && /将把选中的 1 条记忆置为启用/.test(xGone.second ?? "")
+          && !/不随批量/.test(xGone.second ?? "") && !/已不在/.test(xGone.second ?? "")
           && xGone.rereads === 0 && !!xGone.post && JSON.stringify(xGone.post.body.ids) === JSON.stringify([xGone.mate])
           && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
         JSON.stringify(xGone));
+
+      // 核对期间本页选中的行全取消勾选、别页那条又已不在（重取答 404）→ 选择集
+      // 清空：不出确认框（不出「将把选中的 0 条」）、不发批量请求；「已不在」照常
+      // 提示。提示 2.8 秒后自动消失——放行后先等它出现再读。前置同上
+      const xStill10 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
+      let xNone = { routed: false, shown: false, tips: null, dialog: false, first: null, posts: -1 };
+      if (xStill10) {
+        const xNMate = await mk("审核页 · 选择集清空的随批普通行"); // 最新 → 第 1 页首位
+        await turnTo(1, xOld.p);
+        await select([xOld.p]);
+        await turnTo(-1, xNMate);
+        await select([xNMate]); // 选择集 = {xOld.p（第 2 页）, xNMate}
+        await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
+        const xNPath = `/api/memories/${xOld.p}`;
+        allow4xx.add(xNPath); // 有意制造的 404：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+        let xArmN = true;
+        let xGateN;
+        const xHoldN = new Promise((r) => { xGateN = r; });
+        await rpage.route(`**${xNPath}`, async (route) => {
+          if (!xArmN || route.request().method() !== "GET") { await route.continue(); return; }
+          xArmN = false;
+          await xHoldN;
+          await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "memory gone probe" }) });
+        });
+        const xNPb = posts.length;
+        await rpage.click('button[data-batch="active"]');
+        await xUntil(() => xArmN === false); // 重取已扣住 = 页面处于核对态
+        xNone.routed = true;
+        await rpage.uncheck(`input[data-sel="${xNMate}"]`); // 核对期间取消勾选本页唯一选中的行
+        xGateN();
+        xNone.shown = await rpage.waitForFunction(() => /已不在/.test(document.querySelector("#lt-message")?.textContent ?? ""), null, { timeout: 8000 })
+          .then(() => true, () => false);
+        xNone.tips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
+        xNone.dialog = await rpage.waitForSelector("#lt-confirm[open]", { timeout: 3000 }).then(() => true, () => false);
+        if (xNone.dialog) {
+          xNone.first = await rpage.textContent("#lt-confirm .lt-confirm-text");
+          await rpage.click("#lt-confirm [data-cancel]");
+        }
+        await rpage.waitForTimeout(300);
+        xNone.posts = posts.filter((x, i) => i >= xNPb && x.url === "/api/memories/status-batch").length;
+        await rpage.unroute(`**${xNPath}`);
+        allow4xx.delete(xNPath);
+      }
+      check("审核页：核对期间本页选中的行全取消勾选、别页那条又已不在 → 选择集清空后不出确认框、不发批量请求，「已不在」照常提示",
+        xStill10 && xNone.routed && xNone.shown && /1 条选中的行已不在/.test((xNone.tips ?? []).join("|"))
+          && !/读取失败/.test((xNone.tips ?? []).join("|"))
+          && xNone.dialog === false && xNone.posts === 0
+          && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
+        JSON.stringify(xNone));
 
       // 重取期间别的流程先开了框（这里是单条批准的确认）：批量让位——放行后仍只有
       // 那一个框、正文没被改写成批量的，确认后只发单条那一次状态请求、不发批量
@@ -1292,6 +1342,55 @@ module.exports = async (ctx) => {
       }
       check("审核页：不在当前页的选中条目并行重取——两份重取同时在途",
         xStill9 && xPar.held === 2 && /将把选中的 2 条记忆置为启用/.test(xPar.first ?? ""), JSON.stringify(xPar));
+
+      // 核对期间经翻页新勾选的别页行也补读：第 1 页选甲（普通行）→ 翻到第 2 页
+      //（甲成别页行）→ 点批量（重取甲被扣住）→ 在第 2 页勾上置顶行上的提案乙 →
+      // 翻回第 1 页 → 放行：乙不在当前页、也没读过 → 补读一次，确认正文按它的
+      // 置顶位排除并点名，请求体只有甲。整页导航清空选择集，从头来
+      const xStill11 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
+      let xRr = { routed: false, rereads: -1, text: null, danger: null, post: null, mate: null };
+      if (xStill11) {
+        const xRMate = await mk("审核页 · 补读的随批普通行");
+        xRr.mate = xRMate;
+        await openReview([xRMate]);
+        await select([xRMate]);
+        await turnTo(1, xOld.p); // 第 2 页：甲成别页行，乙在场
+        await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
+        const xRMPath = `/api/memories/${xRMate}`;
+        let xArmR = true;
+        let xGateR;
+        const xHoldR = new Promise((r) => { xGateR = r; });
+        await rpage.route(`**${xRMPath}`, async (route) => {
+          if (route.request().method() !== "GET") { await route.continue(); return; }
+          if (xArmR) { xArmR = false; await xHoldR; }
+          await route.continue();
+        });
+        await rpage.click('button[data-batch="active"]');
+        await xUntil(() => xArmR === false); // 重取甲已扣住 = 页面处于核对态
+        xRr.routed = true;
+        await select([xOld.p]); // 第 2 页：核对期间勾上置顶行上的提案
+        await turnTo(-1, xRMate); // 翻回第 1 页：选择集 = {甲（当前页）, 乙（别页）}
+        gets.length = 0;
+        xGateR();
+        await rpage.waitForSelector("#lt-confirm[open]", { timeout: 8000 }).catch(() => null);
+        xRr.text = await rpage.$eval("#lt-confirm[open] .lt-confirm-text", (e) => e.textContent).catch(() => null); // 没开框时是 null（$eval 不等元素）
+        xRr.danger = await rpage.$eval("#lt-confirm[open] [data-ok]", (b) => b.classList.contains("danger")).catch(() => null);
+        xRr.rereads = gets.filter((u) => u === `/api/memories/${xOld.p}`).length;
+        if (xRr.text) await rpage.click("#lt-confirm [data-ok]");
+        await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
+          xRMate, { timeout: 15000 }).catch(() => null);
+        xRr.post = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
+        await rpage.unroute(`**${xRMPath}`);
+      }
+      check("审核页：核对期间翻页后新勾选的别页行也补读——确认正文按它的置顶位排除并点名、请求体只有随批的行",
+        xStill11 && xRr.routed && xRr.rereads === 1
+          && /将把选中的 1 条记忆置为启用/.test(xRr.text ?? "")
+          && (xRr.text ?? "").includes("1 条的目标是置顶行，不随批量批准")
+          && (xRr.text ?? "").includes("不随批量的是：审核页 · 跨页置顶目标")
+          && xRr.danger === true
+          && !!xRr.post && JSON.stringify(xRr.post.body.ids) === JSON.stringify([xRr.mate])
+          && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
+        JSON.stringify(xRr));
       // 确认正文点名被排除的行：两条都点名；四条时列前三条并带总数。点名取行标题
       //（编辑类提案行的标题继承目标行；超 24 字截断——这里的标题都短）
       const nmName = async (id) => {
@@ -1325,6 +1424,39 @@ module.exports = async (ctx) => {
         nmConf4.text.includes("4 条的目标是置顶行，不随批量批准")
           && nmLine === `不随批量的是：${nmNames[0]}、${nmNames[1]}、${nmNames[2]} 等 4 条`,
         JSON.stringify({ nmLine, nmNames }));
+
+      // 点名取行标题：超过 24 字截断并带「…」（编辑类提案行的标题继承目标行）
+      const nmLongTitle = "审核页 · 点名超长标题的目标行——这一段用来超过二十四个字的截断线并再多出一些";
+      const nmLong = await mkProposal(nmLongTitle, true);
+      const nmLongMate = await mk("审核页 · 点名超长标题的随批普通行"); // 只选置顶行上的提案时不出确认框：带一条随批的普通行
+      await openReview([nmLong.p, nmLongMate]);
+      await select([nmLong.p, nmLongMate]);
+      await rpage.click('button[data-batch="active"]');
+      const nmConfL = await peekDialog();
+      check("审核页：点名取行标题，超过 24 字截断并带「…」",
+        nmConfL.text.includes("将把选中的 1 条记忆置为启用") && nmConfL.text.includes("1 条的目标是置顶行，不随批量批准")
+          && (nmConfL.text ?? "").split("\n").find((l) => l.startsWith("不随批量的是：")) === "不随批量的是：审核页 · 点名超长标题的目标行——这一段用来超…",
+        JSON.stringify(nmConfL));
+
+      // 被排除的置顶行上的提案没有标题（目标行无标题、补丁也不带标题）→ 点名取
+      // 正文头（同列表行），同样按 24 字截断；不出「（无题）」。提案行的正文是补丁正文
+      const nmNoTitle = await api("/api/memories", { method: "POST",
+        body: JSON.stringify({ type: "semantic", title: null, body: "审核页 · 点名无标题目标行的正文", scope: "team:demo" }) });
+      if (nmNoTitle.status >= 300) throw new Error("seed failed " + nmNoTitle.status + " " + nmNoTitle.text);
+      await approve(nmNoTitle.json.id);
+      await patchPin(nmNoTitle.json.id, true);
+      const nmNoTitleP = (await api(`/api/memories/${nmNoTitle.json.id}/edit-proposal`, { method: "POST",
+        body: JSON.stringify({ body: PROPOSAL_BODY }) })).json.id;
+      const nmNoTitleMate = await mk("审核页 · 点名无标题的随批普通行");
+      await openReview([nmNoTitleP, nmNoTitleMate]);
+      await select([nmNoTitleP, nmNoTitleMate]);
+      await rpage.click('button[data-batch="active"]');
+      const nmConfN = await peekDialog();
+      check("审核页：被排除的置顶行上的提案没有标题 → 点名取正文头并按 24 字截断（不出「无题」）",
+        nmConfN.text.includes("将把选中的 1 条记忆置为启用") && nmConfN.text.includes("1 条的目标是置顶行，不随批量批准")
+          && (nmConfN.text ?? "").split("\n").find((l) => l.startsWith("不随批量的是：")) === "不随批量的是：审核页批量批准验证的提案修改内容，长度足够通过校…"
+          && !nmConfN.text.includes("无题"),
+        JSON.stringify(nmConfN));
 
       // 随批的在途提案按类分报：改写与下线各一行、不出「改写或下线」；只有下线类时
       // 只出下线那一行
