@@ -23,13 +23,13 @@
 ## 二、设计
 
 1. **新事件 kind**：`lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK = "memories.rolled_back"`（常量单点，排在 memories 域三项之后）。域取 `memories`（目录里归「记忆」域，与待审核 / 已批准 / 已失效同为记忆行的治理事件）；动作沿 `<域>.<过去分词>` 的既有风格（`edit_applied` / `login_failed` / `alias_linked`）。目录标题 zh「记忆已回滚」、en `Memory rolled back`。
-2. **落点不变**：仍在 `MemoryService::rollback`。回滚前用静读取（`store.memories().get_memory_quiet`，不触 `last_accessed_at`）取旧行的状态；回滚成功后落事件。静读取出错则错误透传、不执行回滚——读不出旧行就没有 `from_status`。
+2. **落点不变**：仍在 `MemoryService::rollback`。回滚前用静读取（`store.memories().get_memory_quiet`，不触 `last_accessed_at`）取旧行的状态；回滚成功后落事件。静读取出错则错误透传、不执行回滚——读不出旧行就没有 `from_status`；行不存在时静读取答空、由 store 的版本快照查询答 NotFound（两后端同构）——同样不回滚、不落事件。
 3. **payload 恰四键**：`memory_id`（行 id——与 `memories.approved` 同键，`/api/events` 的投影与 MCP 的提取面零改动可达）、`version_no`（回滚到的版本号）、`from_status` / `to_status`（回滚前 / 后的状态线值）。actor 走事件信封（调用方原值）。不带字段 diff——版本链是 diff 的事实源，事件只回答「谁、何时、把哪条记忆回滚到了第几版、状态怎么变」。
 4. **「恢复」不另开 kind**：`from_status == "archived"` 即恢复。一个 kind 覆盖详情页的两个入口（归档行的「恢复」与版本链的「回滚到此版」），订阅方按 payload 过滤。
 5. **不补落 `memories.approved` / `memories.invalidated`**：回滚恢复不是新批准，回到归档态快照也不是一次否决——不进 stats 的批准 / 失效计数，dream 观测的 `vetoed` 口径不被污染。
 6. **消费面随动**：`AUDIT_KINDS` 66 → 67；`KIND_CATALOG` 加一项；`EVENTS_ROUTE_KINDS` 六类 → 七类（投影键白名单**不动**——路由面只出 `memory_id`，与两类 applied 事件同款：状态与版本号经审计页或 webhook 取）；`is_supply_relevant_kind` 四类 → 五类（提取面**不动**——`memory_id` 已在键域内）；Webhook 零改动（目录项自动进订阅选项，`memories.*` 通配与精确订阅都可达）。
 7. **失败语义沿既有**：事件写失败仅 warn（「审计是安全网非门闩」——提案事件同款）；warn 文案从 `proposal audit event write failed` 泛化为 `audit event write failed`（`kind` 字段已带，提案之外的事件不再挂错名）。
-8. **前端**：审计页摘要给回滚类型加一个特化分支——「回滚到第 {version} 版：{from} → {to}」（状态名用详情页 / 审核页同一套文案：启用 / 待审 / 矛盾 / 禁用）。第三处要用状态名映射，把 `STATUS_NAME` 提成 `common.js` 的 `statusName(status)`，三处共用（存量两份重复一并收掉）；取不到的状态值回落线值。
+8. **前端**：审计页摘要给回滚类型加一个特化分支——「回滚到第 {version} 版：{from} → {to}」（状态名用详情页 / 审核页同一套文案：启用 / 待审 / 矛盾 / 禁用）。第三处要用状态名映射，把 `STATUS_NAME` 提成 `common.js` 的 `statusName(status)`，三处共用（存量两份重复一并收掉）；四个枚举之外的状态值回落线值，缺值（快照没有 `status`——版本快照序列化自行、走不到的防御路径）回落空串（原版此处回落 `undefined`，文案里露出模板占位）。
 9. **文案键两语各一键**：`audit.brief.rollback`（zh「回滚到第 {version} 版：{from} → {to}」——沿详情页恢复确认的「第 N 版」措辞，中文字典不得中英混排；en `Rolled back to v{version}: {from} → {to}`）；状态名用既有的 `mem.status.*` 四键，不新增。
 
 ## 三、边界
@@ -70,3 +70,4 @@
 - 回滚的前置条件与服务端守卫：REST 回滚端点不拦已应用提案（第 5 条）。
 - 回滚不重嵌向量（第 4 条）——本批不改内容字段的索引语义。
 - `from_status` 的并发窗口：要让事件与回滚同一事务，得让 store 的 `rollback_memory` 带回旧版本号或旧状态（契约扩形，两后端 + mock 随动）。
+- 审计页前端 `APPLIED_KINDS` 的两枚存量线值（`memory.edit_applied` / `memory.deprecate_applied`）没有与服务端常量同源的静态守卫——本批只给新 `ROLLBACK_KIND` 配了；补面候选（任务审查 M3）。

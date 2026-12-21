@@ -322,10 +322,9 @@ impl<'a> MemoryService<'a> {
         Ok(mem)
     }
 
-    /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1）
-    /// 成功后同步索引，检索命中即时还原为快照内容。审计事件带回滚前后的
-    /// 状态——回滚前的状态取自事务之前的静读取（不触访问时刻；读不出就
-    /// 不回滚，事件不能缺 from_status）。
+    /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1），
+    /// 成功后同步索引并旁路落 `memories.rolled_back` 审计事件（回滚前的状态
+    /// 取自事务之前的静读取；失败语义与并发窗口见 docs/architecture.md）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
         let before = self.store.memories().get_memory_quiet(id).await?;
         let mem = self
