@@ -752,3 +752,69 @@ async fn events_route_filters_kinds_and_projects_payload_allowlist() {
         "next = 原始批批末 id（kind 过滤不回退游标）：{v}"
     );
 }
+
+/// 批 N 十四级：回滚落的 `memories.rolled_back` 事件经 `memories.*` 通配订阅
+/// 投递——信封 kind 与 payload 四键都是原始值（不做 `/api/events` 的 id 键
+/// 投影）。行与归档都在建订阅之前：投递面只该收到回滚这一条。
+#[tokio::test]
+async fn rollback_event_is_delivered_with_full_payload() {
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
+
+    let dir = DataDir::new();
+    let (app, st, lt) = replay_app(dir.path());
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:default".into(),
+            title: None,
+            body: "回滚经订阅投递的夹具正文，长度足够".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap();
+    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
+        .await
+        .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    create_sub(&app, &server.uri()).await;
+
+    lt.rollback(&m.id, 1, "human:bob").await.unwrap();
+    let client = no_proxy_client();
+    tick(&st, &client, &replay_cfg(), 1000).await.unwrap();
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1, "订阅之后的回滚事件恰一条");
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["kind"], serde_json::json!("memories.rolled_back"));
+    assert_eq!(body["actor"], serde_json::json!("human:bob"));
+    assert_eq!(
+        body["payload"],
+        serde_json::json!({
+            "memory_id": m.id,
+            "version_no": 1,
+            "from_status": "archived",
+            "to_status": "active",
+        }),
+        "接收方拿到原始 payload（四键）"
+    );
+    assert_eq!(
+        reqs[0]
+            .headers
+            .get("x-lingtai-event")
+            .map(|v| v.to_str().unwrap()),
+        Some("memories.rolled_back"),
+        "事件头是回滚 kind"
+    );
+}

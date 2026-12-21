@@ -17,6 +17,29 @@ mod tests {
 
     /// owner 反解（前缀切分）：personal:<owner> → owner 段；team:/无前缀/
     /// 空段 → None（R-M31-5 递延面）。
+    /// 供给相关判定含回滚：回滚改内容也改可见性（恢复 = 回到可检索面），
+    /// 与其余四类同进 listen 通知；payload 的 memory_id 在提取键域内。
+    #[test]
+    fn rolled_back_is_supply_relevant_and_yields_its_memory_id() {
+        assert!(is_supply_relevant_kind(
+            lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK
+        ));
+        let payload = serde_json::json!({
+            "memory_id": "m1",
+            "version_no": 1,
+            "from_status": "archived",
+            "to_status": "active",
+        });
+        assert_eq!(event_memory_ids(&payload), vec!["m1".to_string()]);
+        // 判定仍是闭集：待审信号与检索反馈不在集内
+        assert!(!is_supply_relevant_kind(
+            lingtai_memory::events::EVENT_MEMORIES_ADDED
+        ));
+        assert!(!is_supply_relevant_kind(
+            lingtai_memory::events::EVENT_MEMORY_FEEDBACK
+        ));
+    }
+
     #[test]
     fn owner_of_scope_strips_personal_prefix() {
         assert_eq!(owner_of_scope("personal:default"), Some("default"));

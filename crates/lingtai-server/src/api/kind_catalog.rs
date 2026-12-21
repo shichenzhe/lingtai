@@ -147,6 +147,11 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "记忆已失效",
         en: "Memories invalidated",
     },
+    EventKindInfo {
+        kind: lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK,
+        zh: "记忆已回滚",
+        en: "Memory rolled back",
+    },
     // ---- memory 提案 / 反馈 / 到期域 ----
     EventKindInfo {
         kind: lingtai_memory::events::EVENT_MEMORY_EDIT_PROPOSED,

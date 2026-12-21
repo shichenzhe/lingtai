@@ -571,7 +571,7 @@ fn skill_uri(id: &str) -> String {
 }
 
 /// 事件 payload 的记忆 id 提取面：`memory_id` ∪
-/// `target_id` ∪ `memory_ids[]`（复数数组逐个）——四 supply-relevant kind
+/// `target_id` ∪ `memory_ids[]`（复数数组逐个）——五 supply-relevant kind
 /// 的真实 payload 键域全覆盖（键域以 core 落库点为准，宽容提取：缺键
 /// 跳过、非串值不取）：
 /// - `memories.approved`：`{memory_id, pipeline, reason}`（dream 侧生产者
@@ -581,6 +581,8 @@ fn skill_uri(id: &str) -> String {
 /// - `memory.edit_applied` / `memory.deprecate_applied`：`{proposal_id,
 ///   target_id, actor, target_pinned, expected_target_pinned, reason}`（提案批准
 ///   单点 lingtai-memory `set_status` apply 分支——后三个键：置顶位、知情位、调用方 reason）
+/// - `memories.rolled_back`：`{memory_id, version_no, from_status, to_status}`（门面
+///   `rollback` 单点——回滚改内容也改可见性，归档行的恢复是 from_status 为 archived 的那一支）
 ///
 /// 单事件多 id（invalidated 批量）→ 多个 URI；同 URI 重复由调用方去重
 /// （accepted 集命中判定天然幂等，通知帧量由 Minor-5 批收集控制）。
@@ -598,8 +600,8 @@ fn event_memory_ids(payload: &serde_json::Value) -> Vec<String> {
     out
 }
 
-/// supply-relevant kind 判定单点：记忆变更四类——dream
-/// 自动批准 / rewrite 联动失效 / 两提案 apply。常量单点在
+/// supply-relevant kind 判定单点：记忆变更五类——dream
+/// 自动批准 / rewrite 联动失效 / 两提案 apply / 回滚。常量单点在
 /// `lingtai-memory::events`、core 路径可达（re-export）；serve 侧
 /// events 路由 kind 白名单同集（两消费面 kind 域收敛）。
 /// feedback 等非内容事件不入集（终审 Minor-4）。
@@ -610,6 +612,7 @@ fn is_supply_relevant_kind(kind: &str) -> bool {
             | lingtai_memory::events::EVENT_MEMORIES_INVALIDATED
             | lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED
             | lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED
+            | lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK
     )
 }
 

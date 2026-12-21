@@ -27,11 +27,11 @@ use std::time::Duration;
 ///
 /// 身份链闭合 + 供给面可见性门：
 /// - 可见性门每批按订阅者身份取授权门（与 skills/list 四方法同口径——
-///   不读身份的话任何 authed 客户端都收全域四 kind 通知，跨租户
+///   不读身份的话任何 authed 客户端都收全域五 kind 通知，跨租户
 ///   可见性泄露面）；
 /// - 无承诺位且无 per-URI 订阅 → 短路只等取消（终审 Minor-2：轮询
 ///   纯空转形态收口）；
-/// - 提取面限四 kind（终审 Minor-4：非内容事件的
+/// - 提取面限五 kind（终审 Minor-4：非内容事件的
 ///   memory_id 不再触发通知——游标推进按批末 scan 位覆盖全事件，
 ///   不漏位，见下方 F-2b 块）；
 /// - 每批惰性取订阅者供给面（[`Self::supply_skills`]）作可见性门：
@@ -124,7 +124,7 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                         continue;
                     }
                 };
-                // 批内提取：提取面限四 kind（Minor-4
+                // 批内提取：提取面限五 kind（Minor-4
                 // ——非内容事件的 memory_id 不再触发通知）
                 // ；游标推进见批末 scan 位赋值（覆盖全事件，不漏位）。
                 let mut extracted: Vec<String> = Vec::new();
@@ -138,7 +138,7 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                 // 内容更新；updated 去重防同批多事件重复帧。
                 //
                 // 可见性门：每批惰性取订阅者供给面
-                // （extracted 非空才 fetch——无四 kind 提取的批零 fetch
+                // （extracted 非空才 fetch——无五 kind 提取的批零 fetch
                 // 零开销；提取出 id 而全数落空键的批与零帧同效，跳过
                 // fetch 无观察差）。提取 id ∩ face ≠ ∅ 才产通知——空
                 // face 或全不可见批 = 零帧（list_changed 与 updated 同

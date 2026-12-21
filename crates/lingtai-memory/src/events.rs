@@ -20,6 +20,10 @@ pub const EVENT_MEMORIES_APPROVED: &str = "memories.approved";
 /// 用户写入面自动审后**仍 pending** 的人审介入信号事件 kind：payload 带
 /// memory_id/scope——added 是「等人审」信号非入库流水，自动批不落。
 pub const EVENT_MEMORIES_ADDED: &str = "memories.added";
+/// 回滚的审计事件 kind：payload 带 memory_id / version_no（回滚到的
+/// 版本）/ from_status / to_status——归档行恢复是 from_status 为 archived
+/// 的那一支，不另开 kind。
+pub const EVENT_MEMORIES_ROLLED_BACK: &str = "memories.rolled_back";
 
 // ---- 提案审计事件 kind（单点收口；serve/dream 不另行定义）----
 /// 记忆编辑提案落档的审计事件 kind。

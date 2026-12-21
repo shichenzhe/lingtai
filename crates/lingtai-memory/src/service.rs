@@ -17,8 +17,8 @@ use lingtai_types::reasons;
 
 use crate::events::{
     EVENT_CONFLICT_RESOLVED, EVENT_MEMORIES_ADDED, EVENT_MEMORIES_APPROVED,
-    EVENT_MEMORIES_INVALIDATED, EVENT_MEMORY_DEPRECATE_APPLIED, EVENT_MEMORY_DEPRECATE_PROPOSED,
-    EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED,
+    EVENT_MEMORIES_INVALIDATED, EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_DEPRECATE_APPLIED,
+    EVENT_MEMORY_DEPRECATE_PROPOSED, EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED,
 };
 use crate::hooks::WriteHooks;
 
@@ -323,14 +323,28 @@ impl<'a> MemoryService<'a> {
     }
 
     /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1）
-    /// 成功后同步索引，检索命中即时还原为快照内容。
+    /// 成功后同步索引，检索命中即时还原为快照内容。审计事件带回滚前后的
+    /// 状态——回滚前的状态取自事务之前的静读取（不触访问时刻；读不出就
+    /// 不回滚，事件不能缺 from_status）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
+        let before = self.store.memories().get_memory_quiet(id).await?;
         let mem = self
             .store
             .memories()
             .rollback_memory(id, version_no, actor)
             .await?;
         self.hooks.sync_index(&mem);
+        self.audit_event(
+            EVENT_MEMORIES_ROLLED_BACK,
+            actor,
+            serde_json::json!({
+                "memory_id": mem.id,
+                "version_no": version_no,
+                "from_status": before.as_ref().map(|m| m.status.as_str()),
+                "to_status": mem.status.as_str(),
+            }),
+        )
+        .await;
         Ok(mem)
     }
 
@@ -530,7 +544,7 @@ impl<'a> MemoryService<'a> {
             payload,
         };
         if let Err(e) = self.store.events().append_event(&ev).await {
-            tracing::warn!(kind = %kind, error = %e, "proposal audit event write failed");
+            tracing::warn!(kind = %kind, error = %e, "audit event write failed");
         }
     }
 

@@ -7116,3 +7116,93 @@ async fn scope_facets_endpoint_dedup_sorted() {
         "去重 + 字典序"
     );
 }
+
+/// 批 N 十四级：回滚落的 `memories.rolled_back` 事件在四个读面可达——
+/// 审计浏览给全量 payload、事件路由只出 id 键（版本号与状态不出路由面）、
+/// 种类目录有两语标题、审计白名单回显。
+#[tokio::test]
+async fn rollback_event_reaches_audit_events_route_and_kind_catalog() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let id = add_memory_id(
+        &app,
+        r#"{"type":"episodic","body":"回滚审计事件的夹具正文内容"}"#,
+    )
+    .await;
+    // → active → archived（v1 = 建行时的 pending 行，v2 = 归档前的 active 快照）
+    for st in ["active", "archived"] {
+        let resp = req_json(
+            &app,
+            "POST",
+            &format!("/api/memories/{id}/status"),
+            &format!(r#"{{"status":"{st}"}}"#),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "→ {st}");
+    }
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/rollback/2"),
+        "",
+        Some("human:reviewer"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "回滚成功");
+    let full = serde_json::json!({
+        "memory_id": id,
+        "version_no": 2,
+        "from_status": "archived",
+        "to_status": "active",
+    });
+
+    // 审计浏览：全量 payload 四键 + actor；kinds 回显含回滚 kind
+    let resp = get(&app, "/api/audit?kind=memories.rolled_back").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "回滚 kind 在审计白名单里（不是 400）"
+    );
+    let v = json_body(resp).await;
+    let evs = v["events"].as_array().expect("events 数组");
+    assert_eq!(evs.len(), 1, "恰一条回滚事件：{v}");
+    assert_eq!(evs[0]["kind"], serde_json::json!("memories.rolled_back"));
+    assert_eq!(evs[0]["actor"], serde_json::json!("human:reviewer"));
+    assert_eq!(evs[0]["payload"], full, "审计页给全量 payload");
+    assert!(
+        v["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "memories.rolled_back"),
+        "审计白名单回显含回滚 kind：{}",
+        v["kinds"]
+    );
+
+    // 事件路由：出回滚 kind；payload 只剩 memory_id
+    let v = json_body(get(&app, "/api/events").await).await;
+    let ev = v["events"]
+        .as_array()
+        .expect("events 数组")
+        .iter()
+        .find(|e| e["kind"] == "memories.rolled_back")
+        .expect("事件路由出回滚事件");
+    assert_eq!(
+        ev["payload"],
+        serde_json::json!({ "memory_id": id }),
+        "路由面只出 id 键——版本号与状态不出"
+    );
+
+    // 种类目录：memories 域 + 两语标题
+    let v = json_body(get(&app, "/api/events/kinds").await).await;
+    let k = v["kinds"]
+        .as_array()
+        .expect("kinds 数组")
+        .iter()
+        .find(|k| k["kind"] == "memories.rolled_back")
+        .expect("目录含回滚 kind");
+    assert_eq!(k["domain"], serde_json::json!("memories"));
+    assert_eq!(k["zh"], serde_json::json!("记忆已回滚"));
+    assert_eq!(k["en"], serde_json::json!("Memory rolled back"));
+}
