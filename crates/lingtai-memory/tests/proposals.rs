@@ -2,6 +2,7 @@
 //! 批准分支路由三态 / 驳回零副作用 / edit apply 触发重嵌不炸。
 use lingtai_memory::Lingtai;
 use lingtai_types::model::*;
+use lingtai_types::reasons::{PROPOSAL_ROW_ARCHIVED, reserved_reason_msg};
 
 // ---- 夹具（tests/handoffs.rs 的 Lingtai::open 临时目录形态） ----
 
@@ -915,6 +916,64 @@ impl ProposalJudge for PinningJudge {
             .await?;
         Ok(0.9)
     }
+}
+
+/// 保留 reason：`PROPOSAL_ROW_ARCHIVED` 是提案行「已应用」的事实源（版本链里
+/// 应用归档快照的 reason），只许 apply 事务写——通用状态路径带上它即拒，
+/// 否则未应用的提案行可被标成已应用。`Invalid` 且文案点名 reason，行与版本链
+/// 都不动；守卫不依赖行是否带指针；apply 分支写的是自己的 reason、不受影响。
+#[tokio::test]
+async fn generic_status_path_rejects_reserved_applied_reason() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let t = active(&lt, "personal:u1").await;
+    let p = lt
+        .propose_edit(
+            &t.id,
+            &patch("保留 reason 守卫的提案正文十个汉字哦"),
+            "agent",
+            "edit proposal via MCP",
+        )
+        .await
+        .unwrap();
+    for (id, stays) in [
+        (&p.id, MemoryStatus::Pending),
+        (&t.id, MemoryStatus::Active),
+    ] {
+        let vers_before = lt.versions_of(id).await.unwrap().len();
+        let err = lt
+            .set_status(id, MemoryStatus::Archived, "u1", PROPOSAL_ROW_ARCHIVED)
+            .await
+            .expect_err("通用状态路径带保留 reason 应拒");
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
+                if s == &reserved_reason_msg(PROPOSAL_ROW_ARCHIVED)),
+            "Invalid 且文案点名 reason：{err:#}"
+        );
+        assert_eq!(quiet_row(&lt, id).await.status, stays, "行不动");
+        assert_eq!(
+            lt.versions_of(id).await.unwrap().len(),
+            vers_before,
+            "版本链不增"
+        );
+    }
+
+    // 正向对照：不带保留 reason 的归档照常，版本链最新一条是调用方 reason——
+    // 被驳回的提案行版本链里没有应用快照（详情页不会把它标成已应用）
+    let out = lt
+        .set_status(&p.id, MemoryStatus::Archived, "u1", "rejected by reviewer")
+        .await
+        .unwrap();
+    assert_eq!(out.status, MemoryStatus::Archived, "普通 reason 的归档照常");
+    let vers = lt.versions_of(&p.id).await.unwrap();
+    let (_, _, latest, _, _) = vers.last().unwrap();
+    assert_eq!(latest.as_deref(), Some("rejected by reviewer"));
+    assert!(
+        !vers
+            .iter()
+            .any(|(_, _, r, _, _)| r.as_deref() == Some(PROPOSAL_ROW_ARCHIVED)),
+        "被驳回的提案行版本链里没有应用快照"
+    );
 }
 
 /// 自动审的窄窗口：域门槛在判定前判过（目标当时未置顶）、判定过阈值，

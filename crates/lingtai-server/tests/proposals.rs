@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
+use lingtai_types::reasons::{PROPOSAL_ROW_ARCHIVED, reserved_reason_msg};
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参；身份恒 "default"）。
@@ -442,6 +443,73 @@ async fn applied_event_is_auditable_in_full_but_projected_for_subscribers() {
     assert!(
         !body_str.contains("review batch"),
         "reason 不出 events 路由：{body_str}"
+    );
+}
+
+/// 保留 reason 的写面：`"proposal applied"` 是提案行「已应用」的事实源，只许
+/// apply 事务写——REST 单条面与批量面带上它即拒（单条 400 且文案点名 reason、
+/// 批量逐条 `invalid`），行仍是在途提案、版本链里没有应用快照。
+#[tokio::test]
+async fn reserved_applied_reason_is_rejected_on_both_status_faces() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let t = make_target(&app, "保留 reason 守卫的目标记忆，长度足够通过校验").await;
+    let resp = propose_edit(&app, &t, "保留 reason 守卫的提案内容，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let pid = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    // 单条面：400，文案点名 reason
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{pid}/status"),
+        r#"{"status":"archived","reason":"proposal applied"}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "冒用保留 reason 应 400"
+    );
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["error"],
+        reserved_reason_msg(PROPOSAL_ROW_ARCHIVED),
+        "文案点名 reason：{v}"
+    );
+
+    // 批量面：逐条复用单条路径——这一条被拒，带结构化码
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories/status-batch",
+        &format!(r#"{{"ids":["{pid}"],"status":"archived","reason":"proposal applied"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["results"][0]["ok"], false, "批量里这一条被拒：{v}");
+    assert_eq!(v["results"][0]["code"], "invalid", "带结构化码：{v}");
+
+    // 行仍是在途提案，版本链里没有应用快照
+    let resp = bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{pid}"), "").await;
+    let v = json_body(resp).await;
+    assert_eq!(v["status"], "pending", "行不动：{v}");
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        &format!("/api/memories/{pid}/versions"),
+        "",
+    )
+    .await;
+    let vers = json_body(resp).await;
+    let vers = vers.as_array().unwrap();
+    assert!(
+        !vers.iter().any(|x| x["reason"] == PROPOSAL_ROW_ARCHIVED),
+        "版本链里没有应用快照：{vers:?}"
     );
 }
 

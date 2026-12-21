@@ -284,6 +284,11 @@ impl<'a> MemoryService<'a> {
             )
             .into());
         }
+        // 保留 reason 同理：它是提案行「已应用」的事实源（版本链里应用归档
+        // 快照的 reason），只许 apply 事务写——通用路径带上它会伪造出「已应用」
+        if reason == reasons::PROPOSAL_ROW_ARCHIVED {
+            return Err(CoreError::Invalid(reasons::reserved_reason_msg(reason)).into());
+        }
         let mem = self
             .store
             .memories()

@@ -40,6 +40,11 @@ pub const DEPRECATE_PROPOSAL_APPLY: &str = "deprecate proposal apply";
 /// 同值）——非 edit/watch 前缀，不属编辑类；Web UI 详情页据它判提案行「已应用」。
 pub const PROPOSAL_ROW_ARCHIVED: &str = "proposal applied";
 
+/// 保留 reason 被拒时的文案（协议层英文；reason 原样带入）。
+pub fn reserved_reason_msg(reason: &str) -> String {
+    format!("reason is reserved for the proposal apply transaction: {reason}")
+}
+
 /// 版本链 reason 是否为**内容编辑类**快照（不携带状态语义）——UI 审核
 /// 展示用（矛盾原因向前跳过编辑快照）。前缀集即本模块登记的
 /// 编辑类 reason 全集：`EDIT_VIA_UI` / `EDIT_VIA_PATCH`（`edit` 前缀）
