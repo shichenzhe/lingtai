@@ -2273,4 +2273,61 @@ module.exports = async (ctx) => {
       legacyDone && legacy.tags.length === 0 && legacy.code.join() === pb.code.join(), JSON.stringify(legacy));
     await page.context().close();
   }
+  // ---- 审计摘要的回滚分支（批 N 十四级）：回滚落的 memories.rolled_back 在审计页
+  // 有本地化标题，摘要显示回滚到的版本号与状态变化（两语） ----
+  {
+    const title = "审计摘要 · 回滚";
+    const r = await api("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({ type: "semantic", title, body: `${title} 的正文，用于浏览器级验证。`, scope: "team:demo" }),
+    });
+    if (r.status >= 300) throw new Error("seed failed " + r.status + " " + r.text);
+    const rid = r.json.id;
+    // → active → archived（v1 = 建行时的 pending 行，v2 = 归档前的 active 快照）→ 回滚 /2
+    // 恢复：恰一条回滚事件
+    for (const [st, body] of [["active", {}], ["archived", { reason: "人工归档，用于浏览器级验证" }]]) {
+      const x = await api(`/api/memories/${rid}/status`, { method: "POST", body: JSON.stringify({ status: st, ...body }) });
+      if (x.status >= 300) throw new Error("status seed failed " + x.status + " " + x.text);
+    }
+    const rb = await api(`/api/memories/${rid}/rollback/2`, { method: "POST" });
+    if (rb.status >= 300) throw new Error("rollback seed failed " + rb.status + " " + rb.text);
+    const audit = (await api("/api/audit?kind=memories.rolled_back&limit=200")).json;
+    const ev = (audit.events ?? []).find((e) => e.payload?.memory_id === rid);
+    if (!ev) throw new Error("rolled_back event missing " + JSON.stringify(audit).slice(0, 300));
+
+    const page = await openApp("console-audit-rollback", "/app/audit", "#toolbar");
+    const eventually = (fn, arg, ms = 10000) =>
+      page.waitForFunction(fn, arg, { timeout: ms }).then(() => true, () => false);
+    // 选类型、查询、读那一行：类型列（第 2 列）与摘要列（第 4 列）的文本
+    const queryAndRead = async () => {
+      await page.selectOption('#toolbar select[name="kind"]', "memories.rolled_back");
+      await page.click('#toolbar button[type="submit"]');
+      const shown = await eventually((id) => !!document.querySelector(`tr[data-x="${id}"]`), ev.id);
+      const row = await page.evaluate((x) => {
+        const tr = document.querySelector(`tr[data-x="${x}"]`);
+        if (!tr) return { row: false };
+        return {
+          row: true,
+          kind: (tr.querySelector("td:nth-child(2) span")?.textContent ?? "").trim(),
+          brief: (tr.querySelector("td:nth-child(4)")?.textContent ?? "").trim(),
+        };
+      }, ev.id);
+      return { shown, ...row };
+    };
+    const zh = await queryAndRead();
+    check("审计摘要：回滚事件的类型列是「记忆已回滚」",
+      zh.shown && zh.kind === "记忆已回滚", JSON.stringify(zh));
+    check("审计摘要：回滚事件的摘要点名回滚到的版本号与「禁用 → 启用」",
+      zh.shown && zh.brief === "回滚到 v2：禁用 → 启用", JSON.stringify(zh));
+    // 英文：切语言 cookie 后重开页面（筛选状态不进 URL——重新选类型、查询）
+    await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
+    await page.reload();
+    await page.waitForSelector("#toolbar");
+    const en = await queryAndRead();
+    check("审计摘要（en）：回滚事件的类型列是「Memory rolled back」",
+      en.shown && en.kind === "Memory rolled back", JSON.stringify(en));
+    check("审计摘要（en）：摘要点名版本号与「Archived → Active」",
+      en.shown && en.brief === "Rolled back to v2: Archived → Active", JSON.stringify(en));
+    await page.context().close();
+  }
 };
