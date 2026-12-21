@@ -1,11 +1,12 @@
 // 审计事件浏览（超管门）：分类 + 类型两级下拉（类型按分类分组，全是中文
 // 名称，线值在悬停提示）+ 操作者补全 + 时间窗 + 分页；行点击展开载荷。
-// 两个提案应用类型的摘要把治理位（目标置顶位、知情位）前置。
+// 两个提案应用类型的摘要把治理位（目标置顶位、知情位）前置；回滚类型
+// 显示回滚到的版本号与状态变化。
 // 数据面：GET /api/audit?kind&actor&since&until&limit&offset——包络
 // {events,total,kinds}（kinds = 审计白名单回显：类型下拉只列其中条目）；
 // 名称单源 GET /api/events/kinds。只选分类不带类型时，把该分类下的审计
 // 白名单类型整组作为 kind 多值下发（端点接受逗号多值）。
-import { $, api, esc, init, relAt, actorTitle, kindGroups, kindTitle, loadKindCatalog } from "./common.js";
+import { $, api, esc, init, relAt, actorTitle, kindGroups, kindTitle, loadKindCatalog, statusName } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -36,8 +37,15 @@ const brief = (p) => {
 // 没带键 → 无知情确认；载荷里没有这个键的存量事件不出），再是提案与目标的短
 // id；其余类型照旧走通用截断。返回 HTML（载荷里的值都经 esc）
 const APPLIED_KINDS = new Set(["memory.edit_applied", "memory.deprecate_applied"]);
+const ROLLBACK_KIND = "memories.rolled_back";
 const briefOf = (e) => {
   const p = e.payload && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload : {};
+  // 回滚：「回滚到第 2 版：禁用 → 启用」；载荷缺版本号（不会出现的形态）出问号
+  if (e.kind === ROLLBACK_KIND) {
+    return esc(t("audit.brief.rollback", {
+      version: p.version_no ?? "?", from: statusName(p.from_status), to: statusName(p.to_status),
+    }));
+  }
   if (!APPLIED_KINDS.has(e.kind)) return esc(brief(p));
   const bits = [];
   if (p.target_pinned === true) bits.push(`<span class="lt-tag gold">${t("audit.brief.pinned")}</span>`);

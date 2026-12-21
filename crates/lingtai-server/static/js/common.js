@@ -606,6 +606,15 @@ export { loadScopeNames, scopeChoices, scopeDatalistHtml, scopeHtml, scopeLabel,
 export { loadKindCatalog, kindTitle, kindHtml, kindPicker, kindGroups, domainLabel, actorTitle } from "./kinds.js";
 export { multiFieldHtml, multiValue, wireMulti } from "./pick.js";
 
+/* ---------- 记忆状态名（纯文本）：详情页 / 审核页 / 审计页共用 ---------- */
+// 认不得的状态值回落线值（线值是服务端枚举，审计摘要里原样可见）
+export function statusName(status) {
+  return {
+    active: t("mem.status.active"), pending: t("mem.status.pending"),
+    conflict: t("mem.status.conflict"), archived: t("mem.status.archived"),
+  }[status] ?? String(status ?? "");
+}
+
 /* ---------- 时间显示：服务端时间戳恒 UTC，界面按浏览器时区 ---------- */
 /* 只认「完整日期 + 时刻」的串；无时区标记的裸串按 UTC 读（服务端全系统
    UTC）。只有日期的值与认不出的串不换算——返回 null，由调用方原样显示。 */

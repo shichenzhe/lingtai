@@ -2318,7 +2318,7 @@ module.exports = async (ctx) => {
     check("审计摘要：回滚事件的类型列是「记忆已回滚」",
       zh.shown && zh.kind === "记忆已回滚", JSON.stringify(zh));
     check("审计摘要：回滚事件的摘要点名回滚到的版本号与「禁用 → 启用」",
-      zh.shown && zh.brief === "回滚到 v2：禁用 → 启用", JSON.stringify(zh));
+      zh.shown && zh.brief === "回滚到第 2 版：禁用 → 启用", JSON.stringify(zh));
     // 英文：切语言 cookie 后重开页面（筛选状态不进 URL——重新选类型、查询）
     await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
     await page.reload();

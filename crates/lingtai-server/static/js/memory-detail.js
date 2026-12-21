@@ -3,7 +3,7 @@
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at/pinned）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
 //        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -30,10 +30,6 @@ const STATUS_TAG = {
   pending: `<span class="lt-tag gold">${t("mem.status.pending")}</span>`,
   conflict: `<span class="lt-tag red">${t("mem.status.conflict")}</span>`,
   archived: `<span class="lt-tag default">${t("mem.status.archived")}</span>`,
-};
-const STATUS_NAME = {
-  active: t("mem.status.active"), pending: t("mem.status.pending"),
-  conflict: t("mem.status.conflict"), archived: t("mem.status.archived"),
 };
 
 // ---- 版本 diff（M111/R7-G）：前端手写词级 LCS，零依赖 ----
@@ -348,12 +344,12 @@ function restoreVersion(vers) {
   }) ?? null;
 }
 
-// 状态名插值（受控文案；快照缺 status 时回落原值。正文统一由 confirmAction
+// 状态名插值（受控文案；快照缺 status 时回落空串。正文统一由 confirmAction
 // 转义——这里再转一次会显示成实体原文）
 const statusVars = (from, to, v) => ({
-  status: STATUS_NAME[from] ?? from,
-  from: STATUS_NAME[from] ?? from,
-  to: STATUS_NAME[to] ?? to,
+  status: statusName(from),
+  from: statusName(from),
+  to: statusName(to),
   v,
 });
 const DREAM_ACTOR = "dream";
@@ -416,7 +412,7 @@ async function setStatus(status) {
       okText: t("common.ok"),
     },
     archived: { title: t("mem.st.disable.title"), body: t("mem.st.archived.body"), danger: true, okText: t("mem.ok.disable") },
-  }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: STATUS_NAME[status] ?? esc(status) }), okText: t("common.ok") };
+  }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: esc(statusName(status)) }), okText: t("common.ok") };
   // 在途提案行批准 = 改写 / 下线目标行：走共享的知情确认（审核页同一份）——
   // 正文点明目标与置顶态、目标置顶转 danger（置顶行上的提案不自动应用——
   // 人工裁决）、前置条件键带上确认框据以渲染的置顶态（键缺席按未置顶——
