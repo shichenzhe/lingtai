@@ -1115,7 +1115,7 @@ module.exports = async (ctx) => {
         await rpage.unroute(`**/api/memories/${xOld.p}`);
       }
       check("审核页：重取不在当前页的选中条目期间两个批量按钮禁用、批量条显示「核对中」、再点不发第二次重取；放行后只出一份确认、一次确认只发一次批量请求、之后不复开",
-        xStill3 && xBusy.disabled === "both" && /正在核对选中的条目/.test(xBusy.checking ?? "")
+        xStill3 && xBusy.disabled === "both" && /正在核对选中的行/.test(xBusy.checking ?? "")
           && xBusy.held === 1 && xBusy.gets === 1 && xBusy.posts === 1 && xBusy.reopened === 0
           && !!xBusy.tips && !xBusy.tips.some((x) => /读取失败/.test(x))
           && /将把选中的 1 条记忆置为启用/.test(xBusy.first ?? "")
@@ -1391,13 +1391,8 @@ module.exports = async (ctx) => {
           && !!xRr.post && JSON.stringify(xRr.post.body.ids) === JSON.stringify([xRr.mate])
           && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
         JSON.stringify(xRr));
-      // 确认正文点名被排除的行：两条都点名；四条时列前三条并带总数。点名取行标题
-      //（编辑类提案行的标题继承目标行；超 24 字截断——这里的标题都短）
-      const nmName = async (id) => {
-        const m = (await api(`/api/memories/${id}`)).json;
-        const s = (m.title ?? "").trim() || (m.body ?? "").slice(0, 46);
-        return s.length > 24 ? `${s.slice(0, 24)}…` : s;
-      };
+      // 确认正文点名被排除的行：两条都点名；四条时列前三条并带总数。期望逐字写
+      //（编辑类提案行的标题继承目标行；这里的标题都短，截断另有两条）
       const nmA = await mkProposal("审核页 · 点名甲", true);
       const nmB = await mkProposal("审核页 · 点名乙", true);
       const nmMate = await mk("审核页 · 点名随批的普通行");
@@ -1407,7 +1402,7 @@ module.exports = async (ctx) => {
       const nmConf = await peekDialog();
       check("审核页：置顶行上的提案被排除时确认正文点名（两条都点名）",
         nmConf.text.includes("2 条的目标是置顶行，不随批量批准")
-          && nmConf.text.includes(`不随批量的是：${await nmName(nmA.p)}、${await nmName(nmB.p)}`)
+          && nmConf.text.includes("不随批量的是：审核页 · 点名甲、审核页 · 点名乙")
           && nmConf.danger === true,
         JSON.stringify(nmConf));
       const nmFour = [];
@@ -1417,13 +1412,11 @@ module.exports = async (ctx) => {
       await select([...nmFour.map((x) => x.p), nmMate4]);
       await rpage.click('button[data-batch="active"]');
       const nmConf4 = await peekDialog();
-      const nmNames = [];
-      for (const x of nmFour) nmNames.push(await nmName(x.p));
       const nmLine = (nmConf4.text ?? "").split("\n").find((l) => l.startsWith("不随批量的是：")) ?? "";
       check("审核页：被排除的置顶行提案超过三条 → 确认正文列前三条并带总数（「等 4 条」）、第四条不列",
         nmConf4.text.includes("4 条的目标是置顶行，不随批量批准")
-          && nmLine === `不随批量的是：${nmNames[0]}、${nmNames[1]}、${nmNames[2]} 等 4 条`,
-        JSON.stringify({ nmLine, nmNames }));
+          && nmLine === "不随批量的是：审核页 · 点名丙、审核页 · 点名丁、审核页 · 点名戊 等 4 条",
+        JSON.stringify({ nmLine }));
 
       // 点名取行标题：超过 24 字截断并带「…」（编辑类提案行的标题继承目标行）
       const nmLongTitle = "审核页 · 点名超长标题的目标行——这一段用来超过二十四个字的截断线并再多出一些";
@@ -1494,7 +1487,7 @@ module.exports = async (ctx) => {
       // 放在本段最后：确认会把当前页选中的行整批批掉
       const xStill8 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
       const xLimNew = await mk("审核页 · 上限检查的页首行"); // 最新 → 第 1 页首位
-      let xLimit = { first: null, dialog: false, post: null, tips: null, selected: -1 };
+      let xLimit = { first: null, dialog: false, responded: null, post: null, tips: null, selected: -1 };
       if (xStill8) {
         await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
         await turnTo(1, xOld.p);
@@ -1506,9 +1499,15 @@ module.exports = async (ctx) => {
         xLimit.dialog = await rpage.waitForSelector("#lt-confirm[open]", { timeout: 8000 }).then(() => true, () => false);
         if (xLimit.dialog) {
           xLimit.first = await rpage.textContent("#lt-confirm .lt-confirm-text");
+          const xLimPb = posts.length; // 本段的批量请求从这条起记（请求在发出时就进 posts）
+          const xLimResp = rpage.waitForResponse(
+            (r) => r.request().method() === "POST" && r.url().endsWith("/api/memories/status-batch"), { timeout: 20000 });
           await rpage.click("#lt-confirm [data-ok]");
-          await rpage.waitForTimeout(2000); // 整批的应答与重读
-          xLimit.post = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
+          // 等这次批量请求的应答回来——100 条的应答不是常数时间；硬等待会让后面的读数
+          // 在本段请求还没发出时取到上一段的请求
+          xLimit.responded = await xLimResp.then(() => true, () => false);
+          await rpage.waitForTimeout(300); // 应答之后的重读
+          xLimit.post = posts.slice(xLimPb).find((x) => x.url === "/api/memories/status-batch") ?? null;
         } else {
           xLimit.tips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
         }
@@ -1516,7 +1515,7 @@ module.exports = async (ctx) => {
       const xLimN = /将把选中的 (\d+) 条记忆置为启用/.exec(xLimit.first ?? "");
       const xLimSkip = /(\d+) 条的目标是置顶行/.exec(xLimit.first ?? "");
       check("审核页：选中 101 条、剔除置顶行上的提案后不超限 → 照常出确认（第一行条数 + 被排除条数 = 101）、请求体条数 = 第一行条数",
-        xStill8 && xLimit.selected === 100 && xLimit.dialog && !!xLimN && !!xLimSkip
+        xStill8 && xLimit.selected === 100 && xLimit.dialog && xLimit.responded === true && !!xLimN && !!xLimSkip
           && Number(xLimN[1]) + Number(xLimSkip[1]) === 101 && Number(xLimN[1]) <= 100
           && !!xLimit.post && xLimit.post.body.ids.length === Number(xLimN[1])
           && !xLimit.post.body.ids.includes(xOld.p)
