@@ -36,6 +36,10 @@ pub const EDIT_PROPOSAL_APPLY: &str = "edit proposal apply";
 /// edit/watch 前缀，状态翻转语义照常展示。
 pub const DEPRECATE_PROPOSAL_APPLY: &str = "deprecate proposal apply";
 
+/// 提案被应用后、提案行归档快照落版本链的 reason（两后端 apply 事务
+/// 同值）——非 edit/watch 前缀，不属编辑类；Web UI 详情页据它判提案行「已应用」。
+pub const PROPOSAL_ROW_ARCHIVED: &str = "proposal applied";
+
 /// 版本链 reason 是否为**内容编辑类**快照（不携带状态语义）——UI 审核
 /// 展示用（矛盾原因向前跳过编辑快照）。前缀集即本模块登记的
 /// 编辑类 reason 全集：`EDIT_VIA_UI` / `EDIT_VIA_PATCH`（`edit` 前缀）
@@ -98,6 +102,18 @@ mod tests {
         assert!(
             !is_edit_reason(DEPRECATE_PROPOSAL_APPLY),
             "deprecate apply 是状态翻转非编辑类"
+        );
+    }
+
+    /// 提案行归档快照 reason 的 wire 字面量（存量版本链可读）+ 判定归属
+    ///（非编辑类——是状态翻转）。
+    /// + 判定归属（非编辑类）。
+    #[test]
+    fn proposal_row_archived_constant() {
+        assert_eq!(PROPOSAL_ROW_ARCHIVED, "proposal applied");
+        assert!(
+            !is_edit_reason(PROPOSAL_ROW_ARCHIVED),
+            "提案行归档是状态翻转非编辑类"
         );
     }
 }

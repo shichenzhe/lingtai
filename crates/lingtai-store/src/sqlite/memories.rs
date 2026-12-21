@@ -766,7 +766,13 @@ impl SqliteStore {
         }
         // 提案行归档：先快照后改（版本链账目完整）。连接互斥下归档守卫
         // 不会判负（提案行已在同事务校验 pending）。
-        snapshot_old_version(&tx, proposal_id, actor, "proposal applied", &now)?;
+        snapshot_old_version(
+            &tx,
+            proposal_id,
+            actor,
+            lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED,
+            &now,
+        )?;
         tx.execute(
             "UPDATE memories SET status = 'archived', modified_at = ?1 \
              WHERE id = ?2 AND status != 'archived'",

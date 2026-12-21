@@ -252,35 +252,26 @@ impl<'a> MemoryService<'a> {
                 .memories()
                 .apply_memory_proposal(id, actor, apply_reason, expected_target_pinned)
                 .await?;
+            // `target_pinned`：应用时目标已置顶——true 只出自带键的知情批准
+            // （自动审恒带「期望未置顶」，进不到置顶目标上的应用），不以 actor 为准。
+            // `expected_target_pinned`：知情位——请求带键才是那个布尔值、不带是
+            // null；`reason`：调用方原文（入口痕迹，深语义见 docs/architecture.md §8.2）。
+            let applied = serde_json::json!({
+                "proposal_id": id, "target_id": mem.id, "actor": actor,
+                "target_pinned": mem.pinned,
+                "expected_target_pinned": expected_target_pinned, "reason": reason,
+            });
             if kind == ProposalKind::Edit {
                 // 内容变更重嵌（对称落点），失败仅 warn
                 if let Err(e) = self.hooks.embed_memory(&mem.id).await {
                     tracing::warn!(memory_id = %mem.id, error = %e,
                                     "re-embed after proposal apply failed; vector stale until next backfill");
                 }
-                // `target_pinned`：应用时目标已置顶。内置自动路径进不到这里
-                // ——写面已拒带指针的行，提案的自动应用只有自动审一条路、
-                // 恒带置顶前置条件；true 只出自非内置自动路径的批准，知情
-                // 确认以请求是否带键为准，不以 actor 为准
-                self.audit_event(
-                    EVENT_MEMORY_EDIT_APPLIED,
-                    actor,
-                    serde_json::json!({
-                        "proposal_id": id, "target_id": mem.id, "actor": actor,
-                        "target_pinned": mem.pinned,
-                    }),
-                )
-                .await;
+                self.audit_event(EVENT_MEMORY_EDIT_APPLIED, actor, applied)
+                    .await;
             } else {
-                self.audit_event(
-                    EVENT_MEMORY_DEPRECATE_APPLIED,
-                    actor,
-                    serde_json::json!({
-                        "proposal_id": id, "target_id": mem.id, "actor": actor,
-                        "target_pinned": mem.pinned,
-                    }),
-                )
-                .await;
+                self.audit_event(EVENT_MEMORY_DEPRECATE_APPLIED, actor, applied)
+                    .await;
             }
             self.hooks.sync_index(&mem);
             return Ok(mem);

@@ -801,6 +801,100 @@ async fn applied_events_carry_target_pinned() {
     assert_eq!(applied[0].1["target_pinned"], false, "未置顶目标 → false");
 }
 
+/// 应用的审计位：applied 事件带知情位 `expected_target_pinned`
+/// ——带键的知情批准是那个布尔值、不带键是 null；并带调用方的 `reason`
+/// 原文。入口由此可读：自动审的 actor 是 "auto"、恒带「期望未置顶」、
+/// reason 是判定留痕。
+#[tokio::test]
+async fn applied_events_carry_informed_consent_and_reason() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+
+    // 带键的知情批准（置顶目标）→ true，reason 取调用方原文
+    let pinned_t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    pin(&lt, &pinned_t).await;
+    let p = lt
+        .propose_edit(
+            &pinned_t.id,
+            &patch("知情批准置顶目标上的提案正文，长度足够通过校验"),
+            "agent",
+            "via MCP",
+        )
+        .await
+        .unwrap();
+    lt.set_status_with_expectation(
+        &p.id,
+        MemoryStatus::Active,
+        "human:rev",
+        "review batch",
+        Some(true),
+    )
+    .await
+    .unwrap();
+    let applied = events(&lt, "memory.edit_applied").await;
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].1["target_pinned"], true);
+    assert_eq!(
+        applied[0].1["expected_target_pinned"], true,
+        "带键的知情批准 → 那个布尔值"
+    );
+    assert_eq!(
+        applied[0].1["reason"], "review batch",
+        "reason 取调用方原文"
+    );
+
+    // 不带键的批准 → null（无知情确认）；两类提案同形
+    let plain_t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    let p = lt
+        .propose_deprecate(
+            &plain_t.id,
+            "不带键的批准所下线的目标，长度足够通过校验",
+            "agent",
+        )
+        .await
+        .unwrap();
+    lt.set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+        .await
+        .unwrap();
+    let applied = events(&lt, "memory.deprecate_applied").await;
+    assert_eq!(applied.len(), 1);
+    assert_eq!(
+        applied[0].1["expected_target_pinned"],
+        serde_json::Value::Null,
+        "不带键 → null"
+    );
+    assert_eq!(applied[0].1["reason"], "ui: 批准");
+
+    // 自动审 → actor "auto"、恒带「期望未置顶」、reason 是判定留痕
+    let auto_t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+    lt.set_proposal_gate(review_gate(0.8, 0.9));
+    let out = lt
+        .propose_edit_reviewed(
+            &auto_t.id,
+            &patch("自动审应用的提案正文，长度足够通过校验"),
+            "human:hjx",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.id, auto_t.id, "自动应用返回目标行");
+    let applied = events(&lt, "memory.edit_applied").await;
+    assert_eq!(applied.len(), 2);
+    let (_, auto) = applied
+        .iter()
+        .find(|(actor, _)| actor == "auto")
+        .expect("自动审的事件 actor 是 auto");
+    assert_eq!(
+        auto["expected_target_pinned"], false,
+        "自动审恒带「期望未置顶」"
+    );
+    let reason = auto["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("auto:"),
+        "自动审的 reason 是判定留痕：{reason}"
+    );
+}
+
 /// 判定器调用期间把目标置顶的桩：重演「域门槛已过 → 判定器在途 → 目标
 /// 被人工置顶」的窄窗口；判定给过阈值的分。
 struct PinningJudge {

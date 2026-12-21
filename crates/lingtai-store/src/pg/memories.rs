@@ -792,7 +792,14 @@ impl PgStore {
         // 提案行归档：先快照后改（版本链账目完整）。归档守卫判负 = 提案
         // 行已被并发事务应用归档（池化连接下 pending 前置校验与本次写之间
         // 的 TOCTOU）→ 与重放同口径拒绝。
-        snapshot_old_version(&mut tx, proposal_id, actor, "proposal applied", now).await?;
+        snapshot_old_version(
+            &mut tx,
+            proposal_id,
+            actor,
+            lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED,
+            now,
+        )
+        .await?;
         let n = sqlx::query(
             "UPDATE memories SET status = 'archived', modified_at = $1 \
              WHERE id = $2 AND status != 'archived'",

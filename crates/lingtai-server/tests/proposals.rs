@@ -378,6 +378,73 @@ async fn edit_proposal_approval_rest_applies_to_target() {
     );
 }
 
+/// 应用的审计位与订阅面的分流：审计面（`/api/audit`，超管
+/// 门）看全量 payload——知情位与调用方 reason 在场；订阅面（`/api/events`）
+/// 的 id 键投影把两个新键连同 reason 滤掉，应用事件只剩 `target_id`。
+#[tokio::test]
+async fn applied_event_is_auditable_in_full_but_projected_for_subscribers() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let t = make_target(&app, "审计位断言用的目标记忆，长度足够通过校验").await;
+    let resp = propose_edit(&app, &t, "审计位断言用的提案内容，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let pid = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{pid}/status"),
+        r#"{"status":"active","reason":"review batch","expected_target_pinned":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "知情批准应 200");
+
+    // 审计面：全量 payload
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        "/api/audit?kind=memory.edit_applied",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let events = v["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "恰一条应用事件：{events:?}");
+    let payload = &events[0]["payload"];
+    assert_eq!(payload["proposal_id"], pid);
+    assert_eq!(payload["target_id"], t);
+    assert_eq!(payload["target_pinned"], false);
+    assert_eq!(
+        payload["expected_target_pinned"], false,
+        "审计面带知情位：{payload}"
+    );
+    assert_eq!(
+        payload["reason"], "review batch",
+        "审计面带调用方 reason：{payload}"
+    );
+
+    // 订阅面：id 键投影——应用事件只剩 target_id，reason 不外泄
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/events?limit=100", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let ev = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "memory.edit_applied")
+        .expect("应用事件在订阅面可见");
+    let payload = ev["payload"].as_object().unwrap();
+    assert_eq!(payload.len(), 1, "应用事件投影恰一键：{payload:?}");
+    assert_eq!(payload["target_id"], t);
+    let body_str = serde_json::to_string(&v).unwrap();
+    assert!(
+        !body_str.contains("review batch"),
+        "reason 不出 events 路由：{body_str}"
+    );
+}
+
 // ---- 断言 6：驳回零副作用——提案归档、目标不动 ----
 
 #[tokio::test]
