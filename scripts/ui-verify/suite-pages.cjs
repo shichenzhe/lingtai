@@ -693,6 +693,23 @@ module.exports = async (ctx) => {
         (await dpage.$$eval("#page-body a", (as) => as.map((a) => a.getAttribute("href"))))
           .some((href) => href === `/app/memories/detail?id=${tTarget2}`), tTarget2);
 
+      // 已应用之后这条归档行被置顶、再改标题（详情页的置顶与编辑按钮对归档行
+      // 也在；两次 PATCH 各落一条新快照）——仍是终局：标注与入口不因版本链多出
+      // 非应用快照而翻掉（「已应用」看的是链上有没有应用快照，不是最新一条）
+      const pinRes = await api(`/api/memories/${pr2.json.id}`, { method: "PATCH", body: JSON.stringify({ pinned: true }) });
+      const titleRes = await api(`/api/memories/${pr2.json.id}`, { method: "PATCH", body: JSON.stringify({ title: "归档面 · 应用后改的标题" }) });
+      const latestReason = (await api(`/api/memories/${pr2.json.id}/versions`)).json.at(-1)?.reason;
+      await openDetail(pr2.json.id);
+      await eventually(() => !!document.querySelector("#page-body .actions-row #btn-pin"), null);
+      const afterEdit = await head();
+      check("归档面：已应用的提案行之后被置顶、改标题（版本链多出非应用快照）——仍标「已应用」、不出「未应用」与「恢复」",
+        pinRes.status === 200 && titleRes.status === 200 && latestReason === "edit via PATCH"
+          && afterEdit.tags.some(([tx]) => tx === "已应用") && !afterEdit.tags.some(([tx]) => tx.includes("未应用"))
+          && !has(afterEdit, "btn-restore") && !has(afterEdit, "btn-enable"),
+        JSON.stringify({ pin: pinRes.status, title: titleRes.status, latestReason, tags: afterEdit.tags, buttons: afterEdit.buttons }));
+      // 夹具收尾：取消置顶（后面的段按待审面取行，不碰这条归档行）
+      await api(`/api/memories/${pr2.json.id}`, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+
       // 被驳回的提案行（未应用）：头部「未应用」；有「恢复」无「启用」；确认
       // 点明恢复为待审、带版本号、恢复后重新待审；确认后发回滚、行回到待审
       const tTarget3 = await mk("归档面 · 被驳回提案的目标");

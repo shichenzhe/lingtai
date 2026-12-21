@@ -2125,6 +2125,18 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
         !detail.contains("btn-enable"),
         "归档行的「启用」是必答 422 的死路——不得复活"
     );
+    // 「已应用」看的是链上有没有应用快照，不是最新一条：已应用的提案行是归档行，
+    // 详情页的置顶与编辑按钮对归档行也在、每次都落一条新快照——按最新一条判会
+    // 把它翻回「未应用」并重新给出恢复入口
+    let applied_fn = &detail[detail
+        .find("function proposalApplied")
+        .expect("详情页应有 proposalApplied")..];
+    let applied_fn = &applied_fn[..applied_fn.find("\n}").expect("函数应有结尾") + 2];
+    assert!(
+        applied_fn.contains(".some((x) => x.reason === PROPOSAL_APPLIED_REASON)")
+            && !applied_fn.contains("vers[0]"),
+        "「已应用」应按链上是否存在应用快照判：{applied_fn}"
+    );
 
     let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
     assert!(

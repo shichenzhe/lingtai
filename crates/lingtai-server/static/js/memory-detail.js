@@ -322,11 +322,13 @@ function proposalHeadTags(m, vers) {
   return proposalTag(m).trimEnd();
 }
 
-// 归档的提案行是否已应用：版本链新在前第一条的 reason 是应用的归档快照；
-// 版本链为空（含取数失败降级）判不出 → null
+// 归档的提案行是否已应用：版本链里有一条应用归档快照就是——看的是链上
+// 有没有，不是最新一条（之后的置顶 / 编辑各落一条新快照，按最新一条判会
+// 翻回「未应用」并重新给出恢复入口）；版本链为空（含取数失败降级）判不出
+// → null
 function proposalApplied(vers) {
   if (!vers.length) return null;
-  return vers[0].reason === PROPOSAL_APPLIED_REASON;
+  return vers.some((x) => x.reason === PROPOSAL_APPLIED_REASON);
 }
 
 // 归档行的恢复目标：新在前第一条快照状态在场且不是归档态的版本——回滚到它

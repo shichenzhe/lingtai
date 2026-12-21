@@ -22,13 +22,14 @@
 ## 二、设计
 
 1. **归档行的主操作是「恢复」**（详情页）。`archived` 行不再渲染「启用」，渲染「恢复」（`#btn-restore`）。「恢复」= 回滚到归档前最后一版：版本链新在前找第一条快照 `status` 在场且不是 `archived` 的版本；确认框写明将恢复为哪种状态与版本号；确认后发既有的 `POST /api/memories/{id}/rollback/{version_no}`，提示「已恢复」并重读本行。没有这样的版本（版本链为空——含取数失败降级——或每条快照都是 archived / 缺 `status` 键）就不渲染「恢复」。wire 不变。
-2. **已应用的提案行不提供「恢复」**。提案行最新一条版本的 reason 是 `"proposal applied"` 即已应用。已应用是终局——目标行已被改写或下线，把提案行恢复成在途等于让同一次改写可以再发生一次；要撤销，去目标行的版本链回滚。头部出「已应用」tag，tooltip 按提案类型点明目标行发生了什么、撤销去处；来源行的指针链接指向目标行。
+2. **已应用的提案行不提供「恢复」**。提案行版本链里有一条应用归档快照（版本的 reason 是 `"proposal applied"`）即已应用——看的是链上有没有，不是最新一条：已应用的提案行是归档行，详情页的置顶与编辑按钮对归档行也在，每次 PATCH 都落一条新快照（reason `edit via PATCH`），按最新一条判会把它翻回「未应用」并重新给出恢复入口（规格初稿的规则，实现时自查坐实、订正）。已应用是终局——目标行已被改写或下线，把提案行恢复成在途等于让同一次改写可以再发生一次；要撤销，去目标行的版本链回滚。头部出「已应用」tag，tooltip 按提案类型点明目标行发生了什么、撤销去处；来源行的指针链接指向目标行。
 3. **提案行终态标注**（详情页头部，带提案指针的归档行）：最新版本 reason 为 `"proposal applied"` → 「已应用」；否则 → 「未应用」。版本链为空时不出终态标注——判不出就不说。「未应用」的归档提案行照常有「恢复」：恢复后它重新进入待审面，确认框点明这一点。
 4. **提案 tag 的 tooltip 按状态取**（`common.js` 的 `proposalTag`，审核页与详情页共用）：在途（pending）照旧是将来时「批准将改写 / 下线目标 #id」；其它状态上是「提案行已不在待审面——不会被应用，目标行不受影响」。详情页对带指针的非归档行也渲染提案 tag（现状不渲染）——矛盾态或启用态上带指针的行，指针由此有解释。归档的提案行头部渲染的是终态标注（第 3 条），不再出「⚠ 提案」。
 5. **审计位**（服务端 additive）：应用事件 payload 加两个键——`expected_target_pinned`（知情位：请求带了前置条件键就是那个布尔值，没带是 `null`）与 `reason`（调用方给的 reason 原文）。入口怎么读：`actor` 为 `"auto"` 是自动审；人工面里 `reason` 是 `"review batch"`（Web UI 批量）或 `"status change via REST (batch)"`（REST 批量缺省）即批量面，其余是单条面。订阅面的 id 键投影把两个新键都滤掉——事件 wire 对订阅方不变，审计面看得到。
 6. **审计页摘要前置治理位**：两个应用类型的摘要不再走通用 JSON 截断——先是位 tag：`target_pinned === true` → 「目标已置顶」；`expected_target_pinned` 为 `true` / `false` → 「知情确认」，为 `null` → 「无知情确认」，键缺席（本批之前写入的存量事件）→ 不出；其后是「提案 <id 前 12 位> → 目标 <id 前 12 位>」。其它类型照旧。展开行照旧看全量载荷。
 7. **`"proposal applied"` 单源**：提为 `lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED`，两后端 apply 尾段改用常量，types 的单元用例钉 wire 字面量（存量版本链可读）。前端在 `common.js` 导出同值常量 `PROPOSAL_APPLIED_REASON`，`static_ui.rs` 加一条源码标记守卫钉住它与 types 常量逐字一致。
 8. **文案**：`mem.btn.enable` 退役（两表同删），`mem.st.archived.body` 改为「可在详情页恢复到禁用前的状态」，审核页行内「归档」的确认正文 `rev.st.archive.body` 同口径（「可在详情页恢复到禁用前的状态」）；新增恢复流程五键（按钮、确认标题、确认正文、确认键、完成提示）、恢复未应用提案的备注一键、提案终态三键（未应用 tag、已应用 tag、两类已应用 tooltip 与未应用 tooltip）、非在途 tooltip 一键、审计摘要四键。
+9. **保留 reason 的写面守卫**（服务端）：`"proposal applied"` 成了「已应用」的事实源，而通用状态路径的 reason 是调用方给的——经 REST 归档一条在途提案时冒用它，就能把一条未应用的提案行标成「已应用」。与写面保留 `lt:` 指针命名空间同款：状态裁决的通用路径（apply 分支之外）带上保留 reason 即 `Invalid`（单条面 400 且文案点名 reason、批量面逐条 `invalid`），行与版本链都不动；apply 事务写的是自己的 reason，不受影响。
 
 ## 三、边界
 
@@ -36,7 +37,7 @@
 - 恢复就是回滚：归档态的当前行先再快照入链（版本链 +1，可再回滚）；回滚不发审计事件（存量，记 §七）。
 - 恢复后的状态取自快照——归档前是待审就回到待审、是矛盾就回到矛盾；带指针且回到待审的行重新是在途提案。
 - dream 自动归档的行（merge / supersede / upgrade 的同轮对账都经 `set_status`，带归档前快照）同样可恢复——人工裁量，确认框不另作区分。
-- 「已应用」只看提案行最新一条版本的 reason；经版本链手动回滚过的行按最新一条判。
+- 「已应用」看提案行版本链里有没有应用归档快照：之后的置顶 / 编辑快照不改终局；已应用的提案行经版本链手动回滚到在途、再被驳回的，仍标「已应用」（历史上应用过——保守一侧，不给恢复入口，要恢复去版本链回滚）。
 - 审核页没有归档段，不出「已应用 / 未应用」；列表页没有版本链数据，不加终态标注。
 - 审计页只改摘要；`/api/audit` 不加 payload 过滤参数。
 - 矛盾段提案行的「批准」按钮照旧（只把它自己转为启用），本批只把 tooltip 改成如实——按钮该不该在那儿记 §七。
@@ -51,6 +52,8 @@ TDD：套件先行，在未改的实现上跑红（新断言红、既有断言�
 - `crates/lingtai-memory/tests/proposals.rs` 新用例 `applied_events_carry_informed_consent_and_reason`：知情位三态——带键 `true`、不带键（`null`）、自动审（`false`，actor `auto`，reason 是判定留痕）；`reason` 取调用方原文；两个应用类型同形（规格初稿写的是「扩展 `applied_events_carry_target_pinned`」——实现时另起一条用例，原用例不动）。
 - `crates/lingtai-types/src/reasons.rs`：`PROPOSAL_ROW_ARCHIVED` 的 wire 字面量用例（存量版本链可读）与「非编辑类」判定。
 - `crates/lingtai-server/tests/proposals.rs` 新用例 `applied_event_is_auditable_in_full_but_projected_for_subscribers`：同一个应用事件在审计面 `GET /api/audit?kind=memory.edit_applied` 是全量 payload（含知情位与 reason），在订阅面 `/api/events` 只剩 id 键投影（恰 `target_id` 一键）。规格初稿写的是「由既有投影用例守着」——既有用例不覆盖新键，补了这一条（写于实现之后，判别力由变异给，见 §六）。
+- `crates/lingtai-memory/tests/proposals.rs` 新用例 `generic_status_path_rejects_reserved_applied_reason`（保留 reason 守卫）：在途提案行与普通行各带保留 reason 走通用路径 → `Invalid` 且文案点名 reason，行不动、版本链不增；正向对照——普通 reason 的归档照常，被驳回的提案行版本链里没有应用快照。
+- `crates/lingtai-server/tests/proposals.rs` 新用例 `reserved_applied_reason_is_rejected_on_both_status_faces`：REST 单条面 400、批量面逐条 `invalid`；行仍是在途提案、版本链里没有应用快照。
 - `crates/lingtai-server/tests/static_ui.rs` 加一条源码标记守卫 `archived_rows_restore_via_rollback_and_share_the_applied_reason`：`common.js` 导出的前端常量与 types 常量逐字一致；`memory-detail.js` 恰一个 `id="btn-restore"`、含 `/rollback/`、不再出现 `btn-enable`；`i18n.js` 两表不再有 `mem.btn.enable`、`mem.btn.restore` 两语都在；全文不再有「可在详情页再启用」/「can be re-enabled on the detail page」（两处禁用确认文案一起守）。
 
 **浏览器级**（`scripts/ui-verify/suite-pages.cjs` 详情页段尾新增一段；`suite-console.cjs` 审计段尾）：
