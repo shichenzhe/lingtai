@@ -2178,4 +2178,88 @@ module.exports = async (ctx) => {
     );
     await page2.context().close();
   }
+
+  // ---- 审计摘要的治理位（批 N 十三级）：两个应用类型的摘要把目标置顶位与
+  // 知情位前置，再是提案与目标的短 id；存量事件（没有知情位键）不出知情 tag ----
+  {
+    const mkRow = async (title) => {
+      const r = await api("/api/memories", {
+        method: "POST",
+        body: JSON.stringify({ type: "semantic", title, body: `${title} 的正文，用于浏览器级验证。`, scope: "team:demo" }),
+      });
+      if (r.status >= 300) throw new Error("seed failed " + r.status + " " + r.text);
+      const a = await api(`/api/memories/${r.json.id}/status`, {
+        method: "POST", body: JSON.stringify({ status: "active" }),
+      });
+      if (a.status >= 300) throw new Error("approve seed failed " + a.status + " " + a.text);
+      return r.json.id;
+    };
+    const propose = async (target, body) => {
+      const r = await api(`/api/memories/${target}/edit-proposal`, { method: "POST", body: JSON.stringify({ body }) });
+      if (r.status >= 300) throw new Error("proposal seed failed " + r.status + " " + r.text);
+      return r.json.id;
+    };
+    // 两条应用事件：知情批准置顶目标上的提案（目标已置顶 + 带键）、不带键的批准
+    const pinnedT = await mkRow("审计摘要 · 置顶目标");
+    const pin = await api(`/api/memories/${pinnedT}`, { method: "PATCH", body: JSON.stringify({ pinned: true }) });
+    if (pin.status >= 300) throw new Error("pin seed failed " + pin.status + " " + pin.text);
+    const informedP = await propose(pinnedT, "审计摘要验证用的提案内容，长度足够通过校验");
+    const informed = await api(`/api/memories/${informedP}/status`, {
+      method: "POST",
+      body: JSON.stringify({ status: "active", reason: "review batch", expected_target_pinned: true }),
+    });
+    if (informed.status >= 300) throw new Error("informed approval failed " + informed.status + " " + informed.text);
+    const plainT = await mkRow("审计摘要 · 未置顶目标");
+    const plainP = await propose(plainT, "审计摘要验证用的第二条提案内容，长度足够通过校验");
+    const plain = await api(`/api/memories/${plainP}/status`, { method: "POST", body: JSON.stringify({ status: "active" }) });
+    if (plain.status >= 300) throw new Error("plain approval failed " + plain.status + " " + plain.text);
+    const audit = (await api("/api/audit?kind=memory.edit_applied&limit=200")).json;
+    const evOf = (pid) => (audit.events ?? []).find((e) => e.payload?.proposal_id === pid);
+    const informedEv = evOf(informedP);
+    const plainEv = evOf(plainP);
+    if (!informedEv || !plainEv) throw new Error("applied events missing " + JSON.stringify(Object.keys(audit)));
+
+    const page = await openApp("console-audit-brief", "/app/audit", "#toolbar");
+    await page.selectOption('#toolbar select[name="kind"]', "memory.edit_applied");
+    await page.click('#toolbar button[type="submit"]');
+    await page.waitForSelector(`tr[data-x="${informedEv.id}"]`, { timeout: 10000 });
+    const brief = (id) => page.$eval(`tr[data-x="${id}"] td:nth-child(4)`, (td) => ({
+      tags: [...td.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim()),
+      code: [...td.querySelectorAll("code")].map((c) => c.textContent.trim()),
+    }));
+    const ib = await brief(informedEv.id);
+    check("审计摘要：知情批准置顶目标的应用事件——「目标已置顶」「知情确认」两个位 tag 在前，其后是提案与目标的短 id",
+      ib.tags.join("|") === "目标已置顶|知情确认" && ib.code.length === 2
+        && ib.code[0] === informedP.slice(0, 12) && ib.code[1] === pinnedT.slice(0, 12),
+      JSON.stringify(ib));
+    const pb = await brief(plainEv.id);
+    check("审计摘要：不带键的批准——摘要带「无知情确认」，不出「目标已置顶」",
+      pb.tags.join("|") === "无知情确认" && pb.code.join() === [plainP.slice(0, 12), plainT.slice(0, 12)].join(),
+      JSON.stringify(pb));
+    // 展开行：全量载荷含知情位与调用方 reason
+    await page.click(`tr[data-x="${informedEv.id}"]`);
+    await page.waitForSelector(`tr[data-detail="${informedEv.id}"]`);
+    const detail = await page.textContent(`tr[data-detail="${informedEv.id}"] pre`);
+    check("审计摘要：展开行的载荷含知情位与调用方 reason",
+      detail.includes('"expected_target_pinned": true') && detail.includes('"reason": "review batch"'),
+      detail.slice(0, 200));
+    await page.screenshot({ path: path.join(shots, "console-audit-brief.png"), fullPage: true });
+    // 存量形态：把审计应答里的知情位键摘掉再查——摘要不出任何知情 tag
+    //（对照是上面同一条事件带「无知情确认」：差别只在键在不在）
+    await page.route(/\/api\/audit\?/, async (route) => {
+      const resp = await route.fetch();
+      const body = await resp.json();
+      for (const e of body.events ?? []) delete e.payload.expected_target_pinned;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.click('#toolbar button[type="submit"]');
+    await page.waitForFunction((id) => {
+      const td = document.querySelector(`tr[data-x="${id}"] td:nth-child(4)`);
+      return !!td && ![...td.querySelectorAll(".lt-tag")].some((s) => s.textContent.includes("知情"));
+    }, plainEv.id, { timeout: 10000 });
+    const legacy = await brief(plainEv.id);
+    check("审计摘要：存量应用事件（载荷没有知情位键）——摘要不出任何知情 tag、短 id 照旧",
+      legacy.tags.length === 0 && legacy.code.join() === pb.code.join(), JSON.stringify(legacy));
+    await page.context().close();
+  }
 };

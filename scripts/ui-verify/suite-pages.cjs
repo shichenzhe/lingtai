@@ -593,11 +593,10 @@ module.exports = async (ctx) => {
     // 恢复 8c 的前提（目标未置顶；页面上的置顶位由 8c 扣住的那次重取刷新）
     await patchPin(tTarget2, false);
 
-    // 8c) 批准落地后的提案行（已应用 → 归档）只是历史行：不再带提案标注；
-    // 点「启用」走通用确认文案、不转 danger（归档行转启用服务端必拒——
-    // 文案不得说「批准将改写目标」）。批准这一下顺带验重入保护：把弹框前
-    // 重取本行的 GET 扣住，期间连点两次「批准启用」——弹框是同一个实例，
-    // 两份流程都在的话一次确认会双双落地；先点的那份让位
+    // 8c) 批准落地后的提案行（已应用 → 归档）：头部是终态标注「已应用」。
+    // 批准这一下顺带验重入保护：把弹框前重取本行的 GET 扣住，期间连点两次
+    // 「批准启用」——弹框是同一个实例，两份流程都在的话一次确认会双双
+    // 落地；先点的那份让位
     let statusPosts = 0;
     const countStatus = (req) => { if (req.method() === "POST" && /\/status$/.test(req.url())) statusPosts += 1; };
     page.on("request", countStatus);
@@ -617,26 +616,261 @@ module.exports = async (ctx) => {
     release();
     await page.waitForSelector("#lt-confirm[open]");
     await page.click("#lt-confirm [data-ok]");
-    await page.waitForSelector("#btn-enable", { timeout: 15000 });
+    // 批准落地后页面重读本行：以头部状态 tag 变成「禁用」为准（两种实现下都成立——
+    // 等待不成立要落在断言上，不让套件异常中止）
+    const rereadDone = await page.waitForFunction(() =>
+      [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")].some((s) => s.textContent.trim() === "禁用"),
+      null, { timeout: 15000 }).then(() => true, () => false);
     page.off("request", countStatus);
     check("置顶：重取期间连点「批准启用」→ 只出一份弹框、只发一次状态请求",
       statusPosts === 1, `status POST × ${statusPosts}`);
     const applied = await page.$eval("#page-body .lt-card .lt-card-head", (h) =>
       [...h.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim()));
-    check("置顶：批准后的提案行不再带提案标注（已应用 → 归档）",
-      !applied.some((x) => x.includes("提案")) && !applied.some((x) => x.includes("置顶")), JSON.stringify(applied));
-    await page.click("#btn-enable");
-    await page.waitForSelector("#lt-confirm[open]");
-    const reenable = {
-      text: await page.textContent("#lt-confirm .lt-confirm-text"),
-      danger: await page.$eval("#lt-confirm [data-ok]", (b) => b.classList.contains("danger")),
-    };
-    await page.click("#lt-confirm [data-cancel]");
-    await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
-    check("置顶：归档的提案行点「启用」走通用确认文案、不转 danger",
-      reenable.text.includes("状态转为启用") && !reenable.text.includes("改写目标") && reenable.danger === false,
-      JSON.stringify(reenable));
+    check("置顶：批准后的提案行头部带「已应用」标注，不带「提案」与置顶标注（已应用 → 归档）",
+      rereadDone && applied.some((x) => x.includes("已应用")) && !applied.some((x) => x.includes("提案"))
+        && !applied.some((x) => x.includes("置顶")), JSON.stringify(applied));
     await page.context().close();
+    // 8e) 归档面与提案行终态（批 N 十三级）：归档行的主操作是「恢复」（回滚到
+    // 归档前最后一版），「启用」退役；已应用的提案行是终局——不提供恢复；
+    // 被驳回的提案行可恢复、恢复后重新待审；版本链判不出就不出标注与入口；
+    // 矛盾态的提案行 tooltip 如实（不会被应用）。段内的等待都是软等待——条件
+    // 不成立落在断言上（清晰的红），不让套件异常中止
+    {
+      const dpage = await newPage(browser, "archive-restore");
+      await dpage.goto(base + `/?token=${rootTok}`);
+      await dpage.waitForSelector(".lt-sider nav");
+      // 详情页写请求与回滚应答的读数（恢复发的是回滚，不是状态翻转）
+      const posts = [];
+      let rollbackStatus = null;
+      dpage.on("request", (req) => { if (req.method() === "POST") posts.push(req.url().replace(base, "")); });
+      dpage.on("response", (res) => { if (/\/rollback\/\d+$/.test(res.url())) rollbackStatus = res.status(); });
+      const head = () => dpage.evaluate(() => ({
+        tags: [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")]
+          .map((s) => [s.textContent.trim(), s.getAttribute("title") ?? ""]),
+        buttons: [...document.querySelectorAll("#page-body .actions-row button")].map((b) => b.id),
+      }));
+      const openDetail = async (rid) => {
+        await dpage.goto(base + `/app/memories/detail?id=${rid}`);
+        await dpage.waitForSelector("#page-body .actions-row");
+      };
+      // 软等待：限时内成立 → true，超时 → false（不抛）
+      const eventually = (fn, arg, ms = 15000) =>
+        dpage.waitForFunction(fn, arg, { timeout: ms }).then(() => true, () => false);
+      const dialogOpen = () => eventually(() => !!document.querySelector("#lt-confirm[open]"), null, 8000);
+      const readDialog = async () => ({
+        text: await dpage.textContent("#lt-confirm[open] .lt-confirm-text"),
+        danger: await dpage.$eval("#lt-confirm[open] [data-ok]", (b) => b.classList.contains("danger")),
+      });
+      const waitClosed = () => eventually(() => !document.querySelector("#lt-confirm[open]"));
+      // 轻提示 2.8 秒即散：等待与取文本是同一次页面内求值（不经 eventually——
+      // 它只回布尔、丢掉页面函数的返回值）
+      const readTip = () => dpage.waitForFunction(() =>
+        document.querySelector("#lt-message .item")?.textContent ?? null, null, { timeout: 15000 })
+        .then((h) => h.jsonValue()).catch(() => "");
+      const editProposal = async (target, body) => {
+        const r = await api(`/api/memories/${target}/edit-proposal`, { method: "POST", body: JSON.stringify({ body }) });
+        if (r.status >= 300) throw new Error("proposal seed failed " + r.status + " " + r.text);
+        return r.json.id;
+      };
+      const setRow = async (rid, status) => {
+        const r = await api(`/api/memories/${rid}/status`, { method: "POST", body: JSON.stringify({ status }) });
+        if (r.status >= 300) throw new Error("status seed failed " + r.status + " " + r.text);
+      };
+      const has = (h, id) => h.buttons.includes(id);
+
+      // 已应用的提案行（8c 的 pr2）：终局——没有「恢复」也没有「启用」；tooltip
+      // 点明目标行已被改写与撤销去处
+      await openDetail(pr2.json.id);
+      const done = await head();
+      check("归档面：已应用的提案行没有「恢复」与「启用」按钮",
+        !has(done, "btn-restore") && !has(done, "btn-enable"), JSON.stringify(done.buttons));
+      const doneTip = done.tags.find(([tx]) => tx.includes("已应用"))?.[1] ?? "";
+      check("归档面：「已应用」的 tooltip 点明目标行已被改写与撤销去处",
+        doneTip.includes(`目标行 #${tTarget2.slice(0, 8)} 已被改写`) && doneTip.includes("目标行的版本链回滚"), doneTip);
+      check("归档面：「已应用」行头部带「已应用」标注、不出「提案」标注",
+        done.tags.some(([tx]) => tx.includes("已应用")) && !done.tags.some(([tx]) => tx.includes("提案")), JSON.stringify(done.tags));
+      check("归档面：「已应用」行来源区的提案指针链接到目标行",
+        (await dpage.$$eval("#page-body a", (as) => as.map((a) => a.getAttribute("href"))))
+          .some((href) => href === `/app/memories/detail?id=${tTarget2}`), tTarget2);
+
+      // 被驳回的提案行（未应用）：头部「未应用」；有「恢复」无「启用」；确认
+      // 点明恢复为待审、带版本号、恢复后重新待审；确认后发回滚、行回到待审
+      const tTarget3 = await mk("归档面 · 被驳回提案的目标");
+      await approve(tTarget3);
+      const prU = await editProposal(tTarget3, "被驳回的提案内容，长度足够通过校验");
+      await setRow(prU, "archived");
+      posts.length = 0;
+      rollbackStatus = null;
+      await openDetail(prU);
+      const rejected = await head();
+      check("归档面：被驳回的提案行头部带「未应用」、不出「提案」；有「恢复」无「启用」",
+        rejected.tags.some(([tx]) => tx.includes("未应用")) && !rejected.tags.some(([tx]) => tx.includes("提案"))
+          && has(rejected, "btn-restore") && !has(rejected, "btn-enable"), JSON.stringify(rejected));
+      let rejectedConf = null;
+      if (has(rejected, "btn-restore")) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) rejectedConf = await readDialog();
+      }
+      const lastVersion = (await api(`/api/memories/${prU}/versions`)).json.length;
+      check("归档面：恢复未应用的提案——确认正文写明恢复为待审、带链上最新版本号、恢复后重新待审；不转 danger",
+        !!rejectedConf && rejectedConf.text.includes("恢复为待审") && rejectedConf.text.includes(`第 ${lastVersion} 版`)
+          && rejectedConf.text.includes("重新进入待审面") && rejectedConf.danger === false,
+        JSON.stringify({ ...(rejectedConf ?? { text: "确认框没有出现" }), lastVersion }));
+      let tipPromise = Promise.resolve("");
+      if (rejectedConf) {
+        tipPromise = readTip();
+        await dpage.click("#lt-confirm [data-ok]");
+        await waitClosed();
+      }
+      // 回到待审的页面信号：详情页出「批准启用」按钮
+      const backToPending = rejectedConf
+        ? await eventually(() => !!document.querySelector("#page-body .actions-row #btn-approve")) : false;
+      check("归档面：确认恢复 → 发的是回滚请求（恰一次、不是状态翻转）且 200",
+        backToPending && posts.length === 1 && posts[0] === `/api/memories/${prU}/rollback/${lastVersion}`
+          && rollbackStatus === 200,
+        JSON.stringify({ posts, rollbackStatus, backToPending }));
+      const restored = backToPending ? await head() : rejected;
+      check("归档面：恢复后提案行回到待审、头部重新带「提案」tag、不出终态标注、不再有「恢复」",
+        backToPending && restored.tags.some(([tx]) => tx.includes("提案")) && !restored.tags.some(([tx]) => tx.includes("应用"))
+          && has(restored, "btn-approve") && !has(restored, "btn-restore"), JSON.stringify(restored));
+      check("归档面：恢复后提示「已恢复」", backToPending && /已恢复/.test(await tipPromise), await tipPromise);
+      const back = await api(`/api/memories/${prU}`);
+      check("归档面：恢复后的提案行在服务端是待审、指针还在（重新是在途提案）",
+        backToPending && back.json.status === "pending" && back.json.proposal_kind === "edit"
+          && back.json.proposal_target === tTarget3,
+        JSON.stringify({ status: back.json.status, kind: back.json.proposal_kind, target: back.json.proposal_target }));
+      await dpage.goto(base + "/app/review");
+      check("归档面：恢复后的提案行回到审核页待审面",
+        backToPending && await eventually((x) =>
+          !!document.querySelector(`button[data-status="active"][data-id="${x}"]`), prU), "");
+
+      // 审核页行内「归档」的确认正文与详情页同口径：归档后的去处是「恢复」、
+      // 没有「启用」（只读文案后取消——不发请求）
+      let rowArchiveConf = { text: "（审核页没出该行的归档按钮）" };
+      if (await eventually((x) => !!document.querySelector(`button[data-status="archived"][data-id="${x}"]`), prU)) {
+        await dpage.click(`button[data-status="archived"][data-id="${prU}"]`);
+        if (await dialogOpen()) {
+          rowArchiveConf = await readDialog();
+          await dpage.click("#lt-confirm [data-cancel]");
+          await waitClosed();
+        }
+      }
+      check("归档面：审核页行内「归档」的确认文案同样说「恢复」、不说「再启用」",
+        rowArchiveConf.text.includes("恢复") && !rowArchiveConf.text.includes("再启用"), rowArchiveConf.text);
+
+      // 普通归档行：有「恢复」无「启用」；确认写明恢复为启用与版本号；确认后
+      // 回滚 200、行回到启用；全程没有状态翻转请求
+      const plain = await mk("归档面 · 普通归档行");
+      await approve(plain);
+      await setRow(plain, "archived");
+      posts.length = 0;
+      rollbackStatus = null;
+      await openDetail(plain);
+      const archived = await head();
+      check("归档面：普通归档行有「恢复」无「启用」，头部不出提案标注",
+        has(archived, "btn-restore") && !has(archived, "btn-enable") && archived.tags.length === 2, JSON.stringify(archived));
+      let plainConf = null;
+      if (has(archived, "btn-restore")) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) plainConf = await readDialog();
+      }
+      const plainVersion = (await api(`/api/memories/${plain}/versions`)).json.length;
+      check("归档面：普通归档行的恢复确认写明恢复为启用、带链上最新版本号；不转 danger、不提提案",
+        !!plainConf && plainConf.text.includes("恢复为启用") && plainConf.text.includes(`第 ${plainVersion} 版`)
+          && !plainConf.text.includes("提案") && plainConf.danger === false,
+        JSON.stringify({ ...(plainConf ?? { text: "确认框没有出现" }), plainVersion }));
+      if (plainConf) {
+        await dpage.click("#lt-confirm [data-ok]");
+        await waitClosed();
+      }
+      // 回到启用的页面信号：详情页出「禁用」按钮
+      const backToActive = plainConf
+        ? await eventually(() => !!document.querySelector("#page-body .actions-row #btn-archive")) : false;
+      const revived = backToActive ? await head() : archived;
+      check("归档面：普通归档行确认恢复 → 回滚 200、行回到启用、不再有「恢复」；全程没有状态翻转请求",
+        backToActive && rollbackStatus === 200 && posts.length === 1
+          && posts[0] === `/api/memories/${plain}/rollback/${plainVersion}`
+          && revived.buttons.includes("btn-archive") && !revived.buttons.includes("btn-restore"),
+        JSON.stringify({ posts, rollbackStatus, buttons: revived.buttons }));
+
+      // 禁用确认文案：说可在详情页恢复，不再说「再启用」
+      let disableConf = { text: "（行没有回到启用，禁用按钮不在）" };
+      if (backToActive) {
+        await dpage.click("#btn-archive");
+        if (await dialogOpen()) {
+          disableConf = await readDialog();
+          await dpage.click("#lt-confirm [data-cancel]");
+          await waitClosed();
+        }
+      }
+      check("归档面：禁用确认文案说「可在详情页恢复」、不再说「再启用」",
+        disableConf.text.includes("恢复") && !disableConf.text.includes("再启用"), disableConf.text);
+
+      // 没有可恢复的版本：版本链为空（取数失败的降级同形）与每条快照都是
+      // 归档态 / 解析失败——两种都不出「恢复」（把版本链应答改写成这两种形态）；
+      // plain 此刻是归档态（恢复没成时它本就还在归档态——幂等归档）
+      await setRow(plain, "archived");
+      const versionUrl = `**/api/memories/${plain}/versions`;
+      for (const [label, chain] of [
+        ["版本链为空", []],
+        ["快照都是归档态或解析失败", [
+          { version_no: 2, actor: "human:root", reason: "r", at: "2026-01-01T00:00:00Z", snapshot: null },
+          { version_no: 1, actor: "human:root", reason: "s", at: "2026-01-01T00:00:00Z", snapshot: { status: "archived" } },
+        ]],
+      ]) {
+        await dpage.route(versionUrl, (route) => route.fulfill({
+          status: 200, contentType: "application/json", body: JSON.stringify(chain),
+        }));
+        await openDetail(plain);
+        const noRevive = await head();
+        check(`归档面：${label}的归档行不出「恢复」`,
+          !noRevive.buttons.includes("btn-restore") && !noRevive.buttons.includes("btn-enable"), JSON.stringify(noRevive.buttons));
+        await dpage.unroute(versionUrl);
+      }
+      // 对照：同一行放行真实版本链 → 「恢复」回来（上面的「不出」是版本链判定的
+      // 结果，不是按钮根本没渲染过）
+      await openDetail(plain);
+      check("归档面：同一行放行真实版本链后「恢复」回来",
+        (await head()).buttons.includes("btn-restore"), "");
+
+      // 矛盾态的提案行：详情页带「提案」tag、tooltip 说不会被应用；审核页
+      // 矛盾段同一文案
+      const tTarget4 = await mk("归档面 · 矛盾态提案的目标");
+      await approve(tTarget4);
+      const prC = await editProposal(tTarget4, "进矛盾段的提案内容，长度足够通过校验");
+      await setRow(prC, "conflict");
+      await openDetail(prC);
+      const conflicted = await head();
+      const conflictedTip = conflicted.tags.find(([tx]) => tx.includes("提案"))?.[1] ?? "";
+      check("归档面：矛盾态的提案行在详情页带「提案」tag，tooltip 说不会被应用、不是将来时",
+        conflicted.tags.some(([tx]) => tx.includes("提案")) && conflictedTip.includes("不会被应用")
+          && !conflictedTip.includes("批准将"), JSON.stringify(conflicted));
+      await dpage.goto(base + "/app/review");
+      const conflictRowShown = await eventually((x) =>
+        !!document.querySelector(`button[data-status="active"][data-id="${x}"]`), prC);
+      const rowTip = conflictRowShown ? await dpage.$eval(`button[data-status="active"][data-id="${prC}"]`,
+        (b) => b.closest("tr").querySelector(".lt-tag[title]")?.getAttribute("title") ?? "") : "";
+      check("归档面：审核页矛盾段的提案行 tooltip 同样说不会被应用",
+        conflictRowShown && rowTip.includes("不会被应用") && !rowTip.includes("批准将"), rowTip || "行没出现");
+      // 收尾：本段造的两条提案行离开待审面与矛盾面——后面的批量段按待审段首页
+      // 全选，多一条在途行会改变那一页的选择集
+      await setRow(prU, "archived");
+      await setRow(prC, "archived");
+
+      // 英文：标注与按钮都是英文（防漏译上屏裸键）
+      await dpage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
+      await openDetail(pr2.json.id);
+      const enDone = await head();
+      check("归档面：英文下终态标注是「Applied」、恢复入口不出现",
+        enDone.tags.some(([tx]) => tx === "Applied") && !enDone.buttons.includes("btn-restore"), JSON.stringify(enDone.tags));
+      await openDetail(plain);
+      const restoreBtn = await dpage.$("#btn-restore");
+      check("归档面：英文下归档行的主操作是「Restore」",
+        !!restoreBtn && (await dpage.$eval("#btn-restore", (b) => b.textContent.trim())) === "Restore",
+        restoreBtn ? "" : "没有「恢复」按钮");
+      await dpage.screenshot({ path: path.join(shots, "archive-restore-en.png"), fullPage: true });
+      await dpage.context().close();
+    }
     // 10) 审核页批准入口的知情确认（批 N 十一级）：单条批准在途提案 = 详情页
     // 同一份确认（点明目标与置顶态、目标置顶转 danger、请求带前置条件键）；
     // 普通待审行不带键；409 提示并重读；批量批准——目标置顶的提案不进批量、
