@@ -216,7 +216,7 @@ function render() {
           <td class="text-body-3">${esc(v.reason ?? "—")}</td>
           <td style="text-align:right">
             <button class="lt-btn sm" data-diff="${v.version_no}">${t("mem.versions.diff")}</button>
-            ${rollbackOffered(v) ? `<button class="lt-btn sm danger-ghost" data-rb="${v.version_no}">${t("mem.versions.rollback")}</button>` : ""}
+            ${rollbackOffered(v, applied) ? `<button class="lt-btn sm danger-ghost" data-rb="${v.version_no}">${t("mem.versions.rollback")}</button>` : ""}
           </td>
         </tr>
         ${state.openDiff === v.version_no
@@ -348,27 +348,27 @@ function restoreVersion(vers) {
   }) ?? null;
 }
 
-// 状态名插值（受控文案；快照缺 status 时回落原值）
+// 状态名插值（受控文案；快照缺 status 时回落原值。正文统一由 confirmAction
+// 转义——这里再转一次会显示成实体原文）
 const statusVars = (from, to, v) => ({
-  status: STATUS_NAME[from] ?? esc(from),
-  from: STATUS_NAME[from] ?? esc(from),
-  to: STATUS_NAME[to] ?? esc(to),
+  status: STATUS_NAME[from] ?? from,
+  from: STATUS_NAME[from] ?? from,
+  to: STATUS_NAME[to] ?? to,
   v,
 });
 const DREAM_ACTOR = "dream";
 
 // 版本链的「回滚到此版」对哪些版本提供：已应用的提案行是终局——回到非归档态
 // 的回滚不提供（会让它重新在途、同一次改写可再发生）；归档后的内容修改仍可回退
-const rollbackOffered = (v) => {
-  const m = state.m;
+const rollbackOffered = (v, applied) => {
   const s = snapOf(v)?.status;
-  const final = m.status === "archived" && !!m.proposal_kind && proposalApplied(sortedVersions()) === true;
-  return !(final && s && s !== "archived");
+  return !(applied && s && s !== "archived");
 };
 
-// 归档行「恢复」：确认框写明恢复成哪种状态与版本号、将撤回的归档后修改、
-// 归档原因（未应用的提案行另点明恢复后重新待审；dream 归档的行警示会被重判）
-// 恢复后重新待审），确认后发既有的回滚端点
+// 归档行「恢复」：确认框写明恢复成哪种状态与版本号、将撤回的归档后修改
+//（标题 / 正文 / 标签的变化量与类型 / 所属范围 / 置信度 / 置顶位）、归档原因
+//（未应用的提案行另点明恢复后重新待审；dream 归档的行警示会被重判），确认后
+// 发既有的回滚端点
 async function restore(btn) {
   const m = state.m;
   const v = restoreVersion(sortedVersions());
@@ -377,14 +377,20 @@ async function restore(btn) {
   const status = snap?.status;
   const lines = [];
   // 归档后这条行被改过（详情页的编辑 / 置顶按钮对归档行也在）——恢复会把
-  // 这些修改连同置顶位一起撤回，先说清楚
+  // 这些修改连同置顶位一起撤回，先说清楚。回滚的覆盖集里还有类型 / 所属
+  // 范围 / 置信度——逐个比，变了就点名
   const undone = diffSummary(snap ?? {}, m).map((c) => `${FIELD_LABEL()[c.k]} ${c.n}`);
+  if (snap?.type && snap.type !== m.type) undone.push(t("mem.restore.undo.type"));
+  if (snap?.scope && snap.scope !== m.scope) undone.push(t("mem.restore.undo.scope"));
+  if (typeof snap?.confidence === "number" && snap.confidence !== m.confidence) {
+    undone.push(t("mem.restore.undo.confidence", { v: snap.confidence.toFixed(2) }));
+  }
   if (typeof snap?.pinned === "boolean" && snap.pinned !== m.pinned) undone.push(t("mem.restore.undo.pin"));
   if (undone.length) lines.push(t("mem.restore.undo", { changes: undone.join("; ") }));
   lines.push(t("mem.restore.body", statusVars(status, null, v.version_no)));
   // 归档操作的留痕就是目标快照自己的 reason / actor：dream 归档的行没有翻案
   // 记忆（置顶是唯一豁免）——恢复后下一轮提炼可能再次归档
-  if (v.reason) lines.push(t("mem.restore.archived.by", { reason: esc(v.reason) }));
+  if (v.reason) lines.push(t("mem.restore.archived.by", { reason: v.reason }));
   if (v.actor === DREAM_ACTOR) lines.push(t("mem.restore.dream.note"));
   if (m.proposal_kind) lines.push(t("mem.restore.proposal.note"));
   const conf = {

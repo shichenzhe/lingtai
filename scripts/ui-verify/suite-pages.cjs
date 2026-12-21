@@ -672,14 +672,14 @@ module.exports = async (ctx) => {
         if (r.status >= 300) throw new Error("proposal seed failed " + r.status + " " + r.text);
         return r.json.id;
       };
-      const setRow = async (rid, status) => {
-        const r = await api(`/api/memories/${rid}/status`, { method: "POST", body: JSON.stringify({ status }) });
+      const setRow = async (rid, status, reason) => {
+        const r = await api(`/api/memories/${rid}/status`, { method: "POST", body: JSON.stringify(reason ? { status, reason } : { status }) });
         if (r.status >= 300) throw new Error("status seed failed " + r.status + " " + r.text);
       };
       const has = (h, id) => h.buttons.includes(id);
 
       // 已应用的提案行（8c 的 pr2）：终局——没有「恢复」也没有「启用」；tooltip
-      // 点明目标行已被改写与撤销去处
+      // 以历史陈述点明当次改写了哪个目标行与撤销去处
       await openDetail(pr2.json.id);
       const done = await head();
       check("归档面：已应用的提案行没有「恢复」与「启用」按钮",
@@ -796,11 +796,13 @@ module.exports = async (ctx) => {
       // 恢复目标要跳过它）；确认后回滚 200、行回到启用；全程没有状态翻转请求
       const plain = await mk("归档面 · 普通归档行");
       await approve(plain);
-      await setRow(plain, "archived");
+      // 归档原因带尖括号 / & / 引号：确认框正文整体转义一次——原因值要原字传进去
+      const archiveReason = '人工归档 <b>& "备注"';
+      await setRow(plain, "archived", archiveReason);
       // 归档之后这条行被编辑一次（详情页的编辑按钮对归档行也在）——链上多一条
       // 归档态快照，成为最新一条
       const pinAfterArchive = await api(`/api/memories/${plain}`, { method: "PATCH", body: JSON.stringify({ pinned: true }) });
-      const editAfterArchive = await api(`/api/memories/${plain}`, { method: "PATCH", body: JSON.stringify({ title: "归档面 · 归档后改的标题" }) });
+      const editAfterArchive = await api(`/api/memories/${plain}`, { method: "PATCH", body: JSON.stringify({ title: "归档面 · 归档后改的标题", confidence: 0.9 }) });
       const plainChain = (await api(`/api/memories/${plain}/versions`)).json;
       // 夹具读数：最新一条是编辑落下的归档态快照；归档前那一版 = 链上最后一条非归档快照
       const plainLatest = plainChain.at(-1)?.version_no;
@@ -824,11 +826,17 @@ module.exports = async (ctx) => {
           && !plainConf.text.includes(`第 ${plainLatest} 版`) && !plainConf.text.includes("提案") && plainConf.danger === false,
         JSON.stringify({ edit: editAfterArchive.status, plainVersion, plainLatest, plainLatestState,
           ...(plainConf ?? { text: "确认框没有出现" }) }));
-      check("归档面：恢复确认点明将撤回归档后的修改（含置顶位）与归档原因（人工归档的行不出自动提炼的警示）",
+      check("归档面：恢复确认点明将撤回归档后的修改（标题、置信度与置顶位）与归档原因（人工归档的行不出自动提炼的警示）",
         pinAfterArchive.status === 200 && !!plainConf && plainConf.text.includes("将撤回归档后的修改：标题")
-          && plainConf.text.includes("置顶位回到归档前")
-          && plainConf.text.includes("归档原因：status change via REST") && !plainConf.text.includes("自动提炼"),
+          && plainConf.text.includes("置信度回到归档前") && plainConf.text.includes("置顶位回到归档前")
+          && !plainConf.text.includes("类型回到归档前") && !plainConf.text.includes("所属范围回到归档前")
+          && plainConf.text.includes(`归档原因：${archiveReason}`) && !plainConf.text.includes("自动提炼"),
         JSON.stringify({ pin: pinAfterArchive.status, ...(plainConf ?? { text: "确认框没有出现" }) }));
+      // 读的是 textContent：转义一次 → 原字；转义两次 → 显示成实体原文
+      check("归档面：恢复确认里的归档原因按原字显示（带尖括号 / & / 引号的原因不被转义两次）",
+        !!plainConf && plainConf.text.includes(`归档原因：${archiveReason}`)
+          && !plainConf.text.includes("&lt;") && !plainConf.text.includes("&amp;"),
+        plainConf?.text ?? "确认框没有出现");
       if (plainConf) {
         await dpage.click("#lt-confirm [data-ok]");
         await waitClosed();
@@ -846,6 +854,52 @@ module.exports = async (ctx) => {
       const plainAfter = backToActive ? (await api(`/api/memories/${plain}`)).json : null;
       check("归档面：归档后置顶过的行恢复后置顶位回到归档前",
         !!plainAfter && plainAfter.pinned === false, JSON.stringify({ pinned: plainAfter?.pinned ?? "（行没回到启用）" }));
+
+      // 归档后类型与所属范围都变了的行：所属范围经同步 / 导入通道（按来源落库的
+      // 更新分支——详情页没有改所属范围的入口，PATCH 也不经 scope；它按请求值
+      // 写类型，所以先改范围），类型经详情页的编辑（PATCH）——撤回摘要要点名
+      // 这两项，确认恢复后确实回到归档前
+      const movedSrc = `probe://archive-face-${Date.now()}`;
+      const upsert = (body, scope, mtime) => api("/api/memories/upsert-by-source", {
+        method: "POST",
+        body: JSON.stringify({ source: movedSrc, title: "归档面 · 归档后类型与所属范围都变了", body, scope, type: "semantic", mtime }),
+      });
+      const movedCreated = await upsert("按来源落库的正文——建行时的内容。", "team:demo", Date.now() / 1000);
+      const moved = movedCreated.json?.id;
+      if (moved) await setRow(moved, "archived");
+      const scopeAfterArchive = moved ? await upsert("按来源落库的正文——归档后被同步通道改过一次。", "team:other", Date.now() / 1000 + 100) : { status: 0 };
+      const typeAfterArchive = moved
+        ? await api(`/api/memories/${moved}`, { method: "PATCH", body: JSON.stringify({ type: "episodic" }) }) : { status: 0 };
+      const movedRow = moved ? (await api(`/api/memories/${moved}`)).json : null;
+      check("归档面：夹具——归档后类型（经编辑）与所属范围（经按来源落库的更新分支）都变了、仍是归档态",
+        movedCreated.status === 200 && typeAfterArchive.status === 200 && scopeAfterArchive.status === 200
+          && movedRow?.type === "episodic" && movedRow?.scope === "team:other" && movedRow?.status === "archived",
+        JSON.stringify({ created: movedCreated.status, type: typeAfterArchive.status, scope: scopeAfterArchive.status,
+          skippedStale: scopeAfterArchive.json?.skipped_stale,
+          row: movedRow && { type: movedRow.type, scope: movedRow.scope, status: movedRow.status } }));
+      posts.length = 0;
+      rollbackStatus = null;
+      let movedConf = null;
+      if (moved) {
+        await openDetail(moved);
+        if (await eventually(() => !!document.querySelector("#btn-restore"), null, 8000)) {
+          await dpage.click("#btn-restore");
+          if (await dialogOpen()) movedConf = await readDialog();
+        }
+      }
+      check("归档面：归档后类型与所属范围都变过的行——恢复确认点名这两项回到归档前",
+        !!movedConf && movedConf.text.includes("类型回到归档前") && movedConf.text.includes("所属范围回到归档前"),
+        movedConf?.text ?? "确认框没有出现");
+      let movedAfter = null;
+      if (movedConf) {
+        await dpage.click("#lt-confirm [data-ok]");
+        await waitClosed();
+        await eventually(() => !document.querySelector("#page-body .actions-row #btn-restore"), null, 15000);
+        movedAfter = (await api(`/api/memories/${moved}`)).json;
+      }
+      check("归档面：确认恢复后类型与所属范围回到归档前（确认框点名的撤回确实发生）",
+        !!movedAfter && movedAfter.type === "semantic" && movedAfter.scope === "team:demo",
+        JSON.stringify(movedAfter && { type: movedAfter.type, scope: movedAfter.scope, status: movedAfter.status }));
 
       // 禁用确认文案：说可在详情页恢复，不再说「再启用」
       let disableConf = { text: "（行没有回到启用，禁用按钮不在）" };
@@ -908,10 +962,11 @@ module.exports = async (ctx) => {
           await waitClosed();
         }
       }
-      check("归档面：自动提炼归档的行——恢复确认带归档原因与「可能再次归档、要长期保留请同时置顶」的警示",
+      check("归档面：自动提炼归档的行——恢复确认带归档原因与「可能再次归档、恢复之后再置顶」的警示（不说「同时置顶」——先置顶会被恢复撤掉）",
         !!dreamConf && dreamConf.text.includes("归档原因：upgraded to 01mdreamsemantic")
           && dreamConf.text.includes("自动提炼") && dreamConf.text.includes("可能再次归档")
-          && dreamConf.text.includes("同时置顶") && dreamConf.danger === false,
+          && dreamConf.text.includes("恢复之后再置顶") && !dreamConf.text.includes("同时置顶")
+          && dreamConf.danger === false,
         dreamConf?.text ?? "确认框没有出现");
       await dpage.unroute(versionUrl);
       await openDetail(plain);
