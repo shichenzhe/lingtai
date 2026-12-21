@@ -356,14 +356,14 @@ async function rereadOffPage() {
 }
 
 // 确认正文里点名用：行标题超过 24 字截断；最多列三条，多了带总数。顺序同请求体
-// 的条目顺序（勾选的先后）
-function namesOf(rows) {
-  const names = rows.slice(0, 3).map((m) => {
+// 的条目顺序（勾选的先后）。items = 被点名的那几行
+function namesOf(items) {
+  const names = items.slice(0, 3).map((m) => {
     const s = headOf(m);
     return s.length > 24 ? `${s.slice(0, 24)}…` : s;
   });
-  return rows.length > 3
-    ? t("rev.batch.pinned.more", { titles: names.join(t("rev.batch.pinned.sep")), n: rows.length })
+  return items.length > 3
+    ? t("rev.batch.pinned.more", { titles: names.join(t("rev.batch.pinned.sep")), n: items.length })
     : names.join(t("rev.batch.pinned.sep"));
 }
 
