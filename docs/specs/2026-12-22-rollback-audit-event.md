@@ -1,6 +1,6 @@
 # 批 N 十四级：回滚落审计事件（rollback-audit-event）
 
-> 状态：在飞（2026-12-22 开工；基线 main `0789538d`；分支 `rollback-audit-event`；实施计划 `docs/superpowers/plans/2026-12-22-rollback-audit-event.md`；账本 `.superpowers/sdd/2026-12-22-rollback-audit-event/progress.md` 不入库）
+> 状态：已收口于分支、未合并、未推送（2026-12-22；代码尖端 `0c885423`，基线 main `0789538d`，分支 `rollback-audit-event`；门在分支尖端 `71e5a3e2` 上读——其后只多文档提交；实施计划 `docs/superpowers/plans/2026-12-22-rollback-audit-event.md`；账本 `.superpowers/sdd/2026-12-22-rollback-audit-event/progress.md` 不入库）：全量门 2525 / 0 / 102、浏览器级全套 841 / 841、变异 29 条（前端 12、服务端 17）全部 killed 且杀点都对着目标断言；审查链 = 控制者自查 → `95ed51b4`；任务审查（sonnet，只读）Approved with comments（0 Critical / 0 Important / 3 Minor）→ `0a5b6e63`；整分支终审（opus，只读）Approved with comments（0 Critical / 1 Important〔存量缺口：采集面不校验事件 kind，记规格 §七 首位〕/ 15 Minor）→ `0c885423`；定向复审（opus，只读）Addressed with residuals——终审 16 条全部处置到位（ADDRESSED 13 / RECORDED 3），修复 diff 没有 Critical / Important、残留 8 条 Minor（六条纯文档笔 `71e5a3e2`、两条补取证变异 `S-M16` / `S-M17`）；门读数、审查链与裁定见 §六
 
 > 主题：记忆的回滚（含归档行的「恢复」）是状态翻转里唯一不落事件的一条——补一个事件 kind，让它在审计页、事件流、webhook、MCP 订阅通知里留痕。批 N 十三级把回滚从版本链上的隐蔽入口提升成归档行的主操作（规格 `2026-12-21-archive-restore-proposal-audit.md` §七 第 1 条），本批补上它的治理缺口。
 
@@ -64,8 +64,82 @@
 | 审计流谁能写 | GitHub / GitLab 的审计流普通用户写不进去，只由系统写（推断） | events 表对 writer 开放——`POST /api/capture` 不校验非 transcript 事件的 kind | 没补：存量缺口，本批把它引到了更宽的面，记 §七 首位 |
 
 ## 六、门与审查链
+代码尖端 `0c885423`（基线 main `0789538d`，7 笔提交）；三道门在分支尖端 `71e5a3e2` 上跑——其后只多文档提交，没有用例读取 `docs/`。文中的提交号都是本批分支上的号。
+### 门
+（门只在分支尖端跑一遍；合并之后不重跑——合并是快进、合并树与分支尖端同树即采纳，仓库主人 2026-12-22 的指示。）
+- 全量门（`scripts/test-all.sh`）：ALL PASS，2525 / 0 / 102（533 秒；四段 513 + 19 + 0 + 1）。起跑瞬间宿主 load1 读数 6.09；测试目标数 101 → 102，较上一校准（2517）净增 8 例——lingtai-memory 新测试目标 `tests/rollback_audit.rs` 三例（四键与 actor、回滚失败不落且回滚前的读不触访问时刻、回到待审 / 归档态快照不补落状态事件）、`tests/pg_facade.rs` 的双后端矩阵用例 `rollback_event_shape_is_equivalent_across_backends`、lingtai-server 集成用例 `rollback_event_reaches_audit_events_route_and_kind_catalog` 与 `rollback_event_is_delivered_with_full_payload`、lingtai-mcp 单元用例 `rolled_back_is_supply_relevant_and_yields_its_memory_id`、`static_ui` 守卫 `audit_rollback_brief_follows_the_rolled_back_kind`。五条 skip-warn 与上一校准逐条相同（宿主无 pg_dump / pg_restore、rerank 真端点未配等——都不是「PG 测试 DSN 未设置」，PG 臂都在跑）。起跑时脚本报的两条告警如实记：宿主 load1 高于 4（采样到的负载来自 fseventsd 与系统的存储管理扫描，不是别的全量——两路测试库 busy=0、守卫锁 0）、`lingtai%` 库上有 5 条外部连接（别的工具在别的库上的空闲连接，不动）；全程无假红。
+- 浏览器级全套（两形态三套件，`--build`）：841 / 841（253 秒；源码树形态·页面套件 197、源码树形态·OAuth 授权流套件 59、源码树形态·管理控制台套件 164、发布形态替身·沙箱自检 1、发布形态替身·页面套件 197、发布形态替身·OAuth 授权流套件 59、发布形态替身·管理控制台套件 164）（起跑瞬间宿主 load1 读数 6.72）。改过 `static/`，源码树形态与发布形态替身各跑一遍。
+- accept-m3：ALL PASS；有一处按脚本设计的 SKIP——宿主无 pg_dump / pg_restore，PG 段的快照与灾备冒烟断言跳过（脚本启动时已核对 warn，不算失败；psql 由脚本自动落容器垫片）；其余全过——段 A（sqlite 核心链）、段 B（PG 核心链，独立库 `lingtai_accept_<pid>`、收尾已清）、段 C（两后端等价抽检：4 条逐字段一致、scope 集合与 transcript 通道 session_id 集合一致）。它打的是 REST + MCP 握手 + PG serve 端到端 + 灾备冒烟——不打前端；本批没有新端点、没有 DTO 扩形，回滚端点多落一条事件。
+- cargo 侧：新用例八例落在五处——领域层 `lingtai-memory --test rollback_audit` 3 passed（新测试目标）、双后端矩阵 `--test pg_facade` 的 `rollback_event_shape_is_equivalent_across_backends` 1 passed（SQLite 与 PG 两臂）、`lingtai-server --test serve` 105 passed、`--test webhooks` 11 passed、`lingtai-mcp --lib` 70 passed；`static_ui` 守卫 44 passed；fmt、clippy 全绿。
+### TDD
+- 红证据（用例先行，在只加了常量声明、行为未改的实现上跑）：
+  - 领域层 `rollback_audit` 两条：`rollback_emits_one_rolled_back_event_with_four_keys` 红「回滚恰落一条事件（实得 0）left: 0 / right: 1」（`rollback_audit.rs:54`，`red-2-memory.out`）；`failed_rollback_leaves_no_event_and_the_prior_read_spares_recency` 红在末尾的事件计数（同文件）。
+  - REST 四面 `rollback_event_reaches_audit_events_route_and_kind_catalog` 红「回滚 kind 在审计白名单里（不是 400）left: 400 / right: 200」（`serve.rs:7165`，`red-2-serve.out`）。
+  - Webhook `rollback_event_is_delivered_with_full_payload` 红「订阅之后的回滚事件恰一条 left: 0 / right: 1」（`webhooks.rs:798`，`red-1-webhooks.out`）。
+  - MCP 单元 `rolled_back_is_supply_relevant_and_yields_its_memory_id` 红 `assertion failed: is_supply_relevant_kind(EVENT_MEMORIES_ROLLED_BACK)`（`lib_tests.rs:22`，`red-1-mcp.out`）。
+  - 浏览器级断言先行（服务端已改、前端未改）：控制台套件 **161 / 163**（`ui-console-red-1.out`；当时新段 4 条）——两条摘要断言红在通用 JSON 截断上（摘要显示 `{"from_status":"archived","memory_id":"01ma…`）；两条类型列断言在旧前端上绿（类型标题由 `/api/events/kinds` 目录驱动、不依赖前端改动），判别力由服务端变异 `S-M9` / `S-M15` 给。终审修复给新段加了防御断言，套件 163 → 164。
+- **没有落盘的红证据（如实记，R-14-11）**：静态守卫 `audit_rollback_brief_follows_the_rolled_back_kind` 写在实现之后（随控制者自查一笔）——判别力由变异 `S-M12` / `F-M8` 给；整分支终审之后补的三条同样写在实现已在之后——去激活方向的领域层用例 `rollback_toward_pending_and_archived_snapshots_emits_no_status_events`（`S-M13`）、双后端矩阵用例 `rollback_event_shape_is_equivalent_across_backends`（`S-M17`——只动 PG 侧的一条，杀在它的 PG 臂；`S-M13` 的 `pgmem` 判据红在同一用例的 SQLite 臂）、控制台套件的防御断言「状态名认不得的线值回落原样」（`F-M9` / `F-M10`——两条变异各自只被它杀）。
+- 实现之后订正的夹具（实现不动）：版本链的 v1 是建行时那一行——REST 与浏览器级夹具里归档前的 active 行是 v2，回滚目标从 /1 改 /2（`green-1-serve.out` 的读数 `to_status: "pending"` 是夹具错、实现如实回滚到了 pending 快照）；领域层用例按调用方取第二条事件（`list_events_by_kind` 新在前，不按下标）。首轮的两处夹具笔误（`Event` 的类型路径、serve.rs 的 GET 辅助函数名）是编译红，如实记。
+- 静态守卫抓到的一处：中文文案初版「回滚到 v{version}」中英混排（`dict_does_not_mix_languages` 红，`static-ui-1.out` 42 / 43）→ 改成详情页恢复确认同款的「回滚到第 {version} 版」。
+- 绿（最终形态，含整分支终审修复）：领域层 3 / 3（`fix-final-memory.out`）、双后端矩阵 1 / 1（`fix-final-pgmatrix.out`——SQLite 与 PG 两臂，无 skip-warn）、`serve` 105 / 105、`webhooks` 11 / 11、MCP 单元 70 / 70；浏览器级控制台套件 **164 / 164**、页面套件 **197 / 197**（源码树形态，`ui-console-fix-2.out`、`ui-pages-fix-2.out`——页面套件全绿也是 `statusName()` 提取的回归证据）；`static_ui` 44 / 44。
+### 变异核验（终轮：代码尖端 `0c885423`、控制台套件 164 条）
+口径同批 N 十一至十三级：点名用例或套件里至少一条断言 FAILED = killed；只有异常红 = ERROR；汇总失败数大于零而取不到失败项 = ERROR（不许静默判存活）。29 条（前端 12、服务端 17）**全部 killed**，每条 killed 的失败项里都有它的目标断言或目标用例（`mut_expect.py` 交叉断言：29 / 29）。
 
-（在飞——收口时填。）
+**仪器故障一次（如实记）**：首轮跑到服务端 `S-M7` 之后崩——`S-M8` / `S-M10` 两条多处替换的变异在清单里少写一格，跑批器到那条才抛（干跑只核锚点、不核元组形状）。实现与检出都没动；修跑批器并加装载期形状断言后，基线与服务端 15 条从基线起整批重跑（`mut/base-final-2.out`、`mut/server-final-2.out`、`mut/expect-final-2.out`），前端 12 条沿用首轮读数（`mut/front-final.out`——同一代码尖端、同一检出、一次跑完）；首轮服务端七条的旧读数留在 `mut/run1-server-crash/`，不计。
+
+**定向复审之后补两条取证变异**（清单加两条、实现不动；同一代码尖端上重读基线后补跑，判决累计到前 15 条之后——`mut/base-final-3.out`、`mut/server-final-3.out`、`mut/expect-final-3.out`）：
+- `S-M14`（回滚失败也落事件——吞掉 store 的错误）的杀点是 `rollback_audit.rs:108` 的 `unwrap_err()`（失败没透传的那一半；读数「called `Result::unwrap_err()` on an `Ok` value」），终审 M-6(a) 点名的「回滚失败不落事件」那条断言在它下面没执行到。`S-M16`（回滚失败也落事件、仍返回错误）补上——杀点落在 `rollback_audit.rs:113`「回滚失败不落事件」。
+- `S-M13`（领域层变异、两臂同动）的 `pgmem` 判据红在矩阵用例的 **SQLite 臂**（`pg_facade.rs:2049`「[sqlite] v1 的 payload 四键」——SQLite 臂在前、首败即停，PG 臂在变异下没跑）。`S-M17`（只动 PG 侧的回滚：写回的状态恒为 active）补上——杀点落在 **PG 臂**（`pg_facade.rs:2028`「[pg] 末态是归档态快照」，输出里没有 `[sqlite]` 失败）：矩阵用例的 PG 臂确实执行、且有判别力。
+
+| 变异 | 改动 | 判决 | 杀点（目标断言） |
+|---|---|---|---|
+| `F-M1` | 审计页回滚摘要分支摘掉（落回通用 JSON 截断） | **killed** | 审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」｜审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」；`static_ui` 守卫同时红 |
+| `F-M2` | 回滚摘要不带版本号 | **killed** | 审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」｜审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」 |
+| `F-M3` | 回滚摘要的状态名不翻译（直接用线值） | **killed** | 审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」｜审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」；`static_ui` 守卫同时红 |
+| `F-M4` | 共享状态名的「禁用」文案错成「待审」 | **killed** | 审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」｜审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」；页面套件同时红 |
+| `F-M5` | 前端判回滚事件的 kind 线值写错 | **killed** | 审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」｜审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」；`static_ui` 守卫同时红 |
+| `F-M6` | 中文字典摘掉回滚摘要键 | **killed** | 审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」；`static_ui` 守卫同时红 |
+| `F-M7` | 英文字典的回滚摘要不带版本号与箭头 | **killed** | 审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」 |
+| `F-M8` | 详情页留回一份局部状态名映射 | **killed** | audit_rollback_brief_follows_the_rolled_back_kind |
+| `F-M9` | 状态名认不得的值回落空串（不回落线值） | **killed** | 审计摘要：状态名认不得的线值回落原样——改写成 constructor 的 from_status 显示线值本身，不出函数源码 |
+| `F-M10` | 状态名改回对象字面量查表（原型链上的键不回落） | **killed** | 审计摘要：状态名认不得的线值回落原样——改写成 constructor 的 from_status 显示线值本身，不出函数源码 |
+| `F-M11` | 回滚摘要不带记忆的短 id | **killed** | 审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」｜审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」 |
+| `F-M12` | 短 id 不截断（取全长） | **killed** | 审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」｜审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」 |
+| `S-M1` | 回滚不落事件 | **killed** | failed_rollback_leaves_no_event_and_the_prior_read_spares_recency｜rollback_emits_one_rolled_back_event_with_four_keys｜rollback_event_is_delivered_with_full_payload｜rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M2` | 回滚事件 payload 摘 from_status | **killed** | rollback_emits_one_rolled_back_event_with_four_keys｜rollback_event_is_delivered_with_full_payload｜rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M3` | 回滚事件 payload 的 version_no 写死 0 | **killed** | rollback_emits_one_rolled_back_event_with_four_keys｜rollback_event_is_delivered_with_full_payload｜rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M4` | from_status 写死 archived（不取回滚前的实时状态） | **killed** | rollback_emits_one_rolled_back_event_with_four_keys |
+| `S-M5` | to_status 取回滚前的状态 | **killed** | rollback_emits_one_rolled_back_event_with_four_keys｜rollback_event_is_delivered_with_full_payload｜rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M6` | 回滚事件的 actor 写死 | **killed** | rollback_emits_one_rolled_back_event_with_four_keys｜rollback_event_is_delivered_with_full_payload｜rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M7` | 回滚前的读换成会触访问时刻的读 | **killed** | failed_rollback_leaves_no_event_and_the_prior_read_spares_recency |
+| `S-M8` | 审计白名单摘掉回滚 kind | **killed** | rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M9` | 种类目录摘掉回滚项 | **killed** | api::kind_catalog::tests::audit_kinds_are_all_in_the_catalog｜rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M10` | 事件路由白名单摘掉回滚 kind | **killed** | rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M11` | MCP 供给相关判定摘掉回滚 kind | **killed** | lib_tests::tests::rolled_back_is_supply_relevant_and_yields_its_memory_id |
+| `S-M12` | 事件常量改值 | **killed** | audit_rollback_brief_follows_the_rolled_back_kind｜rollback_event_is_delivered_with_full_payload｜rollback_event_reaches_audit_events_route_and_kind_catalog |
+| `S-M13` | to_status 写死 active（去激活方向的回滚也记成 active） | **killed** | rollback_event_shape_is_equivalent_across_backends｜rollback_toward_pending_and_archived_snapshots_emits_no_status_events（`pgmem` 判据红在 SQLite 臂） |
+| `S-M14` | 回滚失败也落事件（吞掉 store 的错误） | **killed** | failed_rollback_leaves_no_event_and_the_prior_read_spares_recency（杀点是 `rollback_audit.rs:108` 的 `unwrap_err()`——失败没透传的那一半） |
+| `S-M15` | 种类目录的中文标题改字 | **killed** | rollback_event_reaches_audit_events_route_and_kind_catalog｜审计摘要：回滚事件的类型列是「记忆已回滚」 |
+| `S-M16` | 回滚失败也落事件、仍返回错误（杀点是「回滚失败不落事件」那条断言） | **killed** | failed_rollback_leaves_no_event_and_the_prior_read_spares_recency（杀点是 `rollback_audit.rs:113`「回滚失败不落事件」） |
+| `S-M17` | 只动 PG 侧：回滚写回的状态恒为 active（不取快照的状态） | **killed** | rollback_event_shape_is_equivalent_across_backends（杀点在 PG 臂） |
+### 审查链
+控制者自查（任务审查之前）读码补审计页回滚摘要的前后端 kind 线值同源守卫（`static_ui` 43 → 44），事件路由注释与三处测试注释里残留的「四类 / 四 kind」计数措辞随动 → `95ed51b4`；任务审查（sonnet，只读）Approved with comments（0 Critical / 0 Important / 3 Minor；另记两处规格措辞与实现的出入，随修复波次订正）→ `0a5b6e63`；整分支终审（opus，只读）Approved with comments（0 Critical / 1 Important〔存量缺口：采集面不校验事件 kind——不在本批修，记 §七 首位〕/ 15 Minor）→ `0c885423`；定向复审（opus，只读）Addressed with residuals——终审 16 条全部处置到位（ADDRESSED 13 / RECORDED 3 / NOT ADDRESSED 0 / DISAGREE 0），修复 diff 没有 Critical / Important，残留 8 条 Minor：六条是记档措辞与指针精度，走纯文档笔 → `71e5a3e2`；两条是变异判别力的落点（`S-M14` 的杀点不在终审点名的那条断言上、`S-M13` 的 `pgmem` 判据证不到 PG 臂），补 `S-M16` / `S-M17` 两条取证变异（见上）。源码零改动——三道门在 `71e5a3e2` 上读（代码同 `0c885423`）。
+### 裁定（账本终态滚动；全文在 `.superpowers/sdd/2026-12-22-rollback-audit-event/progress.md`）
+- R-14-1：事件 kind 取 `memories.rolled_back`（不放 `memory.` 域）— `memories` 域在目录里归「记忆」，与待审核 / 已批准 / 已失效同为记忆行的治理事件；`memory` 域标题「提案与反馈」存量不准，不借本批改 — 错了的代价：订阅方按 `memories.*` 通配会多收一类（本就是预期面），改名是破坏性变更。
+- R-14-2：「恢复」不另开 kind，`from_status == "archived"` 即恢复 — 详情页两个入口打同一端点，业界做法是一个动作 kind + payload 字段 — 错了的代价：要按「恢复」订阅的人得在接收端过滤 payload。
+- R-14-3：`from_status` 取回滚前的静读取，不为原子性扩 store 契约 — 契约扩形要动两后端 + views + bridge + 三处 mock；回滚是 admin 裁决级操作，并发窗口极窄；版本链在事务内是原子事实源 — 错了的代价：窗口内的并发写让事件里的 `from_status` 记成读到的值（记 §三）。
+- R-14-4：静读取出错则不回滚、错误透传 — 读不出旧行就没有 `from_status`，宁可回滚失败也不落一条残缺的审计事件 — 错了的代价：存储读故障时回滚端点多一个失败面（此时回滚事务本身也大概率失败）。
+- R-14-5：状态名映射提成 `common.js` 的 `statusName()`，三处共用 — 存量两份 `STATUS_NAME` 重复，审计页是第三处 — 错了的代价：多动两个前端文件（页面套件 197 / 197 回归兜底）。
+- R-14-6：不补落 `memories.approved` / `memories.invalidated` — 回滚恢复不是新批准，stats 的批准 / 失效计数与 dream 观测的 vetoed 口径不被污染 — 错了的代价：按 approved 事件对账「当前 active 行数」的订阅方会对不上（版本链与新 kind 可对账）。
+- R-14-7：测试目标 +1（新文件 `crates/lingtai-memory/tests/rollback_audit.rs`）— 回滚事件不属于 proposals.rs 的「门面提案族」，sqlite_facade.rs 是交接单用例 — 错了的代价：全量门的测试目标数 101 → 102，文档校准句随动。
+- R-14-8：`APPLIED_KINDS` 两枚存量线值的同源守卫不在本批补 — 那是存量代码、本批没动；本批的守卫只钉新加的 `ROLLBACK_KIND` — 错了的代价：两枚线值漂移要等下一批才被静态守卫抓到（在那之前由控制台套件的应用事件摘要断言兜底）；记 §七。
+- R-14-9：门只在分支尖端跑一遍，合并点不重跑 — 仓库主人的明确指示（同一时间只有这一条批次分支在开工，合并之后树与分支尖端相同）— 错了的代价：无（树不同时先告诉仓库主人再跑）。
+- R-14-10：采集面不校验事件 kind（整分支终审 I-1）不在本批修 — 存量缺口，对既有 66 个审计白名单 kind 同样成立，本批只多一个 kind；修法动的是对外契约（要先核存量客户端经采集面写的自定义 kind），单源落点要跨 crate 重排或改在 serve 边界判 — 错了的代价：伪造的回滚行能进审计白名单、`/api/events`、Webhook 投递与 MCP 通知面（审计页上的回滚行以版本链逐条取证为准）；记 §七 首位、§三 边界一条与架构文档已知边界一句。
+- R-14-11：四处新断言没有落盘的红证据，如实记 — 第三条领域层用例、双后端矩阵用例、静态守卫与浏览器级防御断言都写在实现已在之后；判别力由变异给（`S-M13`、`S-M17`、`S-M12` / `F-M8`、`F-M9` / `F-M10`）— 错了的代价：这四处只有「被杀」的读数、没有「先红」的读数。
+- R-14-12：定向复审的八条 Minor 全收——六条走纯文档笔，不动 `service.rs` / `lib.rs` 的 rustdoc — 按「复审尾项也算改实现」的先例，动源码就要在新尖端重跑变异批与三道门；给指针补文档落点同样闭掉「指针悬空」，且落点句本来就该在板块文档里 — 错了的代价：无（指针指向的句子已在）。
+- R-14-13：变异清单补 `S-M16`（回滚失败也落事件、仍返回错误），`S-M14` 保留 — `S-M14` 的杀点是 `unwrap_err()`（失败没透传的那一半），终审 M-6(a) 点名的「回滚失败不落事件」那条断言的判别力由 `S-M16` 给；同一代码尖端上重读基线后补跑、判决累计，不整批重跑 — 错了的代价：无（实现与检出都没动，前 27 条的读数仍在最终形态上）。
+- R-14-14：补 `S-M17`（只动 PG 侧的回滚）给矩阵用例的 PG 臂取证；`S-M13` 的 `pgmem` 判据如实记为「红在 SQLite 臂」— 领域层变异两臂同动、矩阵用例 SQLite 臂在前且首败即停，PG 臂在它下面没跑 — 错了的代价：无（多一条变异的跑批时间）。
+- R-14-15：规格 §五 对标表去掉核不到的具体事件名示例，只留结论并标「推断」— 定向复审指出 `org.member_added` 与「一律过去式」两处存疑；产品事实没把握的写法是标推断而不是举例子 — 错了的代价：对标一行少了具体例子。
 
 ## 七、后续账（沿批 N 十三级 §七，未开工）
 
