@@ -753,7 +753,7 @@ async fn events_route_filters_kinds_and_projects_payload_allowlist() {
     );
 }
 
-/// 批 N 十四级：回滚落的 `memories.rolled_back` 事件经 `memories.*` 通配订阅
+/// 回滚落的 `memories.rolled_back` 事件经 `memories.*` 通配订阅
 /// 投递——信封 kind 与 payload 四键都是原始值（不做 `/api/events` 的 id 键
 /// 投影）。行与归档都在建订阅之前：投递面只该收到回滚这一条。
 #[tokio::test]

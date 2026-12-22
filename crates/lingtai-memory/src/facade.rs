@@ -264,8 +264,9 @@ impl Lingtai {
             .await
     }
 
-    /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1）
-    /// 成功后同步索引，检索命中即时还原为快照内容。
+    /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1），
+    /// 成功后同步索引并旁路落 `memories.rolled_back` 审计事件（深语义见
+    /// docs/architecture.md 的归档行一条）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
         self.mem_svc().rollback(id, version_no, actor).await
     }

@@ -7117,7 +7117,7 @@ async fn scope_facets_endpoint_dedup_sorted() {
     );
 }
 
-/// 批 N 十四级：回滚落的 `memories.rolled_back` 事件在四个读面可达——
+/// 回滚落的 `memories.rolled_back` 事件在四个读面可达——
 /// 审计浏览给全量 payload、事件路由只出 id 键（版本号与状态不出路由面）、
 /// 种类目录有两语标题、审计白名单回显。
 #[tokio::test]

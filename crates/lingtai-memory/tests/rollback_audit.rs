@@ -125,3 +125,87 @@ async fn failed_rollback_leaves_no_event_and_the_prior_read_spares_recency() {
     );
     assert_eq!(rolled_back_events(&lt).await.len(), 1);
 }
+
+/// 两个方向都落事件、都不补状态事件：归档行回滚到建行时的待审快照
+/// （archived → pending）、再回到 active 快照（pending → active）、再回到
+/// 归档态快照（active → archived，去激活方向）——`memories.approved` /
+/// `memories.invalidated` 的条数在三次回滚前后不变（回滚不是新批准，
+/// 也不是否决）。
+#[tokio::test]
+async fn rollback_toward_pending_and_archived_snapshots_emits_no_status_events() {
+    let dir = tempdir();
+    let lt = Lingtai::open(dir.path()).unwrap();
+    let seed = NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:default".into(),
+        title: None,
+        body: "两个方向的回滚事件夹具正文，长度足够".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Pending,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: None,
+    };
+    let m = lt.add(seed).await.unwrap();
+    // v1 = 建行时的 pending 行、v2 = active 行
+    lt.set_status(&m.id, MemoryStatus::Active, "human:alice", "批准")
+        .await
+        .unwrap();
+    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
+        .await
+        .unwrap();
+    async fn status_events(lt: &Lingtai, kind: &str) -> usize {
+        lt.store.list_events_by_kind(kind, 10).await.unwrap().len()
+    }
+    let (approved, invalidated) = (
+        status_events(&lt, lingtai_memory::events::EVENT_MEMORIES_APPROVED).await,
+        status_events(&lt, lingtai_memory::events::EVENT_MEMORIES_INVALIDATED).await,
+    );
+    assert_eq!(
+        (approved, invalidated),
+        (1, 1),
+        "夹具前提：两次状态翻转各一条"
+    );
+
+    for (version_no, to) in [
+        (1, MemoryStatus::Pending),
+        (2, MemoryStatus::Active),
+        (3, MemoryStatus::Archived),
+    ] {
+        let out = lt.rollback(&m.id, version_no, "human:bob").await.unwrap();
+        assert_eq!(out.status, to, "回滚到 v{version_no} 后的状态");
+    }
+    let evs = rolled_back_events(&lt).await;
+    assert_eq!(evs.len(), 3, "三次回滚三条事件（实得 {}）", evs.len());
+    for version_no in 1..=3 {
+        let ev = evs
+            .iter()
+            .find(|e| e.payload["version_no"] == version_no)
+            .unwrap_or_else(|| panic!("缺回滚到 v{version_no} 的事件：{evs:?}"));
+        let (from, to) = match version_no {
+            1 => ("archived", "pending"),
+            2 => ("pending", "active"),
+            _ => ("active", "archived"),
+        };
+        assert_eq!(
+            ev.payload["from_status"], from,
+            "v{version_no} 的 from_status"
+        );
+        assert_eq!(ev.payload["to_status"], to, "v{version_no} 的 to_status");
+        assert_eq!(ev.actor, "human:bob");
+    }
+    assert_eq!(
+        status_events(&lt, lingtai_memory::events::EVENT_MEMORIES_APPROVED).await,
+        approved,
+        "回到 active 快照不补 memories.approved"
+    );
+    assert_eq!(
+        status_events(&lt, lingtai_memory::events::EVENT_MEMORIES_INVALIDATED).await,
+        invalidated,
+        "回到归档态快照不补 memories.invalidated"
+    );
+}

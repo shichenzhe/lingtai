@@ -15,8 +15,6 @@ mod tests {
         parts.iter().map(|s| s.to_string()).collect()
     }
 
-    /// owner 反解（前缀切分）：personal:<owner> → owner 段；team:/无前缀/
-    /// 空段 → None（R-M31-5 递延面）。
     /// 供给相关判定含回滚：回滚改内容也改可见性（恢复 = 回到可检索面），
     /// 与其余四类同进 listen 通知；payload 的 memory_id 在提取键域内。
     #[test]
@@ -40,6 +38,8 @@ mod tests {
         ));
     }
 
+    /// owner 反解（前缀切分）：personal:<owner> → owner 段；team:/无前缀/
+    /// 空段 → None（R-M31-5 递延面）。
     #[test]
     fn owner_of_scope_strips_personal_prefix() {
         assert_eq!(owner_of_scope("personal:default"), Some("default"));

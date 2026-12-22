@@ -607,12 +607,16 @@ export { loadKindCatalog, kindTitle, kindHtml, kindPicker, kindGroups, domainLab
 export { multiFieldHtml, multiValue, wireMulti } from "./pick.js";
 
 /* ---------- 记忆状态名（纯文本）：详情页 / 审核页 / 审计页共用 ---------- */
-// 认不得的状态值回落线值（线值是服务端枚举，审计摘要里原样可见）
+// 认不得的状态值回落线值（线值是服务端枚举，审计摘要里原样可见）；用 switch
+// 而不是对象查表——对象查表对 constructor 一类原型链上的键取到的是函数，不回落
 export function statusName(status) {
-  return {
-    active: t("mem.status.active"), pending: t("mem.status.pending"),
-    conflict: t("mem.status.conflict"), archived: t("mem.status.archived"),
-  }[status] ?? String(status ?? "");
+  switch (status) {
+    case "active": return t("mem.status.active");
+    case "pending": return t("mem.status.pending");
+    case "conflict": return t("mem.status.conflict");
+    case "archived": return t("mem.status.archived");
+    default: return String(status ?? "");
+  }
 }
 
 /* ---------- 时间显示：服务端时间戳恒 UTC，界面按浏览器时区 ---------- */

@@ -1990,3 +1990,73 @@ async fn pgsearch_bm25_via_query_rewrite_hits() {
         "改写产物应经 pg_search 通道命中"
     );
 }
+
+/// 回滚落审计事件（规格 2026-12-22-rollback-audit-event §四-1）两后端同形：
+/// 归档行回到建行时的待审快照、再回到 active 快照、再回到归档态快照——
+/// 每次恰落一条 `memories.rolled_back`（actor 与 payload 四键一致），
+/// `memories.approved` / `memories.invalidated` 的条数在三次回滚前后不变。
+#[tokio::test]
+async fn rollback_event_shape_is_equivalent_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        let m = b
+            .add_memory(&nm("回滚事件形态的夹具正文，长度足够"))
+            .await
+            .unwrap();
+        // v1 = 建行时的 pending 行、v2 = active 行
+        lt.set_status(&m.id, MemoryStatus::Active, "human:alice", "批准")
+            .await
+            .unwrap();
+        lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
+            .await
+            .unwrap();
+        async fn count(b: &Arc<dyn StoreBackend>, kind: &str) -> usize {
+            b.list_events_by_kind(kind, 10).await.unwrap().len()
+        }
+        for kind in ["memories.approved", "memories.invalidated"] {
+            assert_eq!(count(b, kind).await, 1, "[{name}] 夹具前提：{kind} 一条");
+        }
+
+        for version_no in 1..=3 {
+            lt.rollback(&m.id, version_no, "human:bob").await.unwrap();
+        }
+        let row = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            MemoryStatus::Archived,
+            "[{name}] 末态是归档态快照"
+        );
+        let evs = b
+            .list_events_by_kind("memories.rolled_back", 10)
+            .await
+            .unwrap();
+        assert_eq!(evs.len(), 3, "[{name}] 三次回滚三条事件");
+        for version_no in 1..=3 {
+            let ev = evs
+                .iter()
+                .find(|e| e.payload["version_no"] == version_no)
+                .unwrap_or_else(|| panic!("[{name}] 缺回滚到 v{version_no} 的事件"));
+            let (from, to) = match version_no {
+                1 => ("archived", "pending"),
+                2 => ("pending", "active"),
+                _ => ("active", "archived"),
+            };
+            assert_eq!(ev.actor, "human:bob", "[{name}] v{version_no} 的 actor");
+            assert_eq!(
+                ev.payload,
+                serde_json::json!({
+                    "memory_id": m.id, "version_no": version_no,
+                    "from_status": from, "to_status": to,
+                }),
+                "[{name}] v{version_no} 的 payload 四键"
+            );
+        }
+        for kind in ["memories.approved", "memories.invalidated"] {
+            assert_eq!(count(b, kind).await, 1, "[{name}] 回滚不补 {kind}");
+        }
+    }
+}

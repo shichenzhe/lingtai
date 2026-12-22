@@ -2273,8 +2273,9 @@ module.exports = async (ctx) => {
       legacyDone && legacy.tags.length === 0 && legacy.code.join() === pb.code.join(), JSON.stringify(legacy));
     await page.context().close();
   }
-  // ---- 审计摘要的回滚分支（批 N 十四级）：回滚落的 memories.rolled_back 在审计页
-  // 有本地化标题，摘要显示回滚到的版本号与状态变化（两语） ----
+  // ---- 审计摘要的回滚分支：回滚落的 memories.rolled_back 在审计页有本地化标题，
+  // 摘要是记忆的短 id 加回滚到的版本号与状态变化（两语）；状态名认不得的线值
+  // 回落原样（不落原型链） ----
   {
     const title = "审计摘要 · 回滚";
     const r = await api("/api/memories", {
@@ -2298,7 +2299,8 @@ module.exports = async (ctx) => {
     const page = await openApp("console-audit-rollback", "/app/audit", "#toolbar");
     const eventually = (fn, arg, ms = 10000) =>
       page.waitForFunction(fn, arg, { timeout: ms }).then(() => true, () => false);
-    // 选类型、查询、读那一行：类型列（第 2 列）与摘要列（第 4 列）的文本
+    const short = rid.slice(0, 12);
+    // 选类型、查询、读那一行：类型列（第 2 列）与摘要列（第 4 列）的文本与短 id
     const queryAndRead = async () => {
       await page.selectOption('#toolbar select[name="kind"]', "memories.rolled_back");
       await page.click('#toolbar button[type="submit"]');
@@ -2310,6 +2312,7 @@ module.exports = async (ctx) => {
           row: true,
           kind: (tr.querySelector("td:nth-child(2) span")?.textContent ?? "").trim(),
           brief: (tr.querySelector("td:nth-child(4)")?.textContent ?? "").trim(),
+          code: [...tr.querySelectorAll("td:nth-child(4) code")].map((c) => c.textContent.trim()),
         };
       }, ev.id);
       return { shown, ...row };
@@ -2317,8 +2320,8 @@ module.exports = async (ctx) => {
     const zh = await queryAndRead();
     check("审计摘要：回滚事件的类型列是「记忆已回滚」",
       zh.shown && zh.kind === "记忆已回滚", JSON.stringify(zh));
-    check("审计摘要：回滚事件的摘要点名回滚到的版本号与「禁用 → 启用」",
-      zh.shown && zh.brief === "回滚到第 2 版：禁用 → 启用", JSON.stringify(zh));
+    check("审计摘要：回滚事件的摘要以记忆的短 id 开头、点名回滚到的版本号与「禁用 → 启用」",
+      zh.shown && zh.code.join() === short && zh.brief === `${short} 回滚到第 2 版：禁用 → 启用`, JSON.stringify(zh));
     // 英文：切语言 cookie 后重开页面（筛选状态不进 URL——重新选类型、查询）
     await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
     await page.reload();
@@ -2326,8 +2329,27 @@ module.exports = async (ctx) => {
     const en = await queryAndRead();
     check("审计摘要（en）：回滚事件的类型列是「Memory rolled back」",
       en.shown && en.kind === "Memory rolled back", JSON.stringify(en));
-    check("审计摘要（en）：摘要点名版本号与「Archived → Active」",
-      en.shown && en.brief === "Rolled back to v2: Archived → Active", JSON.stringify(en));
+    check("审计摘要（en）：摘要以短 id 开头、点名版本号与「Archived → Active」",
+      en.shown && en.code.join() === short && en.brief === `${short} Rolled back to v2: Archived → Active`, JSON.stringify(en));
+    // 防御：状态名认不得的线值回落原样——把审计应答里的 from_status 改写成原型链上的
+    // 键 constructor 再查；对照是上面同一条事件的真实线值 Archived（对象查表会把这种
+    // 键取成函数、摘要里露出函数源码）
+    await page.route(/\/api\/audit\?/, async (route) => {
+      const resp = await route.fetch();
+      const body = await resp.json();
+      for (const e of body.events ?? []) {
+        if (e.payload && e.payload.memory_id === rid) e.payload.from_status = "constructor";
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.click('#toolbar button[type="submit"]');
+    const oddShown = await eventually((id) => {
+      const td = document.querySelector(`tr[data-x="${id}"] td:nth-child(4)`);
+      return !!td && (td.textContent ?? "").includes("constructor") && !(td.textContent ?? "").includes("function");
+    }, ev.id);
+    const odd = await page.evaluate((x) => (document.querySelector(`tr[data-x="${x}"] td:nth-child(4)`)?.textContent ?? "").trim(), ev.id);
+    check("审计摘要：状态名认不得的线值回落原样——改写成 constructor 的 from_status 显示线值本身，不出函数源码",
+      oddShown && odd === `${short} Rolled back to v2: constructor → Active`, odd);
     await page.context().close();
   }
 };

@@ -35,16 +35,19 @@ const brief = (p) => {
 };
 // 行摘要：两个应用类型前置治理位——目标置顶位、知情位（带键的批准 → 知情确认；
 // 没带键 → 无知情确认；载荷里没有这个键的存量事件不出），再是提案与目标的短
-// id；其余类型照旧走通用截断。返回 HTML（载荷里的值都经 esc）
+// id；回滚类型是记忆的短 id 加回滚到的版本与状态变化；其余类型照旧走通用
+// 截断。返回 HTML（载荷里的值都经 esc）
 const APPLIED_KINDS = new Set(["memory.edit_applied", "memory.deprecate_applied"]);
 const ROLLBACK_KIND = "memories.rolled_back";
+const short = (v) => `<code>${esc(String(v ?? "").slice(0, 12))}</code>`;
 const briefOf = (e) => {
   const p = e.payload && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload : {};
-  // 回滚：「回滚到第 2 版：禁用 → 启用」；载荷缺版本号（不会出现的形态）出问号
+  // 回滚：「01abcdefghij 回滚到第 2 版：禁用 → 启用」；载荷缺版本号（不会出现的
+  // 形态）出问号。短 id 不走文案插值——t() 的插值不转义
   if (e.kind === ROLLBACK_KIND) {
-    return esc(t("audit.brief.rollback", {
+    return `${short(p.memory_id)} ${esc(t("audit.brief.rollback", {
       version: p.version_no ?? "?", from: statusName(p.from_status), to: statusName(p.to_status),
-    }));
+    }))}`;
   }
   if (!APPLIED_KINDS.has(e.kind)) return esc(brief(p));
   const bits = [];
@@ -52,7 +55,6 @@ const briefOf = (e) => {
   const informed = p.expected_target_pinned;
   if (informed === true || informed === false) bits.push(`<span class="lt-tag green">${t("audit.brief.informed")}</span>`);
   else if (informed === null) bits.push(`<span class="lt-tag default">${t("audit.brief.uninformed")}</span>`);
-  const short = (v) => `<code>${esc(String(v ?? "").slice(0, 12))}</code>`;
   bits.push(t("audit.brief.applied", { proposal: short(p.proposal_id), target: short(p.target_id) }));
   return bits.join(" ");
 };
