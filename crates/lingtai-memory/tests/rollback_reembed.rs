@@ -1,7 +1,6 @@
 //! 回滚后向量随之重算（规格 2026-12-22-rollback-reembed §四）：双后端等价矩阵
-//! （SQLite / PG 同一断言集）。回滚成功后一律重嵌、排在索引同步与审计事件之后；
-//! 内容回退 / 纯状态回退 / 嵌入失败 / 没配 embedder / 顺序 / 维度不符各一条，逐行
-//! 断言带后端名，红了直接看得出是哪一臂。
+//! （SQLite / PG 同一断言集，断言带后端名——红了看得出是哪一臂）。回滚成功后一律
+//! 重嵌、排在索引同步与审计事件之后；内容回退 / 纯状态回退 / 嵌入失败 / 补向量 / 顺序等各一条。
 use lingtai_llm::EmbedCfg;
 use lingtai_memory::Lingtai;
 use lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK;
@@ -39,10 +38,9 @@ fn text_vector(text: &str) -> [f32; 2] {
     ]
 }
 
-/// 「按文本算向量」的嵌入端点：按 [`text_vector`] 应答，并按调用顺序记下每次
-/// 嵌入的文本（失败臂也记）。三个开关：`fail` 回 500；`wide` 回三维向量（库是
-/// 二维——维度守卫那一支）；`hold_ms` 大于零时扣住应答（顺序那一支——扣住期间
-/// 测试去读索引与审计事件）。`hit` 记下「端点被打到过」。
+/// 「按文本算向量」的嵌入端点：按 [`text_vector`] 应答，按调用顺序记下每次嵌入的
+/// 文本（失败臂也记）。开关：`fail` 回 500；`wide` 回三维向量（库是二维——维度守卫
+/// 那一支）；`hold_ms` 大于零时扣住应答（顺序那一支）。`hit` 记下「端点被打到过」。
 #[derive(Clone, Debug, Default)]
 struct TextEmbeddings {
     texts: Arc<Mutex<Vec<String>>>,
@@ -315,8 +313,8 @@ async fn rollback_reembeds_status_only_reverts_without_changing_the_vector() {
 }
 
 /// 嵌入失败只告警：回滚照常成功、行内容已还原、`memories.rolled_back` 照落
-/// 一条；向量仍是回退前的（行原本有向量，回填只补缺行、不碰它——只有强制
-/// 重嵌会修）（矩阵）。
+/// 一条；向量仍是回退前的（行原本有向量，回填只补缺行、不碰它——再对这一行写
+/// 一次内容、或 `lingtai embed --force` 全库重算，才会换）（矩阵）。
 #[tokio::test]
 async fn rollback_reembed_failure_warns_and_keeps_the_rollback() {
     let h = harness().await;
@@ -413,9 +411,8 @@ async fn rollback_backfills_the_vector_when_the_embedder_arrives_later() {
 }
 
 /// 重嵌排在索引同步与审计事件之后：重嵌是回滚里唯一的外部 I/O（嵌入客户端缺省
-/// 总超时 60 秒），端点扣着不回话的时候，索引里已经换回回退后的内容、
-/// `memories.rolled_back` 已经落库；端点回话后向量才换（矩阵）。两个英文词各自
-/// 只出现在一版正文里——BM25 查询按词 OR，共用词会把两版都召回。
+/// 总超时 60 秒）——端点扣着不回话时索引已是回滚后的内容、审计事件已落库、向量
+/// 仍是回退前的，回话后向量才换。两个英文词各只出现在一版正文里（BM25 按词 OR）。
 #[tokio::test]
 async fn rollback_syncs_the_index_and_lands_the_audit_event_before_waiting_on_the_embedder() {
     let h = harness().await;
@@ -436,11 +433,14 @@ async fn rollback_syncs_the_index_and_lands_the_audit_event_before_waiting_on_th
         emb.hold_for(Duration::from_secs(5));
         let rollback = lt.rollback(&id, target, "human:bob");
         tokio::pin!(rollback);
-        // 跑到嵌入端点被打到为止（端点此刻扣着不回话）
+        // 跑到嵌入端点被打到为止（端点此刻扣着不回话）。`biased` + sleep 分支在前：
+        // 测试任务被饿死到扣住期之后才恢复时，这一轮先落到 sleep、回到循环条件退出，
+        // 报的是下面窗口守卫的「仪器红」，不是「回话之前就返回了」的误导性红
         while !emb.hit() {
             tokio::select! {
-                out = &mut rollback => panic!("[{name}] 回滚在嵌入端点回话之前就返回了：{out:?}"),
+                biased;
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut rollback => panic!("[{name}] 回滚在嵌入端点回话之前就返回了：{out:?}"),
             }
         }
         let held_for = Instant::now();
@@ -457,7 +457,12 @@ async fn rollback_syncs_the_index_and_lands_the_audit_event_before_waiting_on_th
             rolled_back, 1,
             "[{name}] 嵌入端点还扣着：审计事件已经落库（实得 {rolled_back}）"
         );
-        // 窗口守卫：上面三次读必须在扣住期内读完——读不完说明机器太慢、读数不可信
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            text_vector(&embed_text(withdrawn)),
+            "[{name}] 嵌入端点还扣着：向量仍是回退前内容的"
+        );
+        // 窗口守卫：上面四次读必须在扣住期内读完——读不完说明机器太慢、读数不可信
         // （响亮红，不静默放行）
         assert!(
             held_for.elapsed() < Duration::from_secs(4),
