@@ -26,7 +26,7 @@
 4. **应答**：400 + `{"error": "kind uses a reserved event domain (<域>): <kind>"}`，零写入；回显的 kind 截到 64 个字符（截了补 `…`）——它来自请求体，采集路由的上限是 64 MiB，错误正文不跟着放大（控制者自查补的，R-15-4）。超管与无鉴权信任态同样被拒——判的是 kind 的属主，不是请求者的权限；服务端自有的域没有「有权冒写」的人。不落拒绝事件：仓内其它入口的拒绝（`lt:` 指针、置顶前置条件）都不落事件，同口径。
 5. **守卫四层**：
    - 单元（`kind_catalog.rs`）：域表每个 id 都命中（裸域名与 `<域>.probe`）；不在域表的首段不命中（`transcript` / `hook` / `note` / `tool.x` / `memories2.x` / 空串 / `.x`），形似值不命中（`Memories.rolled_back`、带前导空白的 ` memories.rolled_back`）；拒绝文案点名域与 kind、超长回显截断。
-   - REST（`tests/serve.rs`，无鉴权信任态）：经 `GET /api/events/kinds` 取目录与域表，逐项 POST、再加一个目录里还没有的同域 kind（`memories.probe_not_in_catalog`——钉住「按域派生」：手抄 kind 清单的实现在这一条上先红）→ 400、正文点名域与 kind、events 计数不变；一个 300 字符的超长 kind → 400、正文不足 160 字符；writer 自有 kind（`tool.x` 与两个形似值）→ 204、各落一行。
+   - REST（`tests/serve.rs`，无鉴权信任态）：经 `GET /api/events/kinds` 取目录与域表，逐项 POST、再加一个目录里还没有的同域 kind（`memories.probe_not_in_catalog`——钉住「按域派生」：手抄 kind 清单的实现在这一条上先红）→ 400、正文点名域与 kind、events 计数不变；一个 309 字符的超长 kind（`memories.` + 300 个 `x`）→ 400、正文不足 160 字符；writer 自有 kind（`tool.done` 与两个形似值）→ 204、各落一行。
    - REST（`tests/acl_matrix.rs`，有身份形态）：普通用户与超管各发一个保留域 kind → 400、不落行。
    - 静态（`kind_catalog.rs`）：`crates/*/src` 下 `capture_event(` 恰两处——定义与 serve 的调用。新增第二个生产调用点（绕开 handler 的校验）即红。
 
