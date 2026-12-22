@@ -32,7 +32,8 @@ pub(crate) struct EventKindInfo {
     pub en: &'static str,
 }
 
-/// 事件域（kind 线值的首段；UI 下拉 / 多选的分组标题）。
+/// 事件域（kind 线值的首段；UI 下拉 / 多选的分组标题）。也是采集面保留
+/// 域的单源（[`reserved_capture_domain`]）——加域即收紧 `POST /api/capture`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct EventDomainInfo {
     pub id: &'static str,
@@ -646,9 +647,9 @@ mod tests {
         }
     }
 
-    /// `capture_event` 的生产调用点唯一 = serve 的采集 handler（保留域的
-    /// 判定在那里）：`crates/*/src` 下恰两处——定义与调用。测试与示例
-    /// 目录不在扫描面里。
+    /// `capture_event` 的调用点与引用点都唯一（serve 的采集 handler——保留域的
+    /// 判定在那里）：别名导入、函数值、再导出即红。这是文本绊线——绕开它直接
+    /// 写 events 的路径、`crates/*/tests` 与 `examples/` 都不在扫描面里。
     #[test]
     fn capture_event_has_a_single_production_call_site() {
         fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -661,6 +662,9 @@ mod tests {
                 }
             }
         }
+        fn hit(crates: &std::path::Path, f: &std::path::Path, n: usize) -> Option<String> {
+            (n > 0).then(|| format!("{}×{n}", f.strip_prefix(crates).expect("前缀").display()))
+        }
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
         let mut files = Vec::new();
         for entry in std::fs::read_dir(&crates).expect("read_dir") {
@@ -670,20 +674,47 @@ mod tests {
             }
         }
         files.sort();
-        // 针在运行时拼——源码里不出现连续字面量，本文件不把自己数进去
-        let needle = ["capture_", "event("].concat();
-        let hits: Vec<String> = files
-            .iter()
-            .filter_map(|f| {
-                let src = std::fs::read_to_string(f).expect("read_to_string");
-                let n = src.matches(needle.as_str()).count();
-                (n > 0).then(|| format!("{}×{n}", f.strip_prefix(&crates).expect("前缀").display()))
-            })
-            .collect();
+        // 两根针都在运行时拼——源码里不出现连续字面量，本文件不把自己数进去
+        let call = ["capture_", "event("].concat();
+        let name = ["capture_", "event"].concat();
+        // 引用形态 = 名字后面既不是左括号（那是调用）也不是标识符字符（那是别的名字）
+        let bare = |l: &str| {
+            l.match_indices(name.as_str())
+                .filter(|(i, _)| {
+                    l.as_bytes()
+                        .get(i + name.len())
+                        .is_none_or(|&b| !(b == b'(' || b == b'_' || b.is_ascii_alphanumeric()))
+                })
+                .count()
+        };
+        let mut calls = Vec::new();
+        let mut refs = Vec::new();
+        for f in &files {
+            let src = std::fs::read_to_string(f).expect("read_to_string");
+            if let Some(h) = hit(&crates, f, src.matches(call.as_str()).count()) {
+                calls.push(h);
+            }
+            // 引用只数代码行——`//` 起头的注释行不算
+            let n = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .map(bare)
+                .sum::<usize>();
+            if let Some(h) = hit(&crates, f, n) {
+                refs.push(h);
+            }
+        }
         assert_eq!(
-            hits,
+            calls,
             [
                 "lingtai-mcp/src/direct.rs×1",
+                "lingtai-server/src/api/memories.rs×1"
+            ]
+        );
+        assert_eq!(
+            refs,
+            [
+                "lingtai-mcp/src/lib.rs×1",
                 "lingtai-server/src/api/memories.rs×1"
             ]
         );
