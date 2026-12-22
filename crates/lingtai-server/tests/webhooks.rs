@@ -363,6 +363,22 @@ async fn received_ids(server: &MockServer) -> Vec<String> {
         .collect()
 }
 
+/// 端点收到的 envelope kind 序列（按到达序）。
+async fn received_kinds(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
 /// 组 1（spec §3-1）：`after` 缺省回拨最早——建订阅前的历史事件在下一
 /// tick 补投（假端点收满）；补投后游标越过全部历史（稳态不再重投）。
 #[tokio::test]
@@ -816,5 +832,49 @@ async fn rollback_event_is_delivered_with_full_payload() {
             .map(|v| v.to_str().unwrap()),
         Some("memories.rolled_back"),
         "事件头是回滚 kind"
+    );
+}
+
+/// 通配订阅按点分界（spec 2026-12-22-webhook-wildcard-dot §二-1）：订阅 `memories.*`
+/// 的端点只收 `memories.` 开头的 kind——经采集面落库的 `memories2.custom`（首段不在域表里，
+/// 采集面照收）不再被字符串前缀带进来；被过滤的那条游标照推。
+#[tokio::test]
+async fn wildcard_subscription_stops_at_the_dot_boundary() {
+    let dir = DataDir::new();
+    let (app, st, lt) = replay_app(dir.path());
+    let server = MockServer::start().await;
+    let id = create_sub(&app, &server.uri()).await;
+
+    let kept = append_history(&lt, 1).await; // memories.approved
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/capture",
+        r#"{"kind":"memories2.custom","payload":{"n":1}}"#,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "采集面照收首段不在域表里的自定义 kind"
+    );
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    tick(&st, &no_proxy_client(), &replay_cfg(), 1000)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        received_kinds(&server).await,
+        vec!["memories.approved".to_string()],
+        "前缀之后不是点的 kind 不投给 memories.*"
+    );
+    assert!(
+        cursor_of(&lt, &id).await > kept,
+        "游标越过被过滤的那条（照推）"
     );
 }

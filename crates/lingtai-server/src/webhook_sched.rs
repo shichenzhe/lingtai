@@ -2,7 +2,7 @@
 //! 自动禁用（spec 2026-11-27 §2）：拉取游标模型（用户裁定
 //! ——零侵入不动 append_event 写点、崩溃安全：游标与 attempts 全持
 //! 久）。周期 tick 读 enabled 订阅 → `list_events_since` 游标增量拉
-//! 取 → kinds 过滤（空 = 全部；`prefix.*` 通配 + 精确，容未知
+//! 取 → kinds 过滤（空 = 全部；`prefix.*` 通配按点分界 + 精确，容未知
 //! kind——订阅方可以写目录里还没有的 kind）→ 逐条 POST 外发。
 //!
 //! 投递形态：envelope = Event 全字段 JSON；头 `X-Lingtai-Event` /
@@ -313,15 +313,19 @@ async fn deliver_one_sub(
     Ok(())
 }
 
-/// kinds 匹配：空 = 全部；`prefix.*` 通配（吃任意后缀含多层点）；其余
-/// 精确。容未知 kind（订阅方写了目录里没有的 kind 不报错——不在订阅内
-/// 的直接不匹配）。
+/// kinds 匹配：空 = 全部；`prefix.*` 通配按点分界（前缀之后必须是点——不吃
+/// 只是字符串前缀相同的别的域；点后缀任意层数）；其余精确。容未知 kind（订阅
+/// 方写了目录里没有的 kind 不报错——不在订阅内的直接不匹配）。
 fn kind_matches(kinds: &[String], kind: &str) -> bool {
     if kinds.is_empty() {
         return true;
     }
     kinds.iter().any(|k| match k.strip_suffix(".*") {
-        Some(prefix) => kind.starts_with(prefix) && kind.len() > prefix.len(),
+        // 空前缀（条目 `.*`）= 订阅全部非空 kind（既有行为不变）
+        Some("") => !kind.is_empty(),
+        Some(prefix) => kind
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.')),
         None => k == kind,
     })
 }
@@ -479,6 +483,23 @@ mod tests {
             &s(&["memory.feedback"]),
             "memory.edit_proposed"
         ));
+    }
+
+    /// 通配按点分界：`prefix.*` 只吃以 `prefix.` 开头的 kind——前缀之后不是
+    /// 点的不算同域（`memories.*` 不吃 `memories2.custom`），多层前缀同理；
+    /// 空前缀（条目 `.*`）仍是订阅全部。
+    #[test]
+    fn kind_matches_wildcard_stops_at_the_dot_boundary() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert!(kind_matches(&s(&["memories.*"]), "memories.added"));
+        assert!(
+            !kind_matches(&s(&["memories.*"]), "memories2.custom"),
+            "前缀之后不是点：不是同一个域"
+        );
+        assert!(kind_matches(&s(&["a.b.*"]), "a.b.c.d"));
+        assert!(!kind_matches(&s(&["a.b.*"]), "a.bc.d"));
+        assert!(kind_matches(&s(&[".*"]), "anything.kind"));
+        assert!(!kind_matches(&s(&[".*"]), ""));
     }
 
     /// M69 退避曲线：几何增长（1→base、2→2b、3→4b）+ cap 封顶 + base
