@@ -512,6 +512,16 @@ pub(crate) fn reserved_capture_domain(kind: &str) -> Option<&'static str> {
         .and_then(|head| DOMAINS.iter().map(|d| d.id).find(|id| *id == head))
 }
 
+/// 采集入口拒绝保留域 kind 的应答文案（协议层英文）：回显的 kind 截到
+/// 64 个字符——它来自请求体（采集路由上限 64 MiB），错误正文不跟着放大。
+pub(crate) fn reserved_capture_kind_msg(kind: &str, domain: &str) -> String {
+    let mut shown: String = kind.chars().take(64).collect();
+    if shown.chars().count() < kind.chars().count() {
+        shown.push('…');
+    }
+    format!("kind uses a reserved event domain ({domain}): {shown}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,6 +686,25 @@ mod tests {
                 "lingtai-mcp/src/direct.rs×1",
                 "lingtai-server/src/api/memories.rs×1"
             ]
+        );
+    }
+
+    /// 拒绝文案点名域与 kind；回显的 kind 截到 64 个字符——它来自请求体
+    /// （采集路由上限 64 MiB），错误正文不跟着放大。
+    #[test]
+    fn reserved_capture_kind_msg_names_domain_and_truncates_kind() {
+        let msg = reserved_capture_kind_msg("memories.rolled_back", "memories");
+        assert_eq!(
+            msg,
+            "kind uses a reserved event domain (memories): memories.rolled_back"
+        );
+
+        let long = format!("memories.{}", "x".repeat(300));
+        let msg = reserved_capture_kind_msg(&long, "memories");
+        let head: String = long.chars().take(64).collect();
+        assert_eq!(
+            msg,
+            format!("kind uses a reserved event domain (memories): {head}…")
         );
     }
 }

@@ -308,6 +308,17 @@ async fn capture_rejects_server_owned_event_domains() {
             "kind {kind:?} 的正文应点名域与 kind，得 {text:?}"
         );
     }
+    // 回显截断：超长 kind 的错误正文不跟着放大（kind 来自请求体）
+    let long = format!("memories.{}", "x".repeat(300));
+    let body = format!(r#"{{"kind":"{long}","payload":{{}}}}"#);
+    let resp = post_json(&app, "/api/capture", &body).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "超长 kind 应被拒");
+    let text = body_string(resp.into_body()).await;
+    assert!(
+        text.contains("reserved event domain (memories)") && text.chars().count() < 160,
+        "超长 kind 的错误正文应截断回显，得 {} 个字符",
+        text.chars().count()
+    );
     assert_eq!(count(dir.path(), "events"), e0, "保留域的 kind 零写入");
 
     // writer 自有的 kind 照旧落库：带点 / 大小写与前导空白不折叠的形似值

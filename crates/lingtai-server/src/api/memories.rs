@@ -1071,10 +1071,8 @@ pub(super) async fn capture(
     // 服务端自有的事件域不对采集面开放（writer 冒写的行会进审计、订阅
     // 与投递面）；`transcript` 无点，不在域表里
     if let Some(domain) = super::kind_catalog::reserved_capture_domain(&ev.kind) {
-        return error_response(anyhow::Error::new(CoreError::Invalid(format!(
-            "kind uses a reserved event domain ({domain}): {}",
-            ev.kind
-        ))));
+        let msg = super::kind_catalog::reserved_capture_kind_msg(&ev.kind, domain);
+        return error_response(anyhow::Error::new(CoreError::Invalid(msg)));
     }
     let actor = guard.actor().unwrap_or_else(|| "agent".into());
     // owner 声明只对 transcript 载荷有意义（events 的 payload 键不参与）
