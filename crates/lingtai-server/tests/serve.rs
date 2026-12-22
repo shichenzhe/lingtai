@@ -263,6 +263,66 @@ async fn capture_transcript_lands_in_table() {
     assert_eq!(count(dir.path(), "transcripts"), t0 + 1);
 }
 
+/// 采集面保留服务端自有的事件域：种类目录里的每个 kind、每个裸域名、以及
+/// 目录里还没有的同域 kind 都被拒（400、正文点名域与 kind、零写入）；
+/// writer 自有的 kind（带点、大小写与前导空白不折叠的形似值）照旧落库。
+#[tokio::test]
+async fn capture_rejects_server_owned_event_domains() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    // 目录与域表经端点取（集成测试够不着 serve 的 pub(crate) 常量）
+    let catalog = json_body(get(&app, "/api/events/kinds").await).await;
+    let listed = |key: &str, field: &str| -> Vec<String> {
+        catalog[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v[field].as_str().unwrap().to_string())
+            .collect()
+    };
+    let kinds = listed("kinds", "kind");
+    let domains = listed("domains", "id");
+    assert!(kinds.iter().any(|k| k == "memories.rolled_back"));
+    assert!(domains.iter().any(|d| d == "ingest"));
+
+    let e0 = count(dir.path(), "events");
+    let mut reserved = kinds.clone();
+    reserved.extend(domains.iter().cloned());
+    // 目录里还没有的同域 kind 同样保留——按域判，不按 kind 清单
+    let uncataloged = "memories.probe_not_in_catalog";
+    assert!(!kinds.iter().any(|k| k == uncataloged));
+    reserved.push(uncataloged.to_string());
+    for kind in &reserved {
+        let body = format!(r#"{{"kind":"{kind}","payload":{{"n":1}}}}"#);
+        let resp = post_json(&app, "/api/capture", &body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "kind {kind:?} 应被拒"
+        );
+        let text = body_string(resp.into_body()).await;
+        let domain = kind.split('.').next().unwrap();
+        assert!(
+            text.contains(&format!("reserved event domain ({domain})")) && text.contains(kind),
+            "kind {kind:?} 的正文应点名域与 kind，得 {text:?}"
+        );
+    }
+    assert_eq!(count(dir.path(), "events"), e0, "保留域的 kind 零写入");
+
+    // writer 自有的 kind 照旧落库：带点 / 大小写与前导空白不折叠的形似值
+    for kind in ["tool.done", "Memories.rolled_back", " memories.rolled_back"] {
+        let body = format!(r#"{{"kind":"{kind}","payload":{{"n":1}}}}"#);
+        let resp = post_json(&app, "/api/capture", &body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NO_CONTENT,
+            "kind {kind:?} 应落库"
+        );
+    }
+    assert_eq!(count(dir.path(), "events"), e0 + 3);
+}
+
 #[tokio::test]
 async fn capture_transcript_upserts_per_session() {
     // M2-2：同 (machine, session_id) 重传全量 → 服务端 upsert，只留最新一行

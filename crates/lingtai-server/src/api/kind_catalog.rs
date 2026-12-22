@@ -503,6 +503,15 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
     },
 ];
 
+/// 采集面的保留事件域：kind 首段落在域表里即返回该域（服务端自有的事件
+/// kind 全部在这些域里，采集入口据此拒绝 writer 冒写）。逐字节比对——
+/// 区分大小写、不 trim，与各读面的匹配同口径；`transcript` 无点，不在域表里。
+pub(crate) fn reserved_capture_domain(kind: &str) -> Option<&'static str> {
+    kind.split('.')
+        .next()
+        .and_then(|head| DOMAINS.iter().map(|d| d.id).find(|id| *id == head))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +599,40 @@ mod tests {
             })
             .collect();
         assert!(bad.is_empty(), "中文标题中英混排：{bad:?}");
+    }
+
+    /// 采集面的保留域 = 域表全表：每个域 id 都命中（裸域名 / 带动作）。
+    #[test]
+    fn reserved_capture_domain_covers_every_domain() {
+        for d in DOMAINS {
+            assert_eq!(
+                reserved_capture_domain(d.id),
+                Some(d.id),
+                "裸域名 {:?}",
+                d.id
+            );
+            let dotted = format!("{}.probe", d.id);
+            assert_eq!(reserved_capture_domain(&dotted), Some(d.id), "{dotted}");
+        }
+    }
+
+    /// 不在域表里的首段不保留：`transcript`（无点）与 writer 自有 kind
+    /// （无点 / 带点）放行；形似值（大小写、前导空白）不折叠、照样放行。
+    #[test]
+    fn reserved_capture_domain_leaves_writer_kinds_alone() {
+        for free in [
+            "transcript",
+            "hook",
+            "note",
+            "tool.x",
+            "memories2.x",
+            "",
+            ".x",
+        ] {
+            assert_eq!(reserved_capture_domain(free), None, "{free:?}");
+        }
+        for lookalike in ["Memories.rolled_back", " memories.rolled_back"] {
+            assert_eq!(reserved_capture_domain(lookalike), None, "{lookalike:?}");
+        }
     }
 }

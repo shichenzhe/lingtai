@@ -1172,6 +1172,46 @@ async fn actor_identity_wins_and_header_ignored_in_multi_user_mode() {
     );
 }
 
+/// 采集面保留服务端自有的事件域对每种身份一致：普通用户与超管各发一个
+/// 保留域 kind 都是 400、不落行（判的是 kind 的属主，不是请求者的权限）。
+#[tokio::test]
+async fn capture_reserved_domain_rejected_for_writer_and_admin() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let lt = Arc::clone(&state.lt);
+    let (app, ids) = multi_router(state).await;
+    let recent = lt.store.list_recent_events(500).await.unwrap().len();
+
+    for tok in [&ids.bob, &ids.root] {
+        let resp = req(
+            &app,
+            "POST",
+            "/api/capture",
+            &auth_json(tok),
+            r#"{"kind":"memories.rolled_back","payload":{"memory_id":"01PROBE"}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "保留域 kind 应被拒");
+        let text = body_string(resp).await;
+        assert!(
+            text.contains("reserved event domain (memories)"),
+            "得 {text:?}"
+        );
+    }
+    assert_eq!(
+        lt.store.list_recent_events(500).await.unwrap().len(),
+        recent,
+        "保留域的 kind 零写入"
+    );
+    assert!(
+        lt.store
+            .list_events_by_kind("memories.rolled_back", 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn actor_header_still_effective_in_no_auth_mode() {
     let dir = DataDir::new();

@@ -1053,6 +1053,9 @@ pub(super) async fn list_memories(
 /// `lt:t:` 溯源照常），encode 门下推排除（不可信会话不进提炼）。
 /// transcript payload 可选 `compact`（bool，缺省 false）= 压缩边界的采集：
 /// 落库后留 dream 唤醒标记，提炼不等下一个定时轮。
+/// 非 transcript 事件的 kind 不得落在服务端自有的事件域里（种类目录的
+/// 域表，见 [`super::kind_catalog::reserved_capture_domain`]）——400 零
+/// 写入，超管与无鉴权信任态同拒。
 pub(super) async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -1064,6 +1067,14 @@ pub(super) async fn capture(
     };
     if let Some(d) = system_write_denied(&guard) {
         return d.rest();
+    }
+    // 服务端自有的事件域不对采集面开放（writer 冒写的行会进审计、订阅
+    // 与投递面）；`transcript` 无点，不在域表里
+    if let Some(domain) = super::kind_catalog::reserved_capture_domain(&ev.kind) {
+        return error_response(anyhow::Error::new(CoreError::Invalid(format!(
+            "kind uses a reserved event domain ({domain}): {}",
+            ev.kind
+        ))));
     }
     let actor = guard.actor().unwrap_or_else(|| "agent".into());
     // owner 声明只对 transcript 载荷有意义（events 的 payload 键不参与）
