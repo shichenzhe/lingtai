@@ -3088,6 +3088,181 @@ async fn upsert_by_source_reembed_does_not_touch_recency() {
     server.verify().await;
 }
 
+/// 回滚后内容变了就重嵌（规格 2026-12-22-rollback-reembed §四）：save →
+/// PATCH 之后回滚到改动前的快照——嵌入端点的末次入参是回退后的正文、库内
+/// 向量换成它的；纯状态回退不调、向量不动；端点 500 时回滚仍 200（失败只
+/// 告警），向量留在回退前的。
+#[tokio::test]
+async fn rollback_reembeds_changed_content_over_rest() {
+    /// 「按正文算向量」并按调用顺序记下每次入参的嵌入端点（失败臂也记）；
+    /// `fail` 置真时回 500。
+    #[derive(Clone, Default)]
+    struct RecordingEmbeddings {
+        inputs: Arc<std::sync::Mutex<Vec<String>>>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl wiremock::Respond for RecordingEmbeddings {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let text = request
+                .body_json::<serde_json::Value>()
+                .expect("嵌入请求体是 JSON")["input"][0]
+                .as_str()
+                .expect("嵌入请求的 input[0] 是字符串")
+                .to_string();
+            self.inputs.lock().unwrap().push(text.clone());
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return ResponseTemplate::new(500);
+            }
+            // 二维向量 = 字节和 / 字符数各取模后落在 0.25–0.75 之间（三版正文两两不同）
+            let sum: u32 = text.bytes().map(u32::from).sum();
+            let n = text.chars().count() as u32;
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"index": 0, "embedding": [
+                    0.25 + (sum % 128) as f32 / 255.0,
+                    0.25 + (n % 128) as f32 / 255.0,
+                ]}]
+            }))
+        }
+    }
+    impl RecordingEmbeddings {
+        fn inputs(&self) -> Vec<String> {
+            self.inputs.lock().unwrap().clone()
+        }
+        fn clear(&self) {
+            self.inputs.lock().unwrap().clear();
+        }
+    }
+    async fn vector_of(lt: &Lingtai, id: &str) -> Vec<f32> {
+        lt.store
+            .get_all_vectors()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(v_id, _, _)| v_id == id)
+            .expect("该行有向量行")
+            .2
+    }
+    /// 回滚到版本链上最新一条快照（= 改动前那一刻的状态）。
+    async fn rollback_to_latest(
+        app: &axum::Router,
+        id: &str,
+        actor: Option<&str>,
+    ) -> axum::response::Response {
+        let vs = versions_of(app, id).await;
+        let target = vs.as_array().unwrap().last().unwrap()["version_no"]
+            .as_i64()
+            .unwrap();
+        req_json(
+            app,
+            "POST",
+            &format!("/api/memories/{id}/rollback/{target}"),
+            "",
+            actor,
+        )
+        .await
+    }
+
+    let server = MockServer::start().await;
+    let emb = RecordingEmbeddings::default();
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(emb.clone())
+        .mount(&server)
+        .await;
+    let dir = DataDir::new();
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    let id = add_memory_id(&app, r#"{"type":"episodic","body":"第一版正文内容"}"#).await;
+    assert_eq!(
+        emb.inputs(),
+        ["第一版正文内容"],
+        "夹具前提：save 落库后内联重嵌"
+    );
+    let first = vector_of(&lt, &id).await;
+    // 这份夹具不自动审（没注入自动审策略）：save 落 pending，先显式批准
+    // （v1 = 建行时的待审快照）
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"active"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具前提：批准成功");
+
+    // PATCH 改正文 → 重嵌（既有行为，夹具前提）
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"body":"第二版正文内容"}"#,
+        Some("human:editor"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        emb.inputs(),
+        ["第一版正文内容", "第二版正文内容"],
+        "夹具前提：PATCH 改了正文就重嵌"
+    );
+    let patched = vector_of(&lt, &id).await;
+    assert_ne!(patched, first, "夹具前提：两版正文的向量不同");
+    assert_eq!(
+        versions_of(&app, &id).await.as_array().unwrap().len(),
+        2,
+        "夹具前提：建行待审快照 v1 + 改动前快照 v2"
+    );
+
+    // 回滚到改动前的快照：末次入参是回退后的正文、库内向量换回第一版的
+    let resp = rollback_to_latest(&app, &id, Some("human:reviewer")).await;
+    assert_eq!(resp.status(), StatusCode::OK, "回滚成功");
+    assert_eq!(json_body(resp).await["body"], "第一版正文内容");
+    assert_eq!(
+        emb.inputs().last(),
+        Some(&"第一版正文内容".to_string()),
+        "回滚后重嵌的入参是回退后的正文"
+    );
+    assert_eq!(vector_of(&lt, &id).await, first, "库内向量换回第一版的");
+
+    // 纯状态回退（归档 → 回滚到归档前的快照）：内容没变，不调、向量不动
+    req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"archived"}"#,
+        None,
+    )
+    .await;
+    emb.clear();
+    let resp = rollback_to_latest(&app, &id, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["status"], "active", "归档行已恢复");
+    assert!(emb.inputs().is_empty(), "纯状态回退：不重嵌");
+    assert_eq!(vector_of(&lt, &id).await, first, "纯状态回退：向量不动");
+
+    // 端点 500：PATCH 与回滚都不因嵌入失败而失败，向量留在库里现有的那一条
+    emb.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let resp = req_json(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        r#"{"body":"第三版正文内容"}"#,
+        Some("human:editor"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "PATCH 不因嵌入失败而失败");
+    emb.clear();
+    let resp = rollback_to_latest(&app, &id, Some("human:reviewer")).await;
+    assert_eq!(resp.status(), StatusCode::OK, "回滚不因嵌入失败而失败");
+    assert_eq!(json_body(resp).await["body"], "第一版正文内容");
+    assert_eq!(
+        emb.inputs().last(),
+        Some(&"第一版正文内容".to_string()),
+        "失败臂确实打了嵌入端点"
+    );
+    assert_eq!(vector_of(&lt, &id).await, first, "嵌入失败：向量不动");
+    server.verify().await;
+}
 /// upsert-by-source 的最小请求体（scope 同 upsert_seed），返回应答 JSON。
 async fn push_upsert(
     app: &axum::Router,
