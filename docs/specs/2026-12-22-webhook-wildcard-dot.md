@@ -1,6 +1,6 @@
 # 批 N 十七级：Webhook 通配订阅按点分界（webhook-wildcard-dot）
 
-> 状态：进行中（2026-12-22 开工；分支 `webhook-wildcard-dot`，基线 main `4ca4c67f`）
+> 状态：已收口于分支、未合并、未推送（2026-12-22 开工并收口；分支 `webhook-wildcard-dot`，基线 main `4ca4c67f`；代码尖端 `9bab92e6`）
 > 主题：Webhook 订阅的 `prefix.*` 通配按字符串前缀匹配、不查点边界——订阅 `memories.*` 的端点会收到 `memories2.x` 这类 kind 的事件（采集面写得进来的自定义 kind），而 Web UI 把同一个订阅归在 `memories` 域下。本批让通配在点分界上匹配：`prefix.*` 只命中以 `prefix.` 开头的 kind。
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `4ca4c67f`）
@@ -36,7 +36,7 @@
 
 **集成**（`tests/webhooks.rs`，经真实调度器与 wiremock 假端点）：建订阅（kinds `memories.*`）→ 落一条 `memories.approved` → 经 `POST /api/capture` 落一条 `memories2.custom`（采集面照收——204）→ `tick` → 假端点只收到 `memories.approved` 那一条；游标越过被过滤的那条（照推）。
 
-**变异**：清单见 §六，每条注明被哪条断言杀。**门**：全量门 + accept-m3；浏览器级不跑（不动 `static/` 与 UI 路由）。
+**门**：受影响 crate 的全部测试目标；变异批、全量门、accept-m3 与浏览器级本批都不跑（理由在 §六-4；分级口径见 `docs/testing.md` §3.7）。
 
 ## 五、对标（产品事实取自一手文档，2026-12-22 取页核实原句；RabbitMQ 官网从本机取页超时——没有核到原句，不引）
 
@@ -50,10 +50,20 @@
 
 ## 六、门与审查链
 
-（收口时填）
+**收口于分支尖端 `35ba5445`（代码尖端 `9bab92e6`；2026-12-22）。按验收分级（`docs/testing.md` §3.7——仓库主人 2026-12-22 的指示：「不要为了所谓的质量，每次都跑全量，只在必要时做」）：本批的改动面是一个私有纯函数、调用点唯一（§一-2），只跑受影响 crate 的测试；全量门、accept-m3、浏览器级、变异批、整分支终审都没有跑。**
+
+1. **TDD**（修前实现 `6773a470` 上取红、`9bab92e6` 上取绿；读数 `/tmp/lt-n17-ctrl/t1-*.raw`）：
+   - 单元 `cargo test -q -p lingtai-server --lib kind_matches`：红 `test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 176 filtered out; finished in 0.00s`（`crates/lingtai-server/src/webhook_sched.rs:491:9`「前缀之后不是点：不是同一个域」——修前的行号，同一断言修后在 `crates/lingtai-server/src/webhook_sched.rs:495:9`）→ 绿 `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 176 filtered out; finished in 0.00s`。
+   - 集成 `cargo test -q -p lingtai-server --test webhooks wildcard_subscription`：红 `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.73s`（`crates/lingtai-server/tests/webhooks.rs:871:5`；left `["memories.approved", "memories2.custom"]` / right `["memories.approved"]`）→ 绿 `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.75s`。
+   - 连带 `--test webhooks` 整个测试目标 `test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s`；`cargo fmt --all -- --check` rc=0；`cargo clippy --workspace --all-targets -- -D warnings` rc=0。
+2. **受影响 crate 的全部测试目标**：`cargo test -p lingtai-server --all-targets`（带上两路 PG 测试库与 LDAP 地址）在 `8e4e640c` 上 rc=0——56 个测试目标、753 passed / 0 failed（读数 `/tmp/lt-n17-ctrl/crate-server.raw`）；从 `8e4e640c` 到收口尖端 `35ba5445` 之间只有纯文档提交，没有用例读取它们动的文件。
+3. **审查**：任务审查（sonnet，只读）0 Critical / 0 Important / 2 Minor。Minor-1（`docs/recipes/handoff-im-webhook.md` 的通配句没随动）已补（提交 `8e4e640c`）；Minor-2（「点后为空」边界的断言，审查自评可选加深）不加——它与正向命中走同一条代码路径、修前修后都命中，§四 没列。整分支终审不另派：改动面没到 §3.7 的触发线，任务审查覆盖了本批全部代码与随动文档的 diff。
+4. **没有跑的五项与理由**：变异批——两条核心断言的判别力由第 1 条的红绿对直接给出（修前红、修后绿），其余断言任务审查逐条核过；全量门——主干最近一次全量门是批 N 十六级尖端 `f8635079` 上的 2539 / 0 / 103（`docs/testing.md` §3.1），从那棵树到本批基线 main `4ca4c67f` 之间只有文档提交；accept-m3——不动 serve 启动、REST 核心链、存储后端、快照 / 恢复与检索；浏览器级——不动 `static/` 与 UI 路由；整分支终审——见第 3 条。
 
 ## 七、后续账
 
 - **订阅式形态校验**：`validate_kinds` 对不合形态的条目（`memories*`、`*.created`、`a.**`）是拒还是归一——与批 N 十五级规格 §七-1「kind 卫生」一并做（两者共用一个校验器）。
 - **整域订阅没有显式入口**：Web UI 的分类筛选只是筛选，订阅条目仍是逐个 kind 或手填通配（`webhooks.js` 的提示句「清单里没有的类型填在下方」）；要不要在界面上给出「按域订阅」（填 `<域>.*`）的显式入口，由仓库主人裁。
 - **沿批 N 十五级规格 §七 其余各条**与**批 N 十六级规格 §七 各条**（逐条见那两份规格，本批不重复展开）。
+- **推送前的全量门**：本批没有跑全量门（§六-4）；下一次推送前在当时的尖端跑一次 `scripts/test-all.sh`，顺带重校 `docs/testing.md` §3.1 的全量标准——本批新增单测 1 条、集成 1 条、没有新测试目标，预期 2541 / 103。
+- **「点后为空」边界的断言**（任务审查 Minor-2，可选加深）：kind 恰为 `memories.`（余部只有点）时命中，与正向命中是同一条路径；要不要补一条断言把它锁住，由仓库主人裁。

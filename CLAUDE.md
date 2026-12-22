@@ -34,6 +34,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 ### 测试环境与陷阱
 
+- **按改动面分级验证**（`docs/testing.md` §3.7）：一批只跑它的改动面能弄坏的——新增 / 改动的用例红绿、fmt、clippy、受影响 crate 的 `cargo test -p <crate> --all-targets`。全量 `scripts/test-all.sh` 是**推送前与跨 crate 改动**（store 契约 / 迁移 / types / 工具链）的门，不是每批的步骤；accept-m3、浏览器级、变异核验、整分支终审各按 §3.7 的触发行，修复波次只重跑它动到的面。
 - **PG/LDAP 真库测试**依赖容器（colima dev profile），DSN 缺省值已内置于 test-all.sh——**单容器两库矩阵**：`lingtai-pg17-all`（PG17 三合一 age+pg_search+vector——镜像定义仍带 AGE 扩展，测试矩阵不再使用 AGE 库）@15436 一个实例承载两路 database——`LINGTAI_TEST_PG_DSN`→`/lingtai_tantivy`（tantivy 逃生舱路径）、`LINGTAI_TEST_PGSEARCH_DSN`→`/lingtai_test`（pg_search 主路径）；LDAP 真库矩阵 = `lingtai-openldap-test`@1389（`LINGTAI_TEST_LDAP_URL`，**非常驻**——跑前起、跑完 down，起停见 `environments/ldap/README.md`）。实例级引导（`lingtai_ro` 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做（机器级步骤见项目记忆 lingtai-pg-test-env）。容器环境定义在 `environments/`（`pg17-all/`、`ldap/`、`cluster/`）。
 - **经 test-all.sh 跑时容器未起是响亮红，不是降级**——脚本恒注入并 export 两路 PG DSN 与 LDAP URL，用例的「env 未设即跳过」门不触发（PG 报「已设但连接失败」）；静默跳过（skip-warn、测试数不变）只发生在裸 `cargo test` 且环境变量未设时。跑前用 `docker --context colima-dev ps` 确认容器活着。
 - **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。**中断重跑前先清 lingtai% 库的 idle 客户端后端**（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。另全量跑时勿在同一 15436 实例上并行跑 PG 多臂评测（实证相撞；评测走 sqlite 副本不冲突）——守卫锁本身按 **database** 互斥（PG advisory lock 的键空间是库级的，PG17 实测同实例跨库不互斥），相撞的确切机理未定位。
