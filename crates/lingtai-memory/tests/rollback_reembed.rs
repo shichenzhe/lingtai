@@ -1,18 +1,19 @@
 //! 回滚后向量随之重算（规格 2026-12-22-rollback-reembed §四）：双后端等价矩阵
-//! （SQLite / PG 同一断言集）。回滚成功后一律重嵌——内容回退时嵌入端点恰被调
-//! 一次、入参是回退后的嵌入文本、库内向量换成它的；纯状态回退也调恰一次、向量
-//! 不变；嵌入失败只告警、回滚照常成功；没配 embedder 空转。逐行断言带后端名，
-//! 红了直接看得出是哪一臂。
+//! （SQLite / PG 同一断言集）。回滚成功后一律重嵌、排在索引同步与审计事件之后；
+//! 内容回退 / 纯状态回退 / 嵌入失败 / 没配 embedder / 顺序 / 维度不符各一条，逐行
+//! 断言带后端名，红了直接看得出是哪一臂。
 use lingtai_llm::EmbedCfg;
 use lingtai_memory::Lingtai;
 use lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK;
+use lingtai_search::index::MemFilter;
 use lingtai_search::vector::Embedder;
 use lingtai_store::backend::StoreBackend;
 use lingtai_store::test_support::harness;
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
 
@@ -39,11 +40,16 @@ fn text_vector(text: &str) -> [f32; 2] {
 }
 
 /// 「按文本算向量」的嵌入端点：按 [`text_vector`] 应答，并按调用顺序记下每次
-/// 嵌入的文本（失败臂也记）；`fail` 置真时回 500。
+/// 嵌入的文本（失败臂也记）。三个开关：`fail` 回 500；`wide` 回三维向量（库是
+/// 二维——维度守卫那一支）；`hold_ms` 大于零时扣住应答（顺序那一支——扣住期间
+/// 测试去读索引与审计事件）。`hit` 记下「端点被打到过」。
 #[derive(Clone, Debug, Default)]
 struct TextEmbeddings {
     texts: Arc<Mutex<Vec<String>>>,
     fail: Arc<AtomicBool>,
+    wide: Arc<AtomicBool>,
+    hit: Arc<AtomicBool>,
+    hold_ms: Arc<AtomicU64>,
 }
 
 impl TextEmbeddings {
@@ -53,10 +59,23 @@ impl TextEmbeddings {
 
     fn clear(&self) {
         self.texts.lock().unwrap().clear();
+        self.hit.store(false, Ordering::SeqCst);
     }
 
     fn set_fail(&self, fail: bool) {
         self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    fn set_wide(&self, wide: bool) {
+        self.wide.store(wide, Ordering::SeqCst);
+    }
+
+    fn hit(&self) -> bool {
+        self.hit.load(Ordering::SeqCst)
+    }
+
+    fn hold_for(&self, d: Duration) {
+        self.hold_ms.store(d.as_millis() as u64, Ordering::SeqCst);
     }
 }
 
@@ -70,12 +89,19 @@ impl Respond for TextEmbeddings {
             .expect("嵌入请求的 input[0] 是字符串")
             .to_string();
         self.texts.lock().unwrap().push(text.clone());
+        self.hit.store(true, Ordering::SeqCst);
         if self.fail.load(Ordering::SeqCst) {
             return ResponseTemplate::new(500);
         }
-        ResponseTemplate::new(200).set_body_json(json!({
-            "data": [{"index": 0, "embedding": text_vector(&text)}]
-        }))
+        let mut vector = text_vector(&text).to_vec();
+        if self.wide.load(Ordering::SeqCst) {
+            vector.push(0.5);
+        }
+        ResponseTemplate::new(200)
+            .set_body_json(json!({
+                "data": [{"index": 0, "embedding": vector}]
+            }))
+            .set_delay(Duration::from_millis(self.hold_ms.load(Ordering::SeqCst)))
     }
 }
 
@@ -141,6 +167,24 @@ async fn last_snapshot(lt: &Lingtai, id: &str) -> i64 {
         .expect("版本链至少一条快照")
 }
 
+/// `memories.rolled_back` 事件的条数（最近 10 条里数）。
+async fn rolled_back_count(lt: &Lingtai) -> usize {
+    lt.store
+        .list_events_by_kind(EVENT_MEMORIES_ROLLED_BACK, 10)
+        .await
+        .unwrap()
+        .len()
+}
+
+/// 纯 BM25 检索（不走嵌入端点）是否命中这一行——读的是索引里的内容。
+async fn bm25_hits(lt: &Lingtai, q: &str, id: &str) -> bool {
+    lt.bm25_search(q, &MemFilter::default(), 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .any(|h| h.id == id)
+}
+
 /// 开一份带 embedder 的门面；返回的 TempDir 须先于 `lt` 绑定（后声明者先
 /// 丢弃——库先关、目录后删）。
 async fn open(
@@ -167,6 +211,7 @@ async fn write_embedded(lt: &Lingtai, id: Option<&str>, t: (&str, &str)) -> Stri
     lt.embed_memory(&id).await.unwrap();
     id
 }
+
 /// 内容回退后向量跟着换：正文回退、标题回退各恰调一次、入参是回退后的嵌入
 /// 文本、库内向量换成它的（矩阵：两后端同一断言集）。
 #[tokio::test]
@@ -270,7 +315,8 @@ async fn rollback_reembeds_status_only_reverts_without_changing_the_vector() {
 }
 
 /// 嵌入失败只告警：回滚照常成功、行内容已还原、`memories.rolled_back` 照落
-/// 一条；向量仍是回退前的（留到下次回填）（矩阵）。
+/// 一条；向量仍是回退前的（行原本有向量，回填只补缺行、不碰它——只有强制
+/// 重嵌会修）（矩阵）。
 #[tokio::test]
 async fn rollback_reembed_failure_warns_and_keeps_the_rollback() {
     let h = harness().await;
@@ -300,16 +346,10 @@ async fn rollback_reembed_failure_warns_and_keeps_the_rollback() {
             before,
             "[{name}] 嵌入失败：向量仍是回退前的"
         );
-        let evs = lt
-            .store
-            .list_events_by_kind(EVENT_MEMORIES_ROLLED_BACK, 10)
-            .await
-            .unwrap();
+        let rolled_back = rolled_back_count(&lt).await;
         assert_eq!(
-            evs.len(),
-            1,
-            "[{name}] 审计事件照落一条（实得 {}）",
-            evs.len()
+            rolled_back, 1,
+            "[{name}] 审计事件照落一条（实得 {rolled_back}）"
         );
         emb.set_fail(false);
 
@@ -369,5 +409,104 @@ async fn rollback_backfills_the_vector_when_the_embedder_arrives_later() {
             "[{name}] 回滚顺带补上向量"
         );
         assert_eq!(emb.texts(), [embed_text(T1)], "[{name}] 补向量恰调一次");
+    }
+}
+
+/// 重嵌排在索引同步与审计事件之后：重嵌是回滚里唯一的外部 I/O（嵌入客户端缺省
+/// 总超时 60 秒），端点扣着不回话的时候，索引里已经换回回退后的内容、
+/// `memories.rolled_back` 已经落库；端点回话后向量才换（矩阵）。两个英文词各自
+/// 只出现在一版正文里——BM25 查询按词 OR，共用词会把两版都召回。
+#[tokio::test]
+async fn rollback_syncs_the_index_and_lands_the_audit_event_before_waiting_on_the_embedder() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    let restored = ("标题甲", "正文甲 zebra：回滚后的内容");
+    let withdrawn = ("标题甲", "正文乙 walrus：回滚前被撤回的内容");
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        let id = write_embedded(&lt, None, restored).await;
+        write_embedded(&lt, Some(&id), withdrawn).await;
+        let target = last_snapshot(&lt, &id).await;
+        assert!(
+            bm25_hits(&lt, "walrus", &id).await,
+            "[{name}] 夹具前提：索引里是被撤回的内容"
+        );
+
+        emb.clear();
+        emb.hold_for(Duration::from_secs(5));
+        let rollback = lt.rollback(&id, target, "human:bob");
+        tokio::pin!(rollback);
+        // 跑到嵌入端点被打到为止（端点此刻扣着不回话）
+        while !emb.hit() {
+            tokio::select! {
+                out = &mut rollback => panic!("[{name}] 回滚在嵌入端点回话之前就返回了：{out:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        let held_for = Instant::now();
+        assert!(
+            !bm25_hits(&lt, "walrus", &id).await,
+            "[{name}] 嵌入端点还扣着：索引里已经没有被撤回的内容（BM25 已同步）"
+        );
+        assert!(
+            bm25_hits(&lt, "zebra", &id).await,
+            "[{name}] 嵌入端点还扣着：索引里已是回滚后的内容"
+        );
+        let rolled_back = rolled_back_count(&lt).await;
+        assert_eq!(
+            rolled_back, 1,
+            "[{name}] 嵌入端点还扣着：审计事件已经落库（实得 {rolled_back}）"
+        );
+        // 窗口守卫：上面三次读必须在扣住期内读完——读不完说明机器太慢、读数不可信
+        // （响亮红，不静默放行）
+        assert!(
+            held_for.elapsed() < Duration::from_secs(4),
+            "[{name}] 仪器：扣住期内没读完（{:?}）——放宽 hold 再跑",
+            held_for.elapsed()
+        );
+
+        let out = rollback.await.unwrap();
+        assert_eq!(out.body, restored.1, "[{name}] 回滚已持久：正文已回退");
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            text_vector(&embed_text(restored)),
+            "[{name}] 端点回话后：向量换成回退后文本的"
+        );
+        emb.hold_for(Duration::ZERO);
+    }
+}
+
+/// 端点回的向量维度与库不符（换过嵌入模型）：向量写入被 store 的维度守卫拒绝——
+/// 在回滚这里与端点 500 是同一支：只告警、回滚照常成功、向量不动（矩阵）。
+#[tokio::test]
+async fn rollback_warns_when_the_vector_is_rejected_by_the_dims_guard() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        let id = write_embedded(&lt, None, T1).await;
+        write_embedded(&lt, Some(&id), T2).await;
+        let before = vector_of(&lt, &id).await;
+        assert_eq!(before, text_vector(&embed_text(T2)), "[{name}] 夹具前提");
+
+        emb.set_wide(true);
+        emb.clear();
+        let target = last_snapshot(&lt, &id).await;
+        let out = lt
+            .rollback(&id, target, "human:bob")
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] 维度守卫拒绝不得让回滚失败：{e:#}"));
+        assert_eq!(out.body, T1.1, "[{name}] 回滚已持久：正文已回退");
+        assert_eq!(
+            emb.texts(),
+            [embed_text(T1)],
+            "[{name}] 失败臂确实打了嵌入端点（入参是回退后的文本）"
+        );
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            before,
+            "[{name}] 维度不符：向量仍是回退前的"
+        );
+        emb.set_wide(false);
     }
 }

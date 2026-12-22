@@ -323,8 +323,8 @@ impl<'a> MemoryService<'a> {
     }
 
     /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1），
-    /// 成功后重嵌向量（一律重嵌，失败仅 warn）、同步索引并旁路落
-    /// `memories.rolled_back`（失败语义与并发窗口见 docs/architecture.md）。
+    /// 成功后同步索引、旁路落 `memories.rolled_back`，最后重嵌向量（一律重嵌，
+    /// 失败仅 warn；失败语义与并发窗口见 docs/architecture.md）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
         let before = self.store.memories().get_memory_quiet(id).await?;
         let mem = self
@@ -332,13 +332,6 @@ impl<'a> MemoryService<'a> {
             .memories()
             .rollback_memory(id, version_no, actor)
             .await?;
-        // 回滚是一次内容写，写后重嵌向量（对称落点：PATCH / edit 提案应用）。
-        // 一律重嵌、不拿事务前的读当「内容变没变」的前像——窗口里插进来的写
-        // 会让它误判（见 docs/architecture.md）
-        if let Err(e) = self.hooks.embed_memory(&mem.id).await {
-            tracing::warn!(memory_id = %mem.id, error = %e,
-                "re-embed after rollback failed; vector stale until next backfill");
-        }
         self.hooks.sync_index(&mem);
         self.audit_event(
             EVENT_MEMORIES_ROLLED_BACK,
@@ -351,6 +344,16 @@ impl<'a> MemoryService<'a> {
             }),
         )
         .await;
+        // 回滚是一次内容写，写后重嵌向量（对称落点：PATCH / edit 提案应用）。
+        // 一律重嵌、不拿事务前的读当「内容变没变」的前像——窗口里插进来的写
+        // 会让它误判。排在索引同步与审计事件之后：重嵌是这里唯一的外部 I/O
+        // （嵌入客户端缺省总超时 60 秒），端点挂着时索引一致与审计留痕不受它
+        // 拖累（见 docs/architecture.md）
+        if let Err(e) = self.hooks.embed_memory(&mem.id).await {
+            tracing::warn!(memory_id = %mem.id, error = %e,
+                "re-embed after rollback failed; vector stays at the pre-rollback content \
+                 until re-embedded (lingtai embed --force)");
+        }
         Ok(mem)
     }
 

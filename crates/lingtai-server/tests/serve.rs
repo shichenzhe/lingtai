@@ -3088,10 +3088,9 @@ async fn upsert_by_source_reembed_does_not_touch_recency() {
     server.verify().await;
 }
 
-/// 回滚后一律重嵌（规格 2026-12-22-rollback-reembed §四）：save → PATCH 之后
-/// 回滚到改动前的快照——嵌入端点的末次入参是回退后的正文、库内向量换成它的；
-/// 纯状态回退也调恰一次、向量不变；端点 500 时回滚仍 200（失败只告警），向量
-/// 留在回退前的。
+/// 回滚后一律重嵌（规格 2026-12-22-rollback-reembed §四）：save → PATCH 之后回滚到
+/// 改动前的快照——嵌入端点的末次入参是回退后的正文、库内向量换成它的；纯状态回退
+/// 也调恰一次、向量不变；端点 500 时回滚仍 200（失败只告警），向量留在回退前的。
 #[tokio::test]
 async fn rollback_reembeds_over_rest() {
     /// 「按正文算向量」并按调用顺序记下每次入参的嵌入端点（失败臂也记）；
@@ -3263,6 +3262,7 @@ async fn rollback_reembeds_over_rest() {
     assert_eq!(vector_of(&lt, &id).await, first, "嵌入失败：向量不动");
     server.verify().await;
 }
+
 /// upsert-by-source 的最小请求体（scope 同 upsert_seed），返回应答 JSON。
 async fn push_upsert(
     app: &axum::Router,
