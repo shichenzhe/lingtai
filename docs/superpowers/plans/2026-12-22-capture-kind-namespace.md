@@ -267,10 +267,15 @@ git -C /private/tmp/lt-n15-wt commit -m "feat(server): 采集面保留服务端�
         }
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
         let mut files = Vec::new();
-        rs_files(&crates, &mut files);
+        for entry in std::fs::read_dir(&crates).expect("read_dir") {
+            let src = entry.expect("entry").path().join("src");
+            if src.is_dir() {
+                rs_files(&src, &mut files);
+            }
+        }
         files.sort();
         // 针在运行时拼——源码里不出现连续字面量，本文件不把自己数进去
-        let needle = ["capture", "event("].concat();
+        let needle = ["capture_", "event("].concat();
         let hits: Vec<String> = files
             .iter()
             .filter_map(|f| {
