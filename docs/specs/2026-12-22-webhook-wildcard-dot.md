@@ -1,6 +1,6 @@
 # 批 N 十七级：Webhook 通配订阅按点分界（webhook-wildcard-dot）
 
-> 状态：已收口于分支、未合并、未推送（2026-12-22 开工并收口；分支 `webhook-wildcard-dot`，基线 main `4ca4c67f`；代码尖端 `9bab92e6`）
+> 状态：已合入本地 main、未推送（2026-12-23 快进合并，合并点 `22ccc269`——没有合并提交；代码尖端 `9bab92e6`；分支 `webhook-wildcard-dot`，基线 main `4ca4c67f`；本批按验收分级只跑了受影响 crate 的全部测试目标，合并后没有重跑任何测试）
 > 主题：Webhook 订阅的 `prefix.*` 通配按字符串前缀匹配、不查点边界——订阅 `memories.*` 的端点会收到 `memories2.x` 这类 kind 的事件（采集面写得进来的自定义 kind），而 Web UI 把同一个订阅归在 `memories` 域下。本批让通配在点分界上匹配：`prefix.*` 只命中以 `prefix.` 开头的 kind。
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `4ca4c67f`）
@@ -59,6 +59,8 @@
 2. **受影响 crate 的全部测试目标**：`cargo test -p lingtai-server --all-targets`（带上两路 PG 测试库与 LDAP 地址）在 `8e4e640c` 上 rc=0——56 个测试目标、753 passed / 0 failed（读数 `/tmp/lt-n17-ctrl/crate-server.raw`）；从 `8e4e640c` 到收口尖端 `35ba5445` 之间只有纯文档提交，没有用例读取它们动的文件。
 3. **审查**：任务审查（sonnet，只读）0 Critical / 0 Important / 2 Minor。Minor-1（`docs/recipes/handoff-im-webhook.md` 的通配句没随动）已补（提交 `8e4e640c`）；Minor-2（「点后为空」边界的断言，审查自评可选加深）不加——它与正向命中走同一条代码路径、修前修后都命中，§四 没列。整分支终审不另派：改动面没到 §3.7 的触发线，任务审查覆盖了本批全部代码与随动文档的 diff。
 4. **没有跑的五项与理由**：变异批——两条核心断言的判别力由第 1 条的红绿对直接给出（修前红、修后绿），其余断言任务审查逐条核过；全量门——主干最近一次全量门是批 N 十六级尖端 `f8635079` 上的 2539 / 0 / 103（`docs/testing.md` §3.1），从那棵树到本批基线 main `4ca4c67f` 之间只有文档提交；accept-m3——不动 serve 启动、REST 核心链、存储后端、快照 / 恢复与检索；浏览器级——不动 `static/` 与 UI 路由；整分支终审——见第 3 条。
+
+**合入记档（2026-12-23）**：仓库主人回「合并然后清理」＝放行合并、不推送。main 自本批开工以来没有前进（`4ca4c67f`），`git merge --ff-only` 把分支 7 笔快进带入 main——没有合并提交，main `4ca4c67f` → `22ccc269`，合并树 `39dc30d8a1e252ba7723a5633bf910289cd66a19` 与分支尖端同树；合并后没有重跑任何测试（§六 的读数都在分支尖端上取）。main 领先 origin 254 笔，推送等仓库主人的指令。
 
 ## 七、后续账
 
