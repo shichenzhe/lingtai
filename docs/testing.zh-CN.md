@@ -951,6 +951,28 @@ recency 定稿批（规格 `docs/specs/2026-12-20-recency-creation-anchor.md`）
 - **结构面（计数零增删）**：eval/tests.rs 4678→tests/ 八文件按关注点拆分；sqlite/tests.rs 5355 展平+按域拆 12 文件+backend/tests.rs 去壳（行多重集护栏零内容行丢失）；C③ 夹具同源（store test_support 单点 cfg(any(test, feature="test-util")) 门，pg_facade 删本地同源副本 142 行）。
 - **记档回退**：mcp direct/rest 两层非参数化射程（进程内语义 vs 传输映射，断言集不重合）；E④ 桥桩宏形态污染 crate 根命名空间，观察项回退维持。
 
+### 3.7 批次的验收分级（2026-12-22）
+
+全量是**推送前与跨 crate 改动**的门，不是每批的步骤：一批只跑它的改动面能弄坏的东西。
+
+| 改动 | 每次都跑 | 只在必要时跑 |
+|---|---|---|
+| 任何代码改动 | 新增 / 改动的用例红 → 绿；`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings` | — |
+| 改了 crate X 的生产代码 | `cargo test -p X --all-targets`——动了 `pub` 项的签名或行为时，连带依赖 X 的 crate | — |
+| `lingtai-store` 契约、迁移、`lingtai-types`、workspace 的 `Cargo.toml` 或工具链 | `scripts/test-all.sh` | — |
+| 分支尖端待推送；合并解过冲突或把别的会话的代码带上了 main | — | `scripts/test-all.sh`，在那个尖端上跑一次 |
+| serve 启动、REST 核心链、存储后端、快照 / 恢复、检索 | — | `scripts/accept-m3.sh` 一次 |
+| `static/`、`/app` / `/static` / `/login` 路由、OAuth 授权流 | — | `scripts/ui-verify.sh` 一次 |
+| LLM prompt、解析规则、检索可见性、注入类改动 | — | 真模型行为门 |
+| 没有修前红读数就加上的断言（修复波次里补的）；时序 / 并发 / 条件更新类断言 | — | 对这条断言守的那几行做变异核验——就在批次工作树里做，不另开检出与缓存 |
+| 动了事务、并发、鉴权、检索可见性或 prompt；生产代码改动超过约 150 行；任务审查提了 Important | — | 整分支终审（否则任务审查就是唯一的审查） |
+
+修复波次只重跑它动到的面：文档 → 不重跑；测试 → 那几个测试目标；生产代码 → 那个 crate。尖端前进不触发变异核验从基线重跑。
+
+一次全量的代价（2026-12-22，内容回退后向量随之重算批的尖端，起跑瞬间宿主 load1 190.91）：643 秒——编译与链接约 287 秒、103 个测试二进制的执行 320 秒、examples / clippy / fmt 35 秒。没有哪条用例要跑几分钟；最慢的二进制是 `lingtai_store` 单测（45 秒 / 308 例）、`pg_facade`（33 秒 / 21 例）、`mcp_stateless`（23 秒 / 21 例）、`rollback_reembed`（21 秒 / 7 例）。按 crate：lingtai-server 约 100 秒、lingtai-memory 80 秒、lingtai-cli 47 秒、lingtai-store 45 秒、lingtai-dream 26 秒。
+
+构建缓存：整条批次链共用一个工作树与一个 `CARGO_TARGET_DIR`（约 35 GB，超过约 60 GB 时清一次），不再一批一对。
+
 ## 4. 验收脚本体系
 
 里程碑验收锁定端到端行为；契约条款本体见 [frozen-contracts.md](frozen-contracts.zh-CN.md)。活跃验收面为 §4.1 列出的四个脚本；原归档面已按解冻裁定全数删除（§4.2）。

@@ -956,6 +956,28 @@ Representative families from later milestones (summary granularity; assertion de
 - **Structural face (zero count change)**: eval/tests.rs 4678 → a tests/ directory of eight files split by concern; sqlite/tests.rs 5355 flattened + split into 12 domain files + backend/tests.rs unshelled (line-multiset guardrail, zero content lines lost); the C③ fixture convergence (a store test_support single point behind the cfg(any(test, feature="test-util")) gate, pg_facade's 142-line local copy deleted).
 - **Recorded fallbacks**: mcp direct/rest are two layers outside the parameterization scope (in-process semantics vs transport mapping, disjoint assertion sets); the E④ bridge-stub macro form would pollute the crate root namespace — the observation item falls back as recorded.
 
+### 3.7 Verification tiers for a batch (2026-12-22)
+
+The full suite is a pre-push and cross-crate gate, not a per-batch step: a batch runs what its change can break.
+
+| Change | Every time | Only when needed |
+|---|---|---|
+| Any code change | new / changed tests red → green; `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings` | — |
+| Production code in crate X | `cargo test -p X --all-targets` — plus the crates that depend on X when a `pub` item's signature or behaviour changed | — |
+| `lingtai-store` contract, a migration, `lingtai-types`, workspace `Cargo.toml` or toolchain | `scripts/test-all.sh` | — |
+| A tip about to be pushed; a merge that resolved conflicts or brought another session's code onto main | — | `scripts/test-all.sh`, once on that tip |
+| Serve start-up, the core REST chain, a store backend, snapshot / restore, search | — | `scripts/accept-m3.sh`, once |
+| `static/`, the `/app` / `/static` / `/login` routes, the OAuth consent flow | — | `scripts/ui-verify.sh`, once |
+| An LLM prompt, a parse rule, retrieval visibility, an injection | — | a behaviour gate on a real model |
+| An assertion added without a failing-first reading (a fix-round addition); an ordering / concurrency / conditional-update assertion | — | a mutation check on the lines that assertion guards — applied in the batch worktree, no second checkout or cache |
+| Transactions, concurrency, auth, retrieval visibility or prompts touched; more than about 150 lines of production diff; the task review raised an Important finding | — | the whole-branch final review (otherwise the task review is the only review) |
+
+A fix round re-runs only what the fix touches: docs → nothing; tests → those test targets; production code → that crate. A tip that moved does not restart a mutation check from baseline.
+
+What one full run costs (2026-12-22, rollback-reembed tip, host load1 190.91 at launch): 643 s — about 287 s of compile and link, 320 s of test execution across 103 binaries, 35 s for examples / clippy / fmt. No single case takes minutes; the slowest binaries are the `lingtai_store` unit tests (45 s / 308 cases), `pg_facade` (33 s / 21), `mcp_stateless` (23 s / 21) and `rollback_reembed` (21 s / 7). By crate: lingtai-server about 100 s, lingtai-memory 80 s, lingtai-cli 47 s, lingtai-store 45 s, lingtai-dream 26 s.
+
+Build caches: one worktree and one `CARGO_TARGET_DIR` for the whole batch chain (about 35 GB; prune when it passes about 60 GB) instead of one pair per batch.
+
 ## 4. Acceptance script system
 
 Milestone acceptance locks end-to-end behavior; the contract clauses themselves live in [frozen-contracts.md](frozen-contracts.md). The active acceptance surface is the four scripts listed in §4.1; the former archive was deleted in full under the unfreeze ruling (§4.2).
