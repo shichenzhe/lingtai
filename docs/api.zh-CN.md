@@ -426,7 +426,7 @@ HTTP/1.1 409 Conflict
 
 **webhooks**：
 
-- `POST /api/webhooks {url, kinds?, secret?}` 建订阅（url 须为 http/https、≤2048 字符；`kinds` 条目是事件 kind 或 `prefix.*` 通配，每条 ≤128 字符——缺省或为空 = 订阅全部 kind；显式 secret 须 ≥16 字符，不传则服务端生成 32 字节 hex，且仅在 201 响应中出现**一次**）；
+- `POST /api/webhooks {url, kinds?, secret?}` 建订阅（url 须为 http/https、≤2048 字符；`kinds` 条目是事件 kind 或 `prefix.*` 通配（通配按点分界：`prefix.*` 只匹配以 `prefix.` 开头的 kind，`memories.*` 不吃 `memories2.x`；点后缀可以还有多层——2026-12-22 起），每条 ≤128 字符——缺省或为空 = 订阅全部 kind；显式 secret 须 ≥16 字符，不传则服务端生成 32 字节 hex，且仅在 201 响应中出现**一次**）；
 - `GET` 列全部订阅 `{id, url, kinds, enabled, last_delivered_id, created_at, secret_tail}`，secret 脱敏为 `secret_tail`（尾 4 位）；
 - `PATCH {url?, kinds?, enabled?}` 部分更新（未传不动）并答 200 + 行；`DELETE` 删除——204；两者未知 id 都答 404；
 - 审计 `webhook.created/updated/deleted`；payload 永不含 secret；

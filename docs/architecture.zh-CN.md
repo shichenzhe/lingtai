@@ -571,7 +571,7 @@ webhooks (                        -- v19：事件外发订阅
   url TEXT NOT NULL,
   secret TEXT NOT NULL,           -- 明文行存：HMAC 共享密钥须送达接收方，
                                   --   脱敏边界在管理面
-  kinds TEXT NOT NULL DEFAULT '[]',  -- JSON 数组（空 = 全部，prefix.* 通配）
+  kinds TEXT NOT NULL DEFAULT '[]',  -- JSON 数组（空 = 全部，prefix.* 通配按点分界）
   enabled INTEGER NOT NULL DEFAULT 1,
   last_delivered_id TEXT NOT NULL DEFAULT '',  -- 投递游标（create 锚定当时最大
                                   --   event id——新订阅从创建时刻起不回放历史）
@@ -625,7 +625,7 @@ conflicts (                       -- v22：矛盾裁决队列
 | v16 | user_tokens 多 token 表——users.token_hash 单列搬入为首行（label='migrated'）后去列（SQLite 走重建表：内联 UNIQUE 列不可 DROP）；认证等值查改 user_tokens JOIN users（旧 token 升级无感） |
 | v17 | user_tokens 加 `expires_at` 到期列（TEXT RFC3339，NULL = 永久——纯加列 ALTER，双后端同形）；认证 JOIN 增 `(expires_at IS NULL OR expires_at > now)`——过期 token 与未知 token 同答 401 |
 | v18 | entity_aliases 实体别名表——`UNIQUE(scope, alias)`、alias 存归一形态、canonical_id 外键锚 entities、source 写者标记（列语义见 §3.1 DDL）；纯增量零回填——既有查询路径零变化（零漂移；三级判同语义见 §7 entity pass） |
-| v19 | webhooks 事件外发订阅表——url/secret/kinds JSON 数组（空 = 全部，`prefix.*` 通配）/enabled/last_delivered_id 投递游标（列语义见 §3.1 DDL）；纯增量零回填 |
+| v19 | webhooks 事件外发订阅表——url/secret/kinds JSON 数组（空 = 全部，`prefix.*` 通配按点分界）/enabled/last_delivered_id 投递游标（列语义见 §3.1 DDL）；纯增量零回填 |
 | v20 | transcripts 加 `purged_at` tombstone 列（语义见 §7.8 保留块） |
 | v21 | memories 加 `expires_at` TTL 列 + `idx_memories_ttl` 部分索引（语义见 §7.8 TTL 块） |
 | v22 | transcripts 加 `untrusted` 标记位 + conflicts 矛盾裁决表（语义见 §7.8 不可信隔离块与 §8.2） |

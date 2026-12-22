@@ -425,7 +425,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 
 **Webhooks**:
 
-- `POST /api/webhooks {url, kinds?, secret?}` creates a subscription (url must be http/https, ≤2048 chars; `kinds` entries are event kinds or `prefix.*` wildcards, each ≤128 chars — omitted or empty subscribes to every kind; an explicit secret needs ≥16 chars — absent means a server-generated 32-byte hex secret, visible **once** in the 201 response);
+- `POST /api/webhooks {url, kinds?, secret?}` creates a subscription (url must be http/https, ≤2048 chars; `kinds` entries are event kinds or `prefix.*` wildcards (a wildcard matches at a dot boundary: `prefix.*` matches only kinds that start with `prefix.`, so `memories.*` does not match `memories2.x`; the part after the dot may hold further dots — since 2026-12-22), each ≤128 chars — omitted or empty subscribes to every kind; an explicit secret needs ≥16 chars — absent means a server-generated 32-byte hex secret, visible **once** in the 201 response);
 - `GET` lists all subscriptions as `{id, url, kinds, enabled, last_delivered_id, created_at, secret_tail}` with the secret masked to `secret_tail` (last 4 chars);
 - `PATCH {url?, kinds?, enabled?}` partial-updates (absent keeps) and answers 200 + the row; `DELETE` removes — 204; both answer 404 on an unknown id;
 - audited `webhook.created/updated/deleted`; payloads never contain the secret;

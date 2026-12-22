@@ -642,7 +642,7 @@ webhooks (                        -- v19: event-delivery subscriptions
   url TEXT NOT NULL,
   secret TEXT NOT NULL,           -- plaintext row: an HMAC shared secret must reach the
                                   --   receiver, masking lives at the management face
-  kinds TEXT NOT NULL DEFAULT '[]',  -- JSON array (empty = all kinds, prefix.* wildcards)
+  kinds TEXT NOT NULL DEFAULT '[]',  -- JSON array (empty = all kinds, dot-boundary prefix.* wildcards)
   enabled INTEGER NOT NULL DEFAULT 1,
   last_delivered_id TEXT NOT NULL DEFAULT '',  -- delivery cursor (create anchors at the
                                   --   then-max event id - new subscriptions start from
@@ -699,7 +699,7 @@ conflicts (                       -- v22: the conflict adjudication queue
 | v16 | user_tokens multi-token table — the users.token_hash single column moves in as the first row (label='migrated') then the column is dropped (SQLite goes through a table rebuild: an inline-UNIQUE column cannot be DROPped); the auth equality lookup becomes user_tokens JOIN users (old tokens upgrade imperceptibly) |
 | v17 | user_tokens gains the `expires_at` expiry column (TEXT RFC3339, NULL = permanent — a pure additive ALTER, both backends); the auth JOIN adds `(expires_at IS NULL OR expires_at > now)` — an expired token answers 401 the same as an unknown one |
 | v18 | entity_aliases entity-alias table — `UNIQUE(scope, alias)`, alias stored in normalized form, canonical_id foreign-keyed to entities, source writer marker (column semantics in the §3.1 DDL); pure additive, zero backfill — existing query paths unchanged (zero drift; the three-level same-judgment semantics live in §7's entity pass) |
-| v19 | webhooks event-delivery subscription table — url/secret/kinds JSON array (empty = all, `prefix.*` wildcard)/enabled/last_delivered_id delivery cursor (column semantics in the §3.1 DDL); pure additive, zero backfill |
+| v19 | webhooks event-delivery subscription table — url/secret/kinds JSON array (empty = all, dot-boundary `prefix.*` wildcard)/enabled/last_delivered_id delivery cursor (column semantics in the §3.1 DDL); pure additive, zero backfill |
 | v20 | transcripts gains the `purged_at` tombstone column (semantics in the §7.8 retention block) |
 | v21 | memories gains the `expires_at` TTL column + the `idx_memories_ttl` partial index (semantics in the §7.8 TTL block) |
 | v22 | transcripts gains the `untrusted` flag + the conflicts adjudication table (semantics in the §7.8 untrusted block and §8.2) |
