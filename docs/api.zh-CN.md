@@ -124,7 +124,7 @@
 **capture**（`POST /api/capture`）——transcripts 归档在请求者名下（未鉴权与单 token 形态下恒为 `"default"`，payload 中的 owner 字段被忽略——超管除外，见下文「超管通道」）：
 
 - `kind="transcript"` 时 payload 为 `{machine, project, session_id, agent, content, at?, owner?, untrusted?, compact?}`（前五必填；可选 `at` = RFC3339 事件时间，缺省服务端墙钟，非法 → 400 零写入）；
-- 其它 `kind` 的事件以请求者本人的名义追加进底账（payload 自由形态，actor = 请求者）。2026-12-22 起 kind 的首个点分段落在服务端自有的事件域里（种类目录的 16 个域：`memories` / `memory` / `dream` / …；按域表派生——目录里还没有的同域 kind 同样拒）即拒：`400`、正文 `{"error": "kind uses a reserved event domain (<域>): <kind>"}`、零写入，对任何请求者一致（超管与无鉴权信任态同拒）。比对逐字节（区分大小写、不 trim）：`Memories.rolled_back` 仍是 writer 自有的 kind；
+- 其它 `kind` 的事件以请求者本人的名义追加进底账（payload 自由形态，actor = 请求者）。2026-12-22 起 kind 的首个点分段落在服务端自有的事件域里（种类目录的 16 个域：`memories` / `memory` / `dream` / …；按域表派生——目录里还没有的同域 kind 同样拒）即拒：`400`、正文 `{"error": "kind uses a reserved event domain (<域>): <kind>"}`（回显的 kind 截到 64 个字符）、零写入，对任何请求者一致（超管与无鉴权信任态同拒）。比对逐字节（区分大小写、不 trim）：`Memories.rolled_back` 仍是 writer 自有的 kind；
 - 可选 `untrusted` 布尔（缺省 false）即外部上下文标记：落库、读面与 `lt:t:` 溯源不受影响；dream encode 门**与** transcript 段检索召回（段索引/段向量守卫）都将其排除（防污染）；
 - 可选 `compact`（布尔，缺省 false）标记这次采集来自压缩边界（PreCompact hook 的登记）：行落库后 serve 写 dream_state 键 `wk:dream`，dream 调度循环取到标记即开一轮提炼（最坏约 13 秒后；上一轮开轮不满一分钟时要等满一分钟，上一轮仍在跑时要等它结束且满一分钟），不等 `[dream] schedule_secs`；`schedule_secs` 不大于 60 秒时不会有唤醒轮、由定时轮在 `schedule_secs` 内取走；旧 serve 忽略该键
 - 它是 payload 键而非配置键，且只有采集面能设——`session ingest` 无旗标，`POST /api/transcripts` 恒写 `false`。

@@ -14,7 +14,7 @@
 
 - 保留域单源 = `crates/lingtai-server/src/api/kind_catalog.rs` 的 `DOMAINS`；判定按域（kind 首段）派生，不手抄 kind 清单。
 - 判定逐字节比对：区分大小写、不 trim；`transcript` 不特判（无点，首段不在域表里）。
-- 拒绝 = 400 + `{"error": "kind uses a reserved event domain (<域>): <kind>"}`，零写入；超管与无鉴权信任态同拒；不落拒绝事件。
+- 拒绝 = 400 + `{"error": "kind uses a reserved event domain (<域>): <kind>"}`，零写入；超管与无鉴权信任态同拒；不落拒绝事件；回显的 kind 截到 64 个字符（它来自请求体——采集路由上限 64 MiB，错误正文不跟着放大）。
 - `capture_event` 保持 `pub`、签名与行为不变；`crates/*/src` 下 `capture_event(` 恰两处（定义与 serve 的调用）。
 - 注释：rustdoc ≤3 行（是什么 + 非显然为什么）；不写里程碑编号考古注释。
 - 每条重命令显式带 `CARGO_TARGET_DIR=/private/tmp/lt-n15-target`（变异检出用 `/private/tmp/lt-n15-mut-target`）；git 一律 `git -C /private/tmp/lt-n15-wt`。PG 测试 DSN 只放本机不入库的文件，不进任何提交物。
@@ -24,13 +24,14 @@
 ---
 
 
-### Task 1: 判定函数与单元用例（`kind_catalog.rs`）
+### Task 1: 判定函数、应答文案与单元用例（`kind_catalog.rs`）
 
 **Files:**
-- Modify: `crates/lingtai-server/src/api/kind_catalog.rs`（`reserved_capture_domain` + 测试模块 +2）
+- Modify: `crates/lingtai-server/src/api/kind_catalog.rs`（`reserved_capture_domain`、`reserved_capture_kind_msg` + 测试模块 +3）
 
 **Interfaces:**
 - Produces: `pub(crate) fn reserved_capture_domain(kind: &str) -> Option<&'static str>`——kind 首段落在 `DOMAINS` 里时返回该域 id，否则 `None`（Task 2 的采集 handler 调用；Task 3 的静态守卫同文件）
+- Produces: `pub(crate) fn reserved_capture_kind_msg(kind: &str, domain: &str) -> String`——拒绝文案（协议层英文；回显的 kind 截到 64 个字符，截了补 `…`）
 
 - [ ] **Step 1: 写失败用例**（`mod tests` 末尾——`catalog_zh_titles_do_not_mix_languages` 之后、模块闭合 `}` 之前）
 
@@ -39,7 +40,12 @@
     #[test]
     fn reserved_capture_domain_covers_every_domain() {
         for d in DOMAINS {
-            assert_eq!(reserved_capture_domain(d.id), Some(d.id), "裸域名 {:?}", d.id);
+            assert_eq!(
+                reserved_capture_domain(d.id),
+                Some(d.id),
+                "裸域名 {:?}",
+                d.id
+            );
             let dotted = format!("{}.probe", d.id);
             assert_eq!(reserved_capture_domain(&dotted), Some(d.id), "{dotted}");
         }
@@ -49,12 +55,39 @@
     /// （无点 / 带点）放行；形似值（大小写、前导空白）不折叠、照样放行。
     #[test]
     fn reserved_capture_domain_leaves_writer_kinds_alone() {
-        for free in ["transcript", "hook", "note", "tool.x", "memories2.x", "", ".x"] {
+        for free in [
+            "transcript",
+            "hook",
+            "note",
+            "tool.x",
+            "memories2.x",
+            "",
+            ".x",
+        ] {
             assert_eq!(reserved_capture_domain(free), None, "{free:?}");
         }
         for lookalike in ["Memories.rolled_back", " memories.rolled_back"] {
             assert_eq!(reserved_capture_domain(lookalike), None, "{lookalike:?}");
         }
+    }
+
+    /// 拒绝文案点名域与 kind；回显的 kind 截到 64 个字符——它来自请求体
+    /// （采集路由上限 64 MiB），错误正文不跟着放大。
+    #[test]
+    fn reserved_capture_kind_msg_names_domain_and_truncates_kind() {
+        let msg = reserved_capture_kind_msg("memories.rolled_back", "memories");
+        assert_eq!(
+            msg,
+            "kind uses a reserved event domain (memories): memories.rolled_back"
+        );
+
+        let long = format!("memories.{}", "x".repeat(300));
+        let msg = reserved_capture_kind_msg(&long, "memories");
+        let head: String = long.chars().take(64).collect();
+        assert_eq!(
+            msg,
+            format!("kind uses a reserved event domain (memories): {head}…")
+        );
     }
 ```
 
@@ -74,12 +107,22 @@ pub(crate) fn reserved_capture_domain(kind: &str) -> Option<&'static str> {
         .next()
         .and_then(|head| DOMAINS.iter().map(|d| d.id).find(|id| *id == head))
 }
+
+/// 采集入口拒绝保留域 kind 的应答文案（协议层英文）：回显的 kind 截到
+/// 64 个字符——它来自请求体（采集路由上限 64 MiB），错误正文不跟着放大。
+pub(crate) fn reserved_capture_kind_msg(kind: &str, domain: &str) -> String {
+    let mut shown: String = kind.chars().take(64).collect();
+    if shown.chars().count() < kind.chars().count() {
+        shown.push('…');
+    }
+    format!("kind uses a reserved event domain ({domain}): {shown}")
+}
 ```
 
 - [ ] **Step 4: 跑绿**
 
 Run: `cd /private/tmp/lt-n15-wt && CARGO_TARGET_DIR=/private/tmp/lt-n15-target cargo test -p lingtai-server --lib kind_catalog::tests`
-Expected: `test result: ok.`（既有 5 条 + 新 2 条 = 7 条通过）
+Expected: `test result: ok.`（既有 5 条 + 新 3 条 = 8 条通过）
 
 - [ ] **Step 5: fmt**（clippy 与提交并入 Task 2 的 Step 5——判定函数在接线之前是死代码，`-D warnings` 下 `dead_code` 必红；不为中间态加 `#[allow]`。裁定 R-15-2）
 
@@ -134,7 +177,11 @@ async fn capture_rejects_server_owned_event_domains() {
     for kind in &reserved {
         let body = format!(r#"{{"kind":"{kind}","payload":{{"n":1}}}}"#);
         let resp = post_json(&app, "/api/capture", &body).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "kind {kind:?} 应被拒");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "kind {kind:?} 应被拒"
+        );
         let text = body_string(resp.into_body()).await;
         let domain = kind.split('.').next().unwrap();
         assert!(
@@ -142,13 +189,28 @@ async fn capture_rejects_server_owned_event_domains() {
             "kind {kind:?} 的正文应点名域与 kind，得 {text:?}"
         );
     }
+    // 回显截断：超长 kind 的错误正文不跟着放大（kind 来自请求体）
+    let long = format!("memories.{}", "x".repeat(300));
+    let body = format!(r#"{{"kind":"{long}","payload":{{}}}}"#);
+    let resp = post_json(&app, "/api/capture", &body).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "超长 kind 应被拒");
+    let text = body_string(resp.into_body()).await;
+    assert!(
+        text.contains("reserved event domain (memories)") && text.chars().count() < 160,
+        "超长 kind 的错误正文应截断回显，得 {} 个字符",
+        text.chars().count()
+    );
     assert_eq!(count(dir.path(), "events"), e0, "保留域的 kind 零写入");
 
     // writer 自有的 kind 照旧落库：带点 / 大小写与前导空白不折叠的形似值
     for kind in ["tool.done", "Memories.rolled_back", " memories.rolled_back"] {
         let body = format!(r#"{{"kind":"{kind}","payload":{{"n":1}}}}"#);
         let resp = post_json(&app, "/api/capture", &body).await;
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT, "kind {kind:?} 应落库");
+        assert_eq!(
+            resp.status(),
+            StatusCode::NO_CONTENT,
+            "kind {kind:?} 应落库"
+        );
     }
     assert_eq!(count(dir.path(), "events"), e0 + 3);
 }
@@ -178,7 +240,10 @@ async fn capture_reserved_domain_rejected_for_writer_and_admin() {
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "保留域 kind 应被拒");
         let text = body_string(resp).await;
-        assert!(text.contains("reserved event domain (memories)"), "得 {text:?}");
+        assert!(
+            text.contains("reserved event domain (memories)"),
+            "得 {text:?}"
+        );
     }
     assert_eq!(
         lt.store.list_recent_events(500).await.unwrap().len(),
@@ -213,20 +278,18 @@ Expected: 两条新用例 FAILED——`capture_rejects_server_owned_event_domain
 **`crates/lingtai-server/src/api/memories.rs`——`system_write_denied` 判定之后、`let actor = …` 之前**
 
 ```rust
-        // 服务端自有的事件域不对采集面开放（writer 冒写的行会进审计、订阅
-        // 与投递面）；`transcript` 无点，不在域表里
-        if let Some(domain) = super::kind_catalog::reserved_capture_domain(&ev.kind) {
-            return error_response(anyhow::Error::new(CoreError::Invalid(format!(
-                "kind uses a reserved event domain ({domain}): {}",
-                ev.kind
-            ))));
-        }
+    // 服务端自有的事件域不对采集面开放（writer 冒写的行会进审计、订阅
+    // 与投递面）；`transcript` 无点，不在域表里
+    if let Some(domain) = super::kind_catalog::reserved_capture_domain(&ev.kind) {
+        let msg = super::kind_catalog::reserved_capture_kind_msg(&ev.kind, domain);
+        return error_response(anyhow::Error::new(CoreError::Invalid(msg)));
+    }
 ```
 
 - [ ] **Step 4: 跑绿**
 
 Run: `cd /private/tmp/lt-n15-wt && CARGO_TARGET_DIR=/private/tmp/lt-n15-target cargo test -p lingtai-server --test serve --test acl_matrix capture_`
-Expected: 5 条通过（既有 3 + 新 2）
+Expected: 9 条通过（acl_matrix 1 + serve 8：既有 7 + 新 2）
 
 - [ ] **Step 5: fmt / clippy / 提交**
 
@@ -281,14 +344,15 @@ git -C /private/tmp/lt-n15-wt commit -m "feat(server): 采集面保留服务端�
             .filter_map(|f| {
                 let src = std::fs::read_to_string(f).expect("read_to_string");
                 let n = src.matches(needle.as_str()).count();
-                (n > 0).then(|| {
-                    format!("{}×{n}", f.strip_prefix(&crates).expect("前缀").display())
-                })
+                (n > 0).then(|| format!("{}×{n}", f.strip_prefix(&crates).expect("前缀").display()))
             })
             .collect();
         assert_eq!(
             hits,
-            ["lingtai-mcp/src/direct.rs×1", "lingtai-server/src/api/memories.rs×1"]
+            [
+                "lingtai-mcp/src/direct.rs×1",
+                "lingtai-server/src/api/memories.rs×1"
+            ]
         );
     }
 ```
@@ -296,7 +360,7 @@ git -C /private/tmp/lt-n15-wt commit -m "feat(server): 采集面保留服务端�
 - [ ] **Step 2: 跑绿**（守卫钉的是基线既有事实——基线上就该绿；变异核验证明它有判别力）
 
 Run: `cd /private/tmp/lt-n15-wt && CARGO_TARGET_DIR=/private/tmp/lt-n15-target cargo test -p lingtai-server --lib kind_catalog::tests`
-Expected: `test result: ok.`（8 条通过）
+Expected: `test result: ok.`（9 条通过）
 
 - [ ] **Step 3: fmt / clippy / 提交**
 
@@ -424,7 +488,7 @@ git -C /private/tmp/lt-n15-wt commit -m "docs: 批 N 十五级文档——api �
 |---|---|---|
 | S-M1 | handler 去掉保留域判定（回到基线行为） | `capture_rejects_server_owned_event_domains`、`capture_reserved_domain_rejected_for_writer_and_admin` |
 | S-M2 | handler 的 `CoreError::Invalid` → `CoreError::Stale`（409） | 同上两条（状态码断言） |
-| S-M3 | handler 文案去掉域名 | 同上两条（正文断言） |
+| S-M3 | handler 把错误的域传给文案（正文点名别的域） | 同上两条（正文断言） |
 | S-M4 | 判定函数手抄两个域（`memories` / `memory`） | `reserved_capture_domain_covers_every_domain` |
 | S-M5 | 判定函数拿整串 kind 比域 id | `reserved_capture_domain_covers_every_domain`（`<域>.probe`） |
 | S-M6 | 判定函数改按目录的精确 kind 清单 | `reserved_capture_domain_covers_every_domain`（裸域名 / `<域>.probe`）、`capture_rejects_server_owned_event_domains`（裸域名 / 目录外同域 kind） |
@@ -432,7 +496,10 @@ git -C /private/tmp/lt-n15-wt commit -m "docs: 批 N 十五级文档——api �
 | S-M8 | 判定函数先 trim | 同上两条（前导空白） |
 | S-M9 | 静态守卫的扫描面缩到 `lingtai-server/src` | `capture_event_has_a_single_production_call_site` |
 | S-M10 | 在 `crates/lingtai-cli/src/lib.rs` 加一行含 `capture_event(` 的注释 | `capture_event_has_a_single_production_call_site` |
-| S-M11 | handler 的判定只在 transcript 分支生效 | `capture_rejects_server_owned_event_domains` |
+| S-M11 | handler 的判定只在 transcript 分支生效 | 同上两条 |
+| S-M12 | handler 绕开文案构造函数（原样回显 kind、不截断） | `capture_rejects_server_owned_event_domains`（超长 kind 的正文截断断言） |
+| S-M13 | 文案构造函数不截断 | `reserved_capture_kind_msg_names_domain_and_truncates_kind`、`capture_rejects_server_owned_event_domains` |
+| S-M14 | 文案构造函数截断位数错（63） | `reserved_capture_kind_msg_names_domain_and_truncates_kind` |
 
 - [ ] **Step 2: 全量门**
 
