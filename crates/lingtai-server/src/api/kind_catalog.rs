@@ -635,4 +635,47 @@ mod tests {
             assert_eq!(reserved_capture_domain(lookalike), None, "{lookalike:?}");
         }
     }
+
+    /// `capture_event` 的生产调用点唯一 = serve 的采集 handler（保留域的
+    /// 判定在那里）：`crates/*/src` 下恰两处——定义与调用。测试与示例
+    /// 目录不在扫描面里。
+    #[test]
+    fn capture_event_has_a_single_production_call_site() {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&crates).expect("read_dir") {
+            let src = entry.expect("entry").path().join("src");
+            if src.is_dir() {
+                rs_files(&src, &mut files);
+            }
+        }
+        files.sort();
+        // 针在运行时拼——源码里不出现连续字面量，本文件不把自己数进去
+        let needle = ["capture_", "event("].concat();
+        let hits: Vec<String> = files
+            .iter()
+            .filter_map(|f| {
+                let src = std::fs::read_to_string(f).expect("read_to_string");
+                let n = src.matches(needle.as_str()).count();
+                (n > 0).then(|| format!("{}×{n}", f.strip_prefix(&crates).expect("前缀").display()))
+            })
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                "lingtai-mcp/src/direct.rs×1",
+                "lingtai-server/src/api/memories.rs×1"
+            ]
+        );
+    }
 }
