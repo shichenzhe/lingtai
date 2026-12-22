@@ -1,6 +1,6 @@
 # 批 N 十八级：edit 提案应用的重嵌排到索引同步与审计事件之后（proposal-apply-reembed-order）
 
-> 状态：已收口于分支、未合并、未推送（2026-12-23 开工并收口；分支 `proposal-apply-reembed-order`，基线 main `a0f1d4a5`；代码尖端 `fae37937`——生产代码自 `37261215` 起不变）
+> 状态：已合入本地 main、未推送（2026-12-23 快进合并，合并点 `18c317c0`——没有合并提交；代码尖端 `fae37937`；分支 `proposal-apply-reembed-order`，基线 main `a0f1d4a5`；本批按验收分级只跑了受影响 crate 的全部测试目标，合并后没有重跑任何测试）
 > 主题：edit 提案被批准应用时，`MemoryService::set_status_with_expectation` 的 apply 分支把重嵌排在审计事件与索引同步之前——嵌入端点挂起时，这两步被拖到嵌入调用超时（缺省 60 秒）之后。批 N 十六级在回滚那里改掉了同一个窗口，本批把重嵌同样排到最后（审计事件 → 索引同步 → 重嵌；回滚那边前两步相反）。
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `a0f1d4a5`）
@@ -57,6 +57,8 @@
 4. **受影响 crate 的全部测试目标**：第一波 `cargo test -p lingtai-memory -p lingtai-server --all-targets`（带上两路 PG 测试库与 LDAP 地址）在 `f9e3f63f` 上 rc=0——66 个测试目标、939 passed / 0 failed（`crates.raw`）；审查后只动了 lingtai-memory 的一个集成测试文件与 docs/，该 crate 在 `3196094f` 上重跑 `cargo test -p lingtai-memory --all-targets` rc=0——10 个测试目标、188 passed / 0 failed，`cargo fmt --all -- --check` rc=0、`cargo clippy --workspace --all-targets -- -D warnings` rc=0（读数 `t2/`）。lingtai-server 没有重跑：它的用例不读那个测试文件，生产代码自 `37261215` 起没有变。
 5. **审查**：一次 opus 审查（任务审查与整分支终审合成，Ruling R-18-2；区间 `a0f1d4a5..f9e3f63f`）0 Critical / 0 Important / 5 Minor。五条全部处置：Minor 1「与回滚同序」写过了头——回滚是先同步索引、后落审计事件，本路径相反，相同的只有「重嵌排在最后」；architecture 两语、里程碑两语、规格状态头与规格索引行改准。Minor 2「目标行的索引内容被拖后」缺形态限定——pg_search 形态下 `sync_index` 直接返回；规格 §一-3、里程碑两语与规格索引行补上 tantivy 限定。Minor 3 收口随动——本节、testing 两语的预期计数。Minor 4 文件头折行、扣住端点的两处注释改准（`biased` + sleep 分支在前防的是「饿死到端点回话之后才恢复时，先轮询到已就绪的 future、报出『回话之前就返回了』的误导性红」；窗口守卫从循环退出后才起算——批 N 十六级写的模板注释「饿死时报仪器红」不成立，一并改准，范围外观察 2）。Minor 5 补两条用例（`fae37937`）：deprecate 应用不调 embedder——apply 分支的重嵌改写成 let-chain 之后，「不调 embedder」从结构保证变成条件保证；重嵌失败时应用照常成功。`service.rs` 的注释「回滚同序」在上下文里读得通，没有动。范围外观察 1（时序类断言按 `docs/testing.md` §3.7 该配变异核验，而修前红只覆盖第一条断言）没有走豁免——补做第 3 条的变异核验；观察 3、5 记进 §七，观察 4（检出与缓存目录名仍是 n17）属清理注意事项、不进规格。
 6. **没有跑的四项与理由**：全量门——主干最近一次全量门是批 N 十六级尖端 `f8635079` 上的 2539 / 0 / 103（`docs/testing.md` §3.1），其后两个批次都按分级只跑了受影响 crate，推送前在当时的尖端补跑一次（§七）；accept-m3——不动 serve 启动、REST 核心链、存储后端、快照 / 恢复与检索；浏览器级——不动 `static/` 与 UI 路由；真模型行为门——不动 prompt、解析规则与检索可见性。§四 原先还写了不跑变异批（理由是「新断言有修前红读数」）——审查的范围外观察 1 指出修前红只覆盖扣住期的第一条断言，而时序类断言按 §3.7 本身就是变异核验的触发条件，改成上面第 3 条。
+
+**合入记档（2026-12-23）**：仓库主人回「合并然后继续」＝放行合并、不推送。main 自本批开工以来没有前进（`a0f1d4a5`），`git merge --ff-only` 把分支 6 笔快进带入 main——没有合并提交，main `a0f1d4a5` → `18c317c0`，合并树 `b553a722e4c9637cecab7ec736f4612aaa677355` 与分支尖端同树；合并后没有重跑任何测试（§六 的读数都在分支尖端上取）。合并点上 main 领先 origin 261 笔（不含这笔合并点收口提交），推送等仓库主人的指令。
 
 ## 七、后续账
 
