@@ -46,7 +46,7 @@
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | 回滚到第 N 号快照（落 `memories.rolled_back` 审计事件） |
 | `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 编辑提案——个人库且自动审开启、编辑后内容判定达阈值时同调用内应用，否则门禁（批准前目标不动） |
 | `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer | 弃用提案——个人库且自动审开启时同调用内应用，否则门禁 |
-| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽，留给单次大体量的导入；其余 JSON 端点沿框架缺省 2 MiB。session-end hook 自 2026-12-13 起经适配器路径逐段上送，不再整文件上送） |
+| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽，留给单次大体量的导入；2026-12-22 起 kind 首个点分段落在服务端自有的事件域里的非 transcript 事件被拒——`400`、零写入；其余 JSON 端点沿框架缺省 2 MiB。session-end hook 自 2026-12-13 起经适配器路径逐段上送，不再整文件上送） |
 | `/api/index` | GET | reader | scope 索引视图（MEMORY.md 式列表） |
 | `/api/due` | GET | 带 `scope=` 逐段 reader + 行级视图 | 到期目录——已触发未 ack 行（缺省不限时间窗——已触发行 ack 前一直在列），hooks 会话启动注入的数据面 |
 | `/api/scope-facets` | GET | 已认证（可见性同列表面） | 去重 scope 清单 `{scopes, meta}`——`meta` 给每个 scope 带显示名（用户姓名 / 团队 / 项目名称），Web UI 各处据此显示友好的范围标签（零手输） |
@@ -124,6 +124,7 @@
 **capture**（`POST /api/capture`）——transcripts 归档在请求者名下（未鉴权与单 token 形态下恒为 `"default"`，payload 中的 owner 字段被忽略——超管除外，见下文「超管通道」）：
 
 - `kind="transcript"` 时 payload 为 `{machine, project, session_id, agent, content, at?, owner?, untrusted?, compact?}`（前五必填；可选 `at` = RFC3339 事件时间，缺省服务端墙钟，非法 → 400 零写入）；
+- 其它 `kind` 的事件以请求者本人的名义追加进底账（payload 自由形态，actor = 请求者）。2026-12-22 起 kind 的首个点分段落在服务端自有的事件域里（种类目录的 16 个域：`memories` / `memory` / `dream` / …；按域表派生——目录里还没有的同域 kind 同样拒）即拒：`400`、正文 `{"error": "kind uses a reserved event domain (<域>): <kind>"}`、零写入，对任何请求者一致（超管与无鉴权信任态同拒）。比对逐字节（区分大小写、不 trim）：`Memories.rolled_back` 仍是 writer 自有的 kind；
 - 可选 `untrusted` 布尔（缺省 false）即外部上下文标记：落库、读面与 `lt:t:` 溯源不受影响；dream encode 门**与** transcript 段检索召回（段索引/段向量守卫）都将其排除（防污染）；
 - 可选 `compact`（布尔，缺省 false）标记这次采集来自压缩边界（PreCompact hook 的登记）：行落库后 serve 写 dream_state 键 `wk:dream`，dream 调度循环取到标记即开一轮提炼（最坏约 13 秒后；上一轮开轮不满一分钟时要等满一分钟，上一轮仍在跑时要等它结束且满一分钟），不等 `[dream] schedule_secs`；`schedule_secs` 不大于 60 秒时不会有唤醒轮、由定时轮在 `schedule_secs` 内取走；旧 serve 忽略该键
 - 它是 payload 键而非配置键，且只有采集面能设——`session ingest` 无旗标，`POST /api/transcripts` 恒写 `false`。
