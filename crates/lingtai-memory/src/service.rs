@@ -262,11 +262,6 @@ impl<'a> MemoryService<'a> {
                 "expected_target_pinned": expected_target_pinned, "reason": reason,
             });
             if kind == ProposalKind::Edit {
-                // 内容变更重嵌（对称落点），失败仅 warn
-                if let Err(e) = self.hooks.embed_memory(&mem.id).await {
-                    tracing::warn!(memory_id = %mem.id, error = %e,
-                                    "re-embed after proposal apply failed; vector stale until next backfill");
-                }
                 self.audit_event(EVENT_MEMORY_EDIT_APPLIED, actor, applied)
                     .await;
             } else {
@@ -274,6 +269,15 @@ impl<'a> MemoryService<'a> {
                     .await;
             }
             self.hooks.sync_index(&mem);
+            // edit 是内容变更：写后重嵌（对称落点：PATCH / 回滚），失败仅 warn。排在审计
+            // 事件与索引同步之后——重嵌是这里唯一的外部 I/O（嵌入客户端缺省总超时 60 秒），
+            // 端点挂着时审计留痕与索引一致不受它拖累（回滚同序）
+            if kind == ProposalKind::Edit
+                && let Err(e) = self.hooks.embed_memory(&mem.id).await
+            {
+                tracing::warn!(memory_id = %mem.id, error = %e,
+                                "re-embed after proposal apply failed; vector stale until next backfill");
+            }
             return Ok(mem);
         }
         // 期望只对批准在途提案有对象：落到通用路径还带期望 = 调用方误用

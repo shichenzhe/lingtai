@@ -1,14 +1,14 @@
-//! 回滚后向量随之重算（规格 2026-12-22-rollback-reembed §四）：双后端等价矩阵
-//! （SQLite / PG 同一断言集，断言带后端名——红了看得出是哪一臂）。回滚成功后一律
-//! 重嵌、排在索引同步与审计事件之后；内容回退 / 纯状态回退 / 嵌入失败 / 补向量 / 顺序等各一条。
+//! 内容写后的重嵌：回滚（规格 2026-12-22-rollback-reembed §四）与 edit 提案应用（规格
+//! 2026-12-23-proposal-apply-reembed-order §二-3，共用扣住端点的夹具）——双后端等价矩阵
+//! （SQLite / PG 同一断言集，断言带后端名）：重嵌排在索引同步与审计事件之后；内容回退 / 纯状态回退 / 嵌入失败 / 补向量 / 顺序等各一条。
 use lingtai_llm::EmbedCfg;
 use lingtai_memory::Lingtai;
-use lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK;
+use lingtai_memory::events::{EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_EDIT_APPLIED};
 use lingtai_search::index::MemFilter;
 use lingtai_search::vector::Embedder;
 use lingtai_store::backend::StoreBackend;
 use lingtai_store::test_support::harness;
-use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, ProposalPatch};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -169,6 +169,15 @@ async fn last_snapshot(lt: &Lingtai, id: &str) -> i64 {
 async fn rolled_back_count(lt: &Lingtai) -> usize {
     lt.store
         .list_events_by_kind(EVENT_MEMORIES_ROLLED_BACK, 10)
+        .await
+        .unwrap()
+        .len()
+}
+
+/// `memory.edit_applied` 事件的条数（最近 10 条里数）。
+async fn edit_applied_count(lt: &Lingtai) -> usize {
+    lt.store
+        .list_events_by_kind(EVENT_MEMORY_EDIT_APPLIED, 10)
         .await
         .unwrap()
         .len()
@@ -476,6 +485,90 @@ async fn rollback_syncs_the_index_and_lands_the_audit_event_before_waiting_on_th
             vector_of(&lt, &id).await,
             text_vector(&embed_text(restored)),
             "[{name}] 端点回话后：向量换成回退后文本的"
+        );
+        emb.hold_for(Duration::ZERO);
+    }
+}
+
+/// edit 提案应用是同一种内容写，顺序与回滚同款：端点扣着不回话时索引已是提案内容、
+/// `memory.edit_applied` 已落库、向量仍是应用前内容的，回话后向量才换（矩阵）。
+#[tokio::test]
+async fn proposal_apply_syncs_the_index_and_lands_the_audit_event_before_waiting_on_the_embedder() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    let before = ("标题甲", "正文甲 walrus：提案应用前的内容");
+    let after = ("标题甲", "正文乙 zebra：提案应用后的内容");
+    assert_ne!(
+        text_vector(&embed_text(before)),
+        text_vector(&embed_text(after))
+    );
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        let id = write_embedded(&lt, None, before).await;
+        let proposal = lt
+            .propose_edit(
+                &id,
+                &ProposalPatch {
+                    title: None,
+                    body: Some(after.1.into()),
+                    tags: None,
+                    confidence: None,
+                },
+                "agent",
+                "via MCP",
+            )
+            .await
+            .unwrap();
+        assert!(
+            bm25_hits(&lt, "walrus", &id).await,
+            "[{name}] 夹具前提：索引里是应用前的内容"
+        );
+
+        emb.clear();
+        emb.hold_for(Duration::from_secs(5));
+        let apply = lt.set_status(&proposal.id, MemoryStatus::Active, "human:bob", "ui: 批准");
+        tokio::pin!(apply);
+        // 跑到嵌入端点被打到为止（同上一条用例：`biased` + sleep 分支在前，饿死时报仪器红）
+        while !emb.hit() {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut apply => panic!("[{name}] 提案应用在嵌入端点回话之前就返回了：{out:?}"),
+            }
+        }
+        let held_for = Instant::now();
+        assert!(
+            !bm25_hits(&lt, "walrus", &id).await,
+            "[{name}] 嵌入端点还扣着：索引里已经没有应用前的内容（BM25 已同步）"
+        );
+        assert!(
+            bm25_hits(&lt, "zebra", &id).await,
+            "[{name}] 嵌入端点还扣着：索引里已是提案内容"
+        );
+        let applied = edit_applied_count(&lt).await;
+        assert_eq!(
+            applied, 1,
+            "[{name}] 嵌入端点还扣着：审计事件已经落库（实得 {applied}）"
+        );
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            text_vector(&embed_text(before)),
+            "[{name}] 嵌入端点还扣着：向量仍是应用前内容的"
+        );
+        // 窗口守卫：上面四次读必须在扣住期内读完——读不完说明机器太慢、读数不可信
+        assert!(
+            held_for.elapsed() < Duration::from_secs(4),
+            "[{name}] 仪器：扣住期内没读完（{:?}）——放宽 hold 再跑",
+            held_for.elapsed()
+        );
+
+        let out = apply.await.unwrap();
+        assert_eq!(out.id, id, "[{name}] apply 返回目标行");
+        assert_eq!(out.body, after.1, "[{name}] 应用已持久：正文已是提案内容");
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            text_vector(&embed_text(after)),
+            "[{name}] 端点回话后：向量换成提案内容的"
         );
         emb.hold_for(Duration::ZERO);
     }
