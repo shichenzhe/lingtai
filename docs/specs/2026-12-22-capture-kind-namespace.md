@@ -1,6 +1,6 @@
 # 批 N 十五级：采集面保留服务端自有的事件域（capture-kind-namespace）
 
-> 状态：已收口于分支、未合并、未推送（2026-12-22；代码尖端 `4a4147c0`，基线 main `e801e09f`，分支 `capture-kind-namespace`；门在分支尖端 `39fc2565` 上读——其后只多文档提交）：全量门 2531 / 0 / 102、accept-m3 ALL PASS、变异 18 条全部 killed 且 25 份判据读数逐条对上预期表；审查链 = 任务审查 sonnet（0 / 0 / 1 Minor）→ 整分支终审 opus（Approved with comments，0 / 0 / 12 Minor）→ 一次修复波次三笔 → 定向复审 opus（Addressed with residuals，0 / 0 / 7 Minor，尾项全部处置）；实施计划 `docs/superpowers/plans/2026-12-22-capture-kind-namespace.md`；账本 `.superpowers/sdd/2026-12-22-capture-kind-namespace/progress.md` 不入库
+> 状态：已合入本地 main、未推送（2026-12-22 收口并快进合并，合并点 `a3c3951c`；代码尖端 `4a4147c0`，基线 main `e801e09f`，分支 `capture-kind-namespace`；门在分支尖端 `39fc2565` 上读——其后只多文档提交，合并后没有重跑任何门）：全量门 2531 / 0 / 102、accept-m3 ALL PASS、变异 18 条全部 killed 且 25 份判据读数逐条对上预期表；审查链 = 任务审查 sonnet（0 / 0 / 1 Minor）→ 整分支终审 opus（Approved with comments，0 / 0 / 12 Minor）→ 一次修复波次三笔 → 定向复审 opus（Addressed with residuals，0 / 0 / 7 Minor，尾项全部处置）；实施计划 `docs/superpowers/plans/2026-12-22-capture-kind-namespace.md`；账本 `.superpowers/sdd/2026-12-22-capture-kind-namespace/progress.md` 不入库
 > 主题：`POST /api/capture` 对非 transcript 事件拒绝服务端自有的事件域——按域保留、判在 serve 边界、单源取种类目录的域表；对外契约的一处预告性收紧（仓内客户端零影响）
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `e801e09f`）
@@ -132,9 +132,13 @@
 - R-15-12：定向复审尾项里两条 rustdoc 的精度笔（守卫「引用点恰两处」、域表第二重身份挪到 `DOMAINS` 上并补模块头）采纳，并在新尖端把变异整批与两道门重跑 — 注释是这一批刚写的，不准确的说法留着就是已知错误；改了 `crates/` 就重跑是既定规矩 — 错了的代价：多约 15 分钟机器时间。
 - R-15-13：定向复审其余五条（调用清单的计数口径、拒绝留痕的前提、加域须同步的面、英文句的破折号、读数行号说明）与越界观察里的里程碑措辞全部采纳为文档笔 — 都是措辞精度，零行为影响 — 错了的代价：无。
 
-### 合入记档
+### 合入记档（2026-12-22）
 
-未合并——合并之后在主工作区补记档（仓库主人在合并确认点的回复之后）。
+- **裁定**：仓库主人 2026-12-22 在合并确认点回「合并」——放行合并；推送仍等仓库主人的指令。拒绝应答的文案按缺省不改（确认点上没有要求在合并前改——记 §七-7）。合并前复核（原始 git 命令）：`merge-base main capture-kind-namespace` == `e801e09f`（基线——main 自本批收口以来没有前进）、主工作区在 main 且干净、本批 18 笔里没有合并提交。
+- **合并**：`git merge --ff-only capture-kind-namespace`（快进，没有合并提交）——main `e801e09f` → `a3c3951c`（合并点，就是快进带入 main 的最后一笔——收口提交），合并树 `2d39d14af8c5084c9bc56c2dfa39f97b9105e974` 与分支尖端同树（`cat-file` 核过）。其后只多本记档这一笔纯文档提交。
+- **合并后没有重跑任何门**（R-15-6——仓库主人的指示：门只在分支尖端跑一遍）：合并带入的树就是分支尖端的树；两道门在分支尖端 `39fc2565` 上读，其后只多文档提交、没有任何用例读取——全量门 **2531 / 0 / 102**（518 秒）、accept-m3 **ALL PASS**（宿主无 pg_dump 的 SKIP）、变异 **18 / 18 killed**（在代码尖端 `4a4147c0` 上）。
+- **未推送**：合并点上 main 领先 origin/main 231 笔（本记档提交之后 232 笔）；推送等仓库主人的指令。
+- **过程与清理**：账本终态段已滚动进上面的裁定清单；本批的工作树、两份缓存与控制目录的清理清单在 `/tmp/lt-n15-cleanup.txt`（由仓库主人执行；过程文件已留底归档到主工作区 `.superpowers/archive/lt-tmp-n15-2026-12-22.tar.gz`，不入库）。
 
 ## 七、后续账
 
@@ -144,5 +148,5 @@
 4. **绕开 `capture_event` 的写路径不在绊线的面上**（终审 Minor 1 / A 节）：静态守卫是文本绊线（调用、引用两张清单），直接 `append_event` / `NewEvent` 写 events 的新路径不会让它红——新开这类路径须自带同一判定。彻底的做法是把校验放进 `capture_event`，或把函数搬进 serve 让它拿一个只有 handler 能构造的参数（类型系统代替文本绊线）；代价是 13 处测试调用点与 `lingtai-mcp` 的职责面要动，由仓库主人裁。
 5. **拒绝的可观测性**（终审 Minor 5）：保留域拒绝不留逐请求痕（不落事件、不打日志；没有请求日志中间件，缺省配置下只有 `metrics.rs` 的路由 × 状态计数）——想知道「谁在冒写」时只有指标。裁定的前提：仓内并非「拒绝一律不留痕」——写面的输入拒绝（`lt:` 指针、置顶前置条件）不落事件不打日志，登录面的拒绝则逐请求 `warn` 并落审计事件（`user.login_failed`）。可选：拒绝路径加限流的 `tracing::warn!`，或加请求日志中间件；由仓库主人裁。
 6. **Webhook 通配不查点边界**（存量，`webhook_sched.rs` 的 `kind_matches`；终审 Minor 7）：订阅 `memories.*` 用 `starts_with(prefix)` 匹配，writer kind `memories2.x` 也会被投递。修法：前缀后要求下一个字符是 `.`；动的是订阅匹配语义，单开一批带行为证据。
-7. **拒绝应答文案指向保留集**（终审 Minor 9）：文案 `kind uses a reserved event domain (<域>): <kind>` 不说保留集在哪看（`GET /api/events/kinds` 的 `domains`）。文案是契约面（冻结契约第 21 条，本批新立）——合并前改是零成本、合并后改是契约修订；改不改由仓库主人裁（合并确认点上一并请示）。
+7. **拒绝应答文案指向保留集**（终审 Minor 9）：文案 `kind uses a reserved event domain (<域>): <kind>` 不说保留集在哪看（`GET /api/events/kinds` 的 `domains`）。文案是契约面（冻结契约第 21 条，本批新立）——合并前改是零成本、合并后改是契约修订；合并确认点（2026-12-22）上仓库主人只令「合并」、没有要求改——按缺省不改合入；此后要改属契约修订（冻结契约第 21 条），仍由仓库主人裁。
 8. **新增事件域须同步的面**（终审 Minor 6）：`DOMAINS` 有两重身份——UI 分组与采集面保留集；加域即收紧 `POST /api/capture`，属契约变化，须同步冻结契约条目与写死「16 个域」的现行文档（`docs/api.md` 两语、`docs/deployment.md` 两语的升级须知、`docs/specs/README.md`——终扫 `16 domains` / `16 个域`）。
