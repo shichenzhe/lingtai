@@ -81,15 +81,10 @@ pub(crate) fn reserved_capture_domain(kind: &str) -> Option<&'static str> {
 Run: `cd /private/tmp/lt-n15-wt && CARGO_TARGET_DIR=/private/tmp/lt-n15-target cargo test -p lingtai-server --lib kind_catalog::tests`
 Expected: `test result: ok.`（既有 5 条 + 新 2 条 = 7 条通过）
 
-- [ ] **Step 5: fmt / clippy / 提交**
+- [ ] **Step 5: fmt**（clippy 与提交并入 Task 2 的 Step 5——判定函数在接线之前是死代码，`-D warnings` 下 `dead_code` 必红；不为中间态加 `#[allow]`。裁定 R-15-2）
 
-Run: `cd /private/tmp/lt-n15-wt && CARGO_TARGET_DIR=/private/tmp/lt-n15-target cargo fmt --all && CARGO_TARGET_DIR=/private/tmp/lt-n15-target cargo clippy -p lingtai-server --all-targets -- -D warnings`
+Run: `cd /private/tmp/lt-n15-wt && CARGO_TARGET_DIR=/private/tmp/lt-n15-target cargo fmt --all`
 Expected: 无输出（rc=0）
-
-```bash
-git -C /private/tmp/lt-n15-wt add crates/lingtai-server/src/api/kind_catalog.rs
-git -C /private/tmp/lt-n15-wt commit -m "feat(server): 采集面保留事件域的判定函数——kind 首段落在种类目录域表里即返回该域（按域派生、逐字节比对）+ 域表全表命中与 writer kind 放行两条单元用例"
-```
 
 
 ### Task 2: 采集入口接线与 REST 用例
@@ -239,8 +234,8 @@ Run: `cd /private/tmp/lt-n15-wt && CARGO_TARGET_DIR=/private/tmp/lt-n15-target c
 Expected: 无输出（rc=0）
 
 ```bash
-git -C /private/tmp/lt-n15-wt add crates/lingtai-server/src/api/memories.rs crates/lingtai-server/tests/serve.rs crates/lingtai-server/tests/acl_matrix.rs
-git -C /private/tmp/lt-n15-wt commit -m "feat(server): 采集入口保留服务端自有的事件域——POST /api/capture 对非 transcript 事件按种类目录的域表判 kind 首段，命中答 400 零写入（超管与无鉴权信任态同拒）+ REST 用例两条（全目录 / 全域表 / 目录外同域 kind 被拒、writer kind 照落；普通用户与超管同拒）"
+git -C /private/tmp/lt-n15-wt add crates/lingtai-server/src/api/kind_catalog.rs crates/lingtai-server/src/api/memories.rs crates/lingtai-server/tests/serve.rs crates/lingtai-server/tests/acl_matrix.rs
+git -C /private/tmp/lt-n15-wt commit -m "feat(server): 采集面保留服务端自有的事件域——判定函数 reserved_capture_domain（kind 首段落在种类目录域表里即返回该域：按域派生、逐字节比对）+ 采集入口接线（POST /api/capture 对非 transcript 事件命中答 400 零写入，超管与无鉴权信任态同拒）+ 单元用例两条（域表全表命中 / writer kind 放行）与 REST 用例两条（全目录 / 全域表 / 目录外同域 kind 被拒、writer kind 照落；普通用户与超管同拒）"
 ```
 
 ### Task 3: 静态守卫——`capture_event` 的生产调用点唯一
