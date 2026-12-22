@@ -3088,12 +3088,12 @@ async fn upsert_by_source_reembed_does_not_touch_recency() {
     server.verify().await;
 }
 
-/// 回滚后内容变了就重嵌（规格 2026-12-22-rollback-reembed §四）：save →
-/// PATCH 之后回滚到改动前的快照——嵌入端点的末次入参是回退后的正文、库内
-/// 向量换成它的；纯状态回退不调、向量不动；端点 500 时回滚仍 200（失败只
-/// 告警），向量留在回退前的。
+/// 回滚后一律重嵌（规格 2026-12-22-rollback-reembed §四）：save → PATCH 之后
+/// 回滚到改动前的快照——嵌入端点的末次入参是回退后的正文、库内向量换成它的；
+/// 纯状态回退也调恰一次、向量不变；端点 500 时回滚仍 200（失败只告警），向量
+/// 留在回退前的。
 #[tokio::test]
-async fn rollback_reembeds_changed_content_over_rest() {
+async fn rollback_reembeds_over_rest() {
     /// 「按正文算向量」并按调用顺序记下每次入参的嵌入端点（失败臂也记）；
     /// `fail` 置真时回 500。
     #[derive(Clone, Default)]
@@ -3224,7 +3224,7 @@ async fn rollback_reembeds_changed_content_over_rest() {
     );
     assert_eq!(vector_of(&lt, &id).await, first, "库内向量换回第一版的");
 
-    // 纯状态回退（归档 → 回滚到归档前的快照）：内容没变，不调、向量不动
+    // 纯状态回退（归档 → 回滚到归档前的快照）：一律重嵌——也调恰一次，向量不变
     req_json(
         &app,
         "POST",
@@ -3237,8 +3237,8 @@ async fn rollback_reembeds_changed_content_over_rest() {
     let resp = rollback_to_latest(&app, &id, None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(json_body(resp).await["status"], "active", "归档行已恢复");
-    assert!(emb.inputs().is_empty(), "纯状态回退：不重嵌");
-    assert_eq!(vector_of(&lt, &id).await, first, "纯状态回退：向量不动");
+    assert_eq!(emb.inputs(), ["第一版正文内容"], "纯状态回退也重嵌恰一次");
+    assert_eq!(vector_of(&lt, &id).await, first, "纯状态回退：向量不变");
 
     // 端点 500：PATCH 与回滚都不因嵌入失败而失败，向量留在库里现有的那一条
     emb.fail.store(true, std::sync::atomic::Ordering::SeqCst);

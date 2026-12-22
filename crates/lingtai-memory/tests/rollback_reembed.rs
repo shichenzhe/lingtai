@@ -1,8 +1,8 @@
-//! 内容回退后向量随之重算（规格 2026-12-22-rollback-reembed §四）：双后端等价
-//! 矩阵（SQLite / PG 同一断言集）。回滚后 title / body 变了 → 嵌入端点恰被调
-//! 一次、入参是回退后的嵌入文本、库内向量换成它的；纯状态回退不调；嵌入失败
-//! 只告警、回滚照常成功；没配 embedder 空转。逐行断言带后端名，红了直接看得出
-//! 是哪一臂。
+//! 回滚后向量随之重算（规格 2026-12-22-rollback-reembed §四）：双后端等价矩阵
+//! （SQLite / PG 同一断言集）。回滚成功后一律重嵌——内容回退时嵌入端点恰被调
+//! 一次、入参是回退后的嵌入文本、库内向量换成它的；纯状态回退也调恰一次、向量
+//! 不变；嵌入失败只告警、回滚照常成功；没配 embedder 空转。逐行断言带后端名，
+//! 红了直接看得出是哪一臂。
 use lingtai_llm::EmbedCfg;
 use lingtai_memory::Lingtai;
 use lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK;
@@ -167,10 +167,10 @@ async fn write_embedded(lt: &Lingtai, id: Option<&str>, t: (&str, &str)) -> Stri
     lt.embed_memory(&id).await.unwrap();
     id
 }
-
-/// 内容回退重嵌、纯状态回退不重嵌、全程不触访问时刻（矩阵：两后端同一断言集）。
+/// 内容回退后向量跟着换：正文回退、标题回退各恰调一次、入参是回退后的嵌入
+/// 文本、库内向量换成它的（矩阵：两后端同一断言集）。
 #[tokio::test]
-async fn rollback_reembeds_when_title_or_body_changes() {
+async fn rollback_reembeds_content_reverts() {
     let h = harness().await;
     let (server, emb) = mount().await;
     // 夹具自检：三段嵌入文本的向量两两不同（断言靠它分辨「换成谁的向量」）
@@ -226,8 +226,19 @@ async fn rollback_reembeds_when_title_or_body_changes() {
             "[{name}] 标题回退：向量换回 v1"
         );
         assert_eq!(emb.texts(), [embed_text(T1)], "[{name}] 标题回退：重嵌一次");
+    }
+}
 
-        // 纯状态回退（归档 → 回滚到归档前的快照）：内容没变，不调、向量不动
+/// 纯状态回退（归档 → 回滚到归档前的快照）也重嵌恰一次——一律重嵌是规格
+/// §二-1 的裁定（事务前的读当不了「内容变没变」的前像）；内容没变，向量逐位
+/// 不变；回滚与重嵌都不触访问时刻（矩阵）。
+#[tokio::test]
+async fn rollback_reembeds_status_only_reverts_without_changing_the_vector() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        let id = write_embedded(&lt, None, T1).await;
         lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档")
             .await
             .unwrap();
@@ -235,14 +246,16 @@ async fn rollback_reembeds_when_title_or_body_changes() {
         emb.clear();
         let out = lt.rollback(&id, target, "human:bob").await.unwrap();
         assert_eq!(out.status, MemoryStatus::Active, "[{name}] 归档行已恢复");
-        assert!(emb.texts().is_empty(), "[{name}] 纯状态回退：不重嵌");
+        assert_eq!(
+            emb.texts(),
+            [embed_text(T1)],
+            "[{name}] 纯状态回退也重嵌恰一次"
+        );
         assert_eq!(
             vector_of(&lt, &id).await,
-            v1,
-            "[{name}] 纯状态回退：向量不动"
+            text_vector(&embed_text(T1)),
+            "[{name}] 纯状态回退：向量不变"
         );
-
-        // 三次回滚里的读与重嵌都是维护性读：访问时刻始终为空
         assert_eq!(
             lt.store
                 .get_memory_quiet(&id)
@@ -328,5 +341,33 @@ async fn rollback_without_embedder_is_a_no_op() {
             lt.store.get_all_vectors().await.unwrap().is_empty(),
             "[{name}] 没配 embedder：全程无向量行"
         );
+    }
+}
+
+/// 写入时没配 embedder、之后配上了：回滚顺带把向量补上（一律重嵌的副产品；
+/// 规格 §三）（矩阵）。
+#[tokio::test]
+async fn rollback_backfills_the_vector_when_the_embedder_arrives_later() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, None).await;
+        let id = lt.add(mem(T1)).await.unwrap().id;
+        lt.update(&id, &mem(T2), "human:hjx", "edit").await.unwrap();
+        assert!(
+            lt.store.get_all_vectors().await.unwrap().is_empty(),
+            "[{name}] 夹具前提：没配 embedder 时写入不留向量"
+        );
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let target = last_snapshot(&lt, &id).await;
+        emb.clear();
+        let out = lt.rollback(&id, target, "human:bob").await.unwrap();
+        assert_eq!(out.body, T1.1, "[{name}] 正文已回退");
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            text_vector(&embed_text(T1)),
+            "[{name}] 回滚顺带补上向量"
+        );
+        assert_eq!(emb.texts(), [embed_text(T1)], "[{name}] 补向量恰调一次");
     }
 }

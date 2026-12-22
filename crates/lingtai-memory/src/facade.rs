@@ -265,7 +265,7 @@ impl Lingtai {
     }
 
     /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1），
-    /// 成功后内容回退了就重嵌向量、同步索引并旁路落 `memories.rolled_back`
+    /// 成功后重嵌向量（一律，失败仅 warn）、同步索引并旁路落 `memories.rolled_back`
     /// 审计事件（深语义见 docs/architecture.md 的归档行一条）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
         self.mem_svc().rollback(id, version_no, actor).await
