@@ -439,6 +439,11 @@ git -C /private/tmp/lt-n15-wt commit -m "docs: 批 N 十五级文档——api �
 Run: `set -a; source /tmp/lt-n15-ctrl/pg.env; set +a; cd /private/tmp/lt-n15-wt && LINGTAI_TEST_ALL_LOG=/tmp/lt-n15-ctrl/test-all.raw CARGO_TARGET_DIR=/private/tmp/lt-n15-target scripts/test-all.sh`（后台；跑前 `pgbusy.py` 只读查占用）
 Expected: 日志尾行 `== test-all EXIT rc=0 ==`
 
+- [ ] **Step 2b: accept-m3**（冻结契约档案「门槛」第 1 条——每批都跑；DSN 运行时从 `scripts/test-all.sh` 抽取进变量，不进任何文件）
+
+Run: `cd /private/tmp/lt-n15-wt && scripts/accept-m3.sh`（后台；读数落 `/tmp/lt-n15-ctrl/accept.raw`）
+Expected: `ALL PASS`
+
 - [ ] **Step 3: 里程碑两语行、testing 两语校准句、规格 §六与索引状态、CLAUDE.md 计数——收口提交**（读数从落盘文件读出）
 
 

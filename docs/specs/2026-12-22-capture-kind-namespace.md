@@ -49,7 +49,7 @@
 
 **变异**：清单见 §六，每条注明被哪条断言杀。
 
-**门**：全量门；浏览器级与 accept-m3 不跑（裁定见 §六）。
+**门**：全量门 + accept-m3；浏览器级不跑（裁定见 §六）。
 
 ## 五、对标（产品事实取自一手文档）
 
@@ -66,7 +66,9 @@
 ### 门
 
 - 全量门 `scripts/test-all.sh`（`CARGO_TARGET_DIR=/private/tmp/lt-n15-target`，日志经 `LINGTAI_TEST_ALL_LOG` 落 /tmp）——读数收口时填。
-- 浏览器级全套与 accept-m3 **不跑**：本批不动 `static/`、`/app` `/login` `/static` 路由与 OAuth 流；`scripts/accept-m3.sh` 不打采集面（§一第 6 条）。
+- accept-m3 `scripts/accept-m3.sh` **照跑**：冻结契约档案「门槛（每批）」第 1 条把它列为每批门槛（无条件）；脚本不打采集面（§一第 6 条），按门槛跑。
+- 浏览器级全套 `scripts/ui-verify.sh` **不跑**：同一条写明只在改 `static/`、`/app` `/login` `/static` 路由或 OAuth 授权流时加跑，本批都不动。
+- 裁定 R-15-3：规格初稿写「accept-m3 不跑」是事实错判——读档案原文订正；代价：多跑一次端到端验收（数分钟）。
 
 ### TDD
 
