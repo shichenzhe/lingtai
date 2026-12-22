@@ -3,7 +3,7 @@
 //! ——零侵入不动 append_event 写点、崩溃安全：游标与 attempts 全持
 //! 久）。周期 tick 读 enabled 订阅 → `list_events_since` 游标增量拉
 //! 取 → kinds 过滤（空 = 全部；`prefix.*` 通配 + 精确，容未知
-//! kind——kind 命名空间对 MCP capture 开放）→ 逐条 POST 外发。
+//! kind——订阅方可以写目录里还没有的 kind）→ 逐条 POST 外发。
 //!
 //! 投递形态：envelope = Event 全字段 JSON；头 `X-Lingtai-Event` /
 //! `X-Lingtai-Delivery`（投递 ULID，每次投递尝试新铸——重试会换号，
@@ -314,8 +314,8 @@ async fn deliver_one_sub(
 }
 
 /// kinds 匹配：空 = 全部；`prefix.*` 通配（吃任意后缀含多层点）；其余
-/// 精确。容未知 kind（命名空间对 MCP capture 开放——不在订阅内的直接
-/// 不匹配）。
+/// 精确。容未知 kind（订阅方写了目录里没有的 kind 不报错——不在订阅内
+/// 的直接不匹配）。
 fn kind_matches(kinds: &[String], kind: &str) -> bool {
     if kinds.is_empty() {
         return true;

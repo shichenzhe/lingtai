@@ -314,7 +314,8 @@ pub struct MemoryAddRequest {
     pub occurred_at: Option<String>,
 }
 
-/// REST `POST /api/capture` 的载荷类型（经 [`capture_event`] 入库）。
+/// REST `POST /api/capture` 的载荷类型（经 [`capture_event`] 入库；非
+/// transcript 的 kind 不得落在服务端自有的事件域里——serve 的采集入口拒）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionCaptureEvent {
     pub kind: String,

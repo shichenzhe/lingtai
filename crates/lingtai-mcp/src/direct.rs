@@ -444,7 +444,8 @@ struct TranscriptPayload {
 ///   无鉴权信任态）显式声明的 `owner` 才被采信，其余恒落请求身份
 ///   （未鉴权 `"default"`）；本函数不认 payload 的 owner 字段
 ///   （[`TranscriptPayload`] 反序列化丢弃）；
-/// - 其余 kind → 落 events，actor 取入参。
+/// - 其余 kind → 落 events，actor 取入参（kind 不在本函数校验：采集入口
+///   在 serve 的 REST handler，服务端自有的事件域在那里拒）。
 pub async fn capture_event(
     lt: &Lingtai,
     ev: SessionCaptureEvent,
