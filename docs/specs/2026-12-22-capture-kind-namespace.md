@@ -1,6 +1,6 @@
 # 批 N 十五级：采集面保留服务端自有的事件域（capture-kind-namespace）
 
-> 状态：规格定稿、实施中（分支 `capture-kind-namespace`，基线 main `e801e09f`）；未合并、未推送
+> 状态：已收口于分支、未合并、未推送（2026-12-22；代码尖端 `4a4147c0`，基线 main `e801e09f`，分支 `capture-kind-namespace`；门在分支尖端 `39fc2565` 上读——其后只多文档提交）：全量门 2531 / 0 / 102、accept-m3 ALL PASS、变异 18 条全部 killed 且 25 份判据读数逐条对上预期表；审查链 = 任务审查 sonnet（0 / 0 / 1 Minor）→ 整分支终审 opus（Approved with comments，0 / 0 / 12 Minor）→ 一次修复波次三笔 → 定向复审 opus（Addressed with residuals，0 / 0 / 7 Minor，尾项全部处置）；实施计划 `docs/superpowers/plans/2026-12-22-capture-kind-namespace.md`；账本 `.superpowers/sdd/2026-12-22-capture-kind-namespace/progress.md` 不入库
 > 主题：`POST /api/capture` 对非 transcript 事件拒绝服务端自有的事件域——按域保留、判在 serve 边界、单源取种类目录的域表；对外契约的一处预告性收紧（仓内客户端零影响）
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `e801e09f`）
@@ -42,7 +42,7 @@
 - 目录里没有落库点的 `ingest.images` / `ingest.summary` 也在保留域里（按域判，不按「现在有没有落库点」）。
 - 订阅面 `kind_matches` 容未知 kind 不动。
 
-## 四、验收口径（读数收口时填在 §六）
+## 四、验收口径（读数在 §六）
 
 **单元（serve lib，`kind_catalog::tests`）**：`reserved_capture_domain_covers_every_domain`、`reserved_capture_domain_leaves_writer_kinds_alone`、`reserved_capture_kind_msg_names_domain_and_truncates_kind`、`capture_event_has_a_single_production_call_site`。
 
@@ -63,33 +63,78 @@
 | 存量数据 | 两份文档这两节未涉及（不引） | 存量伪造行留在底账 | 不迁移；读法不变 |
 
 ## 六、门与审查链
-
+代码尖端 `4a4147c0`（分支第 16 笔；基线 main `e801e09f`）；门在分支尖端 `39fc2565`（第 17 笔）上跑——其后只多文档提交，没有用例读取 `docs/`。文中的提交号都是本批分支上的号。
 ### 门
-
-- 全量门 `scripts/test-all.sh`（`CARGO_TARGET_DIR=/private/tmp/lt-n15-target`，日志经 `LINGTAI_TEST_ALL_LOG` 落 /tmp）——读数收口时填。
-- accept-m3 `scripts/accept-m3.sh` **照跑**：冻结契约档案「门槛（每批）」第 1 条把它列为每批门槛（无条件）；脚本不打采集面（§一第 6 条），按门槛跑。
+（门只在分支尖端跑一遍；合并之后不重跑——合并是快进、合并树与分支尖端同树即采纳，仓库主人 2026-12-22 的指示。）
+- 全量门（`scripts/test-all.sh`，`CARGO_TARGET_DIR=/private/tmp/lt-n15-target`，日志经 `LINGTAI_TEST_ALL_LOG` 落 /tmp）：ALL PASS，2531 / 0 / 102（518 秒；四段 496 + 10 + 11 + 1）。起跑瞬间宿主 load1 读数 13.26；测试目标数不变（102），较上一校准（2525）净增 6 例——lingtai-server 单元用例 `reserved_capture_domain_covers_every_domain`、`reserved_capture_domain_leaves_writer_kinds_alone`、`reserved_capture_kind_msg_names_domain_and_truncates_kind` 与静态守卫 `capture_event_has_a_single_production_call_site`（都在 `kind_catalog.rs` 的既有测试目标里），集成用例 `capture_rejects_server_owned_event_domains`（`tests/serve.rs`）与 `capture_reserved_domain_rejected_for_writer_and_admin`（`tests/acl_matrix.rs`）。五条 skip-warn 与上一校准逐条相同（宿主无 pg_dump / pg_restore、rerank 真端点未配、pg_search 布局——都不是「PG 测试 DSN 未设置」，PG 臂都在跑）。起跑时脚本报的两条告警如实记：宿主 load1 高于 4（起跑前脚本等了 2.5 分钟也没落到 6 以下；采样到的负载来自系统进程——fseventsd、存储管理扫描与一个应用渲染进程，不是别的全量；并行的全量只有本会话这一轮，全程无假红、无 IO 饥饿型挂死）、`lingtai%` 库上有 5 条外部连接（起跑前与门后各只读核过一次：两路测试库占用 0、advisory 锁 0；实例上另有 6 条无库无状态的后台进程，别的库上的空闲连接〔UI 库 4 条、两个评测库各 1 条〕是别的会话或工具的，不动）。
+- accept-m3 `scripts/accept-m3.sh` **照跑**：冻结契约档案「门槛（每批）」第 1 条把它列为每批门槛（无条件）；脚本不打采集面（§一第 6 条），按门槛跑。读数：ALL PASS（`accept-3.out`）；有一处按脚本设计的 SKIP——宿主无 pg_dump / pg_restore，段 B 的快照与灾备冒烟断言跳过（脚本启动时已核对 warn，不算失败）。
 - 浏览器级全套 `scripts/ui-verify.sh` **不跑**：同一条写明只在改 `static/`、`/app` `/login` `/static` 路由或 OAuth 授权流时加跑，本批都不动。
 - 裁定 R-15-3：规格初稿写「accept-m3 不跑」是事实错判——读档案原文订正；代价：多跑一次端到端验收（数分钟）。
+- cargo 侧：`lingtai-server --lib` 177 passed（`kind_catalog::tests` 9）、`--test serve` 106 passed、`--test acl_matrix` 19 passed；`lingtai-mcp --lib` 70 passed（行为未改）；fmt、clippy 全绿。
 
 ### TDD
+- 红证据（用例先行）：
+  - 单元（`kind_catalog.rs`）：两条判定用例在函数尚不存在时是编译红——`error[E0425]: cannot find function reserved_capture_domain in this scope` ×4（`t1-red.raw`）；文案构造函数的单元用例同样编译红 ×2（`t7-red-unit.raw`）。
+  - REST（`t2-red.raw`——handler 未接线时跑的）：`capture_rejects_server_owned_event_domains` 红「kind "memories.added" 应被拒」left: 204（`serve.rs:299`）；`capture_reserved_domain_rejected_for_writer_and_admin` 红「保留域 kind 应被拒」left: 204（`acl_matrix.rs:1194`）——基线行为如实：保留域的 kind 被落库。既有 7 条 `capture_` 用例照绿（serve 6 + acl_matrix 1）。
+  - 回显截断（裁定 R-15-4；`t7-red-rest.raw`）：断言先行、handler 还原样回显——「超长 kind 的错误正文应截断回显，得 367 个字符」（`serve.rs:317`）。
+  - 接线之前的中间态 clippy 红（`t1-clippy.raw`：`function reserved_capture_domain is never used`、rc=101）——判定函数在接线之前是死代码，不为中间态加 `#[allow]`，两个任务合笔提交（R-15-2）。
+  - 引用形态绊线（修复波次，终审 Minor 1；`f8-tripwire-red.raw`）：handler 里临时加一行 `use lingtai_mcp::capture_event as emit_probe;`，守卫在引用清单的断言上红——`left: ["lingtai-mcp/src/lib.rs×1", "lingtai-server/src/api/memories.rs×2"]`（`kind_catalog.rs:713`，此时 `DOMAINS` 的注释还没加那一行）；撤掉临时行后绿（9 passed；`f8-tripwire-green.raw`）。
+- **没有落盘的红证据（如实记）**：
+  - 静态守卫 `capture_event_has_a_single_production_call_site` 钉的是基线既有事实（`capture_event` 的生产调用点在基线上就只有 serve 那一处）——基线上就绿，没有「先红」的读数；判别力由变异 `S-M9` / `S-M10` / `S-M18` 给。它有过两轮**仪器红**（守卫自己写错，不是被守卫的事实不符）：首跑 `left: []`——针拼成了 `captureevent(`（漏下划线；`t3-green.raw`）；修针后 `left` 多出 `lingtai-mcp/tests/direct.rs×13`——扫描面递归进了全部子目录（`t3-green2.raw`）；收窄到各 crate 的 `src/` 之后绿（`t3-green3.raw`，8 passed）。
+  - 截断的两个边界值（修复波次，终审 Minor 3）按构造没有红——断言钉的是既有实现在边界上的正确行为；判别力由变异给（`S-M16` / `S-M17` 修前尖端存活、补边界值之后被杀）。首跑红在夹具自检（`f8-fixture-red.raw`：`kind_catalog.rs:712`，控制者把 `memories.` 数成了 8 个字符——`x` 的个数 54 → 55），如实记。绊线的首版是编译错（闭包参数写成 `|b|` 去比 `u8` 字面量；`f8-tripwire-compile-error.raw`），不算红证据。绊线的红 / 编译错 / 绿三份读数是在比提交文本少一行的文件上读的（随提交的 `DOMAINS` 注释行是后加的）——提交文本里引用清单的断言在 `kind_catalog.rs:714`，整批读数里 `S-M18` 的杀点正是 `:714`、左值 `lingtai-server/src/api/memories.rs×2`。
+- 绿（最终形态）：单元 9 / 9（`f8-tripwire-green.raw`——两条判定用例、文案用例〔含两个边界值〕、静态守卫〔两张清单〕与既有 5 条）；REST `capture_` 过滤 8 / 8（acl_matrix 1 + serve 7；`t7-green-rest.raw`——REST 用例在修复波次里没动）；注释随动之后静态守卫照绿 8 / 8（`t4-guard.raw`）；fmt、clippy 全绿（`f8-green-fmt.raw`、`f8-clippy.raw`）。定向复审尾项只动三处 rustdoc（纯注释笔、行数不变），没有红：fmt 无输出（`f9-fmt.raw`）、单元 9 / 9（`f9-unit.raw`）、clippy 无输出（`f9-clippy.raw`）；改了 `crates/`，变异整批与两道门在新尖端重跑（见上）。
 
-（收口时填）
+### 变异核验（代码尖端 `4a4147c0`）
+口径（跑批器 `mut-run.py` 文件头）：killed = 判据输出里有 FAILED 的用例名；survived = 判据跑完且全绿；ERROR = 编译失败 / 汇总失败数大于零而取不到失败项 / 缺汇总行（不许静默判存活）。判据两个：`catalog`（`lingtai-server --lib kind_catalog::tests`，一个测试目标）与 `rest`（`--test serve --test acl_matrix` 过滤 `capture_`，两个测试目标）。18 条**全部 killed**；`mut_expect.py` 把预期表（变异 × 判据 → 被杀用例名 + 杀点〔位置 + 断言消息 + 左值〕）对 25 份判据读数逐条交叉断言，一次全部对上；基线全绿（catalog 9 passed、rest 1 + 7 passed）。读数 `mut/verdicts-run3.json` → `mut/summary.json`。
 
-### 变异核验
+**整批重跑三轮（如实记）**：① 首轮读数取在 `f291cd23` 上；其后控制者自查补强（R-15-4——应答回显截断）改了实现，按「修复波次改了实现就在新尖端从基线起整批重跑」的规矩——在跑的批停掉、变异检出还原、旧读数另存不计（`mut-old-f291cd23/`，6 份 `.out`）；在代码尖端 `50d291b2` 上从基线起整批重跑 14 条（读数另存 `mut-r2-50d291b2/`，不计）。② 整分支终审之后做了修复波次（测试代码与 rustdoc 改了，生产代码零改动）——代码尖端前移到 `6f92834e`，再从基线起整批重跑 18 条（新增 `S-M15` ～ `S-M18`；这一轮的读数另存 `mut-r3-6f92834e/`，不计）。③ 定向复审的尾项改了三处 rustdoc（纯注释笔、行数不变）——代码尖端前移，再从基线起整批重跑 18 条。
 
-（收口时填）
+**修前取证**（修复之前的代码 `31aed5c3`；脚本 `prefix_probe.py`，读数 `mut/prefix-31aed5c3a/`）——终审意见里的推断先实跑：`S-M16` / `S-M17` / `S-M18` 在修前尖端**存活**（截断边界值与引用形态两个缺口的证据），补上之后被杀；`S-M15` 修前修后都被杀——REST 用例里的目录外同域 kind 与单元用例的 `<域>.probe` 本来就在，这条补的是证据落点（`S-M6` 的杀点落在裸域名上）；探针 P1（终审推断存活的 `<` → `<=`）修前就被杀（短 kind 的断言）。
+
+**仪器红（只在最初那轮，都在出判决前或出判决时拦下）**：① 判决器把「恰两条汇总行」写死给所有判据——`catalog` 判据只有一个测试目标，基线即 ERROR；改成按判据给期望条数。② `S-M9` 首版变异体是空操作：用「路径字符串含 `lingtai-server`」收窄扫描面，而 `crates` 路径本身含这个目录名（manifest 在 `crates/lingtai-server`、拼 `../../crates`），判定恒假 → 存活；独立核实为空操作后改成按目录项的文件名收窄，同一尖端上只补跑这一条 → killed。另有一处预期表写错（杀点按输出顺序 zip——acl_matrix 在 serve 之前；改成无序一一配对）与一处锚点缩进写错（handler 体在函数顶层、是 4 格——干跑抓到）。其后三次整批重跑都没有仪器红；从读数核出、每次 25 份全验的规律：panic 位置 = `assert_eq!` 在**变异后**文件里的首行——预期表的行号要把变异替换改变的行数算进去。
+
+| 编号 | 变异 | 杀点 |
+|---|---|---|
+| S-M1 | handler 去掉保留域判定（回到基线行为） | REST 无鉴权用例 / REST 有身份用例：`acl_matrix.rs:1194`（保留域 kind 应被拒）、`serve.rs:299`（`memories.added` 应被拒） |
+| S-M2 | handler 的 CoreError::Invalid → CoreError::Stale（409） | REST 无鉴权用例 / REST 有身份用例：`acl_matrix.rs:1194`（保留域 kind 应被拒）、`serve.rs:299`（`memories.added` 应被拒） |
+| S-M3 | handler 把错误的域传给文案（正文点名别的域） | REST 无鉴权用例 / REST 有身份用例：`acl_matrix.rs:1196`（得 "{\"error\":\"kind uses a reserved event domain (unkno）、`serve.rs:306`（kind "memories.added" 的正文应点名域与 kind，得 "{\"error\":\"kind） |
+| S-M4 | 判定函数手抄两个域（memories / memory） | 单元「域表全表命中」：`kind_catalog.rs:620`（`conflicts` 裸域名）；REST 无鉴权用例：`serve.rs:299`（`conflicts.opened` 应被拒） |
+| S-M5 | 判定函数拿整串 kind 比域 id | 单元「域表全表命中」：`kind_catalog.rs:626`（memories.probe）；REST 无鉴权用例 / REST 有身份用例：`acl_matrix.rs:1194`（保留域 kind 应被拒）、`serve.rs:299`（`memories.added` 应被拒） |
+| S-M6 | 判定函数改按目录的精确 kind 清单 | 单元「域表全表命中」：`kind_catalog.rs:621`（`memories` 裸域名）；REST 无鉴权用例：`serve.rs:299`（`memories` 应被拒） |
+| S-M7 | 判定函数大小写不敏感 | 单元「writer kind 放行」：`kind_catalog.rs:646`（`Memories.rolled_back`）；REST 无鉴权用例：`serve.rs:328`（`Memories.rolled_back` 应落库） |
+| S-M8 | 判定函数先 trim | 单元「writer kind 放行」：`kind_catalog.rs:646`（` memories.rolled_back`）；REST 无鉴权用例：`serve.rs:328`（` memories.rolled_back` 应落库） |
+| S-M9 | 静态守卫的扫描面缩到 lingtai-server | 静态守卫：`kind_catalog.rs:711`（得 ["lingtai-server/src/api/memories.rs×1"]） |
+| S-M10 | 在 lingtai-dream 的 lib.rs 顶部加一行含针的注释 | 静态守卫：`kind_catalog.rs:707`（得 ["lingtai-dream/src/lib.rs×1", "lingtai-mcp/src/direct.rs×1", "lingtai-server/src/api/memories.rs×1"]） |
+| S-M11 | handler 的判定只在 transcript 分支生效 | REST 无鉴权用例 / REST 有身份用例：`acl_matrix.rs:1194`（保留域 kind 应被拒）、`serve.rs:299`（`memories.added` 应被拒） |
+| S-M12 | handler 绕开文案构造函数（原样回显 kind，不截断） | REST 无鉴权用例：`serve.rs:317`（超长 kind 的错误正文应截断回显，得 367 个字符） |
+| S-M13 | 文案构造函数不截断 | 单元「文案截断」：`kind_catalog.rs:736`（回显 "kind uses a reserved event domain (me… 尾部 xxxxxxxxxxxxxxxxxxxxxxxx）；REST 无鉴权用例：`serve.rs:317`（超长 kind 的错误正文应截断回显，得 367 个字符） |
+| S-M14 | 文案构造函数截断位数错（63） | 单元「文案截断」：`kind_catalog.rs:736`（回显 "kind uses a reserved event domain (me… 尾部 xxxxxxxxxxxxxxxxxxxxxx…"） |
+| S-M15 | 判定函数改成「目录的精确 kind 清单 ∪ 裸域名」（同域未入目录的 kind 放行） | 单元「域表全表命中」：`kind_catalog.rs:629`（memories.probe）；REST 无鉴权用例：`serve.rs:299`（`memories.probe_not_in_catalog` 应被拒） |
+| S-M16 | 文案构造函数：恰 64 个字符也补省略号（>= 64） | 单元「文案截断」：`kind_catalog.rs:744`（回显 "kind uses a reserved event domain (me… 尾部 xxxxxxxxxxxxxxxxxxxxxx…"） |
+| S-M17 | 文案构造函数：恰 65 个字符不补省略号（> 65） | 单元「文案截断」：`kind_catalog.rs:749`（回显 "kind uses a reserved event domain (me… 尾部 xxxxxxxxxxxxxxxxxxxxxxx"） |
+| S-M18 | 在 handler 的导入行之后加一行别名导入（引用形态的第二处） | 静态守卫：`kind_catalog.rs:714`（得 ["lingtai-mcp/src/lib.rs×1", "lingtai-server/src/api/memories.rs×2"]） |
 
 ### 审查链
+控制者自查 → 任务审查（sonnet，只读）：Approved with comments——0 Critical / 0 Important / 1 Minor（实施计划的期望条数与落盘读数脱节）→ 裁定 R-15-5（计划改由生成器装配）→ **整分支终审（opus，只读；范围 `main..31aed5c3`，12 笔）**：Approved with comments——0 Critical / 0 Important / 12 Minor（A 节七条观察：全部同意，两条有保留）→ 逐条对码 + 修前取证（`mut/prefix-31aed5c3a/`：`S-M16` / `S-M17` / `S-M18` 修前存活；探针 P1〔终审推断存活的 `<` → `<=`〕修前被杀）→ 一次修复波次（`f5e2c42b` / `6f92834e` / `594b37cb`；裁定 R-15-7 ～ R-15-11）→ **定向复审（opus，只读；范围 `31aed5c3..594b37cb`）**：Addressed with residuals——0 Critical / 0 Important / 7 Minor（六条措辞精度笔、一条读数行号说明；不需要补跑 `cargo doc`）→ 尾项全部处置（`4a4147c0` 三处 rustdoc、`39fc2565` 文档；裁定 R-15-12 / R-15-13）→ 变异整批与两道门在新尖端重跑。两轮审查之后没有未处置的意见；留给你裁的四条在规格 §七-4 ～ §七-7。
 
-（收口时填）
-
-### 裁定
-
-（收口时填）
+### 裁定（账本终态滚动；全文在 `.superpowers/sdd/2026-12-22-capture-kind-namespace/progress.md`）
+- R-15-1：不写单元用例「目录与审计白名单每个 kind 都判保留」 — 与既有两条目录守卫加「域表全表命中」重复，写不出只有它能杀的变异（等价变异体）；「按域派生」改由 REST 用例里的目录外同域 kind（`memories.probe_not_in_catalog`）证明 — 错了的代价：少一条单元级冗余断言。
+- R-15-2：Task 1 与 Task 2 合成一笔提交 — 判定函数在接线之前是死代码，`-D warnings` 下 `dead_code` 必红；不为中间态加 `#[allow]` — 错了的代价：一个提交跨两个审查单元（可随时拆回）。
+- R-15-3：accept-m3 照跑、浏览器级不跑 — 冻结契约档案「门槛（每批）」第 1 条把 `scripts/accept-m3.sh` 绿列为每批门槛（无条件），浏览器级只在改 `static/`、UI 路由或 OAuth 授权流时加跑；规格初稿写「accept-m3 不跑」是事实错判，读档案原文订正 — 错了的代价：多跑一次端到端验收（数分钟）。
+- R-15-4：拒绝应答回显的 kind 截到 64 个字符 — kind 来自请求体（采集路由上限 64 MiB），原样回显让错误正文跟着放大；文案构造提成 `reserved_capture_kind_msg`，控制者自查时补 — 错了的代价：多一个函数、单元与 REST 各一条断言、变异三条（`S-M12` ～ `S-M14`）；改了实现，变异批在代码尖端整批重跑。
+- R-15-5：实施计划改由生成器装配，不再手补 — 任务审查指出手写的期望条数与落盘读数脱节（Task 1 的 8 条实为 7、Task 2 的 9 条实为 8），回显截断那一步在计划里没有自己的红绿记录；生成器按提交逐字抽代码块（接线前的形态 `c347724d`、最终形态代码尖端）、按落盘文件填读数，独立反查脚本逐块核过 — 错了的代价：生成器自身要核实，错在生成器里会整份重现。
+- R-15-6：门只在分支尖端跑一遍，合并后不重跑 — 仓库主人 2026-12-22 的指示（沿用；同一时间只有这一条批次分支在开工，合并是快进、合并树与分支尖端同树即采纳）— 错了的代价：无（树不同时先告诉仓库主人再跑）。
+- R-15-7：一次修复波次按终审十二条 Minor 的「采纳」各条执行（截断的两个边界值、静态守卫加引用形态清单、守卫与 `DOMAINS` 的 rustdoc、板块文档与规格的措辞与出处） — #1 / #3 是守卫判别力的真缺口（`S-M16` / `S-M17` / `S-M18` 修前存活），补上只动测试代码与 rustdoc — 错了的代价：代码尖端前移，变异（18 条）与两道门在新尖端整批重跑（约 15 分钟机器时间）。
+- R-15-8：拒绝路径不加日志、拒绝文案不指向保留集、文案构造函数不多走一遍全串也不改——三项都不改 — 日志可被请求体刷屏（与 `lt:` 指针拒绝同口径）、文案是契约面、第三项的收益抵不过重排四条变异的锚点（`S-M13` / `S-M14` / `S-M16` / `S-M17`） — 错了的代价：三项以文档记档代替，仓库主人想要时各是一笔小改（规格 §七）。
+- R-15-9：Webhook 通配不查点边界（存量）本批不修 — 邻接面，动的是订阅匹配语义，单开一批带行为证据 — 错了的代价：存量行为多留一批。
+- R-15-10：审查意见里「推断存活」的变异先实跑，再决定补不补断言 — 探针 P1 实跑被杀；边界缺口改配只在边界上错的两条 — 错了的代价：多一次取证跑（约 6 分钟）。
+- R-15-11：`/api/events/kinds` 英文行计数 66 → 67 顺带订正 — 批 N 十四级加 `memories.rolled_back` 时漏改的存量（`AUDIT_KINDS: [&str; 67]`），改动与终审随动的互指在同一行 — 错了的代价：无。
+- R-15-12：定向复审尾项里两条 rustdoc 的精度笔（守卫「引用点恰两处」、域表第二重身份挪到 `DOMAINS` 上并补模块头）采纳，并在新尖端把变异整批与两道门重跑 — 注释是这一批刚写的，不准确的说法留着就是已知错误；改了 `crates/` 就重跑是既定规矩 — 错了的代价：多约 15 分钟机器时间。
+- R-15-13：定向复审其余五条（调用清单的计数口径、拒绝留痕的前提、加域须同步的面、英文句的破折号、读数行号说明）与越界观察里的里程碑措辞全部采纳为文档笔 — 都是措辞精度，零行为影响 — 错了的代价：无。
 
 ### 合入记档
 
-（收口时填）
+未合并——合并之后在主工作区补记档（仓库主人在合并确认点的回复之后）。
 
 ## 七、后续账
 
