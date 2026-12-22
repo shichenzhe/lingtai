@@ -17,7 +17,8 @@
   条），重试期间该订阅的后续事件排队不投（保序）；
 - 语义：at-least-once + 指针推进（filtered kinds 亦推进）——接收端按
   envelope `id`（`x-lingtai-delivery` 头区分重投）幂等去重；kinds 每条
-  精确匹配，`<prefix>.*` 形为前缀通配（吃任意后缀，含多层点）。
+  精确匹配，`<prefix>.*` 形为前缀通配（前缀之后必须是点——`memories.*` 不吃
+  `memories2.x`；点后任意后缀，含多层点）。
 
 ## 2. 接收器（stdlib-only 单文件 Python）
 
