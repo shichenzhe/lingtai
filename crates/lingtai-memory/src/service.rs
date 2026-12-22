@@ -323,8 +323,8 @@ impl<'a> MemoryService<'a> {
     }
 
     /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1），
-    /// 成功后同步索引并旁路落 `memories.rolled_back` 审计事件（回滚前的状态
-    /// 取自事务之前的静读取；失败语义与并发窗口见 docs/architecture.md）。
+    /// 成功后 title / body 回退了就重嵌向量（失败仅 warn）、同步索引并旁路落
+    /// `memories.rolled_back`（失败语义与并发窗口见 docs/architecture.md）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
         let before = self.store.memories().get_memory_quiet(id).await?;
         let mem = self
@@ -332,6 +332,16 @@ impl<'a> MemoryService<'a> {
             .memories()
             .rollback_memory(id, version_no, actor)
             .await?;
+        // 内容回退重嵌（对称落点：PATCH / edit 提案应用）：比回滚前后行的
+        // title / body 原值——嵌入文本是它们的函数，原值相同即不必重算
+        if before
+            .as_ref()
+            .is_none_or(|b| b.title != mem.title || b.body != mem.body)
+            && let Err(e) = self.hooks.embed_memory(&mem.id).await
+        {
+            tracing::warn!(memory_id = %mem.id, error = %e,
+                "re-embed after rollback failed; vector stale until next backfill");
+        }
         self.hooks.sync_index(&mem);
         self.audit_event(
             EVENT_MEMORIES_ROLLED_BACK,
