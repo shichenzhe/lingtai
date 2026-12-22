@@ -35,7 +35,7 @@
 ## 三、边界
 
 - **回滚与事件不在同一事务**：事件在回滚事务提交之后写；两步之间进程崩溃 = 回滚已持久、事件缺。版本链——事务内落的 `rollback to version {n}` 快照（带 actor 与时间）——是原子事实源，但它只在 `GET /api/memories/{id}/versions`（详情页）看得到：`/api/events`、webhook、MCP 订阅方完全看不到版本链，崩溃窗口里丢的事件对它们没有找回路径。它是逐条取证的事实时源，不是对账机制（对账候选记 §七）。
-- **事件 kind 的命名空间对采集面开放（存量缺口，§七 首位）**：`POST /api/capture` 对非 transcript 的事件不校验 kind，writer 能以 `memories.rolled_back` 往 events 表写伪造行（署名是伪造者本人，冒不了别人）。本批之前这种行只出现在不带类型过滤的审计全量列表里（类型列回落线值）；本批之后它进审计白名单与目录（有标题、有特化摘要、可按类型筛选）、进 `/api/events`、并经 MCP 订阅通知外发——「审计页说发生过回滚、版本链里没有对应快照」这种污染做得到。审计页上的回滚行以版本链逐条取证为准。
+- **事件 kind 的命名空间对采集面开放（存量缺口，§七 首位）**：`POST /api/capture` 对非 transcript 的事件不校验 kind，writer 能以 `memories.rolled_back` 往 events 表写伪造行（署名是伪造者本人，冒不了别人）。本批之前这种行已经到达两处——不带类型过滤的审计全量列表（类型列回落线值）与 Webhook 订阅方（投递只过 `kind_matches`：空订阅与 `memories.*` 通配在这个 kind 出现之前就收得到）；本批新增的到达面是审计白名单与目录（有标题、有特化摘要、可按类型筛选——Webhook 订阅选项里也多了这一项精确 kind）、`/api/events` 与 MCP 订阅通知——「审计页说发生过回滚、版本链里没有对应快照」这种污染做得到。审计页上的回滚行以版本链逐条取证为准。
 - **`from_status` 取自回滚前的静读取**：静读取与回滚事务之间有并发写窗口（窗口内另一写改了状态时，事件记的是读到的值）。回滚是 admin 裁决级操作，不为它扩 store 契约的返回形态。
 - **REST 回滚端点仍不拦「已应用的提案行回到在途」**（批 N 十三级 R-13-12 的沿账，前端已堵）。
 - **回滚仍不重嵌向量**（沿账）。
@@ -56,7 +56,7 @@
 
 | 维度 | 业界成熟做法 | 本仓现状（基线） | 本批 |
 |---|---|---|---|
-| 管理动作留痕 | GitHub Audit Log / GitLab Audit Events 把恢复、撤销一类管理动作逐条记进审计流；动作名的时态各家不同——GitHub 混用（`repo.create` / `org.member_added`），一律过去式的是 Stripe 的事件类型（`charge.refunded`），`rolled_back` 更贴后一路（推断） | 回滚只进版本链，审计页 / 事件流 / webhook 都没有 | `memories.rolled_back`，进全部六个消费面 |
+| 管理动作留痕 | GitHub Audit Log / GitLab Audit Events 把恢复、撤销一类管理动作逐条记进审计流；动作名的时态各家不统一，没有可照搬的命名惯例（推断——未取一手文档核对具体事件名） | 回滚只进版本链，审计页 / 事件流 / webhook 都没有 | `memories.rolled_back`（沿仓内 `<域>.<过去分词>` 的既有风格），进全部六个消费面 |
 | 恢复是否独立事件 | Confluence / Notion 的「恢复到某版本」是独立的审计动作，与普通编辑区分，payload 带版本号（推断） | 无事件 | 独立 kind；`version_no` + 状态前后值 |
 | 与「批准」的关系 | 内容平台的恢复不计入「新发布」计数（推断） | 回滚恢复后 `memories.approved` 缺失，stats 看不到 | 只落新 kind，不补 approved / invalidated |
 | 订阅面 | Stripe / Slack Events：平台只按事件类型投递，按 payload 字段过滤在接收方（推断） | MCP 通知只认四类 | 五类；提取面与投影键不动——订阅方按 `from_status` 自滤正是这一路 |
@@ -72,7 +72,9 @@
 - **采集面保留服务端自有的事件域**（整分支终审 I-1，本批引宽的存量缺口）：`POST /api/capture` 对非 transcript 的事件不校验 kind，writer 能以 `memories.rolled_back` 等服务端自有 kind 写伪造行——进审计白名单、`/api/events` 与 MCP 通知面。修法候选：`capture_event` 对非 transcript 的 kind 拒绝服务端自有域前缀（单源取种类目录的域表，不手抄清单——域表现在 serve 的 `kind_catalog.rs`，而采集入口在 lingtai-mcp，单源要挪位或另立）+ 一条红绿用例 + 架构文档「已知边界」一句；要先核存量客户端经采集面写的自定义事件用什么 kind（契约收紧）。建议下一批首位。
 - 回滚的前置条件与服务端守卫：REST 回滚端点不拦已应用提案（批 N 十三级第 5 条）。
 - 回滚不重嵌向量（同上第 4 条）——本批不改内容字段的索引语义。
-- `from_status` 的并发窗口与事务前的静读取：让 store 的 `rollback_memory` 带回旧行（契约扩形，两后端 + views + bridge + mock 随动）就消得掉——这只关并发窗口，事件仍在提交之后写；顺带把 REST 回滚路径对同一行的三次读（判权预取 / 事务前静读取 / 事务内取行）压回两次。
+- `from_status` 的并发窗口与事务前的静读取——两条路并列（整分支终审 A-1；定向复审指出此前只列了一条）：
+  - 契约扩形：让 store 的 `rollback_memory` 带回旧行（两后端 + views + bridge + mock 随动）——只关并发窗口，事件仍在提交之后写；顺带把 REST 回滚路径对同一行的三次读（判权预取 / 事务前静读取 / 事务内取行）压回两次。
+  - 零契约改法：回滚成功后用既有窄视图 `store.compliance().list_versions(id)` 取链尾那一行——事务内 `snapshot_old_version` 落的快照（reason `rollback to version {n}`）记的就是事务里的真实前态（PG 侧在 `SELECT … FOR UPDATE` 之后取、SQLite 侧在单写者互斥里），不受「静读取与事务之间的并发写」影响，也不给回滚端点加事务前的失败面。代价：读整条链（快照含正文，长链时是整链的 I/O——admin 频次下可接受，但不是更便宜）；残余窗口是「回滚提交后到读链之间插进同一记忆的并发回滚」（链尾是对方的前态）；读链失败时事件只能带 `from_status: null` 或跳过，而不是拒绝操作。两条路都不原子。
 - 回滚与事件同一事务（关崩溃窗口）：让 store 在事务内 INSERT events——仓里有先例（`memory.due` / `memory.ack` 的 `sqlite/triggers.rs` 与 `pg/triggers.rs`、`user.purged` 的 `compliance.rs`）；它改的是「审计旁路、失败仅告警」的既有姿态，要一并裁。
 - 事件流对账：`/api/events` 与订阅方看不到版本链，崩溃窗口里丢的事件没有找回路径；候选是 events 表的自审计（定时比对版本链里的回滚快照与 `memories.rolled_back` 的条数）或上一条。
 - 审计页前端 `APPLIED_KINDS` 的两枚存量线值（`memory.edit_applied` / `memory.deprecate_applied`）没有与服务端常量同源的静态守卫——本批只给新 `ROLLBACK_KIND` 配了；补面候选（任务审查 M3）。
