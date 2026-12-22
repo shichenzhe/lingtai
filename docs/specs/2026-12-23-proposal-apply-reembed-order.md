@@ -1,6 +1,6 @@
 # 批 N 十八级：edit 提案应用的重嵌排到索引同步与审计事件之后（proposal-apply-reembed-order）
 
-> 状态：进行中（2026-12-23 开工；分支 `proposal-apply-reembed-order`，基线 main `a0f1d4a5`）
+> 状态：已收口于分支、未合并、未推送（2026-12-23 开工并收口；分支 `proposal-apply-reembed-order`，基线 main `a0f1d4a5`；代码尖端 `fae37937`——生产代码自 `37261215` 起不变）
 > 主题：edit 提案被批准应用时，`MemoryService::set_status_with_expectation` 的 apply 分支把重嵌排在审计事件与索引同步之前——嵌入端点挂起时，这两步被拖到嵌入调用超时（缺省 60 秒）之后。批 N 十六级在回滚那里改掉了同一个窗口，本批把重嵌同样排到最后（审计事件 → 索引同步 → 重嵌；回滚那边前两步相反）。
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `a0f1d4a5`）
@@ -38,10 +38,30 @@
 
 ## 六、门与审查链
 
-（收口时填）
+**收口于分支尖端 `3196094f`（代码尖端 `fae37937`，生产代码自 `37261215` 起不变；2026-12-23）。按验收分级（`docs/testing.md` §3.7）只跑了受影响面；全量门、accept-m3、浏览器级、真模型行为门都没有跑。**
+
+1. **TDD**（读数 `/tmp/lt-n18-ctrl/review/t1/`；红与绿都取自提交前的工作树——起跑头 HEAD 都是 `3af78d6f`〔只有规格的那一笔〕，红时未提交 1 个文件〔新用例，`service.rs` 还是修前实现〕、绿时 2 个〔加上修法〕，随后提交为 `37261215`）：`cargo test -q -p lingtai-memory --test rollback_reembed proposal_apply` 红「0 passed / 1 failed（1.32 秒）」（`crates/lingtai-memory/tests/rollback_reembed.rs:537:9`「[sqlite] 嵌入端点还扣着：索引里已经没有应用前的内容（BM25 已同步）」）→ 绿「1 passed / 0 failed（11.92 秒）」；整个测试目标「8 passed / 0 failed（31.52 秒）」；`cargo fmt --all -- --check` rc=0；`cargo clippy --workspace --all-targets -- -D warnings` rc=0。
+2. **审查后补的两条用例**（`fae37937`）：`cargo test -p lingtai-memory --test rollback_reembed` `10 passed / 0 failed（34.69 秒）`（读数 `review/t2/t2-green-all.raw`；取自提交前的工作树——起跑头 HEAD `f9e3f63f`、未提交 1 个文件，随后提交为 `fae37937`）——deprecate 应用不调 embedder；重嵌失败时应用照常成功。
+3. **小范围变异核验**（就在批次工作树里做；被测树 `3196094f`，被变异的只有 `service.rs` 的 apply 分支；预期表起跑前落盘 `mut/plan-3196094f.md`，判决 `mut/verdict-3196094f.md`，原始输出 `mut/3196094f-M*.raw`）：六条全部 killed，杀点逐条与预期表相符——
+
+   | 编号 | 变异 | 杀点（臂 · 用例 @ 行号「断言消息」） |
+   |---|---|---|
+   | M1 | 审计事件挪到重嵌之后 | `[sqlite]` 顺序用例 @ `rollback_reembed.rs:553`「嵌入端点还扣着：审计事件已经落库（实得 0）」 |
+   | M2 | 索引同步挪到重嵌之后 | `[sqlite]` 顺序用例 @ `rollback_reembed.rs:544`「嵌入端点还扣着：索引里已经没有应用前的内容（BM25 已同步）」 |
+   | M3 | 删掉重嵌 | `[sqlite]` 顺序用例 @ `rollback_reembed.rs:540`「提案应用在嵌入端点回话之前就返回了」；`[sqlite]` 失败臂用例 @ `rollback_reembed.rs:687`「失败臂确实打了嵌入端点（入参是应用后的文本）」 |
+   | M4 | 重嵌拿提案行 id 去嵌 | `[sqlite]` 顺序用例 @ `rollback_reembed.rs:572`「端点回话后：向量换成提案内容的」 |
+   | M5 | 去掉 `kind == Edit` 条件 | `[sqlite]` deprecate 用例 @ `rollback_reembed.rs:640`「弃置应用不重嵌：嵌入端点一次都没被打到」 |
+   | M6 | 重嵌失败向上抛 | `[sqlite]` 失败臂用例 @ `rollback_reembed.rs:677`「重嵌失败不该让应用失败」 |
+
+   杀点读数都落在矩阵用例的 `[sqlite]` 臂——变异不分后端，首臂失败即止。断言与杀点的对应：扣住期第一条 ← M2、第三条 ← M1、轮询里的 panic ← M3、回话后那条 ← M4、deprecate 用例 ← M5、失败臂用例 ← M6（M3 另杀在失败臂用例的「确实打了嵌入端点」）；扣住期第二、四条没有专属变异——前者是第一条的反面补全，后者是回话后那条的前像。首轮判决器没认出这版 rustc 失败行里的线程号一段，六条全被判成「与预期不符」——仪器红，读数留档在 `mut/round1-instrument/`，订正并自检后整批重跑，表里是第二轮的读数。
+4. **受影响 crate 的全部测试目标**：第一波 `cargo test -p lingtai-memory -p lingtai-server --all-targets`（带上两路 PG 测试库与 LDAP 地址）在 `f9e3f63f` 上 rc=0——66 个测试目标、939 passed / 0 failed（`crates.raw`）；审查后只动了 lingtai-memory 的一个集成测试文件与 docs/，该 crate 在 `3196094f` 上重跑 `cargo test -p lingtai-memory --all-targets` rc=0——10 个测试目标、188 passed / 0 failed，`cargo fmt --all -- --check` rc=0、`cargo clippy --workspace --all-targets -- -D warnings` rc=0（读数 `t2/`）。lingtai-server 没有重跑：它的用例不读那个测试文件，生产代码自 `37261215` 起没有变。
+5. **审查**：一次 opus 审查（任务审查与整分支终审合成，Ruling R-18-2；区间 `a0f1d4a5..f9e3f63f`）0 Critical / 0 Important / 5 Minor。五条全部处置：Minor 1「与回滚同序」写过了头——回滚是先同步索引、后落审计事件，本路径相反，相同的只有「重嵌排在最后」；architecture 两语、里程碑两语、规格状态头与规格索引行改准。Minor 2「目标行的索引内容被拖后」缺形态限定——pg_search 形态下 `sync_index` 直接返回；规格 §一-3、里程碑两语与规格索引行补上 tantivy 限定。Minor 3 收口随动——本节、testing 两语的预期计数。Minor 4 文件头折行、扣住端点的两处注释改准（`biased` + sleep 分支在前防的是「饿死到端点回话之后才恢复时，先轮询到已就绪的 future、报出『回话之前就返回了』的误导性红」；窗口守卫从循环退出后才起算——批 N 十六级写的模板注释「饿死时报仪器红」不成立，一并改准，范围外观察 2）。Minor 5 补两条用例（`fae37937`）：deprecate 应用不调 embedder——apply 分支的重嵌改写成 let-chain 之后，「不调 embedder」从结构保证变成条件保证；重嵌失败时应用照常成功。`service.rs` 的注释「回滚同序」在上下文里读得通，没有动。范围外观察 1（时序类断言按 `docs/testing.md` §3.7 该配变异核验，而修前红只覆盖第一条断言）没有走豁免——补做第 3 条的变异核验；观察 3、5 记进 §七，观察 4（检出与缓存目录名仍是 n17）属清理注意事项、不进规格。
+6. **没有跑的四项与理由**：全量门——主干最近一次全量门是批 N 十六级尖端 `f8635079` 上的 2539 / 0 / 103（`docs/testing.md` §3.1），其后两个批次都按分级只跑了受影响 crate，推送前在当时的尖端补跑一次（§七）；accept-m3——不动 serve 启动、REST 核心链、存储后端、快照 / 恢复与检索；浏览器级——不动 `static/` 与 UI 路由；真模型行为门——不动 prompt、解析规则与检索可见性。§四 原先还写了不跑变异批（理由是「新断言有修前红读数」）——审查的范围外观察 1 指出修前红只覆盖扣住期的第一条断言，而时序类断言按 §3.7 本身就是变异核验的触发条件，改成上面第 3 条。
 
 ## 七、后续账
 
 - **告警句措辞**：`service.rs` 这一句与另外两处存量句（批 N 十六级规格 §七-7）等仓库主人裁——改措辞属用户可见文案的契约修订。
 - **嵌入调用超时不可配**（批 N 十六级规格 §七-9）：`[llm.embed]` 加超时键——本批关的是「顺序」，端点挂着时重嵌这一步本身仍最长等 60 秒，只是不再拖累前两步。
-- **推送前的全量门**：下一次推送前在当时的尖端跑一次 `scripts/test-all.sh` 并重校 `docs/testing.md` §3.1 的计数（本批新增矩阵用例一条、没有新测试目标——批 N 十七级之后预期 2541 / 103，本批之后 2542 / 103）。
+- **推送前的全量门**：下一次推送前在当时的尖端跑一次 `scripts/test-all.sh` 并重校 `docs/testing.md` §3.1 的计数（本批新增矩阵用例一条、审查后补两条，没有新测试目标——批 N 十七级之后预期 2541 / 103，本批之后 2544 / 103）。
+- **pg_search 主路径形态不在矩阵里**（任务审查范围外观察 3）：顺序用例的 PG 臂是 tantivy 形态（`crates/lingtai-store/src/test_support.rs` 的 `harness`）；pg_search 形态下 `sync_index` 不做事，扣住期第一、二条断言（索引内容）在这个形态下不适用——不要求补臂，记档。
+- **取消安全的观察**（范围外观察 5，推断、未实证）：apply 事务提交后，若批准请求的 future 在重嵌等待期被丢弃（客户端断连），审计事件与索引同步会一并被跳过——本批改序后这种情况下只剩重嵌可能丢（回填兜底）。事务提交后的旁路步骤不在事务里是各写路径共有的形态，不在本批范围；没有实证，不写进 architecture。
