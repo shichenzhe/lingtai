@@ -3139,8 +3139,8 @@ async fn rollback_reembeds_changed_content_over_rest() {
             .unwrap()
             .into_iter()
             .find(|(v_id, _, _)| v_id == id)
-            .expect("该行有向量行")
-            .2
+            .map(|(_, _, v)| v)
+            .unwrap_or_default()
     }
     /// 回滚到版本链上最新一条快照（= 改动前那一刻的状态）。
     async fn rollback_to_latest(

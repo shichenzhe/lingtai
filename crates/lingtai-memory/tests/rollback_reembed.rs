@@ -117,6 +117,8 @@ fn embed_text((title, body): (&str, &str)) -> String {
     format!("{title}\n\n{body}")
 }
 
+/// 该行库内的向量；没有向量行时返回空向量——缺行与错值落在同一条断言上
+/// （红了直接看得到是哪一步、哪一臂）。
 async fn vector_of(lt: &Lingtai, id: &str) -> Vec<f32> {
     lt.store
         .get_all_vectors()
@@ -124,8 +126,8 @@ async fn vector_of(lt: &Lingtai, id: &str) -> Vec<f32> {
         .unwrap()
         .into_iter()
         .find(|(v_id, _, _)| v_id == id)
-        .unwrap_or_else(|| panic!("记忆 {id} 应有向量行"))
-        .2
+        .map(|(_, _, v)| v)
+        .unwrap_or_default()
 }
 
 /// 版本链上最新一条快照的版本号——「改动前那一刻」的状态就在它里面，回滚
@@ -190,21 +192,21 @@ async fn rollback_reembeds_when_title_or_body_changes() {
             "[{name}] 夹具前提：向量是改动后内容的"
         );
 
-        // 正文回退（目标 = 改动前那一刻的版本号）：恰一次、入参是回退后的
-        // 嵌入文本、库内向量换成它的
+        // 正文回退（目标 = 改动前那一刻的版本号）：库内向量换成回退后文本
+        // 的、嵌入端点恰被调一次且入参是回退后的嵌入文本
         let target = last_snapshot(&lt, &id).await;
         emb.clear();
         let out = lt.rollback(&id, target, "human:bob").await.unwrap();
         assert_eq!(out.body, T1.1, "[{name}] 正文已回退");
         assert_eq!(
-            emb.texts(),
-            [embed_text(T1)],
-            "[{name}] 正文回退：嵌入端点恰被调一次，入参是回退后的嵌入文本"
-        );
-        assert_eq!(
             vector_of(&lt, &id).await,
             v1,
             "[{name}] 正文回退：库内向量换成回退后文本的向量"
+        );
+        assert_eq!(
+            emb.texts(),
+            [embed_text(T1)],
+            "[{name}] 正文回退：嵌入端点恰被调一次，入参是回退后的嵌入文本"
         );
 
         // 标题回退：只改标题，再回滚到改动前
@@ -218,12 +220,12 @@ async fn rollback_reembeds_when_title_or_body_changes() {
         emb.clear();
         let out = lt.rollback(&id, target, "human:bob").await.unwrap();
         assert_eq!(out.title.as_deref(), Some(T1.0), "[{name}] 标题已回退");
-        assert_eq!(emb.texts(), [embed_text(T1)], "[{name}] 标题回退：重嵌一次");
         assert_eq!(
             vector_of(&lt, &id).await,
             v1,
             "[{name}] 标题回退：向量换回 v1"
         );
+        assert_eq!(emb.texts(), [embed_text(T1)], "[{name}] 标题回退：重嵌一次");
 
         // 纯状态回退（归档 → 回滚到归档前的快照）：内容没变，不调、向量不动
         lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档")
