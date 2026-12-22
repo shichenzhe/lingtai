@@ -124,7 +124,7 @@
 **capture**（`POST /api/capture`）——transcripts 归档在请求者名下（未鉴权与单 token 形态下恒为 `"default"`，payload 中的 owner 字段被忽略——超管除外，见下文「超管通道」）：
 
 - `kind="transcript"` 时 payload 为 `{machine, project, session_id, agent, content, at?, owner?, untrusted?, compact?}`（前五必填；可选 `at` = RFC3339 事件时间，缺省服务端墙钟，非法 → 400 零写入）；
-- 其它 `kind` 的事件以请求者本人的名义追加进底账（payload 自由形态，actor = 请求者）。2026-12-22 起 kind 的首个点分段落在服务端自有的事件域里（种类目录的 16 个域：`memories` / `memory` / `dream` / …；按域表派生——目录里还没有的同域 kind 同样拒）即拒：`400`、正文 `{"error": "kind uses a reserved event domain (<域>): <kind>"}`（回显的 kind 截到 64 个字符）、零写入，对任何请求者一致（超管与无鉴权信任态同拒）。比对逐字节（区分大小写、不 trim）：`Memories.rolled_back` 仍是 writer 自有的 kind；
+- 其它 `kind` 的事件以请求者本人的名义追加进底账（payload 自由形态，actor = 请求者）。2026-12-22 起 kind 的首个点分段落在服务端自有的事件域里（种类目录的 16 个域——即 `GET /api/events/kinds` 的 `domains`：`memories` / `memory` / `dream` / …；按域表派生——目录里还没有的同域 kind 同样拒）即拒：`400`、正文 `{"error": "kind uses a reserved event domain (<域>): <kind>"}`（回显的 kind 截到 64 个字符，截了补 `…`）、零写入，对任何请求者一致（超管与无鉴权信任态同拒）。比对逐字节（区分大小写、不 trim）：`Memories.rolled_back` 仍是 writer 自有的 kind；
 - 可选 `untrusted` 布尔（缺省 false）即外部上下文标记：落库、读面与 `lt:t:` 溯源不受影响；dream encode 门**与** transcript 段检索召回（段索引/段向量守卫）都将其排除（防污染）；
 - 可选 `compact`（布尔，缺省 false）标记这次采集来自压缩边界（PreCompact hook 的登记）：行落库后 serve 写 dream_state 键 `wk:dream`，dream 调度循环取到标记即开一轮提炼（最坏约 13 秒后；上一轮开轮不满一分钟时要等满一分钟，上一轮仍在跑时要等它结束且满一分钟），不等 `[dream] schedule_secs`；`schedule_secs` 不大于 60 秒时不会有唤醒轮、由定时轮在 `schedule_secs` 内取走；旧 serve 忽略该键
 - 它是 payload 键而非配置键，且只有采集面能设——`session ingest` 无旗标，`POST /api/transcripts` 恒写 `false`。
@@ -327,7 +327,7 @@
 | `/api/teams/{team}` | PUT/DELETE | 仅超管 | 编辑团队信息——body `{[name][, note][, visibility]}`（代码不可改；缺键保留旧值）；删除——成员行与档位行同删、记忆不动；仍被项目引用 → **409 `{projects}`** |
 | `/api/projects` | GET/POST | 仅超管 | 项目清单行 `{project, name?, note?, visibility, teams, modified_at?}` / 新建——body `{code, name[, note][, visibility][, teams]}`；`teams` 至多一个团队代码（项目**一对一**归属，或暂不归属）：多于一个 → 400，团队不在册 → 400，代码在册 → **409 带 `field: "code"`**；审计 `project.created` |
 | `/api/projects/{project}` | PUT/DELETE | 仅超管 | 编辑项目信息——body `{[name][, note][, visibility][, teams]}`（`teams: []` 解除归属、`["team:x"]` 改归属；改归属时相对新团队判档位天花板）；删除——范围下仍有记忆 → **409 `{memories}`** |
-| `/api/events/kinds` | GET | 已认证 | 事件类型目录 `{kinds: [{kind, domain, zh, en}], domains: [{id, zh, en}]}`——类型本地化标题的单源（审计页类型列与下拉、订阅的事件类型多选）；域 = kind 线值首段；审计白名单 67 项 + 采集 3 项（`dream.audit` 等已退役 pass 的条目保留，旧事件靠它取标题） |
+| `/api/events/kinds` | GET | 已认证 | 事件类型目录 `{kinds: [{kind, domain, zh, en}], domains: [{id, zh, en}]}`——类型本地化标题的单源（审计页类型列与下拉、订阅的事件类型多选）；域 = kind 线值首段；审计白名单 67 项 + 采集 3 项（`dream.audit` 等已退役 pass 的条目保留，旧事件靠它取标题）；`domains` 同时是 `POST /api/capture` 的保留域——首个点分段落在其中的非 transcript kind 一律 `400` |
 | `/api/teams/{team}/members` | GET | 仅超管 | 成员名册升序 |
 | `/api/teams/{team}/members/{user}` | PUT/DELETE | 仅超管 | 角色 UPSERT（首成员隐式建团）/ 幂等删除 |
 | `/api/scope-meta` | GET | 仅超管 | 档位行升序——`{scope, visibility, name, note}` |

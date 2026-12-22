@@ -23,12 +23,12 @@
 1. **按域保留**：非 transcript 事件的 kind 首段 ∈ `DOMAINS` 即拒（域整体保留——裸域名如 `memories` 也拒）。不按精确 kind 清单：服务端每加一个 kind 都要跟着改拒绝表，漏一处就是缺口，而且目录里还没有的 `memories.foo` 同样冒充服务端。不按「带点即保留」：writer 的自定义 kind 可以带点（如 `tool.done`），域表是现成的单源。
 2. **判在 serve 边界**：handler 内、`system_write_denied` 之后、owner / transcript 处理之前（判权先于一切应答；拒绝发生在任何写入之前）。信任边界是 REST，`capture_event` 的唯一生产调用方就是这个 handler，`DOMAINS` 是 serve 的 `pub(crate)` 单源——不动 crate 依赖。`capture_event` 保持 `pub`、签名与行为不变（13 处测试调用点不动）。
 3. **判定函数落 `kind_catalog.rs`**（域表所在处）：`pub(crate) fn reserved_capture_domain(kind: &str) -> Option<&'static str>`——返回命中的域 id。`kind.split('.').next()` 与域表 id 逐字节比对，区分大小写、不 trim——与全部消费面同口径（`kind_matches` 的精确 / 前缀匹配、常量比对都不折叠）。`transcript` 无点，首段是它自己，不在域表里——自然放行，handler 不特判。
-4. **应答**：400 + `{"error": "kind uses a reserved event domain (<域>): <kind>"}`，零写入；回显的 kind 截到 64 个字符（截了补 `…`）——它来自请求体，采集路由的上限是 64 MiB，错误正文不跟着放大（控制者自查补的，R-15-4）。超管与无鉴权信任态同样被拒——判的是 kind 的属主，不是请求者的权限；服务端自有的域没有「有权冒写」的人。不落拒绝事件：仓内其它入口的拒绝（`lt:` 指针、置顶前置条件）都不落事件，同口径。
+4. **应答**：400 + `{"error": "kind uses a reserved event domain (<域>): <kind>"}`，零写入；回显的 kind 截到 64 个字符（截了补 `…`）——它来自请求体，采集路由的上限是 64 MiB，错误正文不跟着放大（控制者自查补的，R-15-4）。超管与无鉴权信任态同样被拒——判的是 kind 的属主，不是请求者的权限；服务端自有的域没有「有权冒写」的人。不落拒绝事件：仓内其它入口的拒绝（`lt:` 指针、置顶前置条件）都不落事件，同口径。也不打日志（同口径——`lt:` 指针拒绝不记日志；kind 来自请求体，逐请求打日志可被刷）：拒绝没有逐请求痕，只有路由 × 状态的指标计数（终审 Minor 5，可观测性记 §七）。
 5. **守卫四层**：
-   - 单元（`kind_catalog.rs`）：域表每个 id 都命中（裸域名与 `<域>.probe`）；不在域表的首段不命中（`transcript` / `hook` / `note` / `tool.x` / `memories2.x` / 空串 / `.x`），形似值不命中（`Memories.rolled_back`、带前导空白的 ` memories.rolled_back`）；拒绝文案点名域与 kind、超长回显截断。
-   - REST（`tests/serve.rs`，无鉴权信任态）：经 `GET /api/events/kinds` 取目录与域表，逐项 POST、再加一个目录里还没有的同域 kind（`memories.probe_not_in_catalog`——钉住「按域派生」：手抄 kind 清单的实现在这一条上先红）→ 400、正文点名域与 kind、events 计数不变；一个 309 字符的超长 kind（`memories.` + 300 个 `x`）→ 400、正文不足 160 字符；writer 自有 kind（`tool.done` 与两个形似值）→ 204、各落一行。
+   - 单元（`kind_catalog.rs`）：域表每个 id 都命中（裸域名与 `<域>.probe`）；不在域表的首段不命中（`transcript` / `hook` / `note` / `tool.x` / `memories2.x` / 空串 / `.x`），形似值不命中（`Memories.rolled_back`、带前导空白的 ` memories.rolled_back`）；拒绝文案点名域与 kind、超长回显截断——含两个边界值：恰 64 个字符原样回显不补 `…`、65 个字符补 `…`。
+   - REST（`tests/serve.rs`，无鉴权信任态）：经 `GET /api/events/kinds` 取目录与域表，逐项 POST、再加一个目录里还没有的同域 kind（`memories.probe_not_in_catalog`——钉住「按域派生」：只认目录 kind 清单的实现在这一条上红〔S-M15 专证；S-M6 的杀点落在它之前的裸域名上〕）→ 400、正文点名域与 kind、events 计数不变；一个 309 字符的超长 kind（`memories.` + 300 个 `x`）→ 400、正文不足 160 字符；writer 自有 kind（`tool.done` 与两个形似值）→ 204、各落一行。
    - REST（`tests/acl_matrix.rs`，有身份形态）：普通用户与超管各发一个保留域 kind → 400、不落行。
-   - 静态（`kind_catalog.rs`）：`crates/*/src` 下 `capture_event(` 恰两处——定义与 serve 的调用。新增第二个生产调用点（绕开 handler 的校验）即红。
+   - 静态（`kind_catalog.rs`）：`crates/*/src` 代码行里 `capture_event(` 恰两处——定义与 serve 的调用；引用形态（名字后面既不是左括号也不是标识符字符，`//` 起头的注释行不算）恰两处——lingtai-mcp 的根再导出与 handler 的导入。新增第二个生产调用点、或以别名 / 函数值 / 再导出把它带进别的文件即红。**它是文本绊线，不是类型级保证**：绕开 `capture_event` 直接写 events 的路径、`crates/*/tests` 与 `examples/` 都不在扫描面里（终审 Minor 1 / 10，R-15-7）。
 
    裁定 R-15-1：原拟的单元用例「目录与审计白名单每个 kind 都判保留」不写——它与既有两条目录守卫加「域表全表命中」重复，写不出只有它能杀的变异；「按域派生」的性质改由 REST 用例里的目录外同域 kind 证明。
 6. **行为变化范围**：仅「非 transcript 且首段 ∈ 域表」的采集请求，由 204 落库变为 400 零写入。transcript 分支、其余自定义 kind、订阅面、审计面、`POST /api/transcripts` 不变。两后端等价：拒绝发生在入库之前、不触存储（存储层零改动；REST 用例跑 SQLite 夹具）。
@@ -37,7 +37,8 @@
 
 - 形似 kind 不防：`Memories.rolled_back`、前导空白的 ` memories.rolled_back` 照旧落库为 writer 自有 kind——全部读面同样逐字节匹配，这类行不会被当成服务端事件。kind 的空白 / 长度 / 字符集卫生不在本批（§七）。
 - 存量伪造行不迁移（与服务端落的真行分不开）；「审计行当线索、版本链当事实」的读法继续有效。
-- `capture_event` 仍是 `pub` 且自己不校验 kind——静态守卫钉住「生产调用点唯一」。
+- `capture_event` 仍是 `pub` 且自己不校验 kind——静态守卫（文本绊线）钉住「生产调用点与引用点唯一」；绕开它直接写 events 的路径不在守卫的面上（§七）。
+- 拒绝不留逐请求痕：不落事件、不打日志，没有请求日志中间件，只有路由 × 状态的指标计数——与 `lt:` 指针拒绝同口径（§七）。
 - 目录里没有落库点的 `ingest.images` / `ingest.summary` 也在保留域里（按域判，不按「现在有没有落库点」）。
 - 订阅面 `kind_matches` 容未知 kind 不动。
 
@@ -55,9 +56,9 @@
 
 | 维度 | 业界成熟做法 | 本仓现状（基线） | 本批 |
 |---|---|---|---|
-| 保留什么 | 平台保留**自己占用的命名空间**，枚举出前缀：Google Analytics 事件名的 `firebase_` / `google_` / `ga_` 前缀「reserved and should not be used」〔一手：Firebase Android 参考 `FirebaseAnalytics.Event`〕；Kubernetes 标签的 `kubernetes.io/` 与 `k8s.io/` 前缀「are reserved for Kubernetes core components」〔一手：Labels and Selectors §Syntax and character set〕 | 无保留——采集面对全部 kind 开放 | 保留服务端自有的 16 个事件域（域表单源） |
+| 保留什么 | 平台保留**自己占用的命名空间**，枚举出前缀：Google Analytics 事件名的 `firebase_` / `google_` / `ga_` 前缀「reserved and should not be used」〔一手：Firebase Android 参考 `FirebaseAnalytics.Event` 类摘要，`https://firebase.google.com/docs/reference/android/com/google/firebase/analytics/FirebaseAnalytics.Event`〕；Kubernetes 标签的 `kubernetes.io/` 与 `k8s.io/` 前缀「are reserved for Kubernetes core components」〔一手：Labels and Selectors §Syntax and character set，`https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/`，§名「Syntax and character set」；2026-12-22 取页核实原句〕 | 无保留——采集面对全部 kind 开放 | 保留服务端自有的 16 个事件域（域表单源） |
 | 保留的范围 | Kubernetes 按前缀整段保留，不逐个标签名列举——新增系统标签不需要扩保留表 | — | 按域不按 kind 清单，新增服务端 kind 自动落在保留域里 |
-| 写入方的处置 | Google Analytics 对保留名单内的事件名是「dropped, and instead an error event will be logged」 | 落库为 writer 自有事件 | 拒绝：400、零写入、不落拒绝事件（与仓内其它拒绝入口同口径） |
+| 写入方的处置 | Google Analytics 对保留名单内的事件名是「dropped, and instead an error event will be logged」〔一手：同一页类摘要第二段，2026-12-22 取页核实原句〕。它其实两套并用——前缀保留之外，自动采集事件（`first_open` / `session_start` / `user_engagement` …没有公共前缀）只能按精确名单逐个列；本仓服务端 kind 全部带域前缀，只需要前缀这一套 | 落库为 writer 自有事件 | 拒绝：400、零写入、不落拒绝事件、不打日志（与仓内其它拒绝入口同口径；只有路由 × 状态的指标计数） |
 | 命名语法规则 | 同一页另立语法规则：≤ 40 字符、只含字母数字与下划线、字母开头 | kind 无空白 / 长度 / 字符集约束 | 不做（§七） |
 | 存量数据 | 两份文档这两节未涉及（不引） | 存量伪造行留在底账 | 不迁移；读法不变 |
 
@@ -95,3 +96,8 @@
 1. **kind 卫生**：采集面对 kind 无空白 / 长度 / 字符集约束（空串、前导空白、超长值都照落）；订阅面的 `validate_kinds` 另有一套校验（`webhooks.rs:117–131`）。两者共用一个校验器时一并做。
 2. **落库点 → 目录没有机械绑定**：服务端新增事件 kind 而忘了进目录时没有守卫会红（目录 → 域表有）。`ingest.scan` 以字面量落库（不用常量 `INGEST_EVENT_SCAN`）；`INGEST_EVENT_IMAGES` / `INGEST_EVENT_SUMMARY` 在目录里但没有落库点。
 3. 沿批 N 十四级规格 §七 其余各条：`from_status` 并发窗口的两条路、回滚与事件同一事务、事件流对账、`APPLIED_KINDS` 两枚存量线值的同源守卫、回滚不重嵌向量、REST 回滚端点不拦已应用提案。
+4. **绕开 `capture_event` 的写路径不在绊线的面上**（终审 Minor 1 / A 节）：静态守卫是文本绊线（调用、引用两张清单），直接 `append_event` / `NewEvent` 写 events 的新路径不会让它红——新开这类路径须自带同一判定。彻底的做法是把校验放进 `capture_event`，或把函数搬进 serve 让它拿一个只有 handler 能构造的参数（类型系统代替文本绊线）；代价是 13 处测试调用点与 `lingtai-mcp` 的职责面要动，由仓库主人裁。
+5. **拒绝的可观测性**（终审 Minor 5）：保留域拒绝不留逐请求痕（不落事件、不打日志；没有请求日志中间件，只有 `metrics.rs` 的路由 × 状态计数）——想知道「谁在冒写」时只有指标。可选：拒绝路径加限流的 `tracing::warn!`，或加请求日志中间件；由仓库主人裁。
+6. **Webhook 通配不查点边界**（存量，`webhook_sched.rs` 的 `kind_matches`；终审 Minor 7）：订阅 `memories.*` 用 `starts_with(prefix)` 匹配，writer kind `memories2.x` 也会被投递。修法：前缀后要求下一个字符是 `.`；动的是订阅匹配语义，单开一批带行为证据。
+7. **拒绝应答文案指向保留集**（终审 Minor 9）：文案 `kind uses a reserved event domain (<域>): <kind>` 不说保留集在哪看（`GET /api/events/kinds` 的 `domains`）。文案是契约面（冻结契约第 21 条），改不改由仓库主人裁。
+8. **新增事件域须同步的面**（终审 Minor 6）：`DOMAINS` 有两重身份——UI 分组与采集面保留集；加域即收紧 `POST /api/capture`，属契约变化，须同步冻结契约条目与 `docs/api.md` 的「16 个域」计数。
