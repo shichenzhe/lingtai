@@ -25,10 +25,12 @@
 3. **判定函数落 `kind_catalog.rs`**（域表所在处）：`pub(crate) fn reserved_capture_domain(kind: &str) -> Option<&'static str>`——返回命中的域 id。`kind.split('.').next()` 与域表 id 逐字节比对，区分大小写、不 trim——与全部消费面同口径（`kind_matches` 的精确 / 前缀匹配、常量比对都不折叠）。`transcript` 无点，首段是它自己，不在域表里——自然放行，handler 不特判。
 4. **应答**：400 + `{"error": "kind uses a reserved event domain (<域>): <kind>"}`，零写入。超管与无鉴权信任态同样被拒——判的是 kind 的属主，不是请求者的权限；服务端自有的域没有「有权冒写」的人。不落拒绝事件：仓内其它入口的拒绝（`lt:` 指针、置顶前置条件）都不落事件，同口径。
 5. **守卫四层**：
-   - 单元（`kind_catalog.rs`）：域表每个 id 都命中（裸域名与 `<域>.probe`）；不在域表的首段不命中（`transcript` / `hook` / `note` / `tool.x` / `memories2.x` / 空串 / `.x`），形似值不命中（`Memories.rolled_back`、带前导空白的 ` memories.rolled_back`）；目录与审计白名单的每个 kind 都被判保留（钉住「按域派生」——日后改成手抄清单而漏项时先红）。
-   - REST（`tests/serve.rs`，无鉴权信任态）：经 `GET /api/events/kinds` 取目录与域表，逐项 POST → 400、正文点名域与 kind、events 计数不变；writer 自有 kind（`tool.x` 与两个形似值）→ 204、各落一行。
+   - 单元（`kind_catalog.rs`）：域表每个 id 都命中（裸域名与 `<域>.probe`）；不在域表的首段不命中（`transcript` / `hook` / `note` / `tool.x` / `memories2.x` / 空串 / `.x`），形似值不命中（`Memories.rolled_back`、带前导空白的 ` memories.rolled_back`）。
+   - REST（`tests/serve.rs`，无鉴权信任态）：经 `GET /api/events/kinds` 取目录与域表，逐项 POST、再加一个目录里还没有的同域 kind（`memories.probe_not_in_catalog`——钉住「按域派生」：手抄 kind 清单的实现在这一条上先红）→ 400、正文点名域与 kind、events 计数不变；writer 自有 kind（`tool.x` 与两个形似值）→ 204、各落一行。
    - REST（`tests/acl_matrix.rs`，有身份形态）：普通用户与超管各发一个保留域 kind → 400、不落行。
    - 静态（`kind_catalog.rs`）：`crates/*/src` 下 `capture_event(` 恰两处——定义与 serve 的调用。新增第二个生产调用点（绕开 handler 的校验）即红。
+
+   裁定 R-15-1：原拟的单元用例「目录与审计白名单每个 kind 都判保留」不写——它与既有两条目录守卫加「域表全表命中」重复，写不出只有它能杀的变异；「按域派生」的性质改由 REST 用例里的目录外同域 kind 证明。
 6. **行为变化范围**：仅「非 transcript 且首段 ∈ 域表」的采集请求，由 204 落库变为 400 零写入。transcript 分支、其余自定义 kind、订阅面、审计面、`POST /api/transcripts` 不变。两后端等价：拒绝发生在入库之前、不触存储（存储层零改动；REST 用例跑 SQLite 夹具）。
 
 ## 三、边界
@@ -41,9 +43,9 @@
 
 ## 四、验收口径（读数收口时填在 §六）
 
-**单元（serve lib，`kind_catalog::tests`）**：`reserved_capture_domain_covers_every_domain`、`reserved_capture_domain_leaves_writer_kinds_alone`、`reserved_capture_domain_covers_catalog_and_audit_kinds`、`capture_event_has_a_single_production_call_site`。
+**单元（serve lib，`kind_catalog::tests`）**：`reserved_capture_domain_covers_every_domain`、`reserved_capture_domain_leaves_writer_kinds_alone`、`capture_event_has_a_single_production_call_site`。
 
-**REST**：`tests/serve.rs` `capture_rejects_server_owned_event_domains`（全目录 + 全域表 → 400 零写入；三个 writer kind → 204 各落一行）；`tests/acl_matrix.rs` `capture_reserved_domain_rejected_for_writer_and_admin`（普通用户与超管 → 400 零写入）；既有 `capture_transcript_lands_in_table`（transcript 204、`hook` 204）不动照绿。
+**REST**：`tests/serve.rs` `capture_rejects_server_owned_event_domains`（全目录 + 全域表 + 一个目录外的同域 kind → 400 零写入；三个 writer kind → 204 各落一行）；`tests/acl_matrix.rs` `capture_reserved_domain_rejected_for_writer_and_admin`（普通用户与超管 → 400 零写入）；既有 `capture_transcript_lands_in_table`（transcript 204、`hook` 204）不动照绿。
 
 **变异**：清单见 §六，每条注明被哪条断言杀。
 
