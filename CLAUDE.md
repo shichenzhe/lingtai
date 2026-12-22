@@ -68,7 +68,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 - **PG 单写者守卫**：session advisory lock 启动强制 + 守卫连接周期探活，失联/失锁 fail-closed 退出。
 - **transcripts 按 `(owner, machine, session_id)` upsert**，Rewrite 触发旧 source 记忆软失效联动（置 conflict 不删除）；owner 由 token 解析，租户不可客户端声明。
 - **指针族**：`lt:t:`（transcript T0 原文）、`lt:e:`（encode 簇）、`lt:promote:`/`lt:generalize:`（晋升/泛化）、`lt:edit:`/`lt:deprecate:`（提案→目标原件），消费面 = REST `GET /api/transcripts/:id`（双语义）+ MCP `source_view`。
-- **回滚留痕**：`MemoryService::rollback` 是回滚的唯一落库点——回滚事务提交后旁路落 `memories.rolled_back`（payload 恰四键 `memory_id` / `version_no` / `from_status` / `to_status`，回滚前的状态取自事务之前的静读取）；title / body 随快照回退时重嵌向量（与 PATCH 同口径，嵌入失败只告警）；归档行的「恢复」是 `from_status` 为 archived 的那一支，不另开 kind、不补落 approved / invalidated。服务端自有的事件域（种类目录的域表）对 `POST /api/capture` 保留——kind 首段落在域表里的非 transcript 事件答 400 零写入，超管同拒（按域派生、不手抄清单；`capture_event` 的生产调用点唯一 = serve 的采集 handler）。
+- **回滚留痕**：`MemoryService::rollback` 是回滚的唯一落库点——回滚事务提交后旁路落 `memories.rolled_back`（payload 恰四键 `memory_id` / `version_no` / `from_status` / `to_status`，回滚前的状态取自事务之前的静读取）；成功后一律重嵌向量（不拿事务前的读当前像——有并发窗口；嵌入失败只告警）；归档行的「恢复」是 `from_status` 为 archived 的那一支，不另开 kind、不补落 approved / invalidated。服务端自有的事件域（种类目录的域表）对 `POST /api/capture` 保留——kind 首段落在域表里的非 transcript 事件答 400 零写入，超管同拒（按域派生、不手抄清单；`capture_event` 的生产调用点唯一 = serve 的采集 handler）。
 
 ### 运行时配置
 
