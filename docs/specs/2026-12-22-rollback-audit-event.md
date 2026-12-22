@@ -1,6 +1,6 @@
 # 批 N 十四级：回滚落审计事件（rollback-audit-event）
 
-> 状态：已收口于分支、未合并、未推送（2026-12-22；代码尖端 `0c885423`，基线 main `0789538d`，分支 `rollback-audit-event`；门在分支尖端 `71e5a3e2` 上读——其后只多文档提交；实施计划 `docs/superpowers/plans/2026-12-22-rollback-audit-event.md`；账本 `.superpowers/sdd/2026-12-22-rollback-audit-event/progress.md` 不入库）：全量门 2525 / 0 / 102、浏览器级全套 841 / 841、变异 29 条（前端 12、服务端 17）全部 killed 且杀点都对着目标断言；审查链 = 控制者自查 → `95ed51b4`；任务审查（sonnet，只读）Approved with comments（0 Critical / 0 Important / 3 Minor）→ `0a5b6e63`；整分支终审（opus，只读）Approved with comments（0 Critical / 1 Important〔存量缺口：采集面不校验事件 kind，记规格 §七 首位〕/ 15 Minor）→ `0c885423`；定向复审（opus，只读）Addressed with residuals——终审 16 条全部处置到位（ADDRESSED 13 / RECORDED 3），修复 diff 没有 Critical / Important、残留 8 条 Minor（六条纯文档笔 `71e5a3e2`、两条补取证变异 `S-M16` / `S-M17`）；门读数、审查链与裁定见 §六
+> 状态：已合入本地 main、未推送（2026-12-22 收口并快进合并，合并点 `35ebbcc96`；代码尖端 `0c885423`，基线 main `0789538d`，分支 `rollback-audit-event`；门在分支尖端 `71e5a3e2` 上读——其后只多文档提交，合并后没有重跑任何门；实施计划 `docs/superpowers/plans/2026-12-22-rollback-audit-event.md`；账本 `.superpowers/sdd/2026-12-22-rollback-audit-event/progress.md` 不入库）：全量门 2525 / 0 / 102、浏览器级全套 841 / 841、变异 29 条（前端 12、服务端 17）全部 killed 且杀点都对着目标断言；审查链 = 控制者自查 → `95ed51b4`；任务审查（sonnet，只读）Approved with comments（0 Critical / 0 Important / 3 Minor）→ `0a5b6e63`；整分支终审（opus，只读）Approved with comments（0 Critical / 1 Important〔存量缺口：采集面不校验事件 kind，记规格 §七 首位〕/ 15 Minor）→ `0c885423`；定向复审（opus，只读）Addressed with residuals——终审 16 条全部处置到位（ADDRESSED 13 / RECORDED 3），修复 diff 没有 Critical / Important、残留 8 条 Minor（六条纯文档笔 `71e5a3e2`、两条补取证变异 `S-M16` / `S-M17`）；门读数、审查链、裁定与合入记档见 §六
 
 > 主题：记忆的回滚（含归档行的「恢复」）是状态翻转里唯一不落事件的一条——补一个事件 kind，让它在审计页、事件流、webhook、MCP 订阅通知里留痕。批 N 十三级把回滚从版本链上的隐蔽入口提升成归档行的主操作（规格 `2026-12-21-archive-restore-proposal-audit.md` §七 第 1 条），本批补上它的治理缺口。
 
@@ -140,6 +140,14 @@
 - R-14-13：变异清单补 `S-M16`（回滚失败也落事件、仍返回错误），`S-M14` 保留 — `S-M14` 的杀点是 `unwrap_err()`（失败没透传的那一半），终审 M-6(a) 点名的「回滚失败不落事件」那条断言的判别力由 `S-M16` 给；同一代码尖端上重读基线后补跑、判决累计，不整批重跑 — 错了的代价：无（实现与检出都没动，前 27 条的读数仍在最终形态上）。
 - R-14-14：补 `S-M17`（只动 PG 侧的回滚）给矩阵用例的 PG 臂取证；`S-M13` 的 `pgmem` 判据如实记为「红在 SQLite 臂」— 领域层变异两臂同动、矩阵用例 SQLite 臂在前且首败即停，PG 臂在它下面没跑 — 错了的代价：无（多一条变异的跑批时间）。
 - R-14-15：规格 §五 对标表去掉核不到的具体事件名示例，只留结论并标「推断」— 定向复审指出 `org.member_added` 与「一律过去式」两处存疑；产品事实没把握的写法是标推断而不是举例子 — 错了的代价：对标一行少了具体例子。
+
+### 合入记档（2026-12-22）
+
+- **裁定**：仓库主人 2026-12-22 在合并确认点回「继续」——按先例是放行合并、不推送。合并前复核（原始 git 命令）：`merge-base main rollback-audit-event` == `0789538d9`（基线——main 自本批收口以来没有前进）、主工作区在 main 且干净、本批 11 笔里没有合并提交。
+- **合并**：`git merge --ff-only rollback-audit-event`（快进，没有合并提交）——main `0789538d` → `35ebbcc96`（合并点，就是快进带入 main 的最后一笔——收口提交），合并树 `90659cd6c3cd0e2c3a5298d99b347e43f9bcf764` 与分支尖端同树（`cat-file` 核过）。其后只多本记档这一笔纯文档提交。
+- **合并后没有重跑任何门**（R-14-9——仓库主人的指示：门只在分支尖端跑一遍）：合并带入的树就是分支尖端的树；三道门在分支尖端 `71e5a3e2` 上读，其后两笔（`2d79d058` 文档二、`35ebbcc9` 收口）只动 `docs/` 下 7 个文件与 `CLAUDE.md`，没有任何用例读取——全量门 **2525 / 0 / 102**（533 秒）、浏览器级全套 **841 / 841**（253 秒）、accept-m3 **ALL PASS**（PG 段的快照与灾备冒烟按脚本设计 SKIP）、变异 **29 / 29 killed**（在代码尖端 `0c885423` 上）。
+- **未推送**：合并后 main 领先 origin/main 212 笔；推送等仓库主人的指令。
+- **过程与清理**：账本终态段已滚动进上面的裁定清单；本批的工作树、两份缓存与控制目录的清理清单在 `/tmp/lt-n14-cleanup.txt`（由仓库主人执行；过程文件已留底归档到主工作区 `.superpowers/archive/lt-tmp-n14-2026-12-22.tar.gz`，不入库）。
 
 ## 七、后续账（沿批 N 十三级 §七，未开工）
 
