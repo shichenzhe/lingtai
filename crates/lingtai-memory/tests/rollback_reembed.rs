@@ -1,9 +1,12 @@
-//! 内容写后的重嵌：回滚（规格 2026-12-22-rollback-reembed §四）与 edit 提案应用（规格
-//! 2026-12-23-proposal-apply-reembed-order §二-3，共用扣住端点的夹具）——双后端等价矩阵
-//! （SQLite / PG 同一断言集，断言带后端名）：重嵌排在索引同步与审计事件之后；内容回退 / 纯状态回退 / 嵌入失败 / 补向量 / 顺序等各一条。
+//! 内容写后的重嵌（双后端等价矩阵：SQLite / PG 同一断言集，断言带后端名）：回滚（规格
+//! 2026-12-22-rollback-reembed §四）与 edit 提案应用（规格
+//! 2026-12-23-proposal-apply-reembed-order）写后重嵌、排在索引同步与审计事件之后；另有
+//! 不重嵌的 deprecate 应用与失败臂等用例。
 use lingtai_llm::EmbedCfg;
 use lingtai_memory::Lingtai;
-use lingtai_memory::events::{EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_EDIT_APPLIED};
+use lingtai_memory::events::{
+    EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_DEPRECATE_APPLIED, EVENT_MEMORY_EDIT_APPLIED,
+};
 use lingtai_search::index::MemFilter;
 use lingtai_search::vector::Embedder;
 use lingtai_store::backend::StoreBackend;
@@ -133,6 +136,16 @@ fn mem((title, body): (&str, &str)) -> NewMemory {
         fired_at: None,
         occurred_at: None,
         pinned: None,
+    }
+}
+
+/// 只改正文的 edit 提案补丁。
+fn edit_patch(body: &str) -> ProposalPatch {
+    ProposalPatch {
+        title: None,
+        body: Some(body.into()),
+        tags: None,
+        confidence: None,
     }
 }
 
@@ -443,8 +456,9 @@ async fn rollback_syncs_the_index_and_lands_the_audit_event_before_waiting_on_th
         let rollback = lt.rollback(&id, target, "human:bob");
         tokio::pin!(rollback);
         // 跑到嵌入端点被打到为止（端点此刻扣着不回话）。`biased` + sleep 分支在前：
-        // 测试任务被饿死到扣住期之后才恢复时，这一轮先落到 sleep、回到循环条件退出，
-        // 报的是下面窗口守卫的「仪器红」，不是「回话之前就返回了」的误导性红
+        // 测试任务被饿死到端点回话之后才恢复时，这一轮先落到 sleep、回到循环条件退出，
+        // 不会先轮询到已就绪的 rollback 而报出「回话之前就返回了」的误导性红（rollback
+        // 此后没被再次轮询，扣住期内的读数照读；窗口守卫从循环退出后才起算）
         while !emb.hit() {
             tokio::select! {
                 biased;
@@ -506,17 +520,7 @@ async fn proposal_apply_syncs_the_index_and_lands_the_audit_event_before_waiting
         let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
         let id = write_embedded(&lt, None, before).await;
         let proposal = lt
-            .propose_edit(
-                &id,
-                &ProposalPatch {
-                    title: None,
-                    body: Some(after.1.into()),
-                    tags: None,
-                    confidence: None,
-                },
-                "agent",
-                "via MCP",
-            )
+            .propose_edit(&id, &edit_patch(after.1), "agent", "via MCP")
             .await
             .unwrap();
         assert!(
@@ -528,7 +532,7 @@ async fn proposal_apply_syncs_the_index_and_lands_the_audit_event_before_waiting
         emb.hold_for(Duration::from_secs(5));
         let apply = lt.set_status(&proposal.id, MemoryStatus::Active, "human:bob", "ui: 批准");
         tokio::pin!(apply);
-        // 跑到嵌入端点被打到为止（同上一条用例：`biased` + sleep 分支在前，饿死时报仪器红）
+        // 跑到嵌入端点被打到为止（`biased` + sleep 分支在前的理由见上一条用例的注释）
         while !emb.hit() {
             tokio::select! {
                 biased;
@@ -606,5 +610,94 @@ async fn rollback_warns_when_the_vector_is_rejected_by_the_dims_guard() {
             "[{name}] 维度不符：向量仍是回退前的"
         );
         emb.set_wide(false);
+    }
+}
+
+/// deprecate 提案应用不重嵌：装了 embedder 也不打端点——目标置 conflict、`memory.deprecate_applied`
+/// 恰一条（重嵌只属于 edit 那一支；矩阵）。
+#[tokio::test]
+async fn deprecate_proposal_apply_never_calls_the_embedder() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        let id = write_embedded(&lt, None, T1).await;
+        let proposal = lt
+            .propose_deprecate(&id, "内容过时：已被新版本取代", "agent")
+            .await
+            .unwrap();
+        emb.clear();
+        let out = lt
+            .set_status(&proposal.id, MemoryStatus::Active, "human:bob", "ui: 批准")
+            .await
+            .unwrap();
+        assert_eq!(out.id, id, "[{name}] apply 返回目标行");
+        assert_eq!(
+            out.status,
+            MemoryStatus::Conflict,
+            "[{name}] 弃置应用：目标置 conflict"
+        );
+        assert!(
+            !emb.hit(),
+            "[{name}] 弃置应用不重嵌：嵌入端点一次都没被打到"
+        );
+        let deprecated = lt
+            .store
+            .list_events_by_kind(EVENT_MEMORY_DEPRECATE_APPLIED, 10)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(
+            deprecated, 1,
+            "[{name}] memory.deprecate_applied 恰一条（实得 {deprecated}）"
+        );
+    }
+}
+
+/// 提案应用的重嵌失败只告警：应用照常成功（正文已是提案内容、索引已同步、审计事件照落），
+/// 向量停在应用前的内容上——失败语义与回滚同口径（矩阵）。
+#[tokio::test]
+async fn proposal_apply_keeps_the_apply_when_the_reembed_fails() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    let before = ("标题甲", "正文甲 walrus：提案应用前的内容");
+    let after = ("标题甲", "正文乙 zebra：提案应用后的内容");
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        let id = write_embedded(&lt, None, before).await;
+        let proposal = lt
+            .propose_edit(&id, &edit_patch(after.1), "agent", "via MCP")
+            .await
+            .unwrap();
+        emb.clear();
+        emb.set_fail(true);
+        let out = lt
+            .set_status(&proposal.id, MemoryStatus::Active, "human:bob", "ui: 批准")
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] 重嵌失败不该让应用失败：{e}"));
+        emb.set_fail(false);
+        assert_eq!(
+            out.body, after.1,
+            "[{name}] 重嵌失败：应用照常成功，正文已是提案内容"
+        );
+        assert!(
+            bm25_hits(&lt, "zebra", &id).await,
+            "[{name}] 重嵌失败：索引已同步"
+        );
+        assert_eq!(
+            emb.texts(),
+            [embed_text(after)],
+            "[{name}] 失败臂确实打了嵌入端点（入参是应用后的文本）"
+        );
+        let applied = edit_applied_count(&lt).await;
+        assert_eq!(
+            applied, 1,
+            "[{name}] 重嵌失败：审计事件照落（实得 {applied}）"
+        );
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            text_vector(&embed_text(before)),
+            "[{name}] 重嵌失败：向量仍是应用前内容的"
+        );
     }
 }
