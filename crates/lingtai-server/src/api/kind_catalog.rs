@@ -706,5 +706,18 @@ mod tests {
             msg,
             format!("kind uses a reserved event domain (memories): {head}…")
         );
+
+        // 截断的两个边界值：恰 64 个字符原样回显、不补省略号；第 65 个字符起补
+        let exact = format!("memories.{}", "x".repeat(55));
+        assert_eq!(exact.chars().count(), 64, "夹具自检");
+        assert_eq!(
+            reserved_capture_kind_msg(&exact, "memories"),
+            format!("kind uses a reserved event domain (memories): {exact}")
+        );
+        let one_over = format!("{exact}y");
+        assert_eq!(
+            reserved_capture_kind_msg(&one_over, "memories"),
+            format!("kind uses a reserved event domain (memories): {exact}…")
+        );
     }
 }
