@@ -1,7 +1,7 @@
-//! 事件 kind 目录：审计浏览（类型标题 / 域分组）与 Webhooks 订阅选择
-//! （可选项清单）共用的单点——每个可订阅的事件 kind 配所属域与中英
-//! 标题。kind 值引用各域常量（与落库点同源）；标题是用户面文案，两种
-//! 语言同表维护。`GET /api/events/kinds` 原样下发。
+//! 事件 kind 目录：审计浏览（类型标题 / 域分组）、Webhooks 订阅选择
+//! （可选项清单）与采集面保留集共用的单点——每个可订阅的事件 kind 配
+//! 所属域与中英标题。kind 值引用各域常量（与落库点同源）；标题是用户
+//! 面文案，两种语言同表维护。`GET /api/events/kinds` 原样下发。
 
 use super::admin::{
     PROJECT_TEAM_EVENT_DELETE, PROJECT_TEAM_EVENT_SET, SCOPE_META_EVENT_VISIBILITY_CHANGED,
@@ -32,8 +32,7 @@ pub(crate) struct EventKindInfo {
     pub en: &'static str,
 }
 
-/// 事件域（kind 线值的首段；UI 下拉 / 多选的分组标题）。也是采集面保留
-/// 域的单源（[`reserved_capture_domain`]）——加域即收紧 `POST /api/capture`。
+/// 事件域（kind 线值的首段；UI 下拉 / 多选的分组标题）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct EventDomainInfo {
     pub id: &'static str,
@@ -41,6 +40,7 @@ pub(crate) struct EventDomainInfo {
     pub en: &'static str,
 }
 
+/// 域表单源：UI 分组 + 采集面保留集（[`reserved_capture_domain`]）——加域即收紧 `POST /api/capture`。
 pub(crate) const DOMAINS: &[EventDomainInfo] = &[
     EventDomainInfo {
         id: "memories",
@@ -647,7 +647,7 @@ mod tests {
         }
     }
 
-    /// `capture_event` 的调用点与引用点都唯一（serve 的采集 handler——保留域的
+    /// `capture_event` 的调用点唯一、引用点恰两处（serve 的采集 handler——保留域的
     /// 判定在那里）：别名导入、函数值、再导出即红。这是文本绊线——绕开它直接
     /// 写 events 的路径、`crates/*/tests` 与 `examples/` 都不在扫描面里。
     #[test]
