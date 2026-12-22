@@ -1,13 +1,13 @@
 # 批 N 十八级：edit 提案应用的重嵌排到索引同步与审计事件之后（proposal-apply-reembed-order）
 
 > 状态：进行中（2026-12-23 开工；分支 `proposal-apply-reembed-order`，基线 main `a0f1d4a5`）
-> 主题：edit 提案被批准应用时，`MemoryService::set_status_with_expectation` 的 apply 分支把重嵌排在审计事件与索引同步之前——嵌入端点挂起时，这两步被拖到嵌入调用超时（缺省 60 秒）之后。批 N 十六级在回滚那里改掉了同一个窗口，本批把提案应用这条路径改成同款顺序。
+> 主题：edit 提案被批准应用时，`MemoryService::set_status_with_expectation` 的 apply 分支把重嵌排在审计事件与索引同步之前——嵌入端点挂起时，这两步被拖到嵌入调用超时（缺省 60 秒）之后。批 N 十六级在回滚那里改掉了同一个窗口，本批把重嵌同样排到最后（审计事件 → 索引同步 → 重嵌；回滚那边前两步相反）。
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `a0f1d4a5`）
 
 1. **apply 分支的现行顺序**：`crates/lingtai-memory/src/service.rs:264–276`——edit：`embed_memory`（`:266`，失败仅 warn）→ `audit_event(EVENT_MEMORY_EDIT_APPLIED)`（`:270`）→ `sync_index`（`:276`）；deprecate：审计事件（`:273`）→ `sync_index`（`:276`）。apply 事务本身是 `apply_memory_proposal`（`:253`），在这三步之前已提交。
 2. **回滚已是目标顺序**：`rollback`（`service.rs:328–357`）= `rollback_memory` → `sync_index`（`:335`）→ 审计事件 → 重嵌（`:352`）——批 N 十六级整分支终审 I-1 的修法，代码注释写明理由（重嵌是这条路径上唯一的外部 I/O）。
-3. **窗口多大**：嵌入客户端缺省总超时 60 秒（`crates/lingtai-llm/src/lib.rs:26` 的 `DEFAULT_TIMEOUT_SECS`），serve 装配生产嵌入客户端时没有收紧（批 N 十六级规格 §七-9）。端点挂着时，批准请求最长等这么久，期间目标行的索引内容与 `memory.edit_applied` 事件都没落。
+3. **窗口多大**：嵌入客户端缺省总超时 60 秒（`crates/lingtai-llm/src/lib.rs:26` 的 `DEFAULT_TIMEOUT_SECS`），serve 装配生产嵌入客户端时没有收紧（批 N 十六级规格 §七-9）。端点挂着时，批准请求最长等这么久，期间目标行的索引内容与 `memory.edit_applied` 事件都没落（索引内容一项只在 tantivy 形态下成立——SQLite 缺省与 PG tantivy 逃生舱；pg_search 形态下 `sync_index` 直接返回〔`crates/lingtai-search/src/engine.rs`〕，被拖后的只有审计事件；矩阵用例的 PG 臂是 tantivy 形态——`crates/lingtai-store/src/test_support.rs` 的 `harness`）。
 4. **进这个分支的路**：人工批准（REST `POST /api/memories/{id}/status` 与批量面——`crates/lingtai-server/src/api/memories.rs:541` / `:550` / `:601`）与自动审的应用（`crates/lingtai-memory/src/facade.rs:387`）都经门面的 `set_status` / `set_status_with_expectation`（`facade.rs:242–263`）落到同一个 apply 分支——改一处两条路都生效。
 5. **文档现状**：`docs/architecture.zh-CN.md:1384` / `docs/architecture.md:1466` 写「edit 先版本链快照再全量改写 + 重嵌」，没有写三步的先后。
 6. **既有用例**：顺序用例的模板是批 N 十六级的 `crates/lingtai-memory/tests/rollback_reembed.rs:417`（扣住嵌入端点 + 扣住期内读索引、事件、向量）；提案应用的路由在 `crates/lingtai-memory/tests/proposals.rs:100`。没有任何用例断言过提案应用这三步的顺序。
