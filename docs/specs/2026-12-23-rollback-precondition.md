@@ -43,7 +43,7 @@
 4. **服务层 / 门面**：`MemoryService::rollback_with_expectation(id, version_no, actor, expected_latest_version)` 与门面同名方法；`rollback` 转调 `None`（既有 26 行调用零改动）。负数 → `CoreError::Invalid`（400）：它不可能是任何调用方「看到过」的版本号，是请求写错了而不是视图过期。
 5. **REST**：handler 加 `body: axum::body::Bytes`。空 body → `None`（既有调用方零改动——详情页两处 POST 现在就不带体）；非空 body 必须能解成 `{ "expected_latest_version": <integer> }`，解不了 → 400 `invalid rollback body: …`——**不静默忽略**，忽略会让调用方以为前置条件生效了（批 N 四级对 `expected_target_pinned` 落到通用路径时的同一条理由）；未知键沿 serde 缺省忽略（仓库惯例）。判定次序：鉴权与按条目 scope 判 Admin（既有）→ 解析 body → 调服务层。
 6. **详情页**：两个入口（「恢复」、版本链「回滚到此版」）共用一个 `rollbackTo(versionNo)`——请求体带 `expected_latest_version`，值取页面已有的版本链上的最大 `version_no`（目标版本号也取自同一条链，两者恒一致）；409 → 轻提示并重读本行，不出「已恢复 / 已回滚」提示；其它错误照常上错误横幅（留在旧页面上的已应用行点回滚 → 422 的文案出现在横幅里）。新 i18n 键 `mem.rb.stale`（zh / en 两表）。
-7. **文档随动**：`docs/api.md` 与 `docs/api.zh-CN.md` 的「版本与回滚」段（请求键、两种拒绝、次序）、`docs/architecture.md` 与 `docs/architecture.zh-CN.md` 归档行那一条的两句、`docs/frozen-contracts.md` 与 `docs/frozen-contracts.zh-CN.md` 记第 24 条（additive 键 + 一处 wire 收紧）、`CLAUDE.md`「回滚留痕」补半句、`docs/testing.md` 两语（全量标准、预期计数、浏览器套件条数）。
+7. **文档随动**：`docs/api.md` 与 `docs/api.zh-CN.md` 的「版本与回滚」段（请求键、两种拒绝、次序）、`docs/architecture.md` 与 `docs/architecture.zh-CN.md` 归档行那一条的两句、`docs/frozen-contracts.md` 与 `docs/frozen-contracts.zh-CN.md` 记第 24 条（additive 键 + 两处 wire 收紧：422 的终局守卫，以及任务审查补记的 413 边角〔R-21-10〕）、`CLAUDE.md`「回滚留痕」补半句、`docs/testing.md` 两语（全量标准、预期计数、浏览器套件条数）。
 
 ## 三、边界
 
@@ -90,3 +90,4 @@
 4. **已应用行上的 422 在页面上只有错误横幅**：留在旧页面（行还是 pending 时打开的）上点「回滚到此版」，带键的请求先答 409（视图过期，页面重读后入口自己消失）；不带键的旧脚本直接见到 422 文案。两种都有明确去处，不为它加页面分支。
 5. **409 应答体不带实得版本号的结构化键**：现在期望值与实得值都在文案里。前端用不上（直接重读）；出现需要不重读就知道差多少的调用方时再加 additive 键。
 6. **升级当刻开着没刷新的详情页不带键**：静态资源带 `cache-control: no-cache`（`crates/lingtai-server/src/ui.rs:44`、`:69`），升级后的下一次加载就是新脚本；不带键的只剩升级当刻开着、没刷新的那一页——那一页的回滚没有前置条件（终局守卫不受影响，它在服务端）。
+7. **浏览器套件 8e 段第一处「请求体带键」断言复用的 `lastVersion` 取的是链长**（`scripts/ui-verify/suite-pages.cjs` 的 `prU` 夹具）而不是最大 `version_no`——该夹具的链从 1 连续、两者相等，断言成立；将来这段夹具改出非连续链会假红（任务审查的范围外观察，记档不改）。同段另两处取的是链上最后一行的 `version_no`。

@@ -321,3 +321,23 @@ async fn rollback_endpoint_checks_access_before_parsing_the_body() {
         "缺 id 的畸形请求体答 400：{text}"
     );
 }
+
+/// 超限请求体：回滚路由现在读 body，受框架缺省上限（axum `DefaultBodyLimit`，2 MiB）约束——超限答 413，
+/// 不当成「不带键」放过、不回滚（批前该路由不读 body，超限体照常回滚）。
+#[tokio::test]
+async fn rollback_endpoint_answers_413_to_an_oversized_body_and_rolls_nothing_back() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let m = archived_with_post_archive_edit(&app).await;
+    let big = format!(r#"{{"note":"{}"}}"#, "x".repeat(3 * 1024 * 1024));
+    let (status, text) = rollback(&app, &m, 1, &big).await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "超限请求体应 413：{text}"
+    );
+    assert_eq!(versions(&app, &m).await.len(), 3, "413 的请求什么都不写");
+    let row = json(req(&app, "GET", &format!("/api/memories/{m}"), "").await).await;
+    assert_eq!(row["status"], "archived", "行不动");
+}
