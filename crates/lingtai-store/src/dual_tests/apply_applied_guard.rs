@@ -13,6 +13,8 @@ use std::sync::Arc;
 /// 守卫的文案标记（期望值另行断言）；回滚守卫那条文案的标记——两条不得混用。
 const REAPPLY_MARK: &str = "cannot be applied again";
 const ROLLBACK_MARK: &str = "cannot be rolled back";
+/// 夹具里那次旧版本回滚落在链上的 reason（回滚端点的缺省 reason 形态）。
+const REVIVE_REASON: &str = "rollback to version 1";
 
 /// active 的目标行（提案只作用于 active 目标）。
 async fn active_target(b: &dyn StoreBackend) -> Memory {
@@ -21,13 +23,60 @@ async fn active_target(b: &dyn StoreBackend) -> Memory {
     b.add_memory(&seed).await.unwrap()
 }
 
-/// 直改库把一条归档的提案行翻回 pending：批 N 二十一级落地前经 REST 回到在途的行就是这个
-/// 形态——状态列是 pending、指针还在、链上留着应用快照。现在写面上没有这条路（回滚守卫
-/// 拒、通用状态路径拒 `archived → X`），只有直接改库做得到。
+/// 读一条快照的原文（两后端只有占位符不同）。
+async fn snapshot_text(
+    b: &dyn StoreBackend,
+    dir: &std::path::Path,
+    id: &str,
+    version_no: i64,
+) -> String {
+    match b.backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.query_row(
+                "SELECT snapshot FROM memory_versions WHERE memory_id = ?1 AND version_no = ?2",
+                rusqlite::params![id, version_no],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            let text = sqlx::query_scalar::<_, String>(
+                "SELECT snapshot FROM memory_versions WHERE memory_id = $1 AND version_no = $2",
+            )
+            .bind(id)
+            .bind(version_no)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            text
+        }
+        other => panic!("unknown backend {other}"),
+    }
+}
+
+/// 直改库复活一条已应用的提案行，照批 N 二十一级落地前经 REST 回滚回到在途的形态：状态列是
+/// pending、指针还在，链上留着应用快照，其后是那次回滚落下的归档态快照——应用快照不再是链上
+/// 最新一条。现在写面上没有这条路（回滚守卫拒、通用状态路径拒 `archived → X`），只有直接改库
+/// 做得到。调用前链上恰一条快照。
 async fn revive(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, id: &str) {
+    let mut snap: serde_json::Value =
+        serde_json::from_str(&snapshot_text(b.as_ref(), dir, id, 1).await).unwrap();
+    snap["status"] = serde_json::json!("archived");
+    let snap = serde_json::to_string(&snap).unwrap();
     match b.as_ref().backend_name() {
         "sqlite" => {
             let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.execute(
+                "INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at) \
+                 SELECT memory_id, 2, ?1, 'human:bob', ?2, at \
+                 FROM memory_versions WHERE memory_id = ?3 AND version_no = 1",
+                rusqlite::params![snap, REVIVE_REASON, id],
+            )
+            .unwrap();
             conn.execute(
                 "UPDATE memories SET status = 'pending' WHERE id = ?1",
                 rusqlite::params![id],
@@ -37,6 +86,17 @@ async fn revive(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, id: &str) {
         "postgres" => {
             let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
             let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query(
+                "INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at) \
+                 SELECT memory_id, 2, $1, 'human:bob', $2, at \
+                 FROM memory_versions WHERE memory_id = $3 AND version_no = 1",
+            )
+            .bind(&snap)
+            .bind(REVIVE_REASON)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
             sqlx::query("UPDATE memories SET status = 'pending' WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
@@ -46,6 +106,31 @@ async fn revive(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, id: &str) {
         }
         other => panic!("unknown backend {other}"),
     }
+}
+
+/// 断言一条链是复活的已应用提案行的形态：v1 是应用快照（归档前的 pending 行），v2 是那次回滚
+/// 落下的归档态快照。
+async fn assert_revived_chain(b: &dyn StoreBackend, dir: &std::path::Path, id: &str, name: &str) {
+    let chain = b.list_versions(id).await.unwrap();
+    assert_eq!(
+        (chain.len(), chain[0].2.as_deref(), chain[1].2.as_deref()),
+        (2, Some(PROPOSAL_ROW_ARCHIVED), Some(REVIVE_REASON)),
+        "[{name}] 夹具：链上是应用快照与其后的回滚快照——应用快照不是最新一条"
+    );
+    let status_of = |text: String| {
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        (
+            status_of(snapshot_text(b, dir, id, 1).await),
+            status_of(snapshot_text(b, dir, id, 2).await),
+        ),
+        ("pending".to_string(), "archived".to_string()),
+        "[{name}] 夹具：应用快照是归档前的待审行，回滚快照是归档态"
+    );
 }
 
 /// 生成并应用一条 edit 提案，返回（提案行，应用后的目标行）。
@@ -96,12 +181,7 @@ async fn a_revived_applied_proposal_is_not_applied_again() {
             MemoryStatus::Pending,
             "[{name}] 夹具：提案行回到在途"
         );
-        let chain = b.list_versions(&p.id).await.unwrap();
-        assert_eq!(
-            (chain.len(), chain[0].2.as_deref()),
-            (1, Some(PROPOSAL_ROW_ARCHIVED)),
-            "[{name}] 夹具：链上恰一条应用快照"
-        );
+        assert_revived_chain(b.as_ref(), h._dir.path(), &p.id, name).await;
         let target_chain = b.list_versions(&target.id).await.unwrap().len();
 
         for expected in [None, Some(false)] {
@@ -119,7 +199,7 @@ async fn a_revived_applied_proposal_is_not_applied_again() {
         );
         assert_eq!(
             b.list_versions(&p.id).await.unwrap().len(),
-            1,
+            2,
             "[{name}] 提案链不动"
         );
         assert_eq!(
@@ -156,6 +236,7 @@ async fn a_revived_applied_deprecation_is_not_applied_again() {
         );
         revive(b, h._dir.path(), &p.id).await;
         let row = b.get_memory_quiet(&p.id).await.unwrap();
+        assert_revived_chain(b.as_ref(), h._dir.path(), &p.id, name).await;
         let target_chain = b.list_versions(&target.id).await.unwrap().len();
 
         let err = b
@@ -171,7 +252,7 @@ async fn a_revived_applied_deprecation_is_not_applied_again() {
         );
         assert_eq!(
             b.list_versions(&p.id).await.unwrap().len(),
-            1,
+            2,
             "[{name}] 提案链不动"
         );
         assert_eq!(
@@ -267,7 +348,8 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
             "[{name}] 归档行仍答既有的 not pending：{err:#}"
         );
 
-        // 不带指针、链上却被人直插了应用快照的 pending 行：夹具先让它落一条快照（归档）
+        // 不带指针、链上却被人直插了应用快照的 pending 行：夹具先让它落一条快照（归档）、
+        // 复活（补一条回滚快照），再直插应用快照
         let seed = nm("已应用守卫的夹具：不带指针的普通行");
         let plain = b.add_memory(&seed).await.unwrap();
         b.set_status(
@@ -278,9 +360,10 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
         )
         .await
         .unwrap();
+        revive(b, h._dir.path(), &plain.id).await;
         let sql = format!(
             "INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at) \
-             SELECT memory_id, 2, snapshot, 'probe', '{PROPOSAL_ROW_ARCHIVED}', at \
+             SELECT memory_id, 3, snapshot, 'probe', '{PROPOSAL_ROW_ARCHIVED}', at \
              FROM memory_versions WHERE memory_id = '{}' AND version_no = 1",
             plain.id
         );
@@ -297,7 +380,6 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
             }
             other => panic!("unknown backend {other}"),
         }
-        revive(b, h._dir.path(), &plain.id).await;
         let err = b
             .apply_memory_proposal(&plain.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
             .await
@@ -337,9 +419,19 @@ async fn a_revived_proposal_can_still_be_archived() {
         assert_eq!(out.status, MemoryStatus::Archived, "[{name}]");
         let chain = b.list_versions(&p.id).await.unwrap();
         assert_eq!(
-            (chain.len(), chain[0].2.as_deref(), chain[1].2.as_deref()),
-            (2, Some(PROPOSAL_ROW_ARCHIVED), Some("rejected by reviewer")),
-            "[{name}] 应用快照留在链上、驳回另落一条"
+            (
+                chain.len(),
+                chain[0].2.as_deref(),
+                chain[1].2.as_deref(),
+                chain[2].2.as_deref()
+            ),
+            (
+                3,
+                Some(PROPOSAL_ROW_ARCHIVED),
+                Some(REVIVE_REASON),
+                Some("rejected by reviewer")
+            ),
+            "[{name}] 应用快照与回滚快照留在链上、驳回另落一条"
         );
         let err = b
             .apply_memory_proposal(&p.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
