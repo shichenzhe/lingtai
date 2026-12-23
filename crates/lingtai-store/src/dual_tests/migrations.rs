@@ -1677,39 +1677,32 @@ async fn pg_self_heals_dropped_content_hash() {
     );
 }
 
-/// 共享测试库的版本账是全局状态（`truncate_for_test` 不动它）：规范态是单行、记当前版本。
-/// 这里直连执行一条改账 / 改结构的语句（被拒开的库经不了 `PgStore::connect`）。
+/// 直连执行一条语句（被拒开的库经不了 `PgStore::connect`）。
 async fn raw_pg(dsn: &str, sql: &str) {
     let pool = sqlx::PgPool::connect(dsn).await.unwrap();
     sqlx::query(sql).execute(&pool).await.unwrap();
     pool.close().await;
 }
 
-/// 把共享测试库的版本账归一成单行、记 [`PG_SCHEMA_VERSION`]。
-async fn reset_pg_ledger(dsn: &str) {
-    raw_pg(dsn, "DELETE FROM schema_migrations").await;
-    raw_pg(
-        dsn,
-        &format!("INSERT INTO schema_migrations (version) VALUES ({PG_SCHEMA_VERSION})"),
-    )
-    .await;
-}
-
 /// 升级须知的 PG 配方锁（docs/deployment.md §4.3）：版本账记 31、`content_hash` 列不在的
 /// 库被最低版本门拒开；按配方补列、把版本账记到 32 之后新二进制可用、列在场（存量向量
-/// 全 NULL = 来历不明）、单行账上配方恰好追加一行。版本账先归一、末尾复原；用例体里
-/// 任何一步不成立都以 `Err` 返回——复原之前不 panic（停在 31 的库会让之后的 PG 用例全部
-/// 拒连）。
+/// 全 NULL = 来历不明）、单行账上配方恰好追加一行。在独立新库上跑：它改的是版本账——
+/// 在共享测试库上做，进程若在「退回 31」的窗口里被杀，之后的 PG 用例会全部拒连。
 #[tokio::test]
 async fn pg_hand_recipe_books_a_v31_library_to_v32() {
-    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+    let Some(base) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
         eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v32 配方锁 PG 用例跳过");
         return;
     };
-    let _g = PG_GUARD.lock().await;
-    reset_pg_ledger(&dsn).await;
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let (db, dsn) = super::pg_connect::fresh_db(&admin, &base, "recipe32").await;
+    // 用例体不 panic：库由下一行收尾，不成立以 `Err` 返回
     let outcome = pg_v31_recipe_body(&dsn).await;
-    reset_pg_ledger(&dsn).await;
+    sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
     outcome.unwrap();
 }
 
@@ -1723,10 +1716,7 @@ async fn pg_v31_recipe_body(dsn: &str) -> Result<(), String> {
     {
         let s = connect_tantivy(dsn)
             .await
-            .map_err(|e| format!("夹具：记着当前版本的单行账应能连上：{e:#}"))?;
-        s.truncate_for_test()
-            .await
-            .map_err(|e| format!("夹具：truncate 失败：{e:#}"))?;
+            .map_err(|e| format!("夹具：全新库首连应引导到当前版本：{e:#}"))?;
         let m = s
             .add_memory(&nm("升级前就有的记忆"))
             .await
@@ -1734,7 +1724,7 @@ async fn pg_v31_recipe_body(dsn: &str) -> Result<(), String> {
         s.upsert_vector(&m.id, 2, &[0.6, 0.8])
             .await
             .map_err(|e| format!("夹具：{e:#}"))?;
-        // 退回 v31 形态：列不在、版本账 31
+        // 退回 v31 形态：列不在、版本账 31（全新库的账是单行）
         for stmt in [
             "ALTER TABLE memory_vectors DROP COLUMN content_hash",
             "UPDATE schema_migrations SET version = 31",

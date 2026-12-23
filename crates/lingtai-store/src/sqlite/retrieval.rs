@@ -20,6 +20,10 @@ fn write_mem_vec(conn: &Connection, memory_id: &str, blob: &[u8]) -> anyhow::Res
     Ok(())
 }
 
+/// 掉队扫描每块取的行数：只在取这一块时持连接锁，重算哈希在锁外
+/// （整轮持锁的话，别的库操作要等完整轮扫描）。
+pub(crate) const STALE_SCAN_CHUNK: usize = 512;
+
 impl SqliteStore {
     /// 向量行 UPSERT（同 memory_id 同维度整行覆盖；写出的向量来历不明，顺手清掉
     /// 该行的内容哈希）。dim 与 vec 长度不符拒绝（防写坏行）；dim 与库内固定维度
@@ -33,14 +37,17 @@ impl SqliteStore {
         vec: &[f32],
     ) -> anyhow::Result<()> {
         let blob = self.encode_vector(memory_id, dim, vec)?;
-        let conn = self.inner.conn.lock().unwrap();
-        write_mem_vec(&conn, memory_id, &blob)?;
+        let mut conn = self.inner.conn.lock().unwrap();
+        // 写向量与清哈希同进同退：中间被杀会留下「新向量 + 旧哈希」
+        let tx = conn.transaction().context("begin vector write")?;
+        write_mem_vec(&tx, memory_id, &blob)?;
         // 覆盖写的向量来历不明：清掉内容哈希，掉队扫描自此不管这一行
-        conn.execute(
+        tx.execute(
             "DELETE FROM mem_vec_hash WHERE memory_id = ?1",
             params![memory_id],
         )
         .context("clear vector content hash")?;
+        tx.commit().context("commit vector write")?;
         Ok(())
     }
 
@@ -105,31 +112,43 @@ impl SqliteStore {
         Ok(true)
     }
 
-    /// 掉队的向量行（契约语义见 `StoreBackend::stale_vector_ids`）：沿哈希表逐行
-    /// 在 Rust 里重算哈希比对（正文不出库），取满 `limit` 即停。
+    /// 掉队的向量行（契约语义见 `StoreBackend::stale_vector_ids`）：按 id 游标分块取哈希表，
+    /// 在 Rust 里逐行重算哈希比对（正文不出库），取满 `limit` 即停。游标从空串起、谓词恒为
+    /// `>` 以保住索引 seek（`?1 IS NULL OR …` 每一块都从头扫索引）；id 是服务端生成的 ULID，不会为空。
     pub(crate) fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
-        let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT h.memory_id, m.title, m.body, h.content_hash
-             FROM mem_vec_hash h JOIN memories m ON m.id = h.memory_id
-             ORDER BY h.memory_id ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
         let mut out = Vec::new();
-        for row in rows {
-            if out.len() >= limit {
-                break;
+        let mut after = String::new();
+        while out.len() < limit {
+            let batch = {
+                let conn = self.inner.conn.lock().unwrap();
+                let mut stmt = conn.prepare_cached(
+                    "SELECT h.memory_id, m.title, m.body, h.content_hash
+                     FROM mem_vec_hash h JOIN memories m ON m.id = h.memory_id
+                     WHERE h.memory_id > ?1
+                     ORDER BY h.memory_id ASC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![after, STALE_SCAN_CHUNK], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let full = batch.len() == STALE_SCAN_CHUNK;
+            for (id, title, body, hash) in batch {
+                if out.len() >= limit {
+                    break;
+                }
+                if crate::backend::content_hash(title.as_deref(), &body) != hash {
+                    out.push(id.clone());
+                }
+                after = id;
             }
-            let (id, title, body, hash) = row?;
-            if crate::backend::content_hash(title.as_deref(), &body) != hash {
-                out.push(id);
+            if !full {
+                break;
             }
         }
         Ok(out)

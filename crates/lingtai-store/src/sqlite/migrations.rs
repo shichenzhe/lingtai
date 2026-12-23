@@ -756,10 +756,9 @@ fn migrate_v30(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// v31 迁移（与 PG `MIGRATE_V32` 语义等价）：建 `mem_vec_hash`——向量行的内容
-/// 哈希（`memory_id` 主键 + 外键级联删；与 `mem_vec` 的向量行一一对应、单独
-/// 成表，vec0 虚表加不了列）。`table_exists` 守卫幂等：新库序列建过则空转；
-/// 自愈补建的是空表，既有向量行一律按「来历不明」处理（回填不动）。
+/// v31 迁移（与 PG `MIGRATE_V32` 语义等价）：建 `mem_vec_hash`——向量行的内容哈希
+/// （主键 + 外键级联删；单独成表，vec0 虚表加不了列）。`table_exists` 守卫幂等；自愈
+/// 补建的是空表，既有向量行一律按「来历不明」处理（回填不动）。
 fn migrate_v31(conn: &Connection) -> anyhow::Result<()> {
     if !table_exists(conn, "mem_vec_hash")? {
         conn.execute_batch(
@@ -934,6 +933,12 @@ impl SqliteStore {
                      lingtai embed 可全量回填"
                 );
                 migrate_v5(&conn, dims).context("self-heal recreate mem_vec (vec0)")?;
+                // 向量表整体重建 = 全库向量都没了：哈希行一并清掉，全库回到「来历不明」
+                // （与 PG 重建空表同态；否则哈希行与向量行的一一对应要等下次回填才恢复）
+                if table_exists(&conn, "mem_vec_hash")? {
+                    conn.execute_batch("DELETE FROM mem_vec_hash")
+                        .context("clear vector hashes with the rebuilt mem_vec")?;
+                }
             }
             if !table_exists(&conn, "scope_acl")? {
                 tracing::info!(

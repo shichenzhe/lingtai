@@ -569,8 +569,8 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<bool>;
 
     /// 掉队的向量行：带哈希的向量行里，哈希与该行当前内容不符的 memory_id（id 升序，
-    /// 至多 `limit` 条）。没有哈希的向量行（存量行、[`Self::upsert_vector`] 写出的行）
-    /// 不在结果里——回填不动它们。
+    /// 至多 `limit` 条——超过 `i64::MAX` 的按 `i64::MAX` 计）。没有哈希的向量行（存量行、
+    /// [`Self::upsert_vector`] 写出的行）不在结果里——回填不动它们。
     async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>>;
 
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行跳过。

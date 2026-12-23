@@ -64,7 +64,8 @@ fn vectors_roundtrip_upsert_and_missing_scan() {
 /// 向量表自愈：README「换模型重建向量表」路径
 /// 是 `user_version=5` 已记账但 `mem_vec` 被 DROP → 重开须 info 日志 +
 /// 按当前 open dims 补建**空表**（而非把 no such table 留给 embed 的
-/// 回填写入）；原记忆回到缺向量扫描，`lingtai embed` 直接可回填。
+/// 回填写入）；原记忆回到缺向量扫描，`lingtai embed` 直接可回填；带上哈希的
+/// 向量随表一起没了，哈希行一并清掉（全库回到「来历不明」，与 PG 同态）。
 #[test]
 fn open_self_heals_dropped_mem_vec() {
     let dir = tempfile::tempdir().unwrap();
@@ -74,7 +75,11 @@ fn open_self_heals_dropped_mem_vec() {
         let mut m0 = nm("自愈前已有记忆");
         m0.status = MemoryStatus::Active;
         let m = s.add_memory(&m0).unwrap();
-        s.upsert_vector(&m.id, 2, &[0.6, 0.8]).unwrap();
+        // 带哈希的向量：向量表整体重建之后，哈希行也该一并清掉
+        assert!(
+            s.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
+                .unwrap()
+        );
         drop(s);
         m.id
     };
@@ -103,6 +108,17 @@ fn open_self_heals_dropped_mem_vec() {
         s2.memories_without_vector(10).unwrap(),
         vec![m_id.clone()],
         "原记忆应回到缺向量扫描（embed 回填入口）"
+    );
+    {
+        let conn = s2.inner.conn.lock().unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM mem_vec_hash", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "向量表整体重建 = 全库向量都没了：哈希行一并清掉");
+    }
+    assert!(
+        s2.stale_vector_ids(10).unwrap().is_empty(),
+        "没有向量也没有哈希：不算掉队"
     );
     // embed 回填写入路径直接走通，且表按新 dims 建
     s2.upsert_vector(&m_id, 3, &[0.1, 0.2, 0.3]).unwrap();
@@ -1182,5 +1198,56 @@ fn hand_recipe_books_a_v30_library_to_v31() {
     assert!(
         s2.stale_vector_ids(10).unwrap().is_empty(),
         "升级前的向量没有哈希：按来历不明处理"
+    );
+}
+
+/// 掉队扫描按 id 游标分块取行（只在取一块时持连接锁，重算哈希在锁外）：块边界上的
+/// 行不丢不重、末尾不满一块的那段也走到。掉队行落在首行、块末、下一块首、其相邻行、
+/// 第二块末与其后一行、末行——游标 `>` 的差一、只扫第一块都在这些位置上露出来。
+#[test]
+fn stale_scan_pages_across_chunk_boundaries() {
+    let s = tmp_store();
+    let c = crate::sqlite::retrieval::STALE_SCAN_CHUNK;
+    let n = 2 * c + 3;
+    // ULID 形态的定长 id：播种序 = id 升序
+    let ids: Vec<String> = (0..n).map(|i| format!("01{i:024X}")).collect();
+    let stale = [0, c - 1, c, c + 1, 2 * c - 1, 2 * c, n - 1];
+    {
+        let conn = s.inner.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let body = format!("分块扫描正文 {i}");
+            tx.execute(
+                "INSERT INTO memories (id, type, scope, title, body, status, created_at, modified_at)
+                 VALUES (?1, 'episodic', 'team:s', '分块标题', ?2, 'active',
+                         '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                params![id, body],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO mem_vec_hash (memory_id, content_hash) VALUES (?1, ?2)",
+                params![id, crate::backend::content_hash(Some("分块标题"), &body)],
+            )
+            .unwrap();
+        }
+        for &i in &stale {
+            tx.execute(
+                "UPDATE memories SET body = body || '（已改）' WHERE id = ?1",
+                params![&ids[i]],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let want: Vec<String> = stale.iter().map(|&i| ids[i].clone()).collect();
+    assert_eq!(
+        s.stale_vector_ids(usize::MAX).unwrap(),
+        want,
+        "块边界上的掉队行不丢不重，按 id 升序"
+    );
+    assert_eq!(
+        s.stale_vector_ids(3).unwrap(),
+        want[..3].to_vec(),
+        "limit 截断照旧"
     );
 }

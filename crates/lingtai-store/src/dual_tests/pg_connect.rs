@@ -935,7 +935,7 @@ async fn pg_dims_mismatch_warns_on_connect() {
 
 /// 新建一个空库（template0——不带任何预装对象），返回指向它的 DSN。
 /// 调用方负责收尾 DROP。
-async fn fresh_db(admin: &sqlx::PgPool, base_dsn: &str, tag: &str) -> (String, String) {
+pub(super) async fn fresh_db(admin: &sqlx::PgPool, base_dsn: &str, tag: &str) -> (String, String) {
     let db = format!("lingtai_test_boot_{tag}_{}", std::process::id());
     sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
         .execute(admin)

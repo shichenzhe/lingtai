@@ -205,6 +205,16 @@ async fn stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends()
             b.stale_vector_ids(0).await.unwrap().is_empty(),
             "[{name}] limit = 0"
         );
+        assert_eq!(
+            b.stale_vector_ids(usize::MAX).await.unwrap(),
+            vec![stale.id.clone(), untitled.id.clone()],
+            "[{name}] limit = usize::MAX：不设上限"
+        );
+        assert_eq!(
+            b.stale_vector_ids(usize::MAX).await.unwrap(),
+            vec![stale.id.clone(), untitled.id.clone()],
+            "[{name}] limit = usize::MAX：不设上限"
+        );
 
         // 无条件写清哈希：同一行先带哈希写、再无条件写 → 自此来历不明，内容再变也不算掉队
         assert!(

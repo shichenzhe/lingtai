@@ -45,8 +45,8 @@ impl PgStore {
     }
 
     /// 带内容哈希的条件写（契约语义见 `StoreBackend::upsert_vector_if_content`）：
-    /// 单句 `INSERT … SELECT … WHERE EXISTS (该行此刻的 title / body 逐字相同)
-    /// ON CONFLICT`，影响行数 > 0 即写入；行已不在或内容已变 → 零行、`false`。
+    /// 单句 `INSERT … SELECT … WHERE EXISTS (该行此刻的 title / body 逐字相同——比较走
+    /// 库缺省的确定性 collation，即字节相同) ON CONFLICT`，影响行数 > 0 即写入；否则零行、`false`。
     pub(crate) async fn upsert_vector_if_content(
         &self,
         memory_id: &str,
@@ -83,6 +83,8 @@ impl PgStore {
     /// ——SQL 镜像 `content_hash` 的算式（标题 + 两个换行 + 正文 的 sha256 hex），
     /// 正文不出库；两侧逐字节一致由矩阵用例锁（`dual_tests/vector_hash.rs`）。
     pub(crate) async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        // `usize::MAX` 是「不设上限」的惯用写法：钳到 i64 才能当 LIMIT 绑定
+        let limit = limit.min(i64::MAX as usize);
         sqlx::query_scalar(
             "SELECT mv.memory_id FROM memory_vectors mv
              JOIN memories m ON m.id = mv.memory_id
