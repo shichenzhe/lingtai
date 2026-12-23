@@ -41,8 +41,8 @@
    - `stale_rollback_msg(id, expected, actual)`：`memory {id} moved on: latest version is {actual}, expected {expected}`——两个号都给，调用方不必再读一次链就知道差在哪；
    - `applied_proposal_final_msg(id)`：`proposal {id} was already applied: it is final and cannot be rolled back to a non-archived state (undo on the target row's version chain; a new change needs a new proposal)`——点明撤销去处与「要再改就新提一条」。
 4. **服务层 / 门面**：`MemoryService::rollback_with_expectation(id, version_no, actor, expected_latest_version)` 与门面同名方法；`rollback` 转调 `None`（既有 26 行调用零改动）。负数 → `CoreError::Invalid`（400）：它不可能是任何调用方「看到过」的版本号，是请求写错了而不是视图过期。
-5. **REST**：handler 加 `body: axum::body::Bytes`。空 body → `None`（既有调用方零改动——详情页两处 POST 现在就不带体）；非空 body 必须能解成 `{ "expected_latest_version": <integer> }`，解不了 → 400 `invalid rollback body: …`——**不静默忽略**，忽略会让调用方以为前置条件生效了（批 N 四级对 `expected_target_pinned` 落到通用路径时的同一条理由）；未知键沿 serde 缺省忽略（仓库惯例）。判定次序：鉴权与按条目 scope 判 Admin（既有）→ 解析 body → 调服务层。
-6. **详情页**：两个入口（「恢复」、版本链「回滚到此版」）共用一个 `rollbackTo(versionNo)`——请求体带 `expected_latest_version`，值取页面已有的版本链上的最大 `version_no`（目标版本号也取自同一条链，两者恒一致）；409 → 轻提示并重读本行，不出「已恢复 / 已回滚」提示；其它错误照常上错误横幅（留在旧页面上的已应用行点回滚 → 422 的文案出现在横幅里）。新 i18n 键 `mem.rb.stale`（zh / en 两表）。
+5. **REST**：handler 加 `body: axum::body::Bytes`。空 body → `None`（既有调用方零改动——详情页两处 POST 现在就不带体）；非空 body 必须能解成 `{ "expected_latest_version": <integer> }`，解不了 → 400 `invalid rollback body: …`——**不静默忽略**，忽略会让调用方以为前置条件生效了（批 N 四级对 `expected_target_pinned` 落到通用路径时的同一条理由）；未知键沿 serde 缺省忽略（仓库惯例）。判定次序：鉴权与按条目 scope 判 Admin（既有）→ 解析 body → 调服务层（超限请求体例外：`Bytes` 提取器在进 handler 之前答 413，先于鉴权门——终审核实后补记）。
+6. **详情页**：两个入口（「恢复」、版本链「回滚到此版」）共用一个 `rollbackTo(versionNo, expected)`——请求体带 `expected_latest_version`，值取页面已有的版本链上的最大 `version_no`（目标版本号也取自同一条链，两者恒一致）；令牌在算确认正文的地方取、交给 `rollbackTo`，加载时先取版本链、再取行——令牌不得晚于它所对照的那次行读（终审 Minor-1：两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，确认照常通过）；409 → 轻提示并重读本行，不出「已恢复 / 已回滚」提示；其它错误照常上错误横幅（留在旧页面上的已应用行点回滚 → 422 的文案出现在横幅里）。新 i18n 键 `mem.rb.stale`（zh / en 两表）。
 7. **文档随动**：`docs/api.md` 与 `docs/api.zh-CN.md` 的「版本与回滚」段（请求键、两种拒绝、次序）、`docs/architecture.md` 与 `docs/architecture.zh-CN.md` 归档行那一条的两句、`docs/frozen-contracts.md` 与 `docs/frozen-contracts.zh-CN.md` 记第 24 条（additive 键 + 两处 wire 收紧：422 的终局守卫，以及任务审查补记的 413 边角〔R-21-10〕）、`CLAUDE.md`「回滚留痕」补半句、`docs/testing.md` 两语（全量标准、预期计数、浏览器套件条数）。
 
 ## 三、边界
@@ -52,14 +52,15 @@
 - **显式的 `Archived → Active` 转移**（批 N 十三级 §七-2 的长期方向）不在本批。将来做的时候，恢复请求带的是同一个键。
 - **保留 reason 仍是自由文本字段上的 magic value**（批 N 十三级 §七-6）：本批给它多了一个 SQL 读者（两个后端的 `EXISTS`，常量绑定）；改成结构化标记时这里一并跟。
 - **409 / 422 的应答体不扩形**：仍是 `{ "error" }`（既有契约形态）；期望值与实得值都在文案里。
+- **读面不扩形**：令牌取自版本链读（另一个请求），不随行读返回——详情页以取数次序保证「令牌不晚于它所对照的那次行读」（加载时先取版本链、再取行；终审 Minor-1）。随行读返回链上最新号（Kubernetes 式、校验器随对象走）要动单条读面，记 §七-7。
 - **批量面没有回滚**，不涉及。
 
 ## 四、验收口径（读数在 §六；分级见 `docs/testing.md` §3.7）
 
 1. **TDD 红绿**——每条新用例先红后绿，读数落控制目录 `/tmp/lt-n21-ctrl`：
-   - store 双后端矩阵（新文件 `crates/lingtai-store/src/dual_tests/rollback_guard.rs`）四条：已应用的提案行回不到非归档态、归档态快照照常可回退（目标行全程不动）；守卫的三个条件缺一不拦（不带指针的行链上有保留 reason 快照 → 不拦；带指针的提案行被驳回未应用 → 回滚回待审照常）；前置条件相符 / 过期 / 不带三种应答与「过期什么都不写」；视图过期且行已应用时先答 `Stale`。PG 独有一条：期望值的判定在行锁之后——另一会话扣着行锁、在同一事务里改了行并落了快照，回滚先在行锁上等，放行后答 `Stale`，并发写者的改动不被覆盖（SQLite 单连接互斥，交错不成立，不设这条）。
+   - store 双后端矩阵（新文件 `crates/lingtai-store/src/dual_tests/rollback_guard.rs`）六条（矩阵五条 + PG 独有一条；实现时比计划多出 deprecate 提案一条）：已应用的提案行回不到非归档态、归档态快照照常可回退（目标行全程不动）；守卫的三个条件缺一不拦（不带指针的行链上有保留 reason 快照 → 不拦；带指针的提案行被驳回未应用 → 回滚回待审照常）；前置条件相符 / 过期 / 不带三种应答与「过期什么都不写」；视图过期且行已应用时先答 `Stale`。PG 独有一条：期望值的判定在行锁之后——另一会话扣着行锁、在同一事务里改了行并落了快照，回滚先在行锁上等，放行后答 `Stale`，并发写者的改动不被覆盖（SQLite 单连接互斥，交错不成立，不设这条）。
    - lingtai-memory 一条（新文件 `crates/lingtai-memory/tests/rollback_precondition.rs`）：期望值透传给 store、负数 → `Invalid`、`rollback()` 不带期望值。
-   - lingtai-server REST 三条（新文件 `crates/lingtai-server/tests/rollback_precondition.rs`）：已应用的提案行 → 422、行与链不动；过期的最新版本号 → 409、什么都不写，相符 → 200；畸形 body 与负数 → 400，空 body 与 `{}` → 200。
+   - lingtai-server REST 五条（新文件 `crates/lingtai-server/tests/rollback_precondition.rs`；实现与两轮审查处置时比计划多出判定次序、超限请求体两条）：已应用的提案行 → 422、行与链不动；过期的最新版本号 → 409、什么都不写，相符 → 200；畸形 body 与负数 → 400，空 body 与 `{}` → 200。
    - `crates/lingtai-server/tests/static_ui.rs` 源码标记一条：两个入口都经 `rollbackTo`、请求体带键、409 有处理、两语文案键在场。
    - 浏览器套件 8e 段：三个入口的请求体带键且等于链上最新快照号；有意制造的一次 409（确认之前行被别处改过）→ 页面提示、重读本行、行没被回滚。
 2. **受影响 crate**：`cargo test -p <crate> --all-targets`——lingtai-store、lingtai-memory、lingtai-server；三个替身所在的测试目标（lingtai-graph `--test graph_hits`、lingtai-mcp `--test direct`、lingtai-memory `--test hybrid`）随契约扩形一起编译、一起跑。fmt、clippy 照常。
@@ -84,10 +85,11 @@
 
 ## 七、后续账（未开工）
 
-1. **apply 事务处的「已应用」守卫**：回滚是已应用提案行离开归档态的唯一一条路（§一-7），本批堵在这里之后新的存量不再产生；`apply_memory_proposal` 里再加一句 `EXISTS` 只对「本批落地前已经经 REST 回到在途的行」有用。触发条件：出现第二条复活路径（含将来任何新增的行状态写入口），或真在库里见到链上有应用快照的 pending 提案行。做的时候要一并处理页面上「pending 且链上有应用快照」的行不出「批准」——审核页没有版本链数据，那一面只能靠 422 文案。
+1. **apply 事务处的「已应用」守卫**：回滚是已应用提案行离开归档态的唯一一条路（§一-7），本批堵在这里之后新的存量不再产生；`apply_memory_proposal` 里再加一句 `EXISTS` 只对「本批落地前已经经 REST 回到在途的行」有用。触发条件：出现第二条复活路径（含将来任何新增的行状态写入口），或真在库里见到链上有应用快照的 pending 提案行。做的时候要一并处理页面上「pending 且链上有应用快照」的行不出「批准」——审核页没有版本链数据，那一面只能靠 422 文案。 **检测口径**（终审建议写明）：行 = `pending` 且带 `lt:edit:` / `lt:deprecate:` 指针、版本链里有 `reason = "proposal applied"` 的快照——升级前后各查一次，见到再做。整分支终审倾向现在做、不阻塞；裁留账（Ruling R-21-12：它再动一次 store 契约的语义，全量门与审查要再走一轮，存量推断为零），列为下一批首位。
 2. **保留 reason 的结构化标记**（沿批 N 十三级 §七-6）：本批多了一个读者——两个后端回滚事务里的 `EXISTS`（常量绑定）。改成结构化键时它一并跟，并在那次把前端 `PROPOSAL_APPLIED_REASON` 的精确匹配换掉。
 3. **显式的 `Archived → Active` 转移**（沿批 N 十三级 §七-2）：长期方向没变。本批的前置条件键落在回滚端点上；那次做恢复转移时带同一个键（`expected_latest_version` 的语义与端点无关）。
 4. **已应用行上的 422 在页面上只有错误横幅**：留在旧页面（行还是 pending 时打开的）上点「回滚到此版」，带键的请求先答 409（视图过期，页面重读后入口自己消失）；不带键的旧脚本直接见到 422 文案。两种都有明确去处，不为它加页面分支。
 5. **409 应答体不带实得版本号的结构化键**：现在期望值与实得值都在文案里。前端用不上（直接重读）；出现需要不重读就知道差多少的调用方时再加 additive 键。
 6. **升级当刻开着没刷新的详情页不带键**：静态资源带 `cache-control: no-cache`（`crates/lingtai-server/src/ui.rs:44`、`:69`），升级后的下一次加载就是新脚本；不带键的只剩升级当刻开着、没刷新的那一页——那一页的回滚没有前置条件（终局守卫不受影响，它在服务端）。
-7. **浏览器套件 8e 段第一处「请求体带键」断言复用的 `lastVersion` 取的是链长**（`scripts/ui-verify/suite-pages.cjs` 的 `prU` 夹具）而不是最大 `version_no`——该夹具的链从 1 连续、两者相等，断言成立；将来这段夹具改出非连续链会假红（任务审查的范围外观察，记档不改）。同段另两处取的是链上最后一行的 `version_no`。
+7. **单条读面的 DTO 带 `latest_version`**（终审对标的正解——Kubernetes 的校验器随对象走）：本批的令牌取自另一次读（版本链），详情页靠取数次序（先版本链、后行）保证「令牌不晚于它所对照的那次行读」；随行读返回链上最新号（与行同一条语句或同一快照里取出）才能不依赖次序。代价是单条读面扩形（两个后端的读语句与 DTO），出现第二个带前置条件的页面入口、或给详情页加轮询时做。（任务审查的那条范围外观察——浏览器套件一处断言复用的 `lastVersion` 取链长——已在终审处置里顺手改成取链上最大快照号。）
+8. **批准面对提案行自身内容的版本前置条件**（终审的范围外观察）：在途提案行的正文可经 PATCH 改（`MemoryService::update` 只拒新增的保留指针），批准用的是批准那一刻的提案内容、不是审阅时看到的那份——与 `expected_target_pinned` 同一类（审阅 → 批准之间的旧视图），回滚面的 `expected_latest_version` 是同一把钥匙。另批。
