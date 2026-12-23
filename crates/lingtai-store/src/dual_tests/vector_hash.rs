@@ -132,7 +132,8 @@ async fn vector_if_content_write_guards_on_the_current_row_across_backends() {
 }
 
 /// 掉队扫描只列「带哈希、且哈希对不上当前内容」的行：内容没变的、没有哈希的（存量行、
-/// 无条件写种出的行）都不在结果里；`limit` 截断、id 升序。
+/// 无条件写种出的行）都不在结果里；标题为 NULL 的带哈希行照判；`limit` 截断、id 升序。
+/// 无条件写清哈希——同一行先带哈希写、再无条件写，之后内容再变也不算掉队。
 #[tokio::test]
 async fn stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends() {
     let h = harness().await;
@@ -150,7 +151,7 @@ async fn stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends()
             .await
             .unwrap()
         );
-        // 带哈希、读后正文变了：在结果里
+        // 带哈希、之后正文变了：在结果里
         let stale = b
             .add_memory(&titled(Some("标题乙"), "旧正文"))
             .await
@@ -167,6 +168,23 @@ async fn stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends()
             .unwrap()
         );
         let stale = rebody(b.as_ref(), &stale, "新正文").await;
+        // 标题为 NULL 的带哈希行、之后正文变了：同样在结果里（NULL 标题当空串参与哈希）
+        let untitled = b
+            .add_memory(&titled(None, "没有标题的旧正文"))
+            .await
+            .unwrap();
+        assert!(
+            b.upsert_vector_if_content(
+                &untitled.id,
+                2,
+                &[0.4, 0.6],
+                untitled.title.as_deref(),
+                &untitled.body
+            )
+            .await
+            .unwrap()
+        );
+        let untitled = rebody(b.as_ref(), &untitled, "没有标题的新正文").await;
         // 没有哈希（无条件写）：不在结果里
         let plain = b
             .add_memory(&titled(Some("标题丙"), "无条件写"))
@@ -175,15 +193,20 @@ async fn stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends()
         b.upsert_vector(&plain.id, 2, &[0.7, 0.3]).await.unwrap();
         assert_eq!(
             b.stale_vector_ids(100).await.unwrap(),
+            vec![stale.id.clone(), untitled.id.clone()],
+            "[{name}] 只有带哈希且内容变了的行（id 升序）"
+        );
+        assert_eq!(
+            b.stale_vector_ids(1).await.unwrap(),
             vec![stale.id.clone()],
-            "[{name}] 只有带哈希且内容变了的行"
+            "[{name}] limit 截断"
         );
         assert!(
             b.stale_vector_ids(0).await.unwrap().is_empty(),
             "[{name}] limit = 0"
         );
 
-        // 无条件写清哈希：同一行先带哈希写、再无条件写 → 掉队扫描不再列它
+        // 无条件写清哈希：同一行先带哈希写、再无条件写 → 自此来历不明，内容再变也不算掉队
         assert!(
             b.upsert_vector_if_content(
                 &stale.id,
@@ -197,14 +220,16 @@ async fn stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends()
             "[{name}] 当前内容：写入"
         );
         b.upsert_vector(&stale.id, 2, &[0.5, 0.5]).await.unwrap();
-        assert!(
-            b.stale_vector_ids(100).await.unwrap().is_empty(),
-            "[{name}] 无条件写之后这行来历不明：不算掉队"
+        rebody(b.as_ref(), &stale, "无条件写之后又改的正文").await;
+        assert_eq!(
+            b.stale_vector_ids(100).await.unwrap(),
+            vec![untitled.id.clone()],
+            "[{name}] 无条件写过的那一行来历不明、内容再变也不算掉队；没重算的那一行掉队的还在"
         );
         assert_eq!(
             vec_of(b.as_ref(), &stale.id).await,
             vec![0.5, 0.5],
-            "[{name}]"
+            "[{name}] 无条件写种下的向量没被动"
         );
     }
 }

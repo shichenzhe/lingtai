@@ -1130,3 +1130,57 @@ fn purge_cascades_vector_hash_rows() {
         .unwrap();
     assert_eq!(n, 0, "哈希行随记忆行连带清");
 }
+
+/// 升级须知的 SQLite 配方锁（docs/deployment.zh-CN.md §4.3）：停在 v30 的库（哈希表不在、
+/// 版本账 30）被最低版本门拒开；按配方补建 `mem_vec_hash`、把 `user_version` 记到 31 之后
+/// 新二进制可用、表在场、升级前的向量行还在且按来历不明处理。配方里的 DDL 与
+/// `migrate_v31` 的建表语句一致——那边改了这里先红。
+#[test]
+fn hand_recipe_books_a_v30_library_to_v31() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lingtai.db");
+    {
+        let s = SqliteStore::open_with_dims(&db, 2).unwrap();
+        let m = s.add_memory(&nm("升级前就有的记忆")).unwrap();
+        s.upsert_vector(&m.id, 2, &[0.6, 0.8]).unwrap();
+        drop(s);
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("DROP TABLE mem_vec_hash; PRAGMA user_version = 30;")
+            .unwrap();
+    }
+    // 停在 v30：拒开（报错点名「库 schema 版本过旧」）
+    let err = SqliteStore::open_with_dims(&db, 2)
+        .err()
+        .expect("v30 库应被最低版本门拒开")
+        .to_string();
+    assert!(err.contains("库 schema 版本过旧"), "{err}");
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mem_vec_hash (
+      memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+      content_hash TEXT NOT NULL
+    );
+    PRAGMA user_version = 31;",
+        )
+        .unwrap();
+    }
+    let s2 = SqliteStore::open_with_dims(&db, 2).unwrap();
+    assert!(
+        table_exists(&s2.inner.conn.lock().unwrap(), "mem_vec_hash").unwrap(),
+        "配方补建的表在场"
+    );
+    let version: i64 = s2
+        .inner
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, SQLITE_SCHEMA_VERSION, "配方记的版本与常量一致");
+    assert_eq!(s2.get_all_vectors().unwrap().len(), 1, "升级前的向量行还在");
+    assert!(
+        s2.stale_vector_ids(10).unwrap().is_empty(),
+        "升级前的向量没有哈希：按来历不明处理"
+    );
+}
