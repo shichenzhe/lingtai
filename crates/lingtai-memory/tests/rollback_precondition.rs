@@ -102,7 +102,7 @@ async fn rollback_with_expectation_passes_the_expectation_down_and_refuses_negat
     let out = lt
         .rollback_with_expectation(&m.id, 1, "human:bob", Some(2))
         .await
-        .unwrap();
+        .unwrap_or_else(|e| panic!("期望值相符则回滚：{e:#}"));
     assert_eq!(out.status, MemoryStatus::Active, "期望值相符则回滚");
     assert_eq!(rolled_back_events(&lt).await.len(), 1, "恰落一条");
 
@@ -118,6 +118,9 @@ async fn rollback_with_expectation_passes_the_expectation_down_and_refuses_negat
     assert_eq!(chain_len(&lt, &m.id).await, 3, "负数不落到 store");
 
     // 不带期望值：不比对
-    let out = lt.rollback(&m.id, 3, "human:bob").await.unwrap();
+    let out = lt
+        .rollback(&m.id, 3, "human:bob")
+        .await
+        .unwrap_or_else(|e| panic!("不带期望值照常回滚：{e:#}"));
     assert_eq!(out.status, MemoryStatus::Archived, "不带期望值照常回滚");
 }

@@ -167,7 +167,7 @@ async fn an_applied_proposal_cannot_leave_the_archived_state_by_rollback() {
         let out = b
             .rollback_memory(&p.id, 2, "human:bob", None)
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("[{name}] 归档态的回退照常：{e:#}"));
         assert_eq!(
             out.status,
             MemoryStatus::Archived,
@@ -253,7 +253,7 @@ async fn the_final_guard_needs_the_pointer_and_the_applied_snapshot() {
         let out = b
             .rollback_memory(&m.id, 2, "human:bob", None)
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("[{name}] 没有指针的行不因保留 reason 快照被拦：{e:#}"));
         assert_eq!(
             out.status,
             MemoryStatus::Active,
@@ -272,7 +272,7 @@ async fn the_final_guard_needs_the_pointer_and_the_applied_snapshot() {
         let out = b
             .rollback_memory(&p.id, 1, "human:bob", None)
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("[{name}] 未应用的提案行回到待审：{e:#}"));
         assert_eq!(
             out.status,
             MemoryStatus::Pending,
@@ -331,7 +331,7 @@ async fn a_stale_latest_version_takes_the_rollback_down() {
         let out = b
             .rollback_memory(&m.id, 1, "human:carol", Some(2))
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("[{name}] 期望值相符则回滚：{e:#}"));
         assert_eq!(
             out.status,
             MemoryStatus::Active,
@@ -368,7 +368,7 @@ async fn a_stale_latest_version_takes_the_rollback_down() {
         let out = b
             .rollback_memory(&m.id, 3, "human:carol", None)
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("[{name}] 不带期望值照常回滚：{e:#}"));
         assert_eq!(
             (out.status, out.title.as_deref()),
             (MemoryStatus::Archived, edited.title.as_deref()),
