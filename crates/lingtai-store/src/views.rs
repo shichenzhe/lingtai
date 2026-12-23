@@ -157,8 +157,11 @@ impl MemoriesRef<'_> {
         id: &str,
         version_no: i64,
         actor: &str,
+        _expected_latest_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
-        self.inner.rollback_memory(id, version_no, actor).await
+        self.inner
+            .rollback_memory(id, version_no, actor, _expected_latest_version)
+            .await
     }
 
     pub async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {

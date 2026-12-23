@@ -62,7 +62,10 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
     let h = harness().await;
     for (name, b) in &h.cases {
         let m = archived_row(b.as_ref()).await.unwrap();
-        let out = b.rollback_memory(&m.id, 1, "human:bob").await.unwrap();
+        let out = b
+            .rollback_memory(&m.id, 1, "human:bob", None)
+            .await
+            .unwrap();
         assert_eq!(out.status, MemoryStatus::Active, "[{name}]");
         let evs = rolled_back_events(b.as_ref()).await.unwrap();
         assert_eq!(evs.len(), 1, "[{name}] 回滚恰落一条（实得 {}）", evs.len());
@@ -92,7 +95,9 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
         b.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
             .await
             .unwrap();
-        b.rollback_memory(&m.id, 1, "human:carol").await.unwrap();
+        b.rollback_memory(&m.id, 1, "human:carol", None)
+            .await
+            .unwrap();
         let evs = rolled_back_events(b.as_ref()).await.unwrap();
         assert_eq!(evs.len(), 2, "[{name}] 两次回滚两条（实得 {}）", evs.len());
         let second = evs
@@ -112,7 +117,9 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
 
         // 版本不存在：事务回滚，不落事件
         assert!(
-            b.rollback_memory(&m.id, 99, "human:dave").await.is_err(),
+            b.rollback_memory(&m.id, 99, "human:dave", None)
+                .await
+                .is_err(),
             "[{name}] 版本不存在应 NotFound"
         );
         let evs = rolled_back_events(b.as_ref()).await.unwrap();
@@ -130,7 +137,9 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
         b.set_status(&p.id, MemoryStatus::Archived, "human:alice", "人工归档")
             .await
             .unwrap();
-        b.rollback_memory(&p.id, 1, "human:erin").await.unwrap();
+        b.rollback_memory(&p.id, 1, "human:erin", None)
+            .await
+            .unwrap();
         let third = rolled_back_events(b.as_ref())
             .await
             .unwrap()
@@ -262,7 +271,10 @@ async fn denied_body(b: &dyn StoreBackend, raw: &Raw) -> R<()> {
     deny_rolled_back(raw, true).await?;
     // 触发器装着的时候只取数、不断言（见文件头）
     let before = b.get_memory_quiet(&m.id).await.map_err(why);
-    let out = b.rollback_memory(&m.id, 1, "human:bob").await.map_err(why);
+    let out = b
+        .rollback_memory(&m.id, 1, "human:bob", None)
+        .await
+        .map_err(why);
     let after = b.get_memory_quiet(&m.id).await.map_err(why);
     let versions = b.list_versions(&m.id).await.map_err(why);
     let events = rolled_back_events(b).await.map_err(why);
@@ -275,7 +287,10 @@ async fn denied_body(b: &dyn StoreBackend, raw: &Raw) -> R<()> {
         .await
         .map_err(why);
     deny_rolled_back(raw, false).await?;
-    let again = b.rollback_memory(&m.id, 1, "human:bob").await.map_err(why);
+    let again = b
+        .rollback_memory(&m.id, 1, "human:bob", None)
+        .await
+        .map_err(why);
     let again_events = rolled_back_events(b).await.map_err(why);
 
     let err = match out {
@@ -324,12 +339,18 @@ async fn commit_fail_body(b: &dyn StoreBackend, raw: &Raw) -> R<()> {
     let m = archived_row(b).await?;
     let mark = fail_at_commit(raw, true).await?;
     let before = b.get_memory_quiet(&m.id).await.map_err(why);
-    let out = b.rollback_memory(&m.id, 1, "human:bob").await.map_err(why);
+    let out = b
+        .rollback_memory(&m.id, 1, "human:bob", None)
+        .await
+        .map_err(why);
     let after = b.get_memory_quiet(&m.id).await.map_err(why);
     let versions = b.list_versions(&m.id).await.map_err(why);
     let events = rolled_back_events(b).await.map_err(why);
     fail_at_commit(raw, false).await?;
-    let again = b.rollback_memory(&m.id, 1, "human:bob").await.map_err(why);
+    let again = b
+        .rollback_memory(&m.id, 1, "human:bob", None)
+        .await
+        .map_err(why);
     let again_events = rolled_back_events(b).await.map_err(why);
 
     let err = match out {
@@ -476,7 +497,7 @@ async fn from_status_is_the_row_state_read_under_the_lock_on_pg() {
 
     let store = case.store.clone();
     let id = m.id.clone();
-    let rb = tokio::spawn(async move { store.rollback_memory(&id, 1, "human:bob").await });
+    let rb = tokio::spawn(async move { store.rollback_memory(&id, 1, "human:bob", None).await });
     // 等回滚真的被挡在行锁上（别的会话在等锁、正在跑的就是那句 FOR UPDATE）。
     // 预算按墙钟计，比回滚事务自己的等锁上限短——持锁方一定在回滚撞上上限之前放行
     let deadline = std::time::Instant::now()
@@ -551,7 +572,11 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
     // 预算远宽于等锁上限：回滚必须在上限之内自己答错，而不是在这里被掐掉
     let budget = std::time::Duration::from_millis(ROLLBACK_LOCK_TIMEOUT_MS * 4);
     let started = std::time::Instant::now();
-    let out = tokio::time::timeout(budget, case.store.rollback_memory(&m.id, 1, "human:bob")).await;
+    let out = tokio::time::timeout(
+        budget,
+        case.store.rollback_memory(&m.id, 1, "human:bob", None),
+    )
+    .await;
     let waited = started.elapsed();
     // 先放行再断言：不留扣着行锁的事务
     hold.rollback().await.unwrap();
@@ -605,7 +630,7 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
     // 行锁放开后同一次回滚成功
     let again = case
         .store
-        .rollback_memory(&m.id, 1, "human:bob")
+        .rollback_memory(&m.id, 1, "human:bob", None)
         .await
         .unwrap();
     assert_eq!(again.status, MemoryStatus::Active);

@@ -1391,12 +1391,14 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         id: &str,
         version_no: i64,
         actor: &str,
+        expected_latest_version: Option<i64>,
     ) -> anyhow::Result<lingtai_types::model::Memory> {
         lingtai_store::backend::StoreBackend::rollback_memory(
             self.inner.as_ref(),
             id,
             version_no,
             actor,
+            expected_latest_version,
         )
         .await
     }

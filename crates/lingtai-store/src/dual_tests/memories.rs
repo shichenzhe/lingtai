@@ -1093,7 +1093,10 @@ async fn versions_and_rollback_restores() {
         );
 
         // rollback 到 v1：内容与状态整体还原、版本链 +1
-        let restored = b.rollback_memory(&m.id, 1, "human:hjx").await.unwrap();
+        let restored = b
+            .rollback_memory(&m.id, 1, "human:hjx", None)
+            .await
+            .unwrap();
         assert_eq!(restored.body, "第一版正文：使用 pnpm", "[{name}]");
         assert_eq!(
             restored.status,
@@ -1107,7 +1110,10 @@ async fn versions_and_rollback_restores() {
         );
 
         // 回滚到不存在的版本 → NotFound（含版本号）
-        let err = b.rollback_memory(&m.id, 99, "human:hjx").await.unwrap_err();
+        let err = b
+            .rollback_memory(&m.id, 99, "human:hjx", None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("99"), "[{name}] {err:#}");
     }
 }
@@ -1254,7 +1260,10 @@ async fn get_memory_as_of_equivalent_across_backends() {
         // 6) rollback 追加快照不打扰旧区间：跨回滚 as-of 正确
         let pre_rollback = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
         nap().await;
-        let restored = b.rollback_memory(&m.id, 1, "human:hjx").await.unwrap();
+        let restored = b
+            .rollback_memory(&m.id, 1, "human:hjx", None)
+            .await
+            .unwrap();
         assert_eq!(restored.body, "body-v1", "[{name}]");
         assert_eq!(
             b.list_versions(&m.id).await.unwrap().len(),

@@ -241,14 +241,15 @@ pub trait StoreBackend: Send + Sync {
     /// [`Self::memories_by_ids`] / [`Self::entities_for`] 空集口径一致）。
     async fn entities_by_ids(&self, scope: &str, ids: &[&str]) -> anyhow::Result<Vec<Entity>>;
 
-    /// 回滚到指定版本：同一事务内先把当前行快照入版本链，再用该版本快照
-    /// 整体覆盖内容字段（含 status 与 created_at），并落一条 `memories.rolled_back`
-    /// （payload 恰四键；事件写不进去则回滚失败）。版本不存在 → NotFound。
+    /// 回滚到指定版本：同一事务内快照旧行、整体覆盖并落 `memories.rolled_back`（事件写
+    /// 不进去则回滚失败）。期望值过期 → Stale、已应用的提案行要离开归档态 →
+    /// IllegalTransition，都在行锁之后判；版本不存在 → NotFound。深语义见 docs/architecture.md。
     async fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
+        expected_latest_version: Option<i64>,
     ) -> anyhow::Result<Memory>;
 
     /// edit 提案：对 active 目标行单事务校验链——读

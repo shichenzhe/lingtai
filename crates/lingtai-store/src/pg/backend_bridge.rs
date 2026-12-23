@@ -140,8 +140,10 @@ impl StoreBackend for PgStore {
         id: &str,
         version_no: i64,
         actor: &str,
+        _expected_latest_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
-        self.rollback_memory(id, version_no, actor).await
+        self.rollback_memory(id, version_no, actor, _expected_latest_version)
+            .await
     }
 
     async fn propose_memory_edit(

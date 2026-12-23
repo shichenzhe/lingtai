@@ -246,7 +246,10 @@ async fn occurred_at_snapshot_rollback_and_as_of() {
         assert_eq!(got.body, m.body);
 
         // 回滚到 v1：发生时间随内容字段还原
-        let restored = b.rollback_memory(&m.id, 1, "human:hjx").await.unwrap();
+        let restored = b
+            .rollback_memory(&m.id, 1, "human:hjx", None)
+            .await
+            .unwrap();
         assert_eq!(restored.occurred_at, EARLY, "[{name}] 回滚还原发生时间");
         assert_eq!(restored.body, m.body);
 
@@ -275,7 +278,10 @@ async fn occurred_at_snapshot_rollback_and_as_of() {
             .update_memory(&m.id, &v3, "human:hjx", "edit")
             .await
             .unwrap();
-        let restored = b.rollback_memory(&m.id, 1, "human:hjx").await.unwrap();
+        let restored = b
+            .rollback_memory(&m.id, 1, "human:hjx", None)
+            .await
+            .unwrap();
         assert_eq!(restored.body, m.body, "[{name}] 内容字段仍按快照还原");
         assert_eq!(
             restored.occurred_at, m3.occurred_at,

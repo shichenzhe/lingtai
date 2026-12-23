@@ -262,11 +262,15 @@ impl StoreBackend for SqliteStore {
         id: &str,
         version_no: i64,
         actor: &str,
+        _expected_latest_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
         let store = self.clone();
         let id = id.to_string();
         let actor = actor.to_string();
-        on_blocking_pool(move || store.rollback_memory(&id, version_no, &actor)).await
+        on_blocking_pool(move || {
+            store.rollback_memory(&id, version_no, &actor, _expected_latest_version)
+        })
+        .await
     }
 
     async fn propose_memory_edit(

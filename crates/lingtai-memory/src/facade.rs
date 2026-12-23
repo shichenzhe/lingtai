@@ -264,11 +264,23 @@ impl Lingtai {
             .await
     }
 
-    /// 回滚到指定版本：store 在同一事务里快照旧行、整体覆盖并落
-    /// `memories.rolled_back`（写不进去则回滚失败），成功后同步索引、最后重嵌
-    /// 向量（一律，失败仅 warn；深语义见 docs/architecture.md 的归档行一条）。
+    /// 回滚到指定版本（不带前置条件；深语义见 docs/architecture.md 的归档行一条）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
         self.mem_svc().rollback(id, version_no, actor).await
+    }
+
+    /// [`Self::rollback`] 的前置条件形态：带调用方声明的链上最新快照号——回滚事务内比对，
+    /// 不符 `CoreError::Stale`（REST 409）；负数 `Invalid`。
+    pub async fn rollback_with_expectation(
+        &self,
+        id: &str,
+        version_no: i64,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> Result<Memory> {
+        self.mem_svc()
+            .rollback_with_expectation(id, version_no, actor, expected_latest_version)
+            .await
     }
 
     /// edit 提案：store 落提案行 + 审计事件（审计失败仅 warn 不炸响应

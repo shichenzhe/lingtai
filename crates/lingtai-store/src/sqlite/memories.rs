@@ -467,14 +467,15 @@ impl SqliteStore {
         .map(|m| m.map(|mem| (mem, None)))
     }
 
-    /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增、
-    /// reason 注明回滚目标），再用该版本快照整体覆盖（含 status、created_at、
-    /// occurred_at、pinned——缺键保留现值），并落 `memories.rolled_back`。版本不存在 → NotFound。
+    /// 回滚到指定版本：读目标快照（缺失 → NotFound）→ 快照当前行 → 整体覆盖（含 status）→
+    /// 落 `memories.rolled_back`。期望值过期 → Stale、已应用的提案行要离开归档态 →
+    /// IllegalTransition：都在写回之前判，事务随早退回滚；语义见 trait 文档。
     pub(crate) fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
+        expected_latest_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
         let now = now_rfc3339();
         let mut conn = self.inner.conn.lock().unwrap();
@@ -487,15 +488,35 @@ impl SqliteStore {
             )
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("memory {id} version {version_no}")))?;
-        let from_status = snapshot_old_version(
+        let snapshotted = snapshot_old_version(
             &tx,
             id,
             actor,
             &format!("rollback to version {version_no}"),
             &now,
         )?;
+        // 前置条件在写回之前判：期望值 ≠ 链上最新快照号 → Stale。这次写入的快照号减一就是
+        // 最新号——它由上面那句在同一把互斥锁内读出，不加查询
+        if let Some(expected) = expected_latest_version
+            && expected != snapshotted.version_no - 1
+        {
+            return Err(CoreError::Stale(stale_rollback_msg(
+                id,
+                expected,
+                snapshotted.version_no - 1,
+            ))
+            .into());
+        }
         let s: SnapshotRow = serde_json::from_str(&snap)
             .with_context(|| format!("parse version snapshot of memory {id} v{version_no}"))?;
+        // 终局守卫排在前置条件之后：视图先过期就先让调用方重读——重读之后页面自己就不出
+        // 回到非归档态的入口
+        if s.status != MemoryStatus::Archived.as_str()
+            && snapshotted.is_proposal
+            && chain_has_applied_snapshot(&tx, id)?
+        {
+            return Err(CoreError::IllegalTransition(applied_proposal_final_msg(id)).into());
+        }
         tx.execute(
             "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
              status = ?6, tags = ?7, sources = ?8, created_at = ?9, modified_at = ?10, \
@@ -529,7 +550,7 @@ impl SqliteStore {
                 serde_json::json!({
                     "memory_id": id,
                     "version_no": version_no,
-                    "from_status": from_status.as_str(),
+                    "from_status": snapshotted.status.as_str(),
                     "to_status": updated.status.as_str(),
                 })
                 .to_string(),
@@ -1034,6 +1055,22 @@ pub(crate) fn stale_pinned_msg(id: &str, expected: bool) -> String {
     format!("memory {id} is {actual}, expected {want}")
 }
 
+/// 回滚的前置条件判负文案（REST 409 body）：调用方声明的链上最新快照号与实得值不符——
+/// 两个号都给，调用方不必再读一次链。pub(crate)：pg 复用同一文案。
+pub(crate) fn stale_rollback_msg(id: &str, expected: i64, actual: i64) -> String {
+    format!("memory {id} moved on: latest version is {actual}, expected {expected}")
+}
+
+/// 已应用的提案行要回到非归档态的拒绝文案（REST 422 body）：点明撤销去处与「要再改就
+/// 新提一条」。pub(crate)：pg 复用同一文案。
+pub(crate) fn applied_proposal_final_msg(id: &str) -> String {
+    format!(
+        "proposal {id} was already applied: it is final and cannot be rolled back to a \
+         non-archived state (undo on the target row's version chain; a new change needs a \
+         new proposal)"
+    )
+}
+
 /// 提案行与目标不同 scope 的拒绝文案（合法提案行恒落在目标同 scope）。
 /// pub(crate)：pg 复用同一文案。
 pub(crate) fn cross_scope_proposal_msg(proposal_id: &str, target_id: &str) -> String {
@@ -1058,15 +1095,35 @@ pub(super) fn apply_update_rejected(
     CoreError::IllegalTransition(illegal_archived_msg(target_id, target_status))
 }
 
-/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1），
-/// 返回被快照旧行的状态。
+/// 版本链上是否有提案行的应用归档快照（reason = 保留 reason，只有 apply 事务写它）。
+pub(crate) fn chain_has_applied_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> anyhow::Result<bool> {
+    let hit: i64 = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_versions WHERE memory_id = ?1 AND reason = ?2)",
+        params![id, lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED],
+        |r| r.get(0),
+    )?;
+    Ok(hit != 0)
+}
+
+/// [`snapshot_old_version`] 的返回：被快照旧行的状态、这次写入的快照号、旧行是否带提案指针
+/// ——回滚事务的前置条件与终局守卫据以判定，其余调用点不取值。
+pub(crate) struct Snapshoted {
+    pub(crate) status: MemoryStatus,
+    pub(crate) version_no: i64,
+    pub(crate) is_proposal: bool,
+}
+
+/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。
 pub(super) fn snapshot_old_version(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
     actor: &str,
     reason: &str,
     now: &str,
-) -> anyhow::Result<MemoryStatus> {
+) -> anyhow::Result<Snapshoted> {
     let old = fetch_memory(tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
     let version_no: i64 = tx.query_row(
         "SELECT COALESCE(MAX(version_no), 0) + 1 FROM memory_versions WHERE memory_id = ?1",
@@ -1085,7 +1142,11 @@ pub(super) fn snapshot_old_version(
             now
         ],
     )?;
-    Ok(old.status)
+    Ok(Snapshoted {
+        status: old.status,
+        version_no,
+        is_proposal: lingtai_types::model::proposal_kind_of(&old.sources).is_some(),
+    })
 }
 
 /// 旧行整体 JSON 快照（Memory 无 serde derive，手工构造）。

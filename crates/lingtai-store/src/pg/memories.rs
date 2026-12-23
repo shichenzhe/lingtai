@@ -441,14 +441,15 @@ impl PgStore {
         Ok(v)
     }
 
-    /// 回滚到指定版本：先读目标快照（缺失 → NotFound），再快照当前行，最后用快照
-    /// 整体覆盖（含 status、created_at、occurred_at 与 pinned（快照缺键则保留现值），
-    /// 时间戳解析回写），并落 `memories.rolled_back`。
+    /// 回滚到指定版本：读目标快照（缺失 → NotFound）→ 快照当前行 → 整体覆盖（含 status）→
+    /// 落 `memories.rolled_back`。期望值过期 → Stale、已应用的提案行要离开归档态 →
+    /// IllegalTransition：都在行锁之后判，事务随早退回滚；语义见 trait 文档。
     pub(crate) async fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
+        expected_latest_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
         // 事件写序锁罩「ULID 生成 → 事务提交」整窗（同 fire / ack：事务内 INSERT events
         // 的路径漏投窗口同形）；锁取在 begin 前、commit 后随 guard 释放
@@ -475,7 +476,7 @@ impl PgStore {
         .context("decode version snapshot")?;
         let snap =
             snap.ok_or_else(|| CoreError::NotFound(format!("memory {id} version {version_no}")))?;
-        let from_status = snapshot_old_version(
+        let snapshotted = snapshot_old_version(
             &mut tx,
             id,
             actor,
@@ -483,8 +484,29 @@ impl PgStore {
             now,
         )
         .await?;
+        // 前置条件在行锁之后判（上一句取的锁）：期望值 ≠ 链上最新快照号 → Stale。这次写入的
+        // 快照号减一就是最新号——READ COMMITTED 下那句 MAX 查询在取锁之后起算，看得到并发
+        // 写者刚提交的快照；不加查询
+        if let Some(expected) = expected_latest_version
+            && expected != snapshotted.version_no - 1
+        {
+            return Err(CoreError::Stale(stale_rollback_msg(
+                id,
+                expected,
+                snapshotted.version_no - 1,
+            ))
+            .into());
+        }
         let s: SnapshotRow = serde_json::from_str(&snap)
             .with_context(|| format!("parse version snapshot of memory {id} v{version_no}"))?;
+        // 终局守卫排在前置条件之后：视图先过期就先让调用方重读——重读之后页面自己就不出
+        // 回到非归档态的入口
+        if s.status != MemoryStatus::Archived.as_str()
+            && snapshotted.is_proposal
+            && chain_has_applied_snapshot(&mut tx, id).await?
+        {
+            return Err(CoreError::IllegalTransition(applied_proposal_final_msg(id)).into());
+        }
         let created_at = DateTime::parse_from_rfc3339(&s.created_at)
             .with_context(|| format!("parse created_at of memory {id} v{version_no} snapshot"))?
             .with_timezone(&Utc);
@@ -526,7 +548,7 @@ impl PgStore {
         .bind(Json(serde_json::json!({
             "memory_id": id,
             "version_no": version_no,
-            "from_status": from_status.as_str(),
+            "from_status": snapshotted.status.as_str(),
             "to_status": updated.status.as_str(),
         })))
         .bind(Utc::now())
@@ -1184,16 +1206,31 @@ async fn insert_memory_tx(
     row_to_memory(&row)
 }
 
-/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有
-/// 最大 + 1），返回被快照旧行的状态。行读取带 `FOR UPDATE`：写方在 memory 行上
-/// 串行化，杜绝池化连接下 version_no 的并发双发（SQLite 版由单连接互斥天然保证）。
+/// 版本链上是否有提案行的应用归档快照（reason = 保留 reason，只有 apply 事务写它）。
+async fn chain_has_applied_snapshot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: &str,
+) -> anyhow::Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM memory_versions WHERE memory_id = $1 AND reason = $2)",
+    )
+    .bind(id)
+    .bind(lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED)
+    .fetch_one(&mut **tx)
+    .await
+    .context("check applied snapshot in version chain")
+}
+
+/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。
+/// 行读取带 `FOR UPDATE`：写方在 memory 行上串行化，杜绝池化连接下 version_no 的
+/// 并发双发（SQLite 版由单连接互斥天然保证）；返回值见 [`Snapshoted`]。
 pub(super) async fn snapshot_old_version(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: &str,
     actor: &str,
     reason: &str,
     now: DateTime<Utc>,
-) -> anyhow::Result<MemoryStatus> {
+) -> anyhow::Result<Snapshoted> {
     let row = sqlx::query(&format!(
         "SELECT {MEMORY_COLS} FROM memories WHERE id = $1 FOR UPDATE"
     ))
@@ -1227,7 +1264,11 @@ pub(super) async fn snapshot_old_version(
     .execute(&mut **tx)
     .await
     .context("insert version snapshot")?;
-    Ok(old.status)
+    Ok(Snapshoted {
+        status: old.status,
+        version_no,
+        is_proposal: lingtai_types::model::proposal_kind_of(&old.sources).is_some(),
+    })
 }
 
 /// 列表/计数/facet 共用的 MemQuery 装配 + WHERE 构造（单源

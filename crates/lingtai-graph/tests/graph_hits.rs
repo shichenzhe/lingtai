@@ -996,12 +996,14 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         id: &str,
         version_no: i64,
         actor: &str,
+        expected_latest_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
         lingtai_store::backend::StoreBackend::rollback_memory(
             self.inner.as_ref(),
             id,
             version_no,
             actor,
+            expected_latest_version,
         )
         .await
     }

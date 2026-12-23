@@ -326,14 +326,36 @@ impl<'a> MemoryService<'a> {
         Ok(mem)
     }
 
-    /// 回滚到指定版本：store 在同一事务里快照旧行、整体覆盖并落
-    /// `memories.rolled_back`（写不进去则回滚失败），成功后同步索引、最后重嵌
-    /// 向量（一律重嵌，失败仅 warn；失败语义见 docs/architecture.md）。
+    /// 回滚到指定版本（不带前置条件；带期望值的形态是 [`Self::rollback_with_expectation`]）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
+        self.rollback_with_expectation(id, version_no, actor, None)
+            .await
+    }
+
+    /// 回滚到指定版本：store 在同一事务里快照旧行、整体覆盖并落 `memories.rolled_back`，
+    /// 成功后同步索引、最后重嵌向量（一律重嵌，失败仅 warn）。期望值 = 调用方声明的链上
+    /// 最新快照号，回滚事务内在行锁之后比对——不符 `Stale`（REST 409）；负数 `Invalid`。
+    pub async fn rollback_with_expectation(
+        &self,
+        id: &str,
+        version_no: i64,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> Result<Memory> {
+        // 负数不是任何调用方「看到过」的版本号：请求写错了，不是视图过期——答 Invalid，
+        // 不让它落进比对里变成 Stale
+        if let Some(expected) = expected_latest_version
+            && expected < 0
+        {
+            return Err(CoreError::Invalid(format!(
+                "expected_latest_version must be a version number (>= 0), got {expected}"
+            ))
+            .into());
+        }
         let mem = self
             .store
             .memories()
-            .rollback_memory(id, version_no, actor)
+            .rollback_memory(id, version_no, actor, expected_latest_version)
             .await?;
         self.hooks.sync_index(&mem);
         // 回滚是一次内容写，写后重嵌向量（对称落点：PATCH / edit 提案应用）。
