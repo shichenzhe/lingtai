@@ -37,7 +37,7 @@
    - 与「非 pending」「无指针」同属提案行自检，先于目标行的一切判定；
    - 在任何写入之前——判负时目标行、提案行与两条版本链都不动，事务随早退回滚；
    - 归档步的 `snapshot_old_version(提案行, PROPOSAL_ROW_ARCHIVED)` 会先落一条应用快照，判定必须在它之前；
-   - 不新增锁、不改取锁次序——提案行的行锁仍在归档步取。无锁为什么够：`READ COMMITTED` 下判定只见已提交的数据；判过之后能让链上多出应用快照的只有另一个 apply 事务，它同时把提案行归档，本事务在归档步的条件 UPDATE 必是 0 行——既有的「is not pending (got archived)」；没过判定就撞上它提交的后到事务，则在 pending 检查或判定处被拦（文案不同）。SQLite 由单连接互斥天然串行。
+   - 不新增锁、不改取锁次序——提案行的行锁仍在归档步取。无锁为什么够：`READ COMMITTED` 下判定只见已提交的数据；判过之后能让链上多出应用快照的只有另一个 apply 事务，它同时把提案行归档，本事务在归档步的条件 UPDATE 必是 0 行——既有的「is not pending (got archived)」；没过判定就撞上它提交的后到事务，则在 pending 检查或判定处被拦（pending 检查那一处答的是归档步的同一句，判定那一处是守卫文案）。SQLite 由单连接互斥天然串行。
 2. **文案**：`proposal {id} was already applied: it is final and cannot be applied again (undo on the target row's version chain; a new change needs a new proposal)`——与回滚守卫的文案同族（同一标记 `was already applied`、同一去处），落在 `applied_proposal_final_msg` 旁，`pub(crate)` 供 PG 复用。协议层英文是稳定契约，不做本地化。
 3. **拒绝优先级**：提案缺失 404 → 非 pending → 无指针 → **已应用（本批新增）** → 目标缺失 404 → 跨 scope → 目标 archived → 置顶前置条件 409。相对既有形态只多「链上有应用快照的 pending 行」这一种组合的应答。
 4. **错误类与入口呈现**：`IllegalTransition`——单条 422、批量 `code: "illegal_transition"`，与回滚守卫、状态面拒绝 `archived → active` 同类（终态上的转移，重读后重试也不会成功，所以不是 409）。自动审的 Err 臂不动（对象是刚出生的行，链上没有快照，够不到守卫）。

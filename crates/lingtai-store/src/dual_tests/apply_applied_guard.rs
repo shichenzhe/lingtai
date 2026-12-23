@@ -1,5 +1,5 @@
 //! apply 事务处「已应用」守卫的双后端等价用例：链上有应用快照的 pending 提案行不再被批准
-//! （批 N 二十一级落地前经 REST 回到在途的存量），提案行 / 目标行 / 两条版本链都不动。
+//! （回滚守卫落地前经 REST 回到在途的存量），提案行 / 目标行 / 两条版本链都不动。
 //! 设计见 docs/specs/2026-12-23-apply-applied-guard.md §二。
 
 use super::harness::*;
@@ -75,10 +75,9 @@ async fn exec(b: &dyn StoreBackend, dir: &std::path::Path, sql: &str) {
     }
 }
 
-/// 直改库复活一条已应用的提案行，照批 N 二十一级落地前经 REST 回滚回到在途的形态：状态列是
-/// pending、指针还在，链上留着应用快照，其后是那次回滚落下的归档态快照——应用快照不再是链上
-/// 最新一条。现在写面上没有这条路（回滚守卫拒、通用状态路径拒 `archived → X`），只有直接改库
-/// 做得到。调用前链上恰一条快照。
+/// 直改库复活一条已应用的提案行（调用前链上恰一条快照），照回滚守卫落地前经 REST 回滚回到
+/// 在途的形态：状态列是 pending、指针还在，链上留着应用快照、其后是那次回滚落下的归档态快照。
+/// 现在写面上没有这条路（回滚守卫拒、通用状态路径拒 `archived → X`），只有直接改库做得到。
 async fn revive(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, id: &str) {
     let mut snap: serde_json::Value =
         serde_json::from_str(&snapshot_text(b.as_ref(), dir, id, 1).await).unwrap();
@@ -408,20 +407,16 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
         // 只红在第一个失败的断言上——把守卫挪到这三道之后的变异各自红在点名的那一条）
         // 行为语句写成完整字面（变异判决与预期表核的是源码里的连续字面）
         macro_rules! refused_by_guard {
-            ($p:expr, $what:literal, $later:expr) => {{
+            ($p:expr, $what:literal) => {{
                 let err = b
                     .apply_memory_proposal(&$p.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
                     .await
                     .err()
                     .unwrap_or_else(|| panic!("[{name}] {}", $what));
+                // 一条路径只答一句文案：守卫文案在场，目标侧那一道就没答
                 assert!(
                     err.to_string().contains(REAPPLY_MARK),
                     "[{name}] {}：{err:#}",
-                    $what
-                );
-                assert!(
-                    !$later(&err),
-                    "[{name}] {}不应答目标侧那一道：{err:#}",
                     $what
                 );
             }};
@@ -436,11 +431,7 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
         )
         .await
         .unwrap();
-        refused_by_guard!(
-            p,
-            "目标已归档的复活行应答已应用守卫",
-            |e: &anyhow::Error| e.to_string().contains("proposals apply to active memories")
-        );
+        refused_by_guard!(p, "目标已归档的复活行应答已应用守卫");
 
         let (p, target) = applied_edit(b.as_ref()).await;
         revive(b, h._dir.path(), &p.id).await;
@@ -453,11 +444,7 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
             ),
         )
         .await;
-        refused_by_guard!(
-            p,
-            "目标跨 scope 的复活行应答已应用守卫",
-            |e: &anyhow::Error| e.to_string().contains("outside its scope")
-        );
+        refused_by_guard!(p, "目标跨 scope 的复活行应答已应用守卫");
 
         let (p, _) = applied_edit(b.as_ref()).await;
         revive(b, h._dir.path(), &p.id).await;
@@ -470,11 +457,7 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
             ),
         )
         .await;
-        refused_by_guard!(
-            p,
-            "目标缺失的复活行应答已应用守卫",
-            |e: &anyhow::Error| is(e, |x| matches!(x, CoreError::NotFound(_)))
-        );
+        refused_by_guard!(p, "目标缺失的复活行应答已应用守卫");
     }
 }
 
@@ -579,7 +562,7 @@ async fn concurrent_approvals_of_one_proposal_apply_it_once() {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "两个 apply 应都排到目标行的行锁上再放锁（10 秒内只有 {waiting} 个在等）"
+                "两个 apply 应都排到目标行的行锁上再放锁（10 秒内只有 {waiting} 个在等——少于 2 说明有一臂在取锁之前就返回了）"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

@@ -802,10 +802,10 @@ module.exports = async (ctx) => {
         rowArchiveConf.text.includes("恢复") && !rowArchiveConf.text.includes("再启用"), rowArchiveConf.text);
 
       // 状态列回到待审的已应用提案行（旧版本经 REST 回滚复活的存量；夹具直改库，照当时的形态——
-      // 行翻回待审、链上补一条归档态的回滚快照）：详情页不出「批准启用」与「恢复」，头部标
-      //「已应用」终态、不出在途的「提案」标注；版本链卡片换一条说明（不能再批准、出路、撤销
-      // 去处）；非归档快照不出「回滚到此版」、归档态快照照常。服务端同一规则在 apply 事务里
-      //（422）——批准入口不出，这段不发批准请求
+      // 行翻回待审、链上补一条归档态的回滚快照）：详情页不出「批准启用」，头部标「已应用」终态、
+      // 不出在途的「提案」标注；版本链卡片换一条说明（不能再批准、出路、撤销去处）；非归档快照
+      // 不出「回滚到此版」、归档态快照照常。服务端同一规则在 apply 事务里（422）——批准入口
+      // 不出，这段不发批准请求
       const rvTarget = await mk("已应用守卫 · 目标");
       await approve(rvTarget);
       const rv = await editProposal(rvTarget, "已应用守卫 · 提案内容，长度足够通过校验");
@@ -827,7 +827,8 @@ module.exports = async (ctx) => {
           && rvChain[0].reason === "proposal applied" && rvChain[0].snapshot?.status === "pending"
           && rvChain[1].snapshot?.status === "archived",
         JSON.stringify({ status: rvRow.status, chain: rvChain.map((x) => [x.reason, x.snapshot?.status]) }));
-      // 恢复入口只在归档态出，对 pending 行恒真——不在这条里断言（回滚按钮另有一条）
+      // 「恢复」入口只在归档态出，对 pending 行恒真——不在这条里断言；它不出由上面「归档面：恢复后
+      // 提案行回到待审……不再有「恢复」」那条覆盖
       check("已应用守卫：状态列回到待审的已应用提案行不出「批准启用」",
         !has(rvHead, "btn-approve"), JSON.stringify(rvHead.buttons));
       const rvTip = rvHead.tags.find(([tx]) => tx === "已应用")?.[1] ?? "";

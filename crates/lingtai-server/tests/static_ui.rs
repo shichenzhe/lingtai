@@ -2155,9 +2155,8 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
 }
 
 /// 详情页对「状态列回到待审的已应用提案行」不出批准入口（规格 2026-12-23-apply-applied-guard §二-5）：
-/// 「已应用」按账本判（带指针 × 链上有应用快照），不看状态列——归档的已应用行照旧不给恢复，
-/// 回到待审的存量行不给批准、头部标终态、版本链卡片换一条说明。服务端同一规则在 apply 事务
-/// 里（422）；行为由浏览器套件「已应用守卫」段验。
+/// 「已应用」按账本判（带指针 × 链上有应用快照），不看状态列；归档的已应用行照旧、回到待审的
+/// 存量行不给批准、头部标终态、卡片换说明。服务端同一规则在 apply 事务里（422）；行为由浏览器套件验。
 #[test]
 fn a_revived_applied_proposal_offers_no_approval_on_the_detail_page() {
     let detail =

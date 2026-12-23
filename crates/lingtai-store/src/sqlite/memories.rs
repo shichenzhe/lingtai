@@ -720,9 +720,8 @@ impl SqliteStore {
                 "memory {proposal_id} carries no proposal pointer"
             )))
         })?;
-        // 已应用守卫：「已应用」的事实源在版本链（apply 事务归档提案行时落的保留 reason
-        // 快照），状态列回到 pending 不改这个事实——判在任何写入之前，且先于归档步自己
-        // 落应用快照。不取锁：能让链上多出应用快照的只有另一个 apply，它在归档步必判负
+        // 已应用守卫：提案行的版本链上已有 apply 事务归档它时落的保留 reason 快照，就不再
+        // 批准——判在任何写入之前、不取锁（依据与并发双发的落点见 docs/architecture.md §8.2）
         if chain_has_applied_snapshot(&tx, proposal_id)? {
             return Err(
                 CoreError::IllegalTransition(applied_proposal_reapply_msg(proposal_id)).into(),
