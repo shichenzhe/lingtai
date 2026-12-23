@@ -810,10 +810,13 @@ module.exports = async (ctx) => {
       await approve(rvTarget);
       const rv = await editProposal(rvTarget, "已应用守卫 · 提案内容，长度足够通过校验");
       await setRow(rv, "active");
+      // 直写库照既有做法停服再起服（sqlite3 CLI 不等锁，serve 的调度器此刻可能写库）
+      await serve.stop();
       run(`INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at)
            SELECT memory_id, 2, json_set(snapshot, '$.status', 'archived'), 'human:bob', 'rollback', at
            FROM memory_versions WHERE memory_id = '${rv}' AND version_no = 1`);
       run(`UPDATE memories SET status = 'pending' WHERE id = '${rv}'`);
+      await serve.start();
       const rvRow = (await api(`/api/memories/${rv}`)).json;
       const rvChain = (await api(`/api/memories/${rv}/versions`)).json;
       await openDetail(rv);
@@ -824,8 +827,9 @@ module.exports = async (ctx) => {
           && rvChain[0].reason === "proposal applied" && rvChain[0].snapshot?.status === "pending"
           && rvChain[1].snapshot?.status === "archived",
         JSON.stringify({ status: rvRow.status, chain: rvChain.map((x) => [x.reason, x.snapshot?.status]) }));
-      check("已应用守卫：状态列回到待审的已应用提案行不出「批准启用」与「恢复」",
-        !has(rvHead, "btn-approve") && !has(rvHead, "btn-restore"), JSON.stringify(rvHead.buttons));
+      // 恢复入口只在归档态出，对 pending 行恒真——不在这条里断言（回滚按钮另有一条）
+      check("已应用守卫：状态列回到待审的已应用提案行不出「批准启用」",
+        !has(rvHead, "btn-approve"), JSON.stringify(rvHead.buttons));
       const rvTip = rvHead.tags.find(([tx]) => tx === "已应用")?.[1] ?? "";
       check("已应用守卫：头部标「已应用」终态、不出在途的「提案」标注；tooltip 是过去时并点明撤销去处",
         rvHead.tags.some(([tx]) => tx === "已应用") && !rvHead.tags.some(([tx]) => tx.includes("提案"))
@@ -1299,6 +1303,12 @@ module.exports = async (ctx) => {
         enRvHead.tags.some(([tx]) => tx === "Applied") && !enRvHead.buttons.includes("btn-approve")
           && (await dpage.textContent("#page-body")).includes("cannot be approved again"),
         JSON.stringify(enRvHead));
+      // 收尾：复活的行经通用状态翻转归档（卡片说明指的出路就是它）；后面「第 1 页全选」的
+      // 批量段不再靠分页把它隔在外页
+      await setRow(rv, "archived", "已应用守卫：收尾");
+      const rvClosed = (await api(`/api/memories/${rv}`)).json;
+      check("已应用守卫：复活的行可以经通用状态翻转归档（卡片说明指的出路）",
+        rvClosed.status === "archived", JSON.stringify({ status: rvClosed.status }));
       await openDetail(plain);
       const restoreBtn = await dpage.$("#btn-restore");
       check("归档面：英文下归档行的主操作是「Restore」",

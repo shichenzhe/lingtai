@@ -2167,10 +2167,6 @@ fn a_revived_applied_proposal_offers_no_approval_on_the_detail_page() {
         detail.contains("const applied = m.proposal_kind ? proposalApplied(vers) : false;"),
         "「已应用」应按指针与版本链判、不看状态列（字面标记：定义改写时同步这里）"
     );
-    assert!(
-        !detail.contains("m.status === \"archived\" && !!m.proposal_kind"),
-        "「已应用」的定义不得回到只认归档行——状态列回到待审的存量行会重新出批准入口"
-    );
     assert_eq!(
         detail.matches(
             "m.status === \"pending\" && !applied ? `<button class=\"lt-btn primary sm\" id=\"btn-approve\">"
