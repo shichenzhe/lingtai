@@ -455,6 +455,13 @@ impl PgStore {
         let _wl = self.event_write_lock.lock().await;
         let now = Utc::now();
         let mut tx = self.pool.begin().await.context("begin tx for rollback")?;
+        // 等行锁有上限（事务级，只罩本事务）：行锁被别的会话扣住不放时到点答错，
+        // 写序锁随事务释放——同进程的事件写入不跟着停（fire / ack 见 architecture §10）
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(format!("{ROLLBACK_LOCK_TIMEOUT_MS}ms"))
+            .execute(&mut *tx)
+            .await
+            .context("set lock_timeout for rollback")?;
         let snap = sqlx::query(
             "SELECT snapshot FROM memory_versions WHERE memory_id = $1 AND version_no = $2",
         )

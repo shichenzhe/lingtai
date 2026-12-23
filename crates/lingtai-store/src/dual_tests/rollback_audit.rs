@@ -4,7 +4,7 @@
 
 use super::harness::*;
 use crate::backend::{EVENT_MEMORIES_ROLLED_BACK, StoreBackend};
-use crate::pg::{Bm25Backend, PgStore};
+use crate::pg::{Bm25Backend, PgStore, ROLLBACK_LOCK_TIMEOUT_MS};
 use crate::sqlite::SqliteStore;
 use lingtai_types::model::{Memory, MemoryStatus, NewEvent};
 
@@ -173,6 +173,8 @@ const PG_DENY_OFF: &[&str] = &[
 /// 提交失败的报错标记（两后端各自的机制报出来的话）。
 const SQLITE_COMMIT_MARK: &str = "FOREIGN KEY constraint failed";
 const PG_COMMIT_MARK: &str = "lt forced commit failure";
+/// 等行锁的上限到点时 PostgreSQL 的原话。
+const LOCK_TIMEOUT_MARK: &str = "canceling statement due to lock timeout";
 /// sqlite：带延迟外键的探针表 + `AFTER UPDATE ON memories` 触发器往里插一行悬空引用
 /// （提交时才报外键）。pg：提交时才触发的延迟约束触发器。
 const SQLITE_FAIL_ON: &[&str] = &[
@@ -445,9 +447,12 @@ async fn from_status_is_the_row_state_read_under_the_lock_on_pg() {
     let store = case.store.clone();
     let id = m.id.clone();
     let rb = tokio::spawn(async move { store.rollback_memory(&id, 1, "human:bob").await });
-    // 等回滚真的被挡在行锁上（别的会话在等锁、正在跑的就是那句 FOR UPDATE）
+    // 等回滚真的被挡在行锁上（别的会话在等锁、正在跑的就是那句 FOR UPDATE）。
+    // 预算按墙钟计，比回滚事务自己的等锁上限短——持锁方一定在回滚撞上上限之前放行
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(ROLLBACK_LOCK_TIMEOUT_MS - 500);
     let mut blocked = false;
-    for _ in 0..500 {
+    while std::time::Instant::now() < deadline {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE wait_event_type = 'Lock' AND query ILIKE '%FROM memories%FOR UPDATE%'",
@@ -490,5 +495,94 @@ async fn from_status_is_the_row_state_read_under_the_lock_on_pg() {
     assert_eq!(
         snap_status, "conflict",
         "被快照的旧行就是持锁方改过的那一行"
+    );
+}
+
+/// 回滚等行锁有上限：被别的会话扣住的行锁挡住时，回滚在 `ROLLBACK_LOCK_TIMEOUT_MS`
+/// 之后答错（行 / 版本链 / 事件都不动）并放开事件写序锁——同进程别的事件写入
+/// 不再跟着挂；行锁放开后同一次回滚成功。只有 PG 有行锁等待（SQLite 的写入整体
+/// 串行，没有「持锁方在事务外」的交错）。
+#[tokio::test]
+async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_pg() {
+    let Some(case) = pg_only().await else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，等行锁上限用例跳过");
+        return;
+    };
+    let m = archived_row(&case.store).await.unwrap();
+    let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+    let raw = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let mut hold = raw.begin().await.unwrap();
+    sqlx::query("SELECT id FROM memories WHERE id = $1 FOR UPDATE")
+        .bind(&m.id)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+
+    let before = case.store.get_memory_quiet(&m.id).await.unwrap();
+    // 预算远宽于等锁上限：回滚必须在上限之内自己答错，而不是在这里被掐掉
+    let budget = std::time::Duration::from_millis(ROLLBACK_LOCK_TIMEOUT_MS * 4);
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(budget, case.store.rollback_memory(&m.id, 1, "human:bob")).await;
+    let waited = started.elapsed();
+    // 先放行再断言：不留扣着行锁的事务
+    hold.rollback().await.unwrap();
+    let out = match out {
+        Ok(out) => out.map_err(why),
+        Err(_) => panic!(
+            "回滚应在等锁上限（{ROLLBACK_LOCK_TIMEOUT_MS} 毫秒）之内答错—— \
+             它在行锁上没有上限，事件写序锁跟着一直被持有"
+        ),
+    };
+    let err = match out {
+        Ok(m) => panic!(
+            "行锁被扣住时回滚不应成功（实得 Ok，状态 {}）",
+            m.status.as_str()
+        ),
+        Err(e) => e,
+    };
+    assert!(
+        waited.as_millis() as u64 + 250 >= ROLLBACK_LOCK_TIMEOUT_MS,
+        "答错不该早于等锁上限（实得 {} 毫秒）",
+        waited.as_millis()
+    );
+    assert!(err.contains(LOCK_TIMEOUT_MARK), "失败应出自等锁上限：{err}");
+    let after = case.store.get_memory_quiet(&m.id).await.unwrap();
+    assert_eq!(after, before, "行不动");
+    assert_eq!(
+        case.store.list_versions(&m.id).await.unwrap().len(),
+        1,
+        "版本链不动"
+    );
+    assert!(
+        rolled_back_events(&case.store).await.unwrap().is_empty(),
+        "不落事件"
+    );
+
+    // 事件写序锁已放开：同进程别的事件写入不再等它
+    let probe = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        case.store.append_event(&NewEvent {
+            kind: "probe.rollback-lock-timeout".into(),
+            actor: "probe".into(),
+            payload: serde_json::json!({ "n": 1 }),
+        }),
+    )
+    .await;
+    assert!(
+        probe.is_ok(),
+        "回滚答错之后事件写序锁应已放开（别的事件写入 2 秒内返回）"
+    );
+
+    // 行锁放开后同一次回滚成功
+    let again = case
+        .store
+        .rollback_memory(&m.id, 1, "human:bob")
+        .await
+        .unwrap();
+    assert_eq!(again.status, MemoryStatus::Active);
+    assert_eq!(
+        rolled_back_events(&case.store).await.unwrap().len(),
+        1,
+        "回滚恰落一条"
     );
 }

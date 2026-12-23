@@ -1,12 +1,8 @@
 //! backend 事件/常量单源（due / ack / 回滚审计 / purge 族与目录面批上限）。
 
-/// 到期触发事件的 kind：fire 落账（fire_due_triggers 事务内 INSERT），
-/// webhook 拉取游标 / listen 订阅 / hooks 的共同消费信号。沿 events 表
-/// 既有 `<域>.<动作>` 命名风格（dream.encode / memories.invalidated / …）。
-/// 单源约定：serve 的 events 路由 kind 白名单与 stats/调度面复用
-/// 本常量，不手抄字面量（EVENT_MEMORIES_INVALIDATED 同口径，定义在
-/// lingtai-memory::events 单源）；due/ack 一对与回滚审计的
-/// `EVENT_MEMORIES_ROLLED_BACK` 经 lingtai-memory::events `pub use` 再导出为消费单一入口。
+/// 到期触发事件的 kind：fire 落账（fire_due_triggers 事务内 INSERT），webhook 拉取
+/// 游标 / listen 订阅 / hooks 的共同消费信号。单源约定：serve 的 events 路由 kind
+/// 白名单与 stats/调度面复用本常量、不手抄字面量；due / ack 一对经 lingtai-memory::events 再导出。
 pub const EVENT_MEMORY_DUE: &str = "memory.due";
 /// 消费确认事件的 kind：ack 归零事务内落档，与
 /// [`EVENT_MEMORY_DUE`] 成对可查（due→ack 观测闭环）。
