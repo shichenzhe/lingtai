@@ -219,7 +219,7 @@
                  WHERE v.memory_id = m.id AND v.reason = 'proposal applied');
    ```
 
-   SQLite 侧同一条，把 `jsonb_array_elements_text` 换成 `json_each`（`sources` 是 JSON 文本）。整分支终审倾向现在做、不阻塞；裁留账（Ruling R-21-12：它再动一次 store 契约的语义，全量门与审查要再走一轮，存量推断为零），列为下一批首位。
+   SQLite 侧同一条，把 `jsonb_array_elements_text` 换成 `json_each`（`sources` 是 JSON 文本）。整分支终审倾向现在做、不阻塞；裁留账（Ruling R-21-12：它再动一次 store 契约的语义，全量门与审查要再走一轮，存量推断为零），列为下一批首位——**2026-12-24 由批 N 二十二级做掉**（`2026-12-23-apply-applied-guard.md`：apply 事务处的守卫、详情页对回到待审的已应用行不出批准入口；审核页仍靠 422 文案，见该规格 §七）。
 2. **保留 reason 的结构化标记**（沿批 N 十三级 §七-6）：本批多了一个读者——两个后端回滚事务里的 `EXISTS`（常量绑定）。改成结构化键时它一并跟，并在那次把前端 `PROPOSAL_APPLIED_REASON` 的精确匹配换掉。
 3. **显式的 `Archived → Active` 转移**（沿批 N 十三级 §七-2）：长期方向没变。本批的前置条件键落在回滚端点上；那次做恢复转移时带同一个键（`expected_latest_version` 的语义与端点无关）。
 4. **已应用行上的 422 在页面上只有错误横幅**：留在旧页面（行还是 pending 时打开的）上点「回滚到此版」，带键的请求先答 409（视图过期，页面重读后入口自己消失）；不带键的旧脚本直接见到 422 文案。两种都有明确去处，不为它加页面分支。
