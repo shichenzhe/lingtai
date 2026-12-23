@@ -757,7 +757,8 @@ pub(super) async fn rollback(
         Err(e) => return error_response(e),
     };
     // 鉴权门之后才解析 body（越权者拿 403，请求体形态差异不另开响应面——handoff 动作端点同款门序；
-    // 缺 id 的 404 由服务层给，排在解析之后。超限体不在其内：Bytes 提取器在进 handler 之前就答 413）
+    // 缺 id 的 404 由服务层给，排在解析之后。超限体不在其内：Bytes 提取器在进 handler 之前就答 413，
+    // 先于这道角色门；认证中间件在更外层——未认证的请求仍答 401）
     let expected = match rollback_expectation(&body) {
         Ok(e) => e,
         Err(e) => return error_response(e),

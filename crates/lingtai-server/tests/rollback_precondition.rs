@@ -21,7 +21,7 @@ async fn req(
     req_as(app, BOOTSTRAP, method, uri, body).await
 }
 
-/// 以给定 token 发请求（非空 body 自动补 content-type）。
+/// 以给定 token 发请求（非空 body 自动补 content-type；空 token 不带凭证）。
 async fn req_as(
     app: &axum::Router,
     token: &str,
@@ -29,10 +29,11 @@ async fn req_as(
     uri: &str,
     body: &str,
 ) -> axum::http::Response<Body> {
-    let mut b = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("authorization", format!("Bearer {token}"));
+    let mut b = Request::builder().method(method).uri(uri);
+    if !token.is_empty() {
+        // 空 token = 不带凭证（未认证的请求）
+        b = b.header("authorization", format!("Bearer {token}"));
+    }
     if !body.is_empty() {
         b = b.header("content-type", "application/json");
     }
@@ -289,7 +290,7 @@ async fn rollback_endpoint_rejects_a_malformed_or_negative_latest_version() {
 }
 
 /// 判定次序：鉴权门先于请求体解析——越权者拿到 403 而不是 400（请求体形态差异不另开响应面）；
-/// 缺 id 的 404 由服务层给，排在解析之后。超限体例外：提取器在进 handler 之前答 413（见 413 那条）。
+/// 缺 id 的 404 由服务层给，排在解析之后。超限体例外：提取器在进 handler 之前答 413——先于这道角色门（见 413 那条）。
 #[tokio::test]
 async fn rollback_endpoint_checks_access_before_parsing_the_body() {
     let dir = DataDir::new();
@@ -324,7 +325,7 @@ async fn rollback_endpoint_checks_access_before_parsing_the_body() {
 
 /// 超限请求体：回滚路由现在读 body，受框架缺省上限（axum `DefaultBodyLimit`，2 MiB）约束——超限答 413，
 /// 不当成「不带键」放过、不回滚（批前该路由不读 body，超限体照常回滚）。413 由提取器在进 handler 之前
-/// 给出、先于鉴权门——非管理员同答 413。
+/// 给出、先于 handler 里的角色门——非管理员同答 413；未认证的仍被鉴权中间件答 401。
 #[tokio::test]
 async fn rollback_endpoint_answers_413_to_an_oversized_body_and_rolls_nothing_back() {
     let dir = DataDir::new();
@@ -342,7 +343,7 @@ async fn rollback_endpoint_answers_413_to_an_oversized_body_and_rolls_nothing_ba
     let row = json(req(&app, "GET", &format!("/api/memories/{m}"), "").await).await;
     assert_eq!(row["status"], "archived", "行不动");
 
-    // 超限体由 Bytes 提取器在进 handler 之前拒收——鉴权门还没跑：非管理员拿到的也是 413，
+    // 超限体由 Bytes 提取器在进 handler 之前拒收——handler 里的角色门还没跑：非管理员拿到的也是 413，
     // 不在「403 → 400 → 404」这个次序里（与其余带请求体的端点同形）
     let bob = common::create_user(&app, BOOTSTRAP, "bob").await;
     let resp = req_as(
@@ -362,5 +363,21 @@ async fn rollback_endpoint_answers_413_to_an_oversized_body_and_rolls_nothing_ba
         versions(&app, &m).await.len(),
         3,
         "非管理员的请求什么都不写"
+    );
+
+    // 未认证的超限请求体：鉴权中间件挂在 handler 之外，先于提取器——「413 先于鉴权门」说的是
+    // handler 里的角色门，认证层不在其内
+    let resp = req_as(
+        &app,
+        "",
+        "POST",
+        &format!("/api/memories/{m}/rollback/1"),
+        &big,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "未认证的超限请求体答 401（鉴权中间件先于提取器）"
     );
 }

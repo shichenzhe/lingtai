@@ -1154,11 +1154,15 @@ module.exports = async (ctx) => {
       posts.length = 0;
       rollbackStatus = null;
       let loadRaceDialog = null;
-      await dpage.click("#btn-restore");
-      if (await dialogOpen()) {
-        loadRaceDialog = await readDialog();
-        await dpage.click("#lt-confirm [data-ok]");
-        await waitClosed();
+      // 软等待：恢复入口在场才点（缺席落在下面的断言上——不让套件等满点击超时后异常中止、丢掉其后的断言）
+      const loadRaceEntry = await eventually(() => !!document.querySelector("#page-body .actions-row #btn-restore"), null, 8000);
+      if (loadRaceEntry) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) {
+          loadRaceDialog = await readDialog();
+          await dpage.click("#lt-confirm [data-ok]");
+          await waitClosed();
+        }
       }
       // 回滚在确认框关掉之后才发出：等到它的应答（最多 10 秒；等不到落在下面的断言上）
       for (let i = 0; i < 100 && rollbackStatus === null; i += 1) await dpage.waitForTimeout(100);
@@ -1167,10 +1171,79 @@ module.exports = async (ctx) => {
         loadRaceSeen === 2 && loadRacePin?.status === 200 && loadRacePinned,
         JSON.stringify({ loadRaceSeen, pin: loadRacePin?.status, pinned: loadRacePinned }));
       check("归档面：按页面上看到的那一行确认——确认框列上置顶位的撤回、请求带相符的期望值、回滚 200",
-        !!loadRaceDialog && /置顶位回到归档前/.test(loadRaceDialog.text) && rollbackStatus === 200 && posts.length === 1
+        loadRaceEntry && !!loadRaceDialog && /置顶位回到归档前/.test(loadRaceDialog.text) && rollbackStatus === 200 && posts.length === 1
           && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === loadRaceSeen + 1
           && loadRaceChain === loadRaceSeen + 2,
-        JSON.stringify({ dialog: loadRaceDialog?.text, posts, rollbackStatus, body: rbBodies.at(-1), chain: loadRaceChain }));
+        JSON.stringify({ entry: loadRaceEntry, dialog: loadRaceDialog?.text, posts, rollbackStatus, body: rbBodies.at(-1), chain: loadRaceChain }));
+
+      // 弹框期间页面重读：置顶请求在途时仍能点开恢复（置顶的应答被扣到确认框打开之后才放行，
+      // 页面在弹框期间重读）——点确认时发的是弹框前看到的令牌：服务端答 409、行没被回滚。
+      // 令牌若在发请求时才取（终审前的实现），带的是重读之后的新号——确认框没列出的置顶被悄悄撤掉
+      const dlgRace = await mk("归档面 · 弹框期间页面重读的行");
+      await approve(dlgRace);
+      await setRow(dlgRace, "archived");
+      const dlgSeen = (await api(`/api/memories/${dlgRace}/versions`)).json.length; // 批准、归档各落一条
+      let releasePatch = null;
+      let patchFetched = false;
+      const holdPatch = async (route) => {
+        if (route.request().method() !== "PATCH") return route.continue();
+        const resp = await route.fetch(); // 服务端已提交；应答先扣着
+        patchFetched = true;
+        await new Promise((r) => { releasePatch = r; });
+        await route.fulfill({ response: resp });
+      };
+      await dpage.route(`**/api/memories/${dlgRace}`, holdPatch);
+      await openDetail(dlgRace);
+      await dpage.click("#page-body .actions-row #btn-pin");
+      for (let i = 0; i < 100 && !patchFetched; i += 1) await dpage.waitForTimeout(100);
+      posts.length = 0;
+      rollbackStatus = null;
+      // 恢复目标 = 归档那条快照（新在前第一条非归档态——快照是被改之前的状态）；有意制造的 409
+      // 在「无 4xx-5xx」守卫上放行本路径，用完即撤
+      const dlgPath = `/api/memories/${dlgRace}/rollback/${dlgSeen}`;
+      allow4xx.add(dlgPath);
+      let dlgOld = null;
+      let dlgReloaded = false;
+      const dlgTips = new Set();
+      const dlgEntry = await eventually(() => !!document.querySelector("#page-body .actions-row #btn-restore"), null, 8000);
+      if (dlgEntry && patchFetched) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) {
+          dlgOld = await readDialog();
+          releasePatch();
+          // 页面在弹框期间重读：置顶跟到页面上（置顶按钮是「取消置顶」），确认框还开着
+          dlgReloaded = await eventually(() =>
+            document.querySelector("#page-body .actions-row #btn-pin")?.textContent?.includes("取消置顶")
+              && !!document.querySelector("#lt-confirm[open]"), null, 8000);
+          const first = readTip();
+          await dpage.click("#lt-confirm [data-ok]");
+          await waitClosed();
+          dlgTips.add(await first);
+          // 提示条逐条叠放、各自 2.8 秒即散：取这条流程里出现过的每一条（含置顶那条成功提示）
+          for (let i = 0; i < 20; i += 1) {
+            for (const tx of await dpage.evaluate(() =>
+              [...document.querySelectorAll("#lt-message .item")].map((n) => n.textContent ?? ""))) dlgTips.add(tx);
+            await dpage.waitForTimeout(100);
+          }
+        }
+      }
+      // 回滚在确认框关掉之后才发出：等到它的应答（最多 10 秒；等不到落在下面的断言上）
+      for (let i = 0; i < 100 && rollbackStatus === null; i += 1) await dpage.waitForTimeout(100);
+      const dlgAfter = (await api(`/api/memories/${dlgRace}`)).json;
+      const dlgChain = (await api(`/api/memories/${dlgRace}/versions`)).json.length;
+      await dpage.unroute(`**/api/memories/${dlgRace}`, holdPatch);
+      allow4xx.delete(dlgPath);
+      check("归档面：弹框期间页面重读——确认框按弹框时的行算（不列之后的置顶），重读完成时确认框还开着",
+        patchFetched && dlgEntry && !!dlgOld && !/置顶位回到归档前/.test(dlgOld.text) && dlgReloaded,
+        JSON.stringify({ patchFetched, entry: dlgEntry, dialog: dlgOld?.text, reloaded: dlgReloaded }));
+      check("归档面：弹框期间页面重读——点确认发的是弹框前看到的令牌、服务端答 409、页面提示并重读（这条流程里不出「已恢复」）",
+        rollbackStatus === 409 && posts.length === 1 && posts[0] === dlgPath
+          && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === dlgSeen
+          && [...dlgTips].some((x) => /被改过，没有回滚/.test(x)) && ![...dlgTips].some((x) => /已恢复/.test(x)),
+        JSON.stringify({ status: rollbackStatus, posts, body: rbBodies.at(-1), tips: [...dlgTips] }));
+      check("归档面：409 之后行仍是归档态（置顶留在行上）、版本链没有多出回滚那一条",
+        dlgAfter.status === "archived" && dlgAfter.pinned === true && dlgChain === dlgSeen + 1,
+        JSON.stringify({ status: dlgAfter.status, pinned: dlgAfter.pinned, chain: dlgChain, seen: dlgSeen }));
 
       // 英文：标注与按钮都是英文（防漏译上屏裸键）
       await dpage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);

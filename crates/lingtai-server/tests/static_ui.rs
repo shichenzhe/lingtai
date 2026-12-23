@@ -2182,30 +2182,71 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
             && body.contains("return false;"),
         "rollbackTo 对 409 须提示并重读本行并回 false（入口据此不出成功提示）、其它错误照常上抛：{body}"
     );
-    // 两个入口都在弹确认框之前取期望值——确认正文与令牌对照的是同一份页面数据
+    // 两个入口都在弹确认框之前取期望值，取值到弹框之间没有 await——确认正文与令牌对照的是
+    // 同一份页面数据（弹框期间页面重读时，点确认发出的仍是弹框前看到的令牌 → 409）
+    let mut from = 0;
+    let mut takers = 0;
+    while let Some(off) = detail[from..].find("const expected = latestVersion(sortedVersions());") {
+        let rest = &detail[from + off..];
+        let conf = rest
+            .find("await confirmAction(")
+            .expect("取期望值之后应弹确认框");
+        assert!(
+            !rest[..conf].contains("await"),
+            "期望值须在弹确认框之前、与确认正文在同一段同步代码里取（取值到弹框之间不得有 await）：{}",
+            &rest[..conf]
+        );
+        takers += 1;
+        from += off + 1;
+    }
     assert_eq!(
-        detail
-            .matches("const expected = latestVersion(sortedVersions());")
-            .count(),
-        2,
-        "两个回滚入口都应在弹确认框之前取期望值"
+        takers, 2,
+        "两个回滚入口（「恢复」与版本链的「回滚到此版」）都应在弹确认框之前取期望值"
     );
+    // 两处调用都把令牌交给 rollbackTo、没有第三处调用（字面标记）：漏传时请求体里是缺键或
+    // null，服务端按不带前置条件放行
     assert_eq!(
-        detail.matches(", expected)))").count(),
-        2,
-        "两个回滚入口（「恢复」与版本链的「回滚到此版」）都须把期望值交给 rollbackTo"
+        (
+            detail.matches("rollbackTo(").count(),
+            detail
+                .matches("await rollbackTo(b.dataset.rb, expected)")
+                .count(),
+            detail
+                .matches("await rollbackTo(v.version_no, expected)")
+                .count(),
+        ),
+        (3, 1, 1),
+        "rollbackTo 只有定义与两处调用，两处调用都把期望值传进去（字面标记：入口改写时同步这里）"
     );
-    // 加载次序：令牌取自版本链，不得晚于它所对照的那次行读——先取版本链、再取行，两样不并行取
+    assert!(
+        body.contains("if (!Number.isInteger(expected) || expected < 0) {"),
+        "rollbackTo 须拒发令牌不是非负整数的请求（缺省是缺键、非数是 null——服务端都按不带前置条件放行）：{body}"
+    );
+    // 加载次序：令牌取自版本链，不得晚于它所对照的那次行读——先取版本链、再取行，两样不
+    // 并行取；查的是去掉注释行之后的代码
     let at = detail
         .find("async function reload()")
         .expect("详情页应有 reload");
     let load = &detail[at..];
     let load = &load[..load.find("\n}\n").expect("函数应有结尾")];
-    let row = load.find("state.m = await api(`/api/memories/${encodeURIComponent(id)}`)");
-    let vers = load.find("await api(`/api/memories/${encodeURIComponent(id)}/versions`)");
+    let code = load
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let row = code.find("state.m = await api(`/api/memories/${encodeURIComponent(id)}`)");
+    let vers = code.find("await api(`/api/memories/${encodeURIComponent(id)}/versions`)");
     assert!(
-        matches!((row, vers), (Some(r), Some(v)) if v < r) && !load.contains("Promise.all"),
-        "reload 须先取版本链、再取行（不并行）——令牌晚于行读时「旧行 + 新令牌」的确认照常通过：{load}"
+        matches!((row, vers), (Some(r), Some(v)) if v < r) && !code.contains("Promise.all("),
+        "reload 须先取版本链、再取行（不并行）——令牌晚于行读时「旧行 + 新令牌」的确认照常通过（字面标记：取数的两行改写时同步这里）：{load}"
+    );
+    assert_eq!(
+        (
+            detail.matches("state.m = ").count(),
+            detail.matches("state.vers = ").count(),
+        ),
+        (1, 1),
+        "页面的行与版本链只在 reload 里成对更新（各恰一处赋值）——别处单独改写其一会重新凑出「旧行 + 新令牌」"
     );
     let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
     assert_eq!(

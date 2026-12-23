@@ -378,6 +378,12 @@ const latestVersion = (vers) => vers.reduce((mx, x) => Math.max(mx, x.version_no
 // 裁决；其它错误照常上错误横幅。回没滚成由返回值告诉调用方（409 之后不出「已恢复」
 // 「已回滚」）
 async function rollbackTo(versionNo, expected) {
+  // 令牌必须是调用方看到的那个非负整数：缺省进请求体是缺键、非数是 null——服务端都按
+  // 「不带前置条件」放行，那是静默丢掉保护；宁可不发
+  if (!Number.isInteger(expected) || expected < 0) {
+    message(t("mem.rb.token.missing"), false);
+    return false;
+  }
   try {
     await api(`/api/memories/${encodeURIComponent(id)}/rollback/${versionNo}`, {
       method: "POST",
