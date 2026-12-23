@@ -571,7 +571,7 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
     };
     assert!(
         waited.as_millis() as u64 + 250 >= ROLLBACK_LOCK_TIMEOUT_MS,
-        "答错不该早于等锁上限（实得 {} 毫秒）",
+        "答错不该早于等锁上限（实得 {} 毫秒）——实得的错误：{err}",
         waited.as_millis()
     );
     assert!(err.contains(LOCK_TIMEOUT_MARK), "失败应出自等锁上限：{err}");
