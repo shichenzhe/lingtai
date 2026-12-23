@@ -341,7 +341,7 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
         );
         assert!(
             err.to_string().contains("is not pending (got archived)"),
-            "[{name}] {err:#}"
+            "[{name}] 归档的已应用行应答 not pending：{err:#}"
         );
         assert!(
             !err.to_string().contains(REAPPLY_MARK),
@@ -391,7 +391,7 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
         );
         assert!(
             err.to_string().contains("carries no proposal pointer"),
-            "[{name}] {err:#}"
+            "[{name}] 无指针行应答 no pointer：{err:#}"
         );
         assert!(
             !err.to_string().contains(REAPPLY_MARK),

@@ -1,6 +1,6 @@
 # 批 N 二十二级：apply 事务处的「已应用」守卫（apply-applied-guard）
 
-> 状态：规格落档、未开工（分支 `apply-applied-guard`，基线 main `cfb60ec4`；2026-12-23）
+> 状态：已开工、审查链进行中（2026-12-24；分支 `apply-applied-guard`，基线 main `cfb60ec4`——实现、用例、文档与任务审查处置在分支上、未合并、未推送；门与审查的读数见 §六）
 > 主题：提案被批准时，store 的 apply 事务只认一个条件——提案行此刻是 `pending`。「这条提案已经应用过」的事实源不在状态列上，在版本链里（apply 事务归档提案行时落的那条保留 reason 快照），而 apply 事务自己不读它。批 N 二十一级堵住回滚之后新的存量不再产生，但在那之前经 REST 回到在途的已应用提案行仍在底账里：它们带着原指针重新满足「在途提案」，再被批准一次就把同一次改写落到目标行上第二遍（edit 把提案内容再覆盖一次目标——其间目标上的后续修改被悄悄撤掉；deprecate 把目标再置一次 conflict）。本批在两个后端的 apply 事务里、任何写入之前加一句判定：提案行的版本链上有应用快照 → `IllegalTransition`（422），提案行、目标行与两条版本链都不动；详情页对这类行不出「批准启用」、头部标「已应用」终局。不改契约签名、不加锁。
 > 来源：批 N 二十一级 §七-1（`docs/specs/2026-12-23-rollback-precondition.md`，Ruling R-21-12）——合并确认点上点名为下一批。单批无姊妹。
 
@@ -81,7 +81,19 @@
 
 ## 六、门与审查链
 
-（开工后填：起跑记录、受影响 crate 的读数、浏览器级、变异核验、审查链、裁定、过程事故。）
+**过程记录（2026-12-24 滚动；收口时整段换成终态成文）**——按验收分级（`docs/testing.md` §3.7）：没有动 store 契约签名 / 迁移 / types / 工具链，**不跑全量门**；受影响 crate 的全部测试目标、fmt、clippy、浏览器级与变异核验照做。读数都在批次控制目录（不入库），关键数字由脚本从读数文件取并当场断言后抄在这里。
+
+1. **提交链**（基线之后 7 笔，单线）：规格 `a8c692cf`、store 两后端守卫与用例 `ba36dd71`、服务层与 REST 用例 `9a9de581`、详情页与源码标记守卫 `ef3b0bdf`、文档随动 `8df2c0a9`、复活夹具补成真实形态 `724f518f`、任务审查处置（本提交，哈希见收口成文）。
+2. **TDD**：
+   - 存储层（`crates/lingtai-store/src/dual_tests/apply_applied_guard.rs`）：先写六条、守卫未落 → 2 红 4 绿（`t1-red3.raw`，6 条里 2 红，取自 HEAD `a8c692cf` + 未提交 2 的工作树）——红的是 edit 与 deprecate 两条「复活到在途的提案再批准应被拒」（首臂 `[sqlite]`），绿的四条是既有行为的钉子（驳回后恢复的提案照常批准、判定次序、出路、PG 单臂的并发双发）。守卫落地后 6 绿（`t1-green1.raw`）；夹具补成真实形态后 6 绿（`t1-fixture2.raw`，HEAD `8df2c0a9` + 未提交 1）。
+   - 任务审查处置只动用例与文档（实现一行未动）：判定次序用例的两条断言消息加了固定片段「归档的已应用行应答 not pending」「无指针行应答 no pointer」——变异判决器按片段定位失败行；改后 6 绿（`t1-fix2.raw`，HEAD `724f518f` + 未提交 3）。
+   - REST（`crates/lingtai-server/tests/apply_applied_guard.rs`）：守卫已在存储层落地之后才写，没有单取红灯；`t1-rest2.raw` 里 4 条有 2 条红在手写预期上（归档后的提案行再批准，手写的预期是 apply 事务的「not pending」，实际走通用状态路径答「is archived and cannot become active」；批量面那条把批准事件的预期数多算了夹具里目标行转 active 的一条），按码订正后 4 / 4（`t1-rest3.raw`）。
+   - 服务层（`crates/lingtai-memory/tests/apply_applied_guard.rs`）2 / 2（`t1-mem1.raw`）：同样没有单取红灯——这两组的「修前存活」由变异核验里「SQLite 守卫整体去掉、换这两个被跑面」的两条证。
+   - 源码标记守卫 `a_revived_applied_proposal_offers_no_approval_on_the_detail_page`：与前端同笔（保证每一笔自绿）；第一版卡片说明按条件选键名，被键集守卫判成两个死键（`t1-static1.raw`：47 条里 1 红，红的是 `i18n_js_keys_bidirectional_guard`）——改成两个字面调用后 `static_ui` 全文件 47 / 47（`t1-static2.raw`）。
+3. **受影响 crate 的全部测试目标**（`cargo test -p <crate> --all-targets`，rc 都是 0；读自分支尖端 `724f518f`、工作树干净）：lingtai-store 3 个目标 360 / 0 / 0（`t1-tip1-store.raw`）、lingtai-memory 12 个目标 193 / 0 / 0（`t1-tip1-memory.raw`）、lingtai-graph `--test graph_hits` 1 个目标 11 / 0 / 0（`t1-tip1-graph-hits.raw`）、lingtai-mcp `--test direct` 1 个目标 50 / 0 / 0（`t1-tip1-mcp-direct.raw`）、lingtai-server 58 个目标 765 / 0 / 0（`t1-tip1-server.raw`）——合计 **1379 / 0 / 0**；clippy（workspace、`-D warnings`）在 T1、T2、夹具补强与任务审查处置四个时点各跑一次都 rc=0（`lint-t1-clippy.raw` / `lint-t2-clippy.raw` / `lint-t5-clippy.raw` / `lint-t6-clippy.raw`；处置之后的那一次取自 HEAD `724f518f` + 未提交 3，只重新检查了改过的 `lingtai-store`）；fmt（`cargo fmt --all -- --check`）在处置之后 rc=0（`fmt-t6.raw`）。
+4. **浏览器级全套**（`scripts/ui-verify.sh --build`，两种交付形态 × 三套件 + 沙箱自检；`ui-t3.out`，2026-12-24 00:17:43 → 2026-12-24 00:22:12，被测 = HEAD `9a9de581` + 详情页那一笔的 4 个未提交文件）：**875 / 875**、rc=0——上一批的 863 加页面套件新段「已应用守卫」6 条 × 两种形态。
+5. **任务审查**（sonnet，只读；审查包 `cfb60ec4..724f518f`、2143 行、21 个文件）：规格符合性通过；Critical 0 / Important 0 / Minor 2——① 规格状态头、§六 与索引行停在「未开工」（裁在本提交里滚动：Ruling R-22-4；第一次落盘把 §七 写丢，从 HEAD 恢复后加了结构断言重做）；② `docs/api.md` 与 `docs/api.zh-CN.md` 批量面 bullet 末的 422 枚举句没列「已应用」（已补）。六个重点方向（守卫位置与无锁论证、两后端等价、前端 `applied` 三态、测试判别力、文档随动、范围与消费面）审查者各自推演过，无发现。
+6. **变异核验、整分支终审、定向复审**：进行中——读数出来后补在这里，收口时整段换成终态成文。
 
 ## 七、后续账
 
