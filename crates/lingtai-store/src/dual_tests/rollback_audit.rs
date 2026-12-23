@@ -117,6 +117,36 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
         );
         let evs = rolled_back_events(b.as_ref()).await.unwrap();
         assert_eq!(evs.len(), 2, "[{name}] 失败的回滚不落事件");
+
+        // to_status 取回滚后的新行状态，不是写死的 active：待审起步 → 批准 → 归档，
+        // 回到 v1（待审快照）
+        let p = b
+            .add_memory(&nm("回滚审计的夹具正文：待审起步"))
+            .await
+            .unwrap();
+        b.set_status(&p.id, MemoryStatus::Active, "human:alice", "批准")
+            .await
+            .unwrap();
+        b.set_status(&p.id, MemoryStatus::Archived, "human:alice", "人工归档")
+            .await
+            .unwrap();
+        b.rollback_memory(&p.id, 1, "human:erin").await.unwrap();
+        let third = rolled_back_events(b.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.actor == "human:erin")
+            .expect("回到 v1 的那一次回滚落了事件");
+        assert_eq!(
+            third.payload,
+            serde_json::json!({
+                "memory_id": p.id,
+                "version_no": 1,
+                "from_status": "archived",
+                "to_status": "pending",
+            }),
+            "[{name}] to_status 取回滚后的状态，不是写死的 active"
+        );
     }
 }
 
