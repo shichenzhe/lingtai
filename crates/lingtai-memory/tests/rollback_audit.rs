@@ -1,6 +1,6 @@
-//! 回滚落审计事件（规格 2026-12-22-rollback-audit-event §四-1）：门面
-//! `rollback` 之后 `memories.rolled_back` 恰落一条——actor 取调用方原值、
-//! payload 恰四键；回滚失败不落；回滚前的读不触访问时刻。
+//! 回滚落审计事件（规格 2026-12-22-rollback-audit-event §四-1；事件自 2026-12-23 起
+//! 在回滚事务内落——规格 2026-12-23-rollback-audit-in-transaction）：门面 `rollback` 之后
+//! `memories.rolled_back` 恰落一条、actor 取调用方原值、payload 恰四键；回滚失败不落、不触访问时刻。
 use lingtai_memory::Lingtai;
 use lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK;
 use lingtai_types::model::*;
@@ -37,7 +37,7 @@ async fn rolled_back_events(lt: &Lingtai) -> Vec<lingtai_store::backend::Event> 
 }
 
 /// 归档行恢复（archived → active）与非归档态的回滚（conflict → active）
-/// 各落一条：`from_status` 取回滚前的实时状态，`to_status` 取回滚后的。
+/// 各落一条：`from_status` 取回滚事务内被快照的旧行状态，`to_status` 取回滚后的。
 #[tokio::test]
 async fn rollback_emits_one_rolled_back_event_with_four_keys() {
     let dir = tempdir();
@@ -70,8 +70,8 @@ async fn rollback_emits_one_rolled_back_event_with_four_keys() {
         evs[0].payload
     );
 
-    // → conflict 再回滚（v1 快照仍是归档前的 active 行）：from 取回滚前的
-    // 实时状态，不是写死的「归档」
+    // → conflict 再回滚（v1 快照仍是归档前的 active 行）：from 取事务内被
+    // 快照的旧行状态，不是写死的「归档」
     lt.set_status(&m.id, MemoryStatus::Conflict, "human:alice", "发现矛盾")
         .await
         .unwrap();
@@ -90,7 +90,7 @@ async fn rollback_emits_one_rolled_back_event_with_four_keys() {
             "from_status": "conflict",
             "to_status": "active",
         }),
-        "from_status 取回滚前的实时状态"
+        "from_status 取回滚事务内被快照的旧行状态"
     );
     assert_eq!(
         evs.iter().filter(|e| e.actor == "human:bob").count(),
@@ -99,9 +99,9 @@ async fn rollback_emits_one_rolled_back_event_with_four_keys() {
     );
 }
 
-/// 回滚失败（版本不存在）不落事件；回滚前的读不触访问时刻。
+/// 回滚失败（版本不存在）不落事件；回滚全程不触访问时刻（事务前不再有读取）。
 #[tokio::test]
-async fn failed_rollback_leaves_no_event_and_the_prior_read_spares_recency() {
+async fn failed_rollback_leaves_no_event_and_a_rollback_never_touches_recency() {
     let dir = tempdir();
     let lt = Lingtai::open(dir.path()).unwrap();
     let m = active(&lt).await;
@@ -119,10 +119,7 @@ async fn failed_rollback_leaves_no_event_and_the_prior_read_spares_recency() {
     assert_eq!(before.last_accessed_at, None, "夹具前提：还没被访问过");
     lt.rollback(&m.id, 1, "human:bob").await.unwrap();
     let after = lt.store.get_memory_quiet(&m.id).await.unwrap().unwrap();
-    assert_eq!(
-        after.last_accessed_at, before.last_accessed_at,
-        "回滚前的读不触访问时刻（维护性读）"
-    );
+    assert_eq!(after.last_accessed_at, None, "回滚全程不触访问时刻");
     assert_eq!(rolled_back_events(&lt).await.len(), 1);
 }
 

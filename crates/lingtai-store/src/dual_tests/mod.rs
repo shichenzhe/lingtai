@@ -16,6 +16,7 @@ mod occurred_at;
 mod pg_connect;
 mod pinned;
 mod retrieval;
+mod rollback_audit;
 mod stats_cache;
 mod transcripts;
 mod triggers;

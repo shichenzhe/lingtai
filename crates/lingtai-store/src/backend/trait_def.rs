@@ -242,7 +242,8 @@ pub trait StoreBackend: Send + Sync {
     async fn entities_by_ids(&self, scope: &str, ids: &[&str]) -> anyhow::Result<Vec<Entity>>;
 
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链，再用该版本快照
-    /// 整体覆盖内容字段（含 status 与 created_at）。版本不存在 → NotFound。
+    /// 整体覆盖内容字段（含 status 与 created_at），并落一条 `memories.rolled_back`
+    /// （payload 恰四键；事件写不进去则回滚失败）。版本不存在 → NotFound。
     async fn rollback_memory(
         &self,
         id: &str,

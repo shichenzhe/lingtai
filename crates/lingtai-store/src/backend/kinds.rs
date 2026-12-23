@@ -12,6 +12,11 @@ pub const EVENT_MEMORY_DUE: &str = "memory.due";
 /// [`EVENT_MEMORY_DUE`] 成对可查（due→ack 观测闭环）。
 pub const EVENT_MEMORY_ACK: &str = "memory.ack";
 
+/// 回滚的审计事件 kind：两后端 `rollback_memory` 在回滚事务内落档，payload
+/// `{memory_id, version_no, from_status, to_status}`（归档行恢复是 from_status
+/// 为 archived 的那一支，不另开 kind）；同经 lingtai-memory::events 再导出。
+pub const EVENT_MEMORIES_ROLLED_BACK: &str = "memories.rolled_back";
+
 /// fire 事件的 actor 身份：到期触发是 prospective 子系统的
 /// 机器行为（沿 `"retention"` / `"capture"` 机身份惯例——非人工编辑）。
 /// ack 事件**不走本常量**：消费确认是人机行为，actor 记
@@ -75,7 +80,7 @@ pub const EVENT_USER_PURGED: &str = "user.purged";
 
 #[cfg(test)]
 mod event_kind_locks {
-    use super::{EVENT_MEMORY_ACK, EVENT_MEMORY_DUE};
+    use super::{EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_ACK, EVENT_MEMORY_DUE};
 
     /// 值锁：常量改名不改值——events 表存量与 webhook/listen/hooks
     /// 消费方按字面值匹配（wire 契约逐字节冻结）。
@@ -83,5 +88,11 @@ mod event_kind_locks {
     fn due_ack_kind_values_frozen() {
         assert_eq!(EVENT_MEMORY_DUE, "memory.due");
         assert_eq!(EVENT_MEMORY_ACK, "memory.ack");
+    }
+
+    /// 值锁：改值即审计页摘要落回通用截断、订阅方按旧值收不到。
+    #[test]
+    fn rolled_back_kind_value_frozen() {
+        assert_eq!(EVENT_MEMORIES_ROLLED_BACK, "memories.rolled_back");
     }
 }

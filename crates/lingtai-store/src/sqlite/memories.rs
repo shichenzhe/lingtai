@@ -468,8 +468,8 @@ impl SqliteStore {
     }
 
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增、
-    /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status、created_at、
-    /// occurred_at、pinned——快照缺键则保留现值；modified_at 刷新）。版本不存在 → NotFound。
+    /// reason 注明回滚目标），再用该版本快照整体覆盖（含 status、created_at、
+    /// occurred_at、pinned——缺键保留现值），并落 `memories.rolled_back`。版本不存在 → NotFound。
     pub(crate) fn rollback_memory(
         &self,
         id: &str,
@@ -487,7 +487,7 @@ impl SqliteStore {
             )
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("memory {id} version {version_no}")))?;
-        snapshot_old_version(
+        let from_status = snapshot_old_version(
             &tx,
             id,
             actor,
@@ -519,6 +519,24 @@ impl SqliteStore {
         )?;
         let updated =
             fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        // 审计事件与回滚同一事务；id 在 conn 锁内生成（与 append_event 同临界域）
+        tx.execute(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                monotonic_event_ulid(),
+                crate::backend::EVENT_MEMORIES_ROLLED_BACK,
+                actor,
+                serde_json::json!({
+                    "memory_id": id,
+                    "version_no": version_no,
+                    "from_status": from_status.as_str(),
+                    "to_status": updated.status.as_str(),
+                })
+                .to_string(),
+                now_rfc3339()
+            ],
+        )
+        .context("insert memories.rolled_back")?;
         tx.commit()?;
         Ok(updated)
     }
@@ -1040,14 +1058,15 @@ pub(super) fn apply_update_rejected(
     CoreError::IllegalTransition(illegal_archived_msg(target_id, target_status))
 }
 
-/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。
+/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1），
+/// 返回被快照旧行的状态。
 pub(super) fn snapshot_old_version(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
     actor: &str,
     reason: &str,
     now: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<MemoryStatus> {
     let old = fetch_memory(tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
     let version_no: i64 = tx.query_row(
         "SELECT COALESCE(MAX(version_no), 0) + 1 FROM memory_versions WHERE memory_id = ?1",
@@ -1066,7 +1085,7 @@ pub(super) fn snapshot_old_version(
             now
         ],
     )?;
-    Ok(())
+    Ok(old.status)
 }
 
 /// 旧行整体 JSON 快照（Memory 无 serde derive，手工构造）。

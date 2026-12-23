@@ -441,15 +441,18 @@ impl PgStore {
         Ok(v)
     }
 
-    /// 回滚到指定版本：先读目标快照（缺失 → NotFound），再快照当前行，
-    /// 最后用快照整体覆盖（含 status、created_at、occurred_at 与 pinned（快照
-    /// 缺键则保留现值），时间戳解析回写）。
+    /// 回滚到指定版本：先读目标快照（缺失 → NotFound），再快照当前行，最后用快照
+    /// 整体覆盖（含 status、created_at、occurred_at 与 pinned（快照缺键则保留现值），
+    /// 时间戳解析回写），并落 `memories.rolled_back`。
     pub(crate) async fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
     ) -> anyhow::Result<Memory> {
+        // 事件写序锁罩「ULID 生成 → 事务提交」整窗（同 fire / ack：事务内 INSERT events
+        // 的路径漏投窗口同形）；锁取在 begin 前、commit 后随 guard 释放
+        let _wl = self.event_write_lock.lock().await;
         let now = Utc::now();
         let mut tx = self.pool.begin().await.context("begin tx for rollback")?;
         let snap = sqlx::query(
@@ -465,7 +468,7 @@ impl PgStore {
         .context("decode version snapshot")?;
         let snap =
             snap.ok_or_else(|| CoreError::NotFound(format!("memory {id} version {version_no}")))?;
-        snapshot_old_version(
+        let from_status = snapshot_old_version(
             &mut tx,
             id,
             actor,
@@ -507,6 +510,22 @@ impl PgStore {
         .await
         .context("rollback overwrite memory")?;
         let updated = row_to_memory(&row)?;
+        sqlx::query(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(monotonic_event_ulid())
+        .bind(crate::backend::EVENT_MEMORIES_ROLLED_BACK)
+        .bind(actor)
+        .bind(Json(serde_json::json!({
+            "memory_id": id,
+            "version_no": version_no,
+            "from_status": from_status.as_str(),
+            "to_status": updated.status.as_str(),
+        })))
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await
+        .context("insert memories.rolled_back")?;
         tx.commit().await.context("commit rollback")?;
         Ok(updated)
     }
@@ -1159,15 +1178,15 @@ async fn insert_memory_tx(
 }
 
 /// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有
-/// 最大 + 1）。行读取带 `FOR UPDATE`：写方在 memory 行上串行化，杜绝
-/// 池化连接下 version_no 的并发双发（SQLite 版由单连接互斥天然保证）。
+/// 最大 + 1），返回被快照旧行的状态。行读取带 `FOR UPDATE`：写方在 memory 行上
+/// 串行化，杜绝池化连接下 version_no 的并发双发（SQLite 版由单连接互斥天然保证）。
 pub(super) async fn snapshot_old_version(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: &str,
     actor: &str,
     reason: &str,
     now: DateTime<Utc>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<MemoryStatus> {
     let row = sqlx::query(&format!(
         "SELECT {MEMORY_COLS} FROM memories WHERE id = $1 FOR UPDATE"
     ))
@@ -1201,7 +1220,7 @@ pub(super) async fn snapshot_old_version(
     .execute(&mut **tx)
     .await
     .context("insert version snapshot")?;
-    Ok(())
+    Ok(old.status)
 }
 
 /// 列表/计数/facet 共用的 MemQuery 装配 + WHERE 构造（单源

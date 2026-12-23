@@ -17,8 +17,8 @@ use lingtai_types::reasons;
 
 use crate::events::{
     EVENT_CONFLICT_RESOLVED, EVENT_MEMORIES_ADDED, EVENT_MEMORIES_APPROVED,
-    EVENT_MEMORIES_INVALIDATED, EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_DEPRECATE_APPLIED,
-    EVENT_MEMORY_DEPRECATE_PROPOSED, EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED,
+    EVENT_MEMORIES_INVALIDATED, EVENT_MEMORY_DEPRECATE_APPLIED, EVENT_MEMORY_DEPRECATE_PROPOSED,
+    EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED,
 };
 use crate::hooks::WriteHooks;
 
@@ -326,33 +326,20 @@ impl<'a> MemoryService<'a> {
         Ok(mem)
     }
 
-    /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1），
-    /// 成功后同步索引、旁路落 `memories.rolled_back`，最后重嵌向量（一律重嵌，
-    /// 失败仅 warn；失败语义与并发窗口见 docs/architecture.md）。
+    /// 回滚到指定版本：store 在同一事务里快照旧行、整体覆盖并落
+    /// `memories.rolled_back`（写不进去则回滚失败），成功后同步索引、最后重嵌
+    /// 向量（一律重嵌，失败仅 warn；失败语义见 docs/architecture.md）。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
-        let before = self.store.memories().get_memory_quiet(id).await?;
         let mem = self
             .store
             .memories()
             .rollback_memory(id, version_no, actor)
             .await?;
         self.hooks.sync_index(&mem);
-        self.audit_event(
-            EVENT_MEMORIES_ROLLED_BACK,
-            actor,
-            serde_json::json!({
-                "memory_id": mem.id,
-                "version_no": version_no,
-                "from_status": before.as_ref().map(|m| m.status.as_str()),
-                "to_status": mem.status.as_str(),
-            }),
-        )
-        .await;
         // 回滚是一次内容写，写后重嵌向量（对称落点：PATCH / edit 提案应用）。
-        // 一律重嵌、不拿事务前的读当「内容变没变」的前像——窗口里插进来的写
-        // 会让它误判。排在索引同步与审计事件之后：重嵌是这里唯一的外部 I/O
-        // （嵌入客户端缺省总超时 60 秒），端点挂着时索引一致与审计留痕不受它
-        // 拖累（见 docs/architecture.md）
+        // 一律重嵌、不比前后内容（旧快照当不了「内容变没变」的前像）。排在索引
+        // 同步之后：重嵌是这里唯一的外部 I/O（审计事件已在回滚事务里落定；嵌入
+        // 客户端缺省总超时 60 秒），端点挂着时索引一致不受它拖累（见 docs/architecture.md）
         if let Err(e) = self.hooks.embed_memory(&mem.id).await {
             tracing::warn!(memory_id = %mem.id, error = %e,
                 "re-embed after rollback failed; vector stays at the pre-rollback content \
