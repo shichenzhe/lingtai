@@ -2175,11 +2175,12 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
         body.contains("JSON.stringify({ expected_latest_version: expected })"),
         "rollbackTo 的请求体须带调用方传入的期望值：{body}"
     );
+    // 钉到 409 分支的连续字面：函数体开头的令牌设防块里也有一句 return false;，按子串逐个查会漏掉
+    // 「409 之后回 true」
     assert!(
-        body.contains("if (e.status !== 409) throw e;")
-            && body.contains("message(t(\"mem.rb.stale\"), false);")
-            && body.contains("await reload();")
-            && body.contains("return false;"),
+        body.contains(
+            "if (e.status !== 409) throw e;\n    message(t(\"mem.rb.stale\"), false);\n    await reload();\n    return false;"
+        ),
         "rollbackTo 对 409 须提示并重读本行并回 false（入口据此不出成功提示）、其它错误照常上抛：{body}"
     );
     // 两个入口都在弹确认框之前取期望值，取值到弹框之间没有 await——确认正文与令牌对照的是
