@@ -99,6 +99,7 @@ impl PgStore {
         .await
         .context("scan stale vectors")
     }
+
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行（文本
     /// 解析失败或长度与 dim 不符）跳过——向量是可重建缓存，不阻断检索。
     pub(crate) async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
