@@ -32,7 +32,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | 面 | 数 |
 |---|---|
 | Crate | 12 个（`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`）+ 1 个集成目录 |
-| 核心表 | 19 张（migrations v1..v30、PG 链 v1..v31——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
+| 核心表 | 19 张（migrations v1..v31、PG 链 v1..v32——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 79 个 route 项（99 个 method handler） |
 | Web UI | `/app` 静态工作台（21 页；JS 模块走 REST，无构建链） |
 | MCP | 10 个工具（wire 冻结）+ 可选的原生 skills 面（缺省关） |
@@ -350,7 +350,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 
 ## 3. 数据模型（存什么）
 
-数据模型共十九张核心表：§3.1 给出清单、ER 骨架与权威 DDL，§3.2 是迁移账 v1..v30，§3.3 是记忆生命周期与状态机。原始层的生命周期治理（transcripts 保留、记忆 TTL、不可信隔离、到期触发）随提炼线记在 §7.8。
+数据模型共十九张核心表：§3.1 给出清单、ER 骨架与权威 DDL，§3.2 是迁移账 v1..v31，§3.3 是记忆生命周期与状态机。原始层的生命周期治理（transcripts 保留、记忆 TTL、不可信隔离、到期触发）随提炼线记在 §7.8。
 
 ### 3.1 十九张核心表（SQLite DDL 权威形态，PG 同形）
 
@@ -600,10 +600,11 @@ conflicts (                       -- v22：矛盾裁决队列
 
 - SQLite 侧：`mem_vec` vec0 虚表（v5 迁移建，维度 = open 时锁定的 DEFAULT_DIMS=1024，即 bge-m3 的维度）。
 - PG 侧：`memory_vectors`（v4）+ HNSW 索引。
+- 向量行的内容哈希（2026-12-23 起）：每个向量行记得自己是给哪一份内容算的——SQLite 旁表 `mem_vec_hash(memory_id, content_hash)`（v31；vec0 虚表加不了列），PG `memory_vectors.content_hash` 可空列（其 v32）。哈希 = 该行 `title`（NULL 当空串）+ 空行 + `body` 原样的 sha256；PG 的掉队扫描在 SQL 里用核心函数镜像同一算式（正文不出库），SQLite 沿哈希表逐行重算。两道消费：①重嵌落库是条件写——读行与落库之间隔着一次嵌入调用，该行此刻的 title / body 与读到的不逐字相同（被改写、被删除）就不写，后写者自己的重嵌才是正解；②回填除了补缺行，还重算「带哈希、哈希对不上当前内容」的掉队向量。没有哈希的向量行（升级前写入的、直接种出的）来历不明，回填不动——要全库重算用 `lingtai embed --force`。
 - 段向量（transcript 检索通道，§6.6）：SQLite `transcript_vec` vec0（v23）；PG `transcript_vectors` + HNSW（其 v23）。向量行只对在场且未清理的段行写——采集联动与回填共用同一个「只写活行」的写入口：手里的旧记录若按旧 id 写回会凭空造出占位行，SQLite 形态下整批底账解码随之失败。缺行回填按 id 游标分页、从不覆盖已有向量；覆盖是 `lingtai embed --force` 的事。
 - PG 全文（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）。tantivy 逃生舱模式跳过 DDL 但版本账照记 9，中途切 pg_search 由 connect 自愈补建。段索引的对应物是 **PG 专属 v24** `idx_transcripts_bm25 ON transcripts USING bm25 ((id::pdb.literal), (content::pdb.jieba), owner, untrusted, session_id)`——同款仅 pg_search 规则；sqlite 段 BM25 形态恒走门面 tantivy `TranscriptIndexer`。
 
-### 3.2 迁移账 v1..v30（PG 链 v1..v31——PG 专属的 v9/v24 只落该侧；v10 起重新对齐，v25 起 PG 链再领先一步）
+### 3.2 迁移账 v1..v31（PG 链 v1..v32——PG 专属的 v9/v24 只落该侧；v10 起重新对齐，v25 起 PG 链再领先一步）
 
 | 版本 | 内容 |
 |---|---|
@@ -637,6 +638,7 @@ conflicts (                       -- v22：矛盾裁决队列
 | v28 | memories 加 `occurred_at` 业务发生时间列（PG 侧落 v29）——这条记忆所述的事发生或被得知的时刻；RFC3339，NULL = 缺值（读出与 `since`/`until` 谓词回落 `created_at`）。纯加列、零回填、`column_exists` 守卫幂等；不建索引。 |
 | v29 | handoffs 加团队池形态（PG 侧落 v30）：`to_user` 去 NOT NULL（可空——池单改携带 `to_team`）+ `to_team` 列（完整 `team:<code>` scope 形态）+ 覆盖池单支的 `idx_handoffs_team(to_team, status)`。SQLite 走 v16 式表重建（ALTER 去不掉 NOT NULL；既有十六列清单一个不落、单事务、`column_exists(to_team)` 守卫幂等）；PG 是一对普通 ALTER。v13 基线本体两后端同落新形态（新库直建新形态，自愈探针重放同形）。存量行全有 `to_user`——零漂移。 |
 | v30 | memories 加 `pinned` 置顶位列（PG 侧落 v31）——人显式置顶的常驻档（见 §3.6）：SQLite `INTEGER NOT NULL DEFAULT 0`、PG `BOOLEAN NOT NULL DEFAULT FALSE`。纯加列、零回填、`column_exists` 守卫幂等（仿 v28——新库基线建表已含该列，自愈探针重放同一 ALTER）；存量行取缺省 0——零漂移；不建索引。 |
+| v31 | 向量内容哈希（PG 侧落 v32）：SQLite 建 `mem_vec_hash` 表（`memory_id` 主键、外键级联删、`content_hash`），PG 给 `memory_vectors` 加可空列 `content_hash`。纯建表 / 加列、零回填——存量向量行不带哈希、按来历不明处理；`table_exists` / 列探针守卫幂等；purge 不必改（外键级联）。语义见 §3.1「向量与索引存储」。 |
 
 SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。
 
@@ -657,6 +659,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - v28 memories.occurred_at（PG v29）：同款——列探针缺失即重放 additive ALTER（行数据不动；补列恒 NULL = 发生时间回落创建时间）。
 - v29 handoffs to_team（PG v30）：列探针缺失即重放迁移——PG 重放 additive ALTER、SQLite 重放 v16 式表重建（两侧行数据不动；补回的 `to_team` 为 NULL，即定向单）。
 - v30 memories.pinned（PG v31）：列探针缺失即重放 additive ALTER（行数据不动；补回的 `pinned` 取缺省 0，即未置顶）。
+- v31 `mem_vec_hash`（PG v32 `memory_vectors.content_hash`）：表 / 列探针缺失即重放 v31 补建——补回的是空表 / 全 NULL 列，既有向量行自此按「来历不明」处理（回填不动；要全库重记哈希用 `lingtai embed --force`）。
 - v17 `user_tokens.expires_at` / v20 `transcripts.purged_at` / v21 `memories.expires_at`（含 `idx_memories_ttl`）/ v22 `transcripts.untrusted` + conflicts 表 / v23 段向量（SQLite `transcript_vec`、PG `transcript_vectors` + HNSW）/ v24 users 档案列 `display_name` / `email`（PG v25）/ v25 `memories.trigger_at` + `fired_at`（含 `idx_memories_due`；PG v26）：列探针缺失即重放 additive ALTER，表探针缺失即重放 CREATE——行数据不动（补回的触发列为 NULL，即该行回落为普通记忆；补建的向量由索引联动回填）。
 - 探针粒度是「表在场」或「列在场」：表在场而索引被单独 DROP 的不会被重建（`idx_edges_dst`、`idx_handoffs_*`、`idx_memories_ttl`、`idx_memories_due` 皆然）——只有 v10 探测自身索引，外加 v9 下的 pg_search 一对。
 - **无探针**（下列位置的对象被 DROP 不自愈）：SQLite v26 / PG v27 的 `idx_events_kind_at` 索引；PG 的 users 档案列（其 v25）；两后端的 `scope_meta.note`。
@@ -1547,7 +1550,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - LDAP 37/38 计数基准差（EX-7）与 architecture.zh-CN 超清单（EX-8）维持 informational 记录；agent-memory-hub spec §12.20 孤悬属过程档案历史不回改（EX-9）；
   - 测试文件编号面（~1807 处，EX-10）不在「生产代码无编号注释残留」验收射程内，仅触碰区就地清；store `redact_dsn` 保持 pub（生产消费实证 >0，EX-11）；examples/generate_devqa.rs 2077 行非生产 crate 代码（EX-12）；
   - 文本截断原语单源 `lingtai_types::text`（`truncate_chars`/`truncate_chars_ellipsis` 两语义族）；lingtai-llm 与 lingtai-ingest 各保留一处本地镜像（零 workspace 依赖/独立叶两依赖红线，注释留单源指针）。
-- **归档行：恢复是回滚，「已应用」读自版本链**（2026-12-21 起，归档行的恢复入口批次）：状态面拒绝 `archived → active`（422），Web UI 详情页归档行上的「恢复」回滚到最新一条非归档快照——会连同置顶位一起撤回归档后的编辑（确认框列出），dream 归档的行会被下一轮 upgrade 重归档（该面没有翻案记忆——merge 面有 `filter_rejected`；置顶是唯一豁免——确认框警示）；回滚落 `memories.rolled_back` 审计事件（2026-12-22 起——`{memory_id, version_no, from_status, to_status}`，事务提交后写，写失败仅记日志，版本链仍是原子事实源；`from_status` 取回滚事务之前的静读取——读与事务之间落进的写会让事件记成读到的状态，admin 频次的窗口，事务内落的版本链快照带真实前态）；回滚成功后重嵌向量（2026-12-22 起——一律重嵌、不比前后内容：事务之前的静读取当不了「内容变没变」的前像，窗口里插进来的写会让它误判；纯状态回退也调、向量不变〔嵌入确定时〕；重嵌排在索引同步与审计事件之后——它是回滚里唯一的外部 I/O〔嵌入客户端缺省总超时 60 秒〕，端点挂着时索引一致与审计留痕不受它拖累；嵌入失败——含向量写入被维度守卫拒绝——只 warn：行原本有向量的停在回退前内容〔回填只补没有向量的行、修不了它——再对这一行写一次内容或 `lingtai embed --force` 才重算〕，原本没有向量的等下次回填；内容写后的向量只是尽力收敛到当前内容——两次内容写在同一次嵌入的时长内交错时，后写者的重嵌可能先落〔PATCH / 提案应用 / upsert-by-source 共有的存量竞争〕；此前回滚不重嵌，向量停在编辑后的内容）；恢复请求不带「仍为归档态」的前置条件。「已应用」= 提案行版本链里有 apply 事务落的快照（reason `"proposal applied"`——保留 reason，通用状态路径拒绝）；已应用的提案行既不出「恢复」、也不提供会离开归档态的版本链回滚（REST 回滚端点本身不拦），经版本链手动回滚到待审再被驳回的行仍读作「已应用」。列表页没有终态标注（那里没有版本链数据）。events 表对 writer 只开放 writer 自有的 kind：2026-12-22 起 `POST /api/capture` 拒绝首个点分段落在服务端自有的事件域里的非 transcript kind（种类目录的域表——按域表派生，目录里还没有的同域 kind 同样拒），`400` 零写入，对任何请求者一致；比对逐字节，`Memories.rolled_back` 落库为 writer 自有 kind、任何读面都不会把它当成服务端事件。拒绝不留逐请求痕——不落事件、不打日志，缺省配置下只有路由 × 状态的指标计数（与 `lt:` 指针拒绝同口径）。判定在采集 handler 里；`kind_catalog.rs` 的调用点唯一用例是文本绊线（调用、引用两张清单），不是类型级保证——绕开 `capture_event` 直接写 `events` 的路径不在它的面上，新开这类路径须自带同一判定。规则之前落库的伪造行留在底账里——审计行当线索、版本链当事实。
+- **归档行：恢复是回滚，「已应用」读自版本链**（2026-12-21 起，归档行的恢复入口批次）：状态面拒绝 `archived → active`（422），Web UI 详情页归档行上的「恢复」回滚到最新一条非归档快照——会连同置顶位一起撤回归档后的编辑（确认框列出），dream 归档的行会被下一轮 upgrade 重归档（该面没有翻案记忆——merge 面有 `filter_rejected`；置顶是唯一豁免——确认框警示）；回滚落 `memories.rolled_back` 审计事件（2026-12-22 起——`{memory_id, version_no, from_status, to_status}`，事务提交后写，写失败仅记日志，版本链仍是原子事实源；`from_status` 取回滚事务之前的静读取——读与事务之间落进的写会让事件记成读到的状态，admin 频次的窗口，事务内落的版本链快照带真实前态）；回滚成功后重嵌向量（2026-12-22 起——一律重嵌、不比前后内容：事务之前的静读取当不了「内容变没变」的前像，窗口里插进来的写会让它误判；纯状态回退也调、向量不变〔嵌入确定时〕；重嵌排在索引同步与审计事件之后——它是回滚里唯一的外部 I/O〔嵌入客户端缺省总超时 60 秒〕，端点挂着时索引一致与审计留痕不受它拖累；嵌入失败——含向量写入被维度守卫拒绝——只 warn：行原本有向量的停在回退前内容，直到下一次回填——2026-12-23 起向量行带内容哈希，回填按哈希认出它掉队、重算〔回填此前只补没有向量的行、修不了它；升级前写入的向量不带哈希、不重算——要清它们用 `lingtai embed --force`〕，原本没有向量的等下次回填；重嵌落库时比对内容——2026-12-23 起读行与落库之间该行被改写或删除就不写〔此前无条件覆盖：两次内容写在同一次嵌入的时长内交错时，先写者迟到的结果可能后落——PATCH / 提案应用 / upsert-by-source 共有〕；此前回滚不重嵌，向量停在编辑后的内容）；恢复请求不带「仍为归档态」的前置条件。「已应用」= 提案行版本链里有 apply 事务落的快照（reason `"proposal applied"`——保留 reason，通用状态路径拒绝）；已应用的提案行既不出「恢复」、也不提供会离开归档态的版本链回滚（REST 回滚端点本身不拦），经版本链手动回滚到待审再被驳回的行仍读作「已应用」。列表页没有终态标注（那里没有版本链数据）。events 表对 writer 只开放 writer 自有的 kind：2026-12-22 起 `POST /api/capture` 拒绝首个点分段落在服务端自有的事件域里的非 transcript kind（种类目录的域表——按域表派生，目录里还没有的同域 kind 同样拒），`400` 零写入，对任何请求者一致；比对逐字节，`Memories.rolled_back` 落库为 writer 自有 kind、任何读面都不会把它当成服务端事件。拒绝不留逐请求痕——不落事件、不打日志，缺省配置下只有路由 × 状态的指标计数（与 `lt:` 指针拒绝同口径）。判定在采集 handler 里；`kind_catalog.rs` 的调用点唯一用例是文本绊线（调用、引用两张清单），不是类型级保证——绕开 `capture_event` 直接写 `events` 的路径不在它的面上，新开这类路径须自带同一判定。规则之前落库的伪造行留在底账里——审计行当线索、版本链当事实。
 
 **远期候选**：
 
