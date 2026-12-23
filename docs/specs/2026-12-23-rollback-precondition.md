@@ -18,7 +18,7 @@
 10. **可选请求体没有现成惯例**：仓库里没有 `Option<Json<T>>` 的先例——axum 0.8.9（`Cargo.lock`）的这个提取器对任何拒收都给 `None`，畸形体会被当成「不带键」静默放过，这里不能用。带必填体的面用 `Result<Json<T>, JsonRejection>` 收拒收；取原始字节的面用 `axum::body::Bytes`（`api/handoffs.rs:783`、`:858`、`api/users.rs:936`）。
 11. **版本链是完整的变更计数**：`GET /api/memories/{id}/versions` 升序返回整条链、不截断（`pg/memories.rs:410-431`、`sqlite/memories.rs:417-427`；handler `api/memories.rs:677-712`）。会改行且进版本链的写都经 `snapshot_old_version`：`update_memory`（PATCH / 置顶 / 按来源落库的更新分支）、`set_status`、`apply_memory_proposal`、`resolve_conflict`、回滚。fire / ack、重嵌、`last_accessed_at` 不进链——它们也不在回滚的覆盖集里。
 12. **`rollback_memory(` 的调用点**：契约声明 1、两后端实现 2、两座 bridge（`pg/backend_bridge.rs:138-145`、`sqlite/backend_bridge.rs:260-270`）、`views.rs:155-162`、服务层 1、三个测试替身（`crates/lingtai-graph/tests/graph_hits.rs:994`、`crates/lingtai-mcp/tests/direct.rs:1389`、`crates/lingtai-memory/tests/hybrid.rs:5398`）、store 用例 19 处（`dual_tests/rollback_audit.rs` 11、`dual_tests/memories.rs` 3、`dual_tests/occurred_at.rs` 2、`dual_tests/pinned.rs` 2、`sqlite/tests/schema_status.rs` 1）。门面 / 服务层的 `rollback(` 共 27 行（`git grep -n "\.rollback(" -- crates`，不含 store 用例）：REST handler 那一行改调新方法，其余 26 行不动。
-13. **要随动的文档句**：`docs/architecture.md:1638`（「a restore request carries no "still archived" precondition」「the REST rollback endpoint itself does not refuse」）、`docs/architecture.zh-CN.md:1554`（「REST 回滚端点本身不拦」）、`docs/api.md:112` 与 `docs/api.zh-CN.md:112` 的「版本与回滚」段、`CLAUDE.md` 的「回滚留痕」一条、`docs/frozen-contracts.md`（契约条目到第 21 条）。
+13. **要随动的文档句**：`docs/architecture.md:1638`（「a restore request carries no "still archived" precondition」「the REST rollback endpoint itself does not refuse」）、`docs/architecture.zh-CN.md:1554`（「REST 回滚端点本身不拦」）、`docs/api.md:112` 与 `docs/api.zh-CN.md:112` 的「版本与回滚」段、`CLAUDE.md` 的「回滚留痕」一条、`docs/frozen-contracts.md`（契约条目到第 23 条）。
 14. **浏览器套件**：`scripts/ui-verify/suite-pages.cjs:633-900` 的 8e 段已经覆盖恢复与终局的页面行为，断言的是请求 URL 与应答状态码，不看请求体。
 
 ## 二、设计
@@ -43,7 +43,7 @@
 4. **服务层 / 门面**：`MemoryService::rollback_with_expectation(id, version_no, actor, expected_latest_version)` 与门面同名方法；`rollback` 转调 `None`（既有 26 行调用零改动）。负数 → `CoreError::Invalid`（400）：它不可能是任何调用方「看到过」的版本号，是请求写错了而不是视图过期。
 5. **REST**：handler 加 `body: axum::body::Bytes`。空 body → `None`（既有调用方零改动——详情页两处 POST 现在就不带体）；非空 body 必须能解成 `{ "expected_latest_version": <integer> }`，解不了 → 400 `invalid rollback body: …`——**不静默忽略**，忽略会让调用方以为前置条件生效了（批 N 四级对 `expected_target_pinned` 落到通用路径时的同一条理由）；未知键沿 serde 缺省忽略（仓库惯例）。判定次序：鉴权与按条目 scope 判 Admin（既有）→ 解析 body → 调服务层。
 6. **详情页**：两个入口（「恢复」、版本链「回滚到此版」）共用一个 `rollbackTo(versionNo)`——请求体带 `expected_latest_version`，值取页面已有的版本链上的最大 `version_no`（目标版本号也取自同一条链，两者恒一致）；409 → 轻提示并重读本行，不出「已恢复 / 已回滚」提示；其它错误照常上错误横幅（留在旧页面上的已应用行点回滚 → 422 的文案出现在横幅里）。新 i18n 键 `mem.rb.stale`（zh / en 两表）。
-7. **文档随动**：`docs/api.md` 与 `docs/api.zh-CN.md` 的「版本与回滚」段（请求键、两种拒绝、次序）、`docs/architecture.md` 与 `docs/architecture.zh-CN.md` 归档行那一条的两句、`docs/frozen-contracts.md` 记第 22 条（additive 键 + 一处 wire 收紧）、`CLAUDE.md`「回滚留痕」补半句、`docs/testing.md` 两语（全量标准、预期计数、浏览器套件条数）。
+7. **文档随动**：`docs/api.md` 与 `docs/api.zh-CN.md` 的「版本与回滚」段（请求键、两种拒绝、次序）、`docs/architecture.md` 与 `docs/architecture.zh-CN.md` 归档行那一条的两句、`docs/frozen-contracts.md` 与 `docs/frozen-contracts.zh-CN.md` 记第 24 条（additive 键 + 一处 wire 收紧）、`CLAUDE.md`「回滚留痕」补半句、`docs/testing.md` 两语（全量标准、预期计数、浏览器套件条数）。
 
 ## 三、边界
 
