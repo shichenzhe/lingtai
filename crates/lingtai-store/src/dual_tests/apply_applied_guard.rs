@@ -1,0 +1,417 @@
+//! apply 事务处「已应用」守卫的双后端等价用例：链上有应用快照的 pending 提案行不再被批准
+//! （批 N 二十一级落地前经 REST 回到在途的存量），提案行 / 目标行 / 两条版本链都不动。
+//! 设计见 docs/specs/2026-12-23-apply-applied-guard.md §二。
+
+use super::harness::*;
+use crate::backend::StoreBackend;
+use lingtai_types::model::{CoreError, Memory, MemoryStatus};
+use lingtai_types::reasons::{
+    DEPRECATE_PROPOSAL_APPLY, EDIT_PROPOSAL_APPLY, PROPOSAL_ROW_ARCHIVED,
+};
+use std::sync::Arc;
+
+/// 守卫的文案标记（期望值另行断言）；回滚守卫那条文案的标记——两条不得混用。
+const REAPPLY_MARK: &str = "cannot be applied again";
+const ROLLBACK_MARK: &str = "cannot be rolled back";
+
+/// active 的目标行（提案只作用于 active 目标）。
+async fn active_target(b: &dyn StoreBackend) -> Memory {
+    let mut seed = nm("已应用守卫的夹具：目标行的原始正文");
+    seed.status = MemoryStatus::Active;
+    b.add_memory(&seed).await.unwrap()
+}
+
+/// 直改库把一条归档的提案行翻回 pending：批 N 二十一级落地前经 REST 回到在途的行就是这个
+/// 形态——状态列是 pending、指针还在、链上留着应用快照。现在写面上没有这条路（回滚守卫
+/// 拒、通用状态路径拒 `archived → X`），只有直接改库做得到。
+async fn revive(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, id: &str) {
+    match b.as_ref().backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.execute(
+                "UPDATE memories SET status = 'pending' WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query("UPDATE memories SET status = 'pending' WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        other => panic!("unknown backend {other}"),
+    }
+}
+
+/// 生成并应用一条 edit 提案，返回（提案行，应用后的目标行）。
+async fn applied_edit(b: &dyn StoreBackend) -> (Memory, Memory) {
+    let t = active_target(b).await;
+    let p = b
+        .propose_memory_edit(&t.id, &patch_of("已应用守卫的夹具：提案要写进目标的正文"))
+        .await
+        .unwrap();
+    let target = b
+        .apply_memory_proposal(&p.id, "human:rev", EDIT_PROPOSAL_APPLY, None)
+        .await
+        .unwrap();
+    (p, target)
+}
+
+fn is(e: &anyhow::Error, want: fn(&CoreError) -> bool) -> bool {
+    e.downcast_ref::<CoreError>().is_some_and(want)
+}
+
+/// 断言是守卫的拒绝：`IllegalTransition`、带新文案的标记、不是回滚守卫那条。
+fn rejected(e: anyhow::Error, name: &str) {
+    assert!(
+        is(&e, |x| matches!(x, CoreError::IllegalTransition(_))),
+        "[{name}] 应是 IllegalTransition：{e:#}"
+    );
+    assert!(
+        e.to_string().contains(REAPPLY_MARK),
+        "[{name}] 应是已应用守卫的文案：{e:#}"
+    );
+    assert!(
+        !e.to_string().contains(ROLLBACK_MARK),
+        "[{name}] 不得答回滚守卫那条文案：{e:#}"
+    );
+}
+
+/// 复活到在途的 edit 提案再被批准 → IllegalTransition（新文案）：提案行、提案链、目标行、
+/// 目标链都不动；带置顶期望键的调用同样被拒。
+#[tokio::test]
+async fn a_revived_applied_proposal_is_not_applied_again() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let (p, target) = applied_edit(b.as_ref()).await;
+        revive(b, h._dir.path(), &p.id).await;
+        let row = b.get_memory_quiet(&p.id).await.unwrap();
+        assert_eq!(
+            row.as_ref().unwrap().status,
+            MemoryStatus::Pending,
+            "[{name}] 夹具：提案行回到在途"
+        );
+        let chain = b.list_versions(&p.id).await.unwrap();
+        assert_eq!(
+            (chain.len(), chain[0].2.as_deref()),
+            (1, Some(PROPOSAL_ROW_ARCHIVED)),
+            "[{name}] 夹具：链上恰一条应用快照"
+        );
+        let target_chain = b.list_versions(&target.id).await.unwrap().len();
+
+        for expected in [None, Some(false)] {
+            let err = b
+                .apply_memory_proposal(&p.id, "human:bob", EDIT_PROPOSAL_APPLY, expected)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("[{name}] 复活到在途的提案再批准应被拒"));
+            rejected(err, name);
+        }
+        assert_eq!(
+            b.get_memory_quiet(&p.id).await.unwrap(),
+            row,
+            "[{name}] 提案行不动"
+        );
+        assert_eq!(
+            b.list_versions(&p.id).await.unwrap().len(),
+            1,
+            "[{name}] 提案链不动"
+        );
+        assert_eq!(
+            b.list_versions(&target.id).await.unwrap().len(),
+            target_chain,
+            "[{name}] 目标链不动"
+        );
+        assert_eq!(
+            b.get_memory_quiet(&target.id).await.unwrap(),
+            Some(target),
+            "[{name}] 目标行不动"
+        );
+    }
+}
+
+/// deprecate 提案同理：应用后目标已是 conflict，复活的提案行再批准会把目标再写一遍。
+#[tokio::test]
+async fn a_revived_applied_deprecation_is_not_applied_again() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let t = active_target(b.as_ref()).await;
+        let p = b
+            .propose_memory_deprecation(&t.id, "已应用守卫的夹具：下线提案的理由")
+            .await
+            .unwrap();
+        let target = b
+            .apply_memory_proposal(&p.id, "human:rev", DEPRECATE_PROPOSAL_APPLY, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            target.status,
+            MemoryStatus::Conflict,
+            "[{name}] 夹具：目标已置 conflict"
+        );
+        revive(b, h._dir.path(), &p.id).await;
+        let row = b.get_memory_quiet(&p.id).await.unwrap();
+        let target_chain = b.list_versions(&target.id).await.unwrap().len();
+
+        let err = b
+            .apply_memory_proposal(&p.id, "human:bob", DEPRECATE_PROPOSAL_APPLY, None)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("[{name}] 复活到在途的下线提案再批准应被拒"));
+        rejected(err, name);
+        assert_eq!(
+            b.get_memory_quiet(&p.id).await.unwrap(),
+            row,
+            "[{name}] 提案行不动"
+        );
+        assert_eq!(
+            b.list_versions(&p.id).await.unwrap().len(),
+            1,
+            "[{name}] 提案链不动"
+        );
+        assert_eq!(
+            b.list_versions(&target.id).await.unwrap().len(),
+            target_chain,
+            "[{name}] 目标链不动"
+        );
+        assert_eq!(
+            b.get_memory_quiet(&target.id).await.unwrap(),
+            Some(target),
+            "[{name}] 目标行不动"
+        );
+    }
+}
+
+/// 链上没有应用快照的 pending 提案照常被批准：驳回后恢复的那一种——链上有归档快照、没有
+/// 保留 reason。
+#[tokio::test]
+async fn a_restored_rejected_proposal_still_applies() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let t = active_target(b.as_ref()).await;
+        let p = b
+            .propose_memory_edit(&t.id, &patch_of("已应用守卫的夹具：驳回后又恢复的提案正文"))
+            .await
+            .unwrap();
+        b.set_status(
+            &p.id,
+            MemoryStatus::Archived,
+            "human:rev",
+            "rejected by reviewer",
+        )
+        .await
+        .unwrap();
+        let restored = b
+            .rollback_memory(&p.id, 1, "human:bob", None)
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] 未应用过的提案行可以恢复：{e:#}"));
+        assert_eq!(
+            restored.status,
+            MemoryStatus::Pending,
+            "[{name}] 夹具：提案行回到在途"
+        );
+        let chain = b.list_versions(&p.id).await.unwrap();
+        assert_eq!(chain.len(), 2, "[{name}] 夹具：驳回与恢复各落一条快照");
+        assert!(
+            !chain
+                .iter()
+                .any(|v| v.2.as_deref() == Some(PROPOSAL_ROW_ARCHIVED)),
+            "[{name}] 夹具：链上没有应用快照"
+        );
+
+        let target = b
+            .apply_memory_proposal(&p.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] 没应用过的提案照常批准：{e:#}"));
+        assert_eq!(
+            target.body, "已应用守卫的夹具：驳回后又恢复的提案正文",
+            "[{name}]"
+        );
+        let chain = b.list_versions(&p.id).await.unwrap();
+        assert_eq!(
+            (chain.len(), chain[2].2.as_deref()),
+            (3, Some(PROPOSAL_ROW_ARCHIVED)),
+            "[{name}] 批准后才落下应用快照"
+        );
+    }
+}
+
+/// 判定次序：行不是 pending 的仍答「not pending」，不带指针的行仍答「no proposal pointer」
+/// ——两条既有拒绝都在守卫之前。
+#[tokio::test]
+async fn the_guard_answers_after_the_pending_and_pointer_checks() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        // 已归档的已应用行
+        let (p, _) = applied_edit(b.as_ref()).await;
+        let err = b
+            .apply_memory_proposal(&p.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("[{name}] 归档的提案行不应被批准"));
+        assert!(
+            is(&err, |e| matches!(e, CoreError::IllegalTransition(_))),
+            "[{name}] 应是 IllegalTransition：{err:#}"
+        );
+        assert!(
+            err.to_string().contains("is not pending (got archived)"),
+            "[{name}] {err:#}"
+        );
+        assert!(
+            !err.to_string().contains(REAPPLY_MARK),
+            "[{name}] 归档行仍答既有的 not pending：{err:#}"
+        );
+
+        // 不带指针、链上却被人直插了应用快照的 pending 行：夹具先让它落一条快照（归档）
+        let seed = nm("已应用守卫的夹具：不带指针的普通行");
+        let plain = b.add_memory(&seed).await.unwrap();
+        b.set_status(
+            &plain.id,
+            MemoryStatus::Archived,
+            "human:rev",
+            "rejected by reviewer",
+        )
+        .await
+        .unwrap();
+        let sql = format!(
+            "INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at) \
+             SELECT memory_id, 2, snapshot, 'probe', '{PROPOSAL_ROW_ARCHIVED}', at \
+             FROM memory_versions WHERE memory_id = '{}' AND version_no = 1",
+            plain.id
+        );
+        match b.as_ref().backend_name() {
+            "sqlite" => {
+                let conn = rusqlite::Connection::open(h._dir.path().join("lingtai.db")).unwrap();
+                conn.execute(&sql, []).unwrap();
+            }
+            "postgres" => {
+                let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+                let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+                sqlx::query(&sql).execute(&pool).await.unwrap();
+                pool.close().await;
+            }
+            other => panic!("unknown backend {other}"),
+        }
+        revive(b, h._dir.path(), &plain.id).await;
+        let err = b
+            .apply_memory_proposal(&plain.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("[{name}] 不带指针的行不应被批准"));
+        assert!(
+            is(&err, |e| matches!(e, CoreError::IllegalTransition(_))),
+            "[{name}] 应是 IllegalTransition：{err:#}"
+        );
+        assert!(
+            err.to_string().contains("carries no proposal pointer"),
+            "[{name}] {err:#}"
+        );
+        assert!(
+            !err.to_string().contains(REAPPLY_MARK),
+            "[{name}] 无指针行仍答既有的 no pointer：{err:#}"
+        );
+    }
+}
+
+/// 出路：复活的行可以经通用路径归档，归档后再批准答「not pending」。
+#[tokio::test]
+async fn a_revived_proposal_can_still_be_archived() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let (p, _) = applied_edit(b.as_ref()).await;
+        revive(b, h._dir.path(), &p.id).await;
+        let out = b
+            .set_status(
+                &p.id,
+                MemoryStatus::Archived,
+                "human:rev",
+                "rejected by reviewer",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] 复活的行可以驳回：{e:#}"));
+        assert_eq!(out.status, MemoryStatus::Archived, "[{name}]");
+        let chain = b.list_versions(&p.id).await.unwrap();
+        assert_eq!(
+            (chain.len(), chain[0].2.as_deref(), chain[1].2.as_deref()),
+            (2, Some(PROPOSAL_ROW_ARCHIVED), Some("rejected by reviewer")),
+            "[{name}] 应用快照留在链上、驳回另落一条"
+        );
+        let err = b
+            .apply_memory_proposal(&p.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("[{name}] 归档后不应被批准"));
+        assert!(
+            err.to_string().contains("is not pending (got archived)"),
+            "[{name}] {err:#}"
+        );
+    }
+}
+
+/// 并发双发批准同一条提案恰一胜一败（批前保证，此前没有用例）：败者在归档步的条件 UPDATE 上
+/// 判负、整个事务回滚——目标链只多一条应用前快照、提案链恰一条应用快照。守卫加在读提案行之后、
+/// 不取锁，不改变这个结果。SQLite 由单连接互斥天然串行，PG 单臂。
+#[tokio::test]
+async fn concurrent_approvals_of_one_proposal_apply_it_once() {
+    let Some(case) = pg_only().await else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，并发双发批准用例跳过");
+        return;
+    };
+    let store = &case.store;
+    let mut seed = nm("已应用守卫的夹具：并发双发的目标行原始正文");
+    seed.status = MemoryStatus::Active;
+    let t = store.add_memory(&seed).await.unwrap();
+    let p = store
+        .propose_memory_edit(&t.id, &patch_of("已应用守卫的夹具：并发双发的提案正文"))
+        .await
+        .unwrap();
+    // 两臂各占一条池内连接（守卫占 1；connect 缺省池上限 4）；join! 让两事务真实交错
+    let (ra, rb) = tokio::join!(
+        store.apply_memory_proposal(&p.id, "human:a", EDIT_PROPOSAL_APPLY, None),
+        store.apply_memory_proposal(&p.id, "human:b", EDIT_PROPOSAL_APPLY, None),
+    );
+    let (winner, loser) = match (ra, rb) {
+        (Ok(w), Err(l)) | (Err(l), Ok(w)) => (w, l),
+        (Ok(_), Ok(_)) => panic!("并发双发批准不应两次都成功"),
+        (Err(a), Err(b)) => panic!("并发双发批准不应两次都失败：{a:#} / {b:#}"),
+    };
+    assert_eq!(winner.id, t.id);
+    assert_eq!(winner.body, "已应用守卫的夹具：并发双发的提案正文");
+    assert!(
+        is(&loser, |e| matches!(e, CoreError::IllegalTransition(_))),
+        "败者应是 IllegalTransition：{loser:#}"
+    );
+    assert!(
+        loser.to_string().contains("is not pending (got archived)"),
+        "{loser:#}"
+    );
+    let row = store.get_memory_quiet(&p.id).await.unwrap();
+    assert_eq!(row.as_ref().unwrap().status, MemoryStatus::Archived);
+    let pchain = store.list_versions(&p.id).await.unwrap();
+    assert_eq!(
+        (pchain.len(), pchain[0].2.as_deref()),
+        (1, Some(PROPOSAL_ROW_ARCHIVED)),
+        "提案链恰一条应用快照——败者的随事务回滚"
+    );
+    let tchain = store.list_versions(&t.id).await.unwrap();
+    assert_eq!(
+        (tchain.len(), tchain[0].1.as_str()),
+        (1, store_won_by(&pchain)),
+        "目标链只多一条应用前快照"
+    );
+    assert_eq!(
+        store.get_memory_quiet(&t.id).await.unwrap(),
+        Some(winner),
+        "目标行是胜者写的那一份"
+    );
+}
+
+/// 胜者的 actor：从提案链的应用快照上读（两臂 actor 不同）。
+fn store_won_by(pchain: &[(i64, String, Option<String>, String, String)]) -> &str {
+    &pchain[0].1
+}

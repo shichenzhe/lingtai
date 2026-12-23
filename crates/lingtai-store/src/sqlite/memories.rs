@@ -693,7 +693,7 @@ impl SqliteStore {
         Ok(row)
     }
 
-    /// 批准 apply：单事务——pending 校验 → 指针解析 → 同 scope 守卫 →
+    /// 批准 apply：单事务——pending 校验 → 指针解析 → 已应用守卫 → 同 scope 守卫 →
     /// archived 守卫 → 置顶前置条件 → 改写目标 → 提案行归档；各道的语义
     /// 与双后端等价口径见 docs/architecture.md §8.2。
     pub(crate) fn apply_memory_proposal(
@@ -720,6 +720,14 @@ impl SqliteStore {
                 "memory {proposal_id} carries no proposal pointer"
             )))
         })?;
+        // 已应用守卫：「已应用」的事实源在版本链（apply 事务归档提案行时落的保留 reason
+        // 快照），状态列回到 pending 不改这个事实——判在任何写入之前，且先于归档步自己
+        // 落应用快照。不取锁：能让链上多出应用快照的只有另一个 apply，它在归档步必判负
+        if chain_has_applied_snapshot(&tx, proposal_id)? {
+            return Err(
+                CoreError::IllegalTransition(applied_proposal_reapply_msg(proposal_id)).into(),
+            );
+        }
         let target = fetch_memory(&tx, &target_id)?
             .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
         // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
@@ -1068,6 +1076,15 @@ pub(crate) fn applied_proposal_final_msg(id: &str) -> String {
         "proposal {id} was already applied: it is final and cannot be rolled back to a \
          non-archived state (undo on the target row's version chain; a new change needs a \
          new proposal)"
+    )
+}
+
+/// 已应用的提案行再次被批准的拒绝文案（REST 422 body）：与
+/// [`applied_proposal_final_msg`] 同族——同一个事实、同一个去处，被拒的动作不同。
+pub(crate) fn applied_proposal_reapply_msg(id: &str) -> String {
+    format!(
+        "proposal {id} was already applied: it is final and cannot be applied again \
+         (undo on the target row's version chain; a new change needs a new proposal)"
     )
 }
 

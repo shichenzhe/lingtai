@@ -288,7 +288,7 @@ mod webhooks;
 
 // 跨 crate 消费面再导出（pg.rs 头部 use crate::sqlite::{...} 路径零改）
 pub(crate) use memories::{
-    SnapshotRow, Snapshoted, applied_proposal_final_msg, cross_scope_proposal_msg,
-    illegal_archived_msg, memory_snapshot_json, parse_snapshot_full, stale_pinned_msg,
-    stale_rollback_msg,
+    SnapshotRow, Snapshoted, applied_proposal_final_msg, applied_proposal_reapply_msg,
+    cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json, parse_snapshot_full,
+    stale_pinned_msg, stale_rollback_msg,
 };

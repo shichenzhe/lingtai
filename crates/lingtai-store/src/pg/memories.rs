@@ -742,6 +742,14 @@ impl PgStore {
                 "memory {proposal_id} carries no proposal pointer"
             )))
         })?;
+        // 已应用守卫：「已应用」的事实源在版本链（apply 事务归档提案行时落的保留 reason
+        // 快照），状态列回到 pending 不改这个事实——判在任何写入之前，且先于归档步自己
+        // 落应用快照。不取锁：能让链上多出应用快照的只有另一个 apply，它在归档步必判负
+        if chain_has_applied_snapshot(&mut tx, proposal_id).await? {
+            return Err(
+                CoreError::IllegalTransition(applied_proposal_reapply_msg(proposal_id)).into(),
+            );
+        }
         let target = fetch_memory_tx(&mut tx, &target_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;

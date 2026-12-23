@@ -4,6 +4,7 @@
 // 夹具助手族（harness/pg_only/pgsearch_only）的同源副本在
 // lingtai-memory tests/pg_facade（门面用例所需）——批 14 收敛 ----
 mod acl_team;
+mod apply_applied_guard;
 mod compliance;
 mod conflicts;
 mod entity_graph;

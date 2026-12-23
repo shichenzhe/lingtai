@@ -51,9 +51,10 @@ use crate::backend::{MemFilter, SearchHit};
 use crate::purge_ir::{PURGE_FULL_START, PURGE_OWNER_START, PURGE_TABLES_ORDER, purge_delete_sql};
 use crate::query_ir::Dialect;
 use crate::sqlite::{
-    SnapshotRow, Snapshoted, applied_proposal_final_msg, cross_scope_proposal_msg,
-    illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid, new_ulid,
-    parse_snapshot_full, seed_monotonic_event_ulid_db, stale_pinned_msg, stale_rollback_msg,
+    SnapshotRow, Snapshoted, applied_proposal_final_msg, applied_proposal_reapply_msg,
+    cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid,
+    new_ulid, parse_snapshot_full, seed_monotonic_event_ulid_db, stale_pinned_msg,
+    stale_rollback_msg,
 };
 use lingtai_types::model::{
     ConflictKind, ConflictRecord, ConflictResolution, ConflictStatus, CoreError,
