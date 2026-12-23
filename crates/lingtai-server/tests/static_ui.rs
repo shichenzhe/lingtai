@@ -2357,11 +2357,13 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
         ),
         "reload 须在加载失败后复位 loading、并在页面没有行可显示时渲染空态（字面标记：出口改写时同步这里）：{load}"
     );
-    // 失败要记下来（空态选文案的依据）再上抛；行读成功后清掉——重读失败而页面仍有旧行时不带上一次的错
+    // 失败要记下来（空态选文案的依据）再上抛
     assert!(
         load.contains("state.loadError = e;\n      throw e;"),
         "加载失败须记下错误对象再上抛（guard 照常弹横幅）（字面标记：改写时同步这里）：{load}"
     );
+    // 行读成功后清掉：loadError 只描述最近一次加载的结果——状态卫生；页面有行之后走不到空态分支，
+    // 这一句清不清都不改变画面
     assert!(
         load.contains("state.loadError = null;\n      state.loading = false;\n      render();"),
         "加载成功须清掉记下的错误（字面标记：改写时同步这里）：{load}"
