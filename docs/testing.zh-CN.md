@@ -1054,6 +1054,7 @@ colima dev profile 上：
 - **全量红但失败用例单跑绿 → 环境态假红，按序查两个根因**：① **并行线 schema 撞库**（最常见）——共享测试库被并行开发线的更新 schema 升级，报错形态为 connect 即拒 + 「库由更新版本的 LingTai 创建（schema_migrations 最大版本=N），当前程序仅支持 schema v<N」；对策 = **建专用副本库 + DSN env 覆盖跑**，勿降级共享库——并行线在用。② 守卫锁滞留窗（40+ 分钟）——清 `lingtai%` 库 idle 后端（`pg_terminate_backend`）后等窗或重跑。
 - 本机 8420 已有 serve 在跑时，doctor / auth 类 serve e2e 用例假红（401 形态）——跑全量前先停本机 serve。
 - 中断重跑前先清 `lingtai%` 库的 idle 客户端后端（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。
+- 改库版本账的用例（配方锁）在独立新库上跑（`crates/lingtai-store/src/dual_tests/pg_connect.rs` 的 `fresh_db`），不在共享测试库上做——进程在窗口里被杀会让共享库的账停在旧版本，之后的 PG 用例全部拒连。批次升 schema 版本之后，先把该批升级须知里的手工配方用到两个共享测试库上（先确认没人在用）——在那之前新代码连不上它们。
 - PG 测试夹具的字段序是有意为之：`Harness` / `PgCase` 必须 store 在前、guard 在后（`crates/lingtai-store/src/test_support.rs`）。struct 字段按声明序 drop，池（守卫会话的持有者）先于 `PG_GUARD` 释放，半开连接的滞后窗口被推出互斥区外；解构出来的局部变量则逆序 drop——原先的 tuple 返回形态因此换成了 `PgCase` struct。勿改回 tuple 解构。
 - eval `wire_e2e` 的临时 serve 取号（`serve_infra.rs` 的 `free_port`：bind `:0` 取号、释放、再绑）与子进程绑定之间，端口可能被别的连接占走——起服统一走 `spawn_serve`：日志显示端口被占就换号重试（最多三次），子进程提前退出即判、不盲等就绪上限；三次都被占或别的启动失败会带着 `serve.log` 尾部报错，那种红按报错排查，不当瞬态处理。
 - 首连引导锁的两条真库用例（lingtai-store `dual_tests/pg_connect.rs`）不写共享测试库：并发首连那一条每轮建**独立临时库**（`lingtai_test_boot_<轮次>_<进程号>`，跑完 `DROP DATABASE … WITH (FORCE)`），等锁超时那一条只在指向 DSN 库的普通连接上持有咨询锁；并发用例清一色走不持守卫锁的连接形态（守卫键是固定常量，取锁会与同库并行用例互斥）。引导锁等锁窗口在用例里显式传参，不要用 `LINGTAI_TEST_BOOT_LOCK_WAIT_MS` 全局改——它会连带缩小并行用例的窗口。
