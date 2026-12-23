@@ -91,6 +91,8 @@ impl Respond for TextEmbeddings {
             .expect("嵌入请求的 input[0] 是字符串")
             .to_string();
         self.texts.lock().unwrap().push(text.clone());
+        // 先读扣住时长、后置 hit：主线程见到 hit 之后再改扣住时长，不会漏掉这一条请求
+        let hold_ms = self.hold_ms.load(Ordering::SeqCst);
         self.hit.store(true, Ordering::SeqCst);
         if self.fail.load(Ordering::SeqCst) {
             return ResponseTemplate::new(500);
@@ -103,7 +105,7 @@ impl Respond for TextEmbeddings {
             .set_body_json(json!({
                 "data": [{"index": 0, "embedding": vector}]
             }))
-            .set_delay(Duration::from_millis(self.hold_ms.load(Ordering::SeqCst)))
+            .set_delay(Duration::from_millis(hold_ms))
     }
 }
 
@@ -703,9 +705,9 @@ async fn proposal_apply_keeps_the_apply_when_the_reembed_fails() {
     }
 }
 
-/// 内容写交错：先写者的重嵌还扣在嵌入端点上时，第二次内容写整个做完（它的重嵌照常
-/// 落库）；放行后先写者迟到的结果不覆盖后写者内容的向量——落库口比对内容，不符不写。
-/// 放行后向量对得上当前内容，掉队扫描不列它（矩阵）。
+/// 内容写交错：回填重算掉队行（内容已是第二版）的请求还扣在嵌入端点上时，第二次内容写
+/// 整个做完（它的重嵌照常落库）；放行后回填迟到的结果不覆盖后写者内容的向量——落库口
+/// 比对内容，不符不写，回填也不把输掉的这一次记成已嵌入（矩阵）。
 #[tokio::test]
 async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
     // 扣住时长：够第二次内容写（落库 + 一次不被扣的嵌入往返 + 落向量）做完即可——
@@ -729,24 +731,31 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
             "[{name}] 夹具前提：向量是第一版内容的"
         );
 
-        // 第一次内容写（T2）：落库，随后它的重嵌读到 T2、请求被端点扣住（写入面的
-        // 内联重嵌 = 门面 `embed_memory`，与 [`write_embedded`] 同款）
+        // 第一次内容写（T2）：落库，向量停在第一版内容上——这一行自此掉队
         let (t2, t3) = (mem(T2), mem(T3));
         lt.update(&id, &t2, "human:hjx", "edit").await.unwrap();
+        assert_eq!(
+            lt.store.stale_vector_ids(10).await.unwrap(),
+            vec![id.clone()],
+            "[{name}] 夹具前提：内容已是第二版、向量还是第一版的——掉队"
+        );
+
+        // 回填重算它：读到 T2、请求被端点扣住
         emb.clear();
         emb.hold_for(HOLD);
-        let first = lt.embed_memory(id.as_str());
-        tokio::pin!(first);
+        let run = lt.backfill_embeddings(10);
+        tokio::pin!(run);
         while !emb.hit() {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-                out = &mut first => panic!("[{name}] 重嵌在端点被扣住期间就返回了：{out:?}"),
+                out = &mut run => panic!("[{name}] 回填的重算在端点被扣住期间就返回了：{out:?}"),
             }
         }
         emb.hold_for(Duration::ZERO);
 
         // 扣住期间：第二次内容写（T3）落库并做完它的重嵌，向量换成 T3 的
+        // （内联重嵌 = 门面 `embed_memory`，与 [`write_embedded`] 同款）
         lt.update(&id, &t3, "human:hjx", "edit").await.unwrap();
         tokio::time::timeout(HOLD * 2, lt.embed_memory(id.as_str()))
             .await
@@ -758,17 +767,27 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
             "[{name}] 扣住期间：后写者的向量已落"
         );
 
-        // 放行（应答到了才返回）：迟到的 T2 向量不覆盖它
-        first.await.unwrap();
+        // 放行（应答到了才返回）：迟到的 T2 向量不覆盖它，这一次也不记成已嵌入
+        let rep = tokio::time::timeout(HOLD * 2, &mut run)
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 回填没能在扣住窗口内做完"))
+            .unwrap();
         assert_eq!(
             vector_of(&lt, &id).await,
             v3,
             "[{name}] 迟到的重嵌不覆盖后写者内容的向量"
         );
         assert_eq!(
+            (rep.embedded, rep.errors),
+            (0, 0),
+            "[{name}] 输掉的那一次重算不计入 embedded / errors（实得 embedded {} / errors {}）",
+            rep.embedded,
+            rep.errors
+        );
+        assert_eq!(
             emb.texts(),
             [embed_text(T2), embed_text(T3)],
-            "[{name}] 两次内容写各调一次嵌入端点"
+            "[{name}] 回填一次、后写者一次，各恰一次"
         );
         let current = lt.store.get_memory_quiet(&id).await.unwrap().unwrap();
         assert_eq!(

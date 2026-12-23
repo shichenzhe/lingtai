@@ -15,7 +15,8 @@
 //! **稳态安静**：embedder 未配置时 tick 首查 `has_embedder` 短路空转
 //! （静默——`backfill_embeddings` 内部的 "not configured" warn 是手动
 //! 触发面文案，调度面每 5 分钟刷一次是噪音）；无缺行、无掉队行时
-//! `backfill_embeddings` 零嵌入调用（缺行与掉队各一次扫描查询），零日志。
+//! `backfill_embeddings` 零嵌入调用（PG 缺行与掉队各一次扫描查询；SQLite 的掉队
+//! 扫描按块查询），零日志。
 
 use std::sync::Arc;
 

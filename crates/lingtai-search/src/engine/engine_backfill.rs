@@ -44,13 +44,9 @@ impl SearchEngine {
         Ok(false)
     }
 
-    /// 补齐缺失向量：记忆一次扫描全部无向量 id（id 升序），按 `batch` 条
-    /// 一批（缺省建议 32）逐条 [`Self::embed_memory`]；随后重算掉队的向量行
-    /// （带内容哈希、哈希对不上当前内容——见 [`Self::embed_memory`]；没有哈希的
-    /// 存量向量行来历不明，不在其中）；会话段按 `batch` 行一页顺着游标取全（见下）。
-    /// 幂等（没掉队的已有向量行不动）；单条失败计数后继续——失败行保持缺失 /
-    /// 掉队，下次调用重扫重试（一次性扫描 + 游标推进，失败行不会占住批窗口卡死
-    /// 循环）。embedder 为 `None` 时 0/0 空转（能力关闭不报错）。
+    /// 补齐缺失向量、重算掉队向量：记忆缺行一次扫全（id 升序），掉队行按内容哈希扫出（没有哈希的
+    /// 存量向量行来历不明，不在其中），逐条经 [`Self::embed_memory_written`]——写了才计数；会话段
+    /// 按 `batch` 行一页顺着游标取全。幂等；单条失败计数后继续，失败行留给下次调用；embedder 为 `None` 时空转。
     pub async fn backfill_embeddings(&self, batch: usize) -> Result<BackfillReport> {
         let mut report = BackfillReport::default();
         if self.embedder.read().unwrap().is_none() {
@@ -67,8 +63,10 @@ impl SearchEngine {
             .await?;
         for chunk in missing.chunks(batch) {
             for id in chunk {
-                match self.embed_memory(id).await {
-                    Ok(()) => report.embedded += 1,
+                match self.embed_memory_written(id).await {
+                    Ok(Some(true)) => report.embedded += 1,
+                    // 嵌入期间行被改写：条件写跳过，不计——行仍缺向量，留给下一轮
+                    Ok(Some(false) | None) => {}
                     Err(e) => {
                         report.errors += 1;
                         tracing::warn!(memory_id = %id, error = %e,
@@ -86,8 +84,10 @@ impl SearchEngine {
             .stale_vector_ids(i64::MAX as usize)
             .await?;
         for id in &stale {
-            match self.embed_memory(id).await {
-                Ok(()) => report.embedded += 1,
+            match self.embed_memory_written(id).await {
+                Ok(Some(true)) => report.embedded += 1,
+                // 重算期间行又被改写：条件写跳过，不计——留给后写者自己的重嵌或下一轮
+                Ok(Some(false) | None) => {}
                 Err(e) => {
                     report.errors += 1;
                     tracing::warn!(memory_id = %id, error = %e,

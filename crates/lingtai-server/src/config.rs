@@ -780,7 +780,7 @@ pub struct SearchCfg {
     /// 驱动 [`Lingtai::backfill_embeddings`] 收敛缺向量行（dims 漂移窗口/
     /// embed 服务宕机窗口的缺行）。缺省 300 开（收敛性任务）；0 = 显式
     /// 关闭；间隔钳 ≥60（[`backfill_sched::clamp_backfill_secs`]）。
-    /// embedder 未配置时空转 no-op（无缺行零嵌入调用）。
+    /// embedder 未配置时空转 no-op（无缺行、无掉队行零嵌入调用）。
     pub backfill_secs: u64,
 }
 

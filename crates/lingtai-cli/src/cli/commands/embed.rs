@@ -1,6 +1,6 @@
 //! embed 子命令：向量嵌入回填。CLI 是远程消费方——REST 调 serve 的
 //! `POST /api/admin/embed-backfill`（服务端持有 embedder），
-//! stdout 一行摘要（数据通道；日志走 stderr）。缺省只补缺向量的行；
+//! stdout 一行摘要（数据通道；日志走 stderr）。缺省补缺向量的行、重算掉队的行；
 //! `--force` 强制重嵌全库（换嵌入模型后存量向量仍是旧模型算的）——
 //! 逐步调用、游标续跑到服务端答 `cursor = null`。
 //!

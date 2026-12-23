@@ -737,7 +737,7 @@ async fn serve_loop(
             &cfg.events_retention,
         );
         // 嵌入回填调度器同块（backfill_secs=0 在 spawn 内自短路；
-        // 缺省 300 开——embedder 未配置空转、无缺行零嵌入调用）
+        // 缺省 300 开——embedder 未配置空转、无缺行、无掉队行零嵌入调用）
         backfill_sched::spawn_backfill_scheduler(state.clone(), cfg.search.backfill_secs);
         // backup 循环同归本块：lt clone 只在跑调度器时发生（api 路径不
         // clone）——spawn 必须在 state 移入 build_router 之前，故从原

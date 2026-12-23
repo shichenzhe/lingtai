@@ -512,7 +512,7 @@ pub struct EmbedArgs {
     /// 每批嵌入的条数（--force 时是每步重嵌的条数）
     #[arg(long, default_value_t = 32)]
     pub batch: usize,
-    /// 强制重嵌全库向量（换嵌入模型后用；缺省只补缺向量的行）
+    /// 强制重嵌全库向量（换嵌入模型后用；缺省补缺向量的行、重算掉队的行）
     #[arg(long)]
     pub force: bool,
     /// --force 从指定游标续跑（上次中断时提示的游标，如 m:01… / t:01…）
