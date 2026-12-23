@@ -58,6 +58,23 @@ async fn snapshot_text(
     }
 }
 
+/// 夹具直改库：两后端各执行一条不带回参的 SQL（字面量由调用方拼好）。
+async fn exec(b: &dyn StoreBackend, dir: &std::path::Path, sql: &str) {
+    match b.backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.execute(sql, []).unwrap();
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query(sql).execute(&pool).await.unwrap();
+            pool.close().await;
+        }
+        other => panic!("unknown backend {other}"),
+    }
+}
+
 /// 直改库复活一条已应用的提案行，照批 N 二十一级落地前经 REST 回滚回到在途的形态：状态列是
 /// pending、指针还在，链上留着应用快照，其后是那次回滚落下的归档态快照——应用快照不再是链上
 /// 最新一条。现在写面上没有这条路（回滚守卫拒、通用状态路径拒 `archived → X`），只有直接改库
@@ -323,7 +340,8 @@ async fn a_restored_rejected_proposal_still_applies() {
 }
 
 /// 判定次序：行不是 pending 的仍答「not pending」，不带指针的行仍答「no proposal pointer」
-/// ——两条既有拒绝都在守卫之前。
+/// ——两条既有拒绝都在守卫之前；目标侧的三道检查（目标 archived / 跨 scope / 目标缺失）
+/// 都在守卫之后——复活的提案行配上这三种目标，答的都是守卫的文案。
 #[tokio::test]
 async fn the_guard_answers_after_the_pending_and_pointer_checks() {
     let h = harness().await;
@@ -367,19 +385,7 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
              FROM memory_versions WHERE memory_id = '{}' AND version_no = 1",
             plain.id
         );
-        match b.as_ref().backend_name() {
-            "sqlite" => {
-                let conn = rusqlite::Connection::open(h._dir.path().join("lingtai.db")).unwrap();
-                conn.execute(&sql, []).unwrap();
-            }
-            "postgres" => {
-                let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
-                let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
-                sqlx::query(&sql).execute(&pool).await.unwrap();
-                pool.close().await;
-            }
-            other => panic!("unknown backend {other}"),
-        }
+        exec(b.as_ref(), h._dir.path(), &sql).await;
         let err = b
             .apply_memory_proposal(&plain.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
             .await
@@ -396,6 +402,78 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
         assert!(
             !err.to_string().contains(REAPPLY_MARK),
             "[{name}] 无指针行仍答既有的 no pointer：{err:#}"
+        );
+
+        // 目标侧的三道检查都在守卫之后：断言次序 = archived、跨 scope、缺失（一条用例一次
+        // 只红在第一个失败的断言上——把守卫挪到这三道之后的变异各自红在点名的那一条）
+        // 行为语句写成完整字面（变异判决与预期表核的是源码里的连续字面）
+        macro_rules! refused_by_guard {
+            ($p:expr, $what:literal, $later:expr) => {{
+                let err = b
+                    .apply_memory_proposal(&$p.id, "human:bob", EDIT_PROPOSAL_APPLY, None)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("[{name}] {}", $what));
+                assert!(
+                    err.to_string().contains(REAPPLY_MARK),
+                    "[{name}] {}：{err:#}",
+                    $what
+                );
+                assert!(
+                    !$later(&err),
+                    "[{name}] {}不应答目标侧那一道：{err:#}",
+                    $what
+                );
+            }};
+        }
+        let (p, target) = applied_edit(b.as_ref()).await;
+        revive(b, h._dir.path(), &p.id).await;
+        b.set_status(
+            &target.id,
+            MemoryStatus::Archived,
+            "human:rev",
+            "target archived",
+        )
+        .await
+        .unwrap();
+        refused_by_guard!(
+            p,
+            "目标已归档的复活行应答已应用守卫",
+            |e: &anyhow::Error| e.to_string().contains("proposals apply to active memories")
+        );
+
+        let (p, target) = applied_edit(b.as_ref()).await;
+        revive(b, h._dir.path(), &p.id).await;
+        exec(
+            b.as_ref(),
+            h._dir.path(),
+            &format!(
+                "UPDATE memories SET scope = 'personal:other' WHERE id = '{}'",
+                target.id
+            ),
+        )
+        .await;
+        refused_by_guard!(
+            p,
+            "目标跨 scope 的复活行应答已应用守卫",
+            |e: &anyhow::Error| e.to_string().contains("outside its scope")
+        );
+
+        let (p, _) = applied_edit(b.as_ref()).await;
+        revive(b, h._dir.path(), &p.id).await;
+        exec(
+            b.as_ref(),
+            h._dir.path(),
+            &format!(
+                "UPDATE memories SET sources = '[\"lt:edit:01AAAAAAAAAAAAAAAAAAAAAAAA\"]' WHERE id = '{}'",
+                p.id
+            ),
+        )
+        .await;
+        refused_by_guard!(
+            p,
+            "目标缺失的复活行应答已应用守卫",
+            |e: &anyhow::Error| is(e, |x| matches!(x, CoreError::NotFound(_)))
         );
     }
 }
@@ -445,9 +523,9 @@ async fn a_revived_proposal_can_still_be_archived() {
     }
 }
 
-/// 并发双发批准同一条提案恰一胜一败（批前保证，此前没有用例）：败者在归档步的条件 UPDATE 上
-/// 判负、整个事务回滚——目标链只多一条应用前快照、提案链恰一条应用快照。守卫加在读提案行之后、
-/// 不取锁，不改变这个结果。SQLite 由单连接互斥天然串行，PG 单臂。
+/// 并发双发批准同一条提案恰一胜一败（批前保证，此前没有用例）：另一会话先扣住目标行——两个
+/// apply 过完守卫后的第一个取锁点——等两个事务都排到行锁上再放锁，败者必在归档步的条件 UPDATE
+/// 上判负、整个事务回滚。不扣的话败者的落点有三处、文案两种，取决于交错窗口。SQLite 天然串行，PG 单臂。
 #[tokio::test]
 async fn concurrent_approvals_of_one_proposal_apply_it_once() {
     let Some(case) = pg_only().await else {
@@ -462,11 +540,58 @@ async fn concurrent_approvals_of_one_proposal_apply_it_once() {
         .propose_memory_edit(&t.id, &patch_of("已应用守卫的夹具：并发双发的提案正文"))
         .await
         .unwrap();
-    // 两臂各占一条池内连接（守卫占 1；connect 缺省池上限 4）；join! 让两事务真实交错
-    let (ra, rb) = tokio::join!(
+    // 持锁会话走独立连接（不占 store 的池：守卫占 1 条，两臂各 1 条）。两臂起跑有先有后
+    // （池里未必有两条空闲连接）——交错不靠 join! 的次序，靠「都排到行锁上」这个观察
+    let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+    let raw = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let mut hold = raw.begin().await.unwrap();
+    let ctid: String =
+        sqlx::query_scalar("SELECT ctid::text FROM memories WHERE id = $1 FOR UPDATE")
+            .bind(&t.id)
+            .fetch_one(&mut *hold)
+            .await
+            .unwrap();
+    let (page, tuple) = ctid
+        .trim_matches(|c| c == '(' || c == ')')
+        .split_once(',')
+        .unwrap();
+    let (page, tuple): (i64, i16) = (page.parse().unwrap(), tuple.parse().unwrap());
+    let release = async {
+        // 排在这一行的行锁上的会话数：行锁排队是两级的——队首拿住该行的 tuple 锁、等持锁事务
+        // 的 xid；其余排在 tuple 锁上。两种都数、按 pid 去重
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(DISTINCT pid) FROM pg_locks \
+                 WHERE pid <> pg_backend_pid() AND NOT granted \
+                   AND ((locktype = 'transactionid' \
+                         AND transactionid::text = pg_current_xact_id()::text) \
+                     OR (locktype = 'tuple' AND relation = 'memories'::regclass \
+                         AND page = $1 AND tuple = $2))",
+            )
+            .bind(page)
+            .bind(tuple)
+            .fetch_one(&mut *hold)
+            .await
+            .unwrap();
+            if waiting >= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "两个 apply 应都排到目标行的行锁上再放锁（10 秒内只有 {waiting} 个在等）"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        hold.commit().await.unwrap();
+    };
+    let (ra, rb, ()) = tokio::join!(
         store.apply_memory_proposal(&p.id, "human:a", EDIT_PROPOSAL_APPLY, None),
         store.apply_memory_proposal(&p.id, "human:b", EDIT_PROPOSAL_APPLY, None),
+        release,
     );
+    // 两个事务都已过 pending 检查与守卫（它们是在目标行的行锁上等过放锁的）：败者的拒绝
+    // 只出自归档步
     let (winner, loser) = match (ra, rb) {
         (Ok(w), Err(l)) | (Err(l), Ok(w)) => (w, l),
         (Ok(_), Ok(_)) => panic!("并发双发批准不应两次都成功"),
@@ -480,7 +605,7 @@ async fn concurrent_approvals_of_one_proposal_apply_it_once() {
     );
     assert!(
         loser.to_string().contains("is not pending (got archived)"),
-        "{loser:#}"
+        "并发双发的败者应在归档步判负：{loser:#}"
     );
     let row = store.get_memory_quiet(&p.id).await.unwrap();
     assert_eq!(row.as_ref().unwrap().status, MemoryStatus::Archived);
