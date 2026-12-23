@@ -1,6 +1,6 @@
 # 批 N 二十级：回滚的审计事件进回滚事务（rollback-audit-in-tx）
 
-> 状态：规格落档、未开工（分支 `rollback-audit-in-tx`，基线 main `f5098e56`；2026-12-23）
+> 状态：已收口于分支、未合并、未推送（分支 `rollback-audit-in-tx`，基线 main `f5098e56`；全量门读自 `a82dcda7` 与 `9535ed77`、其后只有注释、文档与测试里一条断言的失败消息——推送尖端上欠的那一次全量在推送前跑；2026-12-23）
 > 主题：回滚落 `memories.rolled_back` 审计事件（批 N 十四级）是在回滚事务**之外**写的——服务层事务前先静读取一次旧状态、事务提交后再旁路写事件。两个窗口随之而来：(a) 静读取与事务之间落进的并发写，会让 `from_status` 记成读到的旧状态（批 N 十四级规格 §七第 4 条）；(b) 事务提交之后、事件写入之前进程崩溃，回滚发生了却没有审计行（同 §七第 5 条）。本批把事件挪进两个后端的回滚事务：`from_status` 取事务内被快照的旧行状态，事件与回滚同成同败——两个窗口一起关掉。
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `f5098e56`）
@@ -46,11 +46,12 @@
   - 存储层双后端矩阵（新文件 `store/src/dual_tests/rollback_audit.rs`）三条：① 回滚恰落一条、actor 原值、四键，`from_status` 等于同一事务写的版本链快照 `status`；第二次回滚（conflict → active）记 `conflict`；版本不存在不落。② 拒绝该 kind 的触发器在场 → 回滚答错、行与版本链不动、不落事件、别的事件照写；撤掉后同一次回滚成功。③ 提交时才失败（事实 10 的机制）→ 回滚答错、行与版本链不动、事务内写的事件随事务回滚；撤掉后回滚成功。
   - PG 独有一条：行锁交错——回滚被挡在 `FOR UPDATE` 上期间，持锁方把状态改成 conflict 再提交，事件 `from_status` 记 `conflict`（不是回滚开始前的 `archived`）。
   - PG 独有第二条（整分支终审 I-1 的处置）：回滚等行锁有上限——行锁被别的会话扣住不放时，回滚在上限（5 秒）之后答错（失败出自 `lock timeout`、不早于上限）、行 / 版本链 / 事件不动、随后同一 store 上的 `append_event` 2 秒内返回（写序锁已放开）；行锁放开后同一次回滚成功。行锁交错用例的观察窗相应改成墙钟预算（上限减 0.5 秒——持锁方必须在回滚撞上上限之前放行）。
+  - 矩阵用例补一段（终审 M-6）：`to_status` 取回滚后的新行状态、不是写死的 active——没有单取红灯，判别力由两轮变异读数证（PG 侧写死的变异在补之前存活、补之后被杀）。
   - 服务层：批 N 十四级的 `rollback_audit.rs` 三条用例随动（第二条改名为「回滚失败不落事件、回滚全程不触访问时刻」，断言升级）；其余消费面用例不改、必须照绿。
   - 静态守卫：`APPLIED_KINDS` 与服务端两枚常量集合相等。
-- **门**：动了 store 契约（`rollback_memory` 的语义）——全量门在分支尖端跑一遍；它同时是批 N 十九级欠的那一次（main 自那批合并后只有文档提交，这一门的被测树覆盖它）。accept-m3 不跑（事实 11；没有存储结构变化）。浏览器级不跑（不动 `static/`）。
-- **变异核验**（事务 / 时序类断言，必跑）：`from_status` 取错来源（两后端）、事件挪到 commit 之后（两后端）、事件写失败被吞（两后端）、PG 事件走池的自动提交、PG `from_status` 取 `FOR UPDATE` 之前的读、payload 的 `version_no` 取错、payload 多一键、服务层补回旁路事件；两条推断没有杀点的（SQLite 锁外预读、PG 不取写序锁）实跑后记档。整分支终审之后补配六条：去掉 `set_config`（回滚等锁没有上限）、上限缩到 1 毫秒、`to_status` 写错、事件 actor 取错、服务层事务前补回一次会触访问时刻的读、M7 的 SQLite 孪生（事件走事务外的自动提交）。
-- **审查**：任务审查 → 整分支终审（opus；动的是 store 契约与事务）。
+- **门**：动了 store 契约（`rollback_memory` 的语义）——全量门在分支尖端跑一遍；它同时是批 N 十九级欠的那一次（main 自那批合并后只有文档提交，这一门的被测树覆盖它）。整分支终审的修复波次又动了 PG 回滚的实现——第二次；其后只有注释、文档与测试里一条断言的失败消息，不为它们第三次跑（§六 第 5 条），推送尖端上补跑一次。accept-m3 不跑（事实 11；没有存储结构变化）。浏览器级不跑（不动 `static/`）。
+- **变异核验**（事务 / 时序类断言，必跑）：`from_status` 取错来源（两后端）、事件挪到 commit 之后（两后端）、事件写失败被吞（两后端）、PG 事件走池的自动提交、PG `from_status` 取 `FOR UPDATE` 之前的读、payload 的 `version_no` 取错、payload 多一键、服务层补回旁路事件；两条推断没有杀点的（SQLite 锁外预读、PG 不取写序锁）实跑后记档。整分支终审与定向复审之后补配十条（八类——`to_status` / actor 按后端各拆两条）：去掉 `set_config`（回滚等锁没有上限）、上限缩到 1 毫秒、`to_status` 写错、事件 actor 取错、服务层事务前补回一次会触访问时刻的读、回滚成功后补一次同样的读、M7 的 SQLite 孪生（事件走事务之外的自动提交）、回滚出错时不释放事件写序锁。
+- **审查**：任务审查 → 整分支终审（opus；动的是 store 契约与事务）→ 修复波次 → 定向复审（opus）→ 尾项。
 
 ## 五、对标（原句经 curl 取页核对，2026-12-23）
 
@@ -61,11 +62,100 @@
 
 ## 六、门与审查链
 
-（收口时填。）
+**收口于分支尖端 `48da82b2`（全量门读自 `a82dcda7`〔第一次〕与 `9535ed77`〔修复波次之后〕——其后只有注释、文档与测试里一条断言的失败消息，见第 5 条）**——基线 main `f5098e56` 之后 11 笔、单线、没有合并提交、merge-base 即基线。按验收分级（`docs/testing.md` §3.7）：动了 store 契约（`rollback_memory` 的语义、`snapshot_old_version` 的返回值）——全量门在分支尖端跑了一遍；整分支终审的修复波次又动了 PG 回滚的实现——在修复波次之后的代码尖端重跑了一遍。读数都在批次控制目录（不入库），关键数字抄在这里。
 
-### 裁定
+1. **提交链**：规格 `03837cac`、实现 `fa725078`、静态守卫 `d8df55ea`、文档随动 `a82dcda7`（第一次全量门的被测尖端）、任务审查处置 `1aae0fc6`、规格补写序锁域的后续账 `0f7c98e5`；整分支终审之后的修复波次三笔——`43a30b9a`（PG 回滚事务的等锁上限、新用例、行锁交错用例的墙钟预算、三处注释）、`6aaa63e1`（文档九份 + 本规格改准）、`9535ed77`（矩阵用例补「回到待审快照」的一段）；定向复审之后的尾项一笔 `a6bbb9c1`（只动注释与文档：规格 §七-3 两个死锁环的归属、两处 rustdoc、一处服务层注释、architecture 与规格的措辞）与断言消息一笔 `48da82b2`（等锁上限用例一条断言的失败消息带上实得的错误正文——起因见第 4 条的旁支红，只改消息、判据不变）。
 
-- **Ruling（写于规格落档时）**：回滚的审计事件从「旁路、失败仅告警」改成「与回滚同一事务、写不进去则回滚失败」。为什么：回滚是管理员改写记忆内容的动作，事件与状态变更是同一个事实；仓里三个由 store 落库的事件（事实 4）都是这么做的，批 N 十四级规格 §七也把「要一并裁」挂在这一条上。代价（若裁错）：events 表写不进去时（磁盘满、约束被破坏）管理员回滚得到 500 而不是「回滚成功但没留痕」——前者可见、可重试，后者是无声的审计缺口。服务层其余 7 处旁路审计不动。
+2. **TDD**（每条新用例修前红、修后绿）：
+   - 存储层（`crates/lingtai-store/src/dual_tests/rollback_audit.rs`）矩阵三条 + PG 行锁交错：修前编译红（`t1-store-red0.raw`——初稿让两臂共用用例体用了 `async fn(…) -> …` 指针类型，rustc 1.95 不收；改成两臂各返回夹具、用例体是普通 `async fn`）；行为红 `t1-store-red.raw` 四条全红——「事件被拒时回滚必须失败，实得 Ok（状态 active）」、「版本链不动（实得 1 条）」、「回滚恰落一条（实得 0）」、「[sqlite] 回滚恰落一条（实得 0）」。其中一条红在写错的断言上——「版本链不动（实得 1 条）」：初稿以为归档前的 active 行也进版本链、预期 2 条；行为红把它抓出来、订正成 1 条——但订正之后的那次红灯当时没有落盘（账本写了「重取红灯」，读数文件不在；Ruling R-20-11），收口前在修复前的两份 store 实现上补取 `t1-store-red2.raw`（0 passed / 5 failed，20.48 秒：「[sqlite] 事件被拒时回滚必须失败，实得 Ok（状态 active）」；「[sqlite] 撤掉之后回滚落一条（实得 0）」；「回滚应在等锁上限（5000 毫秒）之内答错—— 它在行锁上没有上限，事件写序锁跟着一直被持有」；「回滚恰落一条（实得 0）」；「[sqlite] 回滚恰落一条（实得 0）」）。修后绿 `t1-store-green.raw` 4 passed / 0 failed（0.52 秒）。
+   - 服务层（`crates/lingtai-memory/tests/rollback_audit.rs`，SQLite 一臂）：红 `t1-memory-red.raw` 3 条——「assertion `left == right` failed（left: 2、right: 1）」、「回滚恰落一条事件（实得 2）」、「三次回滚三条事件（实得 6）」；绿 `t1-memory-green.raw` 3 passed / 0 failed（0.91 秒）与同一次跑的另一个二进制 12 passed（42.04 秒）。
+   - `kinds.rs` 的值锁用例 `rolled_back_kind_value_frozen`：没有行为红灯（常量的值没变，用例锁的是值）——`t1-kinds-green.raw` 2 passed。
+   - 审计页前端 `APPLIED_KINDS` 的静态守卫 `audit_applied_brief_follows_the_applied_kinds`：没有行为红灯——`t2-static-green.raw` 3 passed；判别力由变异 M15 证。
+   - 修复波次（整分支终审 I-1）：等锁上限用例 `a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_pg` 红 `t1-lockto-red0.raw`（常量与用例已落、实现未落）「回滚应在等锁上限（5000 毫秒）之内答错」（4 passed / 1 failed，20.53 秒——包着的预算是上限的四倍）→ 绿 `t1-lockto-green.raw` 5 passed / 0 failed（5.55 秒）。矩阵用例补的 to_status 那一段没有单取红灯——判别力由两轮变异读数证（M22 在补之前存活、补之后被杀，见第 4 条）。
+
+3. **受影响 crate 的全部测试目标**：任务审查处置 `1aae0fc6`（只动注释与两条用例的错误消息）之后 `cargo test -p lingtai-store --all-targets` 3 个测试目标 347 例、rc=0（`t1-w1-store.raw`）。修复波次之后：store 3 个目标 348 例（`t1-w2-store.raw`——读数取自提交之前：起跑头是 HEAD `0f7c98e5`、未提交 16，代码已在工作树里、也还没有 to_status 那一段）、lingtai-memory 10 个目标 190 例（`t1-w2-memory.raw`）、lingtai-server 点名 `rollback` 的 6 例（3 个跑过用例的目标，`t1-w2-server-rb.raw`），rc 都是 0；to_status 那一段之后另跑存储层回滚用例 5 例（`t1-p11-store.raw`）。复审尾项之后的 `a6bbb9c1` 上：store 3 个目标 348 例、rc=0（`t1-w3-store.raw`），clippy（workspace all-targets）rc=0（`lint-w3.raw`），fmt `--check` rc=0（`fmt-w3.raw`）；断言消息那一笔之后的最终尖端 `48da82b2` 上再跑一遍：store 3 个目标 348 例、rc=0（`t1-w4-store.raw`），clippy rc=0（`lint-w4.raw`），fmt `--check` rc=0（`fmt-w4.raw`）。修复波次那一次 fmt 是应用格式化的运行、不是 `--check` 读数（`fmt-p11.raw`）——`9535ed77` 上的 fmt 读数取第二次全量门的第四段。全量以第二次全量门为准（第 5 条）。
+
+4. **变异核验**（在批次工作树里做，每条变异之间断言工作树干净；被测尖端 `48da82b2`——即最终尖端，相对第二轮的被测尖端 `9535ed77` 只差注释行与一条断言的失败消息；预期表起跑前落盘 `mut/plan-48da82b2.md`，判决 `mut/verdict-48da82b2.md`，原始输出 `mut/48da82b2-M*.raw`）：**28 条：killed 26、预期存活 2**（起跑 17:11:16、收跑 17:17:40，用时 384 秒（起跑时宿主 load1 7.21））。下表的杀点是从原始输出重新解析的（收口取数脚本用的 `parse` / `judge` 与跑批器同源），与判决表逐条相符；只动 PG 侧的九条（M2 / M4 / M6 / M7 / M11 / M13 / M18 / M22 / M24）都红在 `[pg]` 臂。
+
+   | 编号 | 变异 | 杀点（用例 @ 位置「断言消息」） |
+   |---|---|---|
+   | M1 | SQLite 事件的 from_status 写成目标快照的状态 | `rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:70:9`「[sqlite] payload 恰四键」 |
+   | M2 | PG 事件的 from_status 写成目标快照的状态 | `from_status_is_the_row_state_read_under_the_lock_on_pg` [pg] @ `lingtai-store/src/dual_tests/rollback_audit.rs:514:5`「from_status 取行锁之下读到的状态，不是回滚开始前的 archived」；`rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:70:9`「[pg] payload 恰四键」 |
+   | M3 | SQLite 事件挪到 commit 之后（同一连接、事务外） | `a_rejected_rolled_back_event_takes_the_whole_rollback_down_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:431:10`「[sqlite] 行不动（…）」 |
+   | M4 | PG 事件挪到 commit 之后（走池的自动提交） | `a_rejected_rolled_back_event_takes_the_whole_rollback_down_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:438:46`「[pg] 行不动（…）」 |
+   | M5 | SQLite 事件写失败被吞（事务照常提交） | `a_rejected_rolled_back_event_takes_the_whole_rollback_down_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:431:10`「[sqlite] 事件被拒时回滚必须失败，实得 Ok（状态 active）」 |
+   | M6 | PG 事件写失败被吞（已 aborted 的事务上 COMMIT 不报错——函数答 Ok 而事务已回滚） | `a_rejected_rolled_back_event_takes_the_whole_rollback_down_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:438:46`「[pg] 事件被拒时回滚必须失败，实得 Ok（状态 active）」 |
+   | M7 | PG 事件走池的自动提交（在 commit 之前、事务之外） | `a_rollback_that_fails_at_commit_leaves_no_event_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:455:46`「[pg] 事务内写的事件随事务回滚（实得 1 条）」 |
+   | M8 | PG 的 from_status 取 FOR UPDATE 之前的读 | `from_status_is_the_row_state_read_under_the_lock_on_pg` @ `lingtai-store/src/dual_tests/rollback_audit.rs:514:5`「from_status 取行锁之下读到的状态，不是回滚开始前的 archived」 |
+   | M9 | SQLite 的 from_status 取连接锁之外的预读 | 预期存活（没有确定性的交错点，R-20-5） |
+   | M10 | SQLite 事件的 version_no 写错（入参 + 1） | `rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:70:9`「[sqlite] payload 恰四键」 |
+   | M11 | PG 事件的 version_no 写错（入参 + 1） | `from_status_is_the_row_state_read_under_the_lock_on_pg` [pg] @ `lingtai-store/src/dual_tests/rollback_audit.rs:514:5`「from_status 取行锁之下读到的状态，不是回滚开始前的 archived」；`rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:70:9`「[pg] payload 恰四键」 |
+   | M12 | SQLite 事件的 payload 多一键（actor） | `rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:70:9`「[sqlite] payload 恰四键」 |
+   | M13 | PG 事件的 payload 多一键（actor） | `from_status_is_the_row_state_read_under_the_lock_on_pg` [pg] @ `lingtai-store/src/dual_tests/rollback_audit.rs:514:5`「from_status 取行锁之下读到的状态，不是回滚开始前的 archived」；`rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:70:9`「[pg] payload 恰四键」 |
+   | M14 | 服务层补回旁路审计（事件双写） | `failed_rollback_leaves_no_event_and_a_rollback_never_touches_recency` @ `lingtai-memory/tests/rollback_audit.rs:123:5`「assertion `left == right` failed（left: 2、right: 1）」；`rollback_emits_one_rolled_back_event_with_four_keys` @ `lingtai-memory/tests/rollback_audit.rs:54:5`「回滚恰落一条事件（实得 2）」；`rollback_toward_pending_and_archived_snapshots_emits_no_status_events` @ `lingtai-memory/tests/rollback_audit.rs:180:5`「三次回滚三条事件（实得 6）」 |
+   | M15 | 审计页前端 APPLIED_KINDS 的一枚线值改一个字符 | `audit_applied_brief_follows_the_applied_kinds` @ `lingtai-server/tests/static_ui.rs:2216:5`「前端判「应用」摘要的 kind 线值须与服务端两个 applied 常量集合相等」 |
+   | M16 | PG 回滚不取事件写序锁 | 预期存活（没有确定性的交错点，R-20-5） |
+   | M17 | SQLite 的 snapshot_old_version 返回写死的状态 | `rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:102:9`「[sqlite] from_status 取回滚事务内的状态」 |
+   | M18 | PG 的 snapshot_old_version 返回写死的状态 | `from_status_is_the_row_state_read_under_the_lock_on_pg` [pg] @ `lingtai-store/src/dual_tests/rollback_audit.rs:514:5`「from_status 取行锁之下读到的状态，不是回滚开始前的 archived」；`rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:102:9`「[pg] from_status 取回滚事务内的状态」 |
+   | M19 | PG 回滚事务不设等锁上限（去掉 set_config） | `a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_pg` @ `lingtai-store/src/dual_tests/rollback_audit.rs:560:19`「回滚应在等锁上限（5000 毫秒）之内答错—— 它在行锁上没有上限，事件写序锁跟着一直被持有」 |
+   | M20 | PG 回滚事务的等锁上限缩到 1 毫秒 | `a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_pg` @ `lingtai-store/src/dual_tests/rollback_audit.rs:572:5`「答错不该早于等锁上限（实得 5 毫秒）…」；`from_status_is_the_row_state_read_under_the_lock_on_pg` @ `lingtai-store/src/dual_tests/rollback_audit.rs:509:19`「lock and fetch memory for snapshot」 |
+   | M21 | SQLite 事件的 to_status 写死 active | `rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:140:9`「[sqlite] to_status 取回滚后的状态，不是写死的 active」 |
+   | M22 | PG 事件的 to_status 写死 active | `rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:140:9`「[pg] to_status 取回滚后的状态，不是写死的 active」 |
+   | M23 | SQLite 事件的 actor 写死 | `rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:69:9`「[sqlite] actor 取入参原值」 |
+   | M24 | PG 事件的 actor 写死 | `rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:69:9`「[pg] actor 取入参原值」 |
+   | M25 | 服务层事务前补回一次会触访问时刻的读（失败路径上也读） | `failed_rollback_leaves_no_event_and_a_rollback_never_touches_recency` @ `lingtai-memory/tests/rollback_audit.rs:119:5`「夹具前提：还没被访问过」 |
+   | M26 | SQLite 事件走事务之外的自动提交（先于回滚事务落库；M7 的孪生） | `a_rollback_that_fails_at_commit_leaves_no_event_across_backends` @ `lingtai-store/src/dual_tests/rollback_audit.rs:448:10`「[sqlite] 事务内写的事件随事务回滚（实得 1 条）」 |
+   | M27 | 服务层回滚成功后补一次会触访问时刻的读 | `failed_rollback_leaves_no_event_and_a_rollback_never_touches_recency` @ `lingtai-memory/tests/rollback_audit.rs:122:5`「回滚全程不触访问时刻」 |
+   | M28 | PG 回滚出错时不释放事件写序锁（守卫被 forget） | `a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_pg` @ `lingtai-store/src/dual_tests/rollback_audit.rs:600:5`「回滚答错之后事件写序锁应已放开（别的事件写入 2 秒内返回）」 |
+
+   - 这一轮之前有三轮整批，都留档不计：第一轮（任务审查处置之后、整分支终审之前）在被测尖端 `1aae0fc6` 上——18 条：killed 16、存活（预期） 2（`mut/plan-1aae0fc6.md` / `mut/verdict-1aae0fc6.md`）；第二轮在 `9535ed77` 上 27 条（`mut/verdict-9535ed77.md`）；第三轮在 `a6bbb9c1` 上 28 条（`mut/verdict-a6bbb9c1.md`）。修复波次改了实现就整批从基线起重跑；其后两笔只动注释、文档与一条断言的失败消息，但跑批器的预期表多了 M28、断言消息又变了，照旧在新尖端整批重跑。
+   - 两条预期存活：M9（SQLite 的 `from_status` 取连接锁之外的预读）、M16（PG 回滚不取事件写序锁）——没有确定性的交错点，不补测试缝（Ruling R-20-5）。
+   - 终审之后补的十条：M19 / M20 是 I-1 的等锁上限（去掉 `set_config` → 回滚在包着的 20 秒预算里不答错；上限缩到 1 毫秒 → 回滚早于上限答错，行锁交错用例同时红——红在哪条断言取决于轮询有没有赶在那 1 毫秒里看到等锁的会话：`9535ed77` 上预跑红在「回滚应在行锁上被挡住——交错没有成立」、整批红在「lock and fetch memory for snapshot」，所以这条变异的预期杀点只记等锁上限用例；第三轮红在「答错不该早于等锁上限（实得 6 毫秒）；lock and fetch memory for snapshot」，最终尖端这一轮红在「答错不该早于等锁上限（实得 5 毫秒）…；lock and fetch memory for snapshot」〔带错误正文的那一段在表里与这里都只留头〕）；M21 / M22（`to_status` 写死 active）、M23 / M24（actor 写死）按后端各拆一条；M25 / M27 是服务层补回一次会触访问时刻的读（事务前 / 回滚成功后）；M26 是 M7 的 SQLite 孪生（事件走事务之外的自动提交、先于回滚事务落库——提交失败用例杀，拒绝事件的用例在它之下照绿）；M28 是定向复审 N-5 补的（PG 回滚出错时不释放事件写序锁——守卫被 forget），只有它红在等锁上限用例的探针断言「回滚答错之后事件写序锁应已放开（别的事件写入 2 秒内返回）」上，先预跑核过真实杀点与预期一致（`mut/verdict-48da82b2-pre-M28.md`，不计）。
+   - **to_status 那一段的两轮读数**：M22 在矩阵用例补段之前（尖端 `6aaa63e1`）实跑**存活**——PG 臂此前没有非 active 的 `to_status` 断言（门面用例只在 SQLite 上跑）；补段之后被杀。
+   - 预跑抓出一处我推错的杀点（新条目在 `9535ed77` 上的预跑 killed 4、存活 1，不计）：M25 我推它红在「回滚全程不触访问时刻」，实跑红在夹具前提「夹具前提：还没被访问过」——用例里第一次回滚是失败的那次，事务前的读在失败路径上也触访问时刻；预期表按真实读数改准，并因这一处加了 M27。
+   - 第一轮的预期表写错过一处：M6「PG 事件写失败被吞」我预期红在「失败应出自被拒的事件写入」——PG 在已 aborted 的事务上 `COMMIT` 不报错，变异体答 Ok 而事务已回滚，用例红在第一道断言「事件被拒时回滚必须失败，实得 Ok」；订正预期后在同一尖端整批重跑（`mut/round1-plan-error/` 留档、不计）。
+   - **一次与变异无关的旁支红**（第三轮，被测尖端 `a6bbb9c1` 的 M7 那一轮）：M7 动的是 PG 回滚事务里事件 INSERT 的执行连接，而等锁上限用例的回滚在 `SELECT … FOR UPDATE` 上就失败了、走不到那一步——它却红在「答错不该早于等锁上限（实得 3084 毫秒）」上，整个测试 3.64 秒就结束。对 PG 服务端日志（`pglog-m7-side-red.raw`，收口前从容器日志补取；时间戳是 UTC）：那一轮提交失败用例的 PG 臂在 2026-12-23 08:45:01.275 报错，2026-12-23 08:45:03.233 起有四条连接（会话 2829106 / 2829110 / 2829105 / 2829109）被 `administrator command` 终止——那一轮里会执行 `DROP DATABASE … WITH (FORCE)` 的只有两条 DDL 型用例的收尾；而会话 2829093 的一条 `FOR UPDATE` 到 2026-12-23 08:45:06.135 才在服务端报 lock timeout（等满 5 秒；那一轮里会在行锁上等到上限的只有这条用例的回滚）——测试进程在那之前就结束了（宿主 16:45:04 完成）。也就是客户端在服务端那条语句超时之前（至少一秒）就拿到了错误，而那条会话不在被服务端终止的四条里；答的是什么错，读数里没有（那条断言的失败消息当时不带错误正文）。之后在 `a6bbb9c1` 上取样——原实现 12 轮、M7 变异体 12 轮——等锁上限用例全绿，没有复现；第四轮（最终尖端）M7 之下它也照绿。**推断**（没有证实）：经 colima 端口转发的那条连接，在服务端批量断开别的连接时被误切。处置：那条断言的失败消息改成带上实得的错误正文（`48da82b2`，只改消息、判据不变），再出现时读数里直接看得到答的是什么；记进 §七-7。
+
+5. **全量门**（`scripts/test-all.sh` 四段；两次都是 `== test-all ALL PASS ==`、rc=0；`test result:` 行都是 103、其中 99 个至少跑了一条用例、failed 0）：
+   - 第一次（本批在分支尖端上的那一次门——动了 store 契约；同时是批 N 十九级 §七-21 欠的那一次）：被测尖端 `a82dcda7`，2026-12-23 14:01:59 起跑（宿主 load1 5.90）、2026-12-23 14:12:43 完成，用时 644 秒（workspace 601 秒、examples 15 秒、clippy 27 秒、fmt 1 秒），**2562 / 0 / 103**。
+   - 第二次（整分支终审的修复波次动了 PG 回滚的实现——在修复波次之后的代码尖端上重跑）：被测尖端 `9535ed77`，2026-12-23 15:58:43 起跑（宿主 load1 4.35）、2026-12-23 16:11:02 完成，用时 739 秒（workspace 665 秒、examples 33 秒、clippy 40 秒、fmt 1 秒），**2563 / 0 / 103**——比第一次多的一条是修复波次新增的等锁上限用例。
+   - 第二次之后两笔，不为它们第三次跑全量门（Ruling R-20-12，沿 R-19-20 的先例；成本复盘点名过「每批全量门 3 次」）：定向复审的尾项 `a6bbb9c1`——相对 `9535ed77`，`crates/` 下的增删行 16 行全是注释行，另动 3 份文档；其后 `48da82b2`——只把等锁上限用例一条断言的失败消息换成带错误正文的版本（1 行）。合计相对 `9535ed77`：`crates/` 下增删 18 行（增 8、删 10）= 注释行 16 行 + 那条消息 1 行，生产代码零改动。改在最终尖端上重跑受影响 crate、fmt / clippy 与整批变异（第 3、4 条）。推送之前的那一次全量按 §3.7 在推送尖端跑，预期 **2563 / 103**。
+   - 两次起跑时脚本都打了两条 WARN（load1 > 4；lingtai% 库上有别的会话的空闲连接——7 条 / 6 条，不在两个共享测试库上），门没有受影响。
+
+6. **审查**：
+   - 任务审查（sonnet）：Critical 0 / Important 0 / Minor 2——`kinds.rs` 文件头的枚举句没带上回滚审计、规格 §二-3 把 500 的正文写成了不存在的文案；处置 `1aae0fc6`。
+   - 整分支终审（opus）：Critical 0 / Important 1 / Minor 8，结论「可收口」。**I-1**：PG 回滚在 `SELECT … FOR UPDATE` 上等行锁期间一直持着进程级的事件写序锁，把「一个回滚请求挂起」放大成「同进程全部事件写入挂起」，规格里「没有确定性的判别用例」的推迟理由对这一条不成立。裁定走审查者推荐的就地缓解（Ruling R-20-7，可撤）：`rollback_memory` 在 begin 之后设事务级 `lock_timeout` 5 秒，配确定性用例与两条变异；fire / ack 的同形暴露、purge 没取锁、api 副本跨进程写事件三处存量留在 §七-3，已知边界写进 `docs/architecture*.md` §10。M-1 … M-8 逐条处置（修复波次三笔）。
+   - 定向复审（opus）：Critical 0 / Important 0 / Minor 6（另 5 条措辞小疵不计入条数），结论「修复波次全部处置、无新的 Critical/Important；I-1 的就地缓解落点、作用域、取值与用例都站得住，裁定 (A) 本身没有错」。审查对象是修复波次三笔（审查包 16 个文件、+180 / −33）。Minor 六条：N-1 规格 §七-3 把「连接池耗尽」的死锁环归错了变体——终审 M-4 的修复意见里有一句断言本身不成立，我照着它改了一句原本正确的描述；N-2 规格 §四「补配六条」与实跑条数对不上；N-3 新用例的 rustdoc 4 行；N-4 `sqlite/mod.rs` 的 rustdoc 由 7 行长到 8 行；N-5 探针断言「事件写序锁已放开」没有配变异；N-6 修复说明（不入库）里三处读数陈述与落盘文件对不上。
+   - 复审之后的尾项：六条 Minor 全部处置（`a6bbb9c1`，只动注释与文档）——N-1 规格改回准确的归属（两个死锁环各出现在哪种形态下）；N-2 由收口改准（§四 写十条）；N-3 / N-4 两个 rustdoc 收短（新用例 3 行；`sqlite/mod.rs` 那段回到 7 行，跨进程的那句在 `docs/architecture*.md` §10、注释里留一行指针）；N-5 给跑批器加 M28「PG 回滚出错时不释放事件写序锁（守卫被 forget）」，先预跑核过真实杀点恰是那条探针断言，再在最终尖端整批重跑（第 4 条）；N-6 的三处出入只在修复说明里、不进提交物，规格成文按读数写（第 3、4 条）。五条措辞小疵处置四条（「同一个函数、作用域不同」「2 秒内返回」「核出 / established by」「title / body 没变的回退」），「等行锁的上限」不改——实际会触发的只有行锁。范围外的观察记进 §七-7，都不在本批动。
+
+7. **没有跑的三项与理由**：accept-m3——`scripts/accept-m3.sh` 不打回滚面（`grep rollback` 无命中）、本批没有存储结构变化；浏览器级——不动 `static/`（审计页前端的静态守卫是 Rust 用例，读的是 `static/js/audit.js` 的源码文本）；真模型行为门——没有动 prompt、检索可见性与接线。
+
+8. **共享测试库与独立新库**：本批没有迁移，两个共享 PG 测试库的版本账没有动。两条 DDL 型用例（拒绝事件、提交失败）的 PG 臂各在独立新库上跑（`lingtai_test_boot_rbdeny_<进程号>` / `lingtai_test_boot_rbcommit_<进程号>`，跑完 `DROP DATABASE … WITH (FORCE)`；进程在窗口里被杀会留残库）——第二次全量门、`9535ed77` 上的整批变异之后各核过一次残库 0 个（当场查询、没有落盘）；`a6bbb9c1` 上的整批变异之后核过一次、读数落盘（`residual-db-w3.raw`：0 个）；最终尖端上的整批变异之后再核一次（`residual-db-w4.raw`：0 个）。实例上名字带 `boot` 的另外 8 个库（`lingtai_test_boot_a_<进程号>` 7 个、`lingtai_test_ageboot_a_82398`）不是本会话所起、没有动。
+
+9. **过程事故**（都没有进提交）：
+   - 变异预期表两处写错：M6（第一轮，见第 4 条）与 M25（补配时的预跑，见第 4 条）——都是拿真实红读数才对上。
+   - 两处照着错的说法改：终审 M-4 的修复意见里有一句断言本身不成立（把「连接池耗尽的死锁环」归到「四条路径全部改成先拿连接、后取锁」的变体上），我没有回到代码上核就照着改了规格 §七-3 里一句原本正确的描述——定向复审 N-1 订正；账本写「订正夹具预期后重取红灯」而读数文件不在（Ruling R-20-11，见第 2 条），账本另写「第一次门没有外部连接的警告」而读数是 7 条——当场订正。
+   - 修复说明（不入库）里三处读数陈述与读数有出入（定向复审 N-6）：`set_config` 的行号、M20 整批与预跑各红在哪条断言、把应用格式化的那次运行当成了 fmt `--check` 的读数——规格成文按读数写（第 3、4 条）。
+   - 成文预览通读抓出两处：上一版把「净增 7 例」全算到了第一次门上（实际第一次门 +6、修复波次的等锁上限用例 +1）——`docs/testing*.md` 的句子改成从差异与两次读数推；上一版把第二次门之后的改动写成「全是注释行」——加上断言消息那一笔之后不再成立，改成按增删行分类取数。
+   - 用 `sed` 改账本工具时 `#` 定界符与内容里的 `# SDD ledger` 冲突，sed 报错、生成空文件，`python3 -I 空文件` 静默退出 0——账本没更新而我以为更新了；改用 Python 逐处替换并核对「N 行 → M 行」的输出。
+   - 带引号的 heredoc 里把断言写成了 `"\\r"` / `"\\n"`（反斜杠是字面量），断言误判；存储层用例初稿的编译错（`async fn` 指针类型、二次移动、格式串混用）；给跑批器打补丁时四处锚点 / 括号落空（语法检查与 `plan` 的恰一次断言拦下）。
+   - BSD `grep` 对多字节上下文的 `.{N}` 不可靠（改用 Python 的 `re.finditer`）；`cut` 遇多字节报错（改用 Python 切片）；`cp` 相对路径的 `.log` 文件会被权限规则按主工作区解析而拒（读数文件一律用绝对路径）。
+
+### 裁定（账本终态滚动；全文在 `.superpowers/sdd/2026-12-23-rollback-audit-in-transaction/progress.md`，不入库）
+
+- **R-20-1**：这一批按单任务走、不另出实施计划——规格 §二-1…7 是一件事（store 落事件 + 服务层去旁路，拆开两笔提交会让批 N 十四级的门面用例在中间一笔上红：事件双写），§二-8 的静态守卫是同一任务里的一笔独立小提交、同一轮审查核 — 两段之间没有接口要交接、都是控制者内联做 — 若裁错：少一份计划文件，补写即可。
+- **R-20-2**：回滚的审计事件与回滚同一事务、写不进去则回滚失败（规格 §六「裁定」里写于落档时的那一条，编号自此算起）。
+- **R-20-3**：两条矩阵用例的 PG 臂走独立新库（`fresh_db`）而不是共享测试库——拒绝触发器与延迟约束是 DDL、落在共享库上会在「用例体 panic / 进程被杀」时毒到别的用例（`DROP` 不到就一直在）— 独立新库把残留形态降成「一个没人用的空库」（批 N 十九级 §七-17 已记档的形态）— 若裁错：每轮多建两个库（各约半秒），残库要人手清。
+- **R-20-4**：PG 写序锁那一行与 SQLite「不取锁」的结构都没有确定性的判别用例（要在「生成 id」与「提交」之间卡住 / 在连接锁外读与取锁之间插进一次写），不另造测试缝——靠镜像 fire / ack 的结构、注释与 M16 / M9 的实跑记档（预期存活）— 若裁错：漏投窗口的回归只能靠审查发现。
+- **R-20-5**：两条预期存活的变异（M9 / M16）不补测试缝——要在「连接锁外读」与「取锁」之间、或在「生成 id」与「提交」之间卡住，现有的夹具（扣住嵌入端点、行锁交错）都够不着，为它们往生产代码里加测试钩子不值— SQLite 侧靠结构（from_status 是那个吃 `&tx` 的 helper 的返回值）、PG 侧靠镜像 fire / ack 的写法与注释 — 若裁错：这两处的回归只有审查能发现。
+- **R-20-6**：写序锁域的两处欠账（purge 没取锁；锁域内等行锁没有上限——回滚多一处同形暴露）不在本批动，记进规格 §三 与 §七-3 — 都没有确定性的判别用例，第二种修法要动四条路径的取锁次序 — 若裁错：这两处的窗口继续存在（存量），下一批补。〔订正（整分支终审 I-1，见 R-20-7）：「都没有确定性的判别用例」只对 purge 那条成立——等行锁上限有用现成持锁夹具的确定性判别用例，回滚那一处已在本批就地加上上限；fire / ack 的两处与 purge 仍是后续账。〕
+- **R-20-7**：I-1 走审查者推荐的 (A) 就地缓解——PG 的 `rollback_memory` 在 begin 之后加事务级 `SET LOCAL lock_timeout`（取值 5 秒），配确定性用例与变异；fire / ack 的同形暴露与 purge 没取锁仍留 §七-3 — 锁等待要有上限是成熟做法（PostgreSQL 文档给 `lock_timeout` 的定义是「Abort any statement that waits longer than the specified amount of time while attempting to acquire a lock on a table, index, row, or other database object.」，取页核对见规格 §五）；本批新开的那一处不该带着已知的放大面合入，而缓解只有一条语句 — 若裁错（仓库主人不要这条）：回滚在 PG 上等行锁超过 5 秒答 500 `internal error` 而不是一直挂着，撤掉是一条语句加一条用例。取值 5 秒的理由：仓里 store 事务在同一行上的持锁都是毫秒级，5 秒的行锁已是病态；启动守卫锁的 120 秒窗口是另一种情形（等另一个实例做完引导），不沿用。审查者写「需要仓库主人在 (A)/(B) 间选一次」——按常设指令「有疑问参照业界主流方案」先裁 (A)，合并确认点的汇报里点明、可撤。
+- **R-20-8**：终审 M-6 点的四条缺口补配变异并在新代码尖端整批重跑（to_status 写错、事件 actor 取错、服务层事务前补回一次会触访问时刻的读、M7 的 SQLite 孪生），另加 I-1 的两条（去掉 `SET LOCAL`、上限缩到 1 毫秒）— 修复波次改了实现，旧读数不计 — 若裁错：多花几分钟。
+- **R-20-9**：交错用例的轮询预算改成墙钟预算 = 等锁上限减 0.5 秒（M-7 的加固同时是 (A) 的前提——持锁方必须在回滚撞上 lock_timeout 之前放行）— 原预算是 500 次循环的硬计数，与上限没有挂钩 — 若裁错：一条用例假红，看读数即知。
+- **R-20-10**：因 M25 那处加一条 M27「服务层回滚成功后补一次会触访问时刻的读」——只有它红在「回滚全程不触访问时刻」上，直接证本批升级的那条断言自己有判别力 — M25 红在夹具前提上只证「事务前的读会被这条用例拦下」，证不到升级后的那条断言 — 若裁错：多跑 7 秒。
+- **R-20-11**：发现账实不符的一处——账本「Task 1 实现」段写「订正夹具预期后重取红灯」，控制目录里却没有订正之后的那份红灯读数（`t1-store-red.raw` 是订正之前的：提交失败那条红在写错的断言「版本链不动（实得 1 条）」上）— 手写的结论句没有对读数 — 处置：定向复审读完工作树之后，在修复前的两份 store 实现上（`sqlite/memories.rs` 与 `pg/memories.rs` 取基线 `f5098e56` 的版本）补取一份（`t1-store-red2.raw`），规格 §六 如实写「那一次红灯当时没有落盘、收口前补取」— 若裁错：这条用例的修前红只有推断。
+- **R-20-12**：第二次全量门之后的口径沿 R-19-20——其后只动注释、文档与测试里一条断言的失败消息（生产代码零改动），不为它第三次跑全量门（成本复盘点名过「每批全量门 3 次」）；改在最终尖端重跑受影响 crate、fmt / clippy 与整批变异；推送之前的那一次全量按 §3.7 在推送尖端跑（预期 2563 / 103）— 这些改动碰不到任何用例的通过 / 失败判定，也碰不到生产代码 — 若裁错：推送尖端上的那一次全量会抓出来。
+- **R-20-13**：第三轮里 M7 那一轮，等锁上限用例有一次与那条变异无关的旁支红（它红在「答错不该早于等锁上限（实得 3084 毫秒）」，整个测试 3.64 秒结束；M7 动的是事件 INSERT 的执行连接，回滚在 FOR UPDATE 上就失败了、走不到那一步）— 不算 M7 的杀点、不为它重跑那一轮，也不把它当成被测代码的缺陷；依据是 PG 服务端日志（`pglog-m7-side-red.raw`，收口前从容器日志补取，时间戳 UTC）：那一轮提交失败用例的 PG 臂 08:45:01.275 报错，08:45:03.233 起有四条连接（会话 2829105 / 06 / 09 / 10）被 administrator command 终止（那一轮里会执行 `DROP DATABASE … WITH (FORCE)` 的只有两条 DDL 型用例的收尾），而会话 2829093 的一条 `FOR UPDATE` 到 08:45:06.135 才在服务端报 lock timeout（等满 5 秒；那一轮里会在行锁上等到上限的只有这条用例的回滚）——测试进程宿主 16:45:04 已结束，客户端在服务端那条语句超时前（至少一秒）拿到了错，那条会话不在被服务端终止的四条里；之后在 `a6bbb9c1` 上取样（原实现 12 轮 `flaky-base.out`、M7 变异体 12 轮 `flaky-m7.out`）等锁上限用例全绿、没有复现；推断是经 colima 端口转发的连接在服务端批量断连时被误切（没有证实）— 若裁错：等锁上限用例留着一个偶发的假红面在全量门里（观察到一次），已记进 testing 两语的环境陷阱与规格 §七-7④。处置：加一笔 `48da82b2`——那条断言的失败消息带上实得的错误正文（只改消息、判据不变），之后在新尖端整批重跑（第四轮）。
 
 ## 七、后续账（沿批 N 十四级 §七与批 N 十九级 §七，未开工）
 
@@ -78,4 +168,5 @@
    - **不要走的修法**（把取锁挪到拿到行锁之后）——两个环：① 直接的环，不依赖连接池耗尽：回滚先拿行锁再等写序锁，fire / ack 持着写序锁去 `UPDATE` 等同一行的行锁；一把是进程内 Mutex、一把是 PG 行锁，PG 的死锁探测看不到前者，只能靠进程重启解开（只挪回滚、或把四条路径全部改成「先拿连接、后取锁」，都有这个环）。② 连接池耗尽的环，只出现在「只挪回滚、其余仍是先锁后开事务」的混合形态下：fire / ack 先取写序锁再去池里拿连接，池满时持锁的 fire 等连接，而连接都在「拿着事务连接等写序锁」的回滚手里。
 4. **`rollback_memory` 带回旧行 → title / body 没变的回退省一次嵌入调用**（沿批 N 十六级 §七 的原话；整分支终审 M-1）：本批之后事务内的前像就在 store 手里——`snapshot_old_version` 读到并写进版本链的那一行——只是 `rollback_memory` 不把它带回，服务层因此一律重嵌。契约扩形后按 title / body 变没变决定调不调。
 5. **审计姿态的两个记档点**（整分支终审的业界对照；不在本批做）：① 服务层其余 7 处旁路审计仍是「写失败仅告警」，与回滚的「同事务、写不进去则失败」并存——发件箱式做法倾向统一（各写面的事务内落事件，逐个评估代价）；② 审计写失败对管理员是通用的 500 `internal error`，与别的失败分不开（SQL Server 的审计区分），受「协议层英文是稳定契约」的既有裁定约束，日后可加 additive code。
-6. **批 N 十九级 §七 第 1–20 条原样沿用**（没有重抄；第 21 条「推送前的全量门」由本批的全量门了掉）。
+6. **批 N 十九级 §七 第 1–20 条原样沿用**（没有重抄；第 21 条「推送前的全量门」由本批的第一次全量门了掉——本批自己欠的那一次在推送尖端上跑，§六 第 5 条）。
+7. **定向复审的范围外观察**（都不在本批动；记档）：① 行锁交错用例的观察窗是「上限减 0.5 秒」——离 5 秒上限只有 0.5 秒余量，而检出只要几十毫秒；想再压假红面可以把窗取成上限的一半。② 等锁上限用例等的是真实的上限，lingtai-store 的 PG 臂因此多花约 5 秒；给测试留缩短口径要往生产代码加钩子，现在不动。③ 变异 M20 改的是传给 `set_config` 的字面值而不是常量——上限的绝对值只有文档钉着，用例钉的是「行为与常量一致」（断言自指的固有边界）。④ 等锁上限用例有一次与被测改动无关的旁支红（§六 第 4 条）：它在 3.08 秒答错，而 PG 服务端日志里那条 `FOR UPDATE` 等满 5 秒才报 lock timeout——是客户端提前拿到了错；之后取样 24 轮没有复现，推断是经 colima 端口转发的连接在服务端批量断开别的连接时被误切（没有证实）。全量门若单在这一条用例上红、失败消息里的错误不是 `lock timeout`，先按环境抖动重跑这一条、读数留档；要证实或排除，得做一个绕开 cargo 的最小复现（宿主直连 15436 制造「一条连接等行锁 + 另一个库被 `DROP DATABASE … WITH (FORCE)`」）。
