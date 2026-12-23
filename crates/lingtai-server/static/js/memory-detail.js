@@ -174,8 +174,11 @@ function render() {
   const m = state.m;
   const vers = sortedVersions();
   const propTags = proposalHeadTags(m, vers);
-  // 归档行的恢复目标：归档前最后一版；已应用的提案行是终局，不给恢复
-  const applied = m.status === "archived" && !!m.proposal_kind ? proposalApplied(vers) : false;
+  // 提案行是否已应用：带指针 × 链上有应用快照——看的是账本，不是状态列。已应用是终局：
+  // 归档的已应用行不给恢复；状态列回到待审的存量行（旧版本经回滚复活的）不给批准。
+  // 版本链为空（含取数失败降级）判不出 → null，按未应用走，服务端守卫兜底
+  const applied = m.proposal_kind ? proposalApplied(vers) : false;
+  // 归档行的恢复目标：归档前最后一版
   const restoreTo = m.status === "archived" && !applied ? restoreVersion(vers) : null;
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
@@ -195,7 +198,7 @@ function render() {
       <div class="actions-row">
         <button class="lt-btn primary sm" id="btn-edit">✎ ${t("mem.btn.edit")}</button>
         <button class="lt-btn sm" id="btn-pin">📌 ${m.pinned ? t("mem.btn.unpin") : t("mem.btn.pin")}</button>
-        ${m.status === "pending" ? `<button class="lt-btn primary sm" id="btn-approve">${t("mem.btn.approve")}</button>` : ""}
+        ${m.status === "pending" && !applied ? `<button class="lt-btn primary sm" id="btn-approve">${t("mem.btn.approve")}</button>` : ""}
         ${m.status === "active" ? `<button class="lt-btn danger sm" id="btn-archive">${t("mem.btn.archive")}</button>` : ""}
         ${restoreTo ? `<button class="lt-btn primary sm" id="btn-restore">${t("mem.btn.restore")}</button>` : ""}
       </div>
@@ -204,7 +207,7 @@ function render() {
 </div>
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("mem.versions.title", { n: esc(state.vers.length) })}</span></div>
-  ${applied ? `<div class="lt-card-body" style="padding-bottom:0">${t("mem.versions.final.note")}</div>` : ""}
+  ${applied ? `<div class="lt-card-body" style="padding-bottom:0">${m.status === "pending" ? t("mem.versions.revived.note") : t("mem.versions.final.note")}</div>` : ""}
   <div class="lt-card-body p0">${vers.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
       <thead><tr><th>${t("mem.versions.h.version")}</th><th>${t("mem.versions.h.at")}</th><th>${t("mem.versions.h.actor")}</th><th>${t("mem.versions.h.reason")}</th><th style="text-align:right">${t("mem.versions.h.op")}</th></tr></thead>
@@ -322,11 +325,13 @@ function openEdit() {
 // 版本链新在前（展示与终态判定共用）
 const sortedVersions = () => [...state.vers].sort((a, b) => b.version_no - a.version_no);
 
-// 头部提案标注：不带指针的行不出；在途 = 提案 tag + 目标置顶 tag；归档 = 终态
-// 标注（已应用 / 未应用，按版本链判）；其它状态（矛盾 / 启用）= 提案 tag——
-// tooltip 说明它不会被应用
+// 头部提案标注：不带指针的行不出；链上有应用快照 = 终态标注「已应用」（归档的已应用行，
+// 以及状态列回到待审的存量行——它不会再被批准，不出在途的「提案」与置顶标注）；在途 =
+// 提案 tag + 目标置顶 tag；归档 = 终态标注（已应用 / 未应用，按版本链判）；其它状态
+//（矛盾 / 启用）= 提案 tag——tooltip 说明它不会被应用
 function proposalHeadTags(m, vers) {
   if (!m.proposal_kind) return "";
+  if (proposalApplied(vers) === true) return proposalEndTag(m, true).trimEnd();
   if (isLiveProposal(m)) return (proposalTag(m) + targetPinnedTag(m)).trimEnd();
   if (m.status === "archived") return proposalEndTag(m, proposalApplied(vers)).trimEnd();
   return proposalTag(m).trimEnd();

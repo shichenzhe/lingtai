@@ -801,6 +801,46 @@ module.exports = async (ctx) => {
       check("归档面：审核页行内「归档」的确认文案同样说「恢复」、不说「再启用」",
         rowArchiveConf.text.includes("恢复") && !rowArchiveConf.text.includes("再启用"), rowArchiveConf.text);
 
+      // 状态列回到待审的已应用提案行（旧版本经 REST 回滚复活的存量；夹具直改库，照当时的形态——
+      // 行翻回待审、链上补一条归档态的回滚快照）：详情页不出「批准启用」与「恢复」，头部标
+      //「已应用」终态、不出在途的「提案」标注；版本链卡片换一条说明（不能再批准、出路、撤销
+      // 去处）；非归档快照不出「回滚到此版」、归档态快照照常。服务端同一规则在 apply 事务里
+      //（422）——批准入口不出，这段不发批准请求
+      const rvTarget = await mk("已应用守卫 · 目标");
+      await approve(rvTarget);
+      const rv = await editProposal(rvTarget, "已应用守卫 · 提案内容，长度足够通过校验");
+      await setRow(rv, "active");
+      run(`INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at)
+           SELECT memory_id, 2, json_set(snapshot, '$.status', 'archived'), 'human:bob', 'rollback', at
+           FROM memory_versions WHERE memory_id = '${rv}' AND version_no = 1`);
+      run(`UPDATE memories SET status = 'pending' WHERE id = '${rv}'`);
+      const rvRow = (await api(`/api/memories/${rv}`)).json;
+      const rvChain = (await api(`/api/memories/${rv}/versions`)).json;
+      await openDetail(rv);
+      await eventually(() => !!document.querySelector("#page-body .actions-row #btn-edit"), null);
+      const rvHead = await head();
+      check("已应用守卫：夹具——提案行的状态列回到待审、指针还在，链上留着应用快照与一条归档态的回滚快照",
+        rvRow.status === "pending" && rvRow.proposal_kind === "edit" && rvChain.length === 2
+          && rvChain[0].reason === "proposal applied" && rvChain[0].snapshot?.status === "pending"
+          && rvChain[1].snapshot?.status === "archived",
+        JSON.stringify({ status: rvRow.status, chain: rvChain.map((x) => [x.reason, x.snapshot?.status]) }));
+      check("已应用守卫：状态列回到待审的已应用提案行不出「批准启用」与「恢复」",
+        !has(rvHead, "btn-approve") && !has(rvHead, "btn-restore"), JSON.stringify(rvHead.buttons));
+      const rvTip = rvHead.tags.find(([tx]) => tx === "已应用")?.[1] ?? "";
+      check("已应用守卫：头部标「已应用」终态、不出在途的「提案」标注；tooltip 是过去时并点明撤销去处",
+        rvHead.tags.some(([tx]) => tx === "已应用") && !rvHead.tags.some(([tx]) => tx.includes("提案"))
+          && rvTip.includes(`当次改写了目标行 #${rvTarget.slice(0, 8)}`) && rvTip.includes("目标行的版本链回滚"),
+        JSON.stringify(rvHead.tags));
+      const rvText = await dpage.textContent("#page-body");
+      check("已应用守卫：版本链卡片的说明点明不能再批准、出路与撤销去处；状态标注仍是待审",
+        rvText.includes("不能再批准") && rvText.includes("审核队列里禁用")
+          && rvText.includes("目标行的版本链回滚") && rvText.includes("待审")
+          && !rvText.includes("已应用的提案是终局"),
+        rvText.slice(0, 600));
+      const rvOffered = await dpage.$$eval("[data-rb]", (els) => els.map((b) => Number(b.dataset.rb)));
+      check("已应用守卫：回到非归档状态的版本不出「回滚到此版」，归档态快照照常出",
+        !rvOffered.includes(1) && rvOffered.includes(2) && rvOffered.length === 1, JSON.stringify(rvOffered));
+
       // 普通归档行：有「恢复」无「启用」；确认写明恢复为启用与版本号——版本是
       // 归档前那一版（归档行还能被编辑，编辑落下的归档态快照是链上最新一条，
       // 恢复目标要跳过它）；确认后回滚 200、行回到启用；全程没有状态翻转请求
@@ -1251,6 +1291,14 @@ module.exports = async (ctx) => {
       const enDone = await head();
       check("归档面：英文下终态标注是「Applied」、恢复入口不出现",
         enDone.tags.some(([tx]) => tx === "Applied") && !enDone.buttons.includes("btn-restore"), JSON.stringify(enDone.tags));
+      // 状态列回到待审的已应用行在英文下同样不出批准入口，卡片说明是英文
+      await openDetail(rv);
+      await eventually(() => !!document.querySelector("#page-body .actions-row #btn-edit"), null);
+      const enRvHead = await head();
+      check("已应用守卫：英文下头部是「Applied」、不出「批准启用」、卡片说明点明不能再批准",
+        enRvHead.tags.some(([tx]) => tx === "Applied") && !enRvHead.buttons.includes("btn-approve")
+          && (await dpage.textContent("#page-body")).includes("cannot be approved again"),
+        JSON.stringify(enRvHead));
       await openDetail(plain);
       const restoreBtn = await dpage.$("#btn-restore");
       check("归档面：英文下归档行的主操作是「Restore」",

@@ -2154,6 +2154,81 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
     }
 }
 
+/// 详情页对「状态列回到待审的已应用提案行」不出批准入口（规格 2026-12-23-apply-applied-guard §二-5）：
+/// 「已应用」按账本判（带指针 × 链上有应用快照），不看状态列——归档的已应用行照旧不给恢复，
+/// 回到待审的存量行不给批准、头部标终态、版本链卡片换一条说明。服务端同一规则在 apply 事务
+/// 里（422）；行为由浏览器套件「已应用守卫」段验。
+#[test]
+fn a_revived_applied_proposal_offers_no_approval_on_the_detail_page() {
+    let detail =
+        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
+    // 「已应用」只看指针与版本链：定义里不得带状态列条件
+    assert!(
+        detail.contains("const applied = m.proposal_kind ? proposalApplied(vers) : false;"),
+        "「已应用」应按指针与版本链判、不看状态列（字面标记：定义改写时同步这里）"
+    );
+    assert!(
+        !detail.contains("m.status === \"archived\" && !!m.proposal_kind"),
+        "「已应用」的定义不得回到只认归档行——状态列回到待审的存量行会重新出批准入口"
+    );
+    assert_eq!(
+        detail.matches(
+            "m.status === \"pending\" && !applied ? `<button class=\"lt-btn primary sm\" id=\"btn-approve\">"
+        )
+        .count(),
+        1,
+        "「批准启用」只对待审且未应用的行出，且只有这一处入口（字面标记：入口改写时同步这里）"
+    );
+    // 头部标注：链上有应用快照的行先落终态标注，不落在途那支
+    let at = detail
+        .find("function proposalHeadTags")
+        .expect("详情页应有 proposalHeadTags");
+    let f = &detail[at..];
+    let f = &f[..f.find("\n}\n").expect("函数应有结尾")];
+    let final_at = f
+        .find("if (proposalApplied(vers) === true) return proposalEndTag(m, true).trimEnd();")
+        .expect("链上有应用快照的行应落终态标注");
+    let live_at = f
+        .find("if (isLiveProposal(m))")
+        .expect("在途提案行应出提案与置顶标注");
+    assert!(
+        final_at < live_at,
+        "终态判定须排在在途判定之前——否则状态列回到待审的已应用行会出在途标注：{f}"
+    );
+    assert!(
+        detail.contains(
+            "m.status === \"pending\" ? t(\"mem.versions.revived.note\") : t(\"mem.versions.final.note\")"
+        ),
+        "版本链卡片的说明应按行是否待审选文案——两个键都须是静态 t(\"…\") 引用（键集守卫只认这一种；字面标记：入口改写时同步这里）"
+    );
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    assert_eq!(
+        i18n.matches("\"mem.versions.revived.note\":").count(),
+        2,
+        "i18n 缺双语键 mem.versions.revived.note"
+    );
+    for (needle, what) in [
+        ("不能再批准", "zh：点明不能再批准"),
+        ("cannot be approved again", "en：点明不能再批准"),
+        (
+            "审核队列里禁用",
+            "zh：出路与界面用词一致（导航「审核队列」、行内按钮「禁用」）",
+        ),
+        ("disable it from the review queue", "en：出路与界面用词一致"),
+    ] {
+        assert!(
+            i18n.contains(needle),
+            "mem.versions.revived.note 缺「{what}」：{needle:?}"
+        );
+    }
+    // 文案指的出路确实有入口：审核队列的行内「禁用」发的是通用状态翻转（待审 → 归档）
+    let review = std::fs::read_to_string("static/js/review.js").expect("review.js readable");
+    assert!(
+        review.contains("data-status=\"archived\""),
+        "审核队列应有行内「禁用」入口"
+    );
+}
+
 /// 详情页两个回滚入口的前置条件（规格 2026-12-23-rollback-precondition §二-6）：两个入口都经同一个
 /// `rollbackTo` 发请求，请求体带确认时看到的链上最新快照号（令牌与确认正文取自同一刻的页面数据），
 /// 409 有处理并回 false；加载先取版本链再取行——令牌不得晚于它所对照的那次行读。行为由浏览器套件 8e 段验。
