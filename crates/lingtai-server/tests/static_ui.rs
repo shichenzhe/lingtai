@@ -2196,3 +2196,29 @@ fn audit_rollback_brief_follows_the_rolled_back_kind() {
         );
     }
 }
+
+/// 审计页「应用」摘要的前后端线值同源：`APPLIED_KINDS` 里的 kind 线值须与
+/// `lingtai_memory::events` 的两个 applied 常量**集合相等**（多一枚、少一枚、改一个
+/// 字符都红）——落库的事件 kind 改了而前端没跟，摘要就落回通用截断。
+#[test]
+fn audit_applied_brief_follows_the_applied_kinds() {
+    let audit = std::fs::read_to_string("static/js/audit.js").expect("audit.js readable");
+    let marker = "const APPLIED_KINDS = new Set([";
+    let at = audit
+        .find(marker)
+        .unwrap_or_else(|| panic!("audit.js 缺 {marker:?}"));
+    let rest = &audit[at + marker.len()..];
+    let end = rest.find("]);").expect("集合字面量应以 ]); 收尾");
+    let front: std::collections::BTreeSet<&str> = rest[..end]
+        .split(',')
+        .map(|s| s.trim().trim_matches('"'))
+        .collect();
+    assert_eq!(
+        front,
+        std::collections::BTreeSet::from([
+            lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED,
+            lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED,
+        ]),
+        "前端判「应用」摘要的 kind 线值须与服务端两个 applied 常量集合相等"
+    );
+}
