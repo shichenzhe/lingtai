@@ -1290,12 +1290,138 @@ module.exports = async (ctx) => {
         dlgAfter.status === "archived" && dlgAfter.pinned === true && dlgChain === dlgSeen + 1,
         JSON.stringify({ status: dlgAfter.status, pinned: dlgAfter.pinned, chain: dlgChain, seen: dlgSeen }));
 
+      // 加载时写落在版本链读之后、行读之前：行读请求到达时先扣住、经接口置顶这条行（落一条快照）再
+      // 放行。令牌取自放行之前的版本链（旧号），行读取回的却是置顶之后的行——页面看得到那次置顶、
+      // 确认框列上它，请求带的还是旧号：服务端答 409（假过期）、什么都不写，页面提示并重读本行。
+      // 这是「令牌不晚于行读」的代价面：多一次重读，换不到「旧行 + 新令牌」的悄悄撤回
+      const rowRace = await mk("归档面 · 加载时写落在链读之后的行");
+      await approve(rowRace);
+      await setRow(rowRace, "archived");
+      const rowRaceSeen = (await api(`/api/memories/${rowRace}/versions`)).json.length; // 批准、归档各落一条
+      let rowRacePin = null;
+      const rowRaceRoute = `**/api/memories/${rowRace}`;
+      const holdRow = async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        rowRacePin = await api(`/api/memories/${rowRace}`, { method: "PATCH", body: JSON.stringify({ pinned: true }) });
+        await route.continue();
+      };
+      await dpage.route(rowRaceRoute, holdRow);
+      await openDetail(rowRace);
+      await dpage.unroute(rowRaceRoute, holdRow);
+      // 页面信号：那次置顶跟到了页面上（置顶按钮是「取消置顶」）
+      const rowRacePinned = await eventually(() =>
+        document.querySelector("#page-body .actions-row #btn-pin")?.textContent?.includes("取消置顶"), null, 8000);
+      posts.length = 0;
+      rollbackStatus = null;
+      const rowRacePath = `/api/memories/${rowRace}/rollback/${rowRaceSeen}`; // 恢复目标 = 归档那条快照
+      allow4xx.add(rowRacePath); // 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+      let rowRaceDialog = null;
+      let rowRaceTipPromise = Promise.resolve("");
+      // 软等待：恢复入口在场才点（缺席落在下面的断言上——不让套件等满点击超时后异常中止）
+      const rowRaceEntry = await eventually(() => !!document.querySelector("#page-body .actions-row #btn-restore"), null, 8000);
+      if (rowRaceEntry) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) {
+          rowRaceDialog = await readDialog();
+          rowRaceTipPromise = readTip(); // 轻提示 2.8 秒即散：先起等待、再点确认
+          await dpage.click("#lt-confirm [data-ok]");
+          await waitClosed();
+        }
+      }
+      const rowRaceTip = await rowRaceTipPromise;
+      // 提示条逐条叠放、各自 2.8 秒即散：「不出『已恢复』」要看过这条流程里出现过的每一条
+      const rowRaceTips = new Set([rowRaceTip]);
+      for (let i = 0; i < 20; i += 1) {
+        for (const tx of await dpage.evaluate(() =>
+          [...document.querySelectorAll("#lt-message .item")].map((n) => n.textContent ?? ""))) rowRaceTips.add(tx);
+        await dpage.waitForTimeout(100);
+      }
+      // 重读的页面信号：版本链表格多出置顶那一条
+      const rowRaceReloaded = await eventually((n) =>
+        document.querySelectorAll("#page-body table tbody tr").length === n, rowRaceSeen + 1, 8000);
+      allow4xx.delete(rowRacePath);
+      const rowRaceAfter = (await api(`/api/memories/${rowRace}`)).json;
+      const rowRaceChain = (await api(`/api/memories/${rowRace}/versions`)).json.length;
+      check("归档面：加载时写落在链读之后——页面取回的是那次写之后的行（置顶跟到页面上）",
+        rowRaceSeen === 2 && rowRacePin?.status === 200 && rowRacePinned,
+        JSON.stringify({ rowRaceSeen, pin: rowRacePin?.status, pinned: rowRacePinned }));
+      check("归档面：令牌旧、行新——确认框列上置顶位的撤回、请求带旧快照号、服务端答 409、页面提示并重读本行（这条流程里不出「已恢复」）",
+        rowRaceEntry && !!rowRaceDialog && /置顶位回到归档前/.test(rowRaceDialog.text) && rollbackStatus === 409
+          && posts.length === 1 && posts[0] === rowRacePath
+          && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === rowRaceSeen
+          && [...rowRaceTips].some((x) => /被改过，没有回滚/.test(x)) && ![...rowRaceTips].some((x) => /已恢复/.test(x))
+          && rowRaceReloaded,
+        JSON.stringify({ entry: rowRaceEntry, dialog: rowRaceDialog?.text, posts, status: rollbackStatus, body: rbBodies.at(-1), tips: [...rowRaceTips], reloaded: rowRaceReloaded }));
+      check("归档面：假过期重读之后行仍是归档态、置顶留在行上、版本链没有多出回滚那一条",
+        rowRaceAfter.status === "archived" && rowRaceAfter.pinned === true && rowRaceChain === rowRaceSeen + 1,
+        JSON.stringify({ status: rowRaceAfter.status, pinned: rowRaceAfter.pinned, chain: rowRaceChain, seen: rowRaceSeen }));
+      await api(`/api/memories/${rowRace}`, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+
+      // 首次加载行读失败（行的 id 不存在，真实应答 404）：页面主体是一张空态而不是停在骨架上；
+      // 原因在顶部横幅里（guard 写的服务端文案），空态只说状态。有意打开一个不存在的行——行读与
+      // 版本链读两个路径都在「无 4xx-5xx」守卫上放行，用完即撤
+      const goneView = async () => dpage.evaluate(() => ({
+        empty: document.querySelector("#page-body .lt-empty")?.textContent?.trim() ?? null,
+        skeleton: document.querySelectorAll("#page-body .skeleton").length,
+        banner: document.querySelector("#lt-alert")?.style.display ?? "",
+        bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+      }));
+      const goneId = "01NOPE-gone-detail";
+      const gonePaths = [`/api/memories/${goneId}`, `/api/memories/${goneId}/versions`];
+      for (const p of gonePaths) allow4xx.add(p);
+      await dpage.goto(base + `/app/memories/detail?id=${goneId}`);
+      const goneSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      const gone = await goneView();
+      for (const p of gonePaths) allow4xx.delete(p);
+      check("详情页首次加载：行读答 404——页面主体是「未找到该记忆」的空态、骨架不在、原因在顶部横幅里",
+        goneSettled && gone.empty === "未找到该记忆" && gone.skeleton === 0 && gone.banner === "flex" && /HTTP 404/.test(gone.bannerText),
+        JSON.stringify({ settled: goneSettled, ...gone }));
+
+      // 首次加载行读答 500（把行读应答改写一次）：空态说「加载失败」——不是「未找到」；原因在横幅里
+      const failPath = `/api/memories/${plain}`;
+      allow4xx.add(failPath);
+      let failArm = true;
+      const failRoute = async (route) => {
+        if (!failArm || route.request().method() !== "GET") return route.continue();
+        failArm = false;
+        await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "detail load probe" }) });
+      };
+      await dpage.route(`**${failPath}`, failRoute);
+      await dpage.goto(base + `/app/memories/detail?id=${plain}`);
+      const failSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      const fail = await goneView();
+      await dpage.unroute(`**${failPath}`, failRoute);
+      allow4xx.delete(failPath);
+      check("详情页首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
+        failSettled && fail.empty === "加载失败" && fail.skeleton === 0 && fail.banner === "flex" && /HTTP 500/.test(fail.bannerText),
+        JSON.stringify({ settled: failSettled, ...fail }));
+
+      // URL 没带 id：页面主体不再是空白——同一张「未找到该记忆」的空态；副标题照旧提示缺少编号参数
+      await dpage.goto(base + "/app/memories/detail");
+      const noIdSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      const noId = await goneView();
+      const noIdSub = await dpage.evaluate(() =>
+        document.querySelector("#page-actions")?.parentElement?.querySelector("p.sub")?.textContent ?? "");
+      check("详情页首次加载：URL 没带 id——页面主体是「未找到该记忆」的空态、骨架不在（副标题照旧提示缺少编号参数）",
+        noIdSettled && noId.empty === "未找到该记忆" && noId.skeleton === 0 && noIdSub === "缺少编号参数",
+        JSON.stringify({ settled: noIdSettled, ...noId, sub: noIdSub }));
+
       // 英文：标注与按钮都是英文（防漏译上屏裸键）
       await dpage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
       await openDetail(pr2.json.id);
       const enDone = await head();
       check("归档面：英文下终态标注是「Applied」、恢复入口不出现",
         enDone.tags.some(([tx]) => tx === "Applied") && !enDone.buttons.includes("btn-restore"), JSON.stringify(enDone.tags));
+      // 英文：首次加载行读 404 的空态是英文
+      const enGoneId = "01NOPE-gone-detail-en";
+      const enGonePaths = [`/api/memories/${enGoneId}`, `/api/memories/${enGoneId}/versions`];
+      for (const p of enGonePaths) allow4xx.add(p);
+      await dpage.goto(base + `/app/memories/detail?id=${enGoneId}`);
+      const enGoneSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      const enGoneText = await dpage.textContent("#page-body .lt-empty").catch(() => null);
+      for (const p of enGonePaths) allow4xx.delete(p);
+      check("详情页首次加载：英文下行读 404 的空态是「Memory not found」",
+        enGoneSettled && enGoneText?.trim() === "Memory not found", JSON.stringify({ settled: enGoneSettled, text: enGoneText }));
       // 状态列回到待审的已应用行在英文下同样不出批准入口，卡片说明是英文
       await openDetail(rv);
       await eventually(() => !!document.querySelector("#page-body .actions-row #btn-edit"), null);

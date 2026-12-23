@@ -8,7 +8,7 @@ import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relA
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
-const state = { m: null, vers: [], loading: true, openDiff: null };
+const state = { m: null, vers: [], loading: true, openDiff: null, loadError: null };
 
 const app = init({
   active: "/app/memories", area: t("common.area.default"), crumb: t("mem.detail"),
@@ -144,23 +144,39 @@ function sourceLink(s, scope) {
 let approveSeq = 0;
 
 async function reload() {
-  if (!id) return;
+  if (!id) {
+    // URL 没带 id：没有「这一条」可找——页面主体出空态，不留空白
+    state.loading = false;
+    render();
+    return;
+  }
   state.loading = true;
   state.openDiff = null; // 版本链刷新后旧行可能已变，展开态收起
   render();
   await guard(async () => {
-    // 先取版本链、再取行（范围名并行、失败静默）：回滚请求的前置条件令牌取自版本链，不得晚于
-    // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
-    // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
-    const scopeNames = loadScopeNames();
-    const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []);
-    state.m = await api(`/api/memories/${encodeURIComponent(id)}`);
-    state.vers = vers;
-    await scopeNames;
-    state.loading = false;
-    render();
+    try {
+      // 先取版本链、再取行（范围名并行、失败静默）：回滚请求的前置条件令牌取自版本链，不得晚于
+      // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
+      // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
+      const scopeNames = loadScopeNames();
+      const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []);
+      state.m = await api(`/api/memories/${encodeURIComponent(id)}`);
+      state.vers = vers;
+      await scopeNames;
+      state.loadError = null;
+      state.loading = false;
+      render();
+    } catch (e) {
+      // 原因交给 guard 上横幅；这里只记下错误，供下面的空态选文案
+      state.loadError = e;
+      throw e;
+    }
   });
-  if (state.loading) state.loading = false;
+  // 加载失败：页面没有行可显示时渲染空态（不留骨架）；仍有旧行时照旧留旧页面
+  if (state.loading) {
+    state.loading = false;
+    if (!state.m) render();
+  }
 }
 
 function render() {
@@ -170,7 +186,12 @@ function render() {
     </div><span class="lt-spin"></span></div>`;
     return;
   }
-  if (!state.m) { $("page-body").innerHTML = `<div class="lt-empty">${t("mem.notfound")}</div>`; return; }
+  if (!state.m) {
+    // 空态只说状态：404 是「未找到」，其余失败（403 / 5xx / 网络）是「加载失败」——原因在顶部横幅里
+    const notFound = !state.loadError || state.loadError.status === 404;
+    $("page-body").innerHTML = `<div class="lt-empty">${notFound ? t("mem.notfound") : t("mem.loadfail")}</div>`;
+    return;
+  }
   const m = state.m;
   const vers = sortedVersions();
   const propTags = proposalHeadTags(m, vers);

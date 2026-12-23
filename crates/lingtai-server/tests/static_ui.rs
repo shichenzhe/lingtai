@@ -2332,6 +2332,76 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     );
 }
 
+/// 详情页首次加载失败的呈现（规格 2026-12-24-detail-first-load §二-1、§二-2、§二-4）：行读失败且页面
+/// 没有行可显示时渲染空态（不留骨架），空态按状态码在「未找到」与「加载失败」之间选；URL 没带 id 时
+/// 同样出空态。行为由浏览器套件归档面段验。
+#[test]
+fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
+    let detail =
+        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
+    let at = detail
+        .find("async function reload()")
+        .expect("详情页应有 reload");
+    let load = &detail[at..];
+    let load = &load[..load.find("\n}\n").expect("函数应有结尾")];
+    // 去掉注释行之后的代码：块内夹着说明注释时字面标记照样对得上
+    let code = load
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // 失败出口：guard 返回之后复位 loading、页面没有行时重渲染——少了这一步页面停在骨架上
+    assert!(
+        load.contains(
+            "if (state.loading) {\n    state.loading = false;\n    if (!state.m) render();\n  }"
+        ),
+        "reload 须在加载失败后复位 loading、并在页面没有行可显示时渲染空态（字面标记：出口改写时同步这里）：{load}"
+    );
+    // 失败要记下来（空态选文案的依据）再上抛；行读成功后清掉——重读失败而页面仍有旧行时不带上一次的错
+    assert!(
+        load.contains("state.loadError = e;\n      throw e;"),
+        "加载失败须记下错误对象再上抛（guard 照常弹横幅）（字面标记：改写时同步这里）：{load}"
+    );
+    assert!(
+        load.contains("state.loadError = null;\n      state.loading = false;\n      render();"),
+        "加载成功须清掉记下的错误（字面标记：改写时同步这里）：{load}"
+    );
+    assert_eq!(
+        detail.matches("state.loadError = ").count(),
+        2,
+        "记下与清掉各恰一处赋值（字面标记：改写时同步这里）"
+    );
+    // URL 没带 id：复位 loading 并渲染，不留空白
+    assert!(
+        code.contains("if (!id) {\n    state.loading = false;\n    render();\n    return;\n  }"),
+        "URL 没带 id 时 reload 须渲染空态（字面标记：分支改写时同步这里）：{code}"
+    );
+    // 空态按状态码选键；两个键都是静态 t("…") 引用（键集守卫只认这一种）
+    assert!(
+        detail.contains("const notFound = !state.loadError || state.loadError.status === 404;"),
+        "「未找到」只对 404（与没有错误对象）成立——403 / 5xx / 网络失败说「未找到」会误导（字面标记：判据改写时同步这里）"
+    );
+    assert!(
+        detail.contains("${notFound ? t(\"mem.notfound\") : t(\"mem.loadfail\")}"),
+        "空态文案须按上面的判据在两个静态键之间选（字面标记：改写时同步这里）"
+    );
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    assert_eq!(
+        i18n.matches("\"mem.loadfail\":").count(),
+        2,
+        "i18n 缺双语键 mem.loadfail"
+    );
+    for (needle, what) in [
+        ("\"mem.loadfail\": \"加载失败\"", "zh：加载失败"),
+        ("\"mem.loadfail\": \"Failed to load\"", "en：Failed to load"),
+    ] {
+        assert!(
+            i18n.contains(needle),
+            "mem.loadfail 缺「{what}」：{needle:?}"
+        );
+    }
+}
+
 /// 审计页回滚摘要的前后端线值同源：前端判回滚事件的 kind 线值须与
 /// `lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK` 逐字一致；摘要走共享的
 /// 状态名映射、文案键两表都在；详情页与审核页不再各留一份状态名映射。
