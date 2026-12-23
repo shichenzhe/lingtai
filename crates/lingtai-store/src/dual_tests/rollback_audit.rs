@@ -388,32 +388,39 @@ async fn pg_arm(tag: &str) -> Option<FreshPg> {
     })
 }
 
-/// 事件写不进去则整个回滚不发生（矩阵；pg 臂在独立新库上）。
+/// 事件写不进去则整个回滚不发生（矩阵；pg 臂在独立新库上）。用例体的错误带臂标签——
+/// 两臂跑的是同一段体，失败在哪一臂只能从消息上分。
 #[tokio::test]
 async fn a_rejected_rolled_back_event_takes_the_whole_rollback_down_across_backends() {
     let (_dir, store, raw) = sqlite_arm();
-    denied_body(&store, &raw).await.unwrap();
+    denied_body(&store, &raw)
+        .await
+        .map_err(|e| format!("[sqlite] {e}"))
+        .unwrap();
     let Some(fresh) = pg_arm("rbdeny").await else {
         eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，拒绝事件的 PG 臂跳过");
         return;
     };
     let outcome = denied_body(&fresh.pg, &fresh.raw).await;
     fresh.finish().await;
-    outcome.unwrap();
+    outcome.map_err(|e| format!("[pg] {e}")).unwrap();
 }
 
 /// 回滚没提交则事件不落（矩阵；pg 臂在独立新库上）。
 #[tokio::test]
 async fn a_rollback_that_fails_at_commit_leaves_no_event_across_backends() {
     let (_dir, store, raw) = sqlite_arm();
-    commit_fail_body(&store, &raw).await.unwrap();
+    commit_fail_body(&store, &raw)
+        .await
+        .map_err(|e| format!("[sqlite] {e}"))
+        .unwrap();
     let Some(fresh) = pg_arm("rbcommit").await else {
         eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，提交失败的 PG 臂跳过");
         return;
     };
     let outcome = commit_fail_body(&fresh.pg, &fresh.raw).await;
     fresh.finish().await;
-    outcome.unwrap();
+    outcome.map_err(|e| format!("[pg] {e}")).unwrap();
 }
 
 /// `from_status` 是行锁之下读到的那一行：回滚被挡在 `SELECT … FOR UPDATE` 上期间，

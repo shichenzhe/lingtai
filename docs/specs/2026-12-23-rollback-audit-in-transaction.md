@@ -21,7 +21,7 @@
 
 1. **事件进回滚事务**。两个后端的 `rollback_memory` 在「取回新行」之后、commit 之前插一条 `memories.rolled_back`，INSERT 与事实 4 的三个先例同形。payload 仍是恰四键：`memory_id` / `version_no`（入参）/ `from_status` / `to_status`。
 2. **`from_status` 取事务内被快照的旧行状态**。`snapshot_old_version` 的返回值从 `anyhow::Result<()>` 改成 `anyhow::Result<MemoryStatus>`——它事务内读的就是被快照的那一行（PG 那一次读带 `FOR UPDATE`）；其余 7 个调用点本就丢弃返回值，不动。事件的 `from_status` 自此恒等于同一事务写进版本链的快照里的 `status`。`to_status` 取回的新行状态。
-3. **事件写不进去 → 整个回滚失败**（行、版本链、事件一样不动），错误原样上抛（REST 答 500 `internal_error`）。这是姿态变化：回滚的审计从「旁路、失败仅告警」改成「与状态变更同事务」——裁定见 §六；服务层其余 7 处 `audit_event` 的姿态不变。
+3. **事件写不进去 → 整个回滚失败**（行、版本链、事件一样不动），错误原样上抛（REST 答 500，正文是既有的通用文案 `internal error`——`crates/lingtai-server/src/api/mod.rs` 的默认臂）。这是姿态变化：回滚的审计从「旁路、失败仅告警」改成「与状态变更同事务」——裁定见 §六；服务层其余 7 处 `audit_event` 的姿态不变。
 4. **PG 事件写序锁**。`rollback_memory` 取 `event_write_lock` 罩「ULID 生成 → 事务提交」整窗，锁取在 begin 前、commit 后随 guard 释放（与 fire / ack 同序——所有「事务内插 events」的路径都是先锁后开事务，不引入锁序倒置）。SQLite 不加锁：整个事务本来就在 conn 锁里，id 生成与 `append_event` 同临界域。
 5. **服务层**。`MemoryService::rollback` 去掉事务前的静读取与旁路 `audit_event`，只剩 `rollback_memory` → `sync_index` → 重嵌（失败只 warn）；门面小注随动。重嵌仍排在最后：它是回滚里唯一的外部 I/O，审计事件这时已经在事务里落定。
 6. **常量挪位**。`EVENT_MEMORIES_ROLLED_BACK` 的定义挪到 `lingtai-store/src/backend/kinds.rs`，`lingtai_memory::events` `pub use` 再导出——值不变、消费点零改；`kinds.rs` 的值锁用例加一条。
