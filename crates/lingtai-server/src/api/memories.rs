@@ -713,14 +713,35 @@ pub(super) async fn versions(
     }
 }
 
+/// `POST /api/memories/{id}/rollback/{version_no}` 的请求体（可选）：`expected_latest_version`
+/// 是调用方声明的链上最新快照号——回滚事务内在行锁之后比对，不符 409、什么都不写。
+/// 键缺席、键值为 `null`、空 body 与 `{}` 同义 = 不带前置条件；语义见 docs/api.md。
+#[derive(Deserialize)]
+struct RollbackRequest {
+    #[serde(default)]
+    expected_latest_version: Option<i64>,
+}
+
+/// 回滚请求体 → 期望值：空 body → `None`；非空 body 必须解得出 [`RollbackRequest`]，解不出
+/// 答 `Invalid`（400）——不静默当成「不带键」，那会让调用方以为前置条件生效了。
+fn rollback_expectation(body: &[u8]) -> anyhow::Result<Option<i64>> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let req: RollbackRequest = serde_json::from_slice(body)
+        .map_err(|e| CoreError::Invalid(format!("invalid rollback body: {e}")))?;
+    Ok(req.expected_latest_version)
+}
+
 /// POST /api/memories/{id}/rollback/{version_no}：快照整体覆盖（含状态——
 /// archived 的复活正门），当前行先再快照（版本链 +1）。裁决级操作 =
-/// admin。
+/// admin。可选请求体见 [`RollbackRequest`]；已应用的提案行不离开归档态（422）。
 pub(super) async fn rollback(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     Path((id, version_no)): Path<(String, i64)>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
@@ -734,8 +755,16 @@ pub(super) async fn rollback(
         Ok(Some(d)) => return d.rest(),
         Ok(None) => {}
         Err(e) => return error_response(e),
-    }
-    let res = lt.rollback(&id, version_no, &actor).await;
+    };
+    // 鉴权门之后才解析 body（越权者拿 403，请求体形态差异不另开响应面——handoff 动作端点同款门序；
+    // 缺 id 的 404 由服务层给，排在解析之后）
+    let expected = match rollback_expectation(&body) {
+        Ok(e) => e,
+        Err(e) => return error_response(e),
+    };
+    let res = lt
+        .rollback_with_expectation(&id, version_no, &actor, expected)
+        .await;
     match res {
         Ok(m) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
         Err(e) => error_response(e),
