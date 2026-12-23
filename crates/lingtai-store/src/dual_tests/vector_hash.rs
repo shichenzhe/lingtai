@@ -191,14 +191,17 @@ async fn stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends()
             .await
             .unwrap();
         b.upsert_vector(&plain.id, 2, &[0.7, 0.3]).await.unwrap();
+        // 预期按 id 排好：同一毫秒里生成的两枚 ULID 没有先后保证，创建序不等于 id 序
+        let mut stale_pair = vec![stale.id.clone(), untitled.id.clone()];
+        stale_pair.sort();
         assert_eq!(
             b.stale_vector_ids(100).await.unwrap(),
-            vec![stale.id.clone(), untitled.id.clone()],
+            stale_pair,
             "[{name}] 只有带哈希且内容变了的行（id 升序）"
         );
         assert_eq!(
             b.stale_vector_ids(1).await.unwrap(),
-            vec![stale.id.clone()],
+            stale_pair[..1].to_vec(),
             "[{name}] limit 截断"
         );
         assert!(
@@ -207,12 +210,7 @@ async fn stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends()
         );
         assert_eq!(
             b.stale_vector_ids(usize::MAX).await.unwrap(),
-            vec![stale.id.clone(), untitled.id.clone()],
-            "[{name}] limit = usize::MAX：不设上限"
-        );
-        assert_eq!(
-            b.stale_vector_ids(usize::MAX).await.unwrap(),
-            vec![stale.id.clone(), untitled.id.clone()],
+            stale_pair,
             "[{name}] limit = usize::MAX：不设上限"
         );
 
