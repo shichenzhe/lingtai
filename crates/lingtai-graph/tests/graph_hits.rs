@@ -1668,6 +1668,27 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
+    async fn upsert_vector_if_content(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+        title: Option<&str>,
+        body: &str,
+    ) -> anyhow::Result<bool> {
+        lingtai_store::backend::StoreBackend::upsert_vector_if_content(
+            self.inner.as_ref(),
+            memory_id,
+            dim,
+            vec,
+            title,
+            body,
+        )
+        .await
+    }
+    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        lingtai_store::backend::StoreBackend::stale_vector_ids(self.inner.as_ref(), limit).await
+    }
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         lingtai_store::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await
     }

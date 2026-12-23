@@ -552,8 +552,26 @@ pub trait StoreBackend: Send + Sync {
         days: u32,
     ) -> anyhow::Result<Vec<(String, String, u64)>>;
 
-    /// 向量行 UPSERT（同 memory_id 整行覆盖）；dim 与 vec 长度不符直接拒绝。
+    /// 向量行 UPSERT（同 memory_id 整行覆盖，来历不明——顺手清掉该行的内容哈希）；
+    /// dim 与 vec 长度不符直接拒绝。重嵌落库走 [`Self::upsert_vector_if_content`]。
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()>;
+
+    /// 带内容哈希的条件写（重嵌落库口）：`title` / `body` 是这份向量据以计算的那一行
+    /// 内容。该行**此刻**的 title / body 与之逐字相同才写向量、记下内容哈希、返回
+    /// `true`；行已不在或内容已变 → 不写、返回 `false`。dim 与 vec 长度不符照旧拒绝。
+    async fn upsert_vector_if_content(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+        title: Option<&str>,
+        body: &str,
+    ) -> anyhow::Result<bool>;
+
+    /// 掉队的向量行：带哈希的向量行里，哈希与该行当前内容不符的 memory_id（id 升序，
+    /// 至多 `limit` 条）。没有哈希的向量行（存量行、[`Self::upsert_vector`] 写出的行）
+    /// 不在结果里——回填不动它们。
+    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>>;
 
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行跳过。
     /// 生产检索走 [`Self::knn`] 引擎下推、backfill 扫描走

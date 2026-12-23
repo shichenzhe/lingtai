@@ -774,6 +774,30 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.upsert_vector(&memory_id, dim, &vec)).await
     }
 
+    async fn upsert_vector_if_content(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+        title: Option<&str>,
+        body: &str,
+    ) -> anyhow::Result<bool> {
+        let store = self.clone();
+        let memory_id = memory_id.to_string();
+        let vec = vec.to_vec();
+        let title = title.map(str::to_string);
+        let body = body.to_string();
+        on_blocking_pool(move || {
+            store.upsert_vector_if_content(&memory_id, dim, &vec, title.as_deref(), &body)
+        })
+        .await
+    }
+
+    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.stale_vector_ids(limit)).await
+    }
+
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         let store = self.clone();
         on_blocking_pool(move || store.get_all_vectors()).await

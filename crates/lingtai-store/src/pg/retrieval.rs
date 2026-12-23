@@ -2,9 +2,9 @@
 use super::*;
 
 impl PgStore {
-    /// 向量行 UPSERT（同 memory_id 整行覆盖）。dim 与 vec 长度不符拒绝
-    /// （与 SQLite 同口径）；dim 与 connect 固定 dims 不符明确报错
-    /// （建表 typmod 亦兜底）。vector 以 pgvector 文本形经
+    /// 向量行 UPSERT（同 memory_id 整行覆盖；写出的向量来历不明，连带把内容哈希
+    /// 清成 NULL）。dim 与 vec 长度不符拒绝（与 SQLite 同口径）；dim 与 connect
+    /// 固定 dims 不符明确报错（建表 typmod 亦兜底）。vector 以 pgvector 文本形经
     /// `$3::text::vector` 绑定，免 pgvector-sqlx 特性依赖。
     pub(crate) async fn upsert_vector(
         &self,
@@ -12,6 +12,24 @@ impl PgStore {
         dim: usize,
         vec: &[f32],
     ) -> anyhow::Result<()> {
+        self.ensure_vector_dim(memory_id, dim, vec)?;
+        sqlx::query(
+            "INSERT INTO memory_vectors (memory_id, dim, embedding)
+             VALUES ($1, $2, $3::text::vector)
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 dim = excluded.dim, embedding = excluded.embedding, content_hash = NULL",
+        )
+        .bind(memory_id)
+        .bind(dim as i64)
+        .bind(vec_to_pg_text(vec))
+        .execute(&self.pool)
+        .await
+        .context("upsert vector")?;
+        Ok(())
+    }
+
+    /// 向量落库前的两道维度守卫；两个写入口共用。
+    fn ensure_vector_dim(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
         anyhow::ensure!(
             dim == vec.len(),
             "vector dim {dim} != vec len {} for memory {memory_id}",
@@ -23,20 +41,64 @@ impl PgStore {
              for memory {memory_id}",
             self.dims
         );
-        sqlx::query(
-            "INSERT INTO memory_vectors (memory_id, dim, embedding)
-             VALUES ($1, $2, $3::text::vector)
-             ON CONFLICT (memory_id) DO UPDATE SET dim = excluded.dim, embedding = excluded.embedding",
+        Ok(())
+    }
+
+    /// 带内容哈希的条件写（契约语义见 `StoreBackend::upsert_vector_if_content`）：
+    /// 单句 `INSERT … SELECT … WHERE EXISTS (该行此刻的 title / body 逐字相同)
+    /// ON CONFLICT`，影响行数 > 0 即写入；行已不在或内容已变 → 零行、`false`。
+    pub(crate) async fn upsert_vector_if_content(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+        title: Option<&str>,
+        body: &str,
+    ) -> anyhow::Result<bool> {
+        self.ensure_vector_dim(memory_id, dim, vec)?;
+        let res = sqlx::query(
+            "INSERT INTO memory_vectors (memory_id, dim, embedding, content_hash)
+             SELECT $1, $2, $3::text::vector, $4
+             WHERE EXISTS (
+                 SELECT 1 FROM memories m
+                 WHERE m.id = $1 AND m.title IS NOT DISTINCT FROM $5::text AND m.body = $6
+             )
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 dim = excluded.dim, embedding = excluded.embedding,
+                 content_hash = excluded.content_hash",
         )
         .bind(memory_id)
         .bind(dim as i64)
         .bind(vec_to_pg_text(vec))
+        .bind(crate::backend::content_hash(title, body))
+        .bind(title)
+        .bind(body)
         .execute(&self.pool)
         .await
-        .context("upsert vector")?;
-        Ok(())
+        .context("upsert vector if content")?;
+        Ok(res.rows_affected() > 0)
     }
 
+    /// 掉队的向量行（契约语义见 `StoreBackend::stale_vector_ids`）：哈希在库内算
+    /// ——SQL 镜像 `content_hash` 的算式（标题 + 两个换行 + 正文 的 sha256 hex），
+    /// 正文不出库；两侧逐字节一致由矩阵用例锁（`dual_tests/vector_hash.rs`）。
+    pub(crate) async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT mv.memory_id FROM memory_vectors mv
+             JOIN memories m ON m.id = mv.memory_id
+             WHERE mv.content_hash IS NOT NULL
+               AND mv.content_hash <> encode(
+                   sha256(convert_to(
+                       coalesce(m.title, '') || chr(10) || chr(10) || m.body, 'UTF8')),
+                   'hex')
+             ORDER BY mv.memory_id ASC
+             LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("scan stale vectors")
+    }
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行（文本
     /// 解析失败或长度与 dim 不符）跳过——向量是可重建缓存，不阻断检索。
     pub(crate) async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {

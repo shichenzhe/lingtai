@@ -1060,6 +1060,25 @@ impl VectorsRef<'_> {
         self.inner.upsert_vector(memory_id, dim, vec).await
     }
 
+    /// 带内容哈希的条件写（重嵌落库口，契约语义见 [`StoreBackend::upsert_vector_if_content`]）。
+    pub async fn upsert_vector_if_content(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+        title: Option<&str>,
+        body: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner
+            .upsert_vector_if_content(memory_id, dim, vec, title, body)
+            .await
+    }
+
+    /// 掉队的向量行（契约语义见 [`StoreBackend::stale_vector_ids`]）。
+    pub async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        self.inner.stale_vector_ids(limit).await
+    }
+
     pub async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         self.inner.get_all_vectors().await
     }

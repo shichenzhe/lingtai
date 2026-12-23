@@ -528,6 +528,22 @@ impl StoreBackend for PgStore {
         self.upsert_vector(memory_id, dim, vec).await
     }
 
+    async fn upsert_vector_if_content(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+        title: Option<&str>,
+        body: &str,
+    ) -> anyhow::Result<bool> {
+        self.upsert_vector_if_content(memory_id, dim, vec, title, body)
+            .await
+    }
+
+    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        self.stale_vector_ids(limit).await
+    }
+
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         self.get_all_vectors().await
     }

@@ -16,6 +16,7 @@ use lingtai_types::model::{
 /// （重构期过渡 shim，同 model.rs 先例）。
 pub use lingtai_types::query::{ScopeSel, TimeRange, normalize_bound};
 
+mod content_hash;
 mod kinds;
 mod rows;
 mod search_contract;
@@ -25,6 +26,7 @@ mod validators;
 #[cfg(test)]
 mod tests;
 
+pub use content_hash::*;
 pub use kinds::*;
 pub use rows::*;
 pub use search_contract::*;

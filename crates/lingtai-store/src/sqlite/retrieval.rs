@@ -1,11 +1,30 @@
 //! 检索/向量域 DAO（sqlite 侧真体）。镜像：`pg/retrieval.rs`
 use super::*;
 
+/// `mem_vec` 行写入（无条件写与条件写共用）：vec0 不支持 INSERT OR REPLACE /
+/// ON CONFLICT → UPDATE 命中 0 行再 INSERT。
+fn write_mem_vec(conn: &Connection, memory_id: &str, blob: &[u8]) -> anyhow::Result<()> {
+    let updated = conn
+        .execute(
+            "UPDATE mem_vec SET embedding = ?2 WHERE memory_id = ?1",
+            params![memory_id, blob],
+        )
+        .context("update vector row")?;
+    if updated == 0 {
+        conn.execute(
+            "INSERT INTO mem_vec (memory_id, embedding) VALUES (?1, ?2)",
+            params![memory_id, blob],
+        )
+        .context("insert vector row")?;
+    }
+    Ok(())
+}
+
 impl SqliteStore {
-    /// 向量行 UPSERT（同 memory_id 同维度整行覆盖）。dim 与 vec 长度不符
-    /// 拒绝（防写坏行）；dim 与库内固定维度不符明确报错（与 PG
-    /// 同口径）。vec0 不支持 INSERT OR REPLACE / ON CONFLICT → UPDATE
-    /// 命中 0 行再 INSERT（单连接 Mutex 串行，无竞态窗口）。BLOB = f32
+    /// 向量行 UPSERT（同 memory_id 同维度整行覆盖；写出的向量来历不明，顺手清掉
+    /// 该行的内容哈希）。dim 与 vec 长度不符拒绝（防写坏行）；dim 与库内固定维度
+    /// 不符明确报错（与 PG 同口径）。vec0 不支持 INSERT OR REPLACE / ON CONFLICT
+    /// → UPDATE 命中 0 行再 INSERT（单连接 Mutex 串行，无竞态窗口）。BLOB = f32
     /// 小端字节序列（vec0 原生编码）。
     pub(crate) fn upsert_vector(
         &self,
@@ -13,6 +32,20 @@ impl SqliteStore {
         dim: usize,
         vec: &[f32],
     ) -> anyhow::Result<()> {
+        let blob = self.encode_vector(memory_id, dim, vec)?;
+        let conn = self.inner.conn.lock().unwrap();
+        write_mem_vec(&conn, memory_id, &blob)?;
+        // 覆盖写的向量来历不明：清掉内容哈希，掉队扫描自此不管这一行
+        conn.execute(
+            "DELETE FROM mem_vec_hash WHERE memory_id = ?1",
+            params![memory_id],
+        )
+        .context("clear vector content hash")?;
+        Ok(())
+    }
+
+    /// 向量落库前的两道维度守卫 + vec0 原生编码（f32 小端 BLOB）；两个写入口共用。
+    fn encode_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(
             dim == vec.len(),
             "vector dim {dim} != vec len {} for memory {memory_id}",
@@ -28,23 +61,79 @@ impl SqliteStore {
         for f in vec {
             blob.extend_from_slice(&f.to_le_bytes());
         }
-        let conn = self.inner.conn.lock().unwrap();
-        let updated = conn
-            .execute(
-                "UPDATE mem_vec SET embedding = ?2 WHERE memory_id = ?1",
-                params![memory_id, blob],
-            )
-            .context("update vector row")?;
-        if updated == 0 {
-            conn.execute(
-                "INSERT INTO mem_vec (memory_id, embedding) VALUES (?1, ?2)",
-                params![memory_id, blob],
-            )
-            .context("insert vector row")?;
-        }
-        Ok(())
+        Ok(blob)
     }
 
+    /// 带内容哈希的条件写（契约语义见 `StoreBackend::upsert_vector_if_content`）：
+    /// 连接锁内一个事务「读该行 → 逐字比对 → 写 `mem_vec` → 写 `mem_vec_hash`」；
+    /// 行已不在或内容已变 → `false`，事务回滚、一个字节不写。
+    pub(crate) fn upsert_vector_if_content(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+        title: Option<&str>,
+        body: &str,
+    ) -> anyhow::Result<bool> {
+        let blob = self.encode_vector(memory_id, dim, vec)?;
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .context("begin vector conditional write")?;
+        let row = tx
+            .query_row(
+                "SELECT title, body FROM memories WHERE id = ?1",
+                params![memory_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .context("read memory row for vector write")?;
+        let Some((row_title, row_body)) = row else {
+            return Ok(false);
+        };
+        if row_title.as_deref() != title || row_body != body {
+            return Ok(false);
+        }
+        write_mem_vec(&tx, memory_id, &blob)?;
+        tx.execute(
+            "INSERT INTO mem_vec_hash (memory_id, content_hash) VALUES (?1, ?2)
+             ON CONFLICT (memory_id) DO UPDATE SET content_hash = excluded.content_hash",
+            params![memory_id, crate::backend::content_hash(title, body)],
+        )
+        .context("record vector content hash")?;
+        tx.commit().context("commit vector conditional write")?;
+        Ok(true)
+    }
+
+    /// 掉队的向量行（契约语义见 `StoreBackend::stale_vector_ids`）：沿哈希表逐行
+    /// 在 Rust 里重算哈希比对（正文不出库），取满 `limit` 即停。
+    pub(crate) fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT h.memory_id, m.title, m.body, h.content_hash
+             FROM mem_vec_hash h JOIN memories m ON m.id = h.memory_id
+             ORDER BY h.memory_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if out.len() >= limit {
+                break;
+            }
+            let (id, title, body, hash) = row?;
+            if crate::backend::content_hash(title.as_deref(), &body) != hash {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序（确定性）。
     /// vec0 的 embedding 列读出为 f32 小端 BLOB；长度非 4 倍数的坏行跳过
     /// （向量是可重建缓存，不阻断检索）。

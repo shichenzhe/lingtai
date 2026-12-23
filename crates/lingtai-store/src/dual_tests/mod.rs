@@ -20,4 +20,5 @@ mod stats_cache;
 mod transcripts;
 mod triggers;
 mod users_auth;
+mod vector_hash;
 mod webhooks;

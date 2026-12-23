@@ -1072,3 +1072,61 @@ fn reopen_with_different_dims_warns_once_and_keeps_store_dims() {
         "一致 open 不得刷漂移 warn：{log2}"
     );
 }
+
+/// 哈希表自愈：`mem_vec_hash` 被 DROP（版本账不动）→ 重开补建空表；此时既有向量
+/// 一律按「无哈希」处理——掉队扫描不报它们。
+#[test]
+fn open_self_heals_dropped_mem_vec_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lingtai.db");
+    {
+        let s = SqliteStore::open_with_dims(&db, 2).unwrap();
+        let mut m0 = nm("哈希自愈前已有记忆");
+        m0.status = MemoryStatus::Active;
+        let m = s.add_memory(&m0).unwrap();
+        assert!(
+            s.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
+                .unwrap()
+        );
+        drop(s);
+    }
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("DROP TABLE mem_vec_hash").unwrap();
+    }
+    let s2 = SqliteStore::open_with_dims(&db, 2).unwrap();
+    assert_eq!(s2.get_all_vectors().unwrap().len(), 1, "向量表不动");
+    assert!(
+        s2.stale_vector_ids(10).unwrap().is_empty(),
+        "补建的是空哈希表：既有向量按无哈希处理"
+    );
+}
+
+/// purge 删记忆行时哈希行连带清（FK CASCADE）：不留无主的哈希行。
+#[test]
+fn purge_cascades_vector_hash_rows() {
+    let s = tmp_store();
+    let mut m0 = nm("带哈希向量的记忆");
+    m0.status = MemoryStatus::Active;
+    let m = s.add_memory(&m0).unwrap();
+    assert!(
+        s.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
+            .unwrap()
+    );
+    {
+        let conn = s.inner.conn.lock().unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM mem_vec_hash", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "夹具前提：哈希行已落");
+    }
+    let counts = s
+        .purge_user_data("hjx", PurgeScope::Memories, "human:admin")
+        .unwrap();
+    assert_eq!(counts.vectors, 1, "夹具前提：向量行被清");
+    let conn = s.inner.conn.lock().unwrap();
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM mem_vec_hash", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0, "哈希行随记忆行连带清");
+}

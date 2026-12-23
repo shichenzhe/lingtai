@@ -3,7 +3,7 @@
 use super::harness::*;
 use crate::backend::{KnnFilter, MemoryOrder, Role, Visibility};
 use crate::pg::{Bm25Backend, PG_GUARD, PG_SCHEMA_VERSION, PgStore};
-use lingtai_types::model::{HandoffStatus, NewHandoff};
+use lingtai_types::model::{HandoffStatus, MemoryStatus, NewHandoff};
 use sqlx::Row;
 
 /// ⑦（PG 面镜像，sqlite 侧见 sqlite.rs `v11_self_heal_recreates_
@@ -1609,5 +1609,70 @@ fn schema_versions_pinned() {
     assert_eq!(
         PG_SCHEMA_VERSION, 32,
         "pg v32 = memory_vectors.content_hash 加列（向量内容哈希；v31 = memories.pinned 加列）"
+    );
+}
+
+/// v32 结构自愈（PG 臂）：版本账已记 32 但 `memory_vectors.content_hash` 被 DROP
+/// → 重连探针重放补列（全 NULL——存量向量按无哈希处理）；版本账不动、不重复记账。
+#[tokio::test]
+async fn pg_self_heals_dropped_content_hash() {
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v32 自愈 PG 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let m_id = {
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.expect("truncate PG 测试表");
+        let mut v = nm("自愈前已有向量");
+        v.status = MemoryStatus::Active;
+        let m = s.add_memory(&v).await.unwrap();
+        assert!(
+            s.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
+                .await
+                .unwrap()
+        );
+        sqlx::query("ALTER TABLE memory_vectors DROP COLUMN content_hash")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        m.id
+    };
+    let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+        .await
+        .expect("v32 残态库重连应走探针自愈而非报错");
+    let hashes: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT content_hash FROM memory_vectors ORDER BY memory_id")
+            .fetch_all(&s2.pool)
+            .await
+            .unwrap();
+    assert_eq!(hashes.len(), 1, "存量向量行还在");
+    assert_eq!(hashes[0], None, "补列全 NULL：存量向量按无哈希处理");
+    assert!(
+        s2.stale_vector_ids(10).await.unwrap().is_empty(),
+        "无哈希的行不进掉队扫描"
+    );
+    let ver_row = sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ver_row.try_get::<i64, _>(0).unwrap(),
+        PG_SCHEMA_VERSION,
+        "自愈不动版本账（max）"
+    );
+    assert_eq!(ver_row.try_get::<i64, _>(1).unwrap(), 1, "自愈不重复记账");
+    // 补列后条件写照常：重新记上哈希
+    let m = s2
+        .get_memory_quiet(&m_id)
+        .await
+        .unwrap()
+        .expect("记忆行还在");
+    assert!(
+        s2.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
+            .await
+            .unwrap()
     );
 }
