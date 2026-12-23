@@ -29,7 +29,7 @@
    - 既有 `upsert_vector`（无条件覆盖）保留，签名不变（117 处测试直调不动）；语义补一条：它写出的向量来历不明，所以顺手清掉该行的哈希（SQLite 删哈希行、PG 置 NULL）。
 5. **两个后端的落库实现**：PG 单句——`INSERT … SELECT … WHERE EXISTS (SELECT 1 FROM memories m WHERE m.id = $1 AND m.title IS NOT DISTINCT FROM $5::text AND m.body = $6) ON CONFLICT (memory_id) DO UPDATE SET …`，`rows_affected > 0` 即写入（事实 9 的房式）；SQLite 在连接锁内一个事务里「读该行 title / body → 逐字比对 → 写 `mem_vec` → 写 `mem_vec_hash`」。掉队扫描：PG 一句 SQL（哈希在库内算，正文不出库；`limit` 钳到 `i64::MAX`——Ruling R-19-10）；SQLite 按 id 游标分块取行（每块 512 行，只在取一块时持连接锁），在 Rust 里逐行重算哈希比对，取满 `limit` 即停（Ruling R-19-9——整轮持锁会让别的库操作等完整轮扫描，读数在 §六）。
 6. **检索域接线**：`embed_memory` 改调 `upsert_vector_if_content(…, m.title.as_deref(), &m.body)`；返回 `false` 时打一条 `debug`（行已不在，或读后内容变了——后写者自己的重嵌会覆盖它；后写者的重嵌也失败的话，下次回填按哈希找回来），对调用方仍是 `Ok(())`——`WriteHooks::embed_memory` 的签名与「失败只告警」的语义都不变。检索域内部另有带布尔的 `embed_memory_written`，回填按它计数——条件写被跳过的那一次不记进 `embedded`（整分支终审 Minor 2）。
-7. **回填**：`backfill_embeddings` 在记忆缺行之后多一段——取 `stale_vector_ids(i64::MAX as usize)`，逐条重嵌；向量行确实写进去了才计入 `embedded`、失败计入 `errors`（REST wire、CLI 文案、调度器日志的字段都不变，不新增计数键），失败打 warn「stays stale until next backfill」。没有掉队行时零嵌入调用；每轮多付一次带哈希向量行的哈希扫描（不调模型）。调度器照旧每轮调它——掉队的向量在端点恢复后的下一轮自动收敛，`lingtai embed`（不带 `--force`）跑一次也收敛。`--force` 路径不变（它经 `embed_memory`，自此全库带上哈希）。
+7. **回填**：`backfill_embeddings` 在记忆缺行之后多一段——取 `stale_vector_ids(i64::MAX as usize)`，逐条重嵌；向量行确实写进去了才计入 `embedded`、失败计入 `errors`（REST wire、CLI 文案、调度器日志的字段都不变，不新增计数键），失败打 warn「stays stale until next backfill」。没有掉队行时零嵌入调用；每轮多付一次带哈希向量行的哈希扫描（不调模型）。调度器照旧每轮调它——掉队的向量在端点恢复后的下一轮自动收敛，`lingtai embed`（不带 `--force`）跑一次也收敛。`--force`（`reembed_step`）同口径：经 `embed_memory_written` 落库比对内容（自此全库带上哈希），写了才计入 `embedded`——重嵌期间行被改写的那一次不计，留给后写者自己的重嵌或下一轮回填（行不带哈希时回填管不到，要再跑一次 `--force`）。
 8. **文档**：architecture 两语（已知边界两条、向量存储段、版本表 v31 / v32 行、自愈清单）、deployment 两语（当前版本行、升级须知）、api 两语（回填端点与 save 行里「回填只补缺行」的说法、「版本与回滚」条、设置页换模型段）、configuration 两语（`search.backfill_secs` 的「只补缺行」）、milestones 两语；回滚的告警句里「`lingtai embed --force`」改成「`lingtai embed`」（批 N 十六级自己写的那一句——不带 `--force` 现在就能修）。三处存量告警句「vector stale until next backfill」自此对带哈希的行成立，不动（措辞是否再改仍由仓库主人裁，批 N 十六级规格 §七-7）。
 
 ## 三、边界
@@ -47,12 +47,12 @@
 
 - **TDD**：每条新用例修前红、修后绿。行为面的用例——
   - 落库比对（双后端矩阵）：内容没变 → 写入且带哈希；读后 title 变了 / body 变了 / 行没了 → 不写、返回 `false`、原向量不动。
-  - 内容写交错（双后端矩阵，扣住嵌入端点）：回填发起的先写者重嵌被扣住期间完成第二次内容写，放行后向量仍是后写者内容的，回填也不把输掉的这一次记成已嵌入（Ruling R-19-12：两件断言并进同一轮扣住，不另加一条慢用例）。
+  - 内容写交错（双后端矩阵，扣住嵌入端点）：回填发起的先写者重嵌被扣住期间完成第二次内容写，放行后向量仍是后写者内容的，回填与 `--force`（`reembed_step`）也不把输掉的这一次记成已嵌入（Ruling R-19-12 / R-19-17：两件断言并进同一轮扣住，不另加一条慢用例）。
   - 掉队回填（双后端矩阵）：带哈希的行在嵌入失败后内容变了 → 回填重算、第二轮零嵌入调用；没哈希的行同样情形 → 回填不碰。
   - 两侧哈希算式一致（PG 臂）：标题带制表符 / 换行 / 中文 / 引号 / 反斜杠、标题为空或 NULL、正文带 emoji 的行，带哈希写入后不被判为掉队。
   - 无条件写清哈希、purge 连带清哈希行、缺表 / 缺列自愈、版本号 31 / 32、结构表 19 张。
 - **门**：store 契约 + 迁移改动——全量门在分支尖端跑一遍；存储后端变了——accept-m3 跑一遍；浏览器级、真模型行为门不跑（不动 `static/`、prompt 与检索可见性）。
-- **变异核验**（条件更新 / 时序类断言，必跑）：两个后端各去掉落库比对（矩阵的 PG 臂用只动 PG 侧的变异证）、掉队扫描不比对、把没哈希的行当成掉队、无条件写不清哈希、PG 哈希算式走样、行不在时照写。修复波次后另加：分块扫描三条（游标差一、只扫第一块、limit 截断）、PG NULL 标题比对、PG 记哈希取错输入、`limit` 钳、回填计数两条——清单与读数在 §六。
+- **变异核验**（条件更新 / 时序类断言，必跑）：两个后端各去掉落库比对（矩阵的 PG 臂用只动 PG 侧的变异证）、掉队扫描不比对、把没哈希的行当成掉队、无条件写不清哈希、PG 哈希算式走样、行不在时照写。修复波次后另加：分块扫描三条（游标差一、只扫第一块、limit 截断）、PG NULL 标题比对、PG 记哈希取错输入、`limit` 钳、回填计数两条，定向复审后加 `--force` 计数与自愈清哈希两条——清单与读数在 §六。
 - **审查**：整分支终审（opus）——动的是 store 契约、迁移与并发下的落库判定。
 
 ## 五、对标（原句经 curl 取页核对，2026-12-23）

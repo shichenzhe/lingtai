@@ -600,7 +600,7 @@ conflicts (                       -- v22：矛盾裁决队列
 
 - SQLite 侧：`mem_vec` vec0 虚表（v5 迁移建，维度 = open 时锁定的 DEFAULT_DIMS=1024，即 bge-m3 的维度）。
 - PG 侧：`memory_vectors`（v4）+ HNSW 索引。
-- 向量行的内容哈希（2026-12-23 起）：每个向量行记得自己是给哪一份内容算的——SQLite 旁表 `mem_vec_hash(memory_id, content_hash)`（v31；vec0 虚表加不了列），PG `memory_vectors.content_hash` 可空列（其 v32）。哈希 = 该行 `title`（NULL 当空串）+ 空行 + `body` 原样的 sha256；PG 的掉队扫描在 SQL 里用核心函数镜像同一算式（正文不出库），SQLite 按 id 游标分块取哈希表、在连接锁外逐行重算（每块一个快照——块之间被改写的行留给下一轮重判）。两道消费：①重嵌落库是条件写——读行与落库之间隔着一次嵌入调用，该行此刻的 title / body 与读到的不逐字相同（被改写、被删除）就不写，后写者自己的重嵌才是正解——PG 是单条语句、按语句快照判定，快照之后才落的内容写仍可能被先写者的向量盖回，但那份向量带的是旧内容的哈希、下一轮回填就重算；PG 的文本比较走库缺省 collation，只要它是确定性的（缺省如此）就是字节相同；②回填除了补缺行，还重算「带哈希、哈希对不上当前内容」的掉队向量。没有哈希的向量行（升级前写入的、直接种出的）来历不明，回填不动——要全库重算用 `lingtai embed --force`。
+- 向量行的内容哈希（2026-12-23 起）：每个向量行记得自己是给哪一份内容算的——SQLite 旁表 `mem_vec_hash(memory_id, content_hash)`（v31；vec0 虚表加不了列），PG `memory_vectors.content_hash` 可空列（其 v32）。哈希 = 该行 `title`（NULL 当空串）+ 空行 + `body` 原样的 sha256；PG 的掉队扫描在 SQL 里用核心函数镜像同一算式（正文不出库），SQLite 按 id 游标分块取哈希表、在连接锁外逐行重算（每块一个快照——块之间被改写的行留给下一轮重判）。两道消费：①重嵌落库是条件写——读行与落库之间隔着一次嵌入调用，该行此刻的 title / body 与读到的不逐字相同（被改写、被删除）就不写，后写者自己的重嵌才是正解——PG 是单条语句、按语句快照判定，快照之后才落的内容写仍可能被先写者的向量盖回，但那份向量带的是旧内容的哈希、下一轮回填就重算；PG 的文本比较走库缺省 collation，只要它是确定性的（缺省如此）就是字节相同；②回填除了补缺行，还重算「带哈希、哈希对不上当前内容」的掉队向量。没有哈希的向量行（升级前写入的、直接种出的）来历不明，回填不动——要全库重算用 `lingtai embed --force`（它走同一个落库口，向量落下了才计入 `embedded`）。
 - 段向量（transcript 检索通道，§6.6）：SQLite `transcript_vec` vec0（v23）；PG `transcript_vectors` + HNSW（其 v23）。向量行只对在场且未清理的段行写——采集联动与回填共用同一个「只写活行」的写入口：手里的旧记录若按旧 id 写回会凭空造出占位行，SQLite 形态下整批底账解码随之失败。缺行回填按 id 游标分页、从不覆盖已有向量；覆盖是 `lingtai embed --force` 的事。
 - PG 全文（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）。tantivy 逃生舱模式跳过 DDL 但版本账照记 9，中途切 pg_search 由 connect 自愈补建。段索引的对应物是 **PG 专属 v24** `idx_transcripts_bm25 ON transcripts USING bm25 ((id::pdb.literal), (content::pdb.jieba), owner, untrusted, session_id)`——同款仅 pg_search 规则；sqlite 段 BM25 形态恒走门面 tantivy `TranscriptIndexer`。
 
@@ -1060,7 +1060,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 | `query_rewrite_roads` | `"bm25"` | 改写产物作用的路（bm25 / both） |
 | `confidence_hint` | `true` | 低置信元信号总开关——结果偏薄（命中少于 3 条）时响应附 additive `retrieval` 键（§6.1）；`false` = 恒缺席 |
 | `rerank_score_min` | `0.0` | hint `rerank_score` 理由背后的精排分数门（跑过精排且最高分低于它 → 附该理由）；`0.0` = 门关——tei/cohere 分数域不同，按部署自校准后再开 |
-| `backfill_secs` | `300` | 嵌入回填调度间隔（§2.1 L1——收敛缺向量行；无 embedder 时空转）；0 = 关；钳 ≥60 |
+| `backfill_secs` | `300` | 嵌入回填调度间隔（§2.1 L1——收敛缺向量行、重算掉队的向量行；无 embedder 时空转）；0 = 关；钳 ≥60 |
 | `transcript_enabled` | `false` | transcript 检索通道总开关（§6.6；关 = 通道、additive `transcript_hits` 块与四机制整体缺席） |
 | `transcript_top_k` | `20` | transcript 通道自有召回/返回窗（0 钳 1；受 200 上限钳制） |
 | `transcript_budget_tokens` | `16000` | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁 |
