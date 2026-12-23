@@ -66,7 +66,8 @@ impl SearchEngine {
                 match self.embed_memory_written(id).await {
                     Ok(Some(true)) => report.embedded += 1,
                     // 嵌入期间行被改写：条件写跳过，不计——行仍缺向量，留给下一轮
-                    Ok(Some(false) | None) => {}
+                    Ok(Some(false) | None) => tracing::debug!(memory_id = %id,
+                        "embed backfill: memory row gone or changed while embedding; left for the next round"),
                     Err(e) => {
                         report.errors += 1;
                         tracing::warn!(memory_id = %id, error = %e,
@@ -87,7 +88,8 @@ impl SearchEngine {
             match self.embed_memory_written(id).await {
                 Ok(Some(true)) => report.embedded += 1,
                 // 重算期间行又被改写：条件写跳过，不计——留给后写者自己的重嵌或下一轮
-                Ok(Some(false) | None) => {}
+                Ok(Some(false) | None) => tracing::debug!(memory_id = %id,
+                    "embed backfill: stale memory row gone or changed while embedding; stays stale until next backfill"),
                 Err(e) => {
                     report.errors += 1;
                     tracing::warn!(memory_id = %id, error = %e,
@@ -127,8 +129,8 @@ impl SearchEngine {
         Ok(report)
     }
 
-    /// 强制重嵌一步：自 `cursor` 起用现行 embedder 重算并覆盖至多 `batch`
-    /// 条向量（先记忆后会话段，各按 id 升序）——换嵌入模型后库里已有向量
+    /// 强制重嵌一步：自 `cursor` 起用现行 embedder 重算（落库比对内容，写了才计数）并覆盖
+    /// 至多 `batch` 条向量（先记忆后会话段，各按 id 升序）——换嵌入模型后库里已有向量
     /// 仍是旧模型算的，缺行回填管不到它们。一步有界，调用方拿返回的游标
     /// 续跑到 `None`：连接中断后从上次游标接着跑，不必从头。游标形态
     /// `m:<id>` / `t:<id>`（在该 id 之后继续），`None` 从头；畸形游标报
@@ -150,8 +152,11 @@ impl SearchEngine {
             let ids = self.store.memories().memory_ids_after(after, batch).await?;
             if !ids.is_empty() {
                 for id in &ids {
-                    match self.embed_memory(id).await {
-                        Ok(()) => report.embedded += 1,
+                    match self.embed_memory_written(id).await {
+                        Ok(Some(true)) => report.embedded += 1,
+                        // 重嵌期间行被改写：条件写跳过，不计——留给后写者自己的重嵌或下一轮回填
+                        Ok(Some(false) | None) => tracing::debug!(memory_id = %id,
+                            "embed reembed: memory row gone or changed while embedding; not counted, re-run if it stays on the old model"),
                         Err(e) => {
                             report.errors += 1;
                             tracing::warn!(memory_id = %id, error = %e,

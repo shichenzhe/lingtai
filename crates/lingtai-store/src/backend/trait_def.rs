@@ -556,9 +556,9 @@ pub trait StoreBackend: Send + Sync {
     /// dim 与 vec 长度不符直接拒绝。重嵌落库走 [`Self::upsert_vector_if_content`]。
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()>;
 
-    /// 带内容哈希的条件写（重嵌落库口）：`title` / `body` 是这份向量据以计算的那一行
-    /// 内容。该行**此刻**的 title / body 与之逐字相同才写向量、记下内容哈希、返回
-    /// `true`；行已不在或内容已变 → 不写、返回 `false`。dim 与 vec 长度不符照旧拒绝。
+    /// 带内容哈希的条件写（重嵌落库口）：该行**此刻**的 title / body 与 `title` / `body`
+    /// （这份向量据以计算的内容）逐字相同（= 字节相同；PG 依赖库缺省的确定性 collation）
+    /// 才写向量、记下内容哈希、返回 `true`；行已不在或内容已变 → 不写、返回 `false`。维度守卫照旧。
     async fn upsert_vector_if_content(
         &self,
         memory_id: &str,

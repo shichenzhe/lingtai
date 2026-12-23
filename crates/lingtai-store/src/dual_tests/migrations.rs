@@ -1684,10 +1684,9 @@ async fn raw_pg(dsn: &str, sql: &str) {
     pool.close().await;
 }
 
-/// 升级须知的 PG 配方锁（docs/deployment.md §4.3）：版本账记 31、`content_hash` 列不在的
-/// 库被最低版本门拒开；按配方补列、把版本账记到 32 之后新二进制可用、列在场（存量向量
-/// 全 NULL = 来历不明）、单行账上配方恰好追加一行。在独立新库上跑：它改的是版本账——
-/// 在共享测试库上做，进程若在「退回 31」的窗口里被杀，之后的 PG 用例会全部拒连。
+/// 升级须知的 PG 配方锁（docs/deployment.md §4.3）：版本账记 31、`content_hash` 列不在的库被最低
+/// 版本门拒开；按配方补列、记到 32 之后新二进制可用、列在场（存量向量全 NULL = 来历不明）、单行
+/// 账上配方恰好追加一行。在独立新库上跑——它改版本账，进程若在「退回 31」窗口里被杀，共享库会拒连。
 #[tokio::test]
 async fn pg_hand_recipe_books_a_v31_library_to_v32() {
     let Some(base) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {

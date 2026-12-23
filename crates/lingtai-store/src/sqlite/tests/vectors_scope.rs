@@ -61,11 +61,9 @@ fn vectors_roundtrip_upsert_and_missing_scan() {
     let _ = m3;
 }
 
-/// 向量表自愈：README「换模型重建向量表」路径
-/// 是 `user_version=5` 已记账但 `mem_vec` 被 DROP → 重开须 info 日志 +
-/// 按当前 open dims 补建**空表**（而非把 no such table 留给 embed 的
-/// 回填写入）；原记忆回到缺向量扫描，`lingtai embed` 直接可回填；带上哈希的
-/// 向量随表一起没了，哈希行一并清掉（全库回到「来历不明」，与 PG 同态）。
+/// 向量表自愈：README「换模型重建向量表」路径是 `user_version=5` 已记账但 `mem_vec` 被 DROP → 重开须
+/// info 日志 + 按当前 open dims 补建**空表**（而非把 no such table 留给 embed 的回填写入）；原记忆回到
+/// 缺向量扫描，`lingtai embed` 直接可回填；带哈希的向量随表没了，哈希行一并清掉（全库回到「来历不明」，与 PG 同态）。
 #[test]
 fn open_self_heals_dropped_mem_vec() {
     let dir = tempfile::tempdir().unwrap();
