@@ -21,8 +21,8 @@ use super::{error_response, guard_of, system_write_denied, user_mgmt_actor};
 /// backfill 缺省批量（与 CLI `lingtai embed --batch` 缺省一致）。
 const BACKFILL_DEFAULT_BATCH: usize = 32;
 
-/// POST /api/admin/embed-backfill[?batch=N]：补齐缺失向量（记忆与会话段，
-/// 幂等），响应 `{"embedded": n, "errors": m, "segments_embedded": a,
+/// POST /api/admin/embed-backfill[?batch=N]：补齐缺失向量并重算掉队的向量行
+/// （记忆与会话段，幂等），响应 `{"embedded": n, "errors": m, "segments_embedded": a,
 /// "segment_errors": b}`。未配置 `[llm.embedding]` 时全 0。
 /// `force=true` 为强制重嵌一步（换嵌入模型后重算已有向量）：每步至多
 /// `batch` 条，响应另带 `cursor`——原样回传即从本步之后续跑，`null` = 全库

@@ -2578,7 +2578,7 @@ async fn segment_backfill_pages_past_failed_rows_without_looping() {
 }
 
 /// 强制重嵌：换嵌入模型后库里已有向量仍是旧模型算的——缺行回填只补无向量
-/// 的行，管不到它们。`reembed_step` 一步至多 `batch` 条、先记忆后会话段、
+/// 的行与掉队的行，管不到它们。`reembed_step` 一步至多 `batch` 条、先记忆后会话段、
 /// 各按 id 升序，拿返回的游标续跑到 `None` 恰好全库不重不漏（每个可入索引
 /// 的行恰好嵌一次），向量被现行 embedder 的结果覆盖；坏游标报错；无
 /// embedder 空转且游标为 `None`。

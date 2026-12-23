@@ -688,9 +688,11 @@ impl SearchEngine {
         )
     }
 
-    /// 取 title+\n\n+body 嵌入并 [`StoreBackend::upsert_vector`]（取行走静默读——重嵌是
-    /// 维护性读，不触 `last_accessed_at`）。embedder 为 `None` 时 `Ok(())` 空转；LLM
-    /// 失败返回 `Err`（调用方 warn 降级，不阻断主路径——save 永不因嵌入失败而失败）。
+    /// 取 title+\n\n+body 嵌入并 [`StoreBackend::upsert_vector_if_content`]（取行走静默读
+    /// ——重嵌是维护性读，不触 `last_accessed_at`）。读行与落库之间隔着一次嵌入调用：
+    /// 期间行被改写或删除就不写（后写者自己的重嵌才是正解；它也失败的话，回填按内容
+    /// 哈希把这一行找回来）。embedder 为 `None` 时 `Ok(())` 空转；LLM 失败返回 `Err`
+    /// （调用方 warn 降级，不阻断主路径——save 永不因嵌入失败而失败）。
     pub async fn embed_memory(&self, id: &str) -> anyhow::Result<()> {
         let embedder = self.embedder.read().unwrap().clone();
         let Some(embedder) = embedder else {
@@ -710,10 +712,16 @@ impl SearchEngine {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("embeddings response empty for memory {id}"))?;
-        self.store
+        // 比对的是库里那一行的 title / body 原样（哈希记的也是它），不是嵌入文本
+        let written = self
+            .store
             .vectors()
-            .upsert_vector(id, vec.len(), &vec)
+            .upsert_vector_if_content(id, vec.len(), &vec, m.title.as_deref(), &m.body)
             .await?;
+        if !written {
+            tracing::debug!(memory_id = %id,
+                "embed memory: row gone or changed while embedding; vector left as is");
+        }
         Ok(())
     }
 

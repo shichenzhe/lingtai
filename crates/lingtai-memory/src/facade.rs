@@ -770,7 +770,7 @@ impl Lingtai {
             .await
     }
 
-    /// 补齐缺失向量（记忆与会话段；行为见
+    /// 补齐缺失向量、重算掉队的向量行（记忆与会话段；行为见
     /// [`SearchEngine::backfill_embeddings`]——embedder 缺席 0/0 空转，
     /// 能力关闭不报错）：一行委托检索引擎。
     pub async fn backfill_embeddings(&self, batch: usize) -> Result<BackfillReport> {

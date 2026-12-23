@@ -3,8 +3,9 @@
 //! embed 服务宕机窗口落下的缺行，此前只有手动触发点（REST admin +
 //! CLI `lingtai embed`），serve 运行态无自愈路径。记忆与会话段两面的
 //! 缺行都收敛（会话段的向量只在采集时写入，采集时没有 embedder 的段
-//! 靠这里补上）。只补缺行：换嵌入模型后的存量向量须手动强制重嵌
-//! （`lingtai embed --force`），调度器不碰已有向量。
+//! 靠这里补上）。已有向量只重算掉队的（带内容哈希、哈希对不上当前内容
+//! ——重嵌读行之后行被改写、或嵌入失败后内容又变了）；换嵌入模型后的存量
+//! 向量须手动强制重嵌（`lingtai embed --force`），调度器不碰它们。
 //!
 //! **缺省 300 开**（`[search] backfill_secs` 段缺失 = 缺省生效——收敛
 //! 性任务「写入即生效」直觉，due 调度器缺省开先例）；`backfill_secs = 0`
@@ -13,8 +14,8 @@
 //!
 //! **稳态安静**：embedder 未配置时 tick 首查 `has_embedder` 短路空转
 //! （静默——`backfill_embeddings` 内部的 "not configured" warn 是手动
-//! 触发面文案，调度面每 5 分钟刷一次是噪音）；无缺行时
-//! `backfill_embeddings` 零嵌入调用（单次缺行扫描查询），零日志。
+//! 触发面文案，调度面每 5 分钟刷一次是噪音）；无缺行、无掉队行时
+//! `backfill_embeddings` 零嵌入调用（缺行与掉队各一次扫描查询），零日志。
 
 use std::sync::Arc;
 
@@ -46,7 +47,7 @@ pub fn spawn_backfill_scheduler(
         move || {
             tracing::info!(
                 interval_secs = interval,
-                "embed backfill scheduler started（缺向量行周期收敛；embedder 未配置时空转）"
+                "embed backfill scheduler started（缺向量行补齐、掉队向量重算，周期收敛；embedder 未配置时空转）"
             );
             Some(state)
         },
@@ -61,7 +62,7 @@ fn clamp_backfill_secs(secs: u64) -> u64 {
 }
 
 /// 单轮：embedder 未配置短路空转（静默——缺省无 embedder 部署不刷日志）；
-/// 有 embedder 时扫缺行逐条嵌入（无缺行零嵌入调用零日志）。
+/// 有 embedder 时补缺行、重算掉队的向量行（都没有时零嵌入调用零日志）。
 async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
     if !state.lt.has_embedder() {
         return Ok(());
@@ -77,7 +78,7 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
             errors = report.errors,
             segments_embedded = report.segments_embedded,
             segment_errors = report.segment_errors,
-            "embed backfill: 本轮回填（缺行收敛）"
+            "embed backfill: 本轮回填（缺行补齐 + 掉队重算）"
         );
     }
     Ok(())

@@ -356,7 +356,7 @@ impl<'a> MemoryService<'a> {
         if let Err(e) = self.hooks.embed_memory(&mem.id).await {
             tracing::warn!(memory_id = %mem.id, error = %e,
                 "re-embed after rollback failed; vector stays at the pre-rollback content \
-                 until re-embedded (lingtai embed --force)");
+                 until re-embedded (lingtai embed)");
         }
         Ok(mem)
     }

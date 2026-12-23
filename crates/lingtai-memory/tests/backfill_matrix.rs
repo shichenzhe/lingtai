@@ -72,7 +72,7 @@ fn matrix_memory(i: usize) -> NewMemory {
 }
 
 /// 缺行回填补齐记忆与活段（不可信段、PDF 分块键段不补）、幂等；缺行回填
-/// 不动已有向量；强制重嵌按 batch 分步、游标续跑到尾恰好全库不重不漏，
+/// 不动没掉队的已有向量；强制重嵌按 batch 分步、游标续跑到尾恰好全库不重不漏，
 /// 向量被新模型覆盖；全程不留占位行。
 #[tokio::test]
 async fn backfill_and_reembed_matrix_across_backends() {

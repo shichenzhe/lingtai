@@ -1,7 +1,8 @@
 //! 内容写后的重嵌（双后端等价矩阵：SQLite / PG 同一断言集，断言带后端名）：回滚（规格
 //! 2026-12-22-rollback-reembed §四）与 edit 提案应用（规格
 //! 2026-12-23-proposal-apply-reembed-order）写后重嵌、排在索引同步与审计事件之后；另有
-//! 不重嵌的 deprecate 应用与失败臂等用例。
+//! 不重嵌的 deprecate 应用与失败臂等用例。重嵌落库时的内容比对与掉队向量的回填见规格
+//! 2026-12-23-vector-content-hash（本文件末两条用例）。
 use lingtai_llm::EmbedCfg;
 use lingtai_memory::Lingtai;
 use lingtai_memory::events::{
@@ -335,8 +336,8 @@ async fn rollback_reembeds_status_only_reverts_without_changing_the_vector() {
 }
 
 /// 嵌入失败只告警：回滚照常成功、行内容已还原、`memories.rolled_back` 照落
-/// 一条；向量仍是回退前的（行原本有向量，回填只补缺行、不碰它——再对这一行写
-/// 一次内容、或 `lingtai embed --force` 全库重算，才会换）（矩阵）。
+/// 一条；向量仍是回退前的（行原本有向量——之后的 `lingtai embed` 回填按内容哈希认出
+/// 它掉队才换，见 [`backfill_refreshes_stale_vectors_and_leaves_unhashed_ones`]）（矩阵）。
 #[tokio::test]
 async fn rollback_reembed_failure_warns_and_keeps_the_rollback() {
     let h = harness().await;
@@ -699,5 +700,172 @@ async fn proposal_apply_keeps_the_apply_when_the_reembed_fails() {
             text_vector(&embed_text(before)),
             "[{name}] 重嵌失败：向量仍是应用前内容的"
         );
+    }
+}
+
+/// 内容写交错：先写者的重嵌还扣在嵌入端点上时，第二次内容写整个做完（它的重嵌照常
+/// 落库）；放行后先写者迟到的结果不覆盖后写者内容的向量——落库口比对内容，不符不写。
+/// 放行后向量对得上当前内容，掉队扫描不列它（矩阵）。
+#[tokio::test]
+async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
+    // 扣住时长：够第二次内容写（落库 + 一次不被扣的嵌入往返 + 落向量）做完即可——
+    // 第一条请求拿到「扣住」的应答模板之后，端点对后续请求立刻回话
+    const HOLD: Duration = Duration::from_secs(2);
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    let (v1, v2, v3) = (
+        text_vector(&embed_text(T1)),
+        text_vector(&embed_text(T2)),
+        text_vector(&embed_text(T3)),
+    );
+    assert_ne!(v1, v2);
+    assert_ne!(v2, v3, "夹具自检：两版内容的向量不同");
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        let id = write_embedded(&lt, None, T1).await;
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            v1,
+            "[{name}] 夹具前提：向量是第一版内容的"
+        );
+
+        // 第一次内容写（T2）：落库，随后它的重嵌读到 T2、请求被端点扣住（写入面的
+        // 内联重嵌 = 门面 `embed_memory`，与 [`write_embedded`] 同款）
+        let (t2, t3) = (mem(T2), mem(T3));
+        lt.update(&id, &t2, "human:hjx", "edit").await.unwrap();
+        emb.clear();
+        emb.hold_for(HOLD);
+        let first = lt.embed_memory(id.as_str());
+        tokio::pin!(first);
+        while !emb.hit() {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut first => panic!("[{name}] 重嵌在端点被扣住期间就返回了：{out:?}"),
+            }
+        }
+        emb.hold_for(Duration::ZERO);
+
+        // 扣住期间：第二次内容写（T3）落库并做完它的重嵌，向量换成 T3 的
+        lt.update(&id, &t3, "human:hjx", "edit").await.unwrap();
+        tokio::time::timeout(HOLD * 2, lt.embed_memory(id.as_str()))
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 后写者的重嵌没能在扣住窗口内做完"))
+            .unwrap();
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            v3,
+            "[{name}] 扣住期间：后写者的向量已落"
+        );
+
+        // 放行（应答到了才返回）：迟到的 T2 向量不覆盖它
+        first.await.unwrap();
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            v3,
+            "[{name}] 迟到的重嵌不覆盖后写者内容的向量"
+        );
+        assert_eq!(
+            emb.texts(),
+            [embed_text(T2), embed_text(T3)],
+            "[{name}] 两次内容写各调一次嵌入端点"
+        );
+        let current = lt.store.get_memory_quiet(&id).await.unwrap().unwrap();
+        assert_eq!(
+            (current.title.as_deref(), current.body.as_str()),
+            (Some(T3.0), T3.1),
+            "[{name}] 行内容是第二次写的那一版"
+        );
+        assert!(
+            lt.store.stale_vector_ids(100).await.unwrap().is_empty(),
+            "[{name}] 向量对得上当前内容：不算掉队"
+        );
+    }
+}
+
+/// 掉队回填：带哈希的向量行在「重嵌失败之后内容变了」→ 回填重算它、条数进
+/// `embedded`，第二轮零嵌入调用；没有哈希的行（存量行、直种的向量）同样的情形回填
+/// 不碰；缺行照旧先补（矩阵）。
+#[tokio::test]
+async fn backfill_refreshes_stale_vectors_and_leaves_unhashed_ones() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    let (v1, v2, v3) = (
+        text_vector(&embed_text(T1)),
+        text_vector(&embed_text(T2)),
+        text_vector(&embed_text(T3)),
+    );
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        // 掉队行：带哈希的向量（给 T1 算的），之后嵌入端点失败期间内容改成 T2
+        let stale = write_embedded(&lt, None, T1).await;
+        emb.set_fail(true);
+        lt.update(&stale, &mem(T2), "human:hjx", "edit")
+            .await
+            .unwrap();
+        emb.set_fail(false);
+        assert_eq!(
+            vector_of(&lt, &stale).await,
+            v1,
+            "[{name}] 夹具前提：掉队行的向量停在改动前的内容上"
+        );
+        // 没有哈希的行：直种向量（存量行的形态），内容随后同样变了
+        let plain = lt.add(mem(T1)).await.unwrap().id;
+        lt.store
+            .upsert_vector(&plain, 2, &[0.5, 0.5])
+            .await
+            .unwrap();
+        emb.set_fail(true);
+        lt.update(&plain, &mem(T2), "human:hjx", "edit")
+            .await
+            .unwrap();
+        emb.set_fail(false);
+        // 缺行：回填照旧先补
+        let missing = lt.add(mem(T3)).await.unwrap().id;
+
+        emb.clear();
+        let rep = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (rep.embedded, rep.errors),
+            (2, 0),
+            "[{name}] 缺行一条 + 掉队一条（实得 embedded {} / errors {}）",
+            rep.embedded,
+            rep.errors
+        );
+        assert_eq!(
+            emb.texts(),
+            [embed_text(T3), embed_text(T2)],
+            "[{name}] 先补缺行、再重算掉队行，各恰一次"
+        );
+        assert_eq!(vector_of(&lt, &missing).await, v3, "[{name}] 缺行补上");
+        assert_eq!(
+            vector_of(&lt, &stale).await,
+            v2,
+            "[{name}] 掉队行换成当前内容的向量"
+        );
+        assert_eq!(
+            vector_of(&lt, &plain).await,
+            vec![0.5, 0.5],
+            "[{name}] 没有哈希的行：回填不碰"
+        );
+        assert!(
+            lt.store.stale_vector_ids(100).await.unwrap().is_empty(),
+            "[{name}] 不再有掉队行"
+        );
+
+        // 第二轮：零嵌入调用
+        emb.clear();
+        let again = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (
+                again.embedded,
+                again.errors,
+                again.segments_embedded,
+                again.segment_errors
+            ),
+            (0, 0, 0, 0),
+            "[{name}] 第二轮零条目"
+        );
+        assert!(emb.texts().is_empty(), "[{name}] 第二轮没有打嵌入端点");
     }
 }

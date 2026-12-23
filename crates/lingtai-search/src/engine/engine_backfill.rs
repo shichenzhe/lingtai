@@ -1,4 +1,4 @@
-//! 嵌入向量回填：缺行补齐（[`SearchEngine::backfill_embeddings`]，
+//! 嵌入向量回填：缺行补齐 + 掉队向量重算（[`SearchEngine::backfill_embeddings`]，
 //! 体自 engine.rs 平移并扩到会话段）与强制重嵌
 //! （[`SearchEngine::reembed_step`]）；共享引擎模块私有面。
 
@@ -45,11 +45,12 @@ impl SearchEngine {
     }
 
     /// 补齐缺失向量：记忆一次扫描全部无向量 id（id 升序），按 `batch` 条
-    /// 一批（缺省建议 32）逐条 [`Self::embed_memory`]；会话段按 `batch`
-    /// 行一页顺着游标取全（见下）。幂等（已有向量行不动）；
-    /// 单条失败计数后继续——失败行保持缺失，下次调用重扫重试
-    /// （一次性扫描 + 游标推进，失败行不会占住批窗口卡死循环）。
-    /// embedder 为 `None` 时 0/0 空转（能力关闭不报错）。
+    /// 一批（缺省建议 32）逐条 [`Self::embed_memory`]；随后重算掉队的向量行
+    /// （带内容哈希、哈希对不上当前内容——见 [`Self::embed_memory`]；没有哈希的
+    /// 存量向量行来历不明，不在其中）；会话段按 `batch` 行一页顺着游标取全（见下）。
+    /// 幂等（没掉队的已有向量行不动）；单条失败计数后继续——失败行保持缺失 /
+    /// 掉队，下次调用重扫重试（一次性扫描 + 游标推进，失败行不会占住批窗口卡死
+    /// 循环）。embedder 为 `None` 时 0/0 空转（能力关闭不报错）。
     pub async fn backfill_embeddings(&self, batch: usize) -> Result<BackfillReport> {
         let mut report = BackfillReport::default();
         if self.embedder.read().unwrap().is_none() {
@@ -73,6 +74,24 @@ impl SearchEngine {
                         tracing::warn!(memory_id = %id, error = %e,
                             "embed backfill: memory failed; stays missing until next backfill");
                     }
+                }
+            }
+        }
+        // 掉队的向量行：带哈希、哈希对不上当前内容（上一次重嵌读行之后行被改写，
+        // 或嵌入失败之后内容又变了）。没有掉队行时零嵌入调用；重嵌期间行又被改写
+        // 的（条件写跳过）留给后写者自己的重嵌或下一轮
+        let stale = self
+            .store
+            .vectors()
+            .stale_vector_ids(i64::MAX as usize)
+            .await?;
+        for id in &stale {
+            match self.embed_memory(id).await {
+                Ok(()) => report.embedded += 1,
+                Err(e) => {
+                    report.errors += 1;
+                    tracing::warn!(memory_id = %id, error = %e,
+                        "embed backfill: stale memory failed; stays stale until next backfill");
                 }
             }
         }
