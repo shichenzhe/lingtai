@@ -134,6 +134,7 @@ impl SqliteStore {
         }
         Ok(out)
     }
+
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序（确定性）。
     /// vec0 的 embedding 列读出为 f32 小端 BLOB；长度非 4 倍数的坏行跳过
     /// （向量是可重建缓存，不阻断检索）。
