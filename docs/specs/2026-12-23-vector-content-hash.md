@@ -1,6 +1,6 @@
 # 批 N 十九级：向量带内容哈希——掉队的向量可查可补、重嵌落库时比对内容（vector-content-hash）
 
-> 状态：进行中（2026-12-23 开工；分支 `vector-content-hash`，基线 main `51b8e08f`）
+> 状态：已收口于分支、未合并、未推送（2026-12-23 开工并收口；分支 `vector-content-hash`，基线 main `51b8e08f`；代码尖端 `89dc404d`——动了 store 契约与迁移：全量门 **2556 / 0 / 103** 与 accept-m3 ALL PASS 在 `537d5fc6` 上读（其后只有复审尾项波次，五个受影响 crate 与变异核验在尾项之后的树上重跑），变异核验 31 / 31 killed；读数与后续账在 §六 / §七）
 > 主题：记忆向量现在是无条件覆盖写，向量行不记得自己是给哪份内容算的——(a) 嵌入失败后那一行的向量停在旧内容上，库里没有任何标记，回填只补缺行、修不了它（批 N 十六级规格 §七-3）；(b) 两次内容写挤在同一次嵌入的时长里，先写者的结果可能后落，向量停在先写者的内容上（同规格 §七-8）。本批让向量行带上内容哈希：重嵌落库时比对内容、不符不写（关 b）；回填按哈希找出掉队的行重算（关 a）。
 
 ## 一、事实（落笔前逐一核过；行号取自基线 main `51b8e08f`）
@@ -64,8 +64,134 @@
 
 ## 六、门与审查链
 
-（收口时填）
+**收口于分支尖端 `f9476be4`（代码尖端 `89dc404d`——生产代码与测试自它起不变；2026-12-23）。动了 store 契约与迁移——全量门与 accept-m3 各跑一遍，被测尖端是 `537d5fc6`（修复波次最后一笔，当时的分支尖端；不是为合并跑的）；其后只有复审尾项波次（第 2 / 3 条）。浏览器级、真模型行为门没有跑。**
+
+1. **提交链**（基线 `51b8e08f` 之后 16 笔，单线、没有合并提交）：规格 `e5cd3360`、实施计划 `82e35dc7`、Task 1 `b25691ee`、Task 2 `7845e470`、Task 3 `5620b15e`、两笔格式（`8a02be3f` / `310b1456`）、审查前补强 `4475b2d9`、文档随动 `41be6e37`；整分支终审之后的修复波次五笔——`af70b2ee`（store：掉队扫描按 id 游标分块取行、`mem_vec` 缺表自愈连带清哈希行、无条件写的两步进一个事务、PG `limit` 钳、PG 配方锁挪到独立新库、契约小注）、`45f714bc`（检索域：`embed_memory_written` 与回填计数、交错用例、代码里的旧说法）、`f2cade27`（文档十一份）、`e94ba6f4`（矩阵用例预期按 id 排序）、`537d5fc6`（交错用例改成两个请求一起被扣住）；定向复审之后的尾项两笔——`89dc404d`（`--force` 重嵌按「是否写入」计数、回填与 `--force` 被跳过时各留一条 debug、契约小注补 collation 前提、两处测试 rustdoc 收到 3 行、交错用例加第三条被扣住的请求）、`f9476be4`（architecture 两语与规格随动）。
+2. **TDD**（读数 `/tmp/lt-n19-ctrl/t1-*.raw`；红与绿都取自提交前的工作树）：
+   - Task 1–2（三份红绿的起跑头都是 HEAD `82e35dc7`〔只有规格与计划〕，红时未提交 16 个文件、绿时 20 个）：`schema_versions_pinned` 红「sqlite v31 = mem_vec_hash 建表（向量内容哈希；v30 = memories.pinned 加列）」→ 绿「1 passed / 0 failed（0.00 秒）」；五条新用例红（`pg_self_heals_dropped_content_hash` / `stale_scan_lists_only_hashed_rows_whose_content_moved_across_backends` / `vector_if_content_write_guards_on_the_current_row_across_backends` / `open_self_heals_dropped_mem_vec_hash` / `purge_cascades_vector_hash_rows`，「2 passed / 5 failed（0.45 秒）」）→ 绿「7 passed / 0 failed（0.60 秒）」；结构表钉数 `open_v25_stamped_empty_db_heals_to_working_shape` 红「自愈应补齐全部结构表」→ 绿「10 passed / 0 failed（0.08 秒）」。
+   - Task 3（HEAD `7845e470`，红时未提交 1 个文件、绿时 9 个）：`a_late_reembed_does_not_overwrite_the_newer_contents_vector` 红「[sqlite] 迟到的重嵌不覆盖后写者内容的向量」、`backfill_refreshes_stale_vectors_and_leaves_unhashed_ones` 红「[sqlite] 缺行一条 + 掉队一条（实得 embedded 1 / errors 0）」→ 绿「2 passed / 0 failed（7.46 秒）」。
+   - 审查前补强（`4475b2d9`，HEAD `5620b15e`、未提交 4 个文件）：两份升级配方各配一条配方锁用例，掉队扫描矩阵用例补三个面（标题为 NULL 的带哈希行、`limit` 截断、无条件写之后内容再变也不算掉队）——补的是已有行为的断言，没有修前红；定向「6 passed / 0 failed（0.87 秒）」。
+   - 复审尾项（`89dc404d`，HEAD `537d5fc6`，红时未提交 1 个文件、绿时 5 个）：交错用例加第三条被扣住的请求（`--force` 重嵌那一次）——红「[sqlite] --force 一步里输掉的那一次不计入 embedded / errors（实得 embedded 1 / errors 0）」→ 绿「2 passed / 0 failed（7.87 秒）」。同一笔里的三条 debug 日志与注释改动不打用例面，由 fmt / clippy 与整 crate 读数覆盖。
+   - 每一波之后 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 都 rc=0（`lint-t12/`、`lint-t3/`、`lint-t5/`、`lint-wave/`、`lint-tail/`）。
+3. **受影响 crate 的全部测试目标**（带上两路 PG 测试库与 LDAP 地址；读数 `crates-*.raw`，都 rc=0）：
+   - `cargo test -p lingtai-store --all-targets`：Task 1–2 落盘后在 `82e35dc7`（未提交 20 个文件）3 个测试目标、339 passed；补强后在 `5620b15e`（未提交 4 个）3 / 341。
+   - `cargo test -p lingtai-search -p lingtai-memory --all-targets`：在 `7845e470`（未提交 9 个）11 / 245。
+   - `cargo test -p lingtai-server -p lingtai-cli -p lingtai-graph -p lingtai-mcp -p lingtai-dream --all-targets`：在 `41be6e37`（status=[0]）83 / 1764。
+   - 修复波次落盘之后（已提交到 `41be6e37`，未提交 27 个文件）`cargo test -p lingtai-store -p lingtai-search -p lingtai-memory -p lingtai-cli --all-targets`：22 / 1113。之后 lingtai-server 与 graph / mcp / dream 没有按 crate 重跑（修复波次在 server 里只动了小注、后三个没有动）——由全量门在 `537d5fc6` 上补齐（第 6 条）。
+   - 复审尾项落盘之后（已提交到 `537d5fc6`，未提交 8 个文件）`cargo test -p lingtai-store -p lingtai-search -p lingtai-memory -p lingtai-server -p lingtai-cli --all-targets`：78 / 1866（`crates-tail.raw`）——尾项波次动到的五个 crate 全在里面；graph / mcp / dream 没有动。
+4. **修复波次与尾项的红绿**（每项先红后绿；读数 `t1-w-*.raw` 的起跑头都是 HEAD `41be6e37`，`t1-tail-*.raw` 是 `537d5fc6`）：
+   - `mem_vec` 缺表自愈连带清哈希行：`open_self_heals_dropped_mem_vec` 红「向量表整体重建 = 全库向量都没了：哈希行一并清掉」（left 1 / right 0）→ 绿「2 passed / 0 failed（0.04 秒）」。
+   - 分块扫描：新用例 `stale_scan_pages_across_chunk_boundaries` 在旧实现上也过，红只能是编译红（E0425——常量 `STALE_SCAN_CHUNK` 还不存在；修法第一版把常量落进了 `impl` 块，又红了一次编译，随后挪到模块级）→ 绿「4 passed / 0 failed（0.46 秒）」。判别力由变异 M20–M22 证。
+   - PG `limit` 钳：PG 臂红「LIMIT must not be negative」→ 绿「12 passed / 0 failed（0.64 秒）」；同一笔落下的无条件写进事务、`migrate_v31` rustdoc 与契约小注由 fmt / clippy 与整目标读数覆盖。
+   - 回填按「向量行确实写入」计数：交错用例红「[sqlite] 输掉的那一次重算不计入 embedded / errors（实得 embedded 1 / errors 0）」→ 绿「2 passed / 0 failed（7.57 秒）」。
+   - `--force` 重嵌同口径（复审 Minor 2）：见第 2 条的尾项一项；判别力由变异 M30 证。
+5. **变异核验**（在批次工作树里做；被测树 `f9476be4`——代码同代码尖端 `89dc404d`，清单 31 条；预期表起跑前落盘 `mut/plan-f9476be4.md`，判决 `mut/verdict-f9476be4.md`，原始输出 `mut/f9476be4-M*.raw`）：31 条全部 killed，杀点逐条从原始输出重新解析、与预期表相符——
+
+   | 编号 | 变异 | 杀点（用例 @ 位置「断言消息」） |
+   |---|---|---|
+   | M1 | SQLite 条件写去掉内容比对 | `vector_if_content_write_guards_on_the_current_row` [sqlite] @ `lingtai-store/src/dual_tests/vector_hash.rs:70:9`「[sqlite] 读后标题变了：不写」 |
+   | M2 | PG 条件写去掉内容比对 | `vector_if_content_write_guards_on_the_current_row` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:70:9`「[pg] 读后标题变了：不写」 |
+   | M3 | SQLite 掉队扫描不比对哈希 | `stale_scan_lists_only_hashed_rows_whose_content_moved` [sqlite] @ `lingtai-store/src/dual_tests/vector_hash.rs:197:9`「[sqlite] 只有带哈希且内容变了的行（id 升序）」 |
+   | M4 | PG 掉队扫描不比对哈希 | `stale_scan_lists_only_hashed_rows_whose_content_moved` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:197:9`「[pg] 只有带哈希且内容变了的行（id 升序）」 |
+   | M5 | SQLite 掉队扫描把没有哈希的行当成掉队 | `stale_scan_lists_only_hashed_rows_whose_content_moved` [sqlite] @ `lingtai-store/src/dual_tests/vector_hash.rs:197:9`「[sqlite] 只有带哈希且内容变了的行（id 升序）」 |
+   | M6 | PG 掉队扫描把没有哈希的行当成掉队 | `stale_scan_lists_only_hashed_rows_whose_content_moved` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:197:9`「[pg] 只有带哈希且内容变了的行（id 升序）」 |
+   | M7 | SQLite 无条件写不清哈希 | `stale_scan_lists_only_hashed_rows_whose_content_moved` [sqlite] @ `lingtai-store/src/dual_tests/vector_hash.rs:232:9`「[sqlite] 无条件写过的那一行来历不明、内容再变也不算掉队；没重算的那一行掉队的还在」 |
+   | M8 | PG 无条件写不清哈希 | `stale_scan_lists_only_hashed_rows_whose_content_moved` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:232:9`「[pg] 无条件写过的那一行来历不明、内容再变也不算掉队；没重算的那一行掉队的还在」 |
+   | M9 | PG 哈希算式走样：分隔符只剩一个换行 | `content_hash_agrees_between_rust_and_the_pg_sql_mirror` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:272:13`「[pg] Some("带\t制表符") / "正文\t带\t制表符"：带哈希的写入不该被判掉队」 |
+   | M10 | PG 哈希算式走样：NULL 标题不当空串（去掉 coalesce） | `stale_scan_lists_only_hashed_rows_whose_content_moved` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:197:9`「[pg] 只有带哈希且内容变了的行（id 升序）」 |
+   | M11 | PG 哈希算式走样：没有分隔符 | `content_hash_agrees_between_rust_and_the_pg_sql_mirror` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:272:13`「[pg] Some("带\t制表符") / "正文\t带\t制表符"：带哈希的写入不该被判掉队」 |
+   | M12 | SQLite 行已不在时照写 | `vector_if_content_write_guards_on_the_current_row` @ `lingtai-store/src/dual_tests/vector_hash.rs:106:18`「record vector content hash … 0: FOREIGN KEY constraint failed」 |
+   | M13 | 重嵌落库退回无条件写 | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:738:9`「[sqlite] 夹具前提：内容已是第二版、向量还是第一版的——掉队」；`backfill_refreshes_stale_vectors_and_leaves_unhashed_ones` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:883:9`「[sqlite] 缺行一条 + 掉队一条（实得 embedded 1 / errors 0）」 |
+   | M14 | 重嵌落库拿错内容去比对（空标题、空正文） | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:729:9`「[sqlite] 夹具前提：向量是第一版内容的」；`backfill_refreshes_stale_vectors_and_leaves_unhashed_ones` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:862:9`「[sqlite] 夹具前提：掉队行的向量停在改动前的内容上」 |
+   | M15 | 重嵌落库拿嵌入文本去比对（不是库里那一行的内容） | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:729:9`「[sqlite] 夹具前提：向量是第一版内容的」；`backfill_refreshes_stale_vectors_and_leaves_unhashed_ones` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:862:9`「[sqlite] 夹具前提：掉队行的向量停在改动前的内容上」 |
+   | M16 | 回填去掉掉队重算那一段 | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:759:35`「[sqlite] 回填的重算在端点被扣住期间就返回了：Ok(BackfillReport { embedded: 0, errors: 1, segments_embedded: 0, segment_errors: 0 })」；`backfill_refreshes_stale_vectors_and_leaves_unhashed_ones` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:883:9`「[sqlite] 缺行一条 + 掉队一条（实得 embedded 1 / errors 1）」 |
+   | M17 | 回填把重算成功的掉队行记进 errors | `backfill_refreshes_stale_vectors_and_leaves_unhashed_ones` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:883:9`「[sqlite] 缺行一条 + 掉队一条（实得 embedded 1 / errors 1）」 |
+   | M18 | 重嵌落库被跳过时向上报错（不再静默） | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` @ `lingtai-memory/tests/rollback_reembed.rs:787:14`「called `Result::unwrap()` on an `Err` value: embed memory: row gone or changed while embedding」 |
+   | M19 | 回填的掉队扫描 limit 传 0 | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:759:35`「[sqlite] 回填的重算在端点被扣住期间就返回了：Ok(BackfillReport { embedded: 0, errors: 0, segments_embedded: 0, segment_errors: 0 })」；`backfill_refreshes_stale_vectors_and_leaves_unhashed_ones` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:883:9`「[sqlite] 缺行一条 + 掉队一条（实得 embedded 1 / errors 0）」 |
+   | M20 | SQLite 掉队扫描的游标差一（`>` 改 `>=`） | `stale_scan_pages_across_chunk_boundaries` @ `lingtai-store/src/sqlite/tests/vectors_scope.rs:1241:5`「块边界上的掉队行不丢不重，按 id 升序」 |
+   | M21 | SQLite 掉队扫描只扫第一块 | `stale_scan_pages_across_chunk_boundaries` @ `lingtai-store/src/sqlite/tests/vectors_scope.rs:1241:5`「块边界上的掉队行不丢不重，按 id 升序」 |
+   | M22 | SQLite 掉队扫描去掉 limit 截断 | `stale_scan_lists_only_hashed_rows_whose_content_moved` [sqlite] @ `lingtai-store/src/dual_tests/vector_hash.rs:202:9`「[sqlite] limit 截断」；`stale_scan_pages_across_chunk_boundaries` @ `lingtai-store/src/sqlite/tests/vectors_scope.rs:1246:5`「limit 截断照旧」 |
+   | M23 | PG 条件写的标题比对 `IS NOT DISTINCT FROM` 改 `=`（NULL 标题永远写不进） | `content_hash_agrees_between_rust_and_the_pg_sql_mirror` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:266:13`「[pg] None / "NULL 标题"」 |
+   | M24 | SQLite 掉队扫描的 limit 差一（`>=` 改 `>`） | `stale_scan_lists_only_hashed_rows_whose_content_moved` [sqlite] @ `lingtai-store/src/dual_tests/vector_hash.rs:202:9`「[sqlite] limit 截断」；`stale_scan_pages_across_chunk_boundaries` @ `lingtai-store/src/sqlite/tests/vectors_scope.rs:1246:5`「limit 截断照旧」 |
+   | M25 | PG 条件写记哈希取错输入（只按正文算） | `vector_if_content_write_guards_on_the_current_row` [pg] @ `lingtai-store/src/dual_tests/vector_hash.rs:55:9`「[pg] 带哈希的写入不掉队」 |
+   | M26 | PG 掉队扫描不钳 limit（usize::MAX 绑成负数） | `stale_scan_lists_only_hashed_rows_whose_content_moved` @ `lingtai-store/src/dual_tests/vector_hash.rs:212:50`「scan stale vectors … 0: error returned from database: LIMIT must not be negative」 |
+   | M27 | 回填把条件写被跳过的那一次记进 embedded | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:797:9`「[sqlite] 输掉的那一次重算不计入 embedded / errors（实得 embedded 1 / errors 0）」 |
+   | M28 | 重嵌落库的「写没写」布尔取反 | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:797:9`「[sqlite] 输掉的那一次重算不计入 embedded / errors（实得 embedded 1 / errors 0）」；`backfill_refreshes_stale_vectors_and_leaves_unhashed_ones` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:883:9`「[sqlite] 缺行一条 + 掉队一条（实得 embedded 0 / errors 0）」 |
+   | M29 | 条件写被跳过时改成无条件补写（迟到的向量照样落库） | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:792:9`「[sqlite] 迟到的重嵌不覆盖后写者内容的向量」 |
+   | M30 | --force 重嵌退回布尔丢弃形态（条件写被跳过也计 embedded） | `a_late_reembed_does_not_overwrite_the_newer_contents_vector` [sqlite] @ `lingtai-memory/tests/rollback_reembed.rs:804:9`「[sqlite] --force 一步里输掉的那一次不计入 embedded / errors（实得 embedded 1 / errors 0）」 |
+   | M31 | mem_vec 缺表自愈不清哈希行 | `open_self_heals_dropped_mem_vec` @ `lingtai-store/src/sqlite/tests/vectors_scope.rs:115:9`「向量表整体重建 = 全库向量都没了：哈希行一并清掉」 |
+
+   杀点带 `[pg]` 标签的 9 条（M2 / M4 / M6 / M8 / M9 / M10 / M11 / M23 / M25）落在矩阵用例的 PG 臂——PG 侧的守卫由只动 PG 侧的变异证；其余落在 `[sqlite]` 臂、SQLite 单测或不分臂的集成用例上（双后端矩阵用例首臂失败即止）。交错用例与掉队回填用例的 PG 臂没有单独的变异证据：PG 条件写本身由存储层的 M2 / M23 / M25 证到，`embed_memory_written → upsert_vector_if_content` 的接线不分后端（§七-19）。过程：首轮整批（被测尖端 `e94ba6f4`；28 条）24 / 28——M13 / M14 / M15 的预期是修复波次之后重推错的（实际红在夹具前提上），M18 是真缺口（回填改调带布尔的入口之后没有用例经过 `embed_memory` 被跳过的路径：交错用例改成两个请求一起被扣住、新增 M29）；另修了两处仪器——跑批器在同一文件有多处改动时只落最后一处、矩阵用例的预期按创建序写（同一毫秒里的两枚 ULID 没有先后保证）。首轮读数留档 `mut/round1-at-e94ba6f4/`，不计入收口读数。修复波次之后在 `537d5fc6` 上读过一轮 29 / 29（`mut/verdict-537d5fc6.md`）；复审尾项之后加上 M30（`--force` 计数）与 M31（自愈清哈希）在 `f9476be4` 上整批重跑——表里是这一轮的读数。
+6. **全量门**：`scripts/test-all.sh`（四段）的被测尖端是 `537d5fc6`：ALL PASS、rc=0——**2556 passed / 0 failed / 0 ignored，103 个测试目标**（`test result:` 行全数，其中 99 个至少跑了一条用例）；脚本自报总计 656 秒（段 1 workspace 593 秒、段 2 examples 33 秒、clippy 27 秒、fmt 2 秒；起跑瞬间宿主 load1 9.09）。较上一校准 2539 / 103：中间两批（批 N 十七级 +2、批 N 十八级 +3）按验收分级没有跑全量，本批新增 12 例（lingtai-store 10 例、lingtai-memory 集成 2 例，其中 3 例是双后端矩阵、按 1 例计；没有新测试目标）——2539 + 2 + 3 + 12 = 2556，与开跑前的预期一致。读数 `gate.raw`、`test-all.masked.log`。这是本批在分支尖端上的那一次门（动了 store 契约与迁移，`docs/testing.md` §3.7 的触发行），不是为合并跑的。其后只有复审尾项波次：代码面是 `reembed_step` 的计数、三条 debug 日志与注释，测试面是交错用例的扩展——没有新增或删除用例，不碰 store 契约 / 迁移 / types / 工具链；五个受影响 crate、fmt / clippy 与变异批在尾项之后的树上重跑（第 2 / 3 / 5 条）。全量门没有为尾项波次重跑——推送前在当时的尖端补跑一次（§七-21）。
+7. **accept-m3**：`scripts/accept-m3.sh` 的被测尖端同上（`537d5fc6`）：ALL PASS、rc=0（34 秒；段 A / B / C 都跑了）。SKIP(B PG 快照)——宿主无 pg_dump，与此前各批相同。尾项波次不在它验的面里（serve 启动、REST 核心链、两后端等价抽检）。读数 `accept.raw`。
+8. **审查**：整分支终审（opus，只读，区间 `51b8e08f..41be6e37`）0 Critical / 2 Important / 11 Minor，13 条逐条对码核实、全部成立。两条 Important 都不在被审代码里，都修了；Minor 11 条逐条处置如下（读数在下面各条）。
+
+   | 条目 | 处置 |
+   |---|---|
+   | Important 1 变异判决器只读 panic 首行，M12 的多行 anyhow 错误会被判成「存活」 | 采纳。`parse` 改收 panic 正文整块（到 `note:` / 下一条结构性输出为止），判决在整块里找片段与臂标签；自检补了多行样本；预跑与两轮整批里 M12 都判 killed |
+   | Important 2 `docs/api.md:112` / `api.zh-CN.md:112`「版本与回滚」条还写着「回填只补缺行、修不了它」 | 采纳。两语改成与 architecture 同口径（停在回退前内容，直到下一次回填；升级前写入的向量不带哈希、不重算） |
+   | Minor 1 SQLite 掉队扫描整轮持连接锁 | 采纳——控制者自查先于报告量出并裁定（Ruling R-19-9）。分块取行落地，四项落地核点逐条核过；随动文案三处；变异 M20–M22 |
+   | Minor 2 回填把「条件写被跳过」计进 `embedded` | 采纳。检索域内部加 `embed_memory_written`，回填按它计数；断言并进交错用例（Ruling R-19-12 / R-19-15）；变异 M27 / M28 |
+   | Minor 3 PG 语句级快照窗口，文档写成绝对的「不写」 | 采纳。architecture 两语补半句、规格 §三补一条；frozen-contracts 第 23 条 (a) 不动 |
+   | Minor 4 「逐字相同」依赖确定性 collation，没写明 | 采纳「记为前提」一支（Ruling R-19-10）：契约小注、PG 实现小注、architecture、规格 §三都写明；不改 SQL |
+   | Minor 5 SQLite 无条件写的两步不在一个事务里 | 采纳。包进一个事务 |
+   | Minor 6 变异预期表漏三条守卫 | 采纳。M23（NULL 标题比对）、M24（limit 边界）、M25（PG 记哈希取错输入） |
+   | Minor 7 交错夹具 `hit` 先置位、`hold_ms` 后读；时间型扣住 | 部分采纳（Ruling R-19-13）。次序订正落地（先读扣住时长、再记请求、最后置 hit）；显式放行闸在 wiremock 0.6.5 上做不到——裸服务端跑在 current-thread 运行时上，`respond` 里阻塞会把第二个请求一起挡住 |
+   | Minor 8 PG 配方锁用例改共享测试库的版本账 | 采纳。挪到独立新库（`fresh_db`）；testing 两语加一条 |
+   | Minor 9 rustdoc 超过 ≤ 3 行 | 采纳。六处收到 ≤ 3 行 |
+   | Minor 10 其余旧说法与小笔 | 全部采纳。deployment 2026-12-22 条、api 设置页换模型段、CLI 帮助、embed 头注、config / run 小注、版本账两行说明；`usize::MAX` 不只改文档——PG 侧真的钳到 `i64::MAX`（变异 M26） |
+   | Minor 11 读数面 | 采纳。其余五个 crate 的读数与带 `[pg]` 的变异读数进本节；lint 在修复后的尖端重取 |
+
+   修复波次里控制者自己另查出两处：矩阵用例 `stale_scan…` 的预期按创建先后写、两枚 ULID 落在同一毫秒时偶发红（变异预跑 M24 撞出，改成按 id 排好再比）；变异跑批器同一文件多处改动只落最后一处（仪器 bug，订正后整批重跑）。
+
+   定向复审（opus，只读，区间 `41be6e37..537d5fc6`）0 / 0 / 6，6 条逐条对码核实、全部成立。6 条 Minor 都不在修复波次的三个重点面上，逐条对码核实、全部成立；处置如下（读数在规格 §六）。
+
+   | 条目 | 处置 |
+   |---|---|
+   | Minor 1 契约小注没写 collation 前提（处置表与提交说明却称写了） | 采纳。`trait_def.rs` 的 `upsert_vector_if_content` 小注补「逐字相同 = 字节相同；PG 依赖库缺省的确定性 collation」，仍是 3 行；终审 Minor 4 的处置表里「契约小注写明」那句自此成立 |
+   | Minor 2 `reembed_step`（`--force`）的 `embedded` 仍把「条件写被跳过」计进去 | 采纳（第一种）。`reembed_step` 改调 `embed_memory_written`、只记 `Some(true)`；交错用例加第三条被扣住的请求（`--force` 重嵌那一次），断言那一步 `embedded / errors == (0, 0)`、游标照旧越过这一行——修前红「实得 embedded 1 / errors 0」、修后绿；变异 M30；rustdoc、architecture 两语与规格 §二-7 写明 |
+   | Minor 3 回填里被跳过的那一次不留任何日志 | 采纳。回填的两个 arm 与 `reembed_step` 的「被跳过」各加一条 `tracing::debug!`（与内联形态同量级）；info 级的可观测性记账留在规格 §七-2 |
+   | Minor 4 自愈的「补建向量表」与「清哈希行」不在一个事务 | 不改（Ruling R-19-18）。两种残态都收敛：内容没变的归缺行段，内容变了的被掉队扫描列出、经条件写补回；把 DELETE 挪进 `migrate_v5` 的事务壳要动自愈骨架的边界，换来的只是「被杀后到下一轮回填之前」这段窗口里少一批「有哈希行、没向量行」 |
+   | Minor 5 变异表两处可选补项 | 一半采纳。加 M31「`mem_vec` 缺表自愈不清哈希行」（杀在 `open_self_heals_dropped_mem_vec`「哈希行一并清掉」）；`if !full` 终止条件不配——去掉它是死循环、只能靠超时判，「只扫第一块」已由 M21 覆盖（理由写进预期表） |
+   | Minor 6 文档与注释小笔 | 采纳。architecture 两语 `backfill_secs` 行补「重算掉队的行」；三处测试 rustdoc 收到 3 行；规格 §六 / §七 由收口填 |
+
+   范围外观察五条：段向量「没有回填通道」是存量旧说法（1）、`fresh_db` 的残库不会跨进程清（2）、交错用例与掉队回填用例的 PG 臂没有单独的变异证据（3）、`new_ulid()` 同毫秒随机序的存量偶发面（5）记进规格 §七；掉队行在列出之后、读行之前被删除记一次 `errors` + warn（4）并进 §七-6（毒行）。
+9. **掉队扫描的成本读数**（控制者自查；独立探针 `scanprobe/`——rusqlite 0.32.1 + sha2 0.10.9 与工作区同版，按生产 SQL 与循环原样搭，release、页缓存热；读数 `scancost/sqlite.txt`、`sqlite-lock.txt`、`pg.txt`）。Ruling R-19-9 的依据——`41be6e37` 的 `stale_vector_ids` 在 SQLite 上整轮持有唯一的连接锁，别的库操作要等完整轮扫描；改成按 id 游标分块取行（每块 512 行，只在取一块时持锁）之后：
+
+   | 规模（带哈希的向量行） | 整轮持锁：一轮扫描 | 整轮持锁：别的操作最长被挡（各两遍） | 分块后：单次持锁上限（各两遍） | 分块后：整轮时长多出 | PG 库内单条语句 |
+   |---|---|---|---|---|---|
+   | 1 万行 × 0.9 KB | 33 毫秒 | 95–97 毫秒 | 0.5 毫秒 | +6% 到 +9% | — |
+   | 5 万行 × 0.9 KB | 170 毫秒 | 506–512 毫秒 | 0.6–0.7 毫秒 | +2% 到 +4% | 56 毫秒 |
+   | 20 万行 × 0.9 KB | 665 毫秒 | 2005–2032 毫秒 | 0.8–1.2 毫秒 | +15% 到 +18% | 318–462 毫秒 |
+   | 5 万行 × 3.6 KB | 464 毫秒 | 1382–1437 毫秒 | 1.6–1.8 毫秒 | 0% 到 +4% | 139–140 毫秒 |
+
+   「别的操作最长被挡」= 另一个线程抢同一把连接锁跑 `SELECT 1` 的最长等待；整轮持锁时比扫描本身还长（抢锁线程让扫描线程多次被唤醒才拿到锁）。PG 是库内单条语句、MVCC 下不挡别的事务、应用侧不持锁，不需要改。「锁不被整轮持有」没有确定性的用例，证据就是这张表的前后读数；分页写错的风险（游标差一、只扫第一块、limit 截断）由用例 + M20–M22 守。
+10. **没有跑的两项与理由**：浏览器级全套——不动 `static/`、UI 路由与 OAuth 流；真模型行为门——不动 prompt、解析规则与检索可见性（嵌入文本的形态 `embed_text` 没有动，新的是落库前的内容比对，用假嵌入端点就能证）。
+11. **共享测试库的手工升级**：本批把 PG schema 版本从 31 升到 32——全量门之前先把升级须知里的 PG 手工配方用到两个共享测试库（`lingtai_tantivy` / `lingtai_test`）上。合并之前 main 的代码还是 PG 31：用 main 代码跑 PG 测试的会话会被这两个库拒连，合并即一致（§七-13）。改版本账的用例（配方锁）自 Ruling R-19-11 起在独立新库上跑，共享库不再被任何用例改账。
+12. **过程事故**（都在落盘前或读数上拦下）：三个补丁脚本的 `--green` 模式重复落 `--red` 已经落过的用例侧改动（p6 / p7 / w2 各修一次）；补丁 p7 把块大小常量落进了 `impl` 块（成了关联常量，E0425），p7b 挪到模块级；w1 / w4 的文件数断言、w1 的函数名清单与区间起点锚点手数 / 手记错三次；w1 的同一份 `usize::MAX` 断言被落了两次（随 `e94ba6f4` 去掉）；变异自检取的两份红读数是 `-q` 静默模式（没有逐条用例行，判决器只能判存活）——自检补上用例行，跑批不带 `-q`；导入期的「预期片段要在用例源码里」核对拦下一次（M14 / M15 的片段少一个「的」）；rustdoc 超 3 行两处收到 3 行；尾项补丁把掉队段的缩进记成了缺行段那一层（干跑拦下）；收口生成器先拿假读数干跑、再用真读数跑，抓出一串写错的断言与成文（绿读数有多行 result 行、段标记的正则、`--merges` 写进了格式串、规模集合按元组排序、提交链的新旧顺序、复审区间的尖端、重复的关键字参数等）；成文预览通读又抓出一处单位错——等待时长与 PG 计时本来就是毫秒，被又乘了一千。
 
 ## 七、后续账
 
-（收口时填）
+沿批 N 十六级 §七，未开工；读数见 §六。
+
+1. **掉队扫描每轮全量哈希**：每轮回填（缺省 `search.backfill_secs` = 300 秒）把带哈希的向量行逐行重算一遍 sha256，成本 O(带哈希行数 × 正文大小)——SQLite 1 万行 33 毫秒、5 万行 170 毫秒、20 万行 665 毫秒（分块取行，单次持锁 0.5–1.8 毫秒）；PG 5 万行 56 毫秒、20 万行 318–462 毫秒。行数再上一个量级之前要改。折中方向：哈希表多记一列「记哈希时该行的 `modified_at` / 版本号」，扫描只看之后改过的行——写路径不动、仍是轮询，每轮成本从 O(N) 降到 O(近期变更)；整分支终审对标的 pgai Vectorizer 是触发器 + 队列（O(变更)，要碰内容写路径）。
+2. **可观测性**：条件写被跳过只留一条 debug 日志（写入面、回填、`--force` 三处同量级——回填与 `--force` 那两条是定向复审后补的），生产级别看不见；回填报告（REST / CLI / 调度器日志）里 `embedded` 是「缺行补上 + 掉队重算」的合计，掉队行数与被跳过的次数都没有读数——排查「向量怎么没跟上」时没有抓手。候选：`/metrics` 加计数（掉队行数、条件写跳过次数），回填报告加 additive 的 `stale` 计数键。
+3. **升级前的存量向量不带哈希**：升级后按「来历不明」处理，回填不动——升级前就掉队的行仍要用 `lingtai embed --force` 清一次（全库重算）。另一条路是升级时给存量行按当前内容补记哈希（不重算向量）：代价是把「不知道」记成「知道」，其中真掉队的行从此查不出。走哪条由仓库主人裁。
+4. **哈希算式发版后冻结**（Ruling R-19-14）：输入是「标题 + 空行 + 正文」的拼接，发版之后改它要全库重记哈希。现在没有存量，换成带长度前缀的无歧义写法是零成本——发版前想换还来得及，由仓库主人裁。
+5. **哈希不记嵌入模型**：换模型后仍要手动 `lingtai embed --force`，新旧模型混排的状态在库里查不出来。候选：哈希表多记一列模型指纹，掉队扫描并入「模型变了」，换模型即自愈。
+6. **毒行没有退避，也没有「删了就别再试」**：一行嵌入恒失败（内容被端点拒等）时每轮重试一次、每轮一条 warn——缺行段是存量口径，掉队段沿用；行多了是调用费与日志噪音。掉队行在「列出之后、读行之前」被删除则记一次 `errors` + warn（下一轮自然消失，良性）。候选：按 memory_id 记连续失败次数，退避或封顶。
+7. **回填并发不认领行**：调度器、手动 `lingtai embed`、REST 三处同时跑，会对同一掉队行各嵌一次（条件写幂等，只费调用）。
+8. **三处存量告警句的措辞**（批 N 十六级 §七-7 仍挂）：PATCH / 提案应用 / upsert-by-source 的「vector stale until next backfill」对升级前写入的无哈希向量行仍不准（回填修不了它们）——用户可见文案，属契约修订，由仓库主人裁。
+9. **`memory_ids_after` 每页从头扫索引**：两个后端的 `(?1 IS NULL OR id > ?1)` 形态是 `SCAN … USING INDEX`（本批掉队扫描用的 `> ?1` + 空串起点是 `SEARCH … USING INDEX`）——`--force` 重嵌的游标分步因此每页都从头扫。不在本批范围。
+10. **缺行段的条件写跳过没有专属用例**：缺行补向量现在也走条件写——行在读后被改写或删除时既不计 `embedded` 也不计 `errors`，没有用例 / 变异经过这条路径（掉队段与 `--force` 段有：交错用例 + M27 / M28 / M29 / M30）。
+11. **扣住夹具仍是时间型**（Ruling R-19-13）：机器慢到 2 秒扣住先到期时，那一轮静默退化成非交错（不假红，读数上看不出来）。显式放行闸在 wiremock 0.6.5 上做不到（同步 `respond` 跑在单线程运行时上）。
+12. **段向量没有内容哈希**：按段 id 不可变，设计如此；将来若段可改写，需要同款的落库比对。
+13. **共享测试库的合并前窗口**：本批把两个共享 PG 测试库（`lingtai_tantivy` / `lingtai_test`）手工升到了 32，main 的代码还是 PG 31——合并之前，用 main 代码跑 PG 测试的会话会被这两个库拒连（合并即一致；临时把版本账退回 31 的话，本批的代码就连不上）。
+14. **PG 实例上的残留库**：7 个 `lingtai_test_boot_a_<pid>` 库（并发首连用例被中断时留下的），不是本批所起、没有动；每个一条 `DROP DATABASE` 即可，由仓库主人定。
+15. **批 N 十六级规格 §七 关掉两条**：§七-3（陈旧向量没有清单）与 §七-8（内容写之间的向量竞争）由本批关掉；§七-7（告警句措辞）见上面第 8 条。
+16. **自愈的两步不在一个事务**（定向复审 Minor 4，Ruling R-19-18 不改）：`mem_vec` 缺表自愈是「`migrate_v5` 的事务里补建空表」+「事务外一句 `DELETE FROM mem_vec_hash`」。两步之间进程被杀，库里有哈希行、没有向量行，直到下一轮回填——两种残态都收敛（内容没变的归缺行段，内容变了的被掉队扫描列出、经条件写补回），只是与「全库回到来历不明」的注释口径不同。要关掉就把 DELETE 挪进 `migrate_v5` 的事务壳，动的是自愈骨架的边界。
+17. **`fresh_db` 的残库不会跨进程清**：库名带进程号；用例体 panic 或进程在 `DROP DATABASE` 之前被杀，残库会留在实例上（存量形态，本批多了一个使用点——PG 配方锁）。候选：库名带固定前缀、`fresh_db` 开头顺手清同名前缀的旧库。
+18. **架构文档「段向量没有回填通道」是存量旧说法**：`docs/architecture.md` / `architecture.zh-CN.md` 已知边界里还写着「`backfill_embeddings` 只覆盖记忆、这些会话的向量召回仍是空的」——会话段的缺行回填早已并入 `backfill_embeddings`（定向复审范围外观察 1，与本批无关，没有顺手改：整条的结论要重核）。
+19. **交错用例与掉队回填用例的 PG 臂没有单独的变异证据**：M13–M19、M27–M30 都红在首臂 `[sqlite]`；PG 条件写本身由存储层的 M2 / M23 / M25 证到，接线不分后端。要补就写只动 PG 侧调用路径的变异。
+20. **`new_ulid()` 同毫秒内是随机序**：本批矩阵用例的偶发红是其中一例（修了）；存量测试里凡按创建先后写 id 向量预期的都有同样的偶发面（定向复审范围外观察 5，没有普查）。
+21. **推送前的全量门**：全量门与 accept-m3 的读数在 `537d5fc6` 上，其后是复审尾项波次（动到 `reembed_step` 的计数与一个集成测试文件）——按验收分级只为它重跑了五个受影响 crate、fmt / clippy 与变异批。推送前在当时的尖端补跑一次全量门。
