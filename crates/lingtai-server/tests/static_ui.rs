@@ -2181,8 +2181,9 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     assert!(
         body.contains("if (e.status !== 409) throw e;")
             && body.contains("message(t(\"mem.rb.stale\"), false);")
-            && body.contains("await reload();"),
-        "rollbackTo 对 409 须提示并重读本行、其它错误照常上抛：{body}"
+            && body.contains("await reload();")
+            && body.contains("return false;"),
+        "rollbackTo 对 409 须提示并重读本行并回 false（入口据此不出成功提示）、其它错误照常上抛：{body}"
     );
     assert_eq!(
         detail.matches("await rollbackTo(").count(),

@@ -1100,6 +1100,14 @@ module.exports = async (ctx) => {
         }
       }
       const racedTip = await racedTipPromise;
+      // 提示条逐条叠放、各自 2.8 秒即散：「不出『已恢复』」要看过这条流程里出现过的每一条——
+      // 首条出现后再轮询约 2 秒取并集（成功提示要等 rollbackTo 回 true 之后才发，晚于首条）
+      const racedTips = new Set([racedTip]);
+      for (let i = 0; i < 20; i += 1) {
+        for (const tx of await dpage.evaluate(() =>
+          [...document.querySelectorAll("#lt-message .item")].map((n) => n.textContent ?? ""))) racedTips.add(tx);
+        await dpage.waitForTimeout(100);
+      }
       // 重读的页面信号：别处那次置顶跟到页面上（置顶按钮变成「取消置顶」）；软等待——
       // 不成立落在下面的断言上（清晰的红），不让套件异常中止
       const racedReloaded = await eventually(() =>
@@ -1111,9 +1119,10 @@ module.exports = async (ctx) => {
         racedSeen && racedPin.status === 200 && racedChainLen === racedSeenLatest + 1 && rollbackStatus === 409
           && posts.length === 1 && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === racedSeenLatest,
         JSON.stringify({ racedSeenLatest, racedChainLen, posts, rollbackStatus, body: rbBodies.at(-1) }));
-      check("归档面：409 → 页面提示「确认期间被改过、没有回滚」并重读本行（不出「已恢复」）",
-        /被改过，没有回滚/.test(racedTip) && !/已恢复/.test(racedTip) && racedReloaded && racedGets >= 1,
-        JSON.stringify({ tip: racedTip, gets: racedGets, reloaded: racedReloaded }));
+      check("归档面：409 → 页面提示「确认期间被改过、没有回滚」并重读本行（这条流程里不出「已恢复」）",
+        /被改过，没有回滚/.test(racedTip) && ![...racedTips].some((x) => /已恢复/.test(x))
+          && racedReloaded && racedGets >= 1,
+        JSON.stringify({ tip: racedTip, tips: [...racedTips], gets: racedGets, reloaded: racedReloaded }));
       check("归档面：409 之后行仍是归档态、版本链没有多出回滚那一条",
         racedAfter.status === "archived" && racedAfter.pinned === true
           && (await api(`/api/memories/${racedRow}/versions`)).json.length === racedChainLen,
