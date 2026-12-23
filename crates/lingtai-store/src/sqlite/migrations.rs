@@ -756,6 +756,23 @@ fn migrate_v30(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// v31 迁移（与 PG `MIGRATE_V32` 语义等价）：建 `mem_vec_hash`——向量行的内容
+/// 哈希（`memory_id` 主键 + 外键级联删；与 `mem_vec` 的向量行一一对应、单独
+/// 成表，vec0 虚表加不了列）。`table_exists` 守卫幂等：新库序列建过则空转；
+/// 自愈补建的是空表，既有向量行一律按「来历不明」处理（回填不动）。
+fn migrate_v31(conn: &Connection) -> anyhow::Result<()> {
+    if !table_exists(conn, "mem_vec_hash")? {
+        conn.execute_batch(
+            "CREATE TABLE mem_vec_hash (
+      memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+      content_hash TEXT NOT NULL
+    )",
+        )
+        .context("create mem_vec_hash (v31)")?;
+    }
+    Ok(())
+}
+
 /// v5（迁移截断后瘦身）：建 sqlite-vec vec0 虚拟表
 /// `mem_vec`（`memory_id TEXT PRIMARY KEY, embedding float[dims]
 /// distance_metric=cosine`，dims 取 [`resolve_vec_dims`] 事实源优先级）。
@@ -901,6 +918,7 @@ impl SqliteStore {
             migrate_v28(&conn).context("migrate to v28 (memories.occurred_at)")?;
             migrate_v29(&conn).context("migrate to v29 (handoffs pool)")?;
             migrate_v30(&conn).context("migrate to v30 (memories.pinned)")?;
+            migrate_v31(&conn).context("migrate to v31 (mem_vec_hash)")?;
         } else {
             // 现役库（version==SQLITE_SCHEMA_VERSION）结构自愈：结构探针
             // 序贯幂等修复（缺表补表/缺列补列/缺索引补索引，探针序 = 原版本
@@ -1138,6 +1156,16 @@ impl SqliteStore {
                      自愈补列,行数据不动"
                 );
                 migrate_v30(&conn).context("self-heal v30 (memories.pinned)")?;
+            }
+            // v31 向量哈希面：已记账但 mem_vec_hash 缺表（DBA DROP TABLE 残态）
+            // → 重放 v31 补建空表；既有向量行自此按「来历不明」处理（回填
+            // 不动，`lingtai embed --force` 全库重记）
+            if !table_exists(&conn, "mem_vec_hash")? {
+                tracing::info!(
+                    "mem_vec_hash 表缺失（user_version=31 已记账）：自愈补建空哈希表，\
+                     既有向量行按来历不明处理"
+                );
+                migrate_v31(&conn).context("self-heal v31 (mem_vec_hash)")?;
             }
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨

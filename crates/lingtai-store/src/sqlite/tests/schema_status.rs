@@ -119,12 +119,13 @@ fn open_v25_stamped_empty_db_heals_to_working_shape() {
                  ('memories','transcripts','events','mem_vec','transcript_vec',\
                   'scope_acl','users','user_tokens','memory_edges',\
                   'project_team','handoffs','entities','entity_relations',\
-                  'entity_aliases','team_members','scope_meta','webhooks','conflicts')",
+                  'entity_aliases','team_members','scope_meta','webhooks','conflicts',\
+                  'mem_vec_hash')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 18, "自愈应补齐全部结构表");
+        assert_eq!(tables, 19, "自愈应补齐全部结构表");
         let view: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master \

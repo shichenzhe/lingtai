@@ -1598,16 +1598,16 @@ async fn pg_handoff_pool_v30_self_heal() {
 }
 
 /// 版本账对账：双后端版本常量钉死——sqlite v29 表重建（交接单团队池）/
-/// v30 memories.pinned 加列，PG 各高一号；防后续批次误动版本账。
+/// v30 memories.pinned 加列 / v31 mem_vec_hash 建表（向量内容哈希），PG 各高一号；防后续批次误动版本账。
 #[test]
 fn schema_versions_pinned() {
     use crate::sqlite::SQLITE_SCHEMA_VERSION;
     assert_eq!(
-        SQLITE_SCHEMA_VERSION, 30,
-        "sqlite v30 = memories.pinned 加列（v29 = handoffs 池单表重建）"
+        SQLITE_SCHEMA_VERSION, 31,
+        "sqlite v31 = mem_vec_hash 建表（向量内容哈希；v30 = memories.pinned 加列）"
     );
     assert_eq!(
-        PG_SCHEMA_VERSION, 31,
-        "pg v31 = memories.pinned 加列（v30 = handoffs 池单 ALTER 镜像）"
+        PG_SCHEMA_VERSION, 32,
+        "pg v32 = memory_vectors.content_hash 加列（向量内容哈希；v31 = memories.pinned 加列）"
     );
 }

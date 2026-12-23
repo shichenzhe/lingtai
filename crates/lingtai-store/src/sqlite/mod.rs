@@ -37,9 +37,10 @@ use lingtai_types::model::{
 /// v26 = events (kind,at) 复合索引（PG 侧同语义落 27）、v27 = scope_meta 显示名列
 /// （PG 侧同语义落 28）、v28 = memories 业务发生时间列（PG 侧同语义落 29）、
 /// v29 = handoffs 池单改造（to_user 可空 + to_team 池位列；PG 侧同语义落 30）、
-/// v30 = memories 置顶位列（PG 侧同语义落 31）。
+/// v30 = memories 置顶位列（PG 侧同语义落 31）、v31 = 向量内容哈希表
+/// `mem_vec_hash`（PG 侧同语义落 32——给 `memory_vectors` 加列）。
 /// 各步建表/加列语义见对应 migrate_vN / MIGRATE_VN 文档。
-pub const SQLITE_SCHEMA_VERSION: i64 = 30;
+pub const SQLITE_SCHEMA_VERSION: i64 = 31;
 
 /// 缺省向量维度（bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
