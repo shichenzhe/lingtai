@@ -642,7 +642,13 @@ module.exports = async (ctx) => {
       // 详情页写请求与回滚应答的读数（恢复发的是回滚，不是状态翻转）
       const posts = [];
       let rollbackStatus = null;
-      dpage.on("request", (req) => { if (req.method() === "POST") posts.push(req.url().replace(base, "")); });
+      // 回滚请求体另记一份：前置条件键（expected_latest_version = 页面看到的链上最新快照号）的读数
+      const rbBodies = [];
+      dpage.on("request", (req) => {
+        if (req.method() !== "POST") return;
+        posts.push(req.url().replace(base, ""));
+        if (/\/rollback\/\d+$/.test(req.url())) rbBodies.push(req.postData());
+      });
       dpage.on("response", (res) => { if (/\/rollback\/\d+$/.test(res.url())) rollbackStatus = res.status(); });
       const head = () => dpage.evaluate(() => ({
         tags: [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")]
@@ -762,6 +768,9 @@ module.exports = async (ctx) => {
         backToPending && posts.length === 1 && posts[0] === `/api/memories/${prU}/rollback/${lastVersion}`
           && rollbackStatus === 200,
         JSON.stringify({ posts, rollbackStatus, backToPending }));
+      check("归档面：恢复未应用的提案——回滚请求体带页面看到的链上最新快照号（前置条件）",
+        rbBodies.length === 1 && JSON.parse(rbBodies[0] ?? "null")?.expected_latest_version === lastVersion,
+        JSON.stringify(rbBodies));
       const restored = backToPending ? await head() : rejected;
       check("归档面：恢复后提案行回到待审、头部重新带「提案」tag、不出终态标注、不再有「恢复」",
         backToPending && restored.tags.some(([tx]) => tx.includes("提案")) && !restored.tags.some(([tx]) => tx.includes("应用"))
@@ -850,6 +859,9 @@ module.exports = async (ctx) => {
           && posts[0] === `/api/memories/${plain}/rollback/${plainVersion}`
           && revived.buttons.includes("btn-archive") && !revived.buttons.includes("btn-restore"),
         JSON.stringify({ posts, rollbackStatus, buttons: revived.buttons }));
+      check("归档面：普通归档行的恢复——回滚请求体带页面看到的链上最新快照号（是链上最后一条，不是恢复目标那一版）",
+        JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === plainLatest && plainLatest > plainVersion,
+        JSON.stringify({ body: rbBodies.at(-1), plainLatest, plainVersion }));
 
       const plainAfter = backToActive ? (await api(`/api/memories/${plain}`)).json : null;
       check("归档面：归档后置顶过的行恢复后置顶位回到归档前",
@@ -1027,6 +1039,86 @@ module.exports = async (ctx) => {
         !!rbConf && rbConf.text.includes("状态也将由「禁用」变为「待审」") && rbConf.text.includes("重新进入待审面")
           && posts.length === 0,
         JSON.stringify({ ...(rbConf ?? { text: "确认框没有出现" }), posts }));
+
+      // 版本链「回滚到此版」的请求同样带前置条件：目标版本是链上最新一条（第二次编辑
+      // 之前的状态）——请求体带页面看到的链上最新快照号，回滚 200、标题回到第一次编辑后
+      const rbRow = await mk("归档面 · 版本链回滚的行");
+      await approve(rbRow);
+      const rbEdit1 = await api(`/api/memories/${rbRow}`, { method: "PATCH", body: JSON.stringify({ title: "版本链回滚 · 第一次改的标题" }) });
+      const rbEdit2 = await api(`/api/memories/${rbRow}`, { method: "PATCH", body: JSON.stringify({ title: "版本链回滚 · 第二次改的标题" }) });
+      const rbLatest = (await api(`/api/memories/${rbRow}/versions`)).json.at(-1)?.version_no;
+      posts.length = 0;
+      rollbackStatus = null;
+      await openDetail(rbRow);
+      const rbOfferedRow = await dpage.$$eval("[data-rb]", (els) => els.map((b) => Number(b.dataset.rb)));
+      if (rbOfferedRow.includes(rbLatest)) {
+        await dpage.click(`[data-rb="${rbLatest}"]`);
+        if (await dialogOpen()) {
+          await dpage.click("#lt-confirm [data-ok]");
+          await waitClosed();
+        }
+      }
+      await eventually((x) => document.querySelector("#page-body .lt-card .lt-card-head span")?.textContent?.trim() === x,
+        "版本链回滚 · 第一次改的标题");
+      const rbAfter = (await api(`/api/memories/${rbRow}`)).json;
+      check("归档面：版本链「回滚到此版」确认后——请求体带链上最新快照号、回滚 200、内容回到目标版本之前的那一版",
+        rbEdit1.status === 200 && rbEdit2.status === 200 && rbLatest === 3 && rbOfferedRow.includes(rbLatest)
+          && rollbackStatus === 200 && posts.length === 1 && posts[0] === `/api/memories/${rbRow}/rollback/${rbLatest}`
+          && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === rbLatest
+          && rbAfter.title === "版本链回滚 · 第一次改的标题",
+        JSON.stringify({ posts, rollbackStatus, body: rbBodies.at(-1), title: rbAfter.title, rbLatest }));
+
+      // 回滚的前置条件：页面打开之后、点确认之前，这条归档行被别处改过（置顶一次，
+      // 版本链多一条）。恢复请求带页面看到的旧快照号，服务端答 409、什么都不写；页面
+      // 提示并重读本行，行仍是归档态、不出「已恢复」
+      const racedRow = await mk("归档面 · 确认期间被改过的归档行");
+      await approve(racedRow);
+      await setRow(racedRow, "archived");
+      await openDetail(racedRow);
+      const racedSeen = await eventually(() => !!document.querySelector("#page-body .actions-row #btn-restore"), null, 8000);
+      const racedSeenLatest = (await api(`/api/memories/${racedRow}/versions`)).json.at(-1)?.version_no;
+      const racedPin = await api(`/api/memories/${racedRow}`, { method: "PATCH", body: JSON.stringify({ pinned: true }) });
+      const racedChainLen = (await api(`/api/memories/${racedRow}/versions`)).json.length;
+      posts.length = 0;
+      rollbackStatus = null;
+      let racedGets = 0;
+      const onRacedGet = (req) => {
+        if (req.method() === "GET" && req.url().endsWith(`/api/memories/${racedRow}`)) racedGets += 1;
+      };
+      dpage.on("request", onRacedGet);
+      // 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤（8d 同款）
+      const racedPath = `/api/memories/${racedRow}/rollback/${racedSeenLatest}`;
+      allow4xx.add(racedPath);
+      let racedTipPromise = Promise.resolve("");
+      if (racedSeen) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) {
+          // 轻提示 2.8 秒即散：先起等待、再点确认
+          racedTipPromise = readTip();
+          await dpage.click("#lt-confirm [data-ok]");
+          await waitClosed();
+        }
+      }
+      const racedTip = await racedTipPromise;
+      // 重读的页面信号：别处那次置顶跟到页面上（置顶按钮变成「取消置顶」）；软等待——
+      // 不成立落在下面的断言上（清晰的红），不让套件异常中止
+      const racedReloaded = await eventually(() =>
+        document.querySelector("#page-body .actions-row #btn-pin")?.textContent?.includes("取消置顶"), null);
+      dpage.off("request", onRacedGet);
+      allow4xx.delete(racedPath);
+      const racedAfter = (await api(`/api/memories/${racedRow}`)).json;
+      check("归档面：确认之前行被别处改过——恢复请求带页面看到的旧快照号、服务端答 409",
+        racedSeen && racedPin.status === 200 && racedChainLen === racedSeenLatest + 1 && rollbackStatus === 409
+          && posts.length === 1 && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === racedSeenLatest,
+        JSON.stringify({ racedSeenLatest, racedChainLen, posts, rollbackStatus, body: rbBodies.at(-1) }));
+      check("归档面：409 → 页面提示「确认期间被改过、没有回滚」并重读本行（不出「已恢复」）",
+        /被改过，没有回滚/.test(racedTip) && !/已恢复/.test(racedTip) && racedReloaded && racedGets >= 1,
+        JSON.stringify({ tip: racedTip, gets: racedGets, reloaded: racedReloaded }));
+      check("归档面：409 之后行仍是归档态、版本链没有多出回滚那一条",
+        racedAfter.status === "archived" && racedAfter.pinned === true
+          && (await api(`/api/memories/${racedRow}/versions`)).json.length === racedChainLen,
+        JSON.stringify({ status: racedAfter.status, pinned: racedAfter.pinned }));
+      await api(`/api/memories/${racedRow}`, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
 
       // 英文：标注与按钮都是英文（防漏译上屏裸键）
       await dpage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);

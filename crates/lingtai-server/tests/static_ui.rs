@@ -2154,6 +2154,54 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
     }
 }
 
+/// 详情页两个回滚入口的前置条件（规格 2026-12-23-rollback-precondition §二-6）：「恢复」
+/// 与版本链的「回滚到此版」都经同一个 `rollbackTo` 发请求，请求体带确认时看到的链上最新
+/// 快照号（键名与服务端同源）；409 有处理（提示并重读）；文案键两表都在。全量门不执行
+/// 任何 JS——这里是源码标记，行为由浏览器套件 8e 段验。
+#[test]
+fn rollback_requests_carry_the_latest_version_and_handle_409() {
+    let detail =
+        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
+    assert_eq!(
+        detail.matches("/rollback/${").count(),
+        1,
+        "回滚请求只应在一处发出（rollbackTo）——另起一处就漏带前置条件"
+    );
+    let at = detail
+        .find("async function rollbackTo(")
+        .expect("详情页应有 rollbackTo");
+    let body = &detail[at..];
+    let body = &body[..body.find("\n}\n").expect("函数应有结尾")];
+    assert!(
+        body.contains(
+            "JSON.stringify({ expected_latest_version: latestVersion(sortedVersions()) })"
+        ),
+        "rollbackTo 的请求体须带链上最新快照号：{body}"
+    );
+    assert!(
+        body.contains("if (e.status !== 409) throw e;")
+            && body.contains("message(t(\"mem.rb.stale\"), false);")
+            && body.contains("await reload();"),
+        "rollbackTo 对 409 须提示并重读本行、其它错误照常上抛：{body}"
+    );
+    assert_eq!(
+        detail.matches("await rollbackTo(").count(),
+        2,
+        "两个回滚入口（「恢复」与版本链的「回滚到此版」）都须经 rollbackTo"
+    );
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    assert_eq!(
+        i18n.matches("\"mem.rb.stale\":").count(),
+        2,
+        "i18n 缺双语键 mem.rb.stale"
+    );
+    let api = std::fs::read_to_string("src/api/memories.rs").expect("api/memories.rs readable");
+    assert!(
+        api.contains("expected_latest_version: Option<i64>"),
+        "服务端回滚请求体的键名须与前端一致"
+    );
+}
+
 /// 审计页回滚摘要的前后端线值同源：前端判回滚事件的 kind 线值须与
 /// `lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK` 逐字一致；摘要走共享的
 /// 状态名映射、文案键两表都在；详情页与审核页不再各留一份状态名映射。

@@ -2,7 +2,8 @@
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at/pinned）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
-//        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚）
+//        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚；
+//        请求带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）
 import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag } from "./common.js";
 import { t } from "./i18n.js";
 
@@ -273,7 +274,7 @@ function render() {
       }))) return;
       const restore = busy(b);
       await guard(async () => {
-        await api(`/api/memories/${encodeURIComponent(id)}/rollback/${b.dataset.rb}`, { method: "POST" });
+        if (!(await rollbackTo(b.dataset.rb))) return;
         message(t("mem.rb.done", { v: esc(b.dataset.rb) }));
         await reload();
       });
@@ -361,6 +362,29 @@ const rollbackOffered = (v, applied) => {
   return !(applied && s && s !== "archived");
 };
 
+// 链上最新快照号（页面已有的版本链上的最大 version_no）——回滚请求的前置条件：服务端
+// 在行锁之后比对，确认期间这条行被改过则答 409、什么都不写
+const latestVersion = (vers) => vers.reduce((mx, x) => Math.max(mx, x.version_no), 0);
+
+// 发回滚：「恢复」与版本链的「回滚到此版」共用，请求体带确认时看到的链上最新快照号。
+// 409 = 这条记忆在确认期间被改过：提示并重读本行（入口与确认文案跟上），由用户重新
+// 裁决；其它错误照常上错误横幅。回没滚成由返回值告诉调用方（409 之后不出「已恢复」
+// 「已回滚」）
+async function rollbackTo(versionNo) {
+  try {
+    await api(`/api/memories/${encodeURIComponent(id)}/rollback/${versionNo}`, {
+      method: "POST",
+      body: JSON.stringify({ expected_latest_version: latestVersion(sortedVersions()) }),
+    });
+    return true;
+  } catch (e) {
+    if (e.status !== 409) throw e;
+    message(t("mem.rb.stale"), false);
+    await reload();
+    return false;
+  }
+}
+
 // 归档行「恢复」：确认框写明恢复成哪种状态与版本号、将撤回的归档后修改
 //（标题 / 正文 / 标签的变化量与类型 / 所属范围 / 置信度 / 置顶位）、归档原因
 //（未应用的提案行另点明恢复后重新待审；dream 归档的行警示会被重判），确认后
@@ -397,7 +421,7 @@ async function restore(btn) {
   if (!(await confirmAction(conf))) return;
   const done = busy(btn);
   await guard(async () => {
-    await api(`/api/memories/${encodeURIComponent(id)}/rollback/${v.version_no}`, { method: "POST" });
+    if (!(await rollbackTo(v.version_no))) return;
     message(t("mem.restore.done"));
     await reload();
   });
