@@ -529,9 +529,8 @@ async fn from_status_is_the_row_state_read_under_the_lock_on_pg() {
 }
 
 /// 回滚等行锁有上限：被别的会话扣住的行锁挡住时，回滚在 `ROLLBACK_LOCK_TIMEOUT_MS`
-/// 之后答错（行 / 版本链 / 事件都不动）并放开事件写序锁——同进程别的事件写入
-/// 不再跟着挂；行锁放开后同一次回滚成功。只有 PG 有行锁等待（SQLite 的写入整体
-/// 串行，没有「持锁方在事务外」的交错）。
+/// 之后答错（行 / 版本链 / 事件都不动）并放开事件写序锁——同进程别的事件写入不再
+/// 跟着挂；行锁放开后同一次回滚成功。只有 PG 有行锁等待（SQLite 的写入整体串行）。
 #[tokio::test]
 async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_pg() {
     let Some(case) = pg_only().await else {

@@ -338,9 +338,9 @@ impl<'a> MemoryService<'a> {
         self.hooks.sync_index(&mem);
         // 回滚是一次内容写，写后重嵌向量（对称落点：PATCH / edit 提案应用）。
         // 一律重嵌、不比前后内容——要比就得让 store 把回滚写下的旧快照带出来
-        // （契约扩形），换来的只是纯状态回退省一次嵌入调用。排在索引同步之后：
-        // 重嵌是这里唯一的外部 I/O（审计事件已在回滚事务里落定；嵌入客户端缺省
-        // 总超时 60 秒），端点挂着时索引一致不受它拖累（见 docs/architecture.md）
+        // （契约扩形），换来的只是 title / body 没变的回退省一次嵌入调用。排在索引
+        // 同步之后：重嵌是这里唯一的外部 I/O（审计事件已在回滚事务里落定；嵌入
+        // 客户端缺省总超时 60 秒），端点挂着时索引一致不受它拖累（见 docs/architecture.md）
         if let Err(e) = self.hooks.embed_memory(&mem.id).await {
             tracing::warn!(memory_id = %mem.id, error = %e,
                 "re-embed after rollback failed; vector stays at the pre-rollback content \

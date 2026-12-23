@@ -232,9 +232,8 @@ pub(crate) fn new_ulid() -> String {
 /// （`WHERE id > cursor`）会**漏投**同毫秒 id 较小的后插事件（双后端
 /// 测试实证）。临界区内 `candidate <= last`（同毫秒随机位偏小 / 时钟
 /// 回拨两形态）→ `last + 1`（随机位溢出自然进位到时间位，时间位不
-/// 回退）。进程内单调只覆盖单进程写入——serve 单写者形态下游标读写
-/// 闭环在同进程（调度器 tick）；PG 的 api 副本拓扑里各进程各生成各提交，
-/// 跨进程不保证（推断，未实测）。CLI/测试直写为串行场景天然无并发。
+/// 回退）。进程内单调只覆盖单进程写入（PG 的 api 副本拓扑下跨进程不保证，
+/// 见 docs/architecture.md §10）；CLI/测试直写为串行场景天然无并发。
 static MONO_EVENT_LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
 
 pub(crate) fn monotonic_event_ulid() -> String {
