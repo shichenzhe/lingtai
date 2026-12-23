@@ -750,7 +750,8 @@ module.exports = async (ctx) => {
         await dpage.click("#btn-restore");
         if (await dialogOpen()) rejectedConf = await readDialog();
       }
-      const lastVersion = (await api(`/api/memories/${prU}/versions`)).json.length;
+      // 链上最大快照号（不是链长——夹具的链从 1 连续时两者相等，改出非连续链时只有前者还对）
+      const lastVersion = (await api(`/api/memories/${prU}/versions`)).json.at(-1)?.version_no;
       check("归档面：恢复未应用的提案——确认正文写明恢复为待审、带链上最新版本号、恢复后重新待审；不转 danger",
         !!rejectedConf && rejectedConf.text.includes("恢复为待审") && rejectedConf.text.includes(`第 ${lastVersion} 版`)
           && rejectedConf.text.includes("重新进入待审面") && rejectedConf.danger === false,
@@ -1128,6 +1129,48 @@ module.exports = async (ctx) => {
           && (await api(`/api/memories/${racedRow}/versions`)).json.length === racedChainLen,
         JSON.stringify({ status: racedAfter.status, pinned: racedAfter.pinned }));
       await api(`/api/memories/${racedRow}`, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+
+      // 加载时两次读之间落进一次写：版本链请求到达时先扣住、经接口置顶这条行（落一条快照）再放行。
+      // 详情页先取版本链、再取行——取回的是置顶之后的行；令牌（链上最新号）不晚于它所对照的那次
+      // 行读：页面看得到那次置顶，确认按它算，请求带相符的期望值照常 200。两样并行取（终审前的
+      // 实现）会是「旧行 + 新令牌」——页面看不到置顶、确认框不列它、回滚把它悄悄撤掉
+      const loadRace = await mk("归档面 · 加载时两次读之间落进一次写的行");
+      await approve(loadRace);
+      await setRow(loadRace, "archived");
+      const loadRaceSeen = (await api(`/api/memories/${loadRace}/versions`)).json.length;
+      let loadRacePin = null;
+      const loadRaceVersions = `**/api/memories/${loadRace}/versions`;
+      const holdVersions = async (route) => {
+        await new Promise((r) => setTimeout(r, 150)); // 行读若与链读并行，此刻早已返回
+        loadRacePin = await api(`/api/memories/${loadRace}`, { method: "PATCH", body: JSON.stringify({ pinned: true }) });
+        await route.continue();
+      };
+      await dpage.route(loadRaceVersions, holdVersions);
+      await openDetail(loadRace);
+      await dpage.unroute(loadRaceVersions, holdVersions);
+      // 页面信号：那次置顶跟到了页面上（置顶按钮是「取消置顶」）
+      const loadRacePinned = await eventually(() =>
+        document.querySelector("#page-body .actions-row #btn-pin")?.textContent?.includes("取消置顶"), null, 8000);
+      posts.length = 0;
+      rollbackStatus = null;
+      let loadRaceDialog = null;
+      await dpage.click("#btn-restore");
+      if (await dialogOpen()) {
+        loadRaceDialog = await readDialog();
+        await dpage.click("#lt-confirm [data-ok]");
+        await waitClosed();
+      }
+      // 回滚在确认框关掉之后才发出：等到它的应答（最多 10 秒；等不到落在下面的断言上）
+      for (let i = 0; i < 100 && rollbackStatus === null; i += 1) await dpage.waitForTimeout(100);
+      const loadRaceChain = (await api(`/api/memories/${loadRace}/versions`)).json.length;
+      check("归档面：加载时两次读之间落进一次写——页面取回的是那次写之后的行（置顶跟到页面上）",
+        loadRaceSeen === 2 && loadRacePin?.status === 200 && loadRacePinned,
+        JSON.stringify({ loadRaceSeen, pin: loadRacePin?.status, pinned: loadRacePinned }));
+      check("归档面：按页面上看到的那一行确认——确认框列上置顶位的撤回、请求带相符的期望值、回滚 200",
+        !!loadRaceDialog && /置顶位回到归档前/.test(loadRaceDialog.text) && rollbackStatus === 200 && posts.length === 1
+          && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === loadRaceSeen + 1
+          && loadRaceChain === loadRaceSeen + 2,
+        JSON.stringify({ dialog: loadRaceDialog?.text, posts, rollbackStatus, body: rbBodies.at(-1), chain: loadRaceChain }));
 
       // 英文：标注与按钮都是英文（防漏译上屏裸键）
       await dpage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);

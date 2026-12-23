@@ -149,11 +149,14 @@ async function reload() {
   state.openDiff = null; // 版本链刷新后旧行可能已变，展开态收起
   render();
   await guard(async () => {
-    [state.m, state.vers] = await Promise.all([
-      api(`/api/memories/${encodeURIComponent(id)}`),
-      api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []),
-      loadScopeNames(),
-    ]);
+    // 先取版本链、再取行（范围名并行、失败静默）：回滚请求的前置条件令牌取自版本链，不得晚于
+    // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
+    // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
+    const scopeNames = loadScopeNames();
+    const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []);
+    state.m = await api(`/api/memories/${encodeURIComponent(id)}`);
+    state.vers = vers;
+    await scopeNames;
     state.loading = false;
     render();
   });
@@ -255,6 +258,8 @@ function render() {
       // （纯文本——confirmAction body 不吃 HTML）；快照缺失降级基础文案
       const vno = Number(b.dataset.rb);
       const tgt = snapOf(state.vers.find((x) => x.version_no === vno) ?? {});
+      // 前置条件令牌与确认正文取自同一刻的页面数据
+      const expected = latestVersion(sortedVersions());
       let body = t("mem.rb.body", { v: esc(b.dataset.rb) });
       if (tgt && state.m) {
         const parts = diffSummary(tgt, state.m).map((c) => `${FIELD_LABEL()[c.k]} ${c.n}`);
@@ -274,7 +279,7 @@ function render() {
       }))) return;
       const restore = busy(b);
       await guard(async () => {
-        if (!(await rollbackTo(b.dataset.rb))) return;
+        if (!(await rollbackTo(b.dataset.rb, expected))) return;
         message(t("mem.rb.done", { v: esc(b.dataset.rb) }));
         await reload();
       });
@@ -363,18 +368,20 @@ const rollbackOffered = (v, applied) => {
 };
 
 // 链上最新快照号（页面已有的版本链上的最大 version_no）——回滚请求的前置条件：服务端
-// 在行锁之后比对，确认期间这条行被改过则答 409、什么都不写
+// 在行锁之后比对，确认期间这条行被改过则答 409、什么都不写。令牌不得晚于它所对照的那次
+// 行读——reload 的取数次序（先版本链、后行）保证这一点
 const latestVersion = (vers) => vers.reduce((mx, x) => Math.max(mx, x.version_no), 0);
 
-// 发回滚：「恢复」与版本链的「回滚到此版」共用，请求体带确认时看到的链上最新快照号。
+// 发回滚：「恢复」与版本链的「回滚到此版」共用，请求体带确认时看到的链上最新快照号
+// （expected 由调用方在算确认正文的地方取——令牌与确认框对照的是同一份页面数据）。
 // 409 = 这条记忆在确认期间被改过：提示并重读本行（入口与确认文案跟上），由用户重新
 // 裁决；其它错误照常上错误横幅。回没滚成由返回值告诉调用方（409 之后不出「已恢复」
 // 「已回滚」）
-async function rollbackTo(versionNo) {
+async function rollbackTo(versionNo, expected) {
   try {
     await api(`/api/memories/${encodeURIComponent(id)}/rollback/${versionNo}`, {
       method: "POST",
-      body: JSON.stringify({ expected_latest_version: latestVersion(sortedVersions()) }),
+      body: JSON.stringify({ expected_latest_version: expected }),
     });
     return true;
   } catch (e) {
@@ -393,6 +400,8 @@ async function restore(btn) {
   const m = state.m;
   const v = restoreVersion(sortedVersions());
   if (!v) return;
+  // 前置条件令牌与确认正文取自同一刻的页面数据
+  const expected = latestVersion(sortedVersions());
   const snap = snapOf(v);
   const status = snap?.status;
   const lines = [];
@@ -421,7 +430,7 @@ async function restore(btn) {
   if (!(await confirmAction(conf))) return;
   const done = busy(btn);
   await guard(async () => {
-    if (!(await rollbackTo(v.version_no))) return;
+    if (!(await rollbackTo(v.version_no, expected))) return;
     message(t("mem.restore.done"));
     await reload();
   });

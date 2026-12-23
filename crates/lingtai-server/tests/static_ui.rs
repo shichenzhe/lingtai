@@ -2154,10 +2154,9 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
     }
 }
 
-/// 详情页两个回滚入口的前置条件（规格 2026-12-23-rollback-precondition §二-6）：「恢复」
-/// 与版本链的「回滚到此版」都经同一个 `rollbackTo` 发请求，请求体带确认时看到的链上最新
-/// 快照号（键名与服务端同源）；409 有处理（提示并重读）；文案键两表都在。全量门不执行
-/// 任何 JS——这里是源码标记，行为由浏览器套件 8e 段验。
+/// 详情页两个回滚入口的前置条件（规格 2026-12-23-rollback-precondition §二-6）：两个入口都经同一个
+/// `rollbackTo` 发请求，请求体带确认时看到的链上最新快照号（令牌与确认正文取自同一刻的页面数据），
+/// 409 有处理并回 false；加载先取版本链再取行——令牌不得晚于它所对照的那次行读。行为由浏览器套件 8e 段验。
 #[test]
 fn rollback_requests_carry_the_latest_version_and_handle_409() {
     let detail =
@@ -2168,15 +2167,13 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
         "回滚请求只应在一处发出（rollbackTo）——另起一处就漏带前置条件"
     );
     let at = detail
-        .find("async function rollbackTo(")
-        .expect("详情页应有 rollbackTo");
+        .find("async function rollbackTo(versionNo, expected)")
+        .expect("rollbackTo 应接两个参数：目标版本号与确认时看到的链上最新快照号");
     let body = &detail[at..];
     let body = &body[..body.find("\n}\n").expect("函数应有结尾")];
     assert!(
-        body.contains(
-            "JSON.stringify({ expected_latest_version: latestVersion(sortedVersions()) })"
-        ),
-        "rollbackTo 的请求体须带链上最新快照号：{body}"
+        body.contains("JSON.stringify({ expected_latest_version: expected })"),
+        "rollbackTo 的请求体须带调用方传入的期望值：{body}"
     );
     assert!(
         body.contains("if (e.status !== 409) throw e;")
@@ -2185,10 +2182,30 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
             && body.contains("return false;"),
         "rollbackTo 对 409 须提示并重读本行并回 false（入口据此不出成功提示）、其它错误照常上抛：{body}"
     );
+    // 两个入口都在弹确认框之前取期望值——确认正文与令牌对照的是同一份页面数据
     assert_eq!(
-        detail.matches("await rollbackTo(").count(),
+        detail
+            .matches("const expected = latestVersion(sortedVersions());")
+            .count(),
         2,
-        "两个回滚入口（「恢复」与版本链的「回滚到此版」）都须经 rollbackTo"
+        "两个回滚入口都应在弹确认框之前取期望值"
+    );
+    assert_eq!(
+        detail.matches(", expected)))").count(),
+        2,
+        "两个回滚入口（「恢复」与版本链的「回滚到此版」）都须把期望值交给 rollbackTo"
+    );
+    // 加载次序：令牌取自版本链，不得晚于它所对照的那次行读——先取版本链、再取行，两样不并行取
+    let at = detail
+        .find("async function reload()")
+        .expect("详情页应有 reload");
+    let load = &detail[at..];
+    let load = &load[..load.find("\n}\n").expect("函数应有结尾")];
+    let row = load.find("state.m = await api(`/api/memories/${encodeURIComponent(id)}`)");
+    let vers = load.find("await api(`/api/memories/${encodeURIComponent(id)}/versions`)");
+    assert!(
+        matches!((row, vers), (Some(r), Some(v)) if v < r) && !load.contains("Promise.all"),
+        "reload 须先取版本链、再取行（不并行）——令牌晚于行读时「旧行 + 新令牌」的确认照常通过：{load}"
     );
     let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
     assert_eq!(

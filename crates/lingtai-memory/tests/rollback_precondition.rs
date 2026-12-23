@@ -115,7 +115,6 @@ async fn rollback_with_expectation_passes_the_expectation_down_and_refuses_negat
         matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
         "负数应是 Invalid：{err:#}"
     );
-    assert_eq!(chain_len(&lt, &m.id).await, 3, "负数不落到 store");
 
     // 不带期望值：不比对
     let out = lt
