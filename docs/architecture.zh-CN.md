@@ -1540,7 +1540,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - 质量审计的 `stale` 维度判据偏弱（首次行为门读数：stale 命中 0/2，trivial 为 2/2）——没有可对照的底账时 stale 是弱判据，这也是该 pass 保持纯读数的原因（decay / quality pass 已退役，本条留作历史）；
   - promote 轮的 on-write cross-check 失败数只走 `tracing::warn`，不进 `dream.promote` payload——无法从 events 回放；
   - `crates/lingtai-cli/src/cli/commands/generate.rs` 在交接单 Agent 消费面批次后 3667 行，同样超 2000 行硬上限——尚无拆分裁定（把交接单拉取迁出是已记档的后续候选）；
-  - `crates/lingtai-server/static/js/i18n.js` 2058 行（批 N 四级之前 2056 行、本批新增一个键 +2）——双语文案字典表，前端唯一超 2000 行硬上限的文件；按域拆表是已记档的后续候选（2026-12-18）；
+  - `crates/lingtai-server/static/js/i18n.js`——双语文案字典表，前端唯一超 2000 行硬上限的文件（2026-12-24 实测 2138 行；行数随各批加键、退役键而变，不逐批维护，以 `wc -l` 为准）；按域拆表是已记档的后续候选（2026-12-18）；
   - `GET /api/export` 带 `with_transcripts=1` 时 transcript 部分（原始底账）不受 `scope` 过滤——记忆部分有过滤，transcripts 调用不带 scope；仅超管可用，这是其收敛面；导出页在勾选框旁明示、文件头在附带底账时标注（2026-12-12）；
   - `events` payload 行损坏（只可能来自服务端之外改库——写入方一律经 serde_json 序列化）不再被静默跳过：两个后端上事件读面一律 fail-closed，报错带行 id。修复该行之前，窗口覆盖到它的读方都会卡住：`GET /api/events` 与 `GET /api/audit` 答 500；受影响的 webhook 订阅自己这一轮失败（别的订阅照常投递，它的游标停在该行之前，行修好即恢复）；打开中的 MCP `subscriptions/listen` 流游标不前，按指数退避重试（1 秒起逐跳翻倍到 60 秒——至多每分钟一条 warn）。webhook 按订阅隔离与 listen 读退避已做（2026-12-12）；卡住的读方仍要等该行修好才恢复；
   - 段索引守卫是写入时生效：旧 `-p` 子串规则误排除的会话（如插件名 `my-plugin-w001`）重启后回到 BM25 召回（tantivy 段索引每次打开都按底账重建；pg_search 在 SQL 里过滤），但它们的段向量当初没有写入，而段向量没有回填通道（`backfill_embeddings` 只覆盖记忆）——这些会话的向量召回仍是空的（2026-12-12）。
