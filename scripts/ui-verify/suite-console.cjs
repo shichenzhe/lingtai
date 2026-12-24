@@ -2352,4 +2352,233 @@ module.exports = async (ctx) => {
       oddShown && odd === `${short} Rolled back to v2: constructor → Active`, odd);
     await page.context().close();
   }
+  // ---- L. 详情页加载（批 N 二十四级）：三个姊妹详情页首次加载失败 / 没带定位参数出空态；重读失败换回旧行 ----
+  // 修前：首次加载失败停在骨架上（只有横幅）、没带定位参数时页面主体空白、动作之后的重读失败同样停在骨架上；
+  // 会话详情页对指针缺行（端点答 200 + status=missing）照常渲染一张空卡片。放在套件末尾——本段建的用户 /
+  // 交接单 / 会话与撤单、吊销令牌的动作不扰动前面按条数立的断言
+  {
+    const seed = async (p, opts) => {
+      const r = await api(p, opts);
+      if (r.status >= 300) throw new Error(`seed ${p} failed ${r.status} ${r.text}`);
+      return r;
+    };
+    await seed("/api/users", {
+      method: "POST", body: JSON.stringify({ username: "gail", display_name: "盖尔" }),
+    });
+    const gailTok = (await seed("/api/users/gail/reset-token", { method: "POST" })).json.token;
+    await seed("/api/users", {
+      method: "POST", body: JSON.stringify({ username: "hank", display_name: "汉克" }),
+    });
+    const cap = await seed("/api/transcripts", {
+      method: "POST",
+      body: JSON.stringify({
+        machine: "mac-1", project: "lingtai", session_id: "sess-load-1", agent: "claude-code",
+        content: "加载探针的会话记录。",
+      }),
+    });
+    const handoff = await seed("/api/handoffs", {
+      method: "POST",
+      body: JSON.stringify({
+        to_user: "gail", from_machine: "mac-1", from_agent: "claude-code",
+        note: { state: "s", decisions: "d", next_steps: "n", pitfalls: "p" },
+        docs: [], memory_snapshots: [], session_refs: [],
+      }),
+    });
+    const me = (await api("/api/me/profile")).json.username;
+    const view = (page) => page.evaluate(() => ({
+      empty: document.querySelector("#page-body .lt-empty")?.textContent?.trim() ?? null,
+      skeleton: document.querySelectorAll("#page-body .skeleton").length,
+      banner: document.querySelector("#lt-alert")?.style.display ?? "",
+      bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+      sub: document.querySelector("#page-actions")?.parentElement?.querySelector("p.sub")?.textContent ?? "",
+    }));
+    // 软等待：限时内成立 → true，超时 → false（不抛）
+    const settled = (page) => page.waitForFunction(() => !!document.querySelector("#page-body .lt-empty"), null, { timeout: 8000 })
+      .then(() => true, () => false);
+    // 把一个路径的下一次 GET 应答改写成给定的状态码（之后原样放行；非 GET 不碰）；返回撤销函数
+    const failNext = async (page, p, status) => {
+      let armed = true;
+      const handler = async (route) => {
+        if (!armed || route.request().method() !== "GET") return route.continue();
+        armed = false;
+        await route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ error: "detail load probe" }) });
+      };
+      await page.route(`**${p}`, handler);
+      return () => page.unroute(`**${p}`, handler);
+    };
+    // 横幅与失败出口的重渲染在同一个任务里先后落定：等到横幅出现，页面主体就是它的终态
+    const probeBanner = (page) => page.waitForFunction(() => {
+      const el = document.querySelector("#lt-alert");
+      return el?.style.display === "flex" && (el.querySelector("[data-text]")?.textContent ?? "").includes("detail load probe");
+    }, null, { timeout: 8000 }).then(() => true, () => false);
+
+    const page = await openApp("console-detail-load", "/app/transcripts", ".lt-table tbody tr");
+
+    // ---- 会话详情页 ----
+    // 首次加载行读答 404（不存在的行，真实应答）：页面主体是空态而不是停在骨架上；原因在顶部横幅里
+    const goneT = "/api/transcripts/01NOPE-detail";
+    allow4xx.add(goneT);
+    await page.goto(base + "/app/transcripts/detail?id=01NOPE-detail");
+    const t404Settled = await settled(page);
+    const t404 = await view(page);
+    allow4xx.delete(goneT);
+    check("会话详情首次加载：行读答 404——页面主体是「未找到该会话记录」的空态、骨架不在、原因在顶部横幅里",
+      t404Settled && t404.empty === "未找到该会话记录" && t404.skeleton === 0 && t404.banner === "flex" && /HTTP 404/.test(t404.bannerText),
+      JSON.stringify({ settled: t404Settled, ...t404 }));
+    // 首次加载行读答 500（把行读应答改写一次）：空态说「加载失败」——不是「未找到」
+    const tPath = `/api/transcripts/${cap.json.id}`;
+    allow4xx.add(tPath);
+    const undoT = await failNext(page, tPath, 500);
+    await page.goto(base + `/app/transcripts/detail?id=${cap.json.id}`);
+    const t500Settled = await settled(page);
+    const t500 = await view(page);
+    await undoT();
+    allow4xx.delete(tPath);
+    check("会话详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
+      t500Settled && t500.empty === "加载失败" && t500.skeleton === 0 && t500.banner === "flex" && /HTTP 500/.test(t500.bannerText),
+      JSON.stringify({ settled: t500Settled, ...t500 }));
+    // 指针缺行：溯源指针所指的会话行不在库中——端点答 200 + status=missing（指针径带 owner，同记忆详情页
+    // 溯源链接的形态）。空态说明原委，不再是一张空卡片；没有失败，也就没有横幅
+    const pointer = `lt:t:mac-1:sess-load-none:${"c".repeat(16)}`;
+    const miss = await api(`/api/transcripts/${encodeURIComponent(pointer)}?owner=${encodeURIComponent(me)}`);
+    await page.goto(base + `/app/transcripts/detail?id=${encodeURIComponent(pointer)}&owner=${encodeURIComponent(me)}`);
+    const tmGone = await page.waitForFunction(() => {
+      const b = document.getElementById("page-body");
+      const e = b?.querySelector(".lt-empty");
+      return !!b && !b.querySelector(".lt-spinmask") && (!e || !e.textContent.includes("加载中"));
+    }, null, { timeout: 8000 }).then(() => true, () => false);
+    const tm = await view(page);
+    check("会话详情：指针所指的会话行已不在库中（端点答 200 + missing）——空态说明原委、不再是一张空卡片，没有横幅",
+      miss.status === 200 && miss.json?.status === "missing" && tmGone && tm.empty === "指针所指的会话行已不在库中，无法回溯原文"
+        && tm.skeleton === 0 && tm.banner === "none",
+      JSON.stringify({ api: miss.status, dto: miss.json?.status ?? null, settled: tmGone, ...tm }));
+    // URL 没带 id：页面主体是空态，不留空白；没有横幅；副标题照旧提示缺少编号参数
+    await page.goto(base + "/app/transcripts/detail");
+    const tnSettled = await settled(page);
+    const tn = await view(page);
+    check("会话详情首次加载：URL 没带 id——页面主体是「未找到该会话记录」的空态、骨架不在、没有横幅（副标题照旧提示缺少编号参数）",
+      tnSettled && tn.empty === "未找到该会话记录" && tn.skeleton === 0 && tn.banner === "none" && tn.sub === "缺少编号参数",
+      JSON.stringify({ settled: tnSettled, ...tn }));
+
+    // ---- 交接单详情页 ----
+    const hPath = `/api/handoffs/${handoff.json.id}`;
+    const goneH = "/api/handoffs/01NOPE-detail";
+    allow4xx.add(goneH);
+    await page.goto(base + "/app/handoffs/detail?id=01NOPE-detail");
+    const h404Settled = await settled(page);
+    const h404 = await view(page);
+    allow4xx.delete(goneH);
+    check("交接单详情首次加载：行读答 404——页面主体是「未找到该交接单」的空态、骨架不在、原因在顶部横幅里",
+      h404Settled && h404.empty === "未找到该交接单" && h404.skeleton === 0 && h404.banner === "flex" && /HTTP 404/.test(h404.bannerText),
+      JSON.stringify({ settled: h404Settled, ...h404 }));
+    allow4xx.add(hPath);
+    const undoH = await failNext(page, hPath, 500);
+    await page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`);
+    const h500Settled = await settled(page);
+    const h500 = await view(page);
+    await undoH();
+    allow4xx.delete(hPath);
+    check("交接单详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
+      h500Settled && h500.empty === "加载失败" && h500.skeleton === 0 && h500.banner === "flex" && /HTTP 500/.test(h500.bannerText),
+      JSON.stringify({ settled: h500Settled, ...h500 }));
+    await page.goto(base + "/app/handoffs/detail");
+    const hnSettled = await settled(page);
+    const hn = await view(page);
+    check("交接单详情首次加载：URL 没带 id——页面主体是「未找到该交接单」的空态、骨架不在、没有横幅（副标题照旧提示缺少编号参数）",
+      hnSettled && hn.empty === "未找到该交接单" && hn.skeleton === 0 && hn.banner === "none" && hn.sub === "缺少编号参数",
+      JSON.stringify({ settled: hnSettled, ...hn }));
+    // 重读失败而页面仍有旧行：撤单之后页面重读，行读被改写成 500 一次——重读开头画出的骨架要换回旧行
+    // （不出空态、不停在骨架上）。撤单那一次写已经落下，页面留着的是它之前的行；拦截挂在加载之后
+    await page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`);
+    await page.waitForSelector('#page-body [data-act="cancel"]', { timeout: 8000 });
+    allow4xx.add(hPath);
+    const undoH2 = await failNext(page, hPath, 500);
+    await page.click('#page-body [data-act="cancel"]');
+    await page.waitForSelector("#lt-confirm[open]");
+    await page.click("#lt-confirm [data-ok]");
+    const hrBanner = await probeBanner(page);
+    const hr = await view(page);
+    const hrRow = await page.evaluate(() => !!document.querySelector("#page-body .actions-row"));
+    await undoH2();
+    allow4xx.delete(hPath);
+    const hrAfter = await api(hPath);
+    check("交接单详情重读失败：页面仍有旧行时把骨架换回旧行（不出空态、不停在骨架上），原因在顶部横幅里；服务端那一张已是撤单态",
+      hrBanner && hrRow && hr.skeleton === 0 && hr.empty !== "未找到该交接单" && hr.empty !== "加载失败" && hrAfter.json?.status === "cancelled",
+      JSON.stringify({ seen: hrBanner, row: hrRow, ...hr, server: hrAfter.json?.status ?? null }));
+
+    // ---- 用户详情页 ----
+    // 用户不存在：令牌清单读答 404（真实应答）——两个读里它先失败
+    const goneU = "/api/users/01NOPE/tokens";
+    allow4xx.add(goneU);
+    await page.goto(base + "/app/users/detail?username=01NOPE");
+    const u404Settled = await settled(page);
+    const u404 = await view(page);
+    allow4xx.delete(goneU);
+    check("用户详情首次加载：用户不存在（令牌清单读答 404）——页面主体是「未找到该用户」的空态、骨架不在、原因在顶部横幅里",
+      u404Settled && u404.empty === "未找到该用户" && u404.skeleton === 0 && u404.banner === "flex" && /HTTP 404/.test(u404.bannerText),
+      JSON.stringify({ settled: u404Settled, ...u404 }));
+    // 令牌清单读答 500（改写一次；/api/users 同时被同事姓名表取，不碰它）：空态说「加载失败」
+    const uPath = "/api/users/hank/tokens";
+    allow4xx.add(uPath);
+    const undoU = await failNext(page, uPath, 500);
+    await page.goto(base + "/app/users/detail?username=hank");
+    const u500Settled = await settled(page);
+    const u500 = await view(page);
+    await undoU();
+    allow4xx.delete(uPath);
+    check("用户详情首次加载：令牌清单读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
+      u500Settled && u500.empty === "加载失败" && u500.skeleton === 0 && u500.banner === "flex" && /HTTP 500/.test(u500.bannerText),
+      JSON.stringify({ settled: u500Settled, ...u500 }));
+    // 非超管打开用户详情页：两个读都答 403（真实应答）——同样说「加载失败」，原因在横幅里
+    const other = await newPage(browser, "console-detail-load-403");
+    await other.goto(base + `/?token=${gailTok}`);
+    await other.waitForSelector(".lt-sider nav");
+    allow4xx.add("/api/users");
+    allow4xx.add(uPath);
+    await other.goto(base + "/app/users/detail?username=hank");
+    const u403Settled = await settled(other);
+    const u403 = await view(other);
+    allow4xx.delete("/api/users");
+    allow4xx.delete(uPath);
+    await other.context().close();
+    check("用户详情首次加载：非超管打开（两个读都答 403）——空态说「加载失败」（「未找到」只留给 404）、骨架不在、原因在顶部横幅里",
+      u403Settled && u403.empty === "加载失败" && u403.skeleton === 0 && u403.banner === "flex" && /HTTP 403/.test(u403.bannerText),
+      JSON.stringify({ settled: u403Settled, ...u403 }));
+    await page.goto(base + "/app/users/detail");
+    const unSettled = await settled(page);
+    const un = await view(page);
+    check("用户详情首次加载：URL 没带用户名——页面主体是「未找到该用户」的空态、骨架不在、没有横幅（副标题照旧提示缺少用户名参数）",
+      unSettled && un.empty === "未找到该用户" && un.skeleton === 0 && un.banner === "none" && un.sub === "缺少用户名参数",
+      JSON.stringify({ settled: unSettled, ...un }));
+    // 重读失败而页面仍有旧行：吊销一枚令牌之后页面重读，令牌清单读被改写成 500 一次——骨架换回旧行；
+    // 服务端那枚令牌已吊销
+    await page.goto(base + "/app/users/detail?username=hank");
+    await page.waitForSelector("#page-body [data-tk]", { timeout: 8000 });
+    allow4xx.add(uPath);
+    const undoU2 = await failNext(page, uPath, 500);
+    await page.click("#page-body [data-tk]");
+    const urBanner = await probeBanner(page);
+    const ur = await view(page);
+    const urRow = await page.evaluate(() => !!document.querySelector("#page-body #btn-edit"));
+    await undoU2();
+    allow4xx.delete(uPath);
+    const urTokens = await api(uPath);
+    check("用户详情重读失败：吊销令牌之后的重读失败——页面仍有旧行时把骨架换回旧行（不出空态、不停在骨架上），原因在顶部横幅里；服务端那枚令牌已吊销",
+      urBanner && urRow && ur.skeleton === 0 && ur.empty !== "未找到该用户" && ur.empty !== "加载失败"
+        && Array.isArray(urTokens.json) && urTokens.json.length === 0,
+      JSON.stringify({ seen: urBanner, row: urRow, ...ur, tokens: Array.isArray(urTokens.json) ? urTokens.json.length : null }));
+
+    // ---- 英文：共用的「加载失败」键是英文 ----
+    await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
+    allow4xx.add(hPath);
+    const undoE = await failNext(page, hPath, 500);
+    await page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`);
+    const enSettled = await settled(page);
+    const en = await view(page);
+    await undoE();
+    allow4xx.delete(hPath);
+    check("en：详情页首次加载 500 的空态是「Failed to load」",
+      enSettled && en.empty === "Failed to load", JSON.stringify({ settled: enSettled, ...en }));
+    await page.context().close();
+  }
 };

@@ -2332,65 +2332,104 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     );
 }
 
-/// 详情页加载失败的呈现（规格 2026-12-24-detail-first-load §二-1、§二-2、§二-4）：行读失败后复位并重渲染——
-/// 页面没有行时出空态（按状态码在「未找到」与「加载失败」之间选），仍有旧行时把骨架换回旧行；URL 没带
-/// id 时同样出空态。行为由浏览器套件归档面段验。
+/// 详情页加载失败的呈现（规格 2026-12-24-detail-first-load §二、2026-12-24-detail-pages-first-load §二）：页面取数
+/// 一律经 `common.js` 的共用加载助手——取数失败后复位并重渲染（页面没有行时出空态，仍有旧行时把骨架换回
+/// 旧行），空态按状态码在「未找到」与「加载失败」之间选；URL 没带定位参数时同样出空态。四个详情页各钉：
+/// 加载经助手、没有定位参数的分支、空态文案经助手。行为由浏览器套件验（页面套件归档面段与鉴权关闭段、
+/// 控制台套件「详情页加载」段）。
 #[test]
 fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
-    let detail =
-        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
-    let at = detail
-        .find("async function reload()")
-        .expect("详情页应有 reload");
-    let load = &detail[at..];
-    let load = &load[..load.find("\n}\n").expect("函数应有结尾")];
-    // 去掉注释行之后的代码：块内夹着说明注释时字面标记照样对得上
-    let code = load
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    // 失败出口：guard 返回之后复位 loading 并重渲染——页面没有行时出空态，仍有旧行时把重读开头画出的
-    // 骨架换回旧行；少了这一步页面停在骨架上
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    // ---- 助手本体：失败出口与「记下错误再上抛」 ----
+    let at = common
+        .find("const load = async (state, render, fn) => {")
+        .expect("common.js 应有页面加载助手 load");
+    let load = &common[at..];
+    let load = &load[..load.find("\n  };\n").expect("函数应有结尾")];
     assert!(
-        load.contains("if (state.loading) {\n    state.loading = false;\n    render();\n  }"),
-        "reload 须在加载失败后复位 loading 并重渲染（字面标记：出口改写时同步这里）：{load}"
-    );
-    // 失败要记下来（空态选文案的依据）再上抛
-    assert!(
-        load.contains("state.loadError = e;\n      throw e;"),
-        "加载失败须记下错误对象再上抛（guard 照常弹横幅）（字面标记：改写时同步这里）：{load}"
-    );
-    // 「行读成功后清掉 loadError」不钉在这里：页面有行之后走不到空态分支，那一行不改变画面——钉它只会拦住等价改写
-    // URL 没带 id：复位 loading 并渲染，不留空白
-    assert!(
-        code.contains("if (!id) {\n    state.loading = false;\n    render();\n    return;\n  }"),
-        "URL 没带 id 时 reload 须渲染空态（字面标记：分支改写时同步这里）：{code}"
-    );
-    // 空态按状态码选键；两个键都是静态 t("…") 引用（键集守卫只认这一种）
-    assert!(
-        detail.contains("const notFound = !state.loadError || state.loadError.status === 404;"),
-        "「未找到」只对 404（与没有错误对象）成立——403 / 5xx / 网络失败说「未找到」会误导（字面标记：判据改写时同步这里）"
+        load.contains("} catch (e) {\n        state.loadError = e;\n        throw e;\n      }"),
+        "加载失败须记下错误对象再上抛（guard 照常弹横幅；空态选文案的依据）（字面标记：改写时同步这里）：{load}"
     );
     assert!(
-        detail.contains("${notFound ? t(\"mem.notfound\") : t(\"mem.loadfail\")}"),
-        "空态文案须按上面的判据在两个静态键之间选（字面标记：改写时同步这里）"
+        load.ends_with(
+            "if (state.loading) {\n      state.loading = false;\n      render();\n    }"
+        ),
+        "加载助手须在取数失败后复位 loading 并重渲染——页面没有行时出空态，仍有旧行时把骨架换回旧行；少了这一步页面停在骨架上（字面标记：改写时同步这里）：{load}"
     );
-    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
-    assert_eq!(
-        i18n.matches("\"mem.loadfail\":").count(),
-        2,
-        "i18n 缺双语键 mem.loadfail"
+    assert!(
+        common.contains("export const emptyState = (err, notFound, loadFail) =>")
+            && common.contains("(!err || err.status === 404) ? notFound : loadFail"),
+        "空态文案助手：「未找到」只对没有错误对象与 404 成立——403 / 5xx / 网络失败说「未找到」会误导（字面标记：改写时同步这里）"
     );
-    for (needle, what) in [
-        ("\"mem.loadfail\": \"加载失败\"", "zh：加载失败"),
-        ("\"mem.loadfail\": \"Failed to load\"", "en：Failed to load"),
+    // ---- 四个详情页：加载经助手；没有定位参数的分支复位并渲染；空态文案经助手（两个键都是静态引用） ----
+    for (file, absent, notfound) in [
+        ("memory-detail.js", "if (!id) {", "mem.notfound"),
+        ("transcript-detail.js", "if (!id) {", "tr.notfound"),
+        ("handoff-detail.js", "if (!id) {", "hdo.notfound"),
+        ("user-detail.js", "if (!username) {", "usr.notfound"),
     ] {
+        let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
+        let at = src
+            .find("async function reload()")
+            .expect("详情页应有 reload");
+        let reload = &src[at..];
+        let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];
+        let code = reload
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            i18n.contains(needle),
-            "mem.loadfail 缺「{what}」：{needle:?}"
+            reload.contains("await load(state, render, async () => {"),
+            "{file} 的加载须经共用加载助手（字面标记：改写时同步这里）：{reload}"
+        );
+        assert!(
+            code.contains(&format!(
+                "{absent}\n    state.loading = false;\n    render();\n    return;\n  }}"
+            )),
+            "{file}：URL 没带定位参数时 reload 须渲染空态，不留空白（字面标记：分支改写时同步这里）：{code}"
+        );
+        assert!(
+            src.contains(&format!(
+                "emptyState(state.loadError, t(\"{notfound}\"), t(\"common.loadfail\"))"
+            )),
+            "{file}：空态文案须经 emptyState 在「未找到」与「加载失败」之间选（字面标记：改写时同步这里）"
         );
     }
+    // 会话详情页：指针所指的会话行已不在库中（端点答 200 + status=missing）出一句说明的空态，不渲染空卡片
+    let tr = std::fs::read_to_string("static/js/transcript-detail.js")
+        .expect("transcript-detail.js readable");
+    assert!(
+        tr.contains("if (d?.status === \"missing\") { $(\"page-body\").innerHTML = `<div class=\"lt-empty\">${t(\"tr.norow\")}</div>`; return; }"),
+        "会话详情页对 status=missing 须出说明的空态（字面标记：改写时同步这里）"
+    );
+    // ---- i18n：两个键两表都在；上一批的 mem.loadfail 已由 common.loadfail 接手 ----
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for (key, zh, en) in [
+        ("common.loadfail", "加载失败", "Failed to load"),
+        (
+            "tr.norow",
+            "指针所指的会话行已不在库中，无法回溯原文",
+            "The session row this pointer refers to is no longer in the store, so the raw transcript cannot be shown",
+        ),
+    ] {
+        assert_eq!(
+            i18n.matches(&format!("\"{key}\":")).count(),
+            2,
+            "i18n 缺双语键 {key}"
+        );
+        for text in [zh, en] {
+            assert!(
+                i18n.contains(&format!("\"{key}\": \"{text}\"")),
+                "{key} 缺「{text}」"
+            );
+        }
+    }
+    assert_eq!(
+        i18n.matches("\"mem.loadfail\":").count(),
+        0,
+        "mem.loadfail 已由 common.loadfail 接手，两表都应退役"
+    );
 }
 
 /// 审计页回滚摘要的前后端线值同源：前端判回滚事件的 kind 线值须与

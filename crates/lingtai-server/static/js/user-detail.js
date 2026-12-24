@@ -1,7 +1,7 @@
 // 用户详情页（独立路由 /app/users/detail?username=）：账号信息 + 令牌族 + 操作 + 危险区
 // 数据面：GET /api/users + /api/users/{u}/tokens；POST reset-token|disable|enable；
 //        PATCH+DELETE /api/users/{u}；DELETE tokens/{id}；GET export；POST purge
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, showSecret, modalForm } from "./common.js";
+import { $, api, emptyState, esc, fmtAt, init, message, confirmAction, busy, showSecret, modalForm } from "./common.js";
 import { t } from "./i18n.js";
 
 const username = new URLSearchParams(location.search).get("username") ?? "";
@@ -12,23 +12,23 @@ const app = init({
   title: t("usr.detail"),
   sub: username ? "" : t("usr.missing.username"),
 });
-const { guard } = app;
+const { guard, load } = app;
 
 async function reload() {
-  if (!username) return;
-  state.loading = true;
-  render();
-  await guard(async () => {
+  if (!username) {
+    // URL 没带用户名：没有「这一个」可找——页面主体出空态，不留空白
+    state.loading = false;
+    render();
+    return;
+  }
+  await load(state, render, async () => {
     const [rows, tokens] = await Promise.all([
       api("/api/users"),
       api(`/api/users/${encodeURIComponent(username)}/tokens`),
     ]);
     state.u = rows.find((r) => r.username === username) ?? null;
     state.tokens = tokens;
-    state.loading = false;
-    render();
   });
-  if (state.loading) state.loading = false;
 }
 
 function render() {
@@ -38,7 +38,7 @@ function render() {
     </div><span class="lt-spin"></span></div>`;
     return;
   }
-  if (!state.u) { $("page-body").innerHTML = `<div class="lt-empty">${t("usr.notfound")}</div>`; return; }
+  if (!state.u) { $("page-body").innerHTML = emptyState(state.loadError, t("usr.notfound"), t("common.loadfail")); return; }
   const u = state.u;
   const disabled = !!u.disabled_at;
   const enc = encodeURIComponent(u.username);

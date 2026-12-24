@@ -4,7 +4,7 @@
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
 //        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚；
 //        请求带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag, emptyState } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -15,7 +15,7 @@ const app = init({
   title: t("mem.detail"),
   sub: id ? "" : t("mem.missing.id"),
 });
-const { guard } = app;
+const { guard, load } = app;
 
 const TYPE_NAME = { episodic: t("mem.opt.episodic"), semantic: t("mem.opt.semantic"),
   procedural: t("mem.opt.procedural"), feedback: t("mem.opt.feedback"), user: t("mem.opt.profile") };
@@ -150,33 +150,17 @@ async function reload() {
     render();
     return;
   }
-  state.loading = true;
   state.openDiff = null; // 版本链刷新后旧行可能已变，展开态收起
-  render();
-  await guard(async () => {
-    try {
-      // 先取版本链、再取行（范围名并行、失败静默）：回滚请求的前置条件令牌取自版本链，不得晚于
-      // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
-      // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
-      const scopeNames = loadScopeNames();
-      const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []);
-      state.m = await api(`/api/memories/${encodeURIComponent(id)}`);
-      state.vers = vers;
-      await scopeNames;
-      state.loadError = null;
-      state.loading = false;
-      render();
-    } catch (e) {
-      // 原因交给 guard 上横幅；这里只记下错误，供下面的空态选文案
-      state.loadError = e;
-      throw e;
-    }
+  await load(state, render, async () => {
+    // 先取版本链、再取行（范围名并行、失败静默）：回滚请求的前置条件令牌取自版本链，不得晚于
+    // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
+    // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
+    const scopeNames = loadScopeNames();
+    const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []);
+    state.m = await api(`/api/memories/${encodeURIComponent(id)}`);
+    state.vers = vers;
+    await scopeNames;
   });
-  // 加载失败：复位后重渲染——页面没有行时出空态（不留骨架）；仍有旧行时把上面画出的骨架换回旧行
-  if (state.loading) {
-    state.loading = false;
-    render();
-  }
 }
 
 function render() {
@@ -188,8 +172,7 @@ function render() {
   }
   if (!state.m) {
     // 空态只说状态：404 是「未找到」，其余失败（403 / 5xx / 网络）是「加载失败」——原因在顶部横幅里
-    const notFound = !state.loadError || state.loadError.status === 404;
-    $("page-body").innerHTML = `<div class="lt-empty">${notFound ? t("mem.notfound") : t("mem.loadfail")}</div>`;
+    $("page-body").innerHTML = emptyState(state.loadError, t("mem.notfound"), t("common.loadfail"));
     return;
   }
   const m = state.m;

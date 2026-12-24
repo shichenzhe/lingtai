@@ -1,6 +1,6 @@
 // 会话详情页（独立路由 /app/transcripts/detail?id=）：全文/分段对话 + 元信息 + 提炼产出
 // 数据面：GET /api/transcripts/{id}；GET /api/memories?source=lt:t:<machine>:<session>:
-import { $, api, esc, fmtAt, init, relAt, userHtml } from "./common.js";
+import { $, api, emptyState, esc, fmtAt, init, relAt, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -11,7 +11,7 @@ const app = init({
   title: t("tr.detail"),
   sub: id ? "" : t("tr.missing.id"),
 });
-const { guard } = app;
+const { load } = app;
 
 /* R7-K transcript 分段对话：ingest 前缀形态 = 每行首 [U]（用户）/
    [A]（Agent），行分组切段；角色段前的零前缀行归前置段（role null
@@ -51,10 +51,13 @@ const STATUS_TAG = {
 };
 
 async function reload() {
-  if (!id) return;
-  state.loading = true;
-  render();
-  await guard(async () => {
+  if (!id) {
+    // URL 没带 id：没有「这一条」可找——页面主体出空态，不留空白
+    state.loading = false;
+    render();
+    return;
+  }
+  await load(state, render, async () => {
     // 指针径（lt:t:）必须带 owner，缺它服务端答 400：优先取链接带来的
     // owner（记忆详情页的溯源链接带范围所有者），没有才回落本人；行 id 径
     // 不收 owner 参数（判权按行自身）
@@ -65,11 +68,8 @@ async function reload() {
       api(`/api/transcripts/${encodeURIComponent(id)}${owner}`), app.people(),
     ]);
     state.d = d;
-    state.loading = false;
-    render();
-    await loadRels();
   });
-  if (state.loading) state.loading = false;
+  if (state.d) await loadRels(); // 主卡先出，提炼产出卡后取（失败静默）
 }
 
 // 提炼产出（M108）：按会话指针前缀反查直接源自本会话的记忆行
@@ -95,7 +95,10 @@ function render() {
     return;
   }
   const d = state.d;
-  if (!d) { $("page-body").innerHTML = `<div class="lt-empty">${t("tr.notfound")}</div>`; return; }
+  // 指针所指的会话行已不在库中（端点答 200 + status=missing）：说明原委，不渲染一张空卡片
+  if (d?.status === "missing") { $("page-body").innerHTML = `<div class="lt-empty">${t("tr.norow")}</div>`; return; }
+  // 没有行（加载失败 / URL 没带 id）：404 是「未找到」，其余失败是「加载失败」——原因在顶部横幅里
+  if (!d) { $("page-body").innerHTML = emptyState(state.loadError, t("tr.notfound"), t("common.loadfail")); return; }
   const content = d.content ?? "";
   const rels = state.rels;
   // R7-K：分段对话视图（解析出角色段才可用；toggle 在两形态间往返，

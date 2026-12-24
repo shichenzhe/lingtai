@@ -2970,11 +2970,11 @@ module.exports = async (ctx) => {
       "鉴权关闭：/api/me/peers 仍 401（契约不变）",
       (await fetch(base + "/api/me/peers")).status === 401,
     );
-    for (const [p, data] of [
-      ["/app/transcripts", null],
-      ["/app/transcripts/detail?id=01NOPE", "/api/transcripts/01NOPE"],
-      ["/app/handoffs", null],
-      ["/app/handoffs/detail?id=01NOPE", "/api/handoffs/01NOPE"],
+    for (const [p, data, empty] of [
+      ["/app/transcripts", null, null],
+      ["/app/transcripts/detail?id=01NOPE", "/api/transcripts/01NOPE", "Transcript not found"],
+      ["/app/handoffs", null, null],
+      ["/app/handoffs/detail?id=01NOPE", "/api/handoffs/01NOPE", "Handoff not found"],
     ]) {
       if (data) allow4xx.add(data);
       await page.goto(base + p);
@@ -2989,6 +2989,11 @@ module.exports = async (ctx) => {
         )
         .catch(() => {});
       check(`鉴权关闭：${p} 停在原页`, page.url() === base + p, page.url());
+      // 详情页首次加载 404：页面主体是空态而不是停在骨架上；这个上下文带英文 cookie——文案是英文的
+      if (empty) {
+        const text = await page.textContent("#page-body .lt-empty").catch(() => null);
+        check(`鉴权关闭：${p} 首次加载 404 的空态是「${empty}」`, text?.trim() === empty, JSON.stringify({ text }));
+      }
     }
     await page.context().close();
     allow4xx.delete("/api/me/profile");

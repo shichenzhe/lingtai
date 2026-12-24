@@ -130,6 +130,12 @@ export async function proposalApproval({ id, m, stale }) {
   };
 }
 
+/* 加载失败的空态：没有错误对象（URL 没带定位参数、或读成功却没有行）与行读答 404 →「未找到」；
+   其它失败（403 / 5xx / 网络 / 跳登录前的那个错）→「加载失败」——原因在顶部横幅里，空态不重复它。
+   两句文案由页面用静态键引用传入（键集守卫只认静态引用） */
+export const emptyState = (err, notFound, loadFail) =>
+  `<div class="lt-empty">${(!err || err.status === 404) ? notFound : loadFail}</div>`;
+
 export function busy(btn) {
   const prev = btn.innerHTML;
   btn.disabled = true;
@@ -553,6 +559,27 @@ export function init(opts = {}) {
       banner(e.message);
     }
   };
+  // 页面取数的骨架：画骨架 → guard 包住 fn → 成功后清掉记下的错误、复位并渲染；fn 抛出时记下错误
+  // 再上抛，guard 返回后仍 loading 就复位并重渲染——页面没有行时出空态，仍有旧行时把骨架换回旧行
+  const load = async (state, render, fn) => {
+    state.loading = true;
+    render();
+    await guard(async () => {
+      try {
+        await fn();
+      } catch (e) {
+        state.loadError = e;
+        throw e;
+      }
+      state.loadError = null;
+      state.loading = false;
+      render();
+    });
+    if (state.loading) {
+      state.loading = false;
+      render();
+    }
+  };
   // 超管专属清单（团队 / 项目）：身份已确定不是超管就不取——这两个端点对
   // 非超管恒 403，先问再取，免得每次加载都打出一串 403
   const adminLists = async () => {
@@ -597,7 +624,7 @@ export function init(opts = {}) {
   };
   // selfFace：自助面可用性，resolve 为 "on"（已登录）/ "off"（鉴权关闭，无
   // 身份）/ "gone"（会话已失效）/ "unknown"（探测失败，交页面按常规取数）
-  return { banner, guard, actions: $("page-actions"), body: $("page-body"), selfFace, adminLists, adminUsers, whoami, people };
+  return { banner, guard, load, actions: $("page-actions"), body: $("page-body"), selfFace, adminLists, adminUsers, whoami, people };
 }
 
 export { $, api, esc };

@@ -1,6 +1,6 @@
 // 交接单详情页（独立路由 /app/handoffs/detail?id=）：note 四键 + 附件 + 状态流转
 // 数据面：GET /api/handoffs/{id}；POST .../accept|done|cancel|redirect|decline
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, userHtml } from "./common.js";
+import { $, api, emptyState, esc, fmtAt, init, message, confirmAction, busy, modalForm, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -11,7 +11,7 @@ const app = init({
   title: t("hdo.detail"),
   sub: id ? "" : t("hdo.missing.id"),
 });
-const { guard } = app;
+const { guard, load } = app;
 
 const STATUS_TAG = {
   pending: `<span class="lt-tag gold">${t("hdo.status.pending")}</span>`,
@@ -21,18 +21,18 @@ const STATUS_TAG = {
 };
 
 async function reload() {
-  if (!id) return;
-  state.loading = true;
-  render();
-  await guard(async () => {
+  if (!id) {
+    // URL 没带 id：没有「这一张」可找——页面主体出空态，不留空白
+    state.loading = false;
+    render();
+    return;
+  }
+  await load(state, render, async () => {
     const [d] = await Promise.all([
       api(`/api/handoffs/${encodeURIComponent(id)}`), app.people(),
     ]);
     state.d = d;
-    state.loading = false;
-    render();
   });
-  if (state.loading) state.loading = false;
 }
 
 const jv = (v) => {
@@ -55,7 +55,7 @@ function render() {
     return;
   }
   const d = state.d;
-  if (!d) { $("page-body").innerHTML = `<div class="lt-empty">${t("hdo.notfound")}</div>`; return; }
+  if (!d) { $("page-body").innerHTML = emptyState(state.loadError, t("hdo.notfound"), t("common.loadfail")); return; }
   const note = d.note ?? {};
   const who = (u, m, a) => `${userHtml(u)}${m || a
     ? ` <span class="text-body-3">（${esc(m || "—")} · ${esc(a || "—")}）</span>` : ""}`;
