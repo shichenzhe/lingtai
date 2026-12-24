@@ -2332,11 +2332,9 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     );
 }
 
-/// 详情页加载失败的呈现（规格 2026-12-24-detail-first-load §二、2026-12-24-detail-pages-first-load §二）：页面取数
-/// 一律经 `common.js` 的共用加载助手——取数失败后复位并重渲染（页面没有行时出空态，仍有旧行时把骨架换回
-/// 旧行），空态按状态码在「未找到」与「加载失败」之间选；URL 没带定位参数时同样出空态。四个详情页各钉：
-/// 加载经助手、没有定位参数的分支、空态文案经助手。行为由浏览器套件验（页面套件归档面段与鉴权关闭段、
-/// 控制台套件「详情页加载」段）。
+/// 详情页加载失败的呈现：四个详情页的取数一律经 `common.js` 的共用加载助手——失败后复位并重渲染（没有行
+/// 出空态、有旧行换回旧行），空态按状态码在「未找到」与「加载失败」之间选，没带定位参数同样出空态。这里钉的
+/// 是改变画面的字面（规格 2026-12-24-detail-pages-first-load §二）；行为由浏览器套件验（两个套件的详情页段）。
 #[test]
 fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");

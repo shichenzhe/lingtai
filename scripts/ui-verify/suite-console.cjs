@@ -2411,6 +2411,10 @@ module.exports = async (ctx) => {
       const el = document.querySelector("#lt-alert");
       return el?.style.display === "flex" && (el.querySelector("[data-text]")?.textContent ?? "").includes("detail load probe");
     }, null, { timeout: 8000 }).then(() => true, () => false);
+    // 静点：主读之外并行发出的请求（同事姓名表的两三条、用户页两条读里的另一条）在空态出现时可能还在途——
+    // harness 对 requestfailed 无条件入袋、对 4xx 按应答到达那一刻的白名单判。撤白名单 / 导航 / 关上下文之前
+    // 先等它们落定（限 5 秒；等不到也不抛，断言照常给出读数）
+    const quiet = (page) => page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
 
     const page = await openApp("console-detail-load", "/app/transcripts", ".lt-table tbody tr");
 
@@ -2421,6 +2425,7 @@ module.exports = async (ctx) => {
     await page.goto(base + "/app/transcripts/detail?id=01NOPE-detail");
     const t404Settled = await settled(page);
     const t404 = await view(page);
+    await quiet(page);
     allow4xx.delete(goneT);
     check("会话详情首次加载：行读答 404——页面主体是「未找到该会话记录」的空态、骨架不在、原因在顶部横幅里",
       t404Settled && t404.empty === "未找到该会话记录" && t404.skeleton === 0 && t404.banner === "flex" && /HTTP 404/.test(t404.bannerText),
@@ -2432,6 +2437,7 @@ module.exports = async (ctx) => {
     await page.goto(base + `/app/transcripts/detail?id=${cap.json.id}`);
     const t500Settled = await settled(page);
     const t500 = await view(page);
+    await quiet(page);
     await undoT();
     allow4xx.delete(tPath);
     check("会话详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
@@ -2455,6 +2461,7 @@ module.exports = async (ctx) => {
       return !!b && !b.querySelector(".lt-spinmask") && (!e || !e.textContent.includes("加载中"));
     }, null, { timeout: 8000 }).then(() => true, () => false);
     const tm = await view(page);
+    await quiet(page);
     check("会话详情：指针所指的会话行已不在库中（端点答 200 + missing）——空态说明原委、不再是一张空卡片，没有横幅",
       miss.status === 200 && miss.json?.status === "missing" && tmGone && tm.empty === "指针所指的会话行已不在库中，无法回溯原文"
         && tm.skeleton === 0 && tm.banner === "none",
@@ -2463,6 +2470,7 @@ module.exports = async (ctx) => {
     await page.goto(base + "/app/transcripts/detail");
     const tnSettled = await settled(page);
     const tn = await view(page);
+    await quiet(page);
     check("会话详情首次加载：URL 没带 id——页面主体是「未找到该会话记录」的空态、骨架不在、没有横幅（副标题照旧提示缺少编号参数）",
       tnSettled && tn.empty === "未找到该会话记录" && tn.skeleton === 0 && tn.banner === "none" && tn.sub === "缺少编号参数",
       JSON.stringify({ settled: tnSettled, ...tn }));
@@ -2474,6 +2482,7 @@ module.exports = async (ctx) => {
     await page.goto(base + "/app/handoffs/detail?id=01NOPE-detail");
     const h404Settled = await settled(page);
     const h404 = await view(page);
+    await quiet(page);
     allow4xx.delete(goneH);
     check("交接单详情首次加载：行读答 404——页面主体是「未找到该交接单」的空态、骨架不在、原因在顶部横幅里",
       h404Settled && h404.empty === "未找到该交接单" && h404.skeleton === 0 && h404.banner === "flex" && /HTTP 404/.test(h404.bannerText),
@@ -2483,6 +2492,7 @@ module.exports = async (ctx) => {
     await page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`);
     const h500Settled = await settled(page);
     const h500 = await view(page);
+    await quiet(page);
     await undoH();
     allow4xx.delete(hPath);
     check("交接单详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
@@ -2491,6 +2501,7 @@ module.exports = async (ctx) => {
     await page.goto(base + "/app/handoffs/detail");
     const hnSettled = await settled(page);
     const hn = await view(page);
+    await quiet(page);
     check("交接单详情首次加载：URL 没带 id——页面主体是「未找到该交接单」的空态、骨架不在、没有横幅（副标题照旧提示缺少编号参数）",
       hnSettled && hn.empty === "未找到该交接单" && hn.skeleton === 0 && hn.banner === "none" && hn.sub === "缺少编号参数",
       JSON.stringify({ settled: hnSettled, ...hn }));
@@ -2506,6 +2517,7 @@ module.exports = async (ctx) => {
     const hrBanner = await probeBanner(page);
     const hr = await view(page);
     const hrRow = await page.evaluate(() => !!document.querySelector("#page-body .actions-row"));
+    await quiet(page);
     await undoH2();
     allow4xx.delete(hPath);
     const hrAfter = await api(hPath);
@@ -2520,6 +2532,7 @@ module.exports = async (ctx) => {
     await page.goto(base + "/app/users/detail?username=01NOPE");
     const u404Settled = await settled(page);
     const u404 = await view(page);
+    await quiet(page);
     allow4xx.delete(goneU);
     check("用户详情首次加载：用户不存在（令牌清单读答 404）——页面主体是「未找到该用户」的空态、骨架不在、原因在顶部横幅里",
       u404Settled && u404.empty === "未找到该用户" && u404.skeleton === 0 && u404.banner === "flex" && /HTTP 404/.test(u404.bannerText),
@@ -2531,6 +2544,7 @@ module.exports = async (ctx) => {
     await page.goto(base + "/app/users/detail?username=hank");
     const u500Settled = await settled(page);
     const u500 = await view(page);
+    await quiet(page);
     await undoU();
     allow4xx.delete(uPath);
     check("用户详情首次加载：令牌清单读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
@@ -2545,6 +2559,7 @@ module.exports = async (ctx) => {
     await other.goto(base + "/app/users/detail?username=hank");
     const u403Settled = await settled(other);
     const u403 = await view(other);
+    await quiet(other);
     allow4xx.delete("/api/users");
     allow4xx.delete(uPath);
     await other.context().close();
@@ -2554,6 +2569,7 @@ module.exports = async (ctx) => {
     await page.goto(base + "/app/users/detail");
     const unSettled = await settled(page);
     const un = await view(page);
+    await quiet(page);
     check("用户详情首次加载：URL 没带用户名——页面主体是「未找到该用户」的空态、骨架不在、没有横幅（副标题照旧提示缺少用户名参数）",
       unSettled && un.empty === "未找到该用户" && un.skeleton === 0 && un.banner === "none" && un.sub === "缺少用户名参数",
       JSON.stringify({ settled: unSettled, ...un }));
@@ -2567,6 +2583,7 @@ module.exports = async (ctx) => {
     const urBanner = await probeBanner(page);
     const ur = await view(page);
     const urRow = await page.evaluate(() => !!document.querySelector("#page-body #btn-edit"));
+    await quiet(page);
     await undoU2();
     allow4xx.delete(uPath);
     const urTokens = await api(uPath);
@@ -2582,6 +2599,7 @@ module.exports = async (ctx) => {
     await page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`);
     const enSettled = await settled(page);
     const en = await view(page);
+    await quiet(page);
     await undoE();
     allow4xx.delete(hPath);
     check("en：详情页首次加载 500 的空态是「Failed to load」",
