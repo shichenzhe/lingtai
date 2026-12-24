@@ -1396,6 +1396,26 @@ module.exports = async (ctx) => {
         failSettled && fail.empty === "加载失败" && fail.skeleton === 0 && fail.banner === "flex" && /HTTP 500/.test(fail.bannerText),
         JSON.stringify({ settled: failSettled, ...fail }));
 
+      // 首次加载行读答 403（把行读应答改写一次——在场但没有读权的行，服务端答的就是 403）：同样说「加载失败」
+      // ——「未找到」只留给 404；原因在横幅里
+      const deniedPath = `/api/memories/${plain}`;
+      allow4xx.add(deniedPath);
+      let deniedArm = true;
+      const deniedRoute = async (route) => {
+        if (!deniedArm || route.request().method() !== "GET") return route.continue();
+        deniedArm = false;
+        await route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: "detail denied probe" }) });
+      };
+      await dpage.route(`**${deniedPath}`, deniedRoute);
+      await dpage.goto(base + `/app/memories/detail?id=${plain}`);
+      const deniedSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      const denied = await goneView();
+      await dpage.unroute(`**${deniedPath}`, deniedRoute);
+      allow4xx.delete(deniedPath);
+      check("详情页首次加载：行读答 403——空态说「加载失败」（「未找到」只留给 404）、骨架不在、原因在顶部横幅里",
+        deniedSettled && denied.empty === "加载失败" && denied.skeleton === 0 && denied.banner === "flex" && /HTTP 403/.test(denied.bannerText),
+        JSON.stringify({ settled: deniedSettled, ...denied }));
+
       // URL 没带 id：页面主体不再是空白——同一张「未找到该记忆」的空态；副标题照旧提示缺少编号参数
       await dpage.goto(base + "/app/memories/detail");
       const noIdSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
@@ -1405,6 +1425,34 @@ module.exports = async (ctx) => {
       check("详情页首次加载：URL 没带 id——页面主体是「未找到该记忆」的空态、骨架不在（副标题照旧提示缺少编号参数）",
         noIdSettled && noId.empty === "未找到该记忆" && noId.skeleton === 0 && noIdSub === "缺少编号参数",
         JSON.stringify({ settled: noIdSettled, ...noId, sub: noIdSub }));
+
+      // 重读失败而页面仍有旧行：置顶开关触发一次重读，行读被改写成 500 一次——重读开头画出的骨架要换回旧行
+      // （不出空态、不停在骨架上）；原因在顶部横幅里。置顶那一次写已经落下，页面留着的是它之前的行
+      const reread = await mk("重读失败 · 页面仍有旧行");
+      const rereadPath = `/api/memories/${reread}`;
+      allow4xx.add(rereadPath);
+      let rereadArm = true;
+      const rereadRoute = async (route) => {
+        if (!rereadArm || route.request().method() !== "GET") return route.continue();
+        rereadArm = false;
+        await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "detail reread probe" }) });
+      };
+      await openDetail(reread); // 先让页面正常加载——拦截挂在加载之后，只改写开关触发的那一次重读
+      await dpage.route(`**${rereadPath}`, rereadRoute);
+      await dpage.click("#page-body .actions-row #btn-pin");
+      // 横幅与失败出口的重渲染在同一个任务里先后落定：等到横幅出现，页面主体就是它的终态
+      const rereadBanner = await eventually((needle) => {
+        const el = document.querySelector("#lt-alert");
+        return el?.style.display === "flex" && (el.querySelector("[data-text]")?.textContent ?? "").includes(needle);
+      }, "detail reread probe", 8000);
+      const rereadView = await goneView();
+      const rereadRow = await dpage.evaluate(() => !!document.querySelector("#page-body .actions-row #btn-edit"));
+      await dpage.unroute(`**${rereadPath}`, rereadRoute);
+      allow4xx.delete(rereadPath);
+      await api(rereadPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+      check("详情页重读失败：页面仍有旧行时把骨架换回旧行（不出空态、不停在骨架上），原因在顶部横幅里",
+        rereadBanner && rereadRow && rereadView.skeleton === 0 && rereadView.empty !== "未找到该记忆" && rereadView.empty !== "加载失败",
+        JSON.stringify({ seen: rereadBanner, row: rereadRow, ...rereadView }));
 
       // 英文：标注与按钮都是英文（防漏译上屏裸键）
       await dpage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);

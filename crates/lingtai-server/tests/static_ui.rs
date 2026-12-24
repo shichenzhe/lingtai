@@ -2332,9 +2332,9 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     );
 }
 
-/// 详情页首次加载失败的呈现（规格 2026-12-24-detail-first-load §二-1、§二-2、§二-4）：行读失败且页面
-/// 没有行可显示时渲染空态（不留骨架），空态按状态码在「未找到」与「加载失败」之间选；URL 没带 id 时
-/// 同样出空态。行为由浏览器套件归档面段验。
+/// 详情页加载失败的呈现（规格 2026-12-24-detail-first-load §二-1、§二-2、§二-4）：行读失败后复位并重渲染——
+/// 页面没有行时出空态（按状态码在「未找到」与「加载失败」之间选），仍有旧行时把骨架换回旧行；URL 没带
+/// id 时同样出空态。行为由浏览器套件归档面段验。
 #[test]
 fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     let detail =
@@ -2350,12 +2350,11 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    // 失败出口：guard 返回之后复位 loading、页面没有行时重渲染——少了这一步页面停在骨架上
+    // 失败出口：guard 返回之后复位 loading 并重渲染——页面没有行时出空态，仍有旧行时把重读开头画出的
+    // 骨架换回旧行；少了这一步页面停在骨架上
     assert!(
-        load.contains(
-            "if (state.loading) {\n    state.loading = false;\n    if (!state.m) render();\n  }"
-        ),
-        "reload 须在加载失败后复位 loading、并在页面没有行可显示时渲染空态（字面标记：出口改写时同步这里）：{load}"
+        load.contains("if (state.loading) {\n    state.loading = false;\n    render();\n  }"),
+        "reload 须在加载失败后复位 loading 并重渲染（字面标记：出口改写时同步这里）：{load}"
     );
     // 失败要记下来（空态选文案的依据）再上抛
     assert!(

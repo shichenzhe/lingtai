@@ -172,10 +172,10 @@ async function reload() {
       throw e;
     }
   });
-  // 加载失败：页面没有行可显示时渲染空态（不留骨架）；仍有旧行时照旧留旧页面
+  // 加载失败：复位后重渲染——页面没有行时出空态（不留骨架）；仍有旧行时把上面画出的骨架换回旧行
   if (state.loading) {
     state.loading = false;
-    if (!state.m) render();
+    render();
   }
 }
 
