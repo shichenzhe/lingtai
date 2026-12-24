@@ -2437,6 +2437,13 @@ module.exports = async (ctx) => {
     check("会话详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
       t500Settled && t500.empty === "加载失败" && t500.skeleton === 0 && t500.banner === "flex" && /HTTP 500/.test(t500.bannerText),
       JSON.stringify({ settled: t500Settled, ...t500 }));
+    // 取到行之后提炼产出卡照旧加载完（主卡先出、附卡后取）：不停在「加载中」——这一条会话没有提炼产出的记忆，
+    // 附卡标题是「提炼产出（0）」。加载收进共用助手时这一步挪到了助手返回之后，这条断言钉住它没有被挪丢
+    await page.goto(base + `/app/transcripts/detail?id=${cap.json.id}`);
+    const tRelsSettled = await page.waitForFunction(() => [...document.querySelectorAll("#page-body .lt-card-head > span")]
+      .some((e) => e.textContent.trim().startsWith("提炼产出（")), null, { timeout: 8000 }).then(() => true, () => false);
+    check("会话详情：取到行之后提炼产出卡加载完（不停在「加载中」）——这一条会话没有提炼产出的记忆，附卡标题是「提炼产出（0）」",
+      tRelsSettled, JSON.stringify({ settled: tRelsSettled }));
     // 指针缺行：溯源指针所指的会话行不在库中——端点答 200 + status=missing（指针径带 owner，同记忆详情页
     // 溯源链接的形态）。空态说明原委，不再是一张空卡片；没有失败，也就没有横幅
     const pointer = `lt:t:mac-1:sess-load-none:${"c".repeat(16)}`;
