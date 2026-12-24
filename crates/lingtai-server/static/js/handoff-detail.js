@@ -31,7 +31,7 @@ async function reload() {
     const [d] = await Promise.all([
       api(`/api/handoffs/${encodeURIComponent(id)}`), app.people(),
     ]);
-    state.d = d;
+    return { d }; // 结果交给助手并入：过期的重读写不进 state
   });
 }
 

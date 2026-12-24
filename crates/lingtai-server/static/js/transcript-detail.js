@@ -57,7 +57,7 @@ async function reload() {
     render();
     return;
   }
-  await load(state, render, async () => {
+  const landed = await load(state, render, async () => {
     // 指针径（lt:t:）必须带 owner，缺它服务端答 400：优先取链接带来的
     // owner（记忆详情页的溯源链接带范围所有者），没有才回落本人；行 id 径
     // 不收 owner 参数（判权按行自身）
@@ -67,9 +67,10 @@ async function reload() {
     const [d] = await Promise.all([
       api(`/api/transcripts/${encodeURIComponent(id)}${owner}`), app.people(),
     ]);
-    state.d = d;
+    return { d }; // 结果交给助手并入：过期的重读写不进 state
   });
-  if (state.d) await loadRels(); // 主卡先出，提炼产出卡后取（失败静默）
+  // 主卡先出，提炼产出卡后取（失败静默）；这次加载落地了才取——过期的重读与 401 不再多发一组请求
+  if (landed) await loadRels();
 }
 
 // 提炼产出（M108）：按会话指针前缀反查直接源自本会话的记忆行

@@ -26,8 +26,7 @@ async function reload() {
       api("/api/users"),
       api(`/api/users/${encodeURIComponent(username)}/tokens`),
     ]);
-    state.u = rows.find((r) => r.username === username) ?? null;
-    state.tokens = tokens;
+    return { u: rows.find((r) => r.username === username) ?? null, tokens }; // 结果交给助手并入：过期的重读写不进 state
   });
 }
 

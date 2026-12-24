@@ -2305,19 +2305,22 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    let row = code.find("state.m = await api(`/api/memories/${encodeURIComponent(id)}`)");
+    let row = code.find("const m = await api(`/api/memories/${encodeURIComponent(id)}`)");
     let vers = code.find("await api(`/api/memories/${encodeURIComponent(id)}/versions`)");
     assert!(
         matches!((row, vers), (Some(r), Some(v)) if v < r) && !code.contains("Promise.all("),
         "reload 须先取版本链、再取行（不并行）——令牌晚于行读时「旧行 + 新令牌」的确认照常通过（字面标记：取数的两行改写时同步这里）：{load}"
     );
+    // 行与版本链不再由页面直接赋值：reload 的取数把两样一起返回给加载助手、由它成对并入（页面直接写 state 的
+    // 取数得不到过期保护，单独改写其一会重新凑出「旧行 + 新令牌」）
     assert_eq!(
         (
             detail.matches("state.m = ").count(),
             detail.matches("state.vers = ").count(),
+            detail.matches("return { m, vers };").count(),
         ),
-        (1, 1),
-        "页面的行与版本链只在 reload 里成对更新（各恰一处赋值）——别处单独改写其一会重新凑出「旧行 + 新令牌」"
+        (0, 0, 1),
+        "页面的行与版本链只在 reload 的取数里成对返回给加载助手，页面不给它们直接赋值——别处单独改写其一会重新凑出「旧行 + 新令牌」（字面标记：改写时同步这里）"
     );
     let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
     assert_eq!(
@@ -2340,19 +2343,19 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     // ---- 助手本体：失败出口与「记下错误再上抛」 ----
     let at = common
-        .find("const load = async (state, render, fn) => {")
-        .expect("common.js 应有页面加载助手 load");
+        .find("export const load = async (state, render, fn) => {")
+        .expect("common.js 应有导出的页面加载助手 load");
     let load = &common[at..];
-    let load = &load[..load.find("\n  };\n").expect("函数应有结尾")];
+    let load = &load[..load.find("\n};\n").expect("函数应有结尾")];
     assert!(
-        load.contains("} catch (e) {\n        state.loadError = e;\n        throw e;\n      }"),
-        "加载失败须记下错误对象再上抛（guard 照常弹横幅；空态选文案的依据）（字面标记：改写时同步这里）：{load}"
+        load.contains(
+            "state.loadError = e;\n    settle();\n    banner(e.message);\n    return false;"
+        ),
+        "加载失败须记下错误对象、复位并重渲染，原因写进横幅（空态选文案的依据）（字面标记：改写时同步这里）：{load}"
     );
     assert!(
-        load.ends_with(
-            "if (state.loading) {\n      state.loading = false;\n      render();\n    }"
-        ),
-        "加载助手须在取数失败后复位 loading 并重渲染——页面没有行时出空态，仍有旧行时把骨架换回旧行；少了这一步页面停在骨架上（字面标记：改写时同步这里）：{load}"
+        load.contains("} else {\n    state.loading = true;\n  }\n"),
+        "首次加载须置 loading——页面据此画骨架；少了这一步首次加载是空白（字面标记：改写时同步这里）：{load}"
     );
     assert!(
         common.contains("export const emptyState = (err, notFound, loadFail) =>")
@@ -2428,6 +2431,121 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
         0,
         "mem.loadfail 已由 common.loadfail 接手，两表都应退役"
     );
+}
+
+/// 共用加载助手的重取行为：重取留旧行（`#page-body` 加 `lt-refetch` 与 `aria-busy`）、过期的完成连同
+/// 错误一起丢弃、401 不落地；页面把取数结果返回给助手并入而不是直接写 `state`。深语义见
+/// `docs/specs/2026-12-24-shared-load-reload.md` §二——这里只钉改变画面的字面。
+#[test]
+fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    let at = common
+        .find("export const load = async (state, render, fn) => {")
+        .expect("common.js 应有导出的页面加载助手 load");
+    let load = &common[at..];
+    let load = &load[..load.find("\n};\n").expect("函数应有结尾")];
+    for (marker, why) in [
+        (
+            "const seq = (state.loadSeq = (state.loadSeq ?? 0) + 1);\n",
+            "每次加载取一个新序号——过期的完成靠它认出来",
+        ),
+        (
+            "if (state.loaded) {\n    body.classList.add(\"lt-refetch\");\n    body.setAttribute(\"aria-busy\", \"true\");\n  } else {\n    state.loading = true;\n  }\n",
+            "重取留旧行：只给页面主体加 lt-refetch 与 aria-busy，不置 loading（置了页面就画骨架）",
+        ),
+        (
+            "body.classList.remove(\"lt-refetch\");\n    body.removeAttribute(\"aria-busy\");\n    state.loading = false;\n    render();\n",
+            "落地时撤掉重取遮罩、复位并重渲染",
+        ),
+        (
+            "if (e.status === 401 || seq !== state.loadSeq) return false;\n    state.loadError = e;\n",
+            "401 正在跳登录与过期的失败都不落地：不记错误、不渲染、不出横幅",
+        ),
+        (
+            "if (seq !== state.loadSeq) return false;\n  Object.assign(state, result ?? {});\n",
+            "过期的成功不落地；fn 返回的结果由助手并入 state",
+        ),
+        (
+            "state.loadError = null;\n  state.loaded = true;\n",
+            "成功后清掉上一次的 loadError 并置 loaded——之后的加载才是重取",
+        ),
+    ] {
+        assert!(
+            load.contains(marker),
+            "{why}（字面标记：改写时同步这里）：{load}"
+        );
+    }
+    // 取块到函数结尾 "\n};\n" 之前、不以换行收尾——成功分支的收尾用 ends_with 钉（回 true 是页面决定取不取后取的依据）
+    assert!(
+        load.ends_with("settle();\n  return true;"),
+        "加载助手须以「复位重渲染、回 true」收尾——页面按它决定取不取后取（字面标记：改写时同步这里）：{load}"
+    );
+    assert!(
+        common.contains("export const banner = (msg) => {")
+            && common.contains("return { banner, guard, load, "),
+        "横幅助手与加载助手提到模块级并导出，init 的返回对象照旧带它们（字面标记：改写时同步这里）"
+    );
+    // 四个详情页：取数结果返回给助手，不直接写行字段（直接写 state 的 fn 得不到过期保护）
+    for (file, ret) in [
+        ("memory-detail.js", "return { m, vers };"),
+        ("transcript-detail.js", "return { d };"),
+        ("handoff-detail.js", "return { d };"),
+        (
+            "user-detail.js",
+            "return { u: rows.find((r) => r.username === username) ?? null, tokens };",
+        ),
+    ] {
+        let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
+        let at = src
+            .find("async function reload()")
+            .expect("详情页应有 reload");
+        let reload = &src[at..];
+        let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];
+        assert!(
+            reload.contains(ret),
+            "{file} 的取数须把结果返回给加载助手（字面标记：改写时同步这里）：{reload}"
+        );
+    }
+    // 会话详情页：加载落地了才取提炼产出
+    let tr = std::fs::read_to_string("static/js/transcript-detail.js")
+        .expect("transcript-detail.js readable");
+    assert!(
+        tr.contains("const landed = await load(state, render, async () => {")
+            && tr.contains("if (landed) await loadRels();"),
+        "会话详情页须按加载有没有落地决定取不取提炼产出（字面标记：改写时同步这里）"
+    );
+    // 401 的错带 status：三处分流共用 unauth()，跳转不变
+    let api = std::fs::read_to_string("static/js/api.js").expect("api.js readable");
+    assert!(
+        api.contains(
+            "const unauth = () => Object.assign(new Error(t(\"api.unauth\")), { status: 401 });"
+        ),
+        "401 分流抛出的错须挂 status = 401（字面标记：改写时同步这里）"
+    );
+    assert_eq!(
+        api.matches("throw unauth();").count(),
+        3,
+        "api / apiRaw / apiMeta 三处 401 分流都须经 unauth()"
+    );
+    assert_eq!(
+        api.matches("location.href = \"/login\";").count(),
+        3,
+        "三处分流的跳转不变"
+    );
+    // 重取遮罩的样式：遮罩与转圈都画在伪元素上（页面重渲染重写 innerHTML 不会冲掉）
+    let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
+    for (marker, why) in [
+        (
+            ".lt-refetch::after {\n  content: \"\"; position: absolute; inset: 0;\n",
+            "重取遮罩",
+        ),
+        (
+            ".lt-refetch::before {\n  content: \"\"; position: absolute; inset: 0; margin: auto; z-index: 1;\n",
+            "重取转圈",
+        ),
+    ] {
+        assert!(css.contains(marker), "{why}（字面标记：改写时同步这里）");
+    }
 }
 
 /// 审计页回滚摘要的前后端线值同源：前端判回滚事件的 kind 线值须与

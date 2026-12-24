@@ -33,7 +33,7 @@ const cyState = (page) =>
   });
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve } = ctx;
+  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain } = ctx;
 
   // ---- A. 未登录面 ----
   const r0 = await fetch(base + "/login", { redirect: "manual" });
@@ -1450,9 +1450,139 @@ module.exports = async (ctx) => {
       await dpage.unroute(`**${rereadPath}`, rereadRoute);
       allow4xx.delete(rereadPath);
       await api(rereadPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
-      check("详情页重读失败：页面仍有旧行时把骨架换回旧行（不出空态、不停在骨架上），原因在顶部横幅里",
+      check("详情页重读失败：旧行一直留在屏上（不出空态、没有骨架），原因在顶部横幅里",
         rereadBanner && rereadRow && rereadView.skeleton === 0 && rereadView.empty !== "未找到该记忆" && rereadView.empty !== "加载失败",
         JSON.stringify({ seen: rereadBanner, row: rereadRow, ...rereadView }));
+
+      // ---- 共用加载助手的重取行为----
+      // 等页面外的条件成立（20 毫秒一次）；限时不成立 → false（落在断言上，不抛）
+      const until = async (pred, ms = 8000) => {
+        for (const end = Date.now() + ms; !pred(); await dpage.waitForTimeout(20)) {
+          if (Date.now() > end) return false;
+        }
+        return true;
+      };
+      // 画面读数：重取遮罩与转圈、行在不在、骨架、空态、横幅
+      const refetchView = () => dpage.evaluate(() => {
+        const body = document.querySelector("#page-body");
+        return {
+          refetch: body.classList.contains("lt-refetch"),
+          busy: body.getAttribute("aria-busy"),
+          spin: getComputedStyle(body, "::before").animationName,
+          row: !!document.querySelector("#page-body .actions-row #btn-edit"),
+          skeleton: document.querySelectorAll("#page-body .skeleton").length,
+          empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
+          banner: document.querySelector("#lt-alert")?.style.display ?? "",
+          bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+        };
+      });
+      // 扣住一个路径的下一次 GET（之后原样放行）；「已扣住」看页面外的 gate.held
+      const holdNext = async (path) => {
+        const gate = { held: false, release: null };
+        const open = new Promise((r) => { gate.release = r; });
+        const handler = async (route) => {
+          if (route.request().method() !== "GET" || gate.held) return route.continue();
+          gate.held = true;
+          await open;
+          await route.continue();
+        };
+        await dpage.route(`**${path}`, handler);
+        return { gate, undo: () => dpage.unroute(`**${path}`, handler) };
+      };
+      // 一个路径的 GET 一律改写成 401（非 GET 原样放行）；返回撤销函数
+      const unauthGets = async (path) => {
+        const handler = (route) => (route.request().method() !== "GET"
+          ? route.continue()
+          : route.fulfill({ status: 401, contentType: "application/json", body: "{}" }));
+        await dpage.route(`**${path}`, handler);
+        return () => dpage.unroute(`**${path}`, handler);
+      };
+      // 卸载前的画面快照：行读答 401 时 api() 立刻跳登录，跳转之前的那一帧从页面外读不到（文档导航一开始页面
+      // 就不可求值——探针量的：evaluate 无上限地挂住），也不扣导航；让页面自己在卸载前（pagehide）把画面写进
+      // sessionStorage，登录页是同源、落地之后读出来。快照脚本注入之后的每个文档；只写这一个键，
+      // 没有页面主体的文档不写。页面主体的空态是 #page-body 的直接子元素（版本链表格里的空态嵌套更深，不算）
+      const SNAP = `addEventListener("pagehide", () => {
+        const body = document.querySelector("#page-body");
+        if (!body) return;
+        sessionStorage.setItem("__ltUiVerifySnap", JSON.stringify({
+          path: location.pathname,
+          row: !!document.querySelector("#page-body .actions-row #btn-edit"),
+          empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
+          skeleton: document.querySelectorAll("#page-body .skeleton").length,
+          refetch: body.classList.contains("lt-refetch"),
+          banner: document.querySelector("#lt-alert")?.style.display ?? "",
+          bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+        }));
+      });`;
+      await dpage.addInitScript(SNAP);
+      // 一条「行读答 401」的流程：挂 401 改写 → 清快照 → go() → 等落到登录页 → 读快照 → 撤改写。
+      // 「期望 4xx」白名单由调用方挂与撤
+      const through401 = async (path, go) => {
+        const undo = await unauthGets(path);
+        await dpage.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
+        await go();
+        const landed = await eventually(() => location.pathname === "/app/login", null, 8000);
+        const snap = await dpage.evaluate(() => JSON.parse(sessionStorage.getItem("__ltUiVerifySnap") ?? "null"));
+        await undo();
+        return { landed, snap };
+      };
+
+      // 重取不画骨架：置顶开关触发一次重读，行读被扣住——取数期间旧行留在屏上（不是骨架），页面主体带重取的
+      // 遮罩与转圈（lt-refetch + aria-busy）、没有空态与横幅；放行之后遮罩撤掉、置顶标注跟到页面上
+      const rkRow = await mk("重取不画骨架 · 页面仍有旧行");
+      const rkPath = `/api/memories/${rkRow}`;
+      await openDetail(rkRow);
+      const rkHold = await holdNext(rkPath);
+      await dpage.click("#page-body .actions-row #btn-pin");
+      const rkHeld = await until(() => rkHold.gate.held);
+      const rkDuring = await refetchView();
+      rkHold.gate.release();
+      const rkSettled = await eventually(() => {
+        const b = document.querySelector("#page-body");
+        return !!b && !b.classList.contains("lt-refetch") && ((b.querySelector(".actions-row #btn-pin")?.textContent ?? "").includes("取消"));
+      }, null, 8000);
+      await drain(dpage);
+      const rkAfter = await refetchView();
+      await rkHold.undo();
+      const rkPin = (await api(rkPath)).json.pinned;
+      check("详情页重取：取数期间旧行留在屏上——不是骨架，页面主体带重取遮罩与转圈（lt-refetch + aria-busy），没有空态与横幅",
+        rkHeld && rkDuring.row && rkDuring.skeleton === 0 && rkDuring.refetch && rkDuring.busy === "true"
+          && rkDuring.spin === "antspin" && rkDuring.empty === null && rkDuring.banner === "none",
+        JSON.stringify({ held: rkHeld, ...rkDuring }));
+      check("详情页重取：取数落定之后遮罩撤掉、置顶标注跟到页面上",
+        rkSettled && !rkAfter.refetch && rkAfter.busy === null && rkAfter.row && rkAfter.skeleton === 0 && rkPin === true,
+        JSON.stringify({ settled: rkSettled, pinned: rkPin, ...rkAfter }));
+      await api(rkPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+
+      // 行读答 401（首次加载）：api() 已在跳登录——跳转之前画面与横幅都不动（骨架还在，不出空态「加载失败」、
+      // 不出横幅「未登录」）；随后落到登录页。画面取自卸载前的快照
+      const raFirst = await mk("401 · 首次加载");
+      const raFirstPath = `/api/memories/${raFirst}`;
+      allow4xx.add(raFirstPath);
+      const raRun1 = await through401(raFirstPath, () => dpage.goto(base + `/app/memories/detail?id=${raFirst}`));
+      allow4xx.delete(raFirstPath);
+      check("详情页首次加载行读答 401：跳转之前的画面不出「加载失败」也不出横幅（骨架留着）；随后落到登录页",
+        raRun1.landed && !!raRun1.snap && raRun1.snap.path === "/app/memories/detail"
+          && raRun1.snap.skeleton > 0 && raRun1.snap.empty === null && raRun1.snap.banner === "none",
+        JSON.stringify(raRun1));
+
+      // 行读答 401（重取）：有旧行，置顶开关触发重读、行读答 401——跳转之前旧行留在屏上（带重取遮罩），不出空态、
+      // 不出横幅；随后落到登录页。服务端那一次置顶已经落下，收尾复位
+      const raAgain = await mk("401 · 重取");
+      const raAgainPath = `/api/memories/${raAgain}`;
+      await openDetail(raAgain);
+      allow4xx.add(raAgainPath);
+      const raRun2 = await through401(raAgainPath, () => dpage.click("#page-body .actions-row #btn-pin"));
+      allow4xx.delete(raAgainPath);
+      await api(raAgainPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+      check("详情页重取行读答 401：跳转之前旧行留在屏上（带重取遮罩）、不出空态、不出横幅；随后落到登录页",
+        raRun2.landed && !!raRun2.snap && raRun2.snap.path === "/app/memories/detail"
+          && raRun2.snap.row && raRun2.snap.skeleton === 0 && raRun2.snap.empty === null && raRun2.snap.refetch && raRun2.snap.banner === "none",
+        JSON.stringify(raRun2));
+      // 两条 401 流程之后页面停在登录页上——带着令牌回到应用（后面的英文小节接着用这个页面）；快照键顺手清掉
+      await dpage.goto(base + `/?token=${rootTok}`);
+      await dpage.waitForSelector(".lt-sider nav");
+      await dpage.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
 
       // 英文：标注与按钮都是英文（防漏译上屏裸键）
       await dpage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
@@ -1491,6 +1621,163 @@ module.exports = async (ctx) => {
         restoreBtn ? "" : "没有「恢复」按钮");
       await dpage.screenshot({ path: path.join(shots, "archive-restore-en.png"), fullPage: true });
       await dpage.context().close();
+    }
+    // 8f) 共用加载助手的时序矩阵：真实浏览器里直接 import common.js 的 load——state 与 render
+    // 是替身，fn 的完成时刻由测试控制（不靠真实网络与点击的次序）；读的是真实 #page-body 上的重取遮罩与
+    // 真实横幅。单独开一段：上一段的上下文在英文小节里关掉了；只借页面主体与横幅两个元素，不碰列表页自己的状态
+    {
+      const mpage = await newPage(browser, "load-matrix");
+      await mpage.goto(base + `/?token=${rootTok}`);
+      await mpage.waitForSelector(".lt-sider nav");
+      await mpage.goto(base + "/app/memories");
+      // 等列表页自己的加载过去（它还画骨架：lt-spinmask）；限时不成立落在断言上，不抛
+      const rmReady = await mpage.waitForFunction(() => {
+        const b = document.querySelector("#page-body");
+        return !!b && !b.querySelector(".lt-spinmask");
+      }, null, { timeout: 15000 }).then(() => true, () => false);
+      const rmMatrix = await mpage.evaluate(async () => {
+        const { load } = await import("/static/js/common.js");
+        const body = document.querySelector("#page-body");
+        const alert = document.querySelector("#lt-alert");
+        const defer = () => {
+          let resolve, reject;
+          const promise = new Promise((a, b) => { resolve = a; reject = b; });
+          return { promise, resolve, reject };
+        };
+        const fresh = () => {
+          const st = { n: 0 };
+          let renders = 0;
+          return { st, render: () => { renders += 1; }, renders: () => renders };
+        };
+        const view = () => ({
+          refetch: body.classList.contains("lt-refetch"),
+          busy: body.getAttribute("aria-busy"),
+          banner: alert.style.display,
+          bannerText: alert.querySelector("[data-text]")?.textContent ?? "",
+        });
+        const tidy = () => {
+          body.classList.remove("lt-refetch");
+          body.removeAttribute("aria-busy");
+          alert.style.display = "none";
+        };
+        const out = {};
+        { // E：首次加载置 loading、不加重取遮罩；成功后 loaded；之后的加载是重取——loading 不动，只加类与 aria-busy
+          tidy(); // 场景隔离：上一个场景留在真实页面主体上的类与横幅不带进来
+          const c = fresh();
+          const d1 = defer();
+          const p1 = load(c.st, c.render, () => d1.promise);
+          const first = { ...view(), loading: c.st.loading };
+          d1.resolve({ n: 1 });
+          const r1 = await p1;
+          const n1 = c.st.n;
+          const d2 = defer();
+          const p2 = load(c.st, c.render, () => d2.promise);
+          const again = { ...view(), loading: c.st.loading };
+          d2.resolve({ n: 2 });
+          const r2 = await p2;
+          out.E = { first, r1, n1, loaded: c.st.loaded === true, again, r2, n: c.st.n, after: view() };
+        }
+        { // B：两次加载并发、先起的晚到成功——丢弃，state 停在最近那次的结果上
+          tidy(); // 场景隔离：上一个场景留在真实页面主体上的类与横幅不带进来
+          const c = fresh();
+          const d1 = defer();
+          const d2 = defer();
+          const p1 = load(c.st, c.render, () => d1.promise);
+          const p2 = load(c.st, c.render, () => d2.promise);
+          d2.resolve({ n: 2 });
+          const r2 = await p2;
+          const rendersAt2 = c.renders();
+          d1.resolve({ n: 1 });
+          const r1 = await p1;
+          out.B = { r1, r2, n: c.st.n, rendersAfterStale: c.renders() - rendersAt2, ...view() };
+        }
+        { // C：两次加载并发、先起的晚到失败——丢弃，不写 loadError、不出横幅
+          tidy(); // 场景隔离：上一个场景留在真实页面主体上的类与横幅不带进来
+          const c = fresh();
+          const d1 = defer();
+          const d2 = defer();
+          const p1 = load(c.st, c.render, () => d1.promise);
+          const p2 = load(c.st, c.render, () => d2.promise);
+          d2.resolve({ n: 2 });
+          const r2 = await p2;
+          d1.reject(new Error("stale one"));
+          const r1 = await p1;
+          out.C = { r1, r2, n: c.st.n, loadError: c.st.loadError?.message ?? null, ...view() };
+        }
+        { // G：重取失败留旧行——loadError 记下、遮罩撤掉、loading 复位、横幅
+          tidy(); // 场景隔离：上一个场景留在真实页面主体上的类与横幅不带进来
+          const c = fresh();
+          await load(c.st, c.render, async () => ({ n: 1 }));
+          const r = await load(c.st, c.render, () => Promise.reject(new Error("boom")));
+          out.G = { r, n: c.st.n, loadError: c.st.loadError?.message ?? null, loading: c.st.loading, ...view() };
+        }
+        { // D：后起的先失败落地（loadError 与横幅是它的），先起的晚到成功——丢弃，不覆盖那次失败
+          tidy(); // 场景隔离：上一个场景留在真实页面主体上的类与横幅不带进来
+          const c = fresh();
+          await load(c.st, c.render, async () => ({ n: 1 }));
+          const d1 = defer();
+          const d2 = defer();
+          const p1 = load(c.st, c.render, () => d1.promise);
+          const p2 = load(c.st, c.render, () => d2.promise);
+          d2.reject(new Error("late two"));
+          const r2 = await p2;
+          const landed = { n: c.st.n, loadError: c.st.loadError?.message ?? null, ...view() };
+          d1.resolve({ n: 9 });
+          const r1 = await p1;
+          const after = { n: c.st.n, loadError: c.st.loadError?.message ?? null, ...view() };
+          out.D = { r2, r1, landed, after };
+        }
+        { // F：401 不落地——首次加载停在 loading、重取留着遮罩；都不写 loadError、不出横幅
+          tidy(); // 场景隔离：上一个场景留在真实页面主体上的类与横幅不带进来
+          const c = fresh();
+          const unauth = () => Object.assign(new Error("unauth"), { status: 401 });
+          const r1 = await load(c.st, c.render, () => Promise.reject(unauth()));
+          const first = { r1, loading: c.st.loading, loaded: c.st.loaded === true, loadError: c.st.loadError?.message ?? null, ...view() };
+          const c2 = fresh();
+          await load(c2.st, c2.render, async () => ({ n: 1 }));
+          const d = defer();
+          const p2 = load(c2.st, c2.render, () => d.promise);
+          d.reject(unauth());
+          const r2 = await p2;
+          const again = { r2, n: c2.st.n, loadError: c2.st.loadError?.message ?? null, ...view() };
+          out.F = { first, again };
+        }
+        tidy();
+        return out;
+      }).catch((e) => ({ error: String(e).slice(0, 300) }));
+      // 修前 matrix 里没有这些键——断言条件全用严格比较与可选链，「缺键」只能红、不会抛
+      const rmE = rmMatrix.E ?? {}, rmB = rmMatrix.B ?? {}, rmC = rmMatrix.C ?? {}, rmD = rmMatrix.D ?? {}, rmF = rmMatrix.F ?? {}, rmG = rmMatrix.G ?? {};
+      check("加载助手：首次加载置 loading、不加重取遮罩；成功后 loaded；之后的加载是重取——loading 不动，只给页面主体加 lt-refetch 与 aria-busy，落定后撤掉",
+        rmReady && rmE.first?.loading === true && rmE.first?.refetch === false && rmE.first?.banner === "none"
+          && rmE.r1 === true && rmE.n1 === 1 && rmE.loaded === true
+          && rmE.again?.loading === false && rmE.again?.refetch === true && rmE.again?.busy === "true"
+          && rmE.r2 === true && rmE.n === 2 && rmE.after?.refetch === false && rmE.after?.busy === null,
+        JSON.stringify(rmMatrix));
+      check("加载助手：两次加载并发、先起的晚到成功——丢弃，state 停在最近那次的结果上",
+        rmB.r2 === true && rmB.r1 === false && rmB.n === 2 && rmB.rendersAfterStale === 0 && rmB.refetch === false && rmB.banner === "none",
+        JSON.stringify(rmMatrix));
+      check("加载助手：两次加载并发、先起的晚到失败——丢弃，不写 loadError、不出横幅",
+        rmC.r2 === true && rmC.r1 === false && rmC.n === 2 && rmC.loadError === null && rmC.banner === "none" && rmC.refetch === false,
+        JSON.stringify(rmMatrix));
+      check("加载助手：后起的先失败落地（loadError 与横幅是它的），先起的晚到成功——丢弃，不覆盖那次失败",
+        rmD.r2 === false && rmD.landed?.n === 1 && rmD.landed?.loadError === "late two" && rmD.landed?.banner === "flex"
+          && /late two/.test(rmD.landed?.bannerText ?? "") && rmD.landed?.refetch === false
+          && rmD.r1 === false && rmD.after?.n === 1 && rmD.after?.loadError === "late two"
+          && rmD.after?.banner === "flex" && /late two/.test(rmD.after?.bannerText ?? ""),
+        JSON.stringify(rmMatrix));
+      check("加载助手：重取失败留旧行——loadError 记下、遮罩撤掉、loading 复位、横幅",
+        rmG.r === false && rmG.n === 1 && rmG.loadError === "boom" && rmG.loading === false && rmG.refetch === false
+          && rmG.banner === "flex" && /boom/.test(rmG.bannerText ?? ""),
+        JSON.stringify(rmMatrix));
+      check("加载助手：401 不落地——首次加载停在 loading、重取留着遮罩；都不写 loadError、不出横幅",
+        rmF.first?.r1 === false && rmF.first?.loading === true && rmF.first?.loaded === false && rmF.first?.loadError === null
+          && rmF.first?.banner === "none" && rmF.first?.refetch === false
+          && rmF.again?.r2 === false && rmF.again?.n === 1 && rmF.again?.loadError === null
+          && rmF.again?.refetch === true && rmF.again?.banner === "none",
+        JSON.stringify(rmMatrix));
+
+      await drain(mpage);
+      await mpage.context().close();
     }
     // 10) 审核页批准入口的知情确认（批 N 十一级）：单条批准在途提案 = 详情页
     // 同一份确认（点明目标与置顶态、目标置顶转 danger、请求带前置条件键）；

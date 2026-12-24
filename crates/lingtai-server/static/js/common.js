@@ -135,6 +135,50 @@ export async function proposalApproval({ id, m, stale }) {
    两句文案由页面用静态键引用传入（键集守卫只认静态引用） */
 export const emptyState = (err, notFound, loadFail) =>
   `<div class="lt-empty">${(!err || err.status === 404) ? notFound : loadFail}</div>`;
+/* 错误横幅：写文案并显示——加载助手 load 与动作包装 guard 共用 */
+export const banner = (msg) => {
+  const el = $("lt-alert");
+  el.querySelector("[data-text]").textContent = msg;
+  el.style.display = "flex";
+};
+// 页面取数：首次加载画骨架，重取（成功加载过之后）留着旧行到新数据来——页面主体盖一层轻遮罩与转圈。
+// fn 返回的对象只在这一次仍是最近一次加载时才并入 state：连点起的两次重读里先起的那次，连同它的
+// 错误一起丢弃——fn 要这份保护就把结果返回出来，别直接写 state。fn 抛出时记下错误、复位并重渲染
+// （没有行出空态，有旧行留着旧行，原因在横幅里）；401 正在跳登录：画面与横幅都不动。回这次加载有没有落地
+export const load = async (state, render, fn) => {
+  const seq = (state.loadSeq = (state.loadSeq ?? 0) + 1);
+  const body = $("page-body");
+  if (state.loaded) {
+    body.classList.add("lt-refetch");
+    body.setAttribute("aria-busy", "true");
+  } else {
+    state.loading = true;
+  }
+  $("lt-alert").style.display = "none";
+  render();
+  const settle = () => {
+    body.classList.remove("lt-refetch");
+    body.removeAttribute("aria-busy");
+    state.loading = false;
+    render();
+  };
+  let result;
+  try {
+    result = await fn();
+  } catch (e) {
+    if (e.status === 401 || seq !== state.loadSeq) return false;
+    state.loadError = e;
+    settle();
+    banner(e.message);
+    return false;
+  }
+  if (seq !== state.loadSeq) return false;
+  Object.assign(state, result ?? {});
+  state.loadError = null;
+  state.loaded = true;
+  settle();
+  return true;
+};
 
 export function busy(btn) {
   const prev = btn.innerHTML;
@@ -544,12 +588,7 @@ export function init(opts = {}) {
     })
     .catch(() => "unknown");
 
-  // 错误横幅助手
-  const banner = (msg) => {
-    const el = $("lt-alert");
-    el.querySelector("[data-text]").textContent = msg;
-    el.style.display = "flex";
-  };
+  // 动作包装：开头清横幅；fn 抛出就把原因写进横幅（页面取数走 load）
   const guard = async (fn, okMsg) => {
     try {
       $("lt-alert").style.display = "none";
@@ -557,27 +596,6 @@ export function init(opts = {}) {
       if (okMsg) message(okMsg);
     } catch (e) {
       banner(e.message);
-    }
-  };
-  // 页面取数的骨架：画骨架 → guard 包住 fn → 成功后清掉记下的错误、复位并渲染；fn 抛出时记下错误
-  // 再上抛，guard 返回后仍 loading 就复位并重渲染——页面没有行时出空态，仍有旧行时把骨架换回旧行
-  const load = async (state, render, fn) => {
-    state.loading = true;
-    render();
-    await guard(async () => {
-      try {
-        await fn();
-      } catch (e) {
-        state.loadError = e;
-        throw e;
-      }
-      state.loadError = null;
-      state.loading = false;
-      render();
-    });
-    if (state.loading) {
-      state.loading = false;
-      render();
     }
   };
   // 超管专属清单（团队 / 项目）：身份已确定不是超管就不取——这两个端点对

@@ -2352,7 +2352,7 @@ module.exports = async (ctx) => {
       oddShown && odd === `${short} Rolled back to v2: constructor → Active`, odd);
     await page.context().close();
   }
-  // ---- L. 详情页加载：三个姊妹详情页首次加载失败 / 没带定位参数出空态；重读失败换回旧行 ----
+  // ---- L. 详情页加载：三个姊妹详情页首次加载失败 / 没带定位参数出空态；重读失败留旧行、重取不画骨架；行读答 401 跳转前画面不动 ----
   // 修前：首次加载失败停在骨架上（只有横幅）、没带定位参数时页面主体空白、动作之后的重读失败同样停在骨架上；
   // 会话详情页对指针缺行（端点答 200 + status=missing）照常渲染一张空卡片。放在套件末尾——本段建的用户 /
   // 交接单 / 会话与撤单、吊销令牌的动作不扰动前面按条数立的断言
@@ -2391,6 +2391,10 @@ module.exports = async (ctx) => {
       banner: document.querySelector("#lt-alert")?.style.display ?? "",
       bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
       sub: document.querySelector("#page-actions")?.parentElement?.querySelector("p.sub")?.textContent ?? "",
+      // 重取遮罩与转圈：页面主体带 lt-refetch、aria-busy，::before 伪元素在转
+      refetch: document.querySelector("#page-body").classList.contains("lt-refetch"),
+      busy: document.querySelector("#page-body").getAttribute("aria-busy"),
+      spin: getComputedStyle(document.querySelector("#page-body"), "::before").animationName,
     }));
     // 软等待：限时内成立 → true，超时 → false（不抛）
     const settled = (page) => page.waitForFunction(() => !!document.querySelector("#page-body .lt-empty"), null, { timeout: 8000 })
@@ -2411,6 +2415,67 @@ module.exports = async (ctx) => {
       const el = document.querySelector("#lt-alert");
       return el?.style.display === "flex" && (el.querySelector("[data-text]")?.textContent ?? "").includes("detail load probe");
     }, null, { timeout: 8000 }).then(() => true, () => false);
+    // 等页面外的条件成立（20 毫秒一次）；限时不成立 → false（落在断言上，不抛）
+    const until = async (pred, ms = 8000) => {
+      for (const end = Date.now() + ms; !pred(); await new Promise((r) => setTimeout(r, 20))) {
+        if (Date.now() > end) return false;
+      }
+      return true;
+    };
+    // 一个路径的 GET 一律改写成 401（非 GET 原样放行）；返回撤销函数
+    const unauthGets = async (page, p) => {
+      const handler = (route) => (route.request().method() !== "GET"
+        ? route.continue()
+        : route.fulfill({ status: 401, contentType: "application/json", body: "{}" }));
+      await page.route(`**${p}`, handler);
+      return () => page.unroute(`**${p}`, handler);
+    };
+    // 扣住一个路径的下一次 GET（之后原样放行）；「已扣住」看页面外的 gate.held
+    const holdNext = async (page, p) => {
+      const gate = { held: false, release: null };
+      const open = new Promise((r) => { gate.release = r; });
+      const handler = async (route) => {
+        if (route.request().method() !== "GET" || gate.held) return route.continue();
+        gate.held = true;
+        await open;
+        await route.continue();
+      };
+      await page.route(`**${p}`, handler);
+      return { gate, undo: () => page.unroute(`**${p}`, handler) };
+    };
+    // 卸载前的画面快照：行读答 401 时 api() 立刻跳登录，跳转之前的那一帧从页面外读不到（文档导航一开始页面就
+    // 不可求值——探针量的：evaluate 无上限地挂住），也不扣导航；让页面自己在卸载前（pagehide）把画面写进
+    // sessionStorage，登录页是同源、落地之后读出来。快照脚本注入之后的每个文档；只写这一个键，
+    // 没有页面主体的文档不写。页面主体的空态是 #page-body 的直接子元素（卡片里的空态文案嵌套更深，不算）
+    const SNAP = `addEventListener("pagehide", () => {
+      const body = document.querySelector("#page-body");
+      if (!body) return;
+      sessionStorage.setItem("__ltUiVerifySnap", JSON.stringify({
+        path: location.pathname,
+        empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
+        skeleton: document.querySelectorAll("#page-body .skeleton").length,
+        banner: document.querySelector("#lt-alert")?.style.display ?? "",
+        bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+      }));
+    });`;
+    // 一条「行读答 401」的流程：挂 401 改写 → 清快照 → go() → 等落到登录页（/app/login）→ 读快照 → 撤改写 →
+    // 带着令牌回到应用（页面停在登录页上；后面的流程接着用这个页面）。快照脚本在 go() 之前注入（之后的导航才带）。
+    // 「期望 4xx」白名单由调用方挂与撤
+    const through401 = async (page, p, go) => {
+      const undo = await unauthGets(page, p);
+      await page.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
+      await page.addInitScript(SNAP);
+      await go();
+      const landed = await page.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 })
+        .then(() => true, () => false);
+      const snap = await page.evaluate(() => JSON.parse(sessionStorage.getItem("__ltUiVerifySnap") ?? "null"))
+        .catch(() => null);
+      await undo();
+      await page.goto(base + `/?token=${boot}`);
+      await page.waitForSelector(".lt-sider nav");
+      await page.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
+      return { landed, snap };
+    };
     const page = await openApp("console-detail-load", "/app/transcripts", ".lt-table tbody tr");
     // 本段每条流程读到画面之后、收尾（撤白名单 / 撤拦截 / 导航 / 关上下文）之前先放干在途请求——主读之外并行发出的
     // 请求可能还在途，原由见 run.cjs 里 drain 的注释。两条重读流程尤其要等：那时页面的 networkidle 早已触发过
@@ -2474,6 +2539,16 @@ module.exports = async (ctx) => {
       tnSettled && tn.empty === "未找到该会话记录" && tn.skeleton === 0 && tn.banner === "none" && tn.sub === "缺少编号参数",
       JSON.stringify({ settled: tnSettled, ...tn }));
 
+    // 行读答 401（首次加载）：api() 已在跳登录——跳转之前画面与横幅都不动（骨架还在，不出空态「加载失败」、
+    // 不出横幅「未登录」）；随后落到登录页。画面取自卸载前的快照
+    allow4xx.add(tPath);
+    const t401run = await through401(page, tPath, () => page.goto(base + `/app/transcripts/detail?id=${cap.json.id}`));
+    allow4xx.delete(tPath);
+    check("会话详情首次加载：行读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
+      t401run.landed && !!t401run.snap && t401run.snap.path === "/app/transcripts/detail"
+        && t401run.snap.skeleton > 0 && t401run.snap.empty === null && t401run.snap.banner === "none",
+      JSON.stringify(t401run));
+
     // ---- 交接单详情页 ----
     const hPath = `/api/handoffs/${handoff.json.id}`;
     const goneH = "/api/handoffs/01NOPE-detail";
@@ -2497,6 +2572,14 @@ module.exports = async (ctx) => {
     check("交接单详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
       h500Settled && h500.empty === "加载失败" && h500.skeleton === 0 && h500.banner === "flex" && /HTTP 500/.test(h500.bannerText),
       JSON.stringify({ settled: h500Settled, ...h500 }));
+    // 行读答 401（首次加载）：同会话详情页——跳转之前画面不动，随后落到登录页
+    allow4xx.add(hPath);
+    const h401run = await through401(page, hPath, () => page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`));
+    allow4xx.delete(hPath);
+    check("交接单详情首次加载：行读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
+      h401run.landed && !!h401run.snap && h401run.snap.path === "/app/handoffs/detail"
+        && h401run.snap.skeleton > 0 && h401run.snap.empty === null && h401run.snap.banner === "none",
+      JSON.stringify(h401run));
     await page.goto(base + "/app/handoffs/detail");
     const hnSettled = await settled(page);
     const hn = await view(page);
@@ -2504,7 +2587,41 @@ module.exports = async (ctx) => {
     check("交接单详情首次加载：URL 没带 id——页面主体是「未找到该交接单」的空态、骨架不在、没有横幅（副标题照旧提示缺少编号参数）",
       hnSettled && hn.empty === "未找到该交接单" && hn.skeleton === 0 && hn.banner === "none" && hn.sub === "缺少编号参数",
       JSON.stringify({ settled: hnSettled, ...hn }));
-    // 重读失败而页面仍有旧行：撤单之后页面重读，行读被改写成 500 一次——重读开头画出的骨架要换回旧行
+    // 重取不画骨架：撤单之后页面重读，行读被扣住——取数期间旧行留在屏上（不是骨架），页面主体
+    // 带重取的遮罩与转圈（lt-refetch + aria-busy）、没有空态与横幅；放行之后遮罩撤掉、撤单入口退场
+    const handoff2 = await seed("/api/handoffs", {
+      method: "POST",
+      body: JSON.stringify({
+        to_user: "gail", from_machine: "mac-1", from_agent: "claude-code",
+        note: { state: "s", decisions: "d", next_steps: "n", pitfalls: "p" },
+        docs: [], memory_snapshots: [], session_refs: [],
+      }),
+    });
+    const h2Path = `/api/handoffs/${handoff2.json.id}`;
+    await page.goto(base + `/app/handoffs/detail?id=${handoff2.json.id}`);
+    await page.waitForSelector('#page-body [data-act="cancel"]', { timeout: 8000 });
+    const h2Hold = await holdNext(page, h2Path);
+    await page.click('#page-body [data-act="cancel"]');
+    await page.waitForSelector("#lt-confirm[open]");
+    await page.click("#lt-confirm [data-ok]");
+    const h2Held = await until(() => h2Hold.gate.held);
+    const h2During = await view(page);
+    h2Hold.gate.release();
+    const h2Settled = await page.waitForFunction(() => {
+      const b = document.querySelector("#page-body");
+      return !!b && !b.classList.contains("lt-refetch") && !document.querySelector('#page-body [data-act="cancel"]');
+    }, null, { timeout: 8000 }).then(() => true, () => false);
+    await drain(page);
+    const h2After = await view(page);
+    await h2Hold.undo();
+    const h2Server = await api(h2Path);
+    check("交接单详情重取：撤单之后的重读取数期间旧行留在屏上——不是骨架，页面主体带重取遮罩与转圈（lt-refetch + aria-busy），没有空态与横幅；落定后遮罩撤掉、撤单入口退场",
+      h2Held && h2During.skeleton === 0 && h2During.refetch === true && h2During.busy === "true" && h2During.spin === "antspin"
+        && h2During.empty === null && h2During.banner === "none"
+        && h2Settled && h2After.refetch === false && h2After.busy === null && h2After.skeleton === 0
+        && h2After.empty !== "未找到该交接单" && h2After.empty !== "加载失败" && h2Server.json?.status === "cancelled",
+      JSON.stringify({ held: h2Held, settled: h2Settled, server: h2Server.json?.status ?? null, during: h2During, after: h2After }));
+    // 重读失败而页面仍有旧行：撤单之后页面重读，行读被改写成 500 一次——旧行一直留在屏上
     // （不出空态、不停在骨架上）。撤单那一次写已经落下，页面留着的是它之前的行；拦截挂在加载之后
     await page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`);
     await page.waitForSelector('#page-body [data-act="cancel"]', { timeout: 8000 });
@@ -2520,7 +2637,7 @@ module.exports = async (ctx) => {
     await undoH2();
     allow4xx.delete(hPath);
     const hrAfter = await api(hPath);
-    check("交接单详情重读失败：页面仍有旧行时把骨架换回旧行（不出空态、不停在骨架上），原因在顶部横幅里；服务端那一张已是撤单态",
+    check("交接单详情重读失败：旧行一直留在屏上（不出空态、没有骨架），原因在顶部横幅里；服务端那一张已是撤单态",
       hrBanner && hrRow && hr.skeleton === 0 && hr.empty !== "未找到该交接单" && hr.empty !== "加载失败" && hrAfter.json?.status === "cancelled",
       JSON.stringify({ seen: hrBanner, row: hrRow, ...hr, server: hrAfter.json?.status ?? null }));
 
@@ -2549,6 +2666,14 @@ module.exports = async (ctx) => {
     check("用户详情首次加载：令牌清单读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
       u500Settled && u500.empty === "加载失败" && u500.skeleton === 0 && u500.banner === "flex" && /HTTP 500/.test(u500.bannerText),
       JSON.stringify({ settled: u500Settled, ...u500 }));
+    // 令牌清单读答 401（改写一次）：同上——跳转之前画面不动，随后落到登录页
+    allow4xx.add(uPath);
+    const u401run = await through401(page, uPath, () => page.goto(base + "/app/users/detail?username=hank"));
+    allow4xx.delete(uPath);
+    check("用户详情首次加载：令牌清单读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
+      u401run.landed && !!u401run.snap && u401run.snap.path === "/app/users/detail"
+        && u401run.snap.skeleton > 0 && u401run.snap.empty === null && u401run.snap.banner === "none",
+      JSON.stringify(u401run));
     // 非超管打开用户详情页：两个读都答 403（真实应答）——同样说「加载失败」，原因在横幅里
     const other = await newPage(browser, "console-detail-load-403");
     await other.goto(base + `/?token=${gailTok}`);
@@ -2573,7 +2698,7 @@ module.exports = async (ctx) => {
     check("用户详情首次加载：URL 没带用户名——页面主体是「未找到该用户」的空态、骨架不在、没有横幅（副标题照旧提示缺少用户名参数）",
       unSettled && un.empty === "未找到该用户" && un.skeleton === 0 && un.banner === "none" && un.sub === "缺少用户名参数",
       JSON.stringify({ settled: unSettled, ...un }));
-    // 重读失败而页面仍有旧行：吊销一枚令牌之后页面重读，令牌清单读被改写成 500 一次——骨架换回旧行；
+    // 重读失败而页面仍有旧行：吊销一枚令牌之后页面重读，令牌清单读被改写成 500 一次——旧行一直留在屏上；
     // 服务端那枚令牌已吊销
     await page.goto(base + "/app/users/detail?username=hank");
     await page.waitForSelector("#page-body [data-tk]", { timeout: 8000 });
@@ -2587,7 +2712,7 @@ module.exports = async (ctx) => {
     await undoU2();
     allow4xx.delete(uPath);
     const urTokens = await api(uPath);
-    check("用户详情重读失败：吊销令牌之后的重读失败——页面仍有旧行时把骨架换回旧行（不出空态、不停在骨架上），原因在顶部横幅里；服务端那枚令牌已吊销",
+    check("用户详情重读失败：吊销令牌之后的重读失败——旧行一直留在屏上（不出空态、没有骨架），原因在顶部横幅里；服务端那枚令牌已吊销",
       urBanner && urRow && ur.skeleton === 0 && ur.empty !== "未找到该用户" && ur.empty !== "加载失败"
         && Array.isArray(urTokens.json) && urTokens.json.length === 0,
       JSON.stringify({ seen: urBanner, row: urRow, ...ur, tokens: Array.isArray(urTokens.json) ? urTokens.json.length : null }));

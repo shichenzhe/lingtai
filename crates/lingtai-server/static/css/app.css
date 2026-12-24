@@ -575,6 +575,23 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
   border-top-color: var(--ant-primary);
   animation: antspin .8s linear infinite;
 }
+
+/* 重取期间：旧行留在屏上，盖一层与骨架同色的轻遮罩与转圈——遮罩盖住内容，取数期间页面主体点不到
+   （与骨架期间同义）；转圈画在伪元素上，页面重渲染（重写 #page-body 的 innerHTML）不会把它冲掉 */
+.lt-refetch {
+  position: relative; min-height: 88px;
+}
+.lt-refetch::after {
+  content: ""; position: absolute; inset: 0;
+  background: color-mix(in srgb, var(--ant-bg-container) 65%, transparent);
+  border-radius: inherit;
+}
+.lt-refetch::before {
+  content: ""; position: absolute; inset: 0; margin: auto; z-index: 1;
+  width: 26px; height: 26px; border-radius: 50%;
+  border: 2.5px solid var(--ant-primary-bg-hover); border-top-color: var(--ant-primary);
+  animation: antspin .8s linear infinite;
+}
 .skeleton {
   height: 14px; border-radius: 4px; margin: 12px 0;
   background: linear-gradient(90deg, var(--ant-split) 25%, var(--ant-bg-spotlight) 50%, var(--ant-split) 75%);

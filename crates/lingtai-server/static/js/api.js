@@ -23,6 +23,9 @@ async function fail(resp) {
   throw new ApiError(resp.status, body, text);
 }
 
+// 401 的分流已置跳转；抛出的错挂上 status——加载助手据此认出「正在跳登录」，画面与横幅都不动
+const unauth = () => Object.assign(new Error(t("api.unauth")), { status: 401 });
+
 export async function api(path, opts = {}) {
   const resp = await fetch(path, {
     credentials: "same-origin",
@@ -31,7 +34,7 @@ export async function api(path, opts = {}) {
   });
   if (resp.status === 401) {
     location.href = "/login";
-    throw new Error(t("api.unauth"));
+    throw unauth();
   }
   if (!resp.ok) await fail(resp);
   if (resp.status === 204) return null;
@@ -44,7 +47,7 @@ export async function apiRaw(path) {
   const resp = await fetch(path, { credentials: "same-origin" });
   if (resp.status === 401) {
     location.href = "/login";
-    throw new Error(t("api.unauth"));
+    throw unauth();
   }
   if (!resp.ok) await fail(resp);
   return resp;
@@ -74,7 +77,7 @@ export async function apiMeta(path, opts = {}) {
   });
   if (resp.status === 401) {
     location.href = "/login";
-    throw new Error(t("api.unauth"));
+    throw unauth();
   }
   if (!resp.ok) await fail(resp);
   const data = resp.status === 204 ? null : await resp.json();

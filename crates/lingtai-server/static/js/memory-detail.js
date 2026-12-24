@@ -157,9 +157,9 @@ async function reload() {
     // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
     const scopeNames = loadScopeNames();
     const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []);
-    state.m = await api(`/api/memories/${encodeURIComponent(id)}`);
-    state.vers = vers;
+    const m = await api(`/api/memories/${encodeURIComponent(id)}`);
     await scopeNames;
+    return { m, vers }; // 结果交给助手并入：过期的重读写不进 state
   });
 }
 
