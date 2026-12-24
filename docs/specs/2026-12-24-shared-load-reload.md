@@ -14,7 +14,7 @@
 4. **401**：`static/js/api.js` 三处 401 分流（`api()` `:31-35`、`apiRaw()` `:45-48`、`apiMeta()` `:75-78`）都是先置 `location.href = "/login"` 再 `throw new Error(t("api.unauth"))`——这个错不带 `status`。`load` 的失败出口把它当普通失败：没有行时空态说「加载失败」（`emptyState`，`common.js:136-137`：没有错误对象或 404 才是「未找到」）、横幅说「未登录（跳转登录页）」（`i18n.js:75` / `:1129`）；有旧行时旧行加同一条横幅。登录页响应慢时用户盯着「加载失败」看一会儿（上一批 §七-4）。
 5. **给 401 的错挂 `status` 的影响面**：前端里按 `e.status` 判错的调用位只有 `memory-detail.js:403` / `:494` 与 `review.js:315`（`e.status !== 409`）、`teams.js:236`（`state.loadError.status === 403`）、`common.js:137`（`=== 404`）——401 不落在任何一处上（2026-12-24 `grep` 全部 `static/js/*.js`）。
 6. **既有测试**：页面套件「详情页重读失败：页面仍有旧行时把骨架换回旧行……」（`scripts/ui-verify/suite-pages.cjs:1429-1456`）与控制台套件两条同形流程（`suite-console.cjs:2507-2525` 交接单、`:2576-2594` 用户；会话详情页没有动作之后的重读——页面上只有返回与切换显示两个按钮）断言的都是失败之后的终态（`.skeleton` 0、不出空态、横幅）——行为改后终态相同，这几条应继续过、文案随动。源码标记守卫 `a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton`（`crates/lingtai-server/tests/static_ui.rs:2339`）钉着 `load` 的两处字面（「记下错误再上抛」与函数末尾的 `if (state.loading) {…}`）——改写助手时同步。
-7. **harness** 已有 `drain(page)`（批 N 二十四级）：本批新加的重取流程在撤「期望 4xx」白名单、拦截、关上下文之前一律先等它。行读答 401 的流程不等、也不扣文档导航——跳转之前的画面由页面在卸载前（`pagehide`）写进 `sessionStorage`、落到登录页后读出（Ruling R-25-7：导航被扣住期间 `page.evaluate` 无上限地挂住，登录的落点是 `/app/login`）。
+7. **harness** 已有 `drain(page)`（批 N 二十四级）：本批新加的重取流程在撤「期望 4xx」白名单、拦截、关上下文之前一律先等它。行读答 401 的流程不等、也不扣文档导航——跳转之前的画面由页面在卸载前（`pagehide`）写进 `sessionStorage`、落到登录页后读出（裁定 R-25-7，正文在 §六 的「裁定」小节：导航被扣住期间 `page.evaluate` 无上限地挂住，登录的落点是 `/app/login`）。
 
 ## 二、设计
 
@@ -146,7 +146,7 @@ export const load = async (state, render, fn) => {
    - **R5 助手的时序矩阵**（真实浏览器里 `import("/static/js/common.js")` 取 `load`，`state` 与 `render` 是替身、`fn` 的完成时刻可控）：E 首次加载置 `loading`、重取只加类与 `aria-busy`；B 先起的晚到成功被丢弃；C 先起的晚到失败被丢弃（不出横幅、不写 `loadError`）；D 后起的先失败落地、先起的晚到成功被丢弃；F 401 不落地（首次 `loading` 留真、重取类留着，都不写 `loadError`、不出横幅）；G 重取失败留旧行（`loadError` 记下、类撤掉、横幅）。
 3. **控制台套件 · 详情页加载段 L**（`scripts/ui-verify/suite-console.cjs`）：
    - 三个姊妹页各一条「首次加载行读答 401」流程（会话 / 交接单 / 用户）——断言同 R3；
-   - 交接单「撤单之后的重读」扣住一次：取数期间行在、`lt-refetch` 在、`.skeleton` 0（证姊妹页接线同一）；
+   - 交接单「撤单之后的重读」扣住一次：取数期间撤单入口还在（行在的直接判据——控制台套件的 `view()` 没有通用的行键）、`lt-refetch` 在、`.skeleton` 0（证姊妹页接线同一）；
    - 存量两条重读失败流程（交接单 `:2507-2525`、用户 `:2576-2594`）文案随动。
 4. **源码标记守卫**（`crates/lingtai-server/tests/static_ui.rs`）：现有守卫里 `load` 的两处字面标记随改写同步，并钉「首次 `loading = true`、重取加 `lt-refetch`」「过期的完成丢弃」「401 不落地」「fn 的结果并入 `state`」；新增断言钉 `api.js` 的 `unauth()` 挂 `status: 401` 且三处分流都经它、四个详情页的 `fn` 返回结果、`app.css` 有 `.lt-refetch`。
 5. **变异核验**（前端，浏览器级，对着变异体实跑；判决 = 套件 rc≠0 且红的恰是预登记的那一组）：
@@ -171,7 +171,7 @@ export const load = async (state, render, fn) => {
 
 ## 五、对标（产品事实取一手出处；2026-12-24 取页核过原句）
 
-1. **重取期间保留旧数据、另给进行中指示**。TanStack Query `useQuery` 参考（`tanstack.com/query/latest/docs/framework/react/reference/useQuery`）的例子：`status === 'pending'` 才回 `'Loading...'` 与 `'Error: …'`，有数据之后重取期间照常渲染 `data`，另渲染 `{isFetching ? 'Background Updating...' : ' '}`；`fetchStatus` 的 `fetching`：「Is true whenever the queryFn is executing, which includes initial pending as well as background refetch.」`isRefetching`：「Is true whenever a background refetch is in-flight, which does not include initial pending.」SWR README（`raw.githubusercontent.com/vercel/swr/main/README.md`——官网首页当日取页超时）：「**SWR** first returns the data from cache (stale), then sends the request (revalidate), and finally comes with the up-to-date data again.」→ 本仓的两个状态 `loading`（首次）与 `lt-refetch`（重取）与 `isPending` / `isRefetching` 同形。
+1. **重取期间保留旧数据、另给进行中指示**。TanStack Query `useQuery` 参考（`tanstack.com/query/latest/docs/framework/react/reference/useQuery`）的例子（2026-12-24 取页留档；同日另一次取回的页面里没有这一段——官网按客户端渲染，取回的源码里不一定带）：`status === 'pending'` 才回 `'Loading...'` 与 `'Error: …'`，有数据之后重取期间照常渲染 `data`，另渲染 `{isFetching ? 'Background Updating...' : ' '}`；`fetchStatus` 的 `fetching`：「Is true whenever the queryFn is executing, which includes initial pending as well as background refetch.」`isRefetching`：「Is true whenever a background refetch is in-flight, which does not include initial pending.」SWR README（`raw.githubusercontent.com/vercel/swr/main/README.md`——官网首页当日取页超时）：「**SWR** first returns the data from cache (stale), then sends the request (revalidate), and finally comes with the up-to-date data again.」→ 本仓的两个状态 `loading`（首次）与 `lt-refetch`（重取）与 `isPending` / `isRefetching` 同形。
 2. **过期的完成丢弃**。React `useEffect` 参考「Fetching data with effects」（`react.dev/reference/react/useEffect`）：「Note the `ignore` variable which is initialized to `false`, and is set to `true` during cleanup. This ensures your code doesn't suffer from "race conditions": network responses may arrive in a different order than you sent them.」→ 本仓的 `loadSeq` 是页面不卸载时的同一个标志（React 的按 effect 清理置位，本仓的按加载序号比对）。
 3. **取数结果由确认没过期的一方写进状态**。同一段例子里结果写进状态在 `if (!ignore)` 之内（`fetchBio(person).then((result) => { if (!ignore) { setBio(result); } })`）→ 本仓的 `fn` 返回对象、助手确认没过期再 `Object.assign`（§二-3）。
 4. **差距（有意保留）**：对标产品重取期间旧数据可操作（TanStack 的分页例子只把翻页键 `disabled={isPlaceholderData}`），本仓重取期间盖遮罩、页面主体点不到（Ruling R-25-2）；对标产品带请求取消与去重，本仓只丢弃结果、请求照发（§三）。

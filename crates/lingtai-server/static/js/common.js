@@ -131,8 +131,8 @@ export async function proposalApproval({ id, m, stale }) {
 }
 
 /* 加载失败的空态：没有错误对象（URL 没带定位参数、或读成功却没有行）与行读答 404 →「未找到」；
-   其它失败（403 / 5xx / 网络 / 跳登录前的那个错）→「加载失败」——原因在顶部横幅里，空态不重复它。
-   两句文案由页面用静态键引用传入（键集守卫只认静态引用） */
+   其它失败（403 / 5xx / 网络失败）→「加载失败」——原因在顶部横幅里，空态不重复它；行读答 401 在加载助手
+   load 里早退（画面不动、直接跳登录），到不了这里。两句文案由页面用静态键引用传入（键集守卫只认静态引用） */
 export const emptyState = (err, notFound, loadFail) =>
   `<div class="lt-empty">${(!err || err.status === 404) ? notFound : loadFail}</div>`;
 /* 错误横幅：写文案并显示——加载助手 load 与动作包装 guard 共用 */

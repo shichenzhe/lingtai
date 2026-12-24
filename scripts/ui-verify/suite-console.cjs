@@ -2395,6 +2395,8 @@ module.exports = async (ctx) => {
       refetch: document.querySelector("#page-body").classList.contains("lt-refetch"),
       busy: document.querySelector("#page-body").getAttribute("aria-busy"),
       spin: getComputedStyle(document.querySelector("#page-body"), "::before").animationName,
+      // 交接单的撤单入口在不在——重取期间行在屏上的直接判据
+      cancel: !!document.querySelector("[data-act=cancel]"),
     }));
     // 软等待：限时内成立 → true，超时 → false（不抛）
     const settled = (page) => page.waitForFunction(() => !!document.querySelector("#page-body .lt-empty"), null, { timeout: 8000 })
@@ -2459,12 +2461,11 @@ module.exports = async (ctx) => {
       }));
     });`;
     // 一条「行读答 401」的流程：挂 401 改写 → 清快照 → go() → 等落到登录页（/app/login）→ 读快照 → 撤改写 →
-    // 带着令牌回到应用（页面停在登录页上；后面的流程接着用这个页面）。快照脚本在 go() 之前注入（之后的导航才带）。
+    // 带着令牌回到应用（页面停在登录页上；后面的流程接着用这个页面）。快照脚本在段开头注册一次（建 page 之后、第一条流程之前）。
     // 「期望 4xx」白名单由调用方挂与撤
     const through401 = async (page, p, go) => {
       const undo = await unauthGets(page, p);
       await page.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
-      await page.addInitScript(SNAP);
       await go();
       const landed = await page.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 })
         .then(() => true, () => false);
@@ -2477,6 +2478,7 @@ module.exports = async (ctx) => {
       return { landed, snap };
     };
     const page = await openApp("console-detail-load", "/app/transcripts", ".lt-table tbody tr");
+    await page.addInitScript(SNAP); // 卸载前的画面快照：段内注册一次，之后的每个导航都带
     // 本段每条流程读到画面之后、收尾（撤白名单 / 撤拦截 / 导航 / 关上下文）之前先放干在途请求——主读之外并行发出的
     // 请求可能还在途，原由见 run.cjs 里 drain 的注释。两条重读流程尤其要等：那时页面的 networkidle 早已触发过
     await drain(page);
@@ -2615,8 +2617,8 @@ module.exports = async (ctx) => {
     const h2After = await view(page);
     await h2Hold.undo();
     const h2Server = await api(h2Path);
-    check("交接单详情重取：撤单之后的重读取数期间旧行留在屏上——不是骨架，页面主体带重取遮罩与转圈（lt-refetch + aria-busy），没有空态与横幅；落定后遮罩撤掉、撤单入口退场",
-      h2Held && h2During.skeleton === 0 && h2During.refetch === true && h2During.busy === "true" && h2During.spin === "antspin"
+    check("交接单详情重取：撤单之后的重读取数期间旧行留在屏上（撤单入口还在）——不是骨架，页面主体带重取遮罩与转圈（lt-refetch + aria-busy），没有空态与横幅；落定后遮罩撤掉、撤单入口退场",
+      h2Held && h2During.cancel === true && h2During.skeleton === 0 && h2During.refetch === true && h2During.busy === "true" && h2During.spin === "antspin"
         && h2During.empty === null && h2During.banner === "none"
         && h2Settled && h2After.refetch === false && h2After.busy === null && h2After.skeleton === 0
         && h2After.empty !== "未找到该交接单" && h2After.empty !== "加载失败" && h2Server.json?.status === "cancelled",
