@@ -148,7 +148,7 @@ export const load = async (state, render, fn) => {
    - 三个姊妹页各一条「首次加载行读答 401」流程（会话 / 交接单 / 用户）——断言同 R3；
    - 交接单「撤单之后的重读」扣住一次：取数期间撤单入口还在（行在的直接判据——控制台套件的 `view()` 没有通用的行键）、`lt-refetch` 在、`.skeleton` 0（证姊妹页接线同一）；
    - 存量两条重读失败流程（交接单 `:2507-2525`、用户 `:2576-2594`）文案随动。
-4. **源码标记守卫**（`crates/lingtai-server/tests/static_ui.rs`）：现有守卫 `a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton` 里 `load` 的两处字面标记随改写同步，既有回滚守卫 `rollback_requests_carry_the_latest_version_and_handle_409` 的两条断言随 `fn` 返回结果同步、意图不变（行与版本链同一请求体成对更新、令牌读不晚于行读——Ruling R-25-8，正文在 §六）；并钉「首次 `loading = true`、重取加 `lt-refetch`」「每次加载开头清横幅」「过期的完成丢弃」「401 不落地」「fn 的结果并入 `state`」；新增断言钉 `api.js` 的 `unauth()` 挂 `status: 401` 且三处分流都经它、四个详情页的 `fn` 返回结果、三个姊妹页不给行字段直接赋值（计数 0）、`app.css` 有 `.lt-refetch` 的定位基准与画在伪元素上的遮罩和转圈（后三条是整分支终审处置时补的绊线）。
+4. **源码标记守卫**（`crates/lingtai-server/tests/static_ui.rs`）：现有守卫 `a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton` 里 `load` 的两处字面标记随改写同步，既有回滚守卫 `rollback_requests_carry_the_latest_version_and_handle_409` 的两条断言随 `fn` 返回结果同步、意图不变（行与版本链同一请求体成对更新、令牌读不晚于行读——Ruling R-25-8，正文在 §六）；并钉「首次 `loading = true`、重取加 `lt-refetch`」「每次加载开头清横幅」「过期的完成丢弃」「401 不落地」「fn 的结果并入 `state`」；新增断言钉 `api.js` 的 `unauth()` 挂 `status: 401` 且三处分流都经它、四个详情页的 `fn` 返回结果、三个姊妹页不给行字段直接赋值（计数 0）、`app.css` 有 `.lt-refetch` 的定位基准与画在伪元素上的遮罩和转圈。整分支终审处置补的绊线是三条——「并钉」里的「每次加载开头清横幅」、三个姊妹页的直接赋值计数、`.lt-refetch` 的定位基准；画在伪元素上的遮罩与转圈（`.lt-refetch::after` / `::before` 的首行）是 T1 就钉下的。
 5. **变异核验**（前端，浏览器级，对着变异体实跑；判决 = 套件 rc≠0 且红的恰是预登记的那一组）：
 
    | 编号 | 变异 | 预登记的红 |
