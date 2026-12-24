@@ -2335,13 +2335,13 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     );
 }
 
-/// 详情页加载失败的呈现：四个详情页的取数一律经 `common.js` 的共用加载助手——失败后复位并重渲染（没有行
-/// 出空态、有旧行换回旧行），空态按状态码在「未找到」与「加载失败」之间选，没带定位参数同样出空态。这里钉的
-/// 是改变画面的字面（规格 2026-12-24-detail-pages-first-load §二）；行为由浏览器套件验（两个套件的详情页段）。
+/// 详情页加载失败的呈现：四个详情页的取数一律经 `common.js` 的共用加载助手——失败后记下错误、复位并重渲染
+/// （没有行出空态、有旧行留旧行），空态按状态码在「未找到」与「加载失败」之间选，没带定位参数同样出空态。
+/// 这里钉的是改变画面的字面（规格 2026-12-24-detail-pages-first-load §二）；行为由浏览器套件验（两个套件的详情页段）。
 #[test]
 fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
-    // ---- 助手本体：失败出口与「记下错误再上抛」 ----
+    // ---- 助手本体：失败出口——记下错误、复位重渲染，原因写进横幅 ----
     let at = common
         .find("export const load = async (state, render, fn) => {")
         .expect("common.js 应有导出的页面加载助手 load");
@@ -2454,6 +2454,10 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "重取留旧行：只给页面主体加 lt-refetch 与 aria-busy，不置 loading（置了页面就画骨架）",
         ),
         (
+            "$(\"lt-alert\").style.display = \"none\";\n  render();\n",
+            "每次加载开头清掉上一次的横幅——不经 guard 的重读（弹框提交之后）读成了，上一次失败的横幅不能还挂着",
+        ),
+        (
             "body.classList.remove(\"lt-refetch\");\n    body.removeAttribute(\"aria-busy\");\n    state.loading = false;\n    render();\n",
             "落地时撤掉重取遮罩、复位并重渲染",
         ),
@@ -2506,6 +2510,22 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "{file} 的取数须把结果返回给加载助手（字面标记：改写时同步这里）：{reload}"
         );
     }
+    // 三个姊妹页：模块里没有直接给行字段赋值的地方（记忆详情页的两处由回滚守卫钉）。fn 里补一句直接赋值，
+    // 过期保护就被绕开——页面级的流程没有并发的重读，套件不会红
+    for (file, direct) in [
+        ("transcript-detail.js", &["state.d = "][..]),
+        ("handoff-detail.js", &["state.d = "][..]),
+        ("user-detail.js", &["state.u = ", "state.tokens = "][..]),
+    ] {
+        let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
+        for d in direct {
+            assert_eq!(
+                src.matches(d).count(),
+                0,
+                "{file} 不得直接给行字段赋值（{d}）——取数结果只能返回给加载助手，否则过期保护被绕开（字面标记：改写时同步这里）"
+            );
+        }
+    }
     // 会话详情页：加载落地了才取提炼产出
     let tr = std::fs::read_to_string("static/js/transcript-detail.js")
         .expect("transcript-detail.js readable");
@@ -2532,9 +2552,13 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
         3,
         "三处分流的跳转不变"
     );
-    // 重取遮罩的样式：遮罩与转圈都画在伪元素上（页面重渲染重写 innerHTML 不会冲掉）
+    // 重取遮罩的样式：定位基准在 .lt-refetch 上，遮罩与转圈都画在伪元素上（页面重渲染重写 innerHTML 不会冲掉）
     let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
     for (marker, why) in [
+        (
+            ".lt-refetch {\n  position: relative; min-height: 88px;\n}\n",
+            "重取遮罩的定位基准——去掉它，遮罩与转圈改按整页定位，侧栏与顶栏也被盖住点不到",
+        ),
         (
             ".lt-refetch::after {\n  content: \"\"; position: absolute; inset: 0;\n",
             "重取遮罩",

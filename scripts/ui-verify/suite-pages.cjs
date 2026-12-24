@@ -307,134 +307,144 @@ module.exports = async (ctx) => {
     // 软等待：限时内成立 → true，超时 → false（不抛）
     const eventually = (fn, arg, ms = 15000) =>
       dpage.waitForFunction(fn, arg, { timeout: ms }).then(() => true, () => false);
-      // 等页面外的条件成立（20 毫秒一次）；限时不成立 → false（落在断言上，不抛）
-      const until = async (pred, ms = 8000) => {
-        for (const end = Date.now() + ms; !pred(); await dpage.waitForTimeout(20)) {
-          if (Date.now() > end) return false;
-        }
-        return true;
+    // 等页面外的条件成立（20 毫秒一次）；限时不成立 → false（落在断言上，不抛）
+    const until = async (pred, ms = 8000) => {
+      for (const end = Date.now() + ms; !pred(); await dpage.waitForTimeout(20)) {
+        if (Date.now() > end) return false;
+      }
+      return true;
+    };
+    // 画面读数：重取遮罩与转圈、行在不在、骨架、空态、横幅
+    const refetchView = () => dpage.evaluate(() => {
+      const body = document.querySelector("#page-body");
+      return {
+        refetch: body.classList.contains("lt-refetch"),
+        busy: body.getAttribute("aria-busy"),
+        spin: getComputedStyle(body, "::before").animationName,
+        row: !!document.querySelector("#page-body .actions-row #btn-edit"),
+        skeleton: document.querySelectorAll("#page-body .skeleton").length,
+        empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
+        banner: document.querySelector("#lt-alert")?.style.display ?? "",
+        bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+        // 置顶按钮中心的命中落在谁身上：遮罩挡住指针时是 #page-body（伪元素算在宿主上），没有遮罩时是按钮自己；按钮不在时 null
+        hit: (() => {
+          const b = document.querySelector("#page-body .actions-row #btn-pin");
+          if (!b) return null;
+          const r = b.getBoundingClientRect();
+          const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+          return el ? (el.id || el.tagName) : null;
+        })(),
       };
-      // 画面读数：重取遮罩与转圈、行在不在、骨架、空态、横幅
-      const refetchView = () => dpage.evaluate(() => {
-        const body = document.querySelector("#page-body");
-        return {
-          refetch: body.classList.contains("lt-refetch"),
-          busy: body.getAttribute("aria-busy"),
-          spin: getComputedStyle(body, "::before").animationName,
-          row: !!document.querySelector("#page-body .actions-row #btn-edit"),
-          skeleton: document.querySelectorAll("#page-body .skeleton").length,
-          empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
-          banner: document.querySelector("#lt-alert")?.style.display ?? "",
-          bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
-        };
-      });
-      // 扣住一个路径的下一次 GET（之后原样放行）；「已扣住」看页面外的 gate.held
-      const holdNext = async (path) => {
-        const gate = { held: false, release: null };
-        const open = new Promise((r) => { gate.release = r; });
-        const handler = async (route) => {
-          if (route.request().method() !== "GET" || gate.held) return route.continue();
-          gate.held = true;
-          await open;
-          await route.continue();
-        };
-        await dpage.route(`**${path}`, handler);
-        return { gate, undo: () => dpage.unroute(`**${path}`, handler) };
+    });
+    // 扣住一个路径的下一次 GET（之后原样放行）；「已扣住」看页面外的 gate.held
+    const holdNext = async (path) => {
+      const gate = { held: false, release: null };
+      const open = new Promise((r) => { gate.release = r; });
+      const handler = async (route) => {
+        if (route.request().method() !== "GET" || gate.held) return route.continue();
+        gate.held = true;
+        await open;
+        await route.continue();
       };
-      // 一个路径的 GET 一律改写成 401（非 GET 原样放行）；返回撤销函数
-      const unauthGets = async (path) => {
-        const handler = (route) => (route.request().method() !== "GET"
-          ? route.continue()
-          : route.fulfill({ status: 401, contentType: "application/json", body: "{}" }));
-        await dpage.route(`**${path}`, handler);
-        return () => dpage.unroute(`**${path}`, handler);
-      };
-      // 卸载前的画面快照：行读答 401 时 api() 立刻跳登录，跳转之前的那一帧从页面外读不到（文档导航一开始页面
-      // 就不可求值——探针量的：evaluate 无上限地挂住），也不扣导航；让页面自己在卸载前（pagehide）把画面写进
-      // sessionStorage，登录页是同源、落地之后读出来。快照脚本注入之后的每个文档；只写这一个键，
-      // 没有页面主体的文档不写。页面主体的空态是 #page-body 的直接子元素（版本链表格里的空态嵌套更深，不算）
-      const SNAP = `addEventListener("pagehide", () => {
-        const body = document.querySelector("#page-body");
-        if (!body) return;
-        sessionStorage.setItem("__ltUiVerifySnap", JSON.stringify({
-          path: location.pathname,
-          row: !!document.querySelector("#page-body .actions-row #btn-edit"),
-          empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
-          skeleton: document.querySelectorAll("#page-body .skeleton").length,
-          refetch: body.classList.contains("lt-refetch"),
-          banner: document.querySelector("#lt-alert")?.style.display ?? "",
-          bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
-        }));
-      });`;
-      await dpage.addInitScript(SNAP);
-      // 一条「行读答 401」的流程：挂 401 改写 → 清快照 → go() → 等落到登录页 → 读快照 → 撤改写。
-      // 「期望 4xx」白名单由调用方挂与撤
-      const through401 = async (path, go) => {
-        const undo = await unauthGets(path);
-        await dpage.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
-        await go();
-        const landed = await eventually(() => location.pathname === "/app/login", null, 8000);
-        const snap = await dpage.evaluate(() => JSON.parse(sessionStorage.getItem("__ltUiVerifySnap") ?? "null"));
-        await undo();
-        return { landed, snap };
-      };
-
-      // 重取不画骨架：置顶开关触发一次重读，行读被扣住——取数期间旧行留在屏上（不是骨架），页面主体带重取的
-      // 遮罩与转圈（lt-refetch + aria-busy）、没有空态与横幅；放行之后遮罩撤掉、置顶标注跟到页面上
-      const rkRow = await mk("重取不画骨架 · 页面仍有旧行");
-      const rkPath = `/api/memories/${rkRow}`;
-      await openDetail(rkRow);
-      const rkHold = await holdNext(rkPath);
-      await dpage.click("#page-body .actions-row #btn-pin");
-      const rkHeld = await until(() => rkHold.gate.held);
-      const rkDuring = await refetchView();
-      rkHold.gate.release();
-      const rkSettled = await eventually(() => {
-        const b = document.querySelector("#page-body");
-        return !!b && !b.classList.contains("lt-refetch") && ((b.querySelector(".actions-row #btn-pin")?.textContent ?? "").includes("取消"));
-      }, null, 8000);
-      await drain(dpage);
-      const rkAfter = await refetchView();
-      await rkHold.undo();
-      const rkPin = (await api(rkPath)).json.pinned;
-      check("详情页重取：取数期间旧行留在屏上——不是骨架，页面主体带重取遮罩与转圈（lt-refetch + aria-busy），没有空态与横幅",
-        rkHeld && rkDuring.row && rkDuring.skeleton === 0 && rkDuring.refetch && rkDuring.busy === "true"
-          && rkDuring.spin === "antspin" && rkDuring.empty === null && rkDuring.banner === "none",
-        JSON.stringify({ held: rkHeld, ...rkDuring }));
-      check("详情页重取：取数落定之后遮罩撤掉、置顶标注跟到页面上",
-        rkSettled && !rkAfter.refetch && rkAfter.busy === null && rkAfter.row && rkAfter.skeleton === 0 && rkPin === true,
-        JSON.stringify({ settled: rkSettled, pinned: rkPin, ...rkAfter }));
-      await api(rkPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
-
-      // 行读答 401（首次加载）：api() 已在跳登录——跳转之前画面与横幅都不动（骨架还在，不出空态「加载失败」、
-      // 不出横幅「未登录」）；随后落到登录页。画面取自卸载前的快照
-      const raFirst = await mk("401 · 首次加载");
-      const raFirstPath = `/api/memories/${raFirst}`;
-      allow4xx.add(raFirstPath);
-      const raRun1 = await through401(raFirstPath, () => dpage.goto(base + `/app/memories/detail?id=${raFirst}`));
-      allow4xx.delete(raFirstPath);
-      check("详情页首次加载行读答 401：跳转之前的画面不出「加载失败」也不出横幅（骨架留着）；随后落到登录页",
-        raRun1.landed && !!raRun1.snap && raRun1.snap.path === "/app/memories/detail"
-          && raRun1.snap.skeleton > 0 && raRun1.snap.empty === null && raRun1.snap.banner === "none",
-        JSON.stringify(raRun1));
-
-      // 行读答 401（重取）：有旧行，置顶开关触发重读、行读答 401——跳转之前旧行留在屏上（带重取遮罩），不出空态、
-      // 不出横幅；随后落到登录页。服务端那一次置顶已经落下，收尾复位
-      const raAgain = await mk("401 · 重取");
-      const raAgainPath = `/api/memories/${raAgain}`;
-      await openDetail(raAgain);
-      allow4xx.add(raAgainPath);
-      const raRun2 = await through401(raAgainPath, () => dpage.click("#page-body .actions-row #btn-pin"));
-      allow4xx.delete(raAgainPath);
-      await api(raAgainPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
-      check("详情页重取行读答 401：跳转之前旧行留在屏上（带重取遮罩）、不出空态、不出横幅；随后落到登录页",
-        raRun2.landed && !!raRun2.snap && raRun2.snap.path === "/app/memories/detail"
-          && raRun2.snap.row && raRun2.snap.skeleton === 0 && raRun2.snap.empty === null && raRun2.snap.refetch && raRun2.snap.banner === "none",
-        JSON.stringify(raRun2));
-      // 两条 401 流程之后页面停在登录页上——带着令牌回到应用（后面的英文小节接着用这个页面）；快照键顺手清掉
-      await dpage.goto(base + `/?token=${rootTok}`);
-      await dpage.waitForSelector(".lt-sider nav");
+      await dpage.route(`**${path}`, handler);
+      return { gate, undo: () => dpage.unroute(`**${path}`, handler) };
+    };
+    // 一个路径的 GET 一律改写成 401（非 GET 原样放行）；返回撤销函数
+    const unauthGets = async (path) => {
+      const handler = (route) => (route.request().method() !== "GET"
+        ? route.continue()
+        : route.fulfill({ status: 401, contentType: "application/json", body: "{}" }));
+      await dpage.route(`**${path}`, handler);
+      return () => dpage.unroute(`**${path}`, handler);
+    };
+    // 卸载前的画面快照：行读答 401 时 api() 立刻跳登录，跳转之前的那一帧从页面外读不到（文档导航一开始页面
+    // 就不可求值——探针量的：evaluate 无上限地挂住），也不扣导航；让页面自己在卸载前（pagehide）把画面写进
+    // sessionStorage，登录页是同源、落地之后读出来。快照脚本注入之后的每个文档；只写这一个键，
+    // 没有页面主体的文档不写。页面主体的空态是 #page-body 的直接子元素（版本链表格里的空态嵌套更深，不算）
+    const SNAP = `addEventListener("pagehide", () => {
+      const body = document.querySelector("#page-body");
+      if (!body) return;
+      sessionStorage.setItem("__ltUiVerifySnap", JSON.stringify({
+        path: location.pathname,
+        row: !!document.querySelector("#page-body .actions-row #btn-edit"),
+        empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
+        skeleton: document.querySelectorAll("#page-body .skeleton").length,
+        refetch: body.classList.contains("lt-refetch"),
+        banner: document.querySelector("#lt-alert")?.style.display ?? "",
+        bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+      }));
+    });`;
+    await dpage.addInitScript(SNAP);
+    // 一条「行读答 401」的流程：挂 401 改写 → 清快照 → go() → 等落到登录页 → 读快照 → 撤改写。
+    // 「期望 4xx」白名单由调用方挂与撤
+    const through401 = async (path, go) => {
+      const undo = await unauthGets(path);
       await dpage.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
+      await go();
+      const landed = await eventually(() => location.pathname === "/app/login", null, 8000);
+      const snap = await dpage.evaluate(() => JSON.parse(sessionStorage.getItem("__ltUiVerifySnap") ?? "null"));
+      await undo();
+      return { landed, snap };
+    };
+
+    // 重取不画骨架：置顶开关触发一次重读，行读被扣住——取数期间旧行留在屏上（不是骨架），页面主体带重取的
+    // 遮罩与转圈（lt-refetch + aria-busy）、没有空态与横幅，遮罩挡住指针——置顶按钮中心的命中落在 #page-body 上
+    // （没有遮罩时命中的是按钮自己）；放行之后遮罩撤掉、置顶标注跟到页面上
+    const rkRow = await mk("重取不画骨架 · 页面仍有旧行");
+    const rkPath = `/api/memories/${rkRow}`;
+    await openDetail(rkRow);
+    const rkHold = await holdNext(rkPath);
+    await dpage.click("#page-body .actions-row #btn-pin");
+    const rkHeld = await until(() => rkHold.gate.held);
+    const rkDuring = await refetchView();
+    rkHold.gate.release();
+    const rkSettled = await eventually(() => {
+      const b = document.querySelector("#page-body");
+      return !!b && !b.classList.contains("lt-refetch") && ((b.querySelector(".actions-row #btn-pin")?.textContent ?? "").includes("取消"));
+    }, null, 8000);
+    await drain(dpage);
+    const rkAfter = await refetchView();
+    await rkHold.undo();
+    const rkPin = (await api(rkPath)).json.pinned;
+    check("详情页重取：取数期间旧行留在屏上——不是骨架，页面主体带重取遮罩与转圈（lt-refetch + aria-busy），没有空态与横幅",
+      rkHeld && rkDuring.row && rkDuring.skeleton === 0 && rkDuring.refetch && rkDuring.busy === "true"
+        && rkDuring.spin === "antspin" && rkDuring.empty === null && rkDuring.banner === "none"
+      && rkDuring.hit === "page-body",
+      JSON.stringify({ held: rkHeld, ...rkDuring }));
+    check("详情页重取：取数落定之后遮罩撤掉、置顶标注跟到页面上",
+      rkSettled && !rkAfter.refetch && rkAfter.busy === null && rkAfter.row && rkAfter.skeleton === 0 && rkPin === true,
+      JSON.stringify({ settled: rkSettled, pinned: rkPin, ...rkAfter }));
+    await api(rkPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+
+    // 行读答 401（首次加载）：api() 已在跳登录——跳转之前画面与横幅都不动（骨架还在，不出空态「加载失败」、
+    // 不出横幅「未登录」）；随后落到登录页。画面取自卸载前的快照
+    const raFirst = await mk("401 · 首次加载");
+    const raFirstPath = `/api/memories/${raFirst}`;
+    allow4xx.add(raFirstPath);
+    const raRun1 = await through401(raFirstPath, () => dpage.goto(base + `/app/memories/detail?id=${raFirst}`));
+    allow4xx.delete(raFirstPath);
+    check("详情页首次加载行读答 401：跳转之前的画面不出「加载失败」也不出横幅（骨架留着）；随后落到登录页",
+      raRun1.landed && !!raRun1.snap && raRun1.snap.path === "/app/memories/detail"
+        && raRun1.snap.skeleton > 0 && raRun1.snap.empty === null && raRun1.snap.banner === "none",
+      JSON.stringify(raRun1));
+
+    // 行读答 401（重取）：有旧行，置顶开关触发重读、行读答 401——跳转之前旧行留在屏上（带重取遮罩），不出空态、
+    // 不出横幅；随后落到登录页。服务端那一次置顶已经落下，收尾复位
+    const raAgain = await mk("401 · 重取");
+    const raAgainPath = `/api/memories/${raAgain}`;
+    await openDetail(raAgain);
+    allow4xx.add(raAgainPath);
+    const raRun2 = await through401(raAgainPath, () => dpage.click("#page-body .actions-row #btn-pin"));
+    allow4xx.delete(raAgainPath);
+    await api(raAgainPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+    check("详情页重取行读答 401：跳转之前旧行留在屏上（带重取遮罩）、不出空态、不出横幅；随后落到登录页",
+      raRun2.landed && !!raRun2.snap && raRun2.snap.path === "/app/memories/detail"
+        && raRun2.snap.row && raRun2.snap.skeleton === 0 && raRun2.snap.empty === null && raRun2.snap.refetch && raRun2.snap.banner === "none",
+      JSON.stringify(raRun2));
+    // 两条 401 流程之后页面停在登录页上——带着令牌回到应用（下面的时序矩阵接着用这个页面）；快照键顺手清掉
+    await dpage.goto(base + `/?token=${rootTok}`);
+    await dpage.waitForSelector(".lt-sider nav");
+    await dpage.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
 
     // 时序矩阵：真实浏览器里直接 import common.js 的 load——state 与 render 是替身，fn 的完成时刻由测试控制
     // （不靠真实网络与点击的次序）；读的是真实 #page-body 上的重取遮罩与真实横幅。单独嵌一段、与上面的流程
@@ -1726,8 +1736,8 @@ module.exports = async (ctx) => {
         noIdSettled && noId.empty === "未找到该记忆" && noId.skeleton === 0 && noId.banner === "none" && noIdSub === "缺少编号参数",
         JSON.stringify({ settled: noIdSettled, ...noId, sub: noIdSub }));
 
-      // 重读失败而页面仍有旧行：置顶开关触发一次重读，行读被改写成 500 一次——重读开头画出的骨架要换回旧行
-      // （不出空态、不停在骨架上）；原因在顶部横幅里。置顶那一次写已经落下，页面留着的是它之前的行
+      // 重读失败而页面仍有旧行：置顶开关触发一次重读，行读被改写成 500 一次——旧行一直留在屏上（不出空态、没有骨架），
+      // 原因在顶部横幅里。置顶那一次写已经落下，页面留着的是它之前的行
       const reread = await mk("重读失败 · 页面仍有旧行");
       const rereadPath = `/api/memories/${reread}`;
       allow4xx.add(rereadPath);

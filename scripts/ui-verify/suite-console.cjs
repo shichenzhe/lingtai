@@ -2668,7 +2668,7 @@ module.exports = async (ctx) => {
     check("用户详情首次加载：令牌清单读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
       u500Settled && u500.empty === "加载失败" && u500.skeleton === 0 && u500.banner === "flex" && /HTTP 500/.test(u500.bannerText),
       JSON.stringify({ settled: u500Settled, ...u500 }));
-    // 令牌清单读答 401（改写一次）：同上——跳转之前画面不动，随后落到登录页
+    // 令牌清单读答 401（该路径的 GET 一律改写成 401）：跳转之前画面不动（骨架留着、没有横幅），随后落到登录页
     allow4xx.add(uPath);
     const u401run = await through401(page, uPath, () => page.goto(base + "/app/users/detail?username=hank"));
     allow4xx.delete(uPath);

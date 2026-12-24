@@ -11,8 +11,8 @@
 1. **加载助手**：`static/js/common.js:564-582` 的 `load(state, render, fn)`（`init()` 内的闭包，`:627` 随 `init()` 的返回对象交给页面）——`state.loading = true; render();` 开头，然后经 `guard`（`:553-561`：开头清横幅、`fn` 抛出就 `banner(e.message)`）跑 `fn`；成功 `loadError = null; loading = false; render()`，失败记下 `state.loadError = e` 再上抛，`guard` 返回后 `if (state.loading) { state.loading = false; render(); }`。
 2. **重读也画骨架**：四个详情页的 `reload()` 首次加载与动作之后的重读是同一个函数、同一行 `load(...)`；页面的 `render()` 见 `state.loading` 就画骨架（`memory-detail.js:167`、`transcript-detail.js:91`、`handoff-detail.js:51`、`user-detail.js:35`）。动作成功之后（例：置顶开关 `memory-detail.js:239-249`）页面先闪成骨架，成功换成新行、失败换回旧行。
 3. **过期的完成会写 `state`**：`fn` 直接写页面的 `state`（`memory-detail.js:160-161`、`transcript-detail.js:70`、`handoff-detail.js:34`、`user-detail.js:29-30`）。两次重读并发时（例：置顶按钮在 PATCH 在途时没有禁用——`bp.onclick` 里没有 `busy`，连点会发两次 PATCH、起两次 `reload()`；`memory-detail.js:239`）两次都写、都渲染、都弹横幅；先起的那次晚到成功时写回的是它那次读到的行（可能比屏幕上已有的旧），晚到失败时横幅留在后一次渲染的新行上方。上一批 §七-7 的「终态一致」只在两次读回同一份数据时成立。
-4. **401**：`static/js/api.js` 三处 401 分流（`api()` `:31-35`、`apiRaw()` `:45-48`、`apiMeta()` `:75-78`）都是先置 `location.href = "/login"` 再 `throw new Error(t("api.unauth"))`——这个错不带 `status`。`load` 的失败出口把它当普通失败：没有行时空态说「加载失败」（`emptyState`，`common.js:136-137`：没有错误对象或 404 才是「未找到」）、横幅说「未登录（跳转登录页）」（`i18n.js:75` / `:1129`）；有旧行时旧行加同一条横幅。登录页响应慢时用户盯着「加载失败」看一会儿（上一批 §七-4）。
-5. **给 401 的错挂 `status` 的影响面**：前端里按 `e.status` 判错的调用位只有 `memory-detail.js:403` / `:494` 与 `review.js:315`（`e.status !== 409`）、`teams.js:236`（`state.loadError.status === 403`）、`common.js:137`（`=== 404`）——401 不落在任何一处上（2026-12-24 `grep` 全部 `static/js/*.js`）。
+4. **401**：`static/js/api.js` 三处 401 分流（`api()` `:32-35`、`apiRaw()` `:45-48`、`apiMeta()` `:75-78`）都是先置 `location.href = "/login"` 再 `throw new Error(t("api.unauth"))`——这个错不带 `status`。`load` 的失败出口把它当普通失败：没有行时空态说「加载失败」（`emptyState`，`common.js:136-137`：没有错误对象或 404 才是「未找到」）、横幅说「未登录（跳转登录页）」（`i18n.js:75` / `:1129`）；有旧行时旧行加同一条横幅。登录页响应慢时用户盯着「加载失败」看一会儿（上一批 §七-4）。
+5. **给 401 的错挂 `status` 的影响面**：前端里按状态码判错的调用位只有 `memory-detail.js:403` / `:494` 与 `review.js:315`（`e.status !== 409`）、`review.js:345`（`r.status === 404`——拒绝值经 `.then` 的第二参数接成 `r`，按变量名搜会漏掉这一处）、`teams.js:236`（`state.loadError.status === 403`）、`common.js:137`（`=== 404`）——401 不落在任何一处上（2026-12-24 `grep` 全部 `static/js/*.js`；`review.js:345` 是整分支终审补记的）。
 6. **既有测试**：页面套件「详情页重读失败：页面仍有旧行时把骨架换回旧行……」（`scripts/ui-verify/suite-pages.cjs:1429-1456`）与控制台套件两条同形流程（`suite-console.cjs:2507-2525` 交接单、`:2576-2594` 用户；会话详情页没有动作之后的重读——页面上只有返回与切换显示两个按钮）断言的都是失败之后的终态（`.skeleton` 0、不出空态、横幅）——行为改后终态相同，这几条应继续过、文案随动。源码标记守卫 `a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton`（`crates/lingtai-server/tests/static_ui.rs:2339`）钉着 `load` 的两处字面（「记下错误再上抛」与函数末尾的 `if (state.loading) {…}`）——改写助手时同步。
 7. **harness** 已有 `drain(page)`（批 N 二十四级）：本批新加的重取流程在撤「期望 4xx」白名单、拦截、关上下文之前一律先等它。行读答 401 的流程不等、也不扣文档导航——跳转之前的画面由页面在卸载前（`pagehide`）写进 `sessionStorage`、落到登录页后读出（裁定 R-25-7，正文在 §六 的「裁定」小节：导航被扣住期间 `page.evaluate` 无上限地挂住，登录的落点是 `/app/login`）。
 
@@ -139,7 +139,7 @@ export const load = async (state, render, fn) => {
 
 1. **TDD（dev 形态）**：套件先落、实现未动——新断言红、存量断言绿；实现落地后全绿。红读数落控制目录，记进 §六。
 2. **页面套件**（`scripts/ui-verify/suite-pages.cjs`，R1–R5 整段放在存量流程之前——独立的外层块、页面键 `detail-reload`，矩阵与三条流程共用这个页面；重取流程放行之后先 `drain(dpage)` 再读终态）：
-   - **R1 重取不画骨架**：置顶开关触发重读，行读被扣住——取数期间 `#page-body` 有 `lt-refetch`、`aria-busy="true"`、`::before` 伪元素的 `animationName` 是 `antspin`，行卡片的操作行仍在、`.skeleton` 0、没有空态、没有横幅；放行之后类与属性撤掉，置顶标注跟到页面上。
+   - **R1 重取不画骨架**：置顶开关触发重读，行读被扣住——取数期间 `#page-body` 有 `lt-refetch`、`aria-busy="true"`、`::before` 伪元素的 `animationName` 是 `antspin`，行卡片的操作行仍在、`.skeleton` 0、没有空态、没有横幅、置顶按钮中心的命中是 `#page-body`（遮罩挡住指针；没有遮罩时命中的是按钮自己——整分支终审处置时补的正向断言）；放行之后类与属性撤掉，置顶标注跟到页面上。
    - **R2 存量「重读失败」流程**：终态断言不变（`.skeleton` 0、不出空态、横幅），文案随动。
    - **R3 行读答 401（首次加载）**：行读改写成 401——跳转之前（卸载时的画面，取自 `pagehide` 快照）骨架还在、没有空态、没有横幅；随后落到 `/app/login`。
    - **R4 行读答 401（重取）**：有旧行，置顶开关触发重读、行读改写成 401——跳转之前行还在、没有空态、没有横幅、`lt-refetch` 在（画面同样取自卸载前的快照）；随后落到 `/app/login`。
@@ -148,7 +148,7 @@ export const load = async (state, render, fn) => {
    - 三个姊妹页各一条「首次加载行读答 401」流程（会话 / 交接单 / 用户）——断言同 R3；
    - 交接单「撤单之后的重读」扣住一次：取数期间撤单入口还在（行在的直接判据——控制台套件的 `view()` 没有通用的行键）、`lt-refetch` 在、`.skeleton` 0（证姊妹页接线同一）；
    - 存量两条重读失败流程（交接单 `:2507-2525`、用户 `:2576-2594`）文案随动。
-4. **源码标记守卫**（`crates/lingtai-server/tests/static_ui.rs`）：现有守卫里 `load` 的两处字面标记随改写同步，并钉「首次 `loading = true`、重取加 `lt-refetch`」「过期的完成丢弃」「401 不落地」「fn 的结果并入 `state`」；新增断言钉 `api.js` 的 `unauth()` 挂 `status: 401` 且三处分流都经它、四个详情页的 `fn` 返回结果、`app.css` 有 `.lt-refetch`。
+4. **源码标记守卫**（`crates/lingtai-server/tests/static_ui.rs`）：现有守卫 `a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton` 里 `load` 的两处字面标记随改写同步，既有回滚守卫 `rollback_requests_carry_the_latest_version_and_handle_409` 的两条断言随 `fn` 返回结果同步、意图不变（行与版本链同一请求体成对更新、令牌读不晚于行读——Ruling R-25-8，正文在 §六）；并钉「首次 `loading = true`、重取加 `lt-refetch`」「每次加载开头清横幅」「过期的完成丢弃」「401 不落地」「fn 的结果并入 `state`」；新增断言钉 `api.js` 的 `unauth()` 挂 `status: 401` 且三处分流都经它、四个详情页的 `fn` 返回结果、三个姊妹页不给行字段直接赋值（计数 0）、`app.css` 有 `.lt-refetch` 的定位基准与画在伪元素上的遮罩和转圈（后三条是整分支终审处置时补的绊线）。
 5. **变异核验**（前端，浏览器级，对着变异体实跑；判决 = 套件 rc≠0 且红的恰是预登记的那一组）：
 
    | 编号 | 变异 | 预登记的红 |
@@ -163,19 +163,21 @@ export const load = async (state, render, fn) => {
    | M8 | 重取不并入 `fn` 的结果（首次加载照常并入） | 页面 R1（落定之后）、R5-E，另加存量置顶段等重读之后的新状态而超时中止（「脚本执行未抛异常」红）；控制台重取流程 |
    | M9 | `unauth()` 不挂 `status` | 页面 R3、R4；控制台三条 401 |
    | M10 | 成功后不置 `loaded` | 页面 R1（取数期间）、R4、R5-E、R5-F；控制台重取流程 |
+   | M11 | 重取遮罩不挡点击（`::after` 加 `pointer-events: none`） | 页面 R1（取数期间）——遮罩挡住指针的正向断言；控制台套件的重取流程不读命中，只跑页面套件 |
 
    预登记红集分两版，都记档。**第一版**在变异实跑之前落笔（2026-12-24，按实现对每个场景逐条推演）。两处取形在实跑之前定下：M7 的变异体是「每次加载都把序号置回 0」——不写 `loadSeq` 会让序号恒为 0 而 `state.loadSeq` 恒为 `undefined`，所有完成都被当成过期，证的不是「没有过期保护」；M8 取窄形（首次加载照常并入、重取不并入）——宽形（一律不并入）会让所有依赖详情页出行的存量断言都红，没有判别力。第一版还给 M8 写了一条例外条款（重取不并入的直接后果是页面上每一个「详情页动作之后重读出新状态」的存量断言，这份名单不逐条预登记，多出来的红逐条归因）。矩阵的六个场景共用真实的页面主体，每个场景开头清一次上一个场景留下的类与横幅（不然 M3 的红会顺着场景往下带）。
    **第一次实跑**（新段还在记忆详情页段里）：17 组里 13 组 killed、4 组判决不过，都是页面套件——M2 / M10 各多红矩阵的 R5-F（重取不加类、不置 `loaded` 都让「重取留着遮罩」红，推演时漏了）；M3 / M8 下套件在很靠前的存量置顶段就超时中止（留下的遮罩挡住按钮、点击 30 秒超时；重读之后的新状态出不来、等待 15 秒超时），排在后面的新断言根本没跑到——R1（落定之后）对这两条变异的判别力没有被证到。**处置**：页面套件的新段（三条流程 + 时序矩阵）挪到存量流程之前（独立的外层块、页面键 `detail-reload`，矩阵与流程共用这个页面）。上表是**订正之后**的预登记——M2 / M10 补 R5-F，M3 / M8 的页面套件红集写明那条超时中止，十条一律要求红的恰是预登记的那一组（例外条款不再需要）。订正发生在第一次实跑之后，如实记档；重跑的读数在 §六。
+   **整分支终审处置时补的**（实跑之前落笔）：M11 给「重取期间页面主体点不到」（Ruling R-25-2）补的正向断言配变异——遮罩还在、只是不挡指针，预登记只红页面 R1（取数期间）；源码标记守卫的变异另补 G23（去掉 `.lt-refetch` 的 `position: relative`）/ G24（删掉每次加载开头清横幅那一行）/ G25（交接单详情页在 `return { d };` 旁边补一句直接赋值），预登记都只红新守卫。读数在 §六。
 
 6. **浏览器级全套** `scripts/ui-verify.sh --build`（两种交付形态 × 三套件 + 沙箱自检）在分支尖端跑一遍。
 7. **行为证据**：本批不动 prompt / 解析 / 检索可见性——不需要真模型行为门；用户可见的行为变化全在浏览器级套件里（上表）。
 
 ## 五、对标（产品事实取一手出处；2026-12-24 取页核过原句）
 
-1. **重取期间保留旧数据、另给进行中指示**。TanStack Query `useQuery` 参考（`tanstack.com/query/latest/docs/framework/react/reference/useQuery`）的例子（2026-12-24 取页留档；同日另一次取回的页面里没有这一段——官网按客户端渲染，取回的源码里不一定带）：`status === 'pending'` 才回 `'Loading...'` 与 `'Error: …'`，有数据之后重取期间照常渲染 `data`，另渲染 `{isFetching ? 'Background Updating...' : ' '}`；`fetchStatus` 的 `fetching`：「Is true whenever the queryFn is executing, which includes initial pending as well as background refetch.」`isRefetching`：「Is true whenever a background refetch is in-flight, which does not include initial pending.」SWR README（`raw.githubusercontent.com/vercel/swr/main/README.md`——官网首页当日取页超时）：「**SWR** first returns the data from cache (stale), then sends the request (revalidate), and finally comes with the up-to-date data again.」→ 本仓的两个状态 `loading`（首次）与 `lt-refetch`（重取）与 `isPending` / `isRefetching` 同形。
+1. **重取期间保留旧数据、另给进行中指示**。TanStack Query `useQuery` 参考（`tanstack.com/query/latest/docs/framework/react/reference/useQuery`）的例子（2026-12-24 取页留档；同日另一次取回的页面里没有这一段——官网按客户端渲染，取回的源码里不一定带）：`status === 'pending'` 才回 `'Loading...'` 与 `'Error: …'`，有数据之后重取期间照常渲染 `data`，另渲染 `{isFetching ? 'Background Updating...' : ' '}`；`fetchStatus` 的 `fetching`：「Is true whenever the queryFn is executing, which includes initial pending as well as background refetch.」（留档取页的原文是单数 `refetch.`——任务审查报告转写成了 `refetches.`，整分支终审指出两处有出入，对留档核过是报告转写错）`isRefetching`：「Is true whenever a background refetch is in-flight, which does not include initial pending.」SWR README（`raw.githubusercontent.com/vercel/swr/main/README.md`——官网首页当日取页超时）：「**SWR** first returns the data from cache (stale), then sends the request (revalidate), and finally comes with the up-to-date data again.」→ 本仓的两个状态 `loading`（首次）与 `lt-refetch`（重取）与 `isPending` / `isRefetching` 同形。
 2. **过期的完成丢弃**。React `useEffect` 参考「Fetching data with effects」（`react.dev/reference/react/useEffect`）：「Note the `ignore` variable which is initialized to `false`, and is set to `true` during cleanup. This ensures your code doesn't suffer from "race conditions": network responses may arrive in a different order than you sent them.」→ 本仓的 `loadSeq` 是页面不卸载时的同一个标志（React 的按 effect 清理置位，本仓的按加载序号比对）。
 3. **取数结果由确认没过期的一方写进状态**。同一段例子里结果写进状态在 `if (!ignore)` 之内（`fetchBio(person).then((result) => { if (!ignore) { setBio(result); } })`）→ 本仓的 `fn` 返回对象、助手确认没过期再 `Object.assign`（§二-3）。
-4. **差距（有意保留）**：对标产品重取期间旧数据可操作（TanStack 的分页例子只把翻页键 `disabled={isPlaceholderData}`），本仓重取期间盖遮罩、页面主体点不到（Ruling R-25-2）；对标产品带请求取消与去重，本仓只丢弃结果、请求照发（§三）。
+4. **差距（有意保留）**：对标产品重取期间旧数据可操作（TanStack 的分页例子只把翻页键 `disabled={isPlaceholderData}`），本仓重取期间盖遮罩、页面主体点不到（Ruling R-25-2）——遮罩挡得住指针、挡不住键盘（按钮没有 `disabled` / `inert`，对标产品重取期间按 `isFetching` 显式 `disabled` 或保持可操作；§七-10）；对标产品带请求取消与去重，本仓只丢弃结果、请求照发（§三）。
 5. **401 跳转前不渲染错误态**：没有取到可作依据的一手原句——TanStack `QueryCache` 参考页当日取回的文本里 `onError` / `401` / `redirect` 都搜不到。按「认证失效由统一分流跳登录、页面不把它当一次加载失败来呈现」的通行做法处理，**推断**。
 
 ## 六、门与审查链
@@ -186,7 +188,7 @@ export const load = async (state, render, fn) => {
 
 沿上一批规格 §七（Ruling R-23-1 的做法：按价值 ÷ 成本排；做完的不进新表，顺延的逐条标明去处）。
 
-1. **13 个列表页模块接共用加载助手**（价值高、成本中；上一批 §七-1 原文照旧）：同批定型 `emptyState` 的签名、第三个键「无权查看」（Ruling R-24-6）、`loadError: null` 的显式声明（Ruling R-24-5）；接入时 `fn` 一律返回结果（本批 §二-3 的约定——直接写 `state` 的 `fn` 得不到过期保护），`reload()` 若在加载之后另有后取就照会话详情页用返回值门住。
+1. **13 个列表页模块接共用加载助手**（价值高、成本中；上一批 §七-1 原文照旧）：同批定型 `emptyState` 的签名、第三个键「无权查看」（Ruling R-24-6）、`loadError: null` 的显式声明（Ruling R-24-5）；接入时 `fn` 一律返回结果（本批 §二-3 的约定——直接写 `state` 的 `fn` 得不到过期保护），`reload()` 若在加载之后另有后取就照会话详情页用返回值门住；后取自身不带序号（会话详情页的 `loadRels()` 今天没有动作之后的重读，够用）——页面一旦有了动作之后的重读，后取也要门。
 2. **空态的出路与重试入口、只读 GET 的一次自动重试**（待仓库主人裁定；上一批 §七-3）。
 3. **记忆详情页 `state.openDiff = null` 的变异预期存活**（上一批 §七-4）：接列表页那一批顺手补断言与配它的变异；本批之后 `reload()` 开头收起展开态、重取期间旧行留在屏上——这两处先后挨着，届时一并看。
 4. **页面套件上一批的五条失败流程与 `openApp` 通用形态改用 `drain(page)`**（上一批 §七-5）；harness 对 `net::ERR_ABORTED` 的 `requestfailed` 要不要放行另议。
@@ -195,3 +197,7 @@ export const load = async (state, render, fn) => {
 7. **骨架转圈的定位在动画里被改写**（范围外观察，未实跑确认）：`app.css:245` 的 `@keyframes antspin { to { transform: rotate(360deg); } }` 与 `.lt-spinmask .lt-spin` 的 `transform: translate(-50%, -50%)`（`:571-576`）落在同一个属性上——转圈的居中偏移在动画里被换掉。本批的 `.lt-refetch::before` 用 `inset: 0; margin: auto` 居中，不依赖 `transform`。
 8. **批 N 二十二级规格 §七 的九条继续挂**（上一批 §七-8）。
 9. **推送前欠的全量门**：尖端预期 2591 / 107（本批新增一条源码标记守卫），在推送尖端上跑。
+10. **重取期间的键盘可达**（整分支终审的发现，范围外）：遮罩只是伪元素——指针点不到子元素，键盘照样进得来；重取开头的 `render()` 重写 `innerHTML` 之后，下一次 Tab 落在操作行的下一个按钮上，在重取窗口里可能发出第二次写（与第 5 条同根：那条是写在途，这条是读在途）。处置方向：重取分支给 `#page-body` 置 `inert`、`settle()` 撤掉，把指针面与键盘面收成一处——列表页接入时在助手里统一给，届时一并量 Safari / Firefox 下的表现（套件只跑了 Playwright 自带的 Chromium）。
+11. **401 早退不复位的代价**（整分支终审的发现，范围外）：`load` 对 401 直接回 false、不复位不撤类，前提是跳转一定走完。走不完的两种形态——用户在跳转途中按 Esc / 停止；从 bfcache 恢复（`/app/*` 发的是 `cache-control: no-cache`、详情页没有 `pagehide` / `pageshow` 监听，可以进 bfcache：行读答 401 → 落到登录页 → 登录 → 后退，恢复出来的是跳转前那一帧——首次加载是一副转不停的骨架，重取是旧行加遮罩、页面主体点不到，没有一句文案）。补法：助手里加一条 `addEventListener("pageshow", (e) => { if (e.persisted) reload(); })`，顺带解决 bfcache 恢复后的陈旧数据；并入列表页那一批。
+12. **转圈的位置与光标**（整分支终审的发现，范围外）：`.lt-refetch::before` 以整个页面主体的 padding box 居中，长页面滚过之后转圈落在首屏之外、用户只看到内容被压暗；遮罩上没有 `cursor: progress`。本地服务重取通常几十毫秒，慢网 / 远程部署才看得到。
+13. **两份套件的同形夹具收进 harness**（整分支终审的范围外观察）：`holdNext` / `unauthGets` / `SNAP` / `through401` / `until` 在页面套件与控制台套件里各一份，只有计时原语不同——列表页那一批要反复用，收进 `run.cjs` 的 `makeHarness`（与 `drain(page)` 同处），否则每条新断言的夹具都是第二份拷贝。
