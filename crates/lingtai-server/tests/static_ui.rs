@@ -2361,7 +2361,7 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
         load.contains("state.loadError = e;\n      throw e;"),
         "加载失败须记下错误对象再上抛（guard 照常弹横幅）（字面标记：改写时同步这里）：{load}"
     );
-    // 「行读成功后清掉 loadError」不钉在这里：那一行不改变画面（理由见实现处的注释），钉它只会拦住等价改写
+    // 「行读成功后清掉 loadError」不钉在这里：页面有行之后走不到空态分支，那一行不改变画面——钉它只会拦住等价改写
     // URL 没带 id：复位 loading 并渲染，不留空白
     assert!(
         code.contains("if (!id) {\n    state.loading = false;\n    render();\n    return;\n  }"),
