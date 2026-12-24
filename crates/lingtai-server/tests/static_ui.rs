@@ -2403,7 +2403,7 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
         tr.contains("if (d?.status === \"missing\") { $(\"page-body\").innerHTML = `<div class=\"lt-empty\">${t(\"tr.norow\")}</div>`; return; }"),
         "会话详情页对 status=missing 须出说明的空态（字面标记：改写时同步这里）"
     );
-    // ---- i18n：两个键两表都在；上一批的 mem.loadfail 已由 common.loadfail 接手 ----
+    // ---- i18n：两个键两表都在；mem.loadfail 已由 common.loadfail 接手，两表都不该再出现 ----
     let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
     for (key, zh, en) in [
         ("common.loadfail", "加载失败", "Failed to load"),
