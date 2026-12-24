@@ -1,4 +1,4 @@
-# Milestone Index (M1–M119 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-14)
+# Milestone Index (M1–M119 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-24)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
 > facts, ruling chains, and process detail behind each line live in `docs/archive/specs/` (design
@@ -189,7 +189,7 @@ The restructure ran with zero behavioral drift throughout (structural batches 1�
 controlled closeout (batch 14); every batch merged to main independently under the full
 gate (test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 green).
 
-## 3. The unnumbered batches (2026-12-07 → 2026-12-23)
+## 3. The unnumbered batches (2026-12-07 → 2026-12-24)
 
 Milestone numbering continued inside round6/7/8 (§1); the batches below landed in the
 same window without an M-number.
