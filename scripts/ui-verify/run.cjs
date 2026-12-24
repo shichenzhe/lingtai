@@ -250,6 +250,8 @@ function makeHarness({ browser, base, check }) {
   const errors = {};
   /** 脚本故意触发的负向用例（期望 4xx）路径——不计入「无 4xx」。 */
   const allow4xx = new Set();
+  /** 每个页面的在途请求与它最近一次归零的时刻（watch 时建；drain 用）。 */
+  const inflight = new WeakMap();
 
   function watch(page, bag) {
     page.on("console", (m) => {
@@ -267,6 +269,28 @@ function makeHarness({ browser, base, check }) {
     page.on("requestfailed", (r) =>
       bag.push(`reqfail ${new URL(r.url()).pathname} ${r.failure()?.errorText ?? ""}`),
     );
+    const st = { live: new Set(), idleSince: Date.now() };
+    page.on("request", (r) => {
+      st.live.add(r);
+      st.idleSince = 0;
+    });
+    const done = (r) => {
+      st.live.delete(r);
+      if (!st.live.size) st.idleSince = Date.now();
+    };
+    page.on("requestfinished", done);
+    page.on("requestfailed", done);
+    inflight.set(page, st);
+  }
+
+  /** 等页面上的请求落定：在途数归零后再静满 500 毫秒才返回；限 5 秒，等不到也不抛。撤「期望 4xx」白名单、
+   *  导航、关上下文之前调用——主读之外并行发出的请求若还在途，应答到达时白名单已撤会记成 4xx、被导航中止会记成
+   *  reqfail。不用 networkidle：它是文档级的一次性状态，同一文档里再等就立刻返回。没经 newPage 建的页面没有在途记录，直接返回。 */
+  async function drain(page, timeout = 5000) {
+    const st = inflight.get(page);
+    for (const t0 = Date.now(); st && Date.now() - t0 < timeout; await new Promise((r) => setTimeout(r, 25))) {
+      if (!st.live.size && Date.now() - st.idleSince >= 500) return;
+    }
   }
 
   /** 新建页面；报错落在 errors[key]（套件收尾时统一断言为空）。 */
@@ -320,7 +344,7 @@ function makeHarness({ browser, base, check }) {
     return { status: r.status, json, text };
   }
 
-  return { errors, allow4xx, newPage, api, check };
+  return { errors, allow4xx, newPage, api, check, drain };
 }
 
 async function main() {
