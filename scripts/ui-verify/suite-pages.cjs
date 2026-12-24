@@ -1416,14 +1416,14 @@ module.exports = async (ctx) => {
         deniedSettled && denied.empty === "加载失败" && denied.skeleton === 0 && denied.banner === "flex" && /HTTP 403/.test(denied.bannerText),
         JSON.stringify({ settled: deniedSettled, ...denied }));
 
-      // URL 没带 id：页面主体不再是空白——同一张「未找到该记忆」的空态；副标题照旧提示缺少编号参数
+      // URL 没带 id：页面主体不再是空白——同一张「未找到该记忆」的空态；没有横幅（没有失败可言）；副标题照旧提示缺少编号参数
       await dpage.goto(base + "/app/memories/detail");
       const noIdSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
       const noId = await goneView();
       const noIdSub = await dpage.evaluate(() =>
         document.querySelector("#page-actions")?.parentElement?.querySelector("p.sub")?.textContent ?? "");
-      check("详情页首次加载：URL 没带 id——页面主体是「未找到该记忆」的空态、骨架不在（副标题照旧提示缺少编号参数）",
-        noIdSettled && noId.empty === "未找到该记忆" && noId.skeleton === 0 && noIdSub === "缺少编号参数",
+      check("详情页首次加载：URL 没带 id——页面主体是「未找到该记忆」的空态、骨架不在、没有横幅（副标题照旧提示缺少编号参数）",
+        noIdSettled && noId.empty === "未找到该记忆" && noId.skeleton === 0 && noId.banner === "none" && noIdSub === "缺少编号参数",
         JSON.stringify({ settled: noIdSettled, ...noId, sub: noIdSub }));
 
       // 重读失败而页面仍有旧行：置顶开关触发一次重读，行读被改写成 500 一次——重读开头画出的骨架要换回旧行
