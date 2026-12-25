@@ -4,7 +4,7 @@
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
 //        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚；
 //        请求带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag, emptyState } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag, emptyState, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -502,3 +502,4 @@ async function setStatus(status) {
 }
 
 reload();
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍

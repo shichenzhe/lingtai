@@ -2,7 +2,7 @@
 // 数据面：GET /api/acl；PUT /api/acl/{scope} {user, role}；DELETE /api/acl/{scope}?user=
 // 下拉源：在册团队 / 项目 / 用户 ∪ 既有授权行——全新范围请先建实体（团队 / 项目 / 用户）。
 // 新增与更新是同一张表单（PUT 幂等覆盖），入口分两处：页头「新增授权」、行内「编辑」。
-import { $, api, esc, init, message, confirmAction, busy, modalForm, loadScopeNames, loadView, rememberProjects, rememberTeams, rememberUsers, scopeHtml, scopeLabel, scopeOptions, userLabel } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, modalForm, loadScopeNames, loadView, rememberProjects, rememberTeams, rememberUsers, scopeHtml, scopeLabel, scopeOptions, userLabel, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], users: [], scopes: [], loading: false, loadError: null };
@@ -168,3 +168,4 @@ function openForm(row) {
 }
 
 reload();
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍

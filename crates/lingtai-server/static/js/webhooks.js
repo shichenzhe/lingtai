@@ -5,7 +5,7 @@
 //        GET /api/events/kinds（事件类型目录：多选项与中文名称的单源）。
 // 事件类型是可搜索多选：各分类一组（组首是「全部…事件」通配），中文名称
 // 在前、线值在后；目录外的自定义类型走「其它类型」输入。
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, showSecret, loadKindCatalog, kindHtml, kindPicker, kindTitle, loadView } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, showSecret, loadKindCatalog, kindHtml, kindPicker, kindTitle, loadView, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], domains: [], loading: false, loadError: null };
@@ -198,3 +198,4 @@ app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ ${t("wh
 $("btn-new").onclick = () => openForm(null);
 
 reload();
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍

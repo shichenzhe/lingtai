@@ -33,7 +33,7 @@ const cyState = (page) =>
   });
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401 } = ctx;
+  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser } = ctx;
 
   // ---- A. 未登录面 ----
   const r0 = await fetch(base + "/login", { redirect: "manual" });
@@ -309,6 +309,7 @@ module.exports = async (ctx) => {
         skeleton: document.querySelectorAll("#page-body .skeleton").length,
         spinmask: document.querySelectorAll("#page-body .lt-spinmask").length,
         refetch: body.classList.contains("lt-refetch"),
+        inert: body.inert,
         busy: body.getAttribute("aria-busy"),
         empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
         rows: document.querySelectorAll("#page-body table tbody tr").length,
@@ -559,6 +560,323 @@ module.exports = async (ctx) => {
           && typeof after.empty === "string" && after.empty.length > 0 && after.banner === "none",
         JSON.stringify({ ready, held, settled, before: brief(before), during, after: brief(after) }));
     }
+    // ---- 加载助手收尾：重取期间键盘进不来 / 后退或前进回到本页时页面重验 / 401 早退那一帧在恢复时补跑 / 转圈与光标 ----
+    // 合成恢复 = 页面上派发带 persisted 的 pageshow（套件缺省的浏览器里 bfcache 是关着的）；真实的往返另起一个浏览器量，排在最后
+    const restore = (pg, persisted = true) =>
+      pg.evaluate((p) => { dispatchEvent(new PageTransitionEvent("pageshow", { persisted: p })); }, persisted);
+    // 数页面上路径匹配 re 的请求——一次重验 = 那条读多发一次
+    const countGets = (pg, re) => {
+      const c = { n: 0 };
+      c.on = (r) => { if (re.test(r.url())) c.n += 1; };
+      pg.on("request", c.on);
+      c.off = () => pg.off("request", c.on);
+      return c;
+    };
+    // 焦点读数：先把焦点放到 startSel（页面主体之外、排在它前面的一个控件），再对页面主体里的第一个按钮 focus()——页面主体
+    // 带 inert 时聚焦不生效；最后从 startSel 起连按 Tab，数焦点落进页面主体的次数
+    const focusProbe = async (pg, startSel, presses = 6) => {
+      const first = await pg.evaluate((sel) => {
+        const body = document.querySelector("#page-body");
+        document.querySelector(sel).focus();
+        const startedOutside = !body.contains(document.activeElement);
+        document.querySelector("#page-body button").focus();
+        return { startedOutside, focusInside: body.contains(document.activeElement) };
+      }, startSel);
+      await pg.evaluate((sel) => { document.querySelector(sel).focus(); }, startSel);
+      let landed = 0;
+      for (let i = 0; i < presses; i++) {
+        await pg.keyboard.press("Tab");
+        if (await pg.evaluate(() => document.querySelector("#page-body").contains(document.activeElement))) landed += 1;
+      }
+      return { ...first, tabLandedInside: landed };
+    };
+
+    // I1 重取期间键盘进不来：筛选提交起重读、重读被扣住——页面主体带 inert：对它里面的按钮 focus() 不生效、从页头按钮起
+    // 连按 Tab 焦点不落进去；放行之后 inert 撤掉、聚焦照常。（「原来在里面的焦点被移走」不拿来当断言：重读开头的重渲染
+    // 本来就换掉了整个页面主体，里面的控件连同焦点一起没了——修前修后都成立）
+    {
+      await lpage.goto(base + "/app/memories");
+      const ready = await lvLoaded(lpage);
+      await drain(lpage);
+      const before = await lv(lpage);
+      const hold = await holdNext(lpage, /\/api\/memories\?/);
+      await lpage.evaluate(() => {
+        document.querySelector("#filter-form input, #filter-form select").focus();
+        document.querySelector("#filter-form").requestSubmit();
+      });
+      const held = await until(() => hold.gate.held);
+      const during = await lv(lpage);
+      const probe = await focusProbe(lpage, ".lt-pagehead .actions button");
+      hold.gate.release();
+      const settled = await lvQuiet(lpage);
+      await drain(lpage);
+      const after = await lv(lpage);
+      const probeAfter = await focusProbe(lpage, ".lt-pagehead .actions button");
+      await hold.undo();
+      check("重取期间键盘进不来：memories——重读被扣住时页面主体带 inert：里面的按钮聚焦不了、从页头按钮起连按 Tab 焦点不落进去；放行之后 inert 撤掉、聚焦照常",
+        ready && before.rows > 0 && held && during.inert && during.refetch && during.busy === "true"
+          && during.skeleton === 0 && during.rows === before.rows
+          && probe.startedOutside && !probe.focusInside && probe.tabLandedInside === 0
+          && settled && !after.inert && !after.refetch && probeAfter.focusInside && after.rows === before.rows && after.banner === "none",
+        JSON.stringify({ ready, held, during, probe, settled, after, probeAfter }));
+    }
+    // I1 记忆详情页一条：置顶开关触发重读、行读被扣住——同样的读数（详情页的页头没有按钮时从顶栏的语言按钮起按）
+    {
+      const dpage = await newPage(browser, "detail-inert");
+      await dpage.goto(base + `/?token=${rootTok}`);
+      await dpage.waitForSelector(".lt-sider nav");
+      const ivRow = await mk("重取期间键盘进不来 · 详情页");
+      const ivPath = `/api/memories/${ivRow}`;
+      await dpage.goto(base + `/app/memories/detail?id=${ivRow}`);
+      const ready = await lvLoaded(dpage);
+      await drain(dpage);
+      const start = ".lt-pagehead .actions button, .lt-header #btn-lang";
+      const hold = await holdNext(dpage, ivPath);
+      await dpage.evaluate(() => {
+        const pin = document.querySelector("#page-body .actions-row #btn-pin");
+        pin.focus();
+        pin.click();
+      });
+      const held = await until(() => hold.gate.held);
+      const during = await lv(dpage);
+      const probe = await focusProbe(dpage, start);
+      hold.gate.release();
+      const settled = await lvQuiet(dpage);
+      await drain(dpage);
+      const after = await lv(dpage);
+      const probeAfter = await focusProbe(dpage, start);
+      await hold.undo();
+      check("重取期间键盘进不来：记忆详情页——置顶开关触发的重读被扣住时页面主体带 inert：里面的按钮聚焦不了、连按 Tab 焦点不落进去；放行之后 inert 撤掉、聚焦照常",
+        ready && held && during.inert && during.refetch && during.skeleton === 0
+          && probe.startedOutside && !probe.focusInside && probe.tabLandedInside === 0
+          && settled && !after.inert && !after.refetch && probeAfter.focusInside && after.banner === "none",
+        JSON.stringify({ ready, held, during, probe, settled, after, probeAfter }));
+      await api(ivPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
+      await dpage.context().close();
+    }
+
+    // I2 恢复后重验：persisted: false 的 pageshow（首次加载那一次也是它）不起重读；persisted: true 让页面把自己的加载重跑一遍——
+    // 扣住的主读发生、旧行加遮罩留在屏上；放行之后落地，遮罩与 inert 撤掉
+    {
+      await lpage.goto(base + "/app/memories");
+      const ready = await lvLoaded(lpage);
+      await drain(lpage);
+      const before = await lv(lpage);
+      const gets = countGets(lpage, /\/api\/memories\?/);
+      await restore(lpage, false);
+      const quiet = await until(() => gets.n > 0, 600); // 600 毫秒内没有新读 → false
+      const hold = await holdNext(lpage, /\/api\/memories\?/);
+      await restore(lpage);
+      const held = await until(() => hold.gate.held);
+      const during = await lv(lpage);
+      hold.gate.release();
+      const settled = await lvQuiet(lpage);
+      await drain(lpage);
+      const after = await lv(lpage);
+      await hold.undo();
+      gets.off();
+      check("恢复后重验：memories——persisted: false 的 pageshow 不起重读；persisted: true 起一次重读——扣住期间旧行加遮罩留在屏上（inert 在），放行之后落地、遮罩与 inert 撤掉",
+        ready && before.rows > 0 && !quiet && held && gets.n === 1 && during.refetch && during.inert && during.skeleton === 0
+          && during.rows === before.rows && settled && !after.refetch && !after.inert && after.rows === before.rows && after.banner === "none",
+        JSON.stringify({ ready, quiet, held, gets: gets.n, during, settled, after }));
+    }
+    // I2 会话详情页一条：提炼产出卡是在主卡之后另取的——恢复之后跟着主卡一起重取（那条读恰多发一次），主卡还在、没有横幅
+    {
+      const tpage = await newPage(browser, "detail-restore");
+      await tpage.goto(base + `/?token=${rootTok}`);
+      await tpage.waitForSelector(".lt-sider nav");
+      const trList = await api("/api/transcripts?limit=5&offset=0");
+      const trId = Array.isArray(trList.json) ? trList.json[0]?.id ?? null : null;
+      await tpage.goto(base + `/app/transcripts/detail?id=${encodeURIComponent(trId ?? "")}`);
+      const ready = await lvLoaded(tpage);
+      await drain(tpage);
+      const mainCard = () => tpage.evaluate(() => !!document.querySelector("#page-body .mem-detail"));
+      const mainBefore = await mainCard();
+      const gets = countGets(tpage, /\/api\/memories\?source=/);
+      await restore(tpage, false);
+      const quiet = await until(() => gets.n > 0, 600);
+      await restore(tpage);
+      const refetched = await until(() => gets.n >= 1);
+      const settled = await lvQuiet(tpage);
+      await drain(tpage);
+      const after = await lv(tpage);
+      const mainAfter = await mainCard();
+      gets.off();
+      check("恢复后重验：会话详情页——persisted: false 不起重读；persisted: true 之后提炼产出卡跟着主卡重取（那条读恰多发一次），主卡还在、没有横幅",
+        !!trId && ready && mainBefore && !quiet && refetched && gets.n === 1 && settled && mainAfter
+          && after.skeleton === 0 && !after.inert && after.banner === "none",
+        JSON.stringify({ hasId: !!trId, ready, mainBefore, quiet, refetched, gets: gets.n, settled, mainAfter, after }));
+      await tpage.context().close();
+    }
+
+    // I3 401 早退的那一帧在恢复时补跑（合成恢复；真实的往返在下面另一个浏览器上）。跳转被用户中止 = 卸载前对话框弹出即取消，
+    // 文档留着。两种帧——首次加载答 401 停在骨架上；重取答 401 停在「旧行加遮罩」上（带 inert）
+    {
+      await lpage.goto(base + `/?token=${rootTok}`);
+      await lpage.waitForSelector(".lt-sider nav");
+      allow4xx.add("/api/users");
+      // 主读先扣着：等页面把卸载前对话框备好，再放行答 401
+      const hold = await holdNext(lpage, "/api/users", 401);
+      lpage.goto(base + "/app/users", { waitUntil: "commit" }).catch(() => {});
+      const held = await until(() => hold.gate.held);
+      const skeleton = await lv(lpage);
+      const arm = await armUnload(lpage);
+      hold.gate.release();
+      const dialog = await until(() => arm.came() > 0);
+      const frame = await lv(lpage);
+      await hold.undo();
+      const gets = countGets(lpage, /\/api\/users(\?|$)/);
+      await restore(lpage);
+      const landed = await lvLoaded(lpage);
+      await drain(lpage);
+      const after = await lv(lpage);
+      gets.off();
+      await arm.undo();
+      allow4xx.delete("/api/users");
+      check("401 早退的那一帧在恢复时补跑：首次加载（users）——跳转被卸载前对话框拦下时停在骨架上（没有空态、没有横幅）；带 persisted 的 pageshow 之后骨架换成内容",
+        held && dialog && skeleton.skeleton > 0 && frame.skeleton > 0 && frame.rows === 0 && frame.empty === null && frame.banner === "none"
+          && landed && gets.n === 1 && after.skeleton === 0 && after.rows > 0 && !after.inert && after.banner === "none",
+        JSON.stringify({ held, dialog, skeleton, frame, landed, gets: gets.n, after }));
+    }
+    {
+      await lpage.goto(base + "/app/memories");
+      const ready = await lvLoaded(lpage);
+      await drain(lpage);
+      const before = await lv(lpage);
+      allow4xx.add("/api/memories");
+      const undo = await unauthGets(lpage, /\/api\/memories\?/);
+      const arm = await armUnload(lpage);
+      await submit("#filter-form");
+      const dialog = await until(() => arm.came() > 0);
+      const frame = await lv(lpage);
+      await undo();
+      const gets = countGets(lpage, /\/api\/memories\?/);
+      await restore(lpage);
+      const landed = await lvQuiet(lpage);
+      await drain(lpage);
+      const after = await lv(lpage);
+      gets.off();
+      await arm.undo();
+      allow4xx.delete("/api/memories");
+      check("401 早退的那一帧在恢复时补跑：重取（memories）——跳转被卸载前对话框拦下时旧行加遮罩留在屏上（带 inert、没有空态、没有横幅）；带 persisted 的 pageshow 之后重读落地，遮罩与 inert 撤掉",
+        ready && before.rows > 0 && dialog && frame.rows === before.rows && frame.refetch && frame.inert && frame.skeleton === 0
+          && frame.empty === null && frame.banner === "none"
+          && landed && gets.n === 1 && after.rows === before.rows && !after.refetch && !after.inert && after.banner === "none",
+        JSON.stringify({ ready, dialog, before, frame, landed, gets: gets.n, after }));
+    }
+
+    // I4 转圈与光标：矮视口（高 160）下的长页面，重读被扣住、滚到页尾——转圈画在伪元素上、固定定位，盒的中心落在视口里；
+    // 指针落点（页面主体置 inert 之后命中穿到内容区）上的光标是 progress。夹具前提一并断言：转圈若还按页面主体的盒子居中
+    // （改固定定位之前），滚到页尾之后它的中心在视口之外——页面不够长的话两种定位都落在视口里，这条断言分不出来
+    {
+      const spage = await newPage(browser, "list-refetch-view", { viewport: { width: 1280, height: 160 } });
+      await spage.goto(base + `/?token=${rootTok}`);
+      await spage.waitForSelector(".lt-sider nav");
+      await spage.goto(base + "/app/memories");
+      const ready = await lvLoaded(spage);
+      await drain(spage);
+      const hold = await holdNext(spage, /\/api\/memories\?/);
+      await spage.evaluate(() => {
+        document.querySelector("#filter-form").requestSubmit();
+        scrollTo(0, document.documentElement.scrollHeight);
+      });
+      const held = await until(() => hold.gate.held);
+      // 伪元素的盒只能经 CDP 取：DOM.getBoxModel 给视口坐标下的四个角
+      const cdp = await spage.context().newCDPSession(spage);
+      const doc = await cdp.send("DOM.getDocument");
+      const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: doc.root.nodeId, selector: "#page-body" });
+      const { node } = await cdp.send("DOM.describeNode", { nodeId, depth: 1 });
+      const spin = node.pseudoElements?.find((p) => p.pseudoType === "before")?.nodeId ?? 0;
+      const box = spin ? (await cdp.send("DOM.getBoxModel", { nodeId: spin })).model.content : null;
+      await cdp.detach();
+      const view = await spage.evaluate(() => {
+        const body = document.querySelector("#page-body");
+        const r = body.getBoundingClientRect();
+        const el = document.elementFromPoint(r.x + r.width / 2, innerHeight / 2);
+        return {
+          scrollY, height: document.documentElement.scrollHeight, bodyH: r.height, refetch: body.classList.contains("lt-refetch"),
+          hit: el ? { el: el.id || el.className.split(" ")[0] || el.tagName, cursor: getComputedStyle(el).cursor } : null,
+        };
+      });
+      hold.gate.release();
+      await lvQuiet(spage);
+      await drain(spage);
+      await hold.undo();
+      await spage.context().close();
+      const cx = box ? (box[0] + box[4]) / 2 : null;
+      const cy = box ? (box[1] + box[5]) / 2 : null;
+      // 滚到页尾时页面主体的下沿在视口底上方 24 像素（内容区的内边距）：按它的盒子居中的话，转圈中心的纵坐标是 (160 − 24) − 高度的一半
+      const centeredInBody = 160 - 24 - view.bodyH / 2;
+      check("转圈与光标：矮视口（高 160）下的长页面滚到页尾、重读被扣住——转圈（固定定位的伪元素）的中心落在视口里（按页面主体盒子居中的话在视口之外）；指针落点上的光标是 progress",
+        ready && held && view.height > 600 && view.scrollY > 0 && view.refetch && !!box && centeredInBody < 0
+          && cx > 0 && cx < 1280 && cy > 0 && cy < 160 && view.hit?.el === "lt-content" && view.hit?.cursor === "progress",
+        JSON.stringify({ ready, held, ...view, 按盒子居中的纵坐标: centeredInBody, spinCenter: box ? [cx, cy] : null }));
+    }
+
+    // 真实的 bfcache 往返（另一个浏览器，见 harness 的 bfcacheBrowser）：列表页 → 离开（整页导航）→ 后退。恢复出来的是离开前的
+    // 那份文档（标记变量还在、pageshow.persisted = true），页面自己重验——主读恰重发一次、旧行留到落地、遮罩与 inert 撤掉
+    {
+      const bfc = await bfcacheBrowser("list-bfcache");
+      if (bfc) {
+        try {
+          const bpage = await newPage(bfc, "list-bfcache");
+          // 恢复标记写进 sessionStorage：401 帧恢复之后页面随即重验、再去登录页，window 上的变量活不过那一次导航
+          await bpage.addInitScript(() => {
+            window.__ps = [];
+            addEventListener("pageshow", (e) => {
+              window.__ps.push(!!e.persisted);
+              if (e.persisted) sessionStorage.setItem("__ltUiVerifyRestored", "1");
+            });
+          });
+          await bpage.goto(base + `/?token=${rootTok}`);
+          await bpage.waitForSelector(".lt-sider nav");
+          await bpage.goto(base + "/app/memories");
+          const ready = await lvLoaded(bpage);
+          await drain(bpage);
+          await bpage.evaluate(() => { window.__mark = 1; });
+          const before = await lv(bpage);
+          const gets = countGets(bpage, /\/api\/memories\?/);
+          await bpage.goto(base + "/app/profile");
+          const left = await bpage.waitForFunction(() => location.pathname === "/app/profile" && !!document.querySelector("#page-body")?.children.length, null, { timeout: 8000 }).then(() => true, () => false);
+          await drain(bpage);
+          // bfcache 恢复出来的那一帧不触发 load——只等到 commit
+          await bpage.goBack({ waitUntil: "commit", timeout: 8000 }).catch(() => {});
+          const shown = await bpage.waitForFunction(() => window.__ps?.at(-1) === true, null, { timeout: 8000 }).then(() => true, () => false);
+          const settled = shown ? await lvQuiet(bpage) : false;
+          await drain(bpage);
+          const st = await bpage.evaluate(() => ({ path: location.pathname, mark: window.__mark ?? null })).catch(() => null);
+          const after = await lv(bpage);
+          gets.off();
+          check("bfcache 真实往返：列表页 → 离开 → 后退——恢复的是离开前的那份文档（pageshow.persisted = true），页面自己重验：主读恰重发一次、旧行留到落地、遮罩与 inert 撤掉",
+            ready && left && shown && settled && st?.path === "/app/memories" && st?.mark === 1 && gets.n === 1
+              && after.rows === before.rows && !after.refetch && !after.inert && after.skeleton === 0 && after.banner === "none",
+            JSON.stringify({ ready, left, shown, settled, ...st, gets: gets.n, before, after }));
+
+          // 401 早退的那一帧：清 cookie → 重读答 401 → 落到登录页 → 后退——恢复出来的是带遮罩与 inert 的旧行帧，页面重验时
+          // 再答 401、再去登录页（修前停在这一帧上：遮罩不撤、点不动）
+          allow4xx.add("/api/memories");
+          allow4xx.add("/api/stats");
+          await bpage.context().clearCookies();
+          await bpage.evaluate(() => { document.querySelector("#filter-form").requestSubmit(); });
+          const landed = await bpage.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 }).then(() => true, () => false);
+          await bpage.evaluate(() => sessionStorage.removeItem("__ltUiVerifyRestored"));
+          const gets2 = countGets(bpage, /\/api\/memories\?/);
+          await bpage.goBack({ waitUntil: "commit", timeout: 8000 }).catch(() => {});
+          const again = await bpage.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 }).then(() => true, () => false);
+          const shown2 = await bpage.evaluate(() => sessionStorage.getItem("__ltUiVerifyRestored") === "1").catch(() => false);
+          await drain(bpage);
+          allow4xx.delete("/api/memories");
+          allow4xx.delete("/api/stats");
+          gets2.off();
+          check("bfcache 真实往返·401 帧：清 cookie → 重读答 401 → 登录页 → 后退——恢复出那一帧之后页面自己重验，再答 401、再去登录页（不停在带遮罩的旧行帧上）",
+            landed && shown2 && again && gets2.n === 1,
+            JSON.stringify({ landed, shown2, again, gets: gets2.n, path: new URL(bpage.url()).pathname }));
+        } finally {
+          await bfc.close();
+        }
+      }
+    }
+
     await lpage.context().close();
   }
 
@@ -588,21 +906,22 @@ module.exports = async (ctx) => {
         empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
         banner: document.querySelector("#lt-alert")?.style.display ?? "",
         bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
-        // 置顶按钮中心的命中落在谁身上：遮罩挡住指针时是 #page-body（伪元素算在宿主上），没有遮罩时是按钮自己；按钮不在时 null
+        // 置顶按钮中心的命中落在谁身上（el = id 或首个 class 或标签名，cursor = 它上面的光标）：遮罩期间页面主体带 inert，命中不在
+        // 页面主体里——穿到它的父级（内容区 .lt-content），光标是忙碌光标；没有遮罩时命中的是按钮自己；按钮不在时 null
         hit: (() => {
           const b = document.querySelector("#page-body .actions-row #btn-pin");
           if (!b) return null;
           const r = b.getBoundingClientRect();
           const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-          return el ? (el.id || el.tagName) : null;
+          return el ? { el: el.id || el.className.split(" ")[0] || el.tagName, cursor: getComputedStyle(el).cursor } : null;
         })(),
       };
     });
     await dpage.addInitScript(snapScript()); // 卸载前的画面快照：段内注册一次，之后的每个导航都带
 
     // 重取不画骨架：置顶开关触发一次重读，行读被扣住——取数期间旧行留在屏上（不是骨架），页面主体带重取的
-    // 遮罩与转圈（lt-refetch + aria-busy）、没有空态与横幅，遮罩挡住指针——置顶按钮中心的命中落在 #page-body 上
-    // （没有遮罩时命中的是按钮自己）；放行之后遮罩撤掉、置顶标注跟到页面上
+    // 遮罩与转圈（lt-refetch + aria-busy）、没有空态与横幅，页面主体挡住指针——置顶按钮中心的命中不在页面主体里、穿到它的父级（内容区 .lt-content）上
+    // （光标是 progress；没有遮罩时命中的是按钮自己）；放行之后遮罩撤掉、置顶标注跟到页面上
     const rkRow = await mk("重取不画骨架 · 页面仍有旧行");
     const rkPath = `/api/memories/${rkRow}`;
     await openDetail(rkRow);
@@ -619,10 +938,10 @@ module.exports = async (ctx) => {
     const rkAfter = await refetchView();
     await rkHold.undo();
     const rkPin = (await api(rkPath)).json.pinned;
-    check("详情页重取：取数期间旧行留在屏上——不是骨架，页面主体带重取遮罩与转圈（lt-refetch + aria-busy），没有空态与横幅",
+    check("详情页重取：取数期间旧行留在屏上——不是骨架，页面主体带重取遮罩与转圈（lt-refetch + aria-busy），没有空态与横幅，指针进不来（命中穿到内容区、光标是 progress）",
       rkHeld && rkDuring.row && rkDuring.skeleton === 0 && rkDuring.refetch && rkDuring.busy === "true"
         && rkDuring.spin === "antspin" && rkDuring.empty === null && rkDuring.banner === "none"
-      && rkDuring.hit === "page-body",
+      && rkDuring.hit?.el === "lt-content" && rkDuring.hit?.cursor === "progress",
       JSON.stringify({ held: rkHeld, ...rkDuring }));
     check("详情页重取：取数落定之后遮罩撤掉、置顶标注跟到页面上",
       rkSettled && !rkAfter.refetch && rkAfter.busy === null && rkAfter.row && rkAfter.skeleton === 0 && rkPin === true,

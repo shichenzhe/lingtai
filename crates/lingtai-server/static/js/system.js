@@ -2,7 +2,7 @@
 // 分组小表，各行显示本地化名称、标识符进悬停提示）+ 备份快照卡
 // （GET /api/system/backup 清单 + 保留上限 + 最近成功）。模型接入的修改
 // 在「系统设置」页，本页只读。非超管 403 走 guard 横幅既有形态。
-import { $, api, esc, init, relAt, loadScopeNames, loadView, scopeHtml } from "./common.js";
+import { $, api, esc, init, relAt, loadScopeNames, loadView, scopeHtml, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { loading: false, cfg: null, backup: null, loadError: null };
@@ -168,3 +168,4 @@ async function reload() {
 app.actions.innerHTML = `<a class="lt-btn" href="/app/settings">${t("system.btn.settings")}</a>`;
 
 reload();
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍

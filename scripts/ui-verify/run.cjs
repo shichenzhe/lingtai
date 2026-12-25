@@ -246,7 +246,7 @@ async function sweepStatic({ base, check, staticDir, form }) {
 }
 
 /** 浏览器夹具：建上下文（zh-CN + 记录报错 + 捕获 cytoscape 实例）与 REST 助手。 */
-function makeHarness({ browser, base, check }) {
+function makeHarness({ browser, base, check, chromium }) {
   const errors = {};
   /** 脚本故意触发的负向用例（期望 4xx）路径——不计入「无 4xx」。 */
   const allow4xx = new Set();
@@ -395,18 +395,56 @@ function makeHarness({ browser, base, check }) {
     return () => page.unroute(toMatch(path), handler);
   };
 
-  /** 扣住 page 上一个路径的下一次 GET（之后原样放行）；「已扣住」看页面外的 gate.held。 */
-  const holdNext = async (page, path) => {
+  /** 扣住 page 上一个路径的下一次 GET；「已扣住」看页面外的 gate.held。放行时原样通过——给了 status 就改写成那个应答（`{}` 体）：
+   *  造「首次加载答 401、跳转被用户中止」的那一帧，要先把主读扣着、等页面把卸载前对话框备好再放。 */
+  const holdNext = async (page, path, status = 0) => {
     const gate = { held: false, release: null };
     const open = new Promise((r) => { gate.release = r; });
     const handler = async (route) => {
       if (route.request().method() !== "GET" || gate.held) return route.continue();
       gate.held = true;
       await open;
+      if (status) return route.fulfill({ status, contentType: "application/json", body: "{}" });
       await route.continue();
     };
     await page.route(toMatch(path), handler);
     return { gate, undo: () => page.unroute(toMatch(path), handler) };
+  };
+
+  /** 备好卸载前对话框：在当前文档上登记 beforeunload、在页面上点一下拿用户激活（没有它 Chromium 不出这个对话框）。之后页面
+   *  发起的导航——读答 401 的跳转——弹出对话框即取消，等于用户按 Esc 的那一帧，文档留着；came() 是弹过的次数。只能登记在
+   *  当前文档上（addInitScript 会让离开上一页时也弹框、导航被中止）。流程末尾 undo()。 */
+  const armUnload = async (page) => {
+    let came = 0;
+    const onDialog = (d) => { came += 1; d.dismiss().catch(() => {}); };
+    page.on("dialog", onDialog);
+    await page.evaluate(() => {
+      window.__ltUiVerifyUnload = (e) => { e.preventDefault(); e.returnValue = ""; };
+      addEventListener("beforeunload", window.__ltUiVerifyUnload);
+    });
+    await page.mouse.click(700, 12); // 顶栏的空白处
+    return {
+      came: () => came,
+      undo: async () => {
+        await page.evaluate(() => removeEventListener("beforeunload", window.__ltUiVerifyUnload)).catch(() => {});
+        page.off("dialog", onDialog);
+      },
+    };
+  };
+
+  /** 按需再起一个浏览器——bfcache 开着的那个：playwright-core 给 Chromium 的默认开关里有 --disable-back-forward-cache，这里摘掉它、
+   *  用完整 Chromium 的新无头模式（headless shell 的往返不走缓存）。只有量「后退 / 前进回到本页」真实往返的流程用它，套件缺省的
+   *  浏览器照旧。起不来回 null，原因记进 errors[key]（收尾断言为空时响亮红，不静默跳过）；流程末尾由调用方关掉。 */
+  const bfcacheBrowser = async (key) => {
+    try {
+      return await chromium.launch({
+        ...(process.env.LINGTAI_UI_CHROMIUM ? { executablePath: process.env.LINGTAI_UI_CHROMIUM } : { channel: "chromium" }),
+        ignoreDefaultArgs: ["--disable-back-forward-cache"],
+      });
+    } catch (e) {
+      (errors[key] ??= []).push("bfcache 浏览器起不来：" + String((e && e.message) || e).slice(0, 300));
+      return null;
+    }
   };
 
   /** 卸载前画面快照的脚本文本（page.addInitScript 用；一段流程里注册一次，之后的每个导航都带）。读答 401 时 api() 立刻跳登录，
@@ -449,7 +487,7 @@ function makeHarness({ browser, base, check }) {
     return { landed, snap };
   };
 
-  return { errors, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401 };
+  return { errors, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser };
 }
 
 async function main() {
@@ -548,7 +586,7 @@ async function main() {
           sandbox: form === "shipped" ? sandboxInfo.sb : null,
           oauth: suite === "oauth",
         });
-        const harness = makeHarness({ browser, base, check });
+        const harness = makeHarness({ browser, base, check, chromium });
         try {
           await serve.start();
           if (suite === "pages") await sweepStatic({ base, check, staticDir, form });

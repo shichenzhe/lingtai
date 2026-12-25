@@ -144,13 +144,18 @@ export const loadView = (state, skeleton) => {
   if (state.loadError && !state.loaded) return emptyState(state.loadError);
   return null;
 };
+// 后退 / 前进回到本页（bfcache 恢复）：恢复出来的是离开前的那一帧——数据可能已旧，401 早退的那一次加载也停在跳转之前。
+// 让页面把自己的加载重跑一遍；一份文档只登记一次
+export const refetchOnRestore = (reload) =>
+  addEventListener("pageshow", (e) => { if (e.persisted) reload(); });
 /* 错误横幅：写文案并显示——加载助手 load 与动作包装 guard 共用 */
 export const banner = (msg) => {
   const el = $("lt-alert");
   el.querySelector("[data-text]").textContent = msg;
   el.style.display = "flex";
 };
-// 页面取数：首次加载画骨架，重取（成功加载过之后）留着旧行到新数据来——页面主体盖一层轻遮罩与转圈。
+// 页面取数：首次加载画骨架，重取（成功加载过之后）留着旧行到新数据来——页面主体盖一层轻遮罩与转圈、置 inert
+// （遮罩挡指针、inert 挡键盘与读屏；侧栏、顶栏与横幅在页面主体之外，重取期间照常可用）。
 // fn 返回的对象只在这一次仍是最近一次加载时才并入 state：连点起的两次重读里先起的那次，连同它的
 // 错误一起丢弃——fn 要这份保护就把结果返回出来，别直接写 state。fn 抛出时记下错误、复位并重渲染
 // （没有行出空态，有旧行留着旧行，原因在横幅里）；401 正在跳登录：画面与横幅都不动。回这次加载有没有落地
@@ -160,6 +165,7 @@ export const load = async (state, render, fn) => {
   if (state.loaded) {
     body.classList.add("lt-refetch");
     body.setAttribute("aria-busy", "true");
+    body.inert = true;
   } else {
     state.loading = true;
   }
@@ -168,6 +174,7 @@ export const load = async (state, render, fn) => {
   const settle = () => {
     body.classList.remove("lt-refetch");
     body.removeAttribute("aria-busy");
+    body.inert = false;
     state.loading = false;
     render();
   };

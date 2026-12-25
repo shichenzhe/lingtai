@@ -2639,9 +2639,9 @@ fn list_pages_load_through_the_shared_helper() {
     }
 }
 
-/// 共用加载助手的重取行为：重取留旧行（`#page-body` 加 `lt-refetch` 与 `aria-busy`）、过期的完成连同
+/// 共用加载助手的重取行为：重取留旧行（`#page-body` 加 `lt-refetch`、`aria-busy` 与 `inert`）、过期的完成连同
 /// 错误一起丢弃、401 不落地；页面把取数结果返回给助手并入而不是直接写 `state`。深语义见
-/// `docs/specs/2026-12-24-shared-load-reload.md` §二——这里只钉改变画面的字面。
+/// `docs/specs/2026-12-24-shared-load-reload.md` §二与 `docs/specs/2026-12-25-list-pages-load.md` §二-5——这里只钉改变画面的字面。
 #[test]
 fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
@@ -2656,16 +2656,16 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "每次加载取一个新序号——过期的完成靠它认出来",
         ),
         (
-            "if (state.loaded) {\n    body.classList.add(\"lt-refetch\");\n    body.setAttribute(\"aria-busy\", \"true\");\n  } else {\n    state.loading = true;\n  }\n",
-            "重取留旧行：只给页面主体加 lt-refetch 与 aria-busy，不置 loading（置了页面就画骨架）",
+            "if (state.loaded) {\n    body.classList.add(\"lt-refetch\");\n    body.setAttribute(\"aria-busy\", \"true\");\n    body.inert = true;\n  } else {\n    state.loading = true;\n  }\n",
+            "重取留旧行：只给页面主体加 lt-refetch、aria-busy 与 inert，不置 loading（置了页面就画骨架）",
         ),
         (
             "$(\"lt-alert\").style.display = \"none\";\n  render();\n",
             "每次加载开头清掉上一次的横幅——不经 guard 的重读（弹框提交之后）读成了，上一次失败的横幅不能还挂着",
         ),
         (
-            "body.classList.remove(\"lt-refetch\");\n    body.removeAttribute(\"aria-busy\");\n    state.loading = false;\n    render();\n",
-            "落地时撤掉重取遮罩、复位并重渲染",
+            "body.classList.remove(\"lt-refetch\");\n    body.removeAttribute(\"aria-busy\");\n    body.inert = false;\n    state.loading = false;\n    render();\n",
+            "落地时撤掉重取遮罩、解掉 inert、复位并重渲染",
         ),
         (
             "if (e.status === 401 || seq !== state.loadSeq) return false;\n    state.loadError = e;\n",
@@ -2770,11 +2770,63 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "重取遮罩",
         ),
         (
-            ".lt-refetch::before {\n  content: \"\"; position: absolute; inset: 0; margin: auto; z-index: 1;\n",
-            "重取转圈",
+            ".lt-refetch::before {\n  content: \"\"; position: fixed; inset: 0; margin: auto; z-index: 1;\n",
+            "重取转圈——固定定位、以视口居中（改回 absolute 就落在首屏之外）",
+        ),
+        (
+            ".lt-content:has(> .lt-refetch) {\n  cursor: progress;\n}\n",
+            "重取期间的忙碌光标——页面主体置了 inert 之后遮罩不再是命中落点，光标挂在内容区上",
         ),
     ] {
         assert!(css.contains(marker), "{why}（字面标记：改写时同步这里）");
+    }
+}
+
+/// 后退 / 前进回到本页（bfcache 恢复）：`refetchOnRestore` 只在带 `persisted` 的 `pageshow` 上调页面的加载函数；接了加载助手的
+/// 十七个页面模块各登记恰一处。深语义见 `docs/specs/2026-12-25-list-pages-load.md` §二-5——这里只钉判据与登记。
+#[test]
+fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    assert!(
+        common.contains(
+            "export const refetchOnRestore = (reload) =>\n  addEventListener(\"pageshow\", (e) => { if (e.persisted) reload(); });\n"
+        ),
+        "恢复后重验的登记助手须只认带 persisted 的 pageshow——首次加载那一次也发 pageshow、不带 persisted（字面标记：改写时同步这里）"
+    );
+    // 检索页的加载函数叫 run，其余十六个模块是 reload
+    for (file, call) in [
+        ("acl.js", "reload"),
+        ("audit.js", "reload"),
+        ("entities.js", "reload"),
+        ("handoffs.js", "reload"),
+        ("memories.js", "reload"),
+        ("profile.js", "reload"),
+        ("review.js", "reload"),
+        ("search.js", "run"),
+        ("stats.js", "reload"),
+        ("system.js", "reload"),
+        ("transcripts.js", "reload"),
+        ("users.js", "reload"),
+        ("webhooks.js", "reload"),
+        ("memory-detail.js", "reload"),
+        ("transcript-detail.js", "reload"),
+        ("handoff-detail.js", "reload"),
+        ("user-detail.js", "reload"),
+    ] {
+        let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
+        assert!(
+            src.contains(&format!("refetchOnRestore({call});")),
+            "{file} 须登记恢复后重验——漏了，后退回来停在离开前的那一帧（401 早退的那一帧带遮罩与 inert）（字面标记：改写时同步这里）"
+        );
+        assert_eq!(
+            src.matches("refetchOnRestore(").count(),
+            1,
+            "{file} 的恢复后重验只登记一次——多登记一次，恢复时的重读就重发几次"
+        );
+        assert!(
+            src.contains("refetchOnRestore } from \"./common.js\";"),
+            "{file} 须从 common.js 引入 refetchOnRestore"
+        );
     }
 }
 

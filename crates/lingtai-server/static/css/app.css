@@ -576,8 +576,9 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
   animation: antspin .8s linear infinite;
 }
 
-/* 重取期间：旧行留在屏上，盖一层与骨架同色的轻遮罩与转圈——遮罩盖住内容，取数期间页面主体点不到
-   （与骨架期间同义）；转圈画在伪元素上，页面重渲染（重写 #page-body 的 innerHTML）不会把它冲掉 */
+/* 重取期间：旧行留在屏上，盖一层与骨架同色的轻遮罩与转圈——页面主体置 inert，取数期间点不到也聚焦不了
+   （与骨架期间同义）；转圈画在伪元素上，页面重渲染（重写 #page-body 的 innerHTML）不会把它冲掉；转圈固定定位、
+   以视口居中——长页面滚过之后仍在首屏 */
 .lt-refetch {
   position: relative; min-height: 88px;
 }
@@ -587,10 +588,15 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
   border-radius: inherit;
 }
 .lt-refetch::before {
-  content: ""; position: absolute; inset: 0; margin: auto; z-index: 1;
+  content: ""; position: fixed; inset: 0; margin: auto; z-index: 1;
   width: 26px; height: 26px; border-radius: 50%;
   border: 2.5px solid var(--ant-primary-bg-hover); border-top-color: var(--ant-primary);
   animation: antspin .8s linear infinite;
+}
+/* 页面主体置 inert 之后遮罩不再是命中落点（命中穿过 #page-body 落到父级）：忙碌光标挂在内容区上——重取期间鼠标落在
+   内容区里就是它（页头的按钮各有自己的光标）；侧栏、顶栏在内容区之外，照常 */
+.lt-content:has(> .lt-refetch) {
+  cursor: progress;
 }
 .skeleton {
   height: 14px; border-radius: 4px; margin: 12px 0;

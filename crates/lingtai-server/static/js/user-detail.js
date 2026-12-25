@@ -1,7 +1,7 @@
 // 用户详情页（独立路由 /app/users/detail?username=）：账号信息 + 令牌族 + 操作 + 危险区
 // 数据面：GET /api/users + /api/users/{u}/tokens；POST reset-token|disable|enable；
 //        PATCH+DELETE /api/users/{u}；DELETE tokens/{id}；GET export；POST purge
-import { $, api, emptyState, esc, fmtAt, init, message, confirmAction, busy, showSecret, modalForm } from "./common.js";
+import { $, api, emptyState, esc, fmtAt, init, message, confirmAction, busy, showSecret, modalForm, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const username = new URLSearchParams(location.search).get("username") ?? "";
@@ -169,3 +169,4 @@ async function runDanger(kind) {
 }
 
 reload();
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍

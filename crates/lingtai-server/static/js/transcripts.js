@@ -2,7 +2,7 @@
 // 数据面：GET /api/transcripts?q&machine&session_id&project&owner&limit&offset
 //        + X-Total-Count（M113/R7-I②「共 N 条」）
 //        全文 → /app/transcripts/detail?id=（独立路由页）
-import { $, api, apiMeta, esc, init, relAt, loadView, userHtml } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt, loadView, userHtml, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -140,3 +140,4 @@ ${pager}`;
 
 loadUrl();
 reload();
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍

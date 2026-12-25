@@ -3,7 +3,7 @@
 //        + /api/scope-facets（R7-I① scope 下拉单源）+ X-Total-Count（R7-I②）
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
 //        置顶开关：PATCH /api/memories/{id} body {pinned}
-import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, loadView, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, loadView, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -334,3 +334,4 @@ ${pager}`;
 
 loadUrl();
 loadScopeFacets().then(reload);
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍（范围门面已就位，直接重读）

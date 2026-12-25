@@ -1,7 +1,7 @@
 // 搜索首页（AntD 风格静态前端）：hybrid 检索（向量召回 + RRF 融合 + 条件 rerank）
 // 数据面：GET /api/search?q=&type=&scope=&limit=20&offset=（响应包络 {hits, graph_hits?}）
 // R7-E：命中词前端高亮 + type/scope 过滤组合 + offset 翻页；R7-D：URL-as-state
-import { $, api, esc, fmtAt, init, loadScopeNames, loadView, scopeDatalistHtml, scopeHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, loadScopeNames, loadView, scopeDatalistHtml, scopeHtml, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 20;
@@ -163,6 +163,7 @@ const snippet = (body) => {
 };
 
 loadUrl();
+refetchOnRestore(run); // 后退 / 前进回到本页：把自己的加载重跑一遍（没有查询词时 run 早退）
 if (state.q.trim()) run();
 else {
   render();

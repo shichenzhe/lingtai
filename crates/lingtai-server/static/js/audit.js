@@ -6,7 +6,7 @@
 // {events,total,kinds}（kinds = 审计白名单回显：类型下拉只列其中条目）；
 // 名称单源 GET /api/events/kinds。只选分类不带类型时，把该分类下的审计
 // 白名单类型整组作为 kind 多值下发（端点接受逗号多值）。
-import { $, api, esc, init, relAt, actorTitle, kindGroups, kindTitle, loadKindCatalog, loadView, statusName } from "./common.js";
+import { $, api, esc, init, relAt, actorTitle, kindGroups, kindTitle, loadKindCatalog, loadView, statusName, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -208,3 +208,4 @@ ${pager}`;
 }
 
 reload();
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍

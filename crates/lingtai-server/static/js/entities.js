@@ -1,7 +1,7 @@
 // 实体管理面（M100）：scope/q 清单 + 行展开详情（别名 provenance/关系）
 // + 人工补链 / 拆链（误合并纠错）。数据面：/api/entities 四端点
 //（Reader 读 / Writer 补链 / Admin 拆链——门在服务端，UI 按响应呈现）。
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeDatalistHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeDatalistHtml, refetchOnRestore } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], total: 0, loading: false, loadError: null };
@@ -247,3 +247,4 @@ function render() {
 }
 
 reload();
+refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍
