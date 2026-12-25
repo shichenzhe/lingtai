@@ -451,6 +451,22 @@ function makeHarness({ browser, base, check, chromium }) {
     }
   };
 
+  /** 浏览器进程的启动参数（经 CDP 的 SystemInfo.getProcessInfo 取浏览器进程号，再用 ps 读它的命令行）；读不到回 null。
+   *  浏览器不经代理这件事与系统代理状态有关——光看导航通不通分不出启动参数在不在，套件直接读参数。 */
+  const launchArgsOf = async (b) => {
+    if (process.platform === "win32") return null;
+    try {
+      const cdp = await b.newBrowserCDPSession();
+      const info = await cdp.send("SystemInfo.getProcessInfo");
+      await cdp.detach();
+      const pid = info.processInfo.find((p) => p.type === "browser")?.id;
+      if (!pid) return null;
+      return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" }).trim().split(/\s+/).filter(Boolean);
+    } catch {
+      return null;
+    }
+  };
+
   /** 卸载前画面快照的脚本文本（page.addInitScript 用；一段流程里注册一次，之后的每个导航都带）。读答 401 时 api() 立刻跳登录，
    *  跳转之前的那一帧从页面外读不到（文档导航一开始页面就不可求值——探针量的：evaluate 无上限地挂住），也不扣导航；让页面自己
    *  在卸载前（pagehide）把画面写进 sessionStorage，登录页是同源、落地之后读出来。只写这一个键，没有页面主体的文档不写。
@@ -491,7 +507,7 @@ function makeHarness({ browser, base, check, chromium }) {
     return { landed, snap };
   };
 
-  return { errors, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser };
+  return { errors, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser, launchArgsOf };
 }
 
 async function main() {

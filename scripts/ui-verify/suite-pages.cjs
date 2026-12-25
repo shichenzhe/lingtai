@@ -33,7 +33,7 @@ const cyState = (page) =>
   });
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser } = ctx;
+  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf } = ctx;
 
   // ---- A. 未登录面 ----
   const r0 = await fetch(base + "/login", { redirect: "manual" });
@@ -824,11 +824,26 @@ module.exports = async (ctx) => {
         JSON.stringify({ ready, held, ...view, 按盒子居中的纵坐标: centeredInBody, spinCenter: box ? [cx, cy] : null }));
     }
 
+    // 两个浏览器都不经代理（run.cjs 的 NO_PROXY）：系统配了 PAC 而取不到时，完整 Chromium 的首次导航卡在代理解析上。PAC 取得到的
+    // 机器上带不带开关导航都通——流程红绿分不出开关在不在，这里读浏览器进程自己的启动参数（Windows 上没有 ps，不出这两条）
+    if (process.platform !== "win32") {
+      const mainArgs = await launchArgsOf(browser);
+      check("浏览器不经代理：缺省的浏览器带 --no-proxy-server 起来（读浏览器进程的启动参数）",
+        Array.isArray(mainArgs) && mainArgs.includes("--no-proxy-server"),
+        JSON.stringify({ proxy: Array.isArray(mainArgs) ? mainArgs.filter((a) => /proxy/i.test(a)) : null, read: Array.isArray(mainArgs) }));
+    }
+
     // 真实的 bfcache 往返（另一个浏览器，见 harness 的 bfcacheBrowser）：列表页 → 离开（整页导航）→ 后退。恢复出来的是离开前的
     // 那份文档（标记变量还在、pageshow.persisted = true），页面自己重验——主读恰重发一次、旧行留到落地、遮罩与 inert 撤掉
     {
       const bfc = await bfcacheBrowser("list-bfcache");
       if (bfc) {
+        if (process.platform !== "win32") {
+          const bfcArgs = await launchArgsOf(bfc);
+          check("浏览器不经代理：bfcache 开着的那个浏览器带 --no-proxy-server 起来（读浏览器进程的启动参数）",
+            Array.isArray(bfcArgs) && bfcArgs.includes("--no-proxy-server"),
+            JSON.stringify({ proxy: Array.isArray(bfcArgs) ? bfcArgs.filter((a) => /proxy/i.test(a)) : null, read: Array.isArray(bfcArgs) }));
+        }
         const SETUP_FAILED = Symbol("另一个浏览器的导航没有完成");
         const net = { live: new Set(), log: [], at: "登录导航", stuck: "" };
         const N1 = "bfcache 真实往返：列表页 → 离开 → 后退——恢复的是离开前的那份文档（pageshow.persisted = true），页面自己重验：主读恰重发一次、旧行留到落地、遮罩与 inert 撤掉";
