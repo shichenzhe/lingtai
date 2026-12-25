@@ -6,13 +6,13 @@
 // {events,total,kinds}（kinds = 审计白名单回显：类型下拉只列其中条目）；
 // 名称单源 GET /api/events/kinds。只选分类不带类型时，把该分类下的审计
 // 白名单类型整组作为 kind 多值下发（端点接受逗号多值）。
-import { $, api, esc, init, relAt, actorTitle, kindGroups, kindTitle, loadKindCatalog, statusName } from "./common.js";
+import { $, api, esc, init, relAt, actorTitle, kindGroups, kindTitle, loadKindCatalog, loadView, statusName } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
 const state = {
   audited: new Set(), groups: [], domain: "", kind: "", actor: "", since: "", until: "",
-  offset: 0, total: 0, hits: [], loading: false,
+  offset: 0, total: 0, hits: [], loading: false, loadError: null,
 };
 let expanded = null; // 展开行的事件 id
 
@@ -20,7 +20,7 @@ const app = init({
   active: "/app/audit", area: t("nav.group.admin"), crumb: t("nav.audit"),
   title: t("audit.title"),
 });
-const { guard } = app;
+const { load } = app;
 
 // datetime-local 值 → RFC3339（空串/非法省键；半开区间 [since, until)）
 const toIso = (v) => {
@@ -60,15 +60,16 @@ const briefOf = (e) => {
 };
 
 // 分类下拉只列「审计白名单里有类型」的分类；类型选项 = 目录 ∩ 审计白名单
-function syncGroups() {
-  state.groups = kindGroups()
-    .map((g) => ({ ...g, kinds: g.kinds.filter(([k]) => state.audited.has(k)) }))
+function groupsFor(audited) {
+  return kindGroups()
+    .map((g) => ({ ...g, kinds: g.kinds.filter(([k]) => audited.has(k)) }))
     .filter((g) => g.kinds.length);
 }
 
-async function fetchPage() {
+// 取一页：查询参数取调用时的筛选与页码（只选了分类时，按给定的分类清单展开类型——缺省用页面上的）；结果返回给调用方
+async function fetchPage(offset = state.offset, groups = state.groups) {
   const qs = new URLSearchParams();
-  const group = state.domain ? state.groups.find((g) => g.domain === state.domain) : null;
+  const group = state.domain ? groups.find((g) => g.domain === state.domain) : null;
   const kinds = state.kind ? [state.kind] : group ? group.kinds.map(([k]) => k) : [];
   if (kinds.length) qs.set("kind", kinds.join(","));
   if (state.actor.trim()) qs.set("actor", state.actor.trim());
@@ -76,30 +77,21 @@ async function fetchPage() {
   if (since) qs.set("since", since);
   if (until) qs.set("until", until);
   qs.set("limit", String(PAGE));
-  qs.set("offset", String(state.offset));
+  qs.set("offset", String(offset));
   const r = await api(`/api/audit?${qs}`);
-  state.audited = new Set(r.kinds ?? []);
-  syncGroups();
-  state.total = r.total ?? 0;
-  state.hits = r.events ?? [];
+  return { audited: new Set(r.kinds ?? []), total: r.total ?? 0, hits: r.events ?? [] };
 }
 
 async function reload() {
-  state.loading = true;
-  expanded = null;
-  render();
-  await guard(async () => {
-    await Promise.all([fetchPage(), loadKindCatalog()]);
-    syncGroups();
+  await load(state, render, async () => {
+    const [page] = await Promise.all([fetchPage(), loadKindCatalog()]);
+    const groups = groupsFor(page.audited);
     // offset 越界（窗口空但全量非空——筛选收紧/数据淘汰后）回 0 重查
-    if (state.offset > 0 && state.hits.length === 0 && state.total > 0) {
-      state.offset = 0;
-      await fetchPage();
-    }
-    state.loading = false;
-    render();
+    const offset = state.offset > 0 && page.hits.length === 0 && page.total > 0 ? 0 : state.offset;
+    if (offset !== state.offset) Object.assign(page, await fetchPage(offset, groups));
+    expanded = null;
+    return { ...page, offset, groups };
   });
-  if (state.loading) state.loading = false;
 }
 
 // 类型下拉：不带分类 = 全部分组；带分类 = 只列该分类（不再重复「全部类型」
@@ -146,12 +138,12 @@ function render() {
   <button class="lt-btn sm" data-pg="next" ${state.offset + PAGE >= state.total ? "disabled" : ""}>${t("audit.page.next")}</button>
 </div>`;
 
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:92%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("audit.title")}</span>
     <span class="extra lt-tag default no-dot">${t("audit.total", { n: esc(state.total) })}</span></div>
@@ -174,7 +166,6 @@ function render() {
 </div>
 ${pager}`;
 
-  if (state.loading) return; // 骨架态没有工具栏可绑
   // 换分类：只重排类型下拉的选项（不动其它输入框里未提交的值）；当前类型
   // 不在新分类下则清空
   $("audit-domain").onchange = (ev) => {

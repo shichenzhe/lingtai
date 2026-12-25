@@ -130,11 +130,20 @@ export async function proposalApproval({ id, m, stale }) {
   };
 }
 
-/* 加载失败的空态：没有错误对象（URL 没带定位参数、或读成功却没有行）与行读答 404 →「未找到」；
-   其它失败（403 / 5xx / 网络失败）→「加载失败」——原因在顶部横幅里，空态不重复它；行读答 401 在加载助手
-   load 里早退（画面不动、直接跳登录），到不了这里。两句文案由页面用静态键引用传入（键集守卫只认静态引用） */
-export const emptyState = (err, notFound, loadFail) =>
-  `<div class="lt-empty">${(!err || err.status === 404) ? notFound : loadFail}</div>`;
+/* 加载失败的空态：没有错误对象（URL 没带定位参数、或读成功却没有行）与读答 404 →「未找到」，那一句由页面用静态键引用
+   传入（键集守卫只认静态引用）；403 →「无权查看」；其它失败（5xx / 网络失败）→「加载失败」——原因在顶部横幅里，空态
+   不重复它。读答 401 在加载助手 load 里早退（画面不动、直接跳登录），到不了这里。列表页不传「未找到」——列表端点
+   答 404 是路由错，同说「加载失败」 */
+export const emptyState = (err, notFound = t("common.loadfail")) =>
+  `<div class="lt-empty">${(!err || err.status === 404) ? notFound
+    : err.status === 403 ? t("common.noperm") : t("common.loadfail")}</div>`;
+/* 页面主体的加载三态：加载中 → 骨架；首次加载失败（成功加载过之前，没有可留的旧内容）→ 失败空态；其余回 null、页面自己
+   画内容。重取失败时 loadError 照样记着——旧内容留屏、原因在横幅里，不出空态 */
+export const loadView = (state, skeleton) => {
+  if (state.loading) return skeleton;
+  if (state.loadError && !state.loaded) return emptyState(state.loadError);
+  return null;
+};
 /* 错误横幅：写文案并显示——加载助手 load 与动作包装 guard 共用 */
 export const banner = (msg) => {
   const el = $("lt-alert");

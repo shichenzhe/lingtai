@@ -4,7 +4,7 @@ import { $, api, emptyState, esc, fmtAt, init, message, confirmAction, busy, mod
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
-const state = { d: null, loading: true };
+const state = { d: null, loading: true, loadError: null };
 
 const app = init({
   active: "/app/handoffs", area: t("common.area.default"), crumb: t("hdo.detail"),
@@ -55,7 +55,7 @@ function render() {
     return;
   }
   const d = state.d;
-  if (!d) { $("page-body").innerHTML = emptyState(state.loadError, t("hdo.notfound"), t("common.loadfail")); return; }
+  if (!d) { $("page-body").innerHTML = emptyState(state.loadError, t("hdo.notfound")); return; }
   const note = d.note ?? {};
   const who = (u, m, a) => `${userHtml(u)}${m || a
     ? ` <span class="text-body-3">（${esc(m || "—")} · ${esc(a || "—")}）</span>` : ""}`;

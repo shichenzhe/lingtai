@@ -5,16 +5,16 @@
 // 无档案身份（has_profile=false：配置里的 bootstrap 超管，没有 users 行）
 // 只出说明不出表单；鉴权关闭形态（没有登录身份，/api/me/* 恒 401）同样只出
 // 说明——不走 api() 取数，免得被它的 401 分流踢去 /login（该形态下是 404）。
-import { $, api, esc, fmtAt, init, message, busy } from "./common.js";
+import { $, api, esc, fmtAt, init, message, busy, loadView } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { profile: null, tokens: [], loading: false, authOff: false };
+const state = { profile: null, tokens: [], loading: false, authOff: false, loadError: null };
 
 const app = init({
   active: "/app/profile", area: t("nav.group.work"), crumb: t("nav.profile"),
   title: t("nav.profile"),
 });
-const { guard, selfFace } = app;
+const { guard, load, selfFace } = app;
 
 
 async function reload() {
@@ -32,19 +32,20 @@ async function reload() {
     render();
     return;
   }
-  await guard(async () => {
+  await load(state, render, async () => {
     const [profile, tokens] = await Promise.all([
       api("/api/me/profile"),
       api("/api/me/tokens"),
     ]);
-    state.profile = profile;
-    state.tokens = tokens ?? [];
-    state.loading = false;
-    render();
+    return { profile, tokens: tokens ?? [] };
   });
-  if (state.loading) state.loading = false;
 }
 
+// 首屏骨架（加载三态里画两次的那一副）
+const SKELETON = `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  <div class="skeleton" style="width:40%"></div>
+  <div class="skeleton" style="width:70%"></div>
+</div><span class="lt-spin"></span></div>`;
 function render() {
   if (state.authOff) {
     $("page-body").innerHTML = `<div class="lt-card">
@@ -54,12 +55,9 @@ function render() {
 </div>`;
     return;
   }
-  if (state.loading || !state.profile) {
-    $("page-body").innerHTML = `
-<div class="lt-card lt-spinmask"><div class="lt-card-body">
-  <div class="skeleton" style="width:40%"></div>
-  <div class="skeleton" style="width:70%"></div>
-</div><span class="lt-spin"></span></div>`;
+  const pending = loadView(state, SKELETON);
+  if (pending || !state.profile) {
+    $("page-body").innerHTML = pending ?? SKELETON;
     return;
   }
   const p = state.profile;

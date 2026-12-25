@@ -2,18 +2,18 @@
 // 数据面：GET /api/transcripts?q&machine&session_id&project&owner&limit&offset
 //        + X-Total-Count（M113/R7-I②「共 N 条」）
 //        全文 → /app/transcripts/detail?id=（独立路由页）
-import { $, api, apiMeta, esc, init, relAt, userHtml } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt, loadView, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
-const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false };
+const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false, loadError: null };
 const filters = { q: "", machine: "", session_id: "", project: "", owner: "" };
 
 const app = init({
   active: "/app/transcripts", area: t("common.area.default"), crumb: t("nav.transcripts"),
   title: t("tr.title"),
   });
-const { guard } = app;
+const { load } = app;
 
 
 // R7-D URL-as-state：载入时 URLSearchParams 初始化，reload 时
@@ -31,10 +31,8 @@ function syncUrl() {
 }
 
 async function reload() {
-  state.loading = true;
   syncUrl();
-  render();
-  await guard(async () => {
+  await load(state, render, async () => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(filters)) if (v) qs.set(k, v);
     qs.set("limit", String(PAGE + 1));
@@ -44,13 +42,8 @@ async function reload() {
     ]);
     // R7-I② 头值 = 过滤后行集大小；缺席（旧形态）降级 null
     const total = parseInt(headers.get("x-total-count") ?? "", 10);
-    state.total = Number.isNaN(total) ? null : total;
-    state.hasNext = rows.length > PAGE;
-    state.rows = rows.slice(0, PAGE);
-    state.loading = false;
-    render();
+    return { total: Number.isNaN(total) ? null : total, hasNext: rows.length > PAGE, rows: rows.slice(0, PAGE) };
   });
-  if (state.loading) state.loading = false;
 }
 
 function render() {
@@ -105,13 +98,13 @@ function render() {
   <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>${t("tr.next")}</button>
 </div>`;
 
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:92%"></div>
         <div class="skeleton" style="width:74%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `${filterBar}
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `${filterBar}
 <div class="lt-card"><div class="lt-card-body p0">${table}</div></div>
 ${pager}`;
 

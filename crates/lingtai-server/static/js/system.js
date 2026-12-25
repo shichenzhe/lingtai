@@ -2,16 +2,16 @@
 // 分组小表，各行显示本地化名称、标识符进悬停提示）+ 备份快照卡
 // （GET /api/system/backup 清单 + 保留上限 + 最近成功）。模型接入的修改
 // 在「系统设置」页，本页只读。非超管 403 走 guard 横幅既有形态。
-import { $, api, esc, init, relAt, loadScopeNames, scopeHtml } from "./common.js";
+import { $, api, esc, init, relAt, loadScopeNames, loadView, scopeHtml } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { loading: false, cfg: null, backup: null };
+const state = { loading: false, cfg: null, backup: null, loadError: null };
 
 const app = init({
   active: "/app/system", area: t("nav.group.admin"), crumb: t("nav.system"),
   title: t("system.title"),
 });
-const { guard } = app;
+const { load } = app;
 
 // 布尔点标（green/default 两态——能力与 secrets 各一套词）
 const onOff = (b) => b
@@ -145,30 +145,24 @@ function backupCard() {
 }
 
 function render() {
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:92%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `${configCard()}${backupCard()}`;
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `${configCard()}${backupCard()}`;
 }
 
 async function reload() {
-  state.loading = true;
-  render();
-  await guard(async () => {
+  await load(state, render, async () => {
     // 三请求失败高度相关——all 任一失败统一横幅；范围名称失败不拖垮主面
     const [cfg, backup] = await Promise.all([
       api("/api/system/config"),
       api("/api/system/backup"),
       loadScopeNames(),
     ]);
-    state.cfg = cfg;
-    state.backup = backup;
-    state.loading = false;
-    render();
+    return { cfg, backup };
   });
-  if (state.loading) state.loading = false;
 }
 
 app.actions.innerHTML = `<a class="lt-btn" href="/app/settings">${t("system.btn.settings")}</a>`;

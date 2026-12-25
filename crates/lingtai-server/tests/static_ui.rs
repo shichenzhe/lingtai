@@ -2336,7 +2336,7 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
 }
 
 /// 详情页加载失败的呈现：四个详情页的取数一律经 `common.js` 的共用加载助手——失败后记下错误、复位并重渲染
-/// （没有行出空态、有旧行留旧行），空态按状态码在「未找到」与「加载失败」之间选，没带定位参数同样出空态。
+/// （没有行出空态、有旧行留旧行），空态按状态码选文案（「未找到」只对 404；403 与缺省文案钉在列表页加载的守卫里），没带定位参数同样出空态。
 /// 这里钉的是改变画面的字面（规格 2026-12-24-detail-pages-first-load §二）；行为由浏览器套件验（两个套件的详情页段）。
 #[test]
 fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
@@ -2358,9 +2358,9 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
         "首次加载须置 loading——页面据此画骨架；少了这一步首次加载是空白（字面标记：改写时同步这里）：{load}"
     );
     assert!(
-        common.contains("export const emptyState = (err, notFound, loadFail) =>")
-            && common.contains("(!err || err.status === 404) ? notFound : loadFail"),
-        "空态文案助手：「未找到」只对没有错误对象与 404 成立——403 / 5xx / 网络失败说「未找到」会误导（字面标记：改写时同步这里）"
+        common.contains("export const emptyState = (err, notFound = t(\"common.loadfail\")) =>")
+            && common.contains("(!err || err.status === 404) ? notFound"),
+        "空态文案助手：「未找到」只对没有错误对象与 404 成立——其余失败说「未找到」会误导；缺省的失败文案是 common.loadfail（字面标记：改写时同步这里）"
     );
     // ---- 四个详情页：加载经助手；没有定位参数的分支复位并渲染；空态文案经助手（两个键都是静态引用） ----
     for (file, absent, notfound) in [
@@ -2391,9 +2391,7 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
             "{file}：URL 没带定位参数时 reload 须渲染空态，不留空白（字面标记：分支改写时同步这里）：{code}"
         );
         assert!(
-            src.contains(&format!(
-                "emptyState(state.loadError, t(\"{notfound}\"), t(\"common.loadfail\"))"
-            )),
+            src.contains(&format!("emptyState(state.loadError, t(\"{notfound}\"))")),
             "{file}：空态文案须经 emptyState 在「未找到」与「加载失败」之间选（字面标记：改写时同步这里）"
         );
     }
@@ -2431,6 +2429,214 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
         0,
         "mem.loadfail 已由 common.loadfail 接手，两表都应退役"
     );
+}
+
+/// 列表页接共用加载助手：十三个列表页模块的加载函数一律经 `load`、取数回调只返回结果不写 `state`、渲染经 `loadView`
+/// 分三态、没有兜底复位行；助手侧 403 另有一个键。这里钉的是改变画面的字面（规格 2026-12-25-list-pages-load §二）；
+/// 行为由浏览器套件验（页面套件的列表页加载段）。
+#[test]
+fn list_pages_load_through_the_shared_helper() {
+    // 取函数体：从 head 起到函数结尾（"\n}\n" 或 "\n};\n"）之前
+    fn body<'a>(src: &'a str, head: &str) -> &'a str {
+        let at = src.find(head).unwrap_or_else(|| panic!("应有 {head}"));
+        let f = &src[at..];
+        let end = [f.find("\n}\n"), f.find("\n};\n")]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("函数应有结尾");
+        &f[..end]
+    }
+    // 去掉注释行
+    fn code(fn_body: &str) -> String {
+        fn_body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    // 给 state 的字段赋值的地方（`state.x = …`、`state[key].y = …`、`Object.assign(state`）——回所在的行
+    fn state_writes(src: &str) -> Vec<&str> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        let mut out = vec![];
+        let mut i = 0;
+        while let Some(rel) = src[i..].find("state") {
+            let at = i + rel;
+            i = at + 5;
+            let before = src[..at].chars().next_back();
+            let after = src[i..].chars().next();
+            if before.is_some_and(word) || after.is_some_and(word) {
+                continue;
+            }
+            let mut j = i;
+            loop {
+                let rest = &src[j..];
+                if let Some(tail) = rest.strip_prefix('.') {
+                    let end = tail.find(|c: char| !word(c)).unwrap_or(tail.len());
+                    if end == 0 {
+                        break;
+                    }
+                    j += 1 + end;
+                } else if let Some(end) = rest.strip_prefix('[').and_then(|t| t.find(']')) {
+                    j += end + 2;
+                } else {
+                    break;
+                }
+            }
+            let rest = src[j..].trim_start();
+            if rest.starts_with('=') && !rest.starts_with("==") {
+                let end = src[at..].find('\n').map(|e| at + e).unwrap_or(src.len());
+                out.push(src[at..end].trim());
+            }
+        }
+        out
+    }
+    // 一行里花括号清单的名字：`const { a, b } = app;` / `import { a, b } from "./common.js";`
+    fn names<'a>(line: &'a str, open: &str, close: &str) -> Vec<&'a str> {
+        let a = line.find(open).expect("应有起界定") + open.len();
+        let b = line.rfind(close).expect("应有止界定");
+        line[a..b].split(',').map(str::trim).collect()
+    }
+
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    assert!(
+        common.contains(": err.status === 403 ? t(\"common.noperm\") : t(\"common.loadfail\")"),
+        "空态文案助手：403 →「无权查看」，其它失败 →「加载失败」（「未找到」那一句的判据钉在详情页的守卫里）（字面标记：改写时同步这里）"
+    );
+    assert!(
+        body(&common, "export const loadView = (state, skeleton) => {").contains(
+            "if (state.loading) return skeleton;\n  if (state.loadError && !state.loaded) return emptyState(state.loadError);\n  return null;"
+        ),
+        "加载三态：加载中 → 骨架；首次加载失败（还没有成功加载过）→ 失败空态；其余回 null——重取失败时 loadError 照样记着、旧内容留屏（字面标记：改写时同步这里）"
+    );
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for (key, zh, en) in [("common.noperm", "无权查看", "No permission to view")] {
+        assert_eq!(
+            i18n.matches(&format!("\"{key}\":")).count(),
+            2,
+            "i18n 缺双语键 {key}"
+        );
+        for text in [zh, en] {
+            assert!(
+                i18n.contains(&format!("\"{key}\": \"{text}\"")),
+                "{key} 缺「{text}」"
+            );
+        }
+    }
+    for (file, loader) in [
+        ("acl.js", "reload"),
+        ("audit.js", "reload"),
+        ("entities.js", "reload"),
+        ("handoffs.js", "reload"),
+        ("memories.js", "reload"),
+        ("profile.js", "reload"),
+        ("review.js", "reload"),
+        ("search.js", "run"),
+        ("stats.js", "reload"),
+        ("system.js", "reload"),
+        ("transcripts.js", "reload"),
+        ("users.js", "reload"),
+        ("webhooks.js", "reload"),
+    ] {
+        let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
+        // state 声明里有 loadError（键由助手独管，声明只为可读）
+        assert!(
+            src.contains("loadError: null"),
+            "{file} 的 state 须声明 loadError: null（字面标记：改写时同步这里）"
+        );
+        // load 取自 init 的返回对象，loadView 取自模块级导出
+        let app = src
+            .lines()
+            .find(|l| l.contains("} = app;"))
+            .unwrap_or_else(|| panic!("{file} 应从 init 的返回对象解构"));
+        assert!(
+            names(app, "const {", "} = app;").contains(&"load"),
+            "{file} 须从 init 的返回对象解构 load（字面标记：改写时同步这里）：{app}"
+        );
+        let imports = src
+            .lines()
+            .filter(|l| l.contains("} from \"./common.js\";"))
+            .flat_map(|l| names(l, "import {", "} from \"./common.js\";"))
+            .collect::<Vec<_>>();
+        assert!(
+            imports.contains(&"loadView"),
+            "{file} 须 import loadView（字面标记：改写时同步这里）：{}",
+            imports.join(", ")
+        );
+        // 加载函数：经 load；取数回调只返回结果、不写 state
+        let f = body(&src, &format!("async function {loader}() {{"));
+        let c = code(f);
+        let head = "await load(state, render, async () => {";
+        let at = c.find(head).unwrap_or_else(|| {
+            panic!("{file} 的加载须经共用加载助手（字面标记：改写时同步这里）：{f}")
+        });
+        let cb = &c[at..];
+        let cb = &cb[..cb.find("\n  });").expect("取数回调应有结尾")];
+        assert!(
+            state_writes(cb).is_empty() && !cb.contains("Object.assign(state"),
+            "{file} 的取数回调不得直接写 state——取数结果只能返回给加载助手，否则过期保护被绕开（字面标记：改写时同步这里）：{} | Object.assign(state 出现 {} 次",
+            state_writes(cb).join(" | "),
+            cb.matches("Object.assign(state").count()
+        );
+        assert!(
+            cb.contains("return {"),
+            "{file} 的取数回调须把结果返回给加载助手：{cb}"
+        );
+        if file == "search.js" {
+            assert!(
+                c.find("if (!q) return;").expect("空 q 早退应在") < at,
+                "search.js 的空 q 早退须在加载之前：{f}"
+            );
+        }
+        assert_eq!(
+            src.matches("if (state.loading) state.loading = false;")
+                .count(),
+            0,
+            "{file} 不得留兜底复位行——复位由加载助手做，401 早退时画面不动（字面标记：改写时同步这里）"
+        );
+        assert!(
+            !c.contains("guard("),
+            "{file} 的加载函数不得再经 guard：guard 对 401 的错也出横幅（字面标记：改写时同步这里）：{f}"
+        );
+        assert!(
+            src.contains("loadView(state, ")
+                && !src.contains("$(\"page-body\").innerHTML = state.loading"),
+            "{file} 的渲染须经 loadView 分三态（字面标记：改写时同步这里）"
+        );
+    }
+    // 两个带局部取数函数的页面：取数函数只返回结果；骨架态的早退随 loadView 的早退走了
+    let audit = std::fs::read_to_string("static/js/audit.js").expect("audit.js readable");
+    let fp = code(body(&audit, "async function fetchPage("));
+    assert!(
+        state_writes(&fp).is_empty() && fp.contains("return { audited:"),
+        "audit.js 的 fetchPage 只返回结果、不写 state（字面标记：改写时同步这里）：{fp}"
+    );
+    assert!(
+        audit.contains("function groupsFor(audited)")
+            && !audit.contains("if (state.loading) return;"),
+        "audit.js 的分类下拉从取回的审计白名单算出来；骨架态没有工具栏可绑的那一行随 loadView 的早退走了（字面标记：改写时同步这里）"
+    );
+    let review = std::fs::read_to_string("static/js/review.js").expect("review.js readable");
+    let seg = code(body(&review, "async function fetchSeg("));
+    assert!(
+        state_writes(&seg).is_empty()
+            && seg.contains("return { hasMore:")
+            && !review.contains("loadSeg("),
+        "review.js 的单段取数只返回结果、不写 state（字面标记：改写时同步这里）：{seg}"
+    );
+    // 四个详情页的 state 同样显式声明（调用行的新签名钉在详情页的守卫里）
+    for file in [
+        "memory-detail.js",
+        "transcript-detail.js",
+        "handoff-detail.js",
+        "user-detail.js",
+    ] {
+        let src = std::fs::read_to_string(format!("static/js/{file}")).expect("详情页模块可读");
+        assert!(
+            src.contains("loadError: null"),
+            "{file} 的 state 须声明 loadError: null（字面标记：改写时同步这里）"
+        );
+    }
 }
 
 /// 共用加载助手的重取行为：重取留旧行（`#page-body` 加 `lt-refetch` 与 `aria-busy`）、过期的完成连同

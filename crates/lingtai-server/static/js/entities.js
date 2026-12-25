@@ -1,10 +1,10 @@
 // 实体管理面（M100）：scope/q 清单 + 行展开详情（别名 provenance/关系）
 // + 人工补链 / 拆链（误合并纠错）。数据面：/api/entities 四端点
 //（Reader 读 / Writer 补链 / Admin 拆链——门在服务端，UI 按响应呈现）。
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, scopeDatalistHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeDatalistHtml } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { rows: [], total: 0, loading: false };
+const state = { rows: [], total: 0, loading: false, loadError: null };
 const filters = { scope: "", q: "" };
 let expanded = null; // 展开行的实体 id（详情按需拉取）
 
@@ -12,26 +12,20 @@ const app = init({
   active: "/app/entities", area: t("nav.group.work"), crumb: t("nav.entities"),
   title: t("nav.entities"),
 });
-const { guard } = app;
+const { guard, load } = app;
 
 const srcTag = (s) => String(s ?? "").startsWith("human")
   ? `<span class="lt-tag green">${t("ent.tag.human")}</span>`
   : `<span class="lt-tag gold">${esc(s ?? "")}</span>`;
 
 async function reload() {
-  state.loading = true;
-  render();
   const params = new URLSearchParams();
   if (filters.scope.trim()) params.set("scope", filters.scope.trim());
   if (filters.q.trim()) params.set("q", filters.q.trim());
-  await guard(async () => {
+  await load(state, render, async () => {
     const [r] = await Promise.all([api(`/api/entities?${params}`), loadScopeNames()]);
-    state.rows = r.items ?? [];
-    state.total = r.total ?? 0;
-    state.loading = false;
-    render();
+    return { rows: r.items ?? [], total: r.total ?? 0 };
   });
-  if (state.loading) state.loading = false;
 }
 
 async function toggleDetail(id, td) {
@@ -214,12 +208,12 @@ function render() {
       .join("")
     : `<tr><td colspan="5"><div class="lt-empty">${t("ent.empty")}</div></td></tr>`;
 
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:92%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("ent.list.title")}</span>
     <span class="extra lt-tag default no-dot">${t("ent.count", { n: esc(state.total) })}</span></div>

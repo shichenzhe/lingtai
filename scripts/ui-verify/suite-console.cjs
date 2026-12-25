@@ -27,7 +27,7 @@ const dialogShape = (page, sel) =>
   }, sel);
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, shots, check, newPage, api, allow4xx, drain, until, holdNext, unauthGets, failNext, waitBanner, snapScript, through401 } = ctx;
+  const { browser, base, boot, shots, check, newPage, api, allow4xx, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401 } = ctx;
 
   /** 登录后的页面：?token= 换 cookie，再等指定元素出现。 */
   const openApp = async (key, url, waitSel) => {
@@ -2352,6 +2352,82 @@ module.exports = async (ctx) => {
       oddShown && odd === `${short} Rolled back to v2: constructor → Active`, odd);
     await page.context().close();
   }
+  // ---- L0. 列表页接共用加载助手（页面套件「列表页接共用加载助手」那一段的镜像，挑三条）：用户页首次加载答 500 的空态、
+  // 非超管打开用户页的真实 403、记忆页重取失败留旧行 ----
+  // 修前：首次加载失败停在骨架上（只有横幅）、403 与 500 不分家；重读先画骨架。只读不建数据（另建一个非超管账号）。
+  // 放在详情页加载段之前：那一段建的账号与吊销令牌的动作不扰动它，它也不扰动前面按条数立的断言
+  {
+    const lv = (page) => page.evaluate(() => ({
+      empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
+      skeleton: document.querySelectorAll("#page-body .skeleton").length,
+      spinmask: document.querySelectorAll("#page-body .lt-spinmask").length,
+      refetch: document.querySelector("#page-body").classList.contains("lt-refetch"),
+      rows: document.querySelectorAll("#page-body table tbody tr").length,
+      banner: document.querySelector("#lt-alert")?.style.display ?? "",
+      bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+    }));
+    const page = await openApp("console-list-load", "/app/users", "#btn-new");
+    await drain(page);
+    // C1 首次加载答 500：这个路径上一个页面读两次（init 的姓名表读与页面主读）——一律改写，页面主体出「加载失败」的空态
+    allow4xx.add("/api/users");
+    const undoU = await failGets(page, "/api/users", 500, "list load probe");
+    await page.goto(base + "/app/users");
+    const uSeen = await waitBanner(page, "list load probe");
+    const u = await lv(page);
+    await drain(page);
+    await undoU();
+    allow4xx.delete("/api/users");
+    check("用户页首次加载：清单读答 500——页面主体是「加载失败」的空态（不是骨架、不是「暂无」），原因在顶部横幅里",
+      uSeen && u.empty === "加载失败" && u.skeleton === 0 && u.spinmask === 0 && u.banner === "flex" && u.bannerText === "HTTP 500 list load probe",
+      JSON.stringify({ seen: uSeen, ...u }));
+
+    // C3 重取失败留旧行：筛选表单提交起一次重读，清单读答 500 一次——旧行留着（行数不变、没有骨架），原因在顶部横幅里
+    await page.goto(base + "/app/memories");
+    const mReady = await page.waitForFunction(() => {
+      const b = document.querySelector("#page-body");
+      return !!b && b.children.length > 0 && !b.querySelector(".lt-spinmask");
+    }, null, { timeout: 15000 }).then(() => true, () => false);
+    await drain(page);
+    const mBefore = await lv(page);
+    allow4xx.add("/api/memories");
+    const undoM = await failNext(page, /\/api\/memories\?/, 500, "list reload probe");
+    await page.evaluate(() => { document.querySelector("#filter-form").requestSubmit(); });
+    const mSeen = await waitBanner(page, "list reload probe");
+    const m = await lv(page);
+    await drain(page);
+    await undoM();
+    allow4xx.delete("/api/memories");
+    check("记忆页重取失败：筛选提交起的重读答 500——旧行留在屏上（行数不变、没有骨架、空态没变），原因在顶部横幅里",
+      mReady && mBefore.rows > 0 && mSeen && m.rows === mBefore.rows && m.skeleton === 0 && m.spinmask === 0 && m.empty === mBefore.empty
+        && !m.refetch && m.banner === "flex" && m.bannerText === "HTTP 500 list reload probe",
+      JSON.stringify({ ready: mReady, seen: mSeen, before: { rows: mBefore.rows, empty: mBefore.empty }, ...m }));
+    await page.context().close();
+
+    // C2 非超管打开用户页（清单读真实答 403）：空态说「无权查看」，服务端原话在顶部横幅里
+    const ida = await api("/api/users", { method: "POST", body: JSON.stringify({ username: "ida", display_name: "艾达" }) });
+    const idaTok = ida.status >= 300 ? null : (await api("/api/users/ida/reset-token", { method: "POST" })).json.token;
+    const other = await newPage(browser, "console-list-load-403");
+    if (idaTok) {
+      await other.goto(base + `/?token=${idaTok}`);
+      await other.waitForSelector(".lt-sider nav");
+      allow4xx.add("/api/users");
+      await drain(other);
+      await other.goto(base + "/app/users");
+      const oSettled = await other.waitForFunction(() => !!document.querySelector("#page-body > .lt-empty"), null, { timeout: 8000 })
+        .then(() => true, () => false);
+      const o = await lv(other);
+      await drain(other);
+      allow4xx.delete("/api/users");
+      check("用户页首次加载：非超管打开（清单读真实答 403）——空态说「无权查看」、骨架不在，服务端原话在顶部横幅里",
+        oSettled && o.empty === "无权查看" && o.skeleton === 0 && o.spinmask === 0 && o.banner === "flex" && /^HTTP 403 /.test(o.bannerText),
+        JSON.stringify({ settled: oSettled, ...o }));
+    } else {
+      check("用户页首次加载：非超管打开（清单读真实答 403）——空态说「无权查看」、骨架不在，服务端原话在顶部横幅里",
+        false, `夹具没建起来：建号答 ${ida.status}`);
+    }
+    await other.context().close();
+  }
+
   // ---- L. 详情页加载：三个姊妹详情页首次加载失败 / 没带定位参数出空态；重读失败留旧行、重取不画骨架；行读答 401 跳转前画面不动 ----
   // 修前：首次加载失败停在骨架上（只有横幅）、没带定位参数时页面主体空白、动作之后的重读失败同样停在骨架上；
   // 会话详情页对指针缺行（端点答 200 + status=missing）照常渲染一张空卡片。放在套件末尾——本段建的用户 /
@@ -2601,7 +2677,7 @@ module.exports = async (ctx) => {
       u401run.landed && !!u401run.snap && u401run.snap.path === "/app/users/detail"
         && u401run.snap.skeleton > 0 && u401run.snap.empty === null && u401run.snap.banner === "none",
       JSON.stringify(u401run));
-    // 非超管打开用户详情页：两个读都答 403（真实应答）——同样说「加载失败」，原因在横幅里
+    // 非超管打开用户详情页：两个读都答 403（真实应答）——空态说「无权查看」，原因在横幅里
     const other = await newPage(browser, "console-detail-load-403");
     await other.goto(base + `/?token=${gailTok}`);
     await other.waitForSelector(".lt-sider nav");
@@ -2615,8 +2691,8 @@ module.exports = async (ctx) => {
     allow4xx.delete("/api/users");
     allow4xx.delete(uPath);
     await other.context().close();
-    check("用户详情首次加载：非超管打开（两个读都答 403）——空态说「加载失败」（「未找到」只留给 404）、骨架不在、原因在顶部横幅里",
-      u403Settled && u403.empty === "加载失败" && u403.skeleton === 0 && u403.banner === "flex" && /HTTP 403/.test(u403.bannerText),
+    check("用户详情首次加载：非超管打开（两个读都答 403）——空态说「无权查看」（「未找到」只留给 404）、骨架不在、原因在顶部横幅里",
+      u403Settled && u403.empty === "无权查看" && u403.skeleton === 0 && u403.banner === "flex" && /HTTP 403/.test(u403.bannerText),
       JSON.stringify({ settled: u403Settled, ...u403 }));
     await page.goto(base + "/app/users/detail");
     const unSettled = await settled(page);

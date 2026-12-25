@@ -1,28 +1,24 @@
 // 用户管理（AntD 风格静态前端）：工具栏搜索 + 清单；行点击进独立详情页
 // 数据面：GET+POST /api/users（建号模态 → secret 一次可见）
 // 详情/令牌族/操作 → /app/users/detail?username=（独立路由页）
-import { $, api, esc, fmtAt, init, modalForm, fieldTaken, showSecret } from "./common.js";
+import { $, api, esc, fmtAt, init, modalForm, fieldTaken, loadView, showSecret } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { rows: [], loading: false };
+const state = { rows: [], loading: false, loadError: null };
 const filters = { q: "", role: "", status: "" };
 
 const app = init({
   active: "/app/users", area: t("nav.group.admin"), crumb: t("nav.users"),
   title: t("nav.users"),
   });
-const { guard } = app;
+const { load } = app;
 
 
 async function reload() {
-  state.loading = true;
-  render();
-  await guard(async () => {
-    state.rows = await api("/api/users");
-    state.loading = false;
-    render();
+  await load(state, render, async () => {
+    const rows = await api("/api/users");
+    return { rows };
   });
-  if (state.loading) state.loading = false;
 }
 
 function filtered() {
@@ -58,12 +54,12 @@ function render() {
       </tbody></table></div>`
     : `<div class="lt-empty">${t("usr.empty")}</div>`;
 
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:92%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("usr.list.title")}</span>
     <span class="extra lt-tag default no-dot">${t("usr.count", { n: esc(state.rows.length) })}</span></div>

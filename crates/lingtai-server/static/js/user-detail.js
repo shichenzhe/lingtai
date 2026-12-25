@@ -5,7 +5,7 @@ import { $, api, emptyState, esc, fmtAt, init, message, confirmAction, busy, sho
 import { t } from "./i18n.js";
 
 const username = new URLSearchParams(location.search).get("username") ?? "";
-const state = { u: null, tokens: [], loading: true };
+const state = { u: null, tokens: [], loading: true, loadError: null };
 
 const app = init({
   active: "/app/users", area: t("nav.group.admin"), crumb: t("usr.detail"),
@@ -37,7 +37,7 @@ function render() {
     </div><span class="lt-spin"></span></div>`;
     return;
   }
-  if (!state.u) { $("page-body").innerHTML = emptyState(state.loadError, t("usr.notfound"), t("common.loadfail")); return; }
+  if (!state.u) { $("page-body").innerHTML = emptyState(state.loadError, t("usr.notfound")); return; }
   const u = state.u;
   const disabled = !!u.disabled_at;
   const enc = encodeURIComponent(u.username);

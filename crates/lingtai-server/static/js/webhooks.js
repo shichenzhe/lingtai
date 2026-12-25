@@ -5,32 +5,29 @@
 //        GET /api/events/kinds（事件类型目录：多选项与中文名称的单源）。
 // 事件类型是可搜索多选：各分类一组（组首是「全部…事件」通配），中文名称
 // 在前、线值在后；目录外的自定义类型走「其它类型」输入。
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, showSecret, loadKindCatalog, kindHtml, kindPicker, kindTitle } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, showSecret, loadKindCatalog, kindHtml, kindPicker, kindTitle, loadView } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { rows: [], domains: [], loading: false };
+const state = { rows: [], domains: [], loading: false, loadError: null };
 const filters = { q: "", domain: "", status: "" };
 
 const app = init({
   active: "/app/webhooks", area: t("nav.group.admin"), crumb: t("nav.webhooks"),
   title: t("nav.webhooks"),
 });
-const { guard } = app;
+const { guard, load } = app;
 
 // 线值首段 = 分类（域）
 const domainOf = (kind) => String(kind ?? "").split(".")[0];
 
 async function reload() {
-  state.loading = true;
-  render();
-  await guard(async () => {
+  await load(state, render, async () => {
     const [rows] = await Promise.all([api("/api/webhooks"), loadKindCatalog()]);
-    state.rows = rows;
-    state.domains = [...new Set(rows.flatMap((w) => (w.kinds ?? []).map(domainOf)))];
-    state.loading = false;
-    render();
+    return {
+      rows,
+      domains: [...new Set(rows.flatMap((w) => (w.kinds ?? []).map(domainOf)))],
+    };
   });
-  if (state.loading) state.loading = false;
 }
 
 // 订阅落在某分类下：勾了该分类的通配或任一精确类型；订阅全部事件的
@@ -69,12 +66,12 @@ function render() {
       </tbody></table></div>`
     : `<div class="lt-empty">${t("wh.empty")}</div>`;
 
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:85%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("wh.list.title")}</span>
     <span class="extra lt-tag default no-dot">${t("wh.count", { n: esc(state.rows.length) })}</span></div>

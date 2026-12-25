@@ -4,16 +4,16 @@
 // GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
 // M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」四段
 // （auto_review/auth/prospective/llm_usage——additive 逐节隐去）。
-import { $, api, esc, fmtAt, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, scopeLabel } from "./common.js";
+import { $, api, esc, fmtAt, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, loadView, scopeLabel } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { loading: false, data: null, runs: null };
+const state = { loading: false, data: null, runs: null, loadError: null };
 
 const app = init({
   active: "/app/stats", area: t("common.area.default"), crumb: t("nav.stats"),
   title: t("nav.stats"),
   });
-const { guard } = app;
+const { load } = app;
 
 const TYPE_NAME = { episodic: t("stat.type.episodic"), semantic: t("stat.type.semantic"),
   procedural: t("stat.type.procedural"), feedback: t("stat.type.feedback"), user: t("stat.type.profile") };
@@ -41,9 +41,7 @@ function dailyChart(days, values) {
 }
 
 async function reload() {
-  state.loading = true;
-  render();
-  await guard(async () => {
+  await load(state, render, async () => {
     // stats 主面与 runs 并行（allSettled——runs 失败只隐去本段，主面照常）
     // 名称表（范围 / 事件类型）一并预取：失败不拖垮主面（名称回落线值）
     const [statsRes, runsRes] = await Promise.allSettled([
@@ -52,17 +50,15 @@ async function reload() {
       loadScopeNames(),
       loadKindCatalog(),
     ]);
-    state.runs = runsRes.status === "fulfilled" && Array.isArray(runsRes.value)
-      ? runsRes.value
-      : null; // 请求失败/响应异常 → 整段不渲染
+    if (statsRes.status === "rejected") throw statsRes.reason;
     expandedRun = null; // 刷新即弃展开态与 detail 缓存（重拉可接受）
     runDetail.clear();
-    if (statsRes.status === "rejected") throw statsRes.reason;
-    state.data = statsRes.value;
-    state.loading = false;
-    render();
+    return {
+      data: statsRes.value,
+      // 请求失败/响应异常 → 整段不渲染
+      runs: runsRes.status === "fulfilled" && Array.isArray(runsRes.value) ? runsRes.value : null,
+    };
   });
-  if (state.loading) state.loading = false;
 }
 
 /* ---------- M116/R8-D 近期 runs 段 ---------- */
@@ -167,15 +163,17 @@ const statCard = (label, value, sub) => `
 </div></div>`;
 
 function render() {
-  if (state.loading || !state.data) {
-    $("page-body").innerHTML = `
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:16px">
+// 首屏骨架：四张统计卡占位 + 转圈（加载三态里画两次的那一副）
+const skeletonHtml = () => `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:16px">
   ${statCard(t("stat.card.memories"), "—", "")}${statCard(t("stat.card.transcripts"), "—", "")}${statCard(t("stat.card.vectors"), "—", "")}${statCard(t("stat.card.dream"), "—", "")}
 </div>
 <div class="lt-card lt-spinmask"><div class="lt-card-body">
   <div class="skeleton" style="width:60%"></div>
   <div class="skeleton" style="width:88%"></div>
 </div><span class="lt-spin"></span></div>`;
+  const pending = loadView(state, skeletonHtml());
+  if (pending || !state.data) {
+    $("page-body").innerHTML = pending ?? skeletonHtml();
     return;
   }
   const d = state.data;

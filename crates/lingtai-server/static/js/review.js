@@ -3,7 +3,7 @@
 // 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
 // 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；
 //        POST /api/memories/{id}/status（批准/归档快操作）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, scopeHtml, isLiveProposal, proposalApproval, proposalTag, pinnedTag, targetPinnedTag, statusName } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeHtml, isLiveProposal, proposalApproval, proposalTag, pinnedTag, targetPinnedTag, statusName } from "./common.js";
 import { t } from "./i18n.js";
 
 // 三段分页（批 15b A4b）：每页条数 + limit+1 探测下一页存在性
@@ -15,7 +15,7 @@ const QPAGE = 50;
 const headOf = (m) => m.title?.trim() || (m.body ?? "").slice(0, 46) || t("rev.untitled");
 const seg = () => ({ rows: [], offset: 0, page: 1, hasMore: false });
 const state = {
-  loading: false,
+  loading: false, loadError: null,
   pending: seg(), conflicts: seg(), queue: seg(),
   // pending 段批量选择集（M101 C2——checkbox 批量批准/驳回）
   selected: new Set(),
@@ -35,7 +35,7 @@ const app = init({
   active: "/app/review", area: t("common.area.default"), crumb: t("rev.crumb"),
   title: t("nav.review"),
   });
-const { guard } = app;
+const { guard, load } = app;
 
 const TYPE_TAG = {
   episodic: `<span class="lt-tag blue">${t("rev.type.episodic")}</span>`,
@@ -46,26 +46,26 @@ const TYPE_TAG = {
 };
 
 async function reload() {
-  state.loading = true;
-  render();
-  await guard(async () => {
-    await Promise.all([
-      loadSeg("pending", `/api/memories?status=pending&limit=${PAGE + 1}`, PAGE),
-      loadSeg("conflicts", `/api/memories?status=conflict&limit=${PAGE + 1}`, PAGE),
-      loadSeg("queue", `/api/conflicts?status=all&limit=${QPAGE + 1}`, QPAGE),
+  await load(state, render, async () => {
+    const [pend, conf, queue] = await Promise.all([
+      fetchSeg("pending", `/api/memories?status=pending&limit=${PAGE + 1}`, PAGE),
+      fetchSeg("conflicts", `/api/memories?status=conflict&limit=${PAGE + 1}`, PAGE),
+      fetchSeg("queue", `/api/conflicts?status=all&limit=${QPAGE + 1}`, QPAGE),
       loadScopeNames(),
     ]);
-    state.loading = false;
-    render();
+    // 只换行与 hasMore：段上的页码 / 偏移与批量选择集不动（重取沿用当前页）
+    return {
+      pending: { ...state.pending, ...pend },
+      conflicts: { ...state.conflicts, ...conf },
+      queue: { ...state.queue, ...queue },
+    };
   });
-  if (state.loading) state.loading = false;
 }
 
-// 单段按当前 offset 取页（limit+1 探测 hasMore 后裁回页宽）
-async function loadSeg(key, base, page) {
+// 单段按当前 offset 取页（limit+1 探测 hasMore 后裁回页宽）；结果返回给调用方
+async function fetchSeg(key, base, page) {
   const rows = await api(`${base}&offset=${state[key].offset}`);
-  state[key].hasMore = rows.length > page;
-  state[key].rows = rows.slice(0, page);
+  return { hasMore: rows.length > page, rows: rows.slice(0, page) };
 }
 
 // 翻页：dir ∈ {-1, +1}；越界（第 1 页向前 / 无下一页）不动作
@@ -75,7 +75,7 @@ async function turn(key, base, page, dir) {
   if (next < 1 || (dir > 0 && !sg.hasMore)) return;
   sg.page = next;
   sg.offset = (next - 1) * page;
-  await guard(async () => { await loadSeg(key, base, page); render(); });
+  await guard(async () => { Object.assign(state[key], await fetchSeg(key, base, page)); render(); });
 }
 
 // 记忆段卡片（分页化：seg = {rows, page, hasMore}）；selectable =
@@ -238,13 +238,13 @@ function queueCard(sg) {
 }
 
 function render() {
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:92%"></div>
         <div class="skeleton" style="width:74%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `
 ${memCard(t("rev.sec.pending"), state.pending, "pending", PAGE, t("rev.empty.pending"), true)}
 ${memCard(t("rev.sec.conflict"), state.conflicts, "conflicts", PAGE, t("rev.empty.conflict"))}
 ${queueCard(state.queue)}

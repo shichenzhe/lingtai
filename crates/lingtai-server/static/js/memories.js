@@ -3,18 +3,18 @@
 //        + /api/scope-facets（R7-I① scope 下拉单源）+ X-Total-Count（R7-I②）
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
 //        置顶开关：PATCH /api/memories/{id} body {pinned}
-import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, loadView, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
-const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false };
+const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false, loadError: null };
 const filters = { scope: "", type: "", status: "", include_expired: false, order: "", pinned: false };
 
 const app = init({
   active: "/app/memories", area: t("common.area.default"), crumb: t("nav.memories"),
   title: t("mem.title"),
   });
-const { guard } = app;
+const { guard, load } = app;
 
 // R8-A 新建记忆入口：页头 actions 槽（handoffs/users/webhooks 同款惯例）
 app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ ${t("mem.new.btn")}</button>`;
@@ -75,10 +75,8 @@ async function loadScopeFacets() {
 }
 
 async function reload() {
-  state.loading = true;
   syncUrl();
-  render();
-  await guard(async () => {
+  await load(state, render, async () => {
     const qs = new URLSearchParams();
     if (filters.scope) qs.set("scope", filters.scope);
     if (filters.type) qs.set("type", filters.type);
@@ -91,21 +89,17 @@ async function reload() {
     let { data: rows, headers } = await apiMeta(`/api/memories?${qs}`);
     // 空页回退：写操作（置顶开关）可让当前页的行消失——offset 悬在页界外
     // 时回退一页重取一次，避免空页 + pager 倒挂
-    if (!rows.length && state.offset > 0) {
-      state.offset = Math.max(0, state.offset - PAGE);
-      qs.set("offset", String(state.offset));
+    let offset = state.offset;
+    if (!rows.length && offset > 0) {
+      offset = Math.max(0, offset - PAGE);
+      qs.set("offset", String(offset));
       ({ data: rows, headers } = await apiMeta(`/api/memories?${qs}`));
     }
     // R7-I②「共 N 条」：头值 = 过滤后行集大小（与窗口行数解耦）；
     // 头缺席（旧形态响应）降级 null——pager 不渲染 total 段
     const total = parseInt(headers.get("x-total-count") ?? "", 10);
-    state.total = Number.isNaN(total) ? null : total;
-    state.hasNext = rows.length > PAGE;
-    state.rows = rows.slice(0, PAGE);
-    state.loading = false;
-    render();
+    return { total: Number.isNaN(total) ? null : total, hasNext: rows.length > PAGE, rows: rows.slice(0, PAGE), offset };
   });
-  if (state.loading) state.loading = false;
 }
 
 // R8-A 新建记忆：POST /api/memories 恒落 pending（writer+ 门）——403
@@ -272,13 +266,13 @@ function render() {
   <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>${t("mem.next")}</button>
 </div>`;
 
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:92%"></div>
         <div class="skeleton" style="width:74%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `${filterBar}
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `${filterBar}
 <div class="lt-card"><div class="lt-card-body p0">${table}</div></div>
 ${pager}`;
 

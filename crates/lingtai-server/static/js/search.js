@@ -1,18 +1,18 @@
 // 搜索首页（AntD 风格静态前端）：hybrid 检索（向量召回 + RRF 融合 + 条件 rerank）
 // 数据面：GET /api/search?q=&type=&scope=&limit=20&offset=（响应包络 {hits, graph_hits?}）
 // R7-E：命中词前端高亮 + type/scope 过滤组合 + offset 翻页；R7-D：URL-as-state
-import { $, api, esc, fmtAt, init, loadScopeNames, scopeDatalistHtml, scopeHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, loadScopeNames, loadView, scopeDatalistHtml, scopeHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 20;
-const state = { q: "", hits: [], graphHits: [], searched: false, loading: false, offset: 0, hasNext: false };
+const state = { q: "", hits: [], graphHits: [], searched: false, loading: false, offset: 0, hasNext: false, loadError: null };
 const filters = { type: "", scope: "" };
 
 const app = init({
   active: "/app/search", area: t("common.area.default"), crumb: t("nav.search"),
   title: t("nav.search"),
   });
-const { guard } = app;
+const { load } = app;
 
 const TYPE_TAG = {
   episodic: `<span class="lt-tag blue">${t("search.type.episodic")}</span>`,
@@ -44,22 +44,15 @@ function syncUrl() {
 async function run() {
   const q = state.q.trim();
   if (!q) return;
-  state.loading = true;
   state.searched = true;
   syncUrl();
-  render();
-  await guard(async () => {
+  await load(state, render, async () => {
     const qs = new URLSearchParams({ q, limit: String(PAGE + 1), offset: String(state.offset) });
     if (filters.type) qs.set("type", filters.type);
     if (filters.scope) qs.set("scope", filters.scope);
     const [d] = await Promise.all([api(`/api/search?${qs}`), loadScopeNames()]);
-    state.hasNext = (d.hits ?? []).length > PAGE;
-    state.hits = (d.hits ?? []).slice(0, PAGE);
-    state.graphHits = d.graph_hits ?? [];
-    state.loading = false;
-    render();
+    return { hasNext: (d.hits ?? []).length > PAGE, hits: (d.hits ?? []).slice(0, PAGE), graphHits: d.graph_hits ?? [] };
   });
-  if (state.loading) state.loading = false;
 }
 
 // R7-E ① 命中词前端高亮：esc 后按查询词逐个包 <mark>（split/join 防
@@ -97,22 +90,21 @@ function render() {
   </div>
 </div>`;
 
-  let results;
-  if (state.loading) {
-    results = `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  let results = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
       <div class="skeleton" style="width:70%"></div>
       <div class="skeleton" style="width:90%"></div>
       <div class="skeleton" style="width:55%"></div>
-    </div><span class="lt-spin"></span></div>`;
+    </div><span class="lt-spin"></span></div>`);
+  if (results === null && !state.searched) {
   } else if (!state.searched) {
     results = `<div class="lt-empty"><svg viewBox="0 0 64 48">
       <circle cx="27" cy="21" r="13"/><path d="M37 31 50 44"/></svg>
       ${t("search.empty.hint")}</div>`;
-  } else if (!state.hits.length) {
+  } else if (results === null && !state.hits.length) {
     // R7-I⑤ 无结果改写建议：给出可操作的检索改写方向（而非裸「无命中」）
     results = `<div class="lt-empty">${t("search.empty.nohit")}
       <div class="cta">${t("search.rewrite.hint")}</div></div>`;
-  } else {
+  } else if (results === null) {
     results = `
 <div class="lt-card"><div class="lt-card-head"><span>${t("search.hit.count", { n: esc(state.hits.length) })}</span></div>
   <div class="lt-card-body" style="display:flex;flex-direction:column;gap:2px">

@@ -1,17 +1,17 @@
 // 交接单（AntD 风格静态前端）：筛选 + 分页；行点击进独立详情页（流转操作在详情页）
 // 数据面：GET /api/handoffs?direction&status；POST /api/handoffs（建单模态）
 // 详情/流转 → /app/handoffs/detail?id=（独立路由页）
-import { $, api, esc, fmtAt, init, message, modalForm, userHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, modalForm, loadView, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { rows: [], loading: false };
+const state = { rows: [], loading: false, loadError: null };
 const filters = { direction: "all", status: new Set(["pending", "accepted"]) };
 
 const app = init({
   active: "/app/handoffs", area: t("common.area.default"), crumb: t("nav.handoffs"),
   title: t("nav.handoffs"),
   });
-const { guard } = app;
+const { load } = app;
 
 const STATUS_TAG = {
   pending: `<span class="lt-tag gold">${t("hdo.status.pending")}</span>`,
@@ -21,17 +21,12 @@ const STATUS_TAG = {
 };
 
 async function reload() {
-  state.loading = true;
-  render();
-  await guard(async () => {
+  await load(state, render, async () => {
     const qs = new URLSearchParams({ direction: filters.direction });
     if (filters.status.size) qs.set("status", [...filters.status].join(","));
     const [rows] = await Promise.all([api(`/api/handoffs?${qs}`), app.people()]);
-    state.rows = rows;
-    state.loading = false;
-    render();
+    return { rows };
   });
-  if (state.loading) state.loading = false;
 }
 
 function render() {
@@ -76,13 +71,13 @@ function render() {
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
        <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("hdo.empty")}</div>`;
 
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:92%"></div>
         <div class="skeleton" style="width:74%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `${filterBar}
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `${filterBar}
 <div class="lt-card"><div class="lt-card-body p0">${table}</div></div>`;
 
   const rst = $("btn-reset");

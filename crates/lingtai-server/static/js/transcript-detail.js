@@ -4,7 +4,7 @@ import { $, api, emptyState, esc, fmtAt, init, relAt, userHtml } from "./common.
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
-const state = { d: null, rels: null, loading: true, chat: true };
+const state = { d: null, rels: null, loading: true, chat: true, loadError: null };
 
 const app = init({
   active: "/app/transcripts", area: t("common.area.default"), crumb: t("tr.detail"),
@@ -99,7 +99,7 @@ function render() {
   // 指针所指的会话行已不在库中（端点答 200 + status=missing）：说明原委，不渲染一张空卡片
   if (d?.status === "missing") { $("page-body").innerHTML = `<div class="lt-empty">${t("tr.norow")}</div>`; return; }
   // 没有行（加载失败 / URL 没带 id）：404 是「未找到」，其余失败是「加载失败」——原因在顶部横幅里
-  if (!d) { $("page-body").innerHTML = emptyState(state.loadError, t("tr.notfound"), t("common.loadfail")); return; }
+  if (!d) { $("page-body").innerHTML = emptyState(state.loadError, t("tr.notfound")); return; }
   const content = d.content ?? "";
   const rels = state.rels;
   // R7-K：分段对话视图（解析出角色段才可用；toggle 在两形态间往返，

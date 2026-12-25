@@ -368,6 +368,17 @@ function makeHarness({ browser, base, check }) {
     return () => page.unroute(toMatch(path), handler);
   };
 
+  /** 把 page 上一个路径的 GET 一律改写成给定的状态码与 error 文案，直到撤销（非 GET 不碰）；返回撤销函数。首次加载的失败流程
+   *  用它而不是 failNext：有的路径一个页面上读两次（init 的身份探测与页面自己的读、侧栏角标与统计页自己的读），只改写
+   *  下一次，改写到的未必是页面主读。 */
+  const failGets = async (page, path, status, error = "detail load probe") => {
+    const handler = (route) => (route.request().method() !== "GET"
+      ? route.continue()
+      : route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ error }) }));
+    await page.route(toMatch(path), handler);
+    return () => page.unroute(toMatch(path), handler);
+  };
+
   /** 等横幅出现且含给定文案，限时 → true / false（不抛）——失败出口的重渲染与横幅在同一个任务里先后落定：
    *  等到横幅，页面主体就是它的终态。 */
   const waitBanner = (page, text) => page.waitForFunction((want) => {
@@ -401,7 +412,8 @@ function makeHarness({ browser, base, check }) {
   /** 卸载前画面快照的脚本文本（page.addInitScript 用；一段流程里注册一次，之后的每个导航都带）。读答 401 时 api() 立刻跳登录，
    *  跳转之前的那一帧从页面外读不到（文档导航一开始页面就不可求值——探针量的：evaluate 无上限地挂住），也不扣导航；让页面自己
    *  在卸载前（pagehide）把画面写进 sessionStorage，登录页是同源、落地之后读出来。只写这一个键，没有页面主体的文档不写。
-   *  页面主体的空态是 #page-body 的直接子元素（卡片里嵌套的空态不算）；row = 记忆详情页的编辑按钮在不在。 */
+   *  页面主体的空态是 #page-body 的直接子元素（卡片里嵌套的空态不算）；row = 记忆详情页的编辑按钮在不在；
+   *  rows / hits = 表格的 tbody 行数与检索命中卡数（列表页重取答 401 时比对旧行在不在）。 */
   const snapScript = () => `addEventListener("pagehide", () => {
   const body = document.querySelector("#page-body");
   if (!body) return;
@@ -410,6 +422,8 @@ function makeHarness({ browser, base, check }) {
     row: !!document.querySelector("#page-body .actions-row #btn-edit"),
     empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
     skeleton: document.querySelectorAll("#page-body .skeleton").length,
+    rows: document.querySelectorAll("#page-body table tbody tr").length,
+    hits: document.querySelectorAll("#page-body .lt-hit").length,
     refetch: body.classList.contains("lt-refetch"),
     banner: document.querySelector("#lt-alert")?.style.display ?? "",
     bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
@@ -435,7 +449,7 @@ function makeHarness({ browser, base, check }) {
     return { landed, snap };
   };
 
-  return { errors, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, waitBanner, snapScript, through401 };
+  return { errors, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401 };
 }
 
 async function main() {

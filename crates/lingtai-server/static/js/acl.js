@@ -2,17 +2,17 @@
 // 数据面：GET /api/acl；PUT /api/acl/{scope} {user, role}；DELETE /api/acl/{scope}?user=
 // 下拉源：在册团队 / 项目 / 用户 ∪ 既有授权行——全新范围请先建实体（团队 / 项目 / 用户）。
 // 新增与更新是同一张表单（PUT 幂等覆盖），入口分两处：页头「新增授权」、行内「编辑」。
-import { $, api, esc, init, message, confirmAction, busy, modalForm, loadScopeNames, rememberProjects, rememberTeams, rememberUsers, scopeHtml, scopeLabel, scopeOptions, userLabel } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, modalForm, loadScopeNames, loadView, rememberProjects, rememberTeams, rememberUsers, scopeHtml, scopeLabel, scopeOptions, userLabel } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { rows: [], users: [], scopes: [], loading: false };
+const state = { rows: [], users: [], scopes: [], loading: false, loadError: null };
 const filters = { scope: "", user: "", role: "" };
 
 const app = init({
   active: "/app/acl", area: t("nav.group.admin"), crumb: t("nav.acl"),
   title: t("acl.title"),
 });
-const { guard } = app;
+const { guard, load } = app;
 
 const ROLE_TAG = {
   reader: `<span class="lt-tag blue">${t("acl.role.reader")}</span>`,
@@ -26,9 +26,7 @@ const ROLE_OPTIONS = [
 ];
 
 async function reload() {
-  state.loading = true;
-  render();
-  await guard(async () => {
+  await load(state, render, async () => {
     const [rows, users, teams, projects] = await Promise.all([
       api("/api/acl"),
       api("/api/users").catch(() => []), // 普通用户 403 → 用户下拉退空（可手输）
@@ -36,21 +34,20 @@ async function reload() {
       api("/api/projects").catch(() => []),
       loadScopeNames(),
     ]);
-    state.rows = rows;
-    state.users = users;
     rememberUsers(users);
     rememberTeams(teams);
     rememberProjects(projects);
-    state.scopes = [...new Set([
-      ...(teams ?? []).map((tm) => tm.team).filter(Boolean),
-      ...(projects ?? []).map((p) => `project:${p.project}`),
-      ...users.map((u) => `personal:${u.username}`),
-      ...rows.map((r) => r.scope),
-    ])].sort();
-    state.loading = false;
-    render();
+    return {
+      rows,
+      users,
+      scopes: [...new Set([
+        ...(teams ?? []).map((tm) => tm.team).filter(Boolean),
+        ...(projects ?? []).map((p) => `project:${p.project}`),
+        ...users.map((u) => `personal:${u.username}`),
+        ...rows.map((r) => r.scope),
+      ])].sort(),
+    };
   });
-  if (state.loading) state.loading = false;
 }
 
 const userCell = (u) => (userLabel(u) === u
@@ -58,12 +55,12 @@ const userCell = (u) => (userLabel(u) === u
   : `<span class="strong" title="${esc(u)}">${esc(userLabel(u))}</span>`);
 
 function render() {
-  $("page-body").innerHTML = state.loading
-    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  const pending = loadView(state, `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:85%"></div>
-      </div><span class="lt-spin"></span></div>`
-    : `
+      </div><span class="lt-spin"></span></div>`);
+  if (pending) { $("page-body").innerHTML = pending; return; }
+  $("page-body").innerHTML = `
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("acl.list.title")}</span>
     <span class="extra"><button class="lt-btn sm primary" id="btn-new">✚ ${t("acl.btn.new")}</button></span></div>
