@@ -27,7 +27,7 @@ const dialogShape = (page, sel) =>
   }, sel);
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, shots, check, newPage, api, allow4xx, drain } = ctx;
+  const { browser, base, boot, shots, check, newPage, api, allow4xx, drain, until, holdNext, unauthGets, failNext, waitBanner, snapScript, through401 } = ctx;
 
   /** 登录后的页面：?token= 换 cookie，再等指定元素出现。 */
   const openApp = async (key, url, waitSel) => {
@@ -2401,84 +2401,9 @@ module.exports = async (ctx) => {
     // 软等待：限时内成立 → true，超时 → false（不抛）
     const settled = (page) => page.waitForFunction(() => !!document.querySelector("#page-body .lt-empty"), null, { timeout: 8000 })
       .then(() => true, () => false);
-    // 把一个路径的下一次 GET 应答改写成给定的状态码（之后原样放行；非 GET 不碰）；返回撤销函数
-    const failNext = async (page, p, status) => {
-      let armed = true;
-      const handler = async (route) => {
-        if (!armed || route.request().method() !== "GET") return route.continue();
-        armed = false;
-        await route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ error: "detail load probe" }) });
-      };
-      await page.route(`**${p}`, handler);
-      return () => page.unroute(`**${p}`, handler);
-    };
-    // 横幅与失败出口的重渲染在同一个任务里先后落定：等到横幅出现，页面主体就是它的终态
-    const probeBanner = (page) => page.waitForFunction(() => {
-      const el = document.querySelector("#lt-alert");
-      return el?.style.display === "flex" && (el.querySelector("[data-text]")?.textContent ?? "").includes("detail load probe");
-    }, null, { timeout: 8000 }).then(() => true, () => false);
-    // 等页面外的条件成立（20 毫秒一次）；限时不成立 → false（落在断言上，不抛）
-    const until = async (pred, ms = 8000) => {
-      for (const end = Date.now() + ms; !pred(); await new Promise((r) => setTimeout(r, 20))) {
-        if (Date.now() > end) return false;
-      }
-      return true;
-    };
-    // 一个路径的 GET 一律改写成 401（非 GET 原样放行）；返回撤销函数
-    const unauthGets = async (page, p) => {
-      const handler = (route) => (route.request().method() !== "GET"
-        ? route.continue()
-        : route.fulfill({ status: 401, contentType: "application/json", body: "{}" }));
-      await page.route(`**${p}`, handler);
-      return () => page.unroute(`**${p}`, handler);
-    };
-    // 扣住一个路径的下一次 GET（之后原样放行）；「已扣住」看页面外的 gate.held
-    const holdNext = async (page, p) => {
-      const gate = { held: false, release: null };
-      const open = new Promise((r) => { gate.release = r; });
-      const handler = async (route) => {
-        if (route.request().method() !== "GET" || gate.held) return route.continue();
-        gate.held = true;
-        await open;
-        await route.continue();
-      };
-      await page.route(`**${p}`, handler);
-      return { gate, undo: () => page.unroute(`**${p}`, handler) };
-    };
-    // 卸载前的画面快照：行读答 401 时 api() 立刻跳登录，跳转之前的那一帧从页面外读不到（文档导航一开始页面就
-    // 不可求值——探针量的：evaluate 无上限地挂住），也不扣导航；让页面自己在卸载前（pagehide）把画面写进
-    // sessionStorage，登录页是同源、落地之后读出来。快照脚本注入之后的每个文档；只写这一个键，
-    // 没有页面主体的文档不写。页面主体的空态是 #page-body 的直接子元素（卡片里的空态文案嵌套更深，不算）
-    const SNAP = `addEventListener("pagehide", () => {
-      const body = document.querySelector("#page-body");
-      if (!body) return;
-      sessionStorage.setItem("__ltUiVerifySnap", JSON.stringify({
-        path: location.pathname,
-        empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
-        skeleton: document.querySelectorAll("#page-body .skeleton").length,
-        banner: document.querySelector("#lt-alert")?.style.display ?? "",
-        bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
-      }));
-    });`;
-    // 一条「行读答 401」的流程：挂 401 改写 → 清快照 → go() → 等落到登录页（/app/login）→ 读快照 → 撤改写 →
-    // 带着令牌回到应用（页面停在登录页上；后面的流程接着用这个页面）。快照脚本在段开头注册一次（建 page 之后、第一条流程之前）。
-    // 「期望 4xx」白名单由调用方挂与撤
-    const through401 = async (page, p, go) => {
-      const undo = await unauthGets(page, p);
-      await page.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
-      await go();
-      const landed = await page.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 })
-        .then(() => true, () => false);
-      const snap = await page.evaluate(() => JSON.parse(sessionStorage.getItem("__ltUiVerifySnap") ?? "null"))
-        .catch(() => null);
-      await undo();
-      await page.goto(base + `/?token=${boot}`);
-      await page.waitForSelector(".lt-sider nav");
-      await page.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
-      return { landed, snap };
-    };
+
     const page = await openApp("console-detail-load", "/app/transcripts", ".lt-table tbody tr");
-    await page.addInitScript(SNAP); // 卸载前的画面快照：段内注册一次，之后的每个导航都带
+    await page.addInitScript(snapScript()); // 卸载前的画面快照：段内注册一次，之后的每个导航都带
     // 本段每条流程读到画面之后、收尾（撤白名单 / 撤拦截 / 导航 / 关上下文）之前先放干在途请求——主读之外并行发出的
     // 请求可能还在途，原由见 run.cjs 里 drain 的注释。两条重读流程尤其要等：那时页面的 networkidle 早已触发过
     await drain(page);
@@ -2544,7 +2469,7 @@ module.exports = async (ctx) => {
     // 行读答 401（首次加载）：api() 已在跳登录——跳转之前画面与横幅都不动（骨架还在，不出空态「加载失败」、
     // 不出横幅「未登录」）；随后落到登录页。画面取自卸载前的快照
     allow4xx.add(tPath);
-    const t401run = await through401(page, tPath, () => page.goto(base + `/app/transcripts/detail?id=${cap.json.id}`));
+    const t401run = await through401(page, tPath, () => page.goto(base + `/app/transcripts/detail?id=${cap.json.id}`), { reenter: boot });
     allow4xx.delete(tPath);
     check("会话详情首次加载：行读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
       t401run.landed && !!t401run.snap && t401run.snap.path === "/app/transcripts/detail"
@@ -2576,7 +2501,7 @@ module.exports = async (ctx) => {
       JSON.stringify({ settled: h500Settled, ...h500 }));
     // 行读答 401（首次加载）：同会话详情页——跳转之前画面不动，随后落到登录页
     allow4xx.add(hPath);
-    const h401run = await through401(page, hPath, () => page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`));
+    const h401run = await through401(page, hPath, () => page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`), { reenter: boot });
     allow4xx.delete(hPath);
     check("交接单详情首次加载：行读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
       h401run.landed && !!h401run.snap && h401run.snap.path === "/app/handoffs/detail"
@@ -2632,7 +2557,7 @@ module.exports = async (ctx) => {
     await page.click('#page-body [data-act="cancel"]');
     await page.waitForSelector("#lt-confirm[open]");
     await page.click("#lt-confirm [data-ok]");
-    const hrBanner = await probeBanner(page);
+    const hrBanner = await waitBanner(page, "detail load probe");
     const hr = await view(page);
     const hrRow = await page.evaluate(() => !!document.querySelector("#page-body .actions-row"));
     await drain(page);
@@ -2670,7 +2595,7 @@ module.exports = async (ctx) => {
       JSON.stringify({ settled: u500Settled, ...u500 }));
     // 令牌清单读答 401（该路径的 GET 一律改写成 401）：跳转之前画面不动（骨架留着、没有横幅），随后落到登录页
     allow4xx.add(uPath);
-    const u401run = await through401(page, uPath, () => page.goto(base + "/app/users/detail?username=hank"));
+    const u401run = await through401(page, uPath, () => page.goto(base + "/app/users/detail?username=hank"), { reenter: boot });
     allow4xx.delete(uPath);
     check("用户详情首次加载：令牌清单读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
       u401run.landed && !!u401run.snap && u401run.snap.path === "/app/users/detail"
@@ -2707,7 +2632,7 @@ module.exports = async (ctx) => {
     allow4xx.add(uPath);
     const undoU2 = await failNext(page, uPath, 500);
     await page.click("#page-body [data-tk]");
-    const urBanner = await probeBanner(page);
+    const urBanner = await waitBanner(page, "detail load probe");
     const ur = await view(page);
     const urRow = await page.evaluate(() => !!document.querySelector("#page-body #btn-edit"));
     await drain(page);

@@ -344,7 +344,98 @@ function makeHarness({ browser, base, check }) {
     return { status: r.status, json, text };
   }
 
-  return { errors, allow4xx, newPage, api, check, drain };
+
+  /** 路由匹配式：字符串拼成 glob（"**" 加路径）；带查询串的路径传正则——glob 里的 ? 是单字符通配。 */
+  const toMatch = (path) => (typeof path === "string" ? `**${path}` : path);
+
+  /** 等页面外的条件成立（20 毫秒一次）；限时不成立 → false（落在断言上，不抛）。 */
+  const until = async (pred, ms = 8000) => {
+    for (const end = Date.now() + ms; !pred(); await new Promise((r) => setTimeout(r, 20))) {
+      if (Date.now() > end) return false;
+    }
+    return true;
+  };
+
+  /** 把 page 上一个路径的下一次 GET 应答改写成给定的状态码与 error 文案（之后原样放行；非 GET 不碰）；返回撤销函数。 */
+  const failNext = async (page, path, status, error = "detail load probe") => {
+    let armed = true;
+    const handler = async (route) => {
+      if (!armed || route.request().method() !== "GET") return route.continue();
+      armed = false;
+      await route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ error }) });
+    };
+    await page.route(toMatch(path), handler);
+    return () => page.unroute(toMatch(path), handler);
+  };
+
+  /** 等横幅出现且含给定文案，限时 → true / false（不抛）——失败出口的重渲染与横幅在同一个任务里先后落定：
+   *  等到横幅，页面主体就是它的终态。 */
+  const waitBanner = (page, text) => page.waitForFunction((want) => {
+    const el = document.querySelector("#lt-alert");
+    return el?.style.display === "flex" && (el.querySelector("[data-text]")?.textContent ?? "").includes(want);
+  }, text, { timeout: 8000 }).then(() => true, () => false);
+
+  /** page 上一个路径的 GET 一律改写成 401（非 GET 原样放行）；返回撤销函数。 */
+  const unauthGets = async (page, path) => {
+    const handler = (route) => (route.request().method() !== "GET"
+      ? route.continue()
+      : route.fulfill({ status: 401, contentType: "application/json", body: "{}" }));
+    await page.route(toMatch(path), handler);
+    return () => page.unroute(toMatch(path), handler);
+  };
+
+  /** 扣住 page 上一个路径的下一次 GET（之后原样放行）；「已扣住」看页面外的 gate.held。 */
+  const holdNext = async (page, path) => {
+    const gate = { held: false, release: null };
+    const open = new Promise((r) => { gate.release = r; });
+    const handler = async (route) => {
+      if (route.request().method() !== "GET" || gate.held) return route.continue();
+      gate.held = true;
+      await open;
+      await route.continue();
+    };
+    await page.route(toMatch(path), handler);
+    return { gate, undo: () => page.unroute(toMatch(path), handler) };
+  };
+
+  /** 卸载前画面快照的脚本文本（page.addInitScript 用；一段流程里注册一次，之后的每个导航都带）。读答 401 时 api() 立刻跳登录，
+   *  跳转之前的那一帧从页面外读不到（文档导航一开始页面就不可求值——探针量的：evaluate 无上限地挂住），也不扣导航；让页面自己
+   *  在卸载前（pagehide）把画面写进 sessionStorage，登录页是同源、落地之后读出来。只写这一个键，没有页面主体的文档不写。
+   *  页面主体的空态是 #page-body 的直接子元素（卡片里嵌套的空态不算）；row = 记忆详情页的编辑按钮在不在。 */
+  const snapScript = () => `addEventListener("pagehide", () => {
+  const body = document.querySelector("#page-body");
+  if (!body) return;
+  sessionStorage.setItem("__ltUiVerifySnap", JSON.stringify({
+    path: location.pathname,
+    row: !!document.querySelector("#page-body .actions-row #btn-edit"),
+    empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
+    skeleton: document.querySelectorAll("#page-body .skeleton").length,
+    refetch: body.classList.contains("lt-refetch"),
+    banner: document.querySelector("#lt-alert")?.style.display ?? "",
+    bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+  }));
+});`;
+
+  /** 一条「读答 401」的流程：挂 401 改写 → 清快照 → go() → 等落到登录页（/app/login）→ 读快照 → 撤改写。reenter 给令牌时末尾带着它
+   *  回应用并清快照（页面停在登录页上，后面的流程接着用这个页面），不给就不回。「期望 4xx」白名单由调用方挂与撤。 */
+  const through401 = async (page, path, go, { reenter = "" } = {}) => {
+    const undo = await unauthGets(page, path);
+    await page.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
+    await go();
+    const landed = await page.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 })
+      .then(() => true, () => false);
+    const snap = await page.evaluate(() => JSON.parse(sessionStorage.getItem("__ltUiVerifySnap") ?? "null"))
+      .catch(() => null);
+    await undo();
+    if (reenter) {
+      await page.goto(base + `/?token=${reenter}`);
+      await page.waitForSelector(".lt-sider nav");
+      await page.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
+    }
+    return { landed, snap };
+  };
+
+  return { errors, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, waitBanner, snapScript, through401 };
 }
 
 async function main() {
