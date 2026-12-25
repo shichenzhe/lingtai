@@ -701,6 +701,36 @@ module.exports = async (ctx) => {
           && during.rows === before.rows && settled && !after.refetch && !after.inert && after.rows === before.rows && after.banner === "none",
         JSON.stringify({ ready, quiet, held, gets: gets.n, during, settled, after }));
     }
+    // I2 个人设置页一条：这一页的 reload 开头有「首次加载先画骨架过身份门」的一步——恢复时的重读是重取，旧档案（编辑表单卡）
+    // 要留在屏上（遮罩之下），不换成骨架。登录之后落的是检索页，先去个人设置页再合成恢复
+    {
+      const ppage = await newPage(browser, "profile-restore");
+      await ppage.goto(base + `/?token=${rootTok}`);
+      await ppage.waitForSelector(".lt-sider nav");
+      await ppage.goto(base + "/app/profile");
+      const ready = await ppage.waitForFunction(() => !!document.querySelector("#page-body #profile-form"), null, { timeout: 8000 })
+        .then(() => true, () => false);
+      await drain(ppage);
+      const before = await lv(ppage);
+      const gets = countGets(ppage, /\/api\/me\/profile/);
+      const hold = await holdNext(ppage, "/api/me/profile");
+      await restore(ppage);
+      const held = await until(() => hold.gate.held);
+      const during = await lv(ppage);
+      const formDuring = await ppage.evaluate(() => !!document.querySelector("#page-body #profile-form"));
+      hold.gate.release();
+      const settled = await lvQuiet(ppage);
+      await drain(ppage);
+      const after = await lv(ppage);
+      await hold.undo();
+      gets.off();
+      check("恢复后重验：个人设置页——persisted: true 之后重读被扣住时旧档案（编辑表单卡）留在屏上（遮罩之下，不是骨架）；放行之后落地、遮罩与 inert 撤掉",
+        ready && before.rows > 0 && held && gets.n === 1 && during.refetch && during.inert && during.skeleton === 0 && formDuring
+          && settled && !after.refetch && !after.inert && after.skeleton === 0 && after.rows === before.rows && after.banner === "none",
+        JSON.stringify({ ready, held, gets: gets.n, formDuring, before: brief(before), during, settled, after: brief(after) }));
+      await ppage.context().close();
+    }
+
     // I2 会话详情页一条：提炼产出卡是在主卡之后另取的——恢复之后跟着主卡一起重取（那条读恰多发一次），主卡还在、没有横幅
     {
       const tpage = await newPage(browser, "detail-restore");
@@ -839,6 +869,10 @@ module.exports = async (ctx) => {
     {
       const bfc = await bfcacheBrowser("list-bfcache");
       if (bfc) {
+        const SETUP_FAILED = Symbol("登录导航没有完成");
+        const net = { live: new Set(), log: [], stuck: "" };
+        const N1 = "bfcache 真实往返：列表页 → 离开 → 后退——恢复的是离开前的那份文档（pageshow.persisted = true），页面自己重验：主读恰重发一次、旧行留到落地、遮罩与 inert 撤掉";
+        const N2 = "bfcache 真实往返·401 帧：清 cookie → 重读答 401 → 登录页 → 后退——恢复出那一帧之后页面自己重验，再答 401、再去登录页（不停在带遮罩的旧行帧上）";
         try {
           const bpage = await newPage(bfc, "list-bfcache");
           // 恢复标记写进 sessionStorage：401 帧恢复之后页面随即重验、再去登录页，window 上的变量活不过那一次导航
@@ -849,8 +883,22 @@ module.exports = async (ctx) => {
               if (e.persisted) sessionStorage.setItem("__ltUiVerifyRestored", "1");
             });
           });
-          await bpage.goto(base + `/?token=${rootTok}`);
-          await bpage.waitForSelector(".lt-sider nav");
+          // 夹具的登录导航软等：另一个浏览器的首次导航偶发等不到 load（一次全套里 30 秒超时，整段抛出、后面的流程全不跑；
+          // 独立探针复现不出）。失败时记下导航记录与在途请求——两条断言落红、不抛
+          bpage.on("request", (r) => { net.live.add(r); if (r.isNavigationRequest()) net.log.push("请求 " + new URL(r.url()).pathname); });
+          bpage.on("requestfinished", (r) => net.live.delete(r));
+          bpage.on("requestfailed", (r) => net.live.delete(r));
+          bpage.on("response", (r) => { if (r.request().isNavigationRequest()) net.log.push("应答 " + r.status() + " " + new URL(r.url()).pathname); });
+          const opened = await bpage.goto(base + `/?token=${rootTok}`, { timeout: 20000 }).then(() => true, (e) => {
+            net.log.push("导航失败：" + String((e && e.message) || e).split("\n")[0].slice(0, 200));
+            return false;
+          });
+          const sider = opened && await bpage.waitForSelector(".lt-sider nav", { timeout: 8000 }).then(() => true, () => false);
+          if (!sider) {
+            net.stuck = "另一个浏览器的登录导航没有完成：" + net.log.join(" → ") + "；在途 " + net.live.size + "：" +
+              [...net.live].map((r) => new URL(r.url()).pathname + "(" + r.resourceType() + ")").slice(0, 12).join(", ");
+            throw SETUP_FAILED;
+          }
           await bpage.goto(base + "/app/memories");
           const ready = await lvLoaded(bpage);
           await drain(bpage);
@@ -868,8 +916,8 @@ module.exports = async (ctx) => {
           const st = await bpage.evaluate(() => ({ path: location.pathname, mark: window.__mark ?? null })).catch(() => null);
           const after = await lv(bpage);
           gets.off();
-          check("bfcache 真实往返：列表页 → 离开 → 后退——恢复的是离开前的那份文档（pageshow.persisted = true），页面自己重验：主读恰重发一次、旧行留到落地、遮罩与 inert 撤掉",
-            ready && left && shown && settled && st?.path === "/app/memories" && st?.mark === 1 && gets.n === 1
+          check(N1,
+            sider && ready && left && shown && settled && st?.path === "/app/memories" && st?.mark === 1 && gets.n === 1
               && after.rows === before.rows && !after.refetch && !after.inert && after.skeleton === 0 && after.banner === "none",
             JSON.stringify({ ready, left, shown, settled, ...st, gets: gets.n, before, after }));
 
@@ -889,9 +937,13 @@ module.exports = async (ctx) => {
           allow4xx.delete("/api/memories");
           allow4xx.delete("/api/stats");
           gets2.off();
-          check("bfcache 真实往返·401 帧：清 cookie → 重读答 401 → 登录页 → 后退——恢复出那一帧之后页面自己重验，再答 401、再去登录页（不停在带遮罩的旧行帧上）",
+          check(N2,
             landed && shown2 && again && gets2.n === 1,
             JSON.stringify({ landed, shown2, again, gets: gets2.n, path: new URL(bpage.url()).pathname }));
+        } catch (e) {
+          if (e !== SETUP_FAILED) throw e;
+          check(N1, false, net.stuck);
+          check(N2, false, "同上一条——登录导航没有完成，这一条没有跑");
         } finally {
           await bfc.close();
         }

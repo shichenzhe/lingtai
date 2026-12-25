@@ -18,8 +18,11 @@ const { guard, load, selfFace } = app;
 
 
 async function reload() {
-  state.loading = true;
-  render();
+  // 首次加载先画骨架过身份门；恢复 / 重取时不画——旧档案留在屏上（遮罩之下），与其余页面同形
+  if (!state.loaded) {
+    state.loading = true;
+    render();
+  }
   // 自助面可用性先于取数（init() 已探过一次，这里只等它的结论）
   const face = await selfFace;
   if (face === "gone") {

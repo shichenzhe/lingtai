@@ -2602,6 +2602,14 @@ fn list_pages_load_through_the_shared_helper() {
                 "search.js 未检索时的提示卡须在渲染分叉的第一支里（字面标记：改写时同步这里）"
             );
         }
+        if file == "profile.js" {
+            assert!(
+                code(body(&src, "async function reload() {")).starts_with(
+                    "async function reload() {\n  if (!state.loaded) {\n    state.loading = true;\n    render();\n  }\n",
+                ),
+                "profile.js 的「先画骨架过身份门」只属于首次加载——恢复 / 重取时旧档案留在屏上（字面标记：改写时同步这里）"
+            );
+        }
         assert_eq!(
             src.matches("if (state.loading) state.loading = false;")
                 .count(),
