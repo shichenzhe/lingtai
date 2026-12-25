@@ -2084,6 +2084,27 @@ fn ui_verify_checks_script_syntax_before_build() {
     );
 }
 
+/// 浏览器级验证的浏览器不经代理：套件只连自己起的 `127.0.0.1` 上的 serve。系统配了 PAC 而取不到时
+/// （不在内网、VPN 断开），完整 Chromium 的首次导航会卡在代理解析上——「另一个浏览器的导航偶发超时」的根因。
+#[test]
+fn ui_verify_browsers_bypass_system_proxies() {
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    assert!(
+        run.contains("const NO_PROXY = \"--no-proxy-server\";"),
+        "run.cjs 须有不经代理的启动开关（字面标记：改写时同步这里）"
+    );
+    assert_eq!(
+        run.matches("chromium.launch(").count(),
+        2,
+        "浏览器级验证只起两个浏览器（缺省的那个与 bfcache 开着的那个）——再起一个，它也要带 NO_PROXY"
+    );
+    assert_eq!(
+        run.matches("args: [NO_PROXY]").count(),
+        2,
+        "两个浏览器起时都要带 --no-proxy-server——少一个，系统 PAC 取不到时那个浏览器的导航卡住"
+    );
+}
+
 /// 归档面的前后端常量同源、死路退役：「已应用」的前端常量须与
 /// `lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED` 逐字一致；归档行的「启用」
 ///（必答 422）不再出现在详情页与文案表里，入口是「恢复」（发既有的回滚端点）。

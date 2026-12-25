@@ -138,161 +138,6 @@ module.exports = async (ctx) => {
   run(`INSERT INTO entity_relations (src_id, dst_id, predicate, source_memory_id, scope, created_at) VALUES ('${E1}','${E2}','依赖','${sq(S)}','team:demo','2026-01-01T00:00:00Z');`);
   await serve.start();
 
-  // ---- B. 超管：侧栏 / 实体页图区 ----
-  {
-    const page = await newPage(browser, "super");
-    await page.goto(base + `/?token=${rootTok}`);
-    await page.waitForSelector(".lt-sider nav");
-    check("?token= 换 cookie 后落静态工作台", page.url().startsWith(base + "/app/search"), page.url());
-    await sleep(300);
-    const hrefs = await page.$$eval(".lt-sider nav a", (as) => as.map((a) => a.getAttribute("href")));
-    check("侧栏含 /app/export", hrefs.includes("/app/export"), hrefs.join(" "));
-    check("侧栏无记忆图谱入口", !hrefs.includes("/app/graph"), hrefs.join(" "));
-    check(
-      "侧栏无已退役 Rust 页入口",
-      !hrefs.some((h) => h === "/graph" || h === "/graph/entities" || h === "/ui/export"),
-    );
-    // 侧栏分组标题：sider 恒为深色底，两个主题下都须取浅色文字
-    //（浅色主题曾因取 --ant-text-4 而不可见）
-    const groupStyle = () =>
-      page.evaluate(() => {
-        const el = document.querySelector(".lt-menu-group");
-        if (!el) return null;
-        const cs = getComputedStyle(el);
-        return {
-          color: cs.color,
-          opacity: cs.opacity,
-          siderBg: getComputedStyle(document.querySelector(".lt-sider")).backgroundColor,
-          text: el.textContent,
-        };
-      });
-    const gsLight = await groupStyle();
-    check(
-      "浅色主题：侧栏分组标题取浅色文字（在深色 sider 上可见）",
-      !!gsLight && /rgba\(255, 255, 255/.test(gsLight.color) && parseFloat(gsLight.opacity) >= 0.5,
-      JSON.stringify(gsLight),
-    );
-    await page.screenshot({ path: path.join(shots, "sider-light.png"), clip: { x: 0, y: 0, width: 420, height: 520 } });
-    await page.evaluate(() => localStorage.setItem("lt-theme", "dark"));
-    await page.reload();
-    await page.waitForSelector(".lt-menu-group");
-    const gsDark = await groupStyle();
-    check(
-      "深色主题：侧栏分组标题取浅色文字",
-      !!gsDark && /rgba\(255, 255, 255/.test(gsDark.color),
-      JSON.stringify(gsDark),
-    );
-    await page.evaluate(() => localStorage.setItem("lt-theme", "auto"));
-    await page.reload();
-    await page.waitForSelector(".lt-sider nav");
-
-    // 实体页图区（cytoscape 的唯一消费方）：team:demo 下两实体一关系
-    await page.goto(base + "/app/entities");
-    await page.waitForSelector("#toolbar input[name='scope']");
-    await page.fill("#toolbar input[name='scope']", "team:demo");
-    await page.click("#toolbar button[type='submit']");
-    await page.waitForSelector("tr.rowlink");
-    await page.click("tr.rowlink");
-    await page.waitForSelector("#ent-graph canvas", { timeout: 15000 });
-    await sleep(300);
-    const est = await cyState(page);
-    check(
-      "实体页图区：2 节点 1 边渲染",
-      est && est.nodes.length === 2 && est.edges.length === 1,
-      est ? `${est.nodes.length}n ${est.edges.length}e` : "no cy",
-    );
-
-    // 记忆详情页：标题含 HTML 字符须以文本呈现（原图谱页的转义断言挪到这里）
-    await page.goto(base + `/app/memories/detail?id=${S}`);
-    await page.waitForSelector(".actions-row");
-    const headText = await page.textContent("#page-body .lt-card-head span");
-    check(
-      "记忆详情页：标题经转义（不出现 <b> 元素）",
-      !(await page.$("#page-body .lt-card-head b")) && headText.includes("<b>含标记</b>"),
-      headText,
-    );
-    // 记忆详情页不再有图谱入口
-    const glink = await page.$eval(".actions-row", (el) => {
-      const a = el.querySelector('a[href^="/app/graph"]');
-      return a ? a.getAttribute("href") : null;
-    });
-    check("记忆详情页无图谱入口", glink === null, String(glink));
-
-    // ---- C. 导出页（超管）----
-    await page.goto(base + "/app/export");
-    await page.waitForSelector("#export-form");
-    // 附带底账的提示挂在勾选框所在字段下：明示底账不受范围过滤、含他人的
-    {
-      const hint = await page.evaluate(() => {
-        const cb = document.querySelector('#export-form input[name="with_transcripts"]');
-        const box = cb ? cb.closest(".lt-field") : null;
-        const el = box ? box.querySelector(".lt-field-hint") : null;
-        return el ? { text: el.textContent, shown: el.offsetParent !== null } : null;
-      });
-      check(
-        "导出页：附带底账勾选框下有提示（不受范围过滤、含他人的）",
-        !!hint &&
-          hint.shown &&
-          hint.text.includes("不受上方范围过滤") &&
-          hint.text.includes("包括其他人的"),
-        JSON.stringify(hint),
-      );
-    }
-    const [dl] = await Promise.all([
-      page.waitForEvent("download", { timeout: 20000 }),
-      page.click('#export-form button[type="submit"]'),
-    ]);
-    const name = dl.suggestedFilename();
-    const file = path.join(work, "dl-default.md");
-    await dl.saveAs(file);
-    const md = fs.readFileSync(file, "utf8");
-    check("导出（缺省）：附件名 lingtai-export-*.md", /^lingtai-export-\d{8}-\d{6}\.md$/.test(name), name);
-    check(
-      "导出（缺省）：文档头 + 记忆节 + 4 条记忆、无 transcripts 节",
-      md.includes("# lingtai memory export") &&
-        md.includes("## memories") &&
-        ["链头", "链中", "链尾", "孤点"].every((k) => md.includes(k)) &&
-        !md.includes("## transcripts"),
-    );
-    check(
-      "导出后留在本页且出成功提示",
-      page.url().endsWith("/app/export") && /导出已开始下载/.test(await page.textContent("body")),
-    );
-    // zip 形态（OKF 树形）：勾 ZIP 单选提交，断下载产物为 zip（附件名 + 落盘文件 PK 魔数——
-    // 网络层 body 捕获对 blob 下载路径不可靠，读 Playwright 落盘的下载文件）
-    {
-      const [download, resp] = await Promise.all([
-        page.waitForEvent("download", { timeout: 20000 }),
-        page.waitForResponse(
-          (r) => new URL(r.url()).pathname === "/api/export" && r.request().method() === "GET",
-          { timeout: 20000 },
-        ),
-        (async () => {
-          await page.evaluate(() => {
-            const radio = document.querySelector('#export-form input[name="archive"][value="zip"]');
-            if (radio) radio.click();
-          });
-          await page.click('#export-form button[type="submit"]');
-        })(),
-      ]);
-      const ct = resp.headers()["content-type"] ?? "";
-      check("导出（zip）：响应为 application/zip 附件流", ct.includes("application/zip"), ct);
-      check(
-        "导出（zip）：附件名 lingtai-export-*.zip",
-        /lingtai-export-\d{8}-\d{6}\.zip$/.test(download.suggestedFilename()),
-        download.suggestedFilename(),
-      );
-      const head = fs.readFileSync(await download.path()).subarray(0, 4).toString("hex");
-      check("导出（zip）：下载文件前 4 字节为 ZIP 魔数（50 4b 03 04）", head === "504b0304", head);
-    }
-    await page.fill('#export-form input[name="max_chars"]', "-1");
-    await page.click('#export-form button[type="submit"]');
-    await page.waitForSelector("#lt-alert", { state: "visible" });
-    check("非法 max_chars → 页内横幅、不发请求", /非负整数/.test(await page.textContent("#lt-alert")));
-    await page.screenshot({ path: path.join(shots, "export.png"), fullPage: true });
-    await page.context().close();
-  }
-
   // ---- 列表页接共用加载助手：首次加载失败的空态（500 / 403 / 404）、重取留旧内容、重取失败留旧内容、读答 401 跳转前画面不动、
   // 检索换词留旧命中 ----
   // 修前：首次加载失败停在骨架上（只有横幅）；每次重读都先画骨架——旧内容闪掉；读答 401 时横幅先出「未登录」再跳走；
@@ -598,12 +443,12 @@ module.exports = async (ctx) => {
     const focusProbe = async (pg, startSel, presses = 6) => {
       const first = await pg.evaluate((sel) => {
         const body = document.querySelector("#page-body");
-        document.querySelector(sel).focus();
+        const startEl = document.querySelector(sel); if (startEl) startEl.focus();
         const startedOutside = !body.contains(document.activeElement);
-        document.querySelector("#page-body button").focus();
+        const inBtn = document.querySelector("#page-body button"); if (inBtn) inBtn.focus();
         return { startedOutside, focusInside: body.contains(document.activeElement) };
       }, startSel);
-      await pg.evaluate((sel) => { document.querySelector(sel).focus(); }, startSel);
+      await pg.evaluate((sel) => { const startEl = document.querySelector(sel); if (startEl) startEl.focus(); }, startSel);
       let landed = 0;
       for (let i = 0; i < presses; i++) {
         await pg.keyboard.press("Tab");
@@ -998,8 +843,9 @@ module.exports = async (ctx) => {
               if (e.persisted) sessionStorage.setItem("__ltUiVerifyRestored", "1");
             });
           });
-          // 夹具的导航软等：另一个浏览器的导航偶发等不到 load（一次全套里首次导航 30 秒超时，整段抛出、后面的流程全不跑；
-          // 独立探针复现不出）。这一段的三次硬导航都走同一条软路：失败时记下是哪一次、导航记录与在途请求——两条断言落红、不抛
+          // 夹具的导航软等：另一个浏览器的导航等不到 load 时（见过的一次：系统配了 PAC 而取不到，完整 Chromium 的首次导航卡在
+          // 代理解析上——两个浏览器起时都已带 --no-proxy-server，见 run.cjs）不让后面的流程跟着中止。这一段的三次硬导航都走
+          // 同一条软路：失败时记下是哪一次、导航记录与在途请求——两条断言落红、不抛
           bpage.on("request", (r) => { net.live.add(r); if (r.isNavigationRequest()) net.log.push("请求 " + new URL(r.url()).pathname); });
           bpage.on("requestfinished", (r) => net.live.delete(r));
           bpage.on("requestfailed", (r) => net.live.delete(r));
@@ -1354,6 +1200,164 @@ module.exports = async (ctx) => {
       await mpage.context().close();
     }
   }
+  // ---- B. 超管：侧栏 / 实体页图区 ----
+  {
+    const page = await newPage(browser, "super");
+    await page.goto(base + `/?token=${rootTok}`);
+    await page.waitForSelector(".lt-sider nav");
+    check("?token= 换 cookie 后落静态工作台", page.url().startsWith(base + "/app/search"), page.url());
+    await sleep(300);
+    const hrefs = await page.$$eval(".lt-sider nav a", (as) => as.map((a) => a.getAttribute("href")));
+    check("侧栏含 /app/export", hrefs.includes("/app/export"), hrefs.join(" "));
+    check("侧栏无记忆图谱入口", !hrefs.includes("/app/graph"), hrefs.join(" "));
+    check(
+      "侧栏无已退役 Rust 页入口",
+      !hrefs.some((h) => h === "/graph" || h === "/graph/entities" || h === "/ui/export"),
+    );
+    // 侧栏分组标题：sider 恒为深色底，两个主题下都须取浅色文字
+    //（浅色主题曾因取 --ant-text-4 而不可见）
+    const groupStyle = () =>
+      page.evaluate(() => {
+        const el = document.querySelector(".lt-menu-group");
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return {
+          color: cs.color,
+          opacity: cs.opacity,
+          siderBg: getComputedStyle(document.querySelector(".lt-sider")).backgroundColor,
+          text: el.textContent,
+        };
+      });
+    const gsLight = await groupStyle();
+    check(
+      "浅色主题：侧栏分组标题取浅色文字（在深色 sider 上可见）",
+      !!gsLight && /rgba\(255, 255, 255/.test(gsLight.color) && parseFloat(gsLight.opacity) >= 0.5,
+      JSON.stringify(gsLight),
+    );
+    await page.screenshot({ path: path.join(shots, "sider-light.png"), clip: { x: 0, y: 0, width: 420, height: 520 } });
+    await page.evaluate(() => localStorage.setItem("lt-theme", "dark"));
+    await page.reload();
+    await page.waitForSelector(".lt-menu-group");
+    const gsDark = await groupStyle();
+    check(
+      "深色主题：侧栏分组标题取浅色文字",
+      !!gsDark && /rgba\(255, 255, 255/.test(gsDark.color),
+      JSON.stringify(gsDark),
+    );
+    await page.evaluate(() => localStorage.setItem("lt-theme", "auto"));
+    await page.reload();
+    await page.waitForSelector(".lt-sider nav");
+
+    // 实体页图区（cytoscape 的唯一消费方）：team:demo 下两实体一关系
+    await page.goto(base + "/app/entities");
+    await page.waitForSelector("#toolbar input[name='scope']");
+    await page.fill("#toolbar input[name='scope']", "team:demo");
+    await page.click("#toolbar button[type='submit']");
+    // 实体页点行走软路（规格 2026-12-25-list-pages-load §七-23）：加载助手的行为回退之下这里等不到行、或行点不动——落一条红并带读数，
+    // 不让后面的流程跟着中止；断言名与判据不变
+    const soft = (p) => p.then(() => true, () => false);
+    const ent = { ready: await soft(page.waitForSelector("tr.rowlink", { timeout: 8000 })) };
+    ent.clicked = !!ent.ready && await soft(page.click("tr.rowlink", { timeout: 8000 }));
+    ent.drawn = ent.clicked && await soft(page.waitForSelector("#ent-graph canvas", { timeout: 15000 }));
+    await sleep(300);
+    const est = ent.drawn ? await cyState(page) : null;
+    check(
+      "实体页图区：2 节点 1 边渲染",
+      ent.drawn && est && est.nodes.length === 2 && est.edges.length === 1,
+      `${JSON.stringify(ent)} ${est ? `${est.nodes.length}n ${est.edges.length}e` : "no cy"}`,
+    );
+
+    // 记忆详情页：标题含 HTML 字符须以文本呈现（原图谱页的转义断言挪到这里）
+    await page.goto(base + `/app/memories/detail?id=${S}`);
+    await page.waitForSelector(".actions-row");
+    const headText = await page.textContent("#page-body .lt-card-head span");
+    check(
+      "记忆详情页：标题经转义（不出现 <b> 元素）",
+      !(await page.$("#page-body .lt-card-head b")) && headText.includes("<b>含标记</b>"),
+      headText,
+    );
+    // 记忆详情页不再有图谱入口
+    const glink = await page.$eval(".actions-row", (el) => {
+      const a = el.querySelector('a[href^="/app/graph"]');
+      return a ? a.getAttribute("href") : null;
+    });
+    check("记忆详情页无图谱入口", glink === null, String(glink));
+
+    // ---- C. 导出页（超管）----
+    await page.goto(base + "/app/export");
+    await page.waitForSelector("#export-form");
+    // 附带底账的提示挂在勾选框所在字段下：明示底账不受范围过滤、含他人的
+    {
+      const hint = await page.evaluate(() => {
+        const cb = document.querySelector('#export-form input[name="with_transcripts"]');
+        const box = cb ? cb.closest(".lt-field") : null;
+        const el = box ? box.querySelector(".lt-field-hint") : null;
+        return el ? { text: el.textContent, shown: el.offsetParent !== null } : null;
+      });
+      check(
+        "导出页：附带底账勾选框下有提示（不受范围过滤、含他人的）",
+        !!hint &&
+          hint.shown &&
+          hint.text.includes("不受上方范围过滤") &&
+          hint.text.includes("包括其他人的"),
+        JSON.stringify(hint),
+      );
+    }
+    const [dl] = await Promise.all([
+      page.waitForEvent("download", { timeout: 20000 }),
+      page.click('#export-form button[type="submit"]'),
+    ]);
+    const name = dl.suggestedFilename();
+    const file = path.join(work, "dl-default.md");
+    await dl.saveAs(file);
+    const md = fs.readFileSync(file, "utf8");
+    check("导出（缺省）：附件名 lingtai-export-*.md", /^lingtai-export-\d{8}-\d{6}\.md$/.test(name), name);
+    check(
+      "导出（缺省）：文档头 + 记忆节 + 4 条记忆、无 transcripts 节",
+      md.includes("# lingtai memory export") &&
+        md.includes("## memories") &&
+        ["链头", "链中", "链尾", "孤点"].every((k) => md.includes(k)) &&
+        !md.includes("## transcripts"),
+    );
+    check(
+      "导出后留在本页且出成功提示",
+      page.url().endsWith("/app/export") && /导出已开始下载/.test(await page.textContent("body")),
+    );
+    // zip 形态（OKF 树形）：勾 ZIP 单选提交，断下载产物为 zip（附件名 + 落盘文件 PK 魔数——
+    // 网络层 body 捕获对 blob 下载路径不可靠，读 Playwright 落盘的下载文件）
+    {
+      const [download, resp] = await Promise.all([
+        page.waitForEvent("download", { timeout: 20000 }),
+        page.waitForResponse(
+          (r) => new URL(r.url()).pathname === "/api/export" && r.request().method() === "GET",
+          { timeout: 20000 },
+        ),
+        (async () => {
+          await page.evaluate(() => {
+            const radio = document.querySelector('#export-form input[name="archive"][value="zip"]');
+            if (radio) radio.click();
+          });
+          await page.click('#export-form button[type="submit"]');
+        })(),
+      ]);
+      const ct = resp.headers()["content-type"] ?? "";
+      check("导出（zip）：响应为 application/zip 附件流", ct.includes("application/zip"), ct);
+      check(
+        "导出（zip）：附件名 lingtai-export-*.zip",
+        /lingtai-export-\d{8}-\d{6}\.zip$/.test(download.suggestedFilename()),
+        download.suggestedFilename(),
+      );
+      const head = fs.readFileSync(await download.path()).subarray(0, 4).toString("hex");
+      check("导出（zip）：下载文件前 4 字节为 ZIP 魔数（50 4b 03 04）", head === "504b0304", head);
+    }
+    await page.fill('#export-form input[name="max_chars"]', "-1");
+    await page.click('#export-form button[type="submit"]');
+    await page.waitForSelector("#lt-alert", { state: "visible" });
+    check("非法 max_chars → 页内横幅、不发请求", /非负整数/.test(await page.textContent("#lt-alert")));
+    await page.screenshot({ path: path.join(shots, "export.png"), fullPage: true });
+    await page.context().close();
+  }
+
 
   // ---- C2. 置顶面：记忆页开关与筛选 / 详情页开关 / 审核面标记（批 N）----
   {

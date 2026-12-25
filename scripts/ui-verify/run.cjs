@@ -20,6 +20,9 @@ const EXIT_SKIP = 3;
 /** 夹具用的 bootstrap 超管 token——任意十六进制串，不是真实凭据。 */
 const BOOT = "0123456789abcdef0123456789abcdef";
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+/** 套件只连自己起的 127.0.0.1 上的 serve，浏览器不经代理：系统配了 PAC 而取不到时（不在内网、VPN 断开），
+ *  完整 Chromium 的首次导航会卡在代理解析上——另一个浏览器的导航偶发超时就是它。 */
+const NO_PROXY = "--no-proxy-server";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const FORM_LABEL = { dev: "源码树形态", shipped: "发布形态替身" };
@@ -440,6 +443,7 @@ function makeHarness({ browser, base, check, chromium }) {
       return await chromium.launch({
         ...(process.env.LINGTAI_UI_CHROMIUM ? { executablePath: process.env.LINGTAI_UI_CHROMIUM } : { channel: "chromium" }),
         ignoreDefaultArgs: ["--disable-back-forward-cache"],
+        args: [NO_PROXY],
       });
     } catch (e) {
       (errors[key] ??= []).push("bfcache 浏览器起不来：" + String((e && e.message) || e).slice(0, 300));
@@ -531,9 +535,10 @@ async function main() {
 
   let browser;
   try {
-    browser = await chromium.launch(
-      process.env.LINGTAI_UI_CHROMIUM ? { executablePath: process.env.LINGTAI_UI_CHROMIUM } : {},
-    );
+    browser = await chromium.launch({
+      args: [NO_PROXY],
+      ...(process.env.LINGTAI_UI_CHROMIUM ? { executablePath: process.env.LINGTAI_UI_CHROMIUM } : {}),
+    });
   } catch (e) {
     skip(
       "Chromium 起不来。按上面 playwright-core 的安装指引补浏览器，" +
