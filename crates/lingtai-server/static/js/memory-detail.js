@@ -143,15 +143,16 @@ function sourceLink(s, scope) {
 // 提案批准流程的点击序号：弹框前有一次重取的 await，只认最后一次点击
 let approveSeq = 0;
 
-async function reload() {
+// background：bfcache 恢复起的那一次（refetchOnRestore 传的）——助手在返回值没变时不重画页面主体
+async function reload({ background } = {}) {
   if (!id) {
     // URL 没带 id：没有「这一条」可找——页面主体出空态，不留空白
     state.loading = false;
     render();
     return;
   }
-  state.openDiff = null; // 版本链刷新后旧行可能已变，展开态收起
-  await load(state, render, async () => {
+  if (!background) state.openDiff = null; // 版本链刷新后旧行可能已变，展开态收起；后台重验等落地之后按变没变再定
+  const landed = await load(state, render, async () => {
     // 先取版本链、再取行（范围名并行、失败静默）：回滚请求的前置条件令牌取自版本链，不得晚于
     // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
     // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
@@ -161,6 +162,7 @@ async function reload() {
     await scopeNames;
     return { m, vers }; // 结果交给助手并入：过期的重读写不进 state
   });
+  if (background && landed === true) { state.openDiff = null; render(); } // 后台重验且数据变了：版本对比收起（同一个任务里再画一次，不出帧）
 }
 
 function render() {

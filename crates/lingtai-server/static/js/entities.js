@@ -19,7 +19,8 @@ const srcTag = (s) => String(s ?? "").startsWith("human")
   : `<span class="lt-tag gold">${esc(s ?? "")}</span>`;
 
 // 展开的行详情不在 state 里（按需取回、写进当时的占位）——重读会把那一行重画成占位转圈：列表落地之后照原样重取详情；这一次
-// 重读失败（记下的错误对象换了）、或那一行已不在清单里，就把占位收起（旧行与横幅照留）；401 / 过期完成不落地，展开态不动
+// 重读失败（记下的错误对象换了）、或那一行已不在清单里，就把占位收起（旧行与横幅照留）；401 / 过期完成不落地，展开态不动；
+// bfcache 恢复起的后台重验数据没变时不重画（助手回 "same"），那一块不动、详情也不重取
 async function reload() {
   const open = expanded;
   const err0 = state.loadError;
@@ -30,9 +31,10 @@ async function reload() {
     const [r] = await Promise.all([api(`/api/entities?${params}`), loadScopeNames()]);
     return { rows: r.items ?? [], total: r.total ?? 0 };
   });
+  // 只认「落地并重画」：后台重验（bfcache 恢复）没变时回 "same"——那一块不动，详情也不重取
   if (!open || expanded !== open) return;
-  if (landed && state.rows.some((e) => e.id === open)) await openDetail(open);
-  else if (landed || state.loadError !== err0) { expanded = null; render(); }
+  if (landed === true && state.rows.some((e) => e.id === open)) await openDetail(open);
+  else if (landed === true || state.loadError !== err0) { expanded = null; render(); }
 }
 
 async function toggleDetail(id) {

@@ -145,25 +145,46 @@ export const loadView = (state, skeleton) => {
   return null;
 };
 // 后退 / 前进回到本页（bfcache 恢复）：恢复出来的是离开前的那一帧——数据可能已旧，401 早退的那一次加载也停在跳转之前。
-// 让页面把自己的加载重跑一遍；一份文档只登记一次
+// 让页面把自己的加载重跑一遍，那一次走后台（见 load）；一份文档只登记一次。加载之前发一张票，紧随其后的第一次加载取票即清；
+// 加载函数没走到 load 的（检索页没有查询词、个人设置页自助面关闭或会话已失效）在它落定之后收票——票不漏到之后的某一次
+// 加载上。实参 { background: true } 给要在 load 之前动界面态的页面读，不在意的页面不用接
+let restoreTicket = null;
 export const refetchOnRestore = (reload) =>
-  addEventListener("pageshow", (e) => { if (e.persisted) reload(); });
+  addEventListener("pageshow", (e) => {
+    if (!e.persisted) return;
+    const ticket = (restoreTicket = {});
+    Promise.resolve()
+      .then(() => reload({ background: true }))
+      .finally(() => { if (restoreTicket === ticket) restoreTicket = null; });
+  });
 /* 错误横幅：写文案并显示——加载助手 load 与动作包装 guard 共用 */
 export const banner = (msg) => {
   const el = $("lt-alert");
   el.querySelector("[data-text]").textContent = msg;
   el.style.display = "flex";
 };
+// 上一次落地的返回值（按 state 记，规范化文本）：后台重验拿它判「数据没变」
+const landed = new WeakMap();
 // 页面取数：首次加载画骨架，重取（成功加载过之后）留着旧行到新数据来——页面主体盖一层轻遮罩与转圈、置 inert
 // （遮罩挡指针；inert 让页面主体里的控件聚焦不了、点不到、读屏读不到——页面级的键盘流〔审核页的 j / k、命令面板〕
 // 不受影响；侧栏、顶栏与横幅在页面主体之外，重取期间照常可用）。
 // fn 返回的对象只在这一次仍是最近一次加载时才并入 state：连点起的两次重读里先起的那次，连同它的
 // 错误一起丢弃——fn 要这份保护就把结果返回出来，别直接写 state。fn 抛出时记下错误、复位并重渲染
-// （没有行出空态，有旧行留着旧行，原因在横幅里）；401 正在跳登录：画面与横幅都不动。回这次加载有没有落地
+// （没有行出空态，有旧行留着旧行，原因在横幅里）；401 正在跳登录：画面与横幅都不动。回这次加载的结果：true 落地并
+// 重画；"same" 后台重验落地而返回值与上一次落地逐字相同、没重画；false 没落地（过期完成 / 401 / 失败）
 export const load = async (state, render, fn) => {
+  // 后台重验 = bfcache 恢复起的那一次（有票，取票即清）且已成功加载过：不盖遮罩、不置 inert、入口不渲染；401 早退
+  // 留下的首载那一帧不算（loaded 还是假，照旧走首载分支）
+  const background = restoreTicket !== null && state.loaded === true;
+  restoreTicket = null;
   const seq = (state.loadSeq = (state.loadSeq ?? 0) + 1);
   const body = $("page-body");
-  if (state.loaded) {
+  // 401 早退留下的重取那一帧带着遮罩与 inert 进 bfcache——后台入口把它们撤掉
+  if (background) {
+    body.classList.remove("lt-refetch");
+    body.removeAttribute("aria-busy");
+    body.inert = false;
+  } else if (state.loaded) {
     body.classList.add("lt-refetch");
     body.setAttribute("aria-busy", "true");
     body.inert = true;
@@ -171,7 +192,7 @@ export const load = async (state, render, fn) => {
     state.loading = true;
   }
   $("lt-alert").style.display = "none";
-  render();
+  if (!background) render();
   const settle = () => {
     body.classList.remove("lt-refetch");
     body.removeAttribute("aria-busy");
@@ -185,11 +206,15 @@ export const load = async (state, render, fn) => {
   } catch (e) {
     if (e.status === 401 || seq !== state.loadSeq) return false;
     state.loadError = e;
-    settle();
+    if (!background) settle(); // 后台重验失败：画面不动，原因进横幅
     banner(e.message);
     return false;
   }
   if (seq !== state.loadSeq) return false;
+  const raw = JSON.stringify(result ?? {});
+  const same = background && raw === landed.get(state);
+  landed.set(state, raw);
+  if (same) return "same"; // 没变：state 与 DOM 一点不动
   Object.assign(state, result ?? {});
   state.loadError = null;
   state.loaded = true;

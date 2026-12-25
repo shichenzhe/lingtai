@@ -2317,8 +2317,8 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     // 加载次序：令牌取自版本链，不得晚于它所对照的那次行读——先取版本链、再取行，两样不
     // 并行取；查的是去掉注释行之后的代码
     let at = detail
-        .find("async function reload()")
-        .expect("详情页应有 reload");
+        .find("async function reload({ background } = {})")
+        .expect("memory-detail 的 reload 须接 refetchOnRestore 传来的 background（字面标记：改写时同步这里）");
     let load = &detail[at..];
     let load = &load[..load.find("\n}\n").expect("函数应有结尾")];
     let code = load
@@ -2370,9 +2370,9 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     let load = &load[..load.find("\n};\n").expect("函数应有结尾")];
     assert!(
         load.contains(
-            "state.loadError = e;\n    settle();\n    banner(e.message);\n    return false;"
+            "state.loadError = e;\n    if (!background) settle(); // 后台重验失败：画面不动，原因进横幅\n    banner(e.message);\n    return false;"
         ),
-        "加载失败须记下错误对象、复位并重渲染，原因写进横幅（空态选文案的依据）（字面标记：改写时同步这里）：{load}"
+        "加载失败须记下错误对象、复位并重渲染，原因写进横幅（空态选文案的依据）；后台重验（bfcache 恢复）失败时画面不动、只出横幅（字面标记：改写时同步这里）：{load}"
     );
     assert!(
         load.contains("} else {\n    state.loading = true;\n  }\n"),
@@ -2392,7 +2392,7 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     ] {
         let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
         let at = src
-            .find("async function reload()")
+            .find("async function reload(")
             .expect("详情页应有 reload");
         let reload = &src[at..];
         let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];
@@ -2636,8 +2636,8 @@ fn list_pages_load_through_the_shared_helper() {
             // 清单里就收起占位——不然后者恢复 / 重取之后那一行停在转圈上（页面套件的「恢复后重验：实体页」三条量的是行为，
             // 这里钉字面）
             assert!(
-                src.contains("\n  if (!open || expanded !== open) return;\n  if (landed && state.rows.some((e) => e.id === open)) await openDetail(open);\n  else if (landed || state.loadError !== err0) { expanded = null; render(); }\n"),
-                "entities.js 的列表重读之后须重取展开行的详情、这一次重读失败或那一行已不在清单里须收起占位（字面标记：改写时同步这里）"
+                src.contains("\n  if (!open || expanded !== open) return;\n  if (landed === true && state.rows.some((e) => e.id === open)) await openDetail(open);\n  else if (landed === true || state.loadError !== err0) { expanded = null; render(); }\n"),
+                "entities.js 的列表重读之后须重取展开行的详情、这一次重读失败或那一行已不在清单里须收起占位——只认「落地并重画」，恢复重验没变（回 \"same\"）时那一块不动（字面标记：改写时同步这里）"
             );
         }
         assert_eq!(
@@ -2712,8 +2712,8 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "重取留旧行：只给页面主体加 lt-refetch、aria-busy 与 inert，不置 loading（置了页面就画骨架）",
         ),
         (
-            "$(\"lt-alert\").style.display = \"none\";\n  render();\n",
-            "每次加载开头清掉上一次的横幅——不经 guard 的重读（弹框提交之后）读成了，上一次失败的横幅不能还挂着",
+            "$(\"lt-alert\").style.display = \"none\";\n  if (!background) render();\n",
+            "每次加载开头清掉上一次的横幅——不经 guard 的重读（弹框提交之后）读成了，上一次失败的横幅不能还挂着；入口的重渲染只在不是后台重验时做（后台重验数据没变就不重画，页面主体里的输入、焦点与展开态留着）",
         ),
         (
             "body.classList.remove(\"lt-refetch\");\n    body.removeAttribute(\"aria-busy\");\n    body.inert = false;\n    state.loading = false;\n    render();\n",
@@ -2724,8 +2724,8 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "401 正在跳登录与过期的失败都不落地：不记错误、不渲染、不出横幅",
         ),
         (
-            "if (seq !== state.loadSeq) return false;\n  Object.assign(state, result ?? {});\n",
-            "过期的成功不落地；fn 返回的结果由助手并入 state",
+            "if (seq !== state.loadSeq) return false;\n  const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n  landed.set(state, raw);\n  if (same) return \"same\";",
+            "过期的成功不落地；fn 返回的结果由助手并入 state——后台重验的返回值与上一次落地逐字相同时不并入、回 \"same\"",
         ),
         (
             "state.loadError = null;\n  state.loaded = true;\n",
@@ -2759,7 +2759,7 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
     ] {
         let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
         let at = src
-            .find("async function reload()")
+            .find("async function reload(")
             .expect("详情页应有 reload");
         let reload = &src[at..];
         let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];
@@ -2789,8 +2789,8 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
         .expect("transcript-detail.js readable");
     assert!(
         tr.contains("const landed = await load(state, render, async () => {")
-            && tr.contains("if (landed) await loadRels();"),
-        "会话详情页须按加载有没有落地决定取不取提炼产出（字面标记：改写时同步这里）"
+            && tr.contains("if (landed === true) await loadRels();"),
+        "会话详情页须按加载有没有「落地并重画」决定取不取提炼产出——恢复重验没变（回 \"same\"）时不取（字面标记：改写时同步这里）"
     );
     // 401 的错带 status：三处分流共用 unauth()，跳转不变
     let api = std::fs::read_to_string("static/js/api.js").expect("api.js readable");
@@ -2841,7 +2841,7 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     assert!(
         common.contains(
-            "export const refetchOnRestore = (reload) =>\n  addEventListener(\"pageshow\", (e) => { if (e.persisted) reload(); });\n"
+            "export const refetchOnRestore = (reload) =>\n  addEventListener(\"pageshow\", (e) => {\n    if (!e.persisted) return;\n"
         ),
         "恢复后重验的登记助手须只认带 persisted 的 pageshow——首次加载那一次也发 pageshow、不带 persisted（字面标记：改写时同步这里）"
     );
@@ -2880,6 +2880,109 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
             "{file} 须从 common.js 引入 refetchOnRestore"
         );
     }
+}
+
+/// bfcache 恢复起的重验走后台：有票且加载过才不盖遮罩、不置 `inert`、入口不渲染；返回值与上一次落地逐字相同就回 `"same"`、
+/// 不重画；失败只出横幅。登记与判据在上一条用例，深语义见 `docs/specs/2026-12-25-restore-revalidate-background.md` §二——
+/// 这里只钉改变画面的字面，行为由浏览器套件验（页面套件的恢复重验段与助手级时序矩阵）。
+#[test]
+fn a_restore_revalidation_runs_in_the_background() {
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    let at = common
+        .find("export const load = async (state, render, fn) => {")
+        .expect("common.js 应有导出的页面加载助手 load");
+    let load = &common[at..];
+    let load = &load[..load.find("\n};\n").expect("函数应有结尾")];
+    for (marker, why) in [
+        (
+            "const background = restoreTicket !== null && state.loaded === true;\n  restoreTicket = null;\n",
+            "恢复重验认的是加载之前发的那张票，取票即清——有票且成功加载过才是后台（401 早退留下的首载那一帧照旧走首载分支）",
+        ),
+        (
+            "if (background) {\n    body.classList.remove(\"lt-refetch\");\n    body.removeAttribute(\"aria-busy\");\n    body.inert = false;\n  } else if (state.loaded) {\n",
+            "后台入口撤掉可能残留的重取遮罩与 inert（401 早退留下的那一帧带着它们进缓存），不盖新的",
+        ),
+        (
+            "if (!background) render();\n",
+            "后台入口不渲染——页面主体里的输入、焦点与展开态留着",
+        ),
+        (
+            "const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n  landed.set(state, raw);\n  if (same) return \"same\";",
+            "返回值与上一次落地的逐字相同就回 \"same\"——不并入、不重渲染",
+        ),
+        (
+            "if (!background) settle(); // 后台重验失败：画面不动，原因进横幅\n    banner(e.message);\n    return false;",
+            "后台重验失败只记下错误、出横幅，画面不动",
+        ),
+    ] {
+        assert!(
+            load.contains(marker),
+            "{why}（字面标记：改写时同步这里）：{load}"
+        );
+    }
+    assert!(
+        common.contains("const landed = new WeakMap();"),
+        "助手须按 state 记上一次落地的返回值（弱引用——页面的 state 换了，旧条目跟着回收）（字面标记：改写时同步这里）"
+    );
+    let at = common
+        .find("export const refetchOnRestore = (reload) =>")
+        .expect("common.js 应有导出的恢复后重验登记助手");
+    let restore = &common[at..];
+    let restore = &restore[..restore.find("\n  });\n").expect("登记助手应有结尾")];
+    for (marker, why) in [
+        (
+            "const ticket = (restoreTicket = {});\n",
+            "恢复之后先发票——紧随其后的第一次加载凭它认出自己是后台重验",
+        ),
+        (
+            ".then(() => reload({ background: true }))\n      .finally(() => { if (restoreTicket === ticket) restoreTicket = null; });",
+            "加载函数带 { background: true } 调；它落定之后票没被取走就收回——不漏到之后的某一次加载上",
+        ),
+    ] {
+        assert!(
+            restore.contains(marker),
+            "{why}（字面标记：改写时同步这里）：{restore}"
+        );
+    }
+    // memory-detail：加载函数接 background；用户发起的重取照旧在重读一开始就收起版本对比，后台重验等落地之后按变没变再定
+    let detail =
+        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
+    let at = detail
+        .find("async function reload({ background } = {}) {")
+        .expect("memory-detail 的 reload 须接 refetchOnRestore 传来的 background（字面标记：改写时同步这里）");
+    let reload = &detail[at..];
+    let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];
+    for (marker, why) in [
+        (
+            "if (!background) state.openDiff = null;",
+            "用户发起的重取照旧在重读一开始就收起版本对比",
+        ),
+        (
+            "const landed = await load(state, render, async () => {",
+            "取加载的返回值——落地并重画、没变、没落地三种去向不同",
+        ),
+        (
+            "if (background && landed === true) { state.openDiff = null; render(); }",
+            "后台重验且数据变了才在落地之后收起版本对比（没变时展开着不动）",
+        ),
+    ] {
+        assert!(
+            reload.contains(marker),
+            "{why}（字面标记：改写时同步这里）：{reload}"
+        );
+    }
+    // entities 两处、transcript-detail 一处：收尾只认「落地并重画」（entities 的整段字面钉在列表页的守卫里）
+    let entities = std::fs::read_to_string("static/js/entities.js").expect("entities.js readable");
+    assert!(
+        entities.contains("else if (landed === true || state.loadError !== err0)"),
+        "entities 的收尾须只认落地并重画——恢复重验没变（回 \"same\"）时展开行不收起、那一块不动（字面标记：改写时同步这里）"
+    );
+    let tr = std::fs::read_to_string("static/js/transcript-detail.js")
+        .expect("transcript-detail.js readable");
+    assert!(
+        tr.contains("if (landed === true) await loadRels();"),
+        "会话详情页须在加载落地并重画之后才取提炼产出——恢复重验没变时不取（字面标记：改写时同步这里）"
+    );
 }
 
 /// 审计页回滚摘要的前后端线值同源：前端判回滚事件的 kind 线值须与
