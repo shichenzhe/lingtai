@@ -116,7 +116,7 @@ module.exports = async (ctx) => {
     return r.json.id;
   };
   const S = await mk("链头 · <b>含标记</b> 的标题"); // 标题含 HTML 字符——核 XSS 转义
-  // 另三条记忆（链中 / 链尾 / 孤点）：导出页的「4 条记忆」断言要用
+  // 另三条记忆（链中 / 链尾 / 孤点）：导出页的「四条具名记忆」断言要用
   await mk("链中");
   await mk("链尾");
   await mk("孤点");
@@ -439,14 +439,15 @@ module.exports = async (ctx) => {
       return c;
     };
     // 焦点读数：先把焦点放到 startSel（页面主体之外、排在它前面的一个控件），再对页面主体里的第一个按钮 focus()——页面主体
-    // 带 inert 时聚焦不生效；最后从 startSel 起连按 Tab，数焦点落进页面主体的次数
+    // 带 inert 时聚焦不生效；最后从 startSel 起连按 Tab，数焦点落进页面主体的次数。起点控件不在时 hasStart 为假——那几项读数
+    // 不算数（读它的断言在合取里带上 hasStart）
     const focusProbe = async (pg, startSel, presses = 6) => {
       const first = await pg.evaluate((sel) => {
         const body = document.querySelector("#page-body");
         const startEl = document.querySelector(sel); if (startEl) startEl.focus();
         const startedOutside = !body.contains(document.activeElement);
         const inBtn = document.querySelector("#page-body button"); if (inBtn) inBtn.focus();
-        return { startedOutside, focusInside: body.contains(document.activeElement) };
+        return { hasStart: !!startEl, startedOutside, focusInside: body.contains(document.activeElement) };
       }, startSel);
       await pg.evaluate((sel) => { const startEl = document.querySelector(sel); if (startEl) startEl.focus(); }, startSel);
       let landed = 0;
@@ -485,8 +486,8 @@ module.exports = async (ctx) => {
       check("重取期间键盘进不来：memories——重读被扣住时页面主体带 inert：里面的按钮聚焦不了、从页头按钮起连按 Tab 焦点不落进去；放行之后 inert 撤掉、聚焦照常",
         ready && before.rows > 0 && held && during.inert && during.refetch && during.busy === "true"
           && during.skeleton === 0 && during.rows === before.rows
-          && probe.startedOutside && !probe.focusInside && probe.tabLandedInside === 0
-          && settled && !after.inert && !after.refetch && probeAfter.focusInside && after.rows === before.rows && after.banner === "none",
+          && probe.hasStart && probe.startedOutside && !probe.focusInside && probe.tabLandedInside === 0
+          && settled && !after.inert && !after.refetch && probeAfter.hasStart && probeAfter.focusInside && after.rows === before.rows && after.banner === "none",
         JSON.stringify({ ready, held, during, probe, settled, after, probeAfter }));
     }
     // I1 记忆详情页一条：置顶开关触发重读、行读被扣住——同样的读数（详情页的页头没有按钮时从顶栏的语言按钮起按）
@@ -517,8 +518,8 @@ module.exports = async (ctx) => {
       await hold.undo();
       check("重取期间键盘进不来：记忆详情页——置顶开关触发的重读被扣住时页面主体带 inert：里面的按钮聚焦不了、连按 Tab 焦点不落进去；放行之后 inert 撤掉、聚焦照常",
         ready && held && during.inert && during.refetch && during.skeleton === 0
-          && probe.startedOutside && !probe.focusInside && probe.tabLandedInside === 0
-          && settled && !after.inert && !after.refetch && probeAfter.focusInside && after.banner === "none",
+          && probe.hasStart && probe.startedOutside && !probe.focusInside && probe.tabLandedInside === 0
+          && settled && !after.inert && !after.refetch && probeAfter.hasStart && probeAfter.focusInside && after.banner === "none",
         JSON.stringify({ ready, held, during, probe, settled, after, probeAfter }));
       await api(ivPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
       await dpage.context().close();
@@ -782,6 +783,203 @@ module.exports = async (ctx) => {
         check("恢复重验走后台：实体页——那一行的数据变了才重取详情（详情读恰多发一次）、展开行还在且里面不是转圈；落地重画带上了新的名字",
           ready === "ok" && !!openId && sent && dgets.n === 1 && filled && v.detail && !v.placeholder && !v.refetch && v.banner === "none" && renamedOnScreen,
           JSON.stringify({ ready, openId: !!openId, sent, dgets: dgets.n, filled, renamedOnScreen, ...v }));
+      }
+      {
+        // 用户发起的重读在途（展开态还在——详情卡里加别名之后的重读：清单读扣着、展开行已重画成占位）时离开再回来：恢复重验起的
+        // 那一次把在途的那次顶成过期（它不落地）；数据没变时助手不重画——屏上留着的是占位，落地之后照原样补取详情。加别名那一个写
+        // 请求由路由替身应答（不动夹具）；放行之前的画面是这条断言量的（放行之后流程自己的收尾会把那一行收起）
+        const ready = await openFirst();
+        const rxAdd = /\/api\/entities\/[^/?]+\/aliases(\?|$)/;
+        const stubAdd = (route) => (route.request().method() === "POST"
+          ? route.fulfill({ status: 200, contentType: "application/json", body: "{}" })
+          : route.continue());
+        await lpage.route(rxAdd, stubAdd);
+        const rx = /\/api\/entities(\?|$)/;
+        const gets = countGets(lpage, rx);
+        const dgets = countGets(lpage, /\/api\/entities\/[^/?]+(\?|$)/);
+        const hold = await holdNext(lpage, rx);
+        const sent = await lpage.evaluate(() => {
+          const form = document.querySelector("#page-body tr[data-detail] form[data-add]");
+          if (!form) return false;
+          form.querySelector("input[name='alias']").value = "在途探针";
+          form.requestSubmit();
+          return true;
+        });
+        const held = await until(() => hold.gate.held);
+        const during = await entView(lpage);
+        await restore(lpage);
+        const resent = await until(() => gets.n >= 2); // 在途的那一条 + 恢复重验的那一条
+        const filled = await detailFilled(6000); // 在途的那一条还扣着——补取详情的是恢复重验那一次的收尾
+        const mid = await entView(lpage);
+        hold.gate.release();
+        await drain(lpage);
+        const v = await entView(lpage);
+        await lpage.unroute(rxAdd, stubAdd);
+        await hold.undo();
+        gets.off();
+        dgets.off();
+        check("恢复重验走后台：实体页——用户发起的重读在途时恢复，数据没变：在途的那一条还扣着时展开行的详情已补取恰一次、里面不是转圈；放行之后没有遮罩、转圈与横幅",
+          ready === "ok" && sent && held && during.placeholder && resent && filled && dgets.n === 1 && mid.detail && !mid.placeholder
+            && !mid.refetch && v.spinmask === 0 && !v.refetch && v.banner === "none",
+          JSON.stringify({ ready, sent, held, gets: gets.n, dgets: dgets.n, during, resent, filled, mid, after: v }));
+      }
+    }
+
+    // 整分支终审 I-1 的两条 + 用户发起的重读一条：审计页的展开态、统计页 runs 段的展开态与明细缓存都是模块级变量、不在 state 里。
+    // 后台重验数据没变时助手不重画——屏上展开着的那一行要与变量一致（点同一行一次即收起）；数据变了才在落地之后收起。
+    // 清单读由路由替身应答（审计页 / 统计页的 runs 段在套件里没有可展开的夹具）：两次应答逐字相同 = 数据没变，换了应答 = 数据变了
+    {
+      const rowView = (pg, rowSel) => pg.evaluate((sel) => {
+        const body = document.querySelector("#page-body");
+        const tr = document.querySelector("#page-body tr[data-detail]");
+        return {
+          rows: document.querySelectorAll(sel).length, detail: !!tr, spin: !!tr?.querySelector(".lt-spinmask"),
+          refetch: body.classList.contains("lt-refetch"), inert: body.inert, busy: body.getAttribute("aria-busy"),
+          banner: document.querySelector("#lt-alert")?.style.display ?? "",
+        };
+      }, rowSel);
+      // 一个路径上的 GET 一律用给定的应答回（非 GET 原样放行）；换应答 = 改 s.body；读过几次 = s.reads
+      const stubGets = async (pg, rx, body) => {
+        const s = { body, reads: 0 };
+        const handler = (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          s.reads += 1;
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(s.body) });
+        };
+        await pg.route(rx, handler);
+        return { s, undo: () => pg.unroute(rx, handler) };
+      };
+      const TOP = "#page-body > *";
+      const clickRow = (pg, rowSel) => pg.click(rowSel, { timeout: 3000 }).then(() => true, () => false);
+      {
+        const apage = await newPage(browser, "restore-audit");
+        await apage.goto(base + `/?token=${rootTok}`);
+        await apage.waitForSelector(".lt-sider nav");
+        const ROW = "#page-body tr.rowlink", DET = "#page-body tr[data-detail]";
+        const ev = (n) => ({ id: `01AU0AUDIT0000000000000${n}`, at: "2026-12-25T01:02:03Z", kind: "user.created", actor: "root", payload: { n } });
+        const rxA = /\/api\/audit(\?|$)/;
+        const list = (events) => ({ kinds: ["user.created"], total: events.length, events });
+        const stub = await stubGets(apage, rxA, list([ev(1), ev(2), ev(3)]));
+        const view = () => rowView(apage, ROW);
+        const submitA = () => apage.evaluate(() => document.querySelector("#toolbar").requestSubmit());
+        // 展开第一行：已经展开着就不再点（与前一条的尾态无关）
+        const expand = async () => (await view()).detail
+          || ((await clickRow(apage, ROW)) && (await apage.waitForSelector(DET, { timeout: 3000 }).then(() => true, () => false)));
+        await apage.goto(base + "/app/audit");
+        const ready = await lvLoaded(apage);
+        await drain(apage);
+        {
+          const before = await view();
+          const expandedOk = await expand();
+          const markedBefore = await markEl(apage, TOP);
+          const gets = countGets(apage, rxA);
+          await restore(apage);
+          const resent = await until(() => gets.n >= 1);
+          await drain(apage);
+          const same = await view();
+          const stillMarked = await marked(apage, TOP);
+          const clicked = await clickRow(apage, ROW);
+          const after = await view();
+          gets.off();
+          check("恢复重验走后台：审计页——展开一行之后恢复，数据没变：页面主体没有重画、展开行还在；点同一行一次即收起",
+            ready && before.rows === 3 && expandedOk && markedBefore && resent && gets.n === 1 && same.detail && !same.refetch && !same.inert
+              && same.busy === null && same.banner === "none" && stillMarked && clicked && !after.detail && after.rows === 3 && !after.refetch,
+            JSON.stringify({ ready, before, expandedOk, markedBefore, gets: gets.n, resent, same, stillMarked, clicked, after }));
+        }
+        {
+          const expandedOk = await expand();
+          const markedBefore = await markEl(apage, TOP);
+          stub.s.body = list([ev(0), ev(1), ev(2), ev(3)]); // 服务端多了一条更新的
+          const gets = countGets(apage, rxA);
+          await restore(apage);
+          const resent = await until(() => gets.n >= 1);
+          await drain(apage);
+          const v = await view();
+          const stillMarked = await marked(apage, TOP);
+          gets.off();
+          check("恢复重验走后台：审计页——数据变了（清单里多了一条）：落地重画之后展开行收起、清单带上新的一条",
+            ready && expandedOk && markedBefore && resent && gets.n === 1 && v.rows === 4 && !v.detail && !stillMarked
+              && !v.refetch && !v.inert && v.busy === null && v.banner === "none",
+            JSON.stringify({ ready, expandedOk, markedBefore, gets: gets.n, resent, stillMarked, ...v }));
+        }
+        {
+          const rows0 = (await view()).rows;
+          const expandedOk = await expand();
+          const gets = countGets(apage, rxA);
+          await submitA();
+          const resent = await until(() => gets.n >= 1);
+          await drain(apage);
+          const after = await view();
+          gets.off();
+          check("审计页：展开一行之后提交筛选（用户发起的重读）——落地之后展开行收起",
+            ready && expandedOk && resent && gets.n === 1 && after.detail === false && after.rows === rows0 && !after.spin,
+            JSON.stringify({ ready, rows0, expandedOk, gets: gets.n, resent, after }));
+        }
+        await stub.undo();
+        await apage.context().close();
+      }
+      {
+        const stpage = await newPage(browser, "restore-stats-runs");
+        await stpage.goto(base + `/?token=${rootTok}`);
+        await stpage.waitForSelector(".lt-sider nav");
+        const ROW = "#page-body tr[data-run]", DET = "#page-body tr[data-detail]";
+        const run = (n, passCount) => ({
+          run_id: `ui-run-${n}`, started_at: "2026-12-25T08:00:00Z", ended_at: "2026-12-25T08:00:03Z", pass_count: passCount,
+          passes: Array.from({ length: passCount }, (_, i) => ({ kind: i % 2 ? "dream.entity" : "dream.encode", at: `2026-12-25T08:00:0${i}Z`, payload: {} })),
+        });
+        const rxs = /\/api\/stats(\?|$)/;
+        const list = await stubGets(stpage, /\/api\/dream\/runs(\?|$)/, [run("aaaa", 2)]);
+        const detail = await stubGets(stpage, /\/api\/dream\/runs\/[^/?]+$/, run("aaaa", 2));
+        const view = () => rowView(stpage, ROW);
+        // 明细取回 = 展开行里有小表、没有转圈
+        const filled = () => stpage.waitForFunction(() => {
+          const tr = document.querySelector("#page-body tr[data-detail]");
+          return !!tr && !tr.querySelector(".lt-spinmask") && !!tr.querySelector("table");
+        }, null, { timeout: 6000 }).then(() => true, () => false);
+        // 展开第一个 run：已经展开着（哪怕明细还在转）就只等明细取回，不再点（与前一条的尾态无关）
+        const expand = async () => ((await view()).detail ? await filled() : ((await clickRow(stpage, ROW)) && (await filled())));
+        await stpage.goto(base + "/app/stats");
+        const ready = await lvLoaded(stpage);
+        await drain(stpage);
+        {
+          const before = await view();
+          const expandedOk = await expand();
+          const markedBefore = await markEl(stpage, TOP);
+          const d0 = detail.s.reads;
+          const gets = countGets(stpage, rxs);
+          await restore(stpage);
+          const resent = await until(() => gets.n >= 1);
+          await drain(stpage);
+          const same = await view();
+          const stillMarked = await marked(stpage, TOP);
+          const clicked = await clickRow(stpage, ROW);
+          const after = await view();
+          gets.off();
+          check("恢复重验走后台：统计页——展开一个 run 之后恢复，数据没变：页面主体没有重画、展开行还在且明细不重取；点同一行一次即收起",
+            ready && before.rows === 1 && expandedOk && markedBefore && resent && gets.n === 1 && same.detail && !same.spin && !same.refetch
+              && !same.inert && same.busy === null && same.banner === "none" && stillMarked && clicked && !after.detail
+              && detail.s.reads === d0 && !after.refetch,
+            JSON.stringify({ ready, before, expandedOk, markedBefore, gets: gets.n, resent, same, stillMarked, clicked, after, detailReads: detail.s.reads - d0 }));
+        }
+        {
+          const expandedOk = await expand();
+          const markedBefore = await markEl(stpage, TOP);
+          list.s.body = [run("bbbb", 3), run("aaaa", 2)]; // 服务端多了一个更新的 run
+          const gets = countGets(stpage, rxs);
+          await restore(stpage);
+          const resent = await until(() => gets.n >= 1);
+          await drain(stpage);
+          const v = await view();
+          const stillMarked = await marked(stpage, TOP);
+          gets.off();
+          check("恢复重验走后台：统计页——run 列表变了（多了一个 run）：落地重画之后展开行收起、runs 段带上新的行",
+            ready && expandedOk && markedBefore && resent && gets.n === 1 && v.rows === 2 && !v.detail && !stillMarked
+              && !v.refetch && !v.inert && v.busy === null && v.banner === "none",
+            JSON.stringify({ ready, expandedOk, markedBefore, gets: gets.n, resent, stillMarked, ...v }));
+        }
+        await list.undo();
+        await detail.undo();
+        await stpage.context().close();
       }
     }
 
@@ -1162,6 +1360,10 @@ module.exports = async (ctx) => {
       await drain(jpage);
       const sameOpen = await diffRows();
       const stillMarked = await marked(jpage, DIFF);
+      // 没变的那一次恢复之后点同一行的对比按钮：一次须收起、再点一次重新展开（下一半量「变了之后落地收起」要从展开着起）——
+      // 接线若把恢复也当成用户发起的重取（入口把 openDiff 清了而画面没动），这第一下点下去反而还是展开
+      const toggled = await jpage.click("#page-body [data-diff]", { timeout: 3000 }).then(() => diffRows(), () => -1);
+      const reopened = await jpage.click("#page-body [data-diff]", { timeout: 3000 }).then(() => diffRows(), () => -1);
       const unpin = await api(jPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) }); // 那一行变了
       await restore(jpage);
       const relanded2 = await until(() => mgets.n >= 2);
@@ -1169,10 +1371,10 @@ module.exports = async (ctx) => {
       const afterOpen = await diffRows();
       const buttons = await jpage.evaluate(() => document.querySelectorAll("#page-body [data-diff]").length);
       mgets.off();
-      check("恢复重验走后台：记忆详情页的版本对比——展开一行对比之后恢复，数据没变：对比还展开着（页面主体没有重画）；那一行变了（取消置顶）之后恢复：落地之后收起，版本行还在",
-        ready && opened === 1 && markedBefore && relanded && sameOpen === 1 && stillMarked && jPin.status < 300 && unpin.status < 300
+      check("恢复重验走后台：记忆详情页的版本对比——展开一行对比之后恢复，数据没变：对比还展开着（页面主体没有重画）、之后点同一行的对比按钮一次即收起（再点一次重新展开）；那一行变了（取消置顶）之后恢复：落地之后收起，版本行还在",
+        ready && opened === 1 && markedBefore && relanded && sameOpen === 1 && stillMarked && toggled === 0 && reopened === 1 && jPin.status < 300 && unpin.status < 300
           && relanded2 && afterOpen === 0 && buttons > 0,
-        JSON.stringify({ ready, opened, markedBefore, relanded, sameOpen, stillMarked, pin: jPin.status, unpin: unpin.status, relanded2, afterOpen, buttons }));
+        JSON.stringify({ ready, opened, markedBefore, relanded, sameOpen, stillMarked, toggled, reopened, pin: jPin.status, unpin: unpin.status, relanded2, afterOpen, buttons }));
       await jpage.context().close();
     }
 
@@ -1862,7 +2064,7 @@ module.exports = async (ctx) => {
     const md = fs.readFileSync(file, "utf8");
     check("导出（缺省）：附件名 lingtai-export-*.md", /^lingtai-export-\d{8}-\d{6}\.md$/.test(name), name);
     check(
-      "导出（缺省）：文档头 + 记忆节 + 4 条记忆、无 transcripts 节",
+      "导出（缺省）：文档头 + 记忆节（含夹具的四条具名记忆）、无 transcripts 节",
       md.includes("# lingtai memory export") &&
         md.includes("## memories") &&
         ["链头", "链中", "链尾", "孤点"].every((k) => md.includes(k)) &&

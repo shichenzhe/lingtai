@@ -82,16 +82,19 @@ async function fetchPage(offset = state.offset, groups = state.groups) {
   return { audited: new Set(r.kinds ?? []), total: r.total ?? 0, hits: r.events ?? [] };
 }
 
-async function reload() {
-  await load(state, render, async () => {
+// 展开态不在 state 里：用户发起的重读在入口就收起；后台重验（bfcache 恢复）数据没变时助手不重画，展开的行照留——
+// 取数回调里不碰它（回调只返回结果）
+async function reload({ background } = {}) {
+  if (!background) expanded = null;
+  const landed = await load(state, render, async () => {
     const [page] = await Promise.all([fetchPage(), loadKindCatalog()]);
     const groups = groupsFor(page.audited);
     // offset 越界（窗口空但全量非空——筛选收紧/数据淘汰后）回 0 重查
     const offset = state.offset > 0 && page.hits.length === 0 && page.total > 0 ? 0 : state.offset;
     if (offset !== state.offset) Object.assign(page, await fetchPage(offset, groups));
-    expanded = null;
     return { ...page, offset, groups };
   });
+  if (background && landed === true) { expanded = null; render(); }
 }
 
 // 类型下拉：不带分类 = 全部分组；带分类 = 只列该分类（不再重复「全部类型」

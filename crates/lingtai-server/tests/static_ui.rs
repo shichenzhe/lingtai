@@ -2084,8 +2084,9 @@ fn ui_verify_checks_script_syntax_before_build() {
     );
 }
 
-/// 浏览器级验证的浏览器不经代理：套件只连自己起的 `127.0.0.1` 上的 serve。系统配了 PAC 而取不到时
-/// （不在内网、VPN 断开），完整 Chromium 的首次导航会卡在代理解析上——「另一个浏览器的导航偶发超时」的根因。
+/// 浏览器级验证的浏览器不经代理：套件只连自己起的 `127.0.0.1` 上的 serve。系统配了 PAC 而取不到时（不在内网、
+/// VPN 断开），完整 Chromium 的首次导航会卡在代理解析上——「另一个浏览器的导航偶发超时」的疑似根因（推断：那次偶发
+/// 没有在同样的代理条件下复现过，开关是照同一症状的机理加的）。
 #[test]
 fn ui_verify_browsers_bypass_system_proxies() {
     let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
@@ -2452,9 +2453,9 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     );
 }
 
-/// 列表页接共用加载助手：十三个列表页模块的加载函数一律经 `load`、取数回调只返回结果不写 `state`、渲染经 `loadView`
-/// 分三态、没有兜底复位行；助手侧 403 另有一个键。这里钉的是改变画面的字面（规格 2026-12-25-list-pages-load §二）；
-/// 行为由浏览器套件验（页面套件的列表页加载段）。
+/// 列表页接共用加载助手：十三个列表页模块的加载函数一律经 `load`、取数回调只返回结果（不写 `state`、不写模块级的
+/// 可变状态）、渲染经 `loadView` 分三态、没有兜底复位行；助手侧 403 另有一个键。这里钉的是改变画面的字面（规格
+/// 2026-12-25-list-pages-load §二、2026-12-25-restore-revalidate-background §四）；行为由浏览器套件验（页面套件的列表页加载段）。
 #[test]
 fn list_pages_load_through_the_shared_helper() {
     // 取函数体：从 head 起到函数结尾（"\n}\n" 或 "\n};\n"）之前
@@ -2514,6 +2515,66 @@ fn list_pages_load_through_the_shared_helper() {
             if assigns(rest) {
                 let end = src[at..].find('\n').map(|e| at + e).unwrap_or(src.len());
                 out.push(src[at..end].trim());
+            }
+        }
+        out
+    }
+    // 模块级的绑定名：顶格的 `let x` / `const x`（解构的不收——不绑定单个名字）
+    fn module_bindings(src: &str) -> Vec<String> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        src.lines()
+            .filter_map(|l| l.strip_prefix("let ").or_else(|| l.strip_prefix("const ")))
+            .map(|rest| rest.chars().take_while(|c| word(*c)).collect::<String>())
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
+    // 写这些名字的地方：赋值 / 复合赋值 / 自增自减（名字后面可以带 `.字段` / `[下标]`），与名字直接跟着的改动容器的
+    // 方法（clear / set / add / delete / push / pop / shift / unshift / splice / sort / reverse）；回所在的行
+    fn module_writes(src: &str, names: &[String]) -> Vec<String> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        const COMPOUND: [&str; 9] = ["+=", "-=", "*=", "/=", "%=", "||=", "??=", "++", "--"];
+        const MUTATING: [&str; 11] = [
+            "clear(", "set(", "add(", "delete(", "push(", "pop(", "shift(", "unshift(", "splice(",
+            "sort(", "reverse(",
+        ];
+        let mut out = vec![];
+        for name in names {
+            let mut i = 0;
+            while let Some(rel) = src[i..].find(name) {
+                let at = i + rel;
+                i = at + name.len();
+                let before = src[..at].chars().next_back();
+                let after = src[i..].chars().next();
+                if before.is_some_and(word) || after.is_some_and(word) {
+                    continue;
+                }
+                let prefix = src[..at].trim_end();
+                let incremented = prefix.ends_with("++") || prefix.ends_with("--");
+                let mut j = i;
+                loop {
+                    let rest = &src[j..];
+                    if let Some(tail) = rest.strip_prefix('.') {
+                        let end = tail.find(|c: char| !word(c)).unwrap_or(tail.len());
+                        if end == 0 {
+                            break;
+                        }
+                        j += 1 + end;
+                    } else if let Some(end) = rest.strip_prefix('[').and_then(|t| t.find(']')) {
+                        j += end + 2;
+                    } else {
+                        break;
+                    }
+                }
+                let rest = src[j..].trim_start();
+                let assigns = |r: &str| {
+                    (r.starts_with('=') && !r.starts_with("=="))
+                        || COMPOUND.iter().any(|op| r.starts_with(op))
+                };
+                let mutates = |r: &str| MUTATING.iter().any(|m| r.starts_with(&format!(".{m}")));
+                if incremented || assigns(rest) || mutates(&src[i..]) {
+                    let end = src[at..].find('\n').map(|e| at + e).unwrap_or(src.len());
+                    out.push(src[at..end].trim().to_string());
+                }
             }
         }
         out
@@ -2590,8 +2651,14 @@ fn list_pages_load_through_the_shared_helper() {
             "{file} 须 import loadView（字面标记：改写时同步这里）：{}",
             imports.join(", ")
         );
-        // 加载函数：经 load；取数回调只返回结果、不写 state
-        let f = body(&src, &format!("async function {loader}() {{"));
+        // 加载函数：经 load；取数回调只返回结果、不写 state、不写模块级的可变状态（audit / stats 的加载函数接
+        // refetchOnRestore 传来的 background——展开态在入口与落地之后动，不在回调里）
+        let sig = if matches!(file, "audit.js" | "stats.js") {
+            format!("async function {loader}({{ background }} = {{}}) {{")
+        } else {
+            format!("async function {loader}() {{")
+        };
+        let f = body(&src, &sig);
         let c = code(f);
         let head = "await load(state, render, async () => {";
         let at = c.find(head).unwrap_or_else(|| {
@@ -2608,6 +2675,14 @@ fn list_pages_load_through_the_shared_helper() {
         assert!(
             cb.contains("return {"),
             "{file} 的取数回调须把结果返回给加载助手：{cb}"
+        );
+        // 回调也不写模块级的可变状态：后台重验（bfcache 恢复）数据没变时助手不重画——回调写了、画面没跟，两边就对不上
+        // （审计页 / 统计页的展开态曾在回调里清掉：屏上还展开着，点同一行要点两次才收起）
+        let module_state_writes = module_writes(cb, &module_bindings(&src));
+        assert!(
+            module_state_writes.is_empty(),
+            "{file} 的取数回调不得写模块级的可变状态——取数回调只返回结果，模块级的状态在加载函数的入口与落地之后动（字面标记：改写时同步这里）：{}",
+            module_state_writes.join(" | ")
         );
         if file == "search.js" {
             assert!(
@@ -2633,11 +2708,13 @@ fn list_pages_load_through_the_shared_helper() {
         }
         if file == "entities.js" {
             // 展开的行详情不在 state 里（按需取回、写进当时的占位）：列表重读落地之后照原样重取；这一次重读失败、或那一行已不在
-            // 清单里就收起占位——不然后者恢复 / 重取之后那一行停在转圈上（页面套件的「恢复后重验：实体页」三条量的是行为，
+            // 清单里就收起占位——不然后者恢复 / 重取之后那一行停在转圈上；恢复重验没变（回 "same"）时那一块不动，除非屏上
+            // 那一行还是占位（用户发起的重读在途时恢复，那一次被顶成过期）——补取（页面套件的「恢复…：实体页」几条量的是行为，
             // 这里钉字面）
             assert!(
-                src.contains("\n  if (!open || expanded !== open) return;\n  if (landed === true && state.rows.some((e) => e.id === open)) await openDetail(open);\n  else if (landed === true || state.loadError !== err0) { expanded = null; render(); }\n"),
-                "entities.js 的列表重读之后须重取展开行的详情、这一次重读失败或那一行已不在清单里须收起占位——只认「落地并重画」，恢复重验没变（回 \"same\"）时那一块不动（字面标记：改写时同步这里）"
+                src.contains("\n  if (!open || expanded !== open) return;\n  if (landed === true && state.rows.some((e) => e.id === open)) await openDetail(open);\n  else if (landed === \"same\" && detailPending(open)) await openDetail(open);\n  else if (landed === true || state.loadError !== err0) { expanded = null; render(); }\n")
+                    && src.contains("const detailPending = (id) => !!document.querySelector(`tr[data-detail=\"${CSS.escape(id)}\"] > td > .lt-spinmask`);"),
+                "entities.js 的列表重读之后须重取展开行的详情、恢复重验没变而屏上还是占位时也重取、这一次重读失败或那一行已不在清单里须收起占位（字面标记：改写时同步这里）"
             );
         }
         assert_eq!(
@@ -2687,6 +2764,19 @@ fn list_pages_load_through_the_shared_helper() {
         assert!(
             src.contains("loadError: null"),
             "{file} 的 state 须声明 loadError: null（字面标记：改写时同步这里）"
+        );
+        // 取数回调同样不写模块级的可变状态（与上面十三个列表页同一条规则）
+        let c = code(body(&src, "async function reload("));
+        let at = c
+            .find("await load(state, render, async () => {")
+            .expect("详情页的加载须经共用加载助手");
+        let cb = &c[at..];
+        let cb = &cb[..cb.find("\n  });").expect("取数回调应有结尾")];
+        let writes = module_writes(cb, &module_bindings(&src));
+        assert!(
+            writes.is_empty(),
+            "{file} 的取数回调不得写模块级的可变状态（字面标记：改写时同步这里）：{}",
+            writes.join(" | ")
         );
     }
 }
@@ -2944,32 +3034,52 @@ fn a_restore_revalidation_runs_in_the_background() {
             "{why}（字面标记：改写时同步这里）：{restore}"
         );
     }
-    // memory-detail：加载函数接 background；用户发起的重取照旧在重读一开始就收起版本对比，后台重验等落地之后按变没变再定
-    let detail =
-        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
-    let at = detail
-        .find("async function reload({ background } = {}) {")
-        .expect("memory-detail 的 reload 须接 refetchOnRestore 传来的 background（字面标记：改写时同步这里）");
-    let reload = &detail[at..];
-    let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];
-    for (marker, why) in [
+    // 接 background 的三个页面：加载函数接形参；用户发起的重取照旧在重读一开始就收起（memory-detail 的版本对比、审计页的
+    // 展开态、统计页 runs 段的展开态与明细缓存——都不在 state 里），后台重验等落地之后按变没变再定
+    for (file, keep, close, what) in [
         (
+            "memory-detail.js",
             "if (!background) state.openDiff = null;",
-            "用户发起的重取照旧在重读一开始就收起版本对比",
-        ),
-        (
-            "const landed = await load(state, render, async () => {",
-            "取加载的返回值——落地并重画、没变、没落地三种去向不同",
-        ),
-        (
             "if (background && landed === true) { state.openDiff = null; render(); }",
-            "后台重验且数据变了才在落地之后收起版本对比（没变时展开着不动）",
+            "版本对比",
+        ),
+        (
+            "audit.js",
+            "if (!background) expanded = null;",
+            "if (background && landed === true) { expanded = null; render(); }",
+            "展开态",
+        ),
+        (
+            "stats.js",
+            "if (!background) { expandedRun = null; runDetail.clear(); }",
+            "if (background && landed === true) { expandedRun = null; runDetail.clear(); render(); }",
+            "展开态与明细缓存",
         ),
     ] {
-        assert!(
-            reload.contains(marker),
-            "{why}（字面标记：改写时同步这里）：{reload}"
-        );
+        let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
+        let at = src
+            .find("async function reload({ background } = {}) {")
+            .unwrap_or_else(|| {
+                panic!("{file} 的 reload 须接 refetchOnRestore 传来的 background（字面标记：改写时同步这里）")
+            });
+        let reload = &src[at..];
+        let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];
+        for (marker, why) in [
+            (keep, format!("用户发起的重取照旧在重读一开始就收起{what}")),
+            (
+                "const landed = await load(state, render, async () => {",
+                "取加载的返回值——落地并重画、没变、没落地三种去向不同".to_string(),
+            ),
+            (
+                close,
+                format!("后台重验且数据变了才在落地之后收起{what}（没变时展开着不动）"),
+            ),
+        ] {
+            assert!(
+                reload.contains(marker),
+                "{why}（字面标记：改写时同步这里）：{reload}"
+            );
+        }
     }
     // entities 两处、transcript-detail 一处：收尾只认「落地并重画」（entities 的整段字面钉在列表页的守卫里）
     let entities = std::fs::read_to_string("static/js/entities.js").expect("entities.js readable");

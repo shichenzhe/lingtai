@@ -40,8 +40,11 @@ function dailyChart(days, values) {
   return `<svg viewBox="0 0 ${W} ${H}" class="lt-daily" role="img">${bars}</svg>`;
 }
 
-async function reload() {
-  await load(state, render, async () => {
+// runs 段的展开态与明细缓存不在 state 里：用户发起的重读在入口就丢掉；后台重验（bfcache 恢复）数据没变时助手不重画，
+// 展开的行照留——取数回调里不碰它们（回调只返回结果）
+async function reload({ background } = {}) {
+  if (!background) { expandedRun = null; runDetail.clear(); }
+  const landed = await load(state, render, async () => {
     // stats 主面与 runs 并行（allSettled——runs 失败只隐去本段，主面照常）
     // 名称表（范围 / 事件类型）一并预取：失败不拖垮主面（名称回落线值）
     const [statsRes, runsRes] = await Promise.allSettled([
@@ -51,14 +54,13 @@ async function reload() {
       loadKindCatalog(),
     ]);
     if (statsRes.status === "rejected") throw statsRes.reason;
-    expandedRun = null; // 刷新即弃展开态与 detail 缓存（重拉可接受）
-    runDetail.clear();
     return {
       data: statsRes.value,
       // 请求失败/响应异常 → 整段不渲染
       runs: runsRes.status === "fulfilled" && Array.isArray(runsRes.value) ? runsRes.value : null,
     };
   });
+  if (background && landed === true) { expandedRun = null; runDetail.clear(); render(); }
 }
 
 /* ---------- M116/R8-D 近期 runs 段 ---------- */
