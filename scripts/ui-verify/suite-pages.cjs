@@ -537,6 +537,27 @@ module.exports = async (ctx) => {
         JSON.stringify(run));
     }
 
+    // L9 检索页首屏（不带 q）：检索框之下是提示卡——不是骨架、不是字面 null（?token= 进来落的就是这一页）。
+    // 渲染分叉的三支都以 loadView 回 null 为前提：未检索 → 提示卡 / 无命中 / 有命中；第一支写成空分支的话提示卡的赋值
+    // 就落在够不着的一支上，页面主体拼出字面 null——首屏此前没有任何断言盖住
+    {
+      await lpage.goto(base + "/app/search");
+      const ready = await lpage.waitForSelector("#page-body #search-form", { timeout: 8000 }).then(() => true, () => false);
+      const v = await lpage.evaluate(() => {
+        const body = document.querySelector("#page-body");
+        return {
+          q: new URL(location.href).searchParams.get("q"),
+          cards: document.querySelectorAll("#page-body > .lt-empty").length,
+          hint: document.querySelectorAll("#page-body > .lt-empty svg").length,
+          skeleton: document.querySelectorAll("#page-body .skeleton").length,
+          hits: document.querySelectorAll("#page-body .lt-hit").length,
+          stray: /\bnull\b/.test(body?.textContent ?? ""),
+        };
+      });
+      check("检索页首屏：不带 q 打开时页面主体是提示卡（检索框之下恰一张提示卡、没有骨架与命中），没有字面 null——?token= 进来落的就是这一页",
+        ready && v.q === null && v.cards === 1 && v.hint === 1 && v.skeleton === 0 && v.hits === 0 && !v.stray, JSON.stringify({ ready, ...v }));
+    }
+
     // L8 检索换词：第二个词的重读被扣住时，第一个词的命中留在屏上（遮罩之下，不是骨架）；放行之后换成新结果（无命中）
     {
       await lpage.goto(base + `/app/search?q=${encodeURIComponent("检索用")}`);

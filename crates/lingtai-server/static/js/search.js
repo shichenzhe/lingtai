@@ -96,7 +96,6 @@ function render() {
       <div class="skeleton" style="width:55%"></div>
     </div><span class="lt-spin"></span></div>`);
   if (results === null && !state.searched) {
-  } else if (!state.searched) {
     results = `<div class="lt-empty"><svg viewBox="0 0 64 48">
       <circle cx="27" cy="21" r="13"/><path d="M37 31 50 44"/></svg>
       ${t("search.empty.hint")}</div>`;

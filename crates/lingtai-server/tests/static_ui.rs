@@ -2587,6 +2587,14 @@ fn list_pages_load_through_the_shared_helper() {
                 c.find("if (!q) return;").expect("空 q 早退应在") < at,
                 "search.js 的空 q 早退须在加载之前：{f}"
             );
+            // 未检索时的提示卡在渲染分叉的第一支里：分支头之后紧跟它的赋值（空分支会让首屏拼出字面 null——
+            // 页面套件的「检索页首屏」量的是行为，这里钉字面）
+            assert!(
+                src.contains(
+                    "if (results === null && !state.searched) {\n    results = `<div class=\"lt-empty\"><svg viewBox=\"0 0 64 48\">",
+                ),
+                "search.js 未检索时的提示卡须在渲染分叉的第一支里（字面标记：改写时同步这里）"
+            );
         }
         assert_eq!(
             src.matches("if (state.loading) state.loading = false;")
