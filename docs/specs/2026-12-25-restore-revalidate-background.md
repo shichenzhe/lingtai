@@ -1,13 +1,13 @@
 # 批 N 二十七级：bfcache 恢复后的重验走后台——不阻塞、数据没变不重画；页面套件段序与夹具的空值安全
 
 > 来源：批 N 二十六级规格 §三-15 / §七-15（整分支终审的 I-2，本批记档的行为回退）与 §七-23（终轮变异核验时露出的段序问题）；仓库主人 2026-12-25 在批 N 二十六级合并确认点上选「下一批按主流修 (Recommended)」（批 N 二十六级规格 §六 合入记档）。
-> 状态：进行中（2026-12-25 开工；分支 `restore-revalidate-background`，基线 main `b72a535f`——批 N 二十六级的合并点收口；两个任务：T0 页面套件段序与夹具〔已落：`e8cf90cf` + T0·补 `6491c94d`；任务审查 Critical 0 / Important 0 / Minor 3，处置见 §六〕→ T1 恢复重验走后台〔已落：`c061f945`；任务审查 Critical 0 / Important 1 / Minor 1，处置见 §六〕）
+> 状态：进行中（2026-12-25 开工；分支 `restore-revalidate-background`，基线 main `b72a535f`——批 N 二十六级的合并点收口；两个任务：T0 页面套件段序与夹具〔已落：`e8cf90cf` + T0·补 `6491c94d`；任务审查 Critical 0 / Important 0 / Minor 3，处置见 §六〕→ T1 恢复重验走后台〔已落：`c061f945`；任务审查 Critical 0 / Important 1 / Minor 1，处置见 §六〕→ 整分支终审处置〔在做：终审 Critical 0 / Important 2 / Minor 11——处置、新加的断言与预登记订正见 §四「T1·终审处置」〕）
 
 ## 一、问题与事实
 
 1. **恢复重验与用户发起的重取走的是同一条路**：`refetchOnRestore(reload)`（`static/js/common.js:149-150`）在带 `persisted` 的 `pageshow` 上调页面的加载函数，加载函数调 `load(state, render, fn)`（`common.js:163-198`）；`state.loaded` 为真就是重取分支——加 `lt-refetch` / `aria-busy`、置 `inert`，入口 `render()` 一次，落地（或失败）时 `settle()` 再 `render()` 一次。两次渲染都整块重写 `#page-body`。
 2. **代价三条**（批 N 二十六级规格 §三-15）：未提交的输入在重读开头就丢（个人设置页的表单是实测的；检索框与五个列表页的筛选栏按同一机理推）；焦点落回 `body`、页面主体里的选区没了；放行之前页面主体 `inert`，每次后退 / 前进阻塞一个往返（时长随往返延迟线性增长）。改前（批 N 二十六级之前）bfcache 恢复的是离开前的那一帧，草稿还在——这是一条行为回退。
-3. **加载函数在调 `load` 之前动界面态的只有一处**：`memory-detail.js:153` 的 `state.openDiff = null`（版本链可能已变，展开的版本对比收起；批 N 二十六级规格 §三-12）。其余十六个模块在 `load` 之前只做不碰画面的事：entities 记下 `expanded` 与 `state.loadError`（`entities.js:24-25`）、memories / transcripts / search 调 `syncUrl()`、四个详情页判定位参数、profile 只在首次加载时画骨架并等 `selfFace` 的结论。
+3. **加载函数在调 `load` 之前动界面态的只有一处**：`memory-detail.js:153` 的 `state.openDiff = null`（版本链可能已变，展开的版本对比收起；批 N 二十六级规格 §三-12）。其余十六个模块在 `load` 之前只做不碰画面的事：entities 记下 `expanded` 与 `state.loadError`（`entities.js:24-25`）、memories / transcripts / search 调 `syncUrl()`、四个详情页判定位参数、profile 只在首次加载时画骨架并等 `selfFace` 的结论。另有两处在**取数回调里**改模块级的可变状态：`audit.js:92` 的 `expanded = null`、`stats.js:54-55` 的 `expandedRun = null; runDetail.clear();`（整分支终审对码时补进盘点——T1 落笔时漏了，T1 之后这两处的行号随改）。
 4. **`load` 之后用返回值的页面两处**：entities（`entities.js:33-35`——落地且那一行还在就重取展开行的详情，落地或这次失败就把展开行收起）、transcript-detail（`transcript-detail.js:73`——落地才取提炼产出卡）。
 5. **十七个页面模块各恰一处 `load(state, render, …)`、各恰一处 `refetchOnRestore(…)`**（守卫 `a_page_revalidates_when_restored_from_the_back_forward_cache` 与 `list_pages_load_through_the_shared_helper` 钉着，`crates/lingtai-server/tests/static_ui.rs:2849-2858`）。加载回调的返回值都是取数结果及其派生字段（逐页核过：对象字面量，JSON 兼容）。
 6. **守卫钉着、本批要随改的字面**：`load` 的三段（`static_ui.rs:2686` 序号、`:2690` 入口两支、`:2698` `settle()`）、`refetchOnRestore` 的导出字面（`:2823`）、entities 的收尾三行（`:2618`）、transcript-detail 的 `const landed = await load(` 与 `if (landed) await loadRels();`（`:2770-2771`）。
@@ -25,20 +25,22 @@
 - **H4 失败与 401**：后台重验失败（非 401）——记下错误、画面不动、原因进横幅、回 `false`；401 与过期完成照旧什么都不动、回 `false`。
 - **H5 返回值三态**：`true` = 落地并重画；`"same"` = 后台重验落地、数据没变、没重画；`false` = 没落地（过期完成 / 401 / 失败）。
 
-### 2. 页面随动（三处）
+### 2. 页面随动（五处）
 
 | 页面 | 改什么 | 为什么 |
 |---|---|---|
 | memory-detail | `async function reload({ background } = {})`；`if (!background) state.openDiff = null;`；`const landed = await load(…)`；`if (background && landed === true) { state.openDiff = null; render(); }` | 数据没变时展开的版本对比留着（DOM 与 `state` 一致）；后台且数据变了才在落地之后收起——两次渲染在同一个任务里，不出帧。用户发起的重取照旧在重读一开始就收起（D1 不变） |
-| entities | 收尾两处的 `landed` 改成 `landed === true` | 没变时展开行的详情不重取、那一块 DOM 不动；变了或这次失败照旧 |
+| entities | 收尾两处的 `landed` 改成 `landed === true`；另加一支：`landed === "same"` 且屏上那一行还是占位（`detailPending`）就重取详情（终审处置加） | 没变时展开行的详情不重取、那一块 DOM 不动；变了或这次失败照旧。加的那一支管「用户发起的重读在途时恢复」：在途的那次被顶成过期、不落地，数据又没变——占位没有人填（整分支终审 M-1） |
+| audit | `async function reload({ background } = {})`；`if (!background) expanded = null;`；取数回调里的那一句删掉；`const landed = await load(…)`；`if (background && landed === true) { expanded = null; render(); }`（终审处置加） | 展开态是模块级变量、不在 `state` 里：后台重验没变时助手不重画，回调里清掉它会让屏上与变量对不上（屏上还展开着，点同一行要点两次才收起——相对上一批是回退）。用户发起的重取照旧在入口收起（整分支终审 I-1） |
+| stats | 同 audit（`expandedRun` 与明细缓存 `runDetail` 两个模块级变量）（终审处置加） | 同上（整分支终审 I-1） |
 | transcript-detail | `if (landed === true) await loadRels();` | 没变时提炼产出卡不重取、不重画（提炼产出是另一份数据，可能旧到下一次重读——与批 N 二十六级之前同） |
 
 ### 3. 页面套件段序与夹具（T0，只动验证脚本）
 
-- super 段（B）整块挪到批 N 二十五级的 detail-reload 段之后；块里的代码一行不动。取绿读数时随改了一处注释：真实往返段「夹具的导航软等」那三行重写成根因句（旧句里的「独立探针复现不出」已被下面那一次探针证伪）。
+- super 段（B）整块挪到批 N 二十五级的 detail-reload 段之后；块里的代码除下面点名的几处（`focusProbe` 的空值安全、硬点击改软等、两个浏览器的不经代理开关）外一行不动。取绿读数时随改了一处注释：真实往返段「夹具的导航软等」那三行重写成根因句（旧句里的「独立探针复现不出」已被下面那一次探针证伪）。
 - `focusProbe` 的三处 `.focus()` 改成空值安全（控件不在就不聚焦）。
 - super 段实体页那一处硬点击改成限时软等（等不到落红并带读数，不抛）。
-- harness 起的两个浏览器都带 `--no-proxy-server`（T0 取绿读数时加的，Ruling R-27-1）：套件只连自己起的 `127.0.0.1` 上的 serve；系统配了 PAC 而取不到时，完整 Chromium 的首次导航卡在代理解析上——批 N 二十六级规格 §七-13「第二浏览器首次导航偶发超时」的根因（页面套件两跑两中、症状逐字相同；控制目录的独立探针〔新起的 serve + 完整 Chromium 的首次导航〕不带开关 6 轮全部 20 秒超时、带开关 4 轮 41–51 毫秒落地，同一时刻 Node 向同一个 serve 的请求 1 毫秒有应答、`curl` 取 PAC 6 秒超时）。归因靠这一组探针的 A/B：套件的绿读数取在修法之后，而重取证据时（23:25、23:29 两次）系统代理设置已经变了（PAC 关、本地代理开——不带开关的 6 轮也都在 43–71 毫秒落地），所以套件的绿不能单独归因于开关；开关在不在由套件读启动参数的那两条断言证。
+- harness 起的两个浏览器都带 `--no-proxy-server`（T0 取绿读数时加的，Ruling R-27-1）：套件只连自己起的 `127.0.0.1` 上的 serve；系统配了 PAC 而取不到时，完整 Chromium 的首次导航卡在代理解析上——批 N 二十六级规格 §七-13「第二浏览器首次导航偶发超时」的疑似根因（推断：那次偶发没有在同样的代理条件下复现过，开关是照同一症状的机理加的。依据——页面套件两跑两中、症状逐字相同；控制目录的独立探针〔新起的 serve + 完整 Chromium 的首次导航〕不带开关 6 轮全部 20 秒超时、带开关 4 轮 41–51 毫秒落地，同一时刻 Node 向同一个 serve 的请求 1 毫秒有应答、`curl` 取 PAC 6 秒超时）。归因靠这一组探针的 A/B：套件的绿读数取在修法之后，而重取证据时（23:25、23:29 两次）系统代理设置已经变了（PAC 关、本地代理开——不带开关的 6 轮也都在 43–71 毫秒落地），所以套件的绿不能单独归因于开关；开关在不在由套件读启动参数的那两条断言证。
 - T0 提交之后页面套件 313 / 313（含读启动参数的两条）；本批的变异批在新尖端上整批跑（上一批的 FL / FM / FE / M 与守卫变异一并重跑——提交段序等于换了尖端）。
 
 ### 4. 行为对照
@@ -53,6 +55,8 @@
 | 用户发起的重取（筛选、动作之后的重读、置顶开关） | 旧行 + 遮罩 + `inert`，落地重画 | 不变 |
 | 记忆详情页：恢复时数据没变 / 变了 | 版本对比都收起 | 留着 / 落地后收起 |
 | 实体页：恢复时数据没变 | 展开行重画成占位、详情重取 | 不动 |
+| 审计页 / 统计页 runs 段：恢复时数据没变，屏上有展开的行 | 回调里清掉展开态：屏上还展开着、变量已空——点同一行要点两次才收起 | 展开行留着，点同一行一次即收起（终审处置） |
+| 实体页：用户发起的重读在途（展开行已重画成占位）时恢复，数据没变 | 恢复 = 再一次前台重取：落地重画、重取详情 | 在途的那次被顶成过期；恢复重验没变不重画——页面收尾见屏上还是占位就补取详情（终审处置） |
 
 ## 三、边界与裁定
 
@@ -60,12 +64,13 @@
 2. **「没变」的口径是返回值的规范化 JSON 逐字相同**：子集变了就整块重画，不做结构共享式的局部更新（没有组件树可比）。返回值里若带上每次都变的字段，那一页退回「后台不阻塞、落地重画」——现在的十七页都没有这样的字段。
 3. **数据变了，未提交的输入仍会丢**：主流组件框架里表单与列表是两棵子树，这边页面主体是一整块 `innerHTML`。不在本批修（要把表单拆出渲染或做 DOM 复用），记 §七。
 4. **后台重验失败时横幅会出**：`pageshow` 也在后台标签页与预渲染里发（批 N 二十六级规格 §五-3 的提醒）——与那批同暴露面。
-5. **并发**：后台重验在途时用户发起重取——后台那次成了过期的完成、连同错误一起丢弃（既有机制）；用户发起的在途时恢复——后台那次是最近一次，照常落地。
+5. **并发**：后台重验在途时用户发起重取——后台那次成了过期的完成、连同错误一起丢弃（既有机制）；用户发起的在途时恢复——后台那次是最近一次，照常落地；它数据没变而不重画时，在途的那次用户重读留下的占位（实体页）由页面收尾补取详情（§二-2）。
 6. **`teams.js` / `oauth-consent.js` 不动**（自有加载器 / 一次性的取数，批 N 二十六级规格 §三-1、§三-2）。
 7. **段序提交之后**：上一批的变异预登记里凡因段序中止而取重排变体读数的五组，在本批尖端上应当直接读到核心集；控制台套件那三组不在本批改动面（那条流程依赖前面段建的夹具，§七）。
 8. **验收分级**：只动前端、验证脚本与文档——不跑全量门；分级门 = fmt、clippy、`cargo test -p lingtai-server --all-targets`、浏览器级全套 `--build`。推送前欠的那一次全量沿账（预期随本批新增的守卫用例变，见 §七-7）。
 9. **上一次重取失败之后的恢复重验**：后台重验落地时与上一次落地的返回值相同就回 `"same"`、画面不动——上一次失败留下的 `state.loadError` 不清。读它的只有空态选文案（`loadView` 在没加载过时、四个详情页在取不到行时）与 entities 收尾的同一性比较——加载过且取到行的页面上都走不到，没有可见影响；横幅在加载入口照旧清。不另加分支。
 10. **真实往返里的焦点只记读数**：完整 Chromium 的 bfcache 恢复之后焦点回不回得来由浏览器决定，不是本批的改动面——合成恢复那一条（J1）把焦点当断言（入口不渲染，焦点就还在），真实往返那一条只断草稿（本机实测 `focusAfter: true`，进读数）。
+11. **`fn` 的返回值须 JSON 兼容**（终审 M-2）：判没变拿返回值的 JSON 文本比——带循环引用或 BigInt 的返回值会在那一步抛出，加载函数的 promise 没有人接（前台重取的遮罩就留着）。十七个模块的回调都只返回 `api()` 的应答与由它算出的普通对象；写成助手的契约（`load` 的头注释），不为它另加运行时兜底。键序：比的是规范化文本——服务端 DTO 的键序若跨应答不稳，只会多画一次（退回「落地重画」），不会把变了的说成没变。
 
 ## 四、验证计划
 
@@ -88,8 +93,9 @@ TDD：每一条新断言先红（实现未改）、后绿；每一条新断言�
 | (c) | 落地判没变：`JSON.stringify(result ?? {})`、`background && raw === landed.get(state)`、回 `"same"` | 比较恒假 / 恒真（H3） |
 | (d) | 失败分支：`if (!background) settle();` | 改回无条件 `settle()`（H4） |
 | (e) | `refetchOnRestore`：发票、传 `{ background: true }`、`finally` 收票 | 各删一处（H1） |
-| (f) | memory-detail：`reload({ background } = {})`、`if (!background) state.openDiff = null;`、`if (background && landed === true)` | 各改一处（§二-2） |
-| (g) | entities 两处、transcript-detail 一处的 `=== true` | 改回真值判断（§二-2） |
+| (f) | memory-detail：`reload({ background } = {})`、`if (!background) state.openDiff = null;`、`if (background && landed === true)`；audit / stats 各三处同形（终审处置加，§二-2） | 各改一处（§二-2） |
+| (g) | entities 两处、transcript-detail 一处的 `=== true`；entities 的「没变而屏上还是占位」那一支与 `detailPending`（终审处置加） | 改回真值判断；删掉那一支 / 改成无条件重取（§二-2） |
+| (h) | 列表页守卫：十七个模块的取数回调不写模块级的可变状态（赋值 / 复合赋值 / 自增自减，与名字直接跟着的 clear / set / add / delete / push / pop / shift / unshift / splice / sort / reverse）；audit / stats 的加载函数签名（终审处置加） | 回调里补一句写模块级状态（六条）；形参名改掉（两条）；统计页入口那一行（一条） |
 
 **浏览器流程**（页面套件，改期望 + 新增；落定的断言名与条数见表下，红绿读数记 §六）：
 
@@ -100,9 +106,12 @@ TDD：每一条新断言先红（实现未改）、后绿；每一条新断言�
 | J2 | 数据变了才重画 | 个人设置页 | 同上，扣住期间经 REST 改服务端的档案 → 放行：表单换成服务端的值 |
 | J3 | 后台重验失败不动画面 | 个人设置页 / memories | 主读答 500：旧行 / 草稿都在、没有骨架与空态、横幅带原因 |
 | J4 | 后台重验答 401 | memories | 跳转前的快照：旧行在、没有遮罩、没有横幅；随后落到登录页 |
-| J5 | 记忆详情页的版本对比 | memory-detail | 展开一行对比 → 恢复：没变时还展开着；数据变了（REST 改那一行）落地后收起 |
+| J5 | 记忆详情页的版本对比 | memory-detail | 展开一行对比 → 恢复：没变时还展开着；数据变了（REST 改那一行）落地后收起。没变的那一次之后点同一行的对比按钮：一次收起、再点重新展开（终审处置加——不补这两步，「形参名对不上」那一类变异在页面套件上是等价的） |
 | J6 | 票不漏 | search | 没有查询词时恢复不起读；之后用户发起的检索照旧带遮罩与 `inert` |
 | J7 | 没变时不重取附带数据 | entities / transcript-detail | 恢复前后详情读 / 提炼产出读各恰 0 次新增；数据变了才多一次 |
+| J7′ | 用户发起的重读在途时恢复 | entities | 详情卡里加别名之后的重读被扣住（展开行是占位；那一个写请求由路由替身应答）→ 恢复：在途的那条还扣着时详情已补取恰一次；放行之后没有遮罩、转圈与横幅（终审处置加） |
+| J9 | 审计页的展开行 | audit（清单读由路由替身应答） | 展开一行 → 恢复：没变时不重画、点同一行一次即收起；变了：落地之后收起、清单带上新的一条；提交筛选（用户发起的重读）：落地之后收起（终审处置加） |
+| J10 | 统计页 runs 段的展开行 | stats（runs 列表与明细由路由替身应答） | 同 J9 的前两条（统计页没有用户发起重读的入口）（终审处置加） |
 | J8 | 401 早退的重取那一帧（I3b 改期望） | memories | 恢复后重读落地、遮罩与 `inert` 撤掉（入口就撤） |
 | K1 | 助手级时序矩阵（六条） | 真浏览器里 `import("/static/js/common.js")`，合成 `pageshow` | A 有票且加载过（加载函数收到的实参是 `{ background: true }`、入口不渲染、没变回 `"same"`、`state` 不动）；B 数据变了（入口不渲染，落地回 `true`、重画一次、并入新结果）；C·D 失败（回 `false`、不重画、记下错误、横幅带原因）与 401（回 `false`、什么都不动）；E·F 后台在途时用户发起重取（前台照旧盖遮罩、置 `inert`，后台那次成了过期的完成就丢弃）与反向（后台那次照常落地）；G 用户发起的重取照旧盖遮罩、置 `inert`、入口与落地各渲染一次（数据没变也重画）；H 票遇首载那一帧不生效，加载函数没走到 `load`、或在 `load` 之前抛出时都收票 |
 | N1′ | 真实往返（改期望 + 加草稿） | 完整 Chromium | 恢复是同一份文档、主读恰重发一次、画面不动；离开前打进去的草稿回来还在 |
@@ -126,26 +135,41 @@ TDD：每一条新断言先红（实现未改）、后绿；每一条新断言�
 
 | 编号 | 改什么 | 预期红 |
 |---|---|---|
-| FA1 | `load` 不认票（`background` 恒假）= 修前的行为 | I2′ 四条、J1 / J2 / J3（两条）/ J4 / J5、J8、N1、N1′、十七页、K1 的 A / B / C·D / E·F / H——与实现前红跑的 35 条同集（J6 不在其中：票照发照收，那一条在实现前就是绿的；它归 FA2） |
+| FA1 | `load` 不认票（`background` 恒假） | I2′ 四条、J1 / J2 / J3（两条）/ J4 / J5、J8、N1、N1′、十七页、审计页 / 统计页「没变」两条、K1 的 A / B / C·D / E·F（J6 不在其中：票照发照收，那一条在实现前就是绿的；它归 FA2）。终审订正：原写「= 修前的行为、与实现前红跑的 35 条同集」并多列了 K1-H——不认票动不到 K1-H，它在实现前红跑里红是因为那时不传实参（那是 FA6） |
 | FA2 | 票不收回（`finally` 里那一行删掉） | J6、K1-H |
 | FA3 | 判「没变」恒假 | I2′（memories / 实体页 / 会话详情页）、J1、J5、J8、N1、N1′、十七页、K1-A |
-| FA4 | 判「没变」恒真 | J2、J5、J7 两条、K1-B、K1-E·F |
+| FA4 | 判「没变」恒真 | J2、J5、J7 两条、实体页·那一行已不在清单里、审计页 / 统计页「变了」两条、K1-B、K1-E·F（终审订正：补上「那一行已不在清单里」——落地不重画就不收起） |
 | FA5 | 后台失败也 `settle()` | J3 两条、K1-C·D |
-| FA6 | `refetchOnRestore` 不传 `{ background: true }` | J5、K1-A、K1-H |
+| FA6 | `refetchOnRestore` 不传 `{ background: true }` | J5、审计页 / 统计页「没变」两条、K1-A、K1-H（终审订正：变异表里原来落的是「memory-detail 形参名改掉」——那一处在页面套件上是等价变异，J5 补了两步之后才杀得了，另立 FA12） |
 | FA7 | memory-detail 落地后不收起 | J5 |
 | FA8 | entities 改回真值判断 | I2′（实体页） |
 | FA9 | transcript-detail 改回真值判断 | I2′（会话详情页） |
 | FA10 | 后台入口不撤残留的遮罩与 `inert` | J4、J8、K1-E·F |
-| FA11 | 判「没变」不看是不是后台（用户发起的重取数据没变也回 `"same"`、不撤遮罩）——连锁类，核心集全红、多红逐条归因 | 列表页重取那一段、检索换词、重取期间键盘进不来两条、详情页重取的遮罩撤掉、版本对比收起、K1-G、K1-H |
+| FA11 | 判「没变」不看是不是后台（用户发起的重取数据没变也回 `"same"`、不撤遮罩）——连锁类，核心集全红、多红逐条归因 | 「列表页重取」六条、重取期间键盘进不来（memories）、K1-G、K1-H（终审订正：原核心集里的检索换词、键盘进不来（记忆详情页）、详情页重取的遮罩撤掉、版本对比收起四条推不出——前台重取的数据变了照常落地；它们要是红了是多红，逐条归因） |
+| FA12 | memory-detail 的 reload 形参名改掉（接不到 background）（终审处置加） | J5 |
+| FA13 | 审计页落地后不收起展开态（终审处置加） | 审计页「数据变了」 |
+| FA14 | 统计页落地后不收起展开态与明细缓存（终审处置加） | 统计页「run 列表变了」 |
+| FA15 | 删审计页入口收起展开态的那一句（终审处置加） | 审计页「提交筛选」 |
+| FA16 | 实体页恢复重验没变、屏上还是占位时不补取详情（= 处置之前的行为）（终审处置加） | 实体页「在途」 |
+| FA17 | 实体页恢复重验没变时无条件重取详情（终审处置加） | 实体页「没变」（详情读恰 0 次新增那一条） |
 
-上一批的 FL1–FL10、FM1–FM7、FE1–FE3、M1–M11 与守卫变异（G / FM / FE / M / GA 系列）在代码尖端上整批重跑；预登记按 §三-7 重新对。
+上一批的 FL1–FL10、FM1–FM7、FE1–FE3、M1–M11 与守卫变异（G / FM / FE / M / GA 系列）在代码尖端上整批重跑；预登记按 §三-7 重新对。整分支终审之后新加的六条断言按它们读的是哪一面并进既有的红集：M1 / M10（实体页「在途」、审计页与统计页「没变」）、FA3（审计页与统计页「没变」）、FA10（实体页「在途」）；连锁类的多红逐条归因。
 
-**文档**：`docs/testing` 两语——页面套件的描述句与预期数字；`docs/milestones` 两语——批次行与标题的日期区间；批 N 二十六级规格 §七-15 / §七-23 由本批做掉。
+### T1·终审处置（2026-12-26；整分支终审 Critical 0 / Important 2 / Minor 11）
+
+- **I-1（两个没改的页面模块在取数回调里改模块级的展开态）**：`audit.js` / `stats.js` 照 memory-detail 的办法接 `background`——用户发起的重读在入口收起，后台重验且数据变了在落地之后收起，取数回调只返回结果（§二-2）。守卫：后台守卫钉 audit / stats 各三处字面；列表页守卫加一条通用规则——十七个模块的取数回调不写模块级的可变状态（终审对码时用同一条规则扫过十七个模块，恰只标出这两处）。套件：审计页三条、统计页两条（清单读由路由替身应答——套件里没有可展开的夹具）。
+- **I-2（变异预登记四处对不上，FA6 在页面套件上是等价变异）**：FA1 去掉 K1-H、FA4 补「那一行已不在清单里」、FA6 改成与规格同一处、FA11 的核心集订正；FA12–FA17 新配（上表）。J5 补两步（没变的那一次之后点同一行的对比按钮：一次收起、再点重新展开）。
+- **M-1**：实体页收尾加一支——恢复重验没变、屏上那一行还是占位就补取详情（J7′）。**M-2**：返回值须 JSON 兼容写成助手的契约（§三-11）。**M-3**：`focusProbe` 的读数带 `hasStart`，两条「键盘进不来」的合取里带上它（起点控件不在时那几项读数恒真）。**M-7**：导出断言名里的「4 条」改掉（段序之后导出里的记忆不止四条；断言核的是四条具名记忆都在）。**M-8**：实体页重复的注释删掉。
+- **M-4** 规格索引的状态格、**M-5** / **M-6** §四 T0 的两处措辞、**M-10** 文档行带上 `docs/architecture.md`：随改。**M-9**（被放弃的机械预登记 `sm-prereg.json` 留在审查包里）：从审查包里摘掉。**M-11**（RFC 5861 的节号）：对着 `bench/rfc5861.txt` 核过——引句在第 121–123 行，§3 标题在 104、§3.1 在 131，引句在 §3 正文，不改。
+- 断言：页面套件 351 → 359（净新增 8 条 = 6 条行为断言 + 2 条新页面键的收尾检查 `restore-audit` / `restore-stats-runs`）；红绿读数与新尖端上的门记 §六。守卫用例数不变（54——新规则与字面都加在既有的两个用例里）。
+- 预登记（守卫级，111 条）：FA6 = {后台守卫}；FA12 = {后台守卫, 回滚守卫}；FA13 / FA14 / FA15 = {后台守卫}；FA16 / FA17 = {列表页守卫}；HA18（统计页入口那一行）= {后台守卫}；HA19 / HA20（审计页 / 统计页的形参名）= {列表页守卫, 后台守卫}；HA21–HA26（取数回调里写模块级状态的六种写法）= {列表页守卫}；GA25 改成 {重取守卫, 列表页守卫}（四个详情页的回调也适用新规则）。
+
+**文档**：`docs/testing` 两语——页面套件的描述句与预期数字；`docs/milestones` 两语——批次行与标题的日期区间；批 N 二十六级规格 §七-15 / §七-23 由本批做掉；`docs/architecture.md`——加载助手与恢复重验一段补「取数回调不写模块级状态、返回值须 JSON 兼容」与页面收尾五处（终审处置加）。
 
 ## 五、对标（产品事实取一手出处；2026-12-25 取页核过原句，取页留档在批次控制目录的 `bench/`）
 
 1. **重验不阻塞**——RFC 5861 §3（`/tmp/lt-n27-ctrl/bench/rfc5861.txt`）：`If a cached response is served stale due to the presence of this extension, the cache SHOULD attempt to revalidate it while still serving stale responses (i.e., without blocking).` TanStack Query「Window Focus Refetching」（`/tmp/lt-n26-ctrl/bench/tanstack-focus.html`）：`If a user leaves your application and returns and the query data is stale, TanStack Query automatically requests fresh data for you in the background.` 本仓改前：恢复重验盖遮罩、置 `inert`。修正：后台重验不盖遮罩、不置 `inert`、入口不渲染（§二-1 H2）。
-2. **没变就不重画**——TanStack Query「Render Optimizations」（`bench/tsq-render-optimizations.html`）：`React Query applies a couple of optimizations automatically to ensure that your components only re-render when they actually need to.` 与 `React Query will keep the original reference if nothing changed in the data. If a subset changed, React Query will keep the unchanged parts and only replace the changed parts.` 本仓改前：每次重取落地都整块重写页面主体。修正：后台重验的返回值与上一次落地逐字相同就不渲染（H3）。差别：那边是引用稳定的结构共享（子集变了只替换变的），这边只有「整份没变才不动」一档（§三-2）。
+2. **没变就不重画**——TanStack Query「Render Optimizations」（`bench/tsq-render-optimizations.html`）：`React Query applies a couple of optimizations automatically to ensure that your components only re-render when they actually need to.` 与 `React Query will keep the original reference if nothing changed in the data. If a subset changed, React Query will keep the unchanged parts and only replace the changed parts.` 本仓改前：每次重取落地都整块重写页面主体。修正：后台重验的返回值与上一次落地逐字相同就不渲染（H3）。差别：那边是引用稳定的结构共享（子集变了只替换变的），这边只有「整份没变才不动」一档（§三-2）。适用范围：那边对每一次取数都做，本批只对后台重验做——用户发起的重取数据没变也照旧重画（那一次入口已经整块重画过，K1-G 钉着；有意为之）。
 3. **离开再回来，状态留着**——Vue「KeepAlive」（`bench/vue-keepalive.html`）：`<KeepAlive> is a built-in component that allows us to conditionally cache component instances when dynamically switching between multiple components.` 与 `we'd really like the two component instances to be preserved even when they are inactive`。bfcache 本身就是这个语义（批 N 二十六级规格 §五-3 的 MDN 原句：快照含整个页面与 JavaScript 堆）——本仓改前的重验把快照里的输入冲掉了。修正：数据没变时恢复出来的那一帧原样留着。
 4. **没取到的**：SWR 文档（站点与 `raw.githubusercontent.com` 都连接超时）、Next.js `<Activity>`（404）——不引。
 
