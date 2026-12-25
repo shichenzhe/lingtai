@@ -2728,8 +2728,8 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "过期的成功不落地；fn 返回的结果由助手并入 state——后台重验的返回值与上一次落地逐字相同时不并入、回 \"same\"",
         ),
         (
-            "state.loadError = null;\n  state.loaded = true;\n",
-            "成功后清掉上一次的 loadError 并置 loaded——之后的加载才是重取",
+            "\n  Object.assign(state, result ?? {});\n  state.loadError = null;\n  state.loaded = true;\n",
+            "fn 返回的结果由助手并入 state，随后清掉上一次的 loadError 并置 loaded——之后的加载才是重取（没变回 \"same\" 的分支不走这里）",
         ),
     ] {
         assert!(
