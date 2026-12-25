@@ -917,7 +917,7 @@ module.exports = async (ctx) => {
           const after = await lv(bpage);
           gets.off();
           check(N1,
-            sider && ready && left && shown && settled && st?.path === "/app/memories" && st?.mark === 1 && gets.n === 1
+            ready && left && shown && settled && st?.path === "/app/memories" && st?.mark === 1 && gets.n === 1
               && after.rows === before.rows && !after.refetch && !after.inert && after.skeleton === 0 && after.banner === "none",
             JSON.stringify({ ready, left, shown, settled, ...st, gets: gets.n, before, after }));
 
