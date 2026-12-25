@@ -18,20 +18,32 @@ const srcTag = (s) => String(s ?? "").startsWith("human")
   ? `<span class="lt-tag green">${t("ent.tag.human")}</span>`
   : `<span class="lt-tag gold">${esc(s ?? "")}</span>`;
 
+// 展开的行详情不在 state 里（按需取回、写进当时的占位）——重读会把那一行重画成占位转圈：列表落地之后照原样重取详情；这一次
+// 重读失败（记下的错误对象换了）、或那一行已不在清单里，就把占位收起（旧行与横幅照留）；401 / 过期完成不落地，展开态不动
 async function reload() {
+  const open = expanded;
+  const err0 = state.loadError;
   const params = new URLSearchParams();
   if (filters.scope.trim()) params.set("scope", filters.scope.trim());
   if (filters.q.trim()) params.set("q", filters.q.trim());
-  await load(state, render, async () => {
+  const landed = await load(state, render, async () => {
     const [r] = await Promise.all([api(`/api/entities?${params}`), loadScopeNames()]);
     return { rows: r.items ?? [], total: r.total ?? 0 };
   });
+  if (!open || expanded !== open) return;
+  if (landed && state.rows.some((e) => e.id === open)) await openDetail(open);
+  else if (landed || state.loadError !== err0) { expanded = null; render(); }
 }
 
-async function toggleDetail(id, td) {
+async function toggleDetail(id) {
   if (expanded === id) { expanded = null; render(); return; }
   expanded = id;
   render();
+  await openDetail(id);
+}
+
+// 往展开行的占位里取详情（不动展开态——行点击的 toggleDetail 与列表重读落地之后都走这里）
+async function openDetail(id) {
   const holder = document.querySelector(`tr[data-detail="${CSS.escape(id)}"] > td`);
   if (!holder) return;
   const params = new URLSearchParams();

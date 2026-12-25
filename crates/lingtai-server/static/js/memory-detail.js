@@ -171,7 +171,7 @@ function render() {
     return;
   }
   if (!state.m) {
-    // 空态只说状态：404 是「未找到」，其余失败（403 / 5xx / 网络）是「加载失败」——原因在顶部横幅里
+    // 空态只说状态：404 是「未找到」，403 是「无权查看」，其余失败（5xx / 网络）是「加载失败」——原因在顶部横幅里
     $("page-body").innerHTML = emptyState(state.loadError, t("mem.notfound"));
     return;
   }

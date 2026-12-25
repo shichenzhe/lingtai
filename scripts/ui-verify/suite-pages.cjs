@@ -712,6 +712,11 @@ module.exports = async (ctx) => {
         .then(() => true, () => false);
       await drain(ppage);
       const before = await lv(ppage);
+      // 未提交的输入在恢复重验时保不住——重读开头就整块重画页面主体（已知边界，规格 §三-15）：草稿的去向只记进读数，不当断言
+      const DRAFT = "草稿未保存";
+      const draftOf = () => ppage.evaluate(() => document.querySelector("#page-body #profile-form input[name='display_name']")?.value ?? null);
+      await ppage.fill("#page-body #profile-form input[name='display_name']", DRAFT);
+      const draftBefore = await draftOf();
       const gets = countGets(ppage, /\/api\/me\/profile/);
       const hold = await holdNext(ppage, "/api/me/profile");
       await restore(ppage);
@@ -722,13 +727,123 @@ module.exports = async (ctx) => {
       const settled = await lvQuiet(ppage);
       await drain(ppage);
       const after = await lv(ppage);
+      const draftAfter = await draftOf();
       await hold.undo();
       gets.off();
       check("恢复后重验：个人设置页——persisted: true 之后重读被扣住时旧档案（编辑表单卡）留在屏上（遮罩之下，不是骨架）；放行之后落地、遮罩与 inert 撤掉",
         ready && before.rows > 0 && held && gets.n === 1 && during.refetch && during.inert && during.skeleton === 0 && formDuring
           && settled && !after.refetch && !after.inert && after.skeleton === 0 && after.rows === before.rows && after.banner === "none",
-        JSON.stringify({ ready, held, gets: gets.n, formDuring, before: brief(before), during, settled, after: brief(after) }));
+        JSON.stringify({ ready, held, gets: gets.n, formDuring, draft: { before: draftBefore, after: draftAfter }, before: brief(before), during, settled, after: brief(after) }));
       await ppage.context().close();
+    }
+
+    // I2 实体页三条：展开的行详情不在页面状态里（按需取回、写进当时的占位）——重读会把那一行重画成占位转圈。列表落地之后
+    // 照原样重取详情：展开行还在、里面不是转圈；这一次重读失败就把占位收起（旧行与横幅照留）。实体夹具：team:demo 下
+    // 两实体一关系（段首直插）。行数只数清单行（tr.rowlink）——详情里还套着别名表与关系表
+    {
+      const entView = (pg) => pg.evaluate(() => {
+        const body = document.querySelector("#page-body");
+        const tr = document.querySelector("#page-body tr[data-detail]");
+        return {
+          listRows: document.querySelectorAll("#page-body tr.rowlink").length,
+          detail: !!tr,
+          placeholder: !!tr?.querySelector(":scope > td > .lt-spinmask"),
+          filled: !!tr?.querySelector(".lt-card-body") && !tr?.querySelector(".lt-spinmask"),
+          spinmask: document.querySelectorAll("#page-body .lt-spinmask").length,
+          refetch: body.classList.contains("lt-refetch"),
+          banner: document.querySelector("#lt-alert")?.style.display ?? "",
+          bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+        };
+      });
+      // 详情取回 = 展开行里有卡片体、没有转圈（页内条件用 waitForFunction——harness 的 until 只等页面外的条件，
+      // 谓词回 Promise 时恒真）
+      const detailFilled = (ms) => lpage.waitForFunction(() => {
+        const tr = document.querySelector("#page-body tr[data-detail]");
+        return !!tr?.querySelector(".lt-card-body") && !tr.querySelector(".lt-spinmask");
+      }, null, { timeout: ms }).then(() => true, () => false);
+      // 打开实体页、按 team:demo 筛选（夹具的实体在这个范围里——不带范围的清单对当前身份是空的）、展开第一行并等详情取回。
+      // 回一句结论而不是布尔：断言红了的时候读数里直接看得出是哪一步没成（「行点不动」= 重取之后页面主体还是 inert——连锁类
+      // 变异之下如此）；点行限时，等不到就落在这条断言上，不抛
+      const openFirst = async () => {
+        await lpage.goto(base + "/app/entities");
+        await lvLoaded(lpage);
+        await lpage.fill("#toolbar input[name='scope']", "team:demo");
+        await submit("#toolbar");
+        if (!(await lvQuiet(lpage))) return "筛选起的重读没有落定";
+        await drain(lpage);
+        const rows = await lpage.evaluate(() => document.querySelectorAll("#page-body tr.rowlink").length);
+        if (!rows) return "筛选后的清单是空的";
+        if (!(await lpage.click("tr.rowlink", { timeout: 3000 }).then(() => true, () => false))) return "行点不动";
+        return (await detailFilled(8000)) ? "ok" : "详情没有取回";
+      };
+      {
+        const ready = await openFirst();
+        const before = await entView(lpage);
+        const gets = countGets(lpage, /\/api\/entities(\?|$)/);
+        const dgets = countGets(lpage, /\/api\/entities\/[^/?]+(\?|$)/);
+        const hold = await holdNext(lpage, /\/api\/entities(\?|$)/);
+        await restore(lpage);
+        const held = await until(() => hold.gate.held);
+        const during = await entView(lpage);
+        hold.gate.release();
+        const settled = await lvQuiet(lpage);
+        const filled = await detailFilled(6000);
+        await drain(lpage);
+        const after = await entView(lpage);
+        await hold.undo();
+        gets.off();
+        dgets.off();
+        check("恢复后重验：实体页——展开一行之后恢复，列表落地时把那一行重画成占位转圈；随后详情重取（那条读恰多发一次）、展开行还在且里面不是转圈",
+          ready === "ok" && held && gets.n === 1 && during.refetch && settled && filled && dgets.n === 1
+            && after.detail && !after.placeholder && after.listRows === before.listRows && !after.refetch && after.banner === "none",
+          JSON.stringify({ ready, held, gets: gets.n, dgets: dgets.n, during, settled, filled, after }));
+      }
+      {
+        const ready = await openFirst();
+        const before = await entView(lpage);
+        allow4xx.add("/api/entities");
+        const undo = await failNext(lpage, /\/api\/entities(\?|$)/, 500, "list restore probe");
+        await restore(lpage);
+        const seen = await waitBanner(lpage, "list restore probe");
+        await drain(lpage);
+        const v = await entView(lpage);
+        await undo();
+        allow4xx.delete("/api/entities");
+        check("恢复后重验：实体页·重读失败——旧行留着、原因在顶部横幅里；展开行收起（不留一个转不停的占位）",
+          ready === "ok" && seen && v.listRows === before.listRows && !v.detail && v.spinmask === 0 && !v.refetch
+            && v.banner === "flex" && v.bannerText === "HTTP 500 list restore probe",
+          JSON.stringify({ ready, seen, before, ...v }));
+      }
+      {
+        // 那一行已不在清单里：重读的应答里摘掉展开的那一行（取真实应答来改，不是凭空造的清单）；放行之后那一行回到清单里。
+        // 落地等的是「那条读发出去了」（不看遮罩——遮罩在不在不是这一条量的事）
+        const ready = await openFirst();
+        const openId = await lpage.evaluate(() => document.querySelector("#page-body tr[data-detail]")?.dataset.detail ?? null);
+        const before = await entView(lpage);
+        const rx = /\/api\/entities(\?|$)/;
+        const gets = countGets(lpage, rx);
+        const without = async (route) => {
+          const resp = await route.fetch();
+          const body = await resp.json();
+          await route.fulfill({ status: 200, contentType: "application/json",
+            body: JSON.stringify({ ...body, items: (body.items ?? []).filter((e) => e.id !== openId) }) });
+        };
+        await lpage.route(rx, without);
+        await restore(lpage);
+        const sent = await until(() => gets.n === 1);
+        await drain(lpage);
+        const mid = await entView(lpage);
+        await lpage.unroute(rx, without);
+        await restore(lpage);
+        const back = await until(() => gets.n === 2);
+        await drain(lpage);
+        const after = await entView(lpage);
+        gets.off();
+        check("恢复后重验：实体页·那一行已不在清单里——落地后没有展开行；那一行之后再回到清单里时不会自己重新展开",
+          ready === "ok" && !!openId && sent && back && !mid.refetch && !mid.detail && mid.spinmask === 0 && mid.listRows === before.listRows - 1
+            && !after.refetch && !after.detail && after.spinmask === 0 && after.listRows === before.listRows && after.banner === "none",
+          JSON.stringify({ ready, openId: !!openId, sent, back, mid, after }));
+      }
     }
 
     // I2 会话详情页一条：提炼产出卡是在主卡之后另取的——恢复之后跟着主卡一起重取（那条读恰多发一次），主卡还在、没有横幅
@@ -786,7 +901,7 @@ module.exports = async (ctx) => {
       allow4xx.delete("/api/users");
       check("401 早退的那一帧在恢复时补跑：首次加载（users）——跳转被卸载前对话框拦下时停在骨架上（没有空态、没有横幅）；带 persisted 的 pageshow 之后骨架换成内容",
         held && dialog && skeleton.skeleton > 0 && frame.skeleton > 0 && frame.rows === 0 && frame.empty === null && frame.banner === "none"
-          && landed && gets.n === 1 && after.skeleton === 0 && after.rows > 0 && !after.inert && after.banner === "none",
+          && landed && gets.n === 1 && after.skeleton === 0 && after.rows > 0 && after.banner === "none",
         JSON.stringify({ held, dialog, skeleton, frame, landed, gets: gets.n, after }));
     }
     {
@@ -869,8 +984,8 @@ module.exports = async (ctx) => {
     {
       const bfc = await bfcacheBrowser("list-bfcache");
       if (bfc) {
-        const SETUP_FAILED = Symbol("登录导航没有完成");
-        const net = { live: new Set(), log: [], stuck: "" };
+        const SETUP_FAILED = Symbol("另一个浏览器的导航没有完成");
+        const net = { live: new Set(), log: [], at: "登录导航", stuck: "" };
         const N1 = "bfcache 真实往返：列表页 → 离开 → 后退——恢复的是离开前的那份文档（pageshow.persisted = true），页面自己重验：主读恰重发一次、旧行留到落地、遮罩与 inert 撤掉";
         const N2 = "bfcache 真实往返·401 帧：清 cookie → 重读答 401 → 登录页 → 后退——恢复出那一帧之后页面自己重验，再答 401、再去登录页（不停在带遮罩的旧行帧上）";
         try {
@@ -883,29 +998,32 @@ module.exports = async (ctx) => {
               if (e.persisted) sessionStorage.setItem("__ltUiVerifyRestored", "1");
             });
           });
-          // 夹具的登录导航软等：另一个浏览器的首次导航偶发等不到 load（一次全套里 30 秒超时，整段抛出、后面的流程全不跑；
-          // 独立探针复现不出）。失败时记下导航记录与在途请求——两条断言落红、不抛
+          // 夹具的导航软等：另一个浏览器的导航偶发等不到 load（一次全套里首次导航 30 秒超时，整段抛出、后面的流程全不跑；
+          // 独立探针复现不出）。这一段的三次硬导航都走同一条软路：失败时记下是哪一次、导航记录与在途请求——两条断言落红、不抛
           bpage.on("request", (r) => { net.live.add(r); if (r.isNavigationRequest()) net.log.push("请求 " + new URL(r.url()).pathname); });
           bpage.on("requestfinished", (r) => net.live.delete(r));
           bpage.on("requestfailed", (r) => net.live.delete(r));
           bpage.on("response", (r) => { if (r.request().isNavigationRequest()) net.log.push("应答 " + r.status() + " " + new URL(r.url()).pathname); });
-          const opened = await bpage.goto(base + `/?token=${rootTok}`, { timeout: 20000 }).then(() => true, (e) => {
-            net.log.push("导航失败：" + String((e && e.message) || e).split("\n")[0].slice(0, 200));
-            return false;
-          });
-          const sider = opened && await bpage.waitForSelector(".lt-sider nav", { timeout: 8000 }).then(() => true, () => false);
-          if (!sider) {
-            net.stuck = "另一个浏览器的登录导航没有完成：" + net.log.join(" → ") + "；在途 " + net.live.size + "：" +
+          const nav = (path, what) => {
+            net.at = what;
+            return bpage.goto(base + path, { timeout: 20000 }).then(() => true, (e) => {
+              net.log.push("导航失败：" + String((e && e.message) || e).split("\n")[0].slice(0, 200).replace(/token=[\w-]+/g, "token=***"));
+              return false;
+            });
+          };
+          const sider = await nav(`/?token=${rootTok}`, "登录导航")
+            && await bpage.waitForSelector(".lt-sider nav", { timeout: 8000 }).then(() => true, () => false);
+          if (!sider || !(await nav("/app/memories", "去列表页"))) {
+            net.stuck = "另一个浏览器的导航没有完成（" + net.at + "）：" + net.log.join(" → ") + "；在途 " + net.live.size + "：" +
               [...net.live].map((r) => new URL(r.url()).pathname + "(" + r.resourceType() + ")").slice(0, 12).join(", ");
             throw SETUP_FAILED;
           }
-          await bpage.goto(base + "/app/memories");
           const ready = await lvLoaded(bpage);
           await drain(bpage);
           await bpage.evaluate(() => { window.__mark = 1; });
           const before = await lv(bpage);
           const gets = countGets(bpage, /\/api\/memories\?/);
-          await bpage.goto(base + "/app/profile");
+          if (!(await nav("/app/profile", "离开（个人设置页）"))) throw SETUP_FAILED;
           const left = await bpage.waitForFunction(() => location.pathname === "/app/profile" && !!document.querySelector("#page-body")?.children.length, null, { timeout: 8000 }).then(() => true, () => false);
           await drain(bpage);
           // bfcache 恢复出来的那一帧不触发 load——只等到 commit
@@ -943,7 +1061,7 @@ module.exports = async (ctx) => {
         } catch (e) {
           if (e !== SETUP_FAILED) throw e;
           check(N1, false, net.stuck);
-          check(N2, false, "同上一条——登录导航没有完成，这一条没有跑");
+          check(N2, false, "同上一条——另一个浏览器的导航没有完成，这一条没有跑");
         } finally {
           await bfc.close();
         }

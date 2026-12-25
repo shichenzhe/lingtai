@@ -2368,7 +2368,7 @@ module.exports = async (ctx) => {
     }));
     const page = await openApp("console-list-load", "/app/users", "#btn-new");
     await drain(page);
-    // C1 首次加载答 500：这个路径上一个页面读两次（init 的姓名表读与页面主读）——一律改写，页面主体出「加载失败」的空态
+    // C1 首次加载答 500：清单读一律改写（首次加载的失败流程统一用 failGets，见 harness 里的说明；这个页面加载时只有页面主读读它），页面主体出「加载失败」的空态
     allow4xx.add("/api/users");
     const undoU = await failGets(page, "/api/users", 500, "list load probe");
     await page.goto(base + "/app/users");

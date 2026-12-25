@@ -2610,6 +2610,15 @@ fn list_pages_load_through_the_shared_helper() {
                 "profile.js 的「先画骨架过身份门」只属于首次加载——恢复 / 重取时旧档案留在屏上（字面标记：改写时同步这里）"
             );
         }
+        if file == "entities.js" {
+            // 展开的行详情不在 state 里（按需取回、写进当时的占位）：列表重读落地之后照原样重取；这一次重读失败、或那一行已不在
+            // 清单里就收起占位——不然后者恢复 / 重取之后那一行停在转圈上（页面套件的「恢复后重验：实体页」三条量的是行为，
+            // 这里钉字面）
+            assert!(
+                src.contains("\n  if (!open || expanded !== open) return;\n  if (landed && state.rows.some((e) => e.id === open)) await openDetail(open);\n  else if (landed || state.loadError !== err0) { expanded = null; render(); }\n"),
+                "entities.js 的列表重读之后须重取展开行的详情、这一次重读失败或那一行已不在清单里须收起占位（字面标记：改写时同步这里）"
+            );
+        }
         assert_eq!(
             src.matches("if (state.loading) state.loading = false;")
                 .count(),

@@ -98,7 +98,7 @@ function render() {
   const d = state.d;
   // 指针所指的会话行已不在库中（端点答 200 + status=missing）：说明原委，不渲染一张空卡片
   if (d?.status === "missing") { $("page-body").innerHTML = `<div class="lt-empty">${t("tr.norow")}</div>`; return; }
-  // 没有行（加载失败 / URL 没带 id）：404 是「未找到」，其余失败是「加载失败」——原因在顶部横幅里
+  // 没有行（加载失败 / URL 没带 id）：404 是「未找到」，403 是「无权查看」，其余失败是「加载失败」——原因在顶部横幅里
   if (!d) { $("page-body").innerHTML = emptyState(state.loadError, t("tr.notfound")); return; }
   const content = d.content ?? "";
   const rels = state.rels;
