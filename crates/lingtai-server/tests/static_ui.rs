@@ -2455,9 +2455,11 @@ fn list_pages_load_through_the_shared_helper() {
             .collect::<Vec<_>>()
             .join("\n")
     }
-    // 给 state 的字段赋值的地方（`state.x = …`、`state[key].y = …`、`Object.assign(state`）——回所在的行
+    // 给 state 的字段赋值的地方（`state.x = …`、复合赋值与自增自减、`state[key].y = …`）——回所在的行；
+    // `Object.assign(state` 由调用处另判
     fn state_writes(src: &str) -> Vec<&str> {
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        const COMPOUND: [&str; 9] = ["+=", "-=", "*=", "/=", "%=", "||=", "??=", "++", "--"];
         let mut out = vec![];
         let mut i = 0;
         while let Some(rel) = src[i..].find("state") {
@@ -2484,7 +2486,11 @@ fn list_pages_load_through_the_shared_helper() {
                 }
             }
             let rest = src[j..].trim_start();
-            if rest.starts_with('=') && !rest.starts_with("==") {
+            let assigns = |r: &str| {
+                (r.starts_with('=') && !r.starts_with("=="))
+                    || COMPOUND.iter().any(|op| r.starts_with(op))
+            };
+            if assigns(rest) {
                 let end = src[at..].find('\n').map(|e| at + e).unwrap_or(src.len());
                 out.push(src[at..end].trim());
             }
@@ -2904,5 +2910,54 @@ fn audit_applied_brief_follows_the_applied_kinds() {
             lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED,
         ]),
         "前端判「应用」摘要的 kind 线值须与服务端两个 applied 常量集合相等"
+    );
+}
+
+/// 页面脚本里没有空的分支体：`if (…) {` / `else {` 之后紧跟 `}`。把三元改写成早退时容易留下这种空分支——分支体挪到了
+/// 够不着的一支上，画面拼出字面 null；没有断言盖住的那一面在浏览器级全套里看不出来。只看结构，不认语义。
+#[test]
+fn page_scripts_have_no_empty_branch_bodies() {
+    let mut paths = std::fs::read_dir("static/js")
+        .expect("static/js readable")
+        .map(|e| e.expect("目录项").path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("js"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    let mut offenders = vec![];
+    for path in paths {
+        let src = std::fs::read_to_string(&path).expect("页面脚本可读");
+        let s: Vec<char> = src.chars().collect();
+        for (i, &c) in s.iter().enumerate() {
+            if c != '{' {
+                continue;
+            }
+            // 花括号里只有空白 = 空块
+            let mut j = i + 1;
+            while j < s.len() && s[j].is_whitespace() {
+                j += 1;
+            }
+            if j == s.len() || s[j] != '}' {
+                continue;
+            }
+            // 空块之前（跳过空白）是 `)` 或 `else`：if / else / 循环 / catch 的分支体（`=> {` 的空函数体不算）
+            let mut k = i;
+            while k > 0 && s[k - 1].is_whitespace() {
+                k -= 1;
+            }
+            let mut m = k;
+            while m > 0 && (s[m - 1].is_alphanumeric() || s[m - 1] == '_') {
+                m -= 1;
+            }
+            let word: String = s[m..k].iter().collect();
+            if (k > 0 && s[k - 1] == ')') || word == "else" {
+                let line = s[..i].iter().filter(|&&x| x == '\n').count() + 1;
+                offenders.push(format!("{}:{line}", path.display()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "页面脚本里有空的分支体（机械改写的残留——分支体丢了）：{}",
+        offenders.join("、")
     );
 }
