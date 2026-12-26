@@ -3450,6 +3450,10 @@ fn a_shell_refreshes_on_return() {
             "建文档时身份面的结论与起读时刻（不钉行尾——那一行后面带一句注释）",
             "let face = \"unknown\"; let faceAt = Date.now();",
         ),
+        (
+            "角标的必读旗缺省为假：网络恢复那一次不传参，靠陈旧度那道门",
+            "async function refreshReviewBadge(force = false) {\n",
+        ),
     ] {
         assert_eq!(
             common.matches(marker).count(),
@@ -3457,6 +3461,27 @@ fn a_shell_refreshes_on_return() {
             "{what}（字面标记：改写时同步这里）"
         );
     }
+    // 角标那条读：走原生 fetch（401 时不起导航——页面的读自己会分流，外壳再起一次就是同 URL 的两次导航）、
+    // 非 2xx 静默返回、自己带可见门
+    let badge_read = body(
+        &common,
+        "async function refreshReviewBadge(force = false) {",
+        "\n}\n",
+    );
+    for marker in [
+        "fetch(\"/api/stats\", { credentials: \"same-origin\" });\n",
+        "if (!r.ok) return;\n",
+        "if (document.visibilityState !== \"visible\") return;\n",
+    ] {
+        assert!(
+            badge_read.contains(marker),
+            "refreshReviewBadge 缺 {marker:?}（字面标记：改写时同步这里）"
+        );
+    }
+    assert!(
+        !badge_read.contains("api("),
+        "refreshReviewBadge 不走 api()——它的 401 分支会起导航"
+    );
     // 语言变了才重载；主题重套；两条读排到下一个任务，同一轮里接连到的触发并进同一个待执行的槽
     let shell_return = body(&common, "const shellReturn = (force) => {", "\n  };\n");
     for marker in [
@@ -3467,6 +3492,7 @@ fn a_shell_refreshes_on_return() {
         "returnTimer = setTimeout(() => {\n",
         "returnTimer = null;\n",
         "const forced = returnForce;\n",
+        "returnForce = false;\n",
         "refreshReviewBadge(forced);\n",
         "if (forced || Date.now() - faceAt >= STALE_MS) checkIdentity();\n",
     ] {
@@ -3507,6 +3533,23 @@ fn a_shell_refreshes_on_return() {
             .count(),
         1,
         "身份面探到之后的整页重载独占一行、前面不带条件"
+    );
+    let mut after = identity
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| !l.ends_with("{ profile = p; return; }"));
+    assert!(
+        after.next().is_some(),
+        "checkIdentity 应有「同一个人只换档案」那一行"
+    );
+    assert_eq!(
+        after.next(),
+        Some("location.reload();"),
+        "重载紧跟在那一行之后、前面不带条件（条件换行包花括号也钉得住）"
+    );
+    assert!(
+        after.next().is_some_and(|l| l.starts_with("}).catch(")),
+        "重载之后就是 .catch"
     );
     assert_eq!(
         common.matches("location.reload()").count(),

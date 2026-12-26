@@ -507,14 +507,17 @@ export function alertHost() {
    invalidation.conflict_open，零后端改动）；30s 轮询 + 页面可见门
    （不可见跳 fetch——业界默认）；失败静默（badge 保持旧值不刷错）。
    回到本页另读一次（init 的 shellReturn）：恢复必读，切回 / 网络恢复
-   按陈旧度。 */
+   按陈旧度。原生 fetch 而非 api()：401 时页面的读自己会分流到登录页，
+   外壳再起一次导航只会与它抢（同 URL 的两次导航，先发的那次被中止）。 */
 let badgeAt = 0; // 上一次读角标起读的时刻：建文档、轮询、恢复、切回、网络恢复都算
 async function refreshReviewBadge(force = false) {
   if (document.visibilityState !== "visible") return;
   if (!force && Date.now() - badgeAt < STALE_MS) return;
   badgeAt = Date.now();
   try {
-    const s = await api("/api/stats");
+    const r = await fetch("/api/stats", { credentials: "same-origin" });
+    if (!r.ok) return;
+    const s = await r.json();
     const pending = s?.memories?.by_status?.pending ?? 0;
     const conflict = s?.invalidation?.conflict_open ?? 0;
     const n = pending + conflict;

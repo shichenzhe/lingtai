@@ -1640,14 +1640,25 @@ module.exports = async (ctx) => {
       };
       // 等某条路径上比 n0 多读 n 次；限时不成立回 false
       const moreReads = (bag, n0, n) => until(() => bag.reads >= n0 + n, 4000);
-      let pending = 5, who = me("root"), profStatus = 200;
+      let pending = 5, who = me("root"), profStatus = 200, statsStatus = 200;
       const sh = await newPage(browser, "shell-return");
-      const st = await reply(sh, RXS, () => ({ status: 200, body: statsBody(pending) }));
+      const st = await reply(sh, RXS, () => ({ status: statsStatus, body: statsBody(pending) }));
       const pr = await reply(sh, RXP, () => ({ status: profStatus, body: who }));
       await sh.goto(base + `/?token=${rootTok}`);
       await sh.waitForSelector(".lt-sider nav");
       await drain(sh);
       const s0 = st.bag.reads, p0 = pr.bag.reads;
+      // 一条「期望重载」的断言之后收敛夹具：没重载时（变异体下）把 cookie 的语言与替身里的身份改回这份文档建文档时的——否则
+      // 下一次合成的恢复会带着上一条的残留起一次意外的重载（语言那一条是同步的），撞坏后面的步骤；重载了就记下新文档的身份
+      let builtWho = who;
+      const settle = async () => {
+        if (await kept(sh)) {
+          await sh.evaluate(() => { document.cookie = `lt-lang=${document.documentElement.lang}; path=/; max-age=31536000; samesite=lax`; });
+          who = builtWho;
+        } else {
+          builtWho = who;
+        }
+      };
       await sh.goto(base + "/app/memories");
       const ready = await lvLoaded(sh);
       await drain(sh);
@@ -1667,6 +1678,14 @@ module.exports = async (ctx) => {
       check("外壳·恢复即刷角标：persisted 的 pageshow 之后角标再读一次（不等 30 秒轮询）、换成新值；文档还是原来那一份",
         got && st.bag.reads - c0 === 1 && b7.text === "7" && b7.hidden === false && kept7,
         JSON.stringify({ got, reads: st.bag.reads - c0, badge: b7, kept: kept7 }));
+      // 网络恢复：上一次读未到 5 秒不另读（必读旗缺省为假，走陈旧度那道门）。负断言——修前也绿，配的变异是把缺省旗改成必读
+      const c0n = st.bag.reads;
+      await backOnline(sh);
+      await until(() => st.bag.reads > c0n, 600);
+      const freshNet = st.bag.reads - c0n;
+      check("外壳·网络恢复：上一次读未到 5 秒不另读（走陈旧度那道门）",
+        freshNet === 0,
+        JSON.stringify({ freshNet }));
       // 切回：上一次读未到 5 秒不读；过了之后读
       const c1 = st.bag.reads;
       await reshow(sh);
@@ -1682,13 +1701,13 @@ module.exports = async (ctx) => {
       check("外壳·切回即刷角标：上一次读未到 5 秒不读；过了之后切回再读一次（不等 30 秒轮询）",
         fresh === 0 && got2 && st.bag.reads - c1 === 1 && b9.text === "9" && kept9,
         JSON.stringify({ fresh, got2, reads: st.bag.reads - c1, badge: b9, kept: kept9 }));
-      // 变不可见不读；网络恢复读
+      // 变不可见不读；网络恢复读。时钟先拨旧：不拨的话这一步起的读被陈旧度挡掉，分不出「变可见」这道门在不在
       const c2 = st.bag.reads;
+      pending = 11;
+      await age(sh, 60000);
       await reshow(sh, "hidden");
       await until(() => st.bag.reads > c2, 600);
       const hiddenReads = st.bag.reads - c2;
-      pending = 11;
-      await age(sh, 60000);
       await backOnline(sh);
       const got3 = await moreReads(st.bag, c2, 1);
       await drain(sh);
@@ -1718,6 +1737,7 @@ module.exports = async (ctx) => {
       check("外壳·恢复时换了人：整页重载，落在同一路径（这一次读两条：回到本页探的一次 + 新文档建文档时探的一次）",
         re1 && path1 === "/app/memories" && pr.bag.reads - p2 === 2 && !kept2,
         JSON.stringify({ reloaded: re1, path: path1, reads: pr.bag.reads - p2 }));
+      await settle();
       // 权限面变了：整页重载，侧栏的管理入口按新身份裁掉；变回来入口回来
       const adminBefore = await hasAdmin(sh);
       who = me("someone-else", false);
@@ -1729,6 +1749,7 @@ module.exports = async (ctx) => {
       check("外壳·恢复时权限面变了（超管变成普通用户）：整页重载，侧栏的管理入口按新身份裁掉",
         adminBefore && re2 && !adminAfter && pr.bag.reads - p3 === 2,
         JSON.stringify({ adminBefore, reloaded: re2, adminAfter, reads: pr.bag.reads - p3 }));
+      await settle();
       who = me("someone-else", true);
       const p4 = pr.bag.reads;
       await mark(sh);
@@ -1738,6 +1759,7 @@ module.exports = async (ctx) => {
       check("外壳·恢复时权限面变回来（普通用户变成超管）：整页重载，管理入口回来",
         re3 && adminBack && pr.bag.reads - p4 === 2,
         JSON.stringify({ reloaded: re3, adminBack, reads: pr.bag.reads - p4 }));
+      await settle();
       // 探不出结论（档案读答 500）：不重载、侧栏照旧
       allow4xx.add("/api/me/profile"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain
       profStatus = 500;
@@ -1766,6 +1788,7 @@ module.exports = async (ctx) => {
       check("外壳·切回时也探身份面：上一次探未到 5 秒不探；过了之后切回，换了人同样整页重载",
         freshId === 0 && re4 && !kept6,
         JSON.stringify({ freshId, reloaded: re4, kept: kept6 }));
+      await settle();
       // 信任态（鉴权关闭的形态）变成了有登录身份：整页重载，「个人设置」入口回来。另一份文档：建文档时档案读答 401
       const sh2 = await newPage(browser, "shell-trust-return");
       let profStatus2 = 401;
@@ -1814,6 +1837,7 @@ module.exports = async (ctx) => {
       check("外壳·恢复时语言在别处切过：整页重载，新文档按新语言建",
         lang0 === "zh" && re6 && lang1 === "en" && !kept9b,
         JSON.stringify({ lang0, reloaded: re6, lang1 }));
+      await settle();
       await sh.evaluate(() => { document.cookie = "lt-lang=zh; path=/; max-age=31536000; samesite=lax"; });
       await mark(sh);
       await reshow(sh);
@@ -1822,6 +1846,7 @@ module.exports = async (ctx) => {
       check("外壳·切回时语言在别处切过：同样整页重载，新文档按新语言建",
         re7 && lang2 === "zh" && !kept10,
         JSON.stringify({ reloaded: re7, lang2 }));
+      await settle();
 
       // 主题在别处切过：恢复与切回都就地重套、不重载
       await sh.evaluate(() => { localStorage.setItem("lt-theme", "dark"); });
@@ -1843,6 +1868,22 @@ module.exports = async (ctx) => {
       check("外壳·切回时主题在别处切过：同样就地重套、不重载",
         cur === "dark" && t2 === "light" && keptT2,
         JSON.stringify({ before: cur, theme: t2, kept: keptT2 }));
+
+      // 会话失效时（这一条读答 401）外壳不另起导航：页面的读自己会分流到登录页，外壳再起一次就是同 URL 的两次导航——先发的那次
+      // 被中止。放在段末：变异体下这一条会让文档走掉；之后的读都容错，断言记得下来
+      statsStatus = 401;
+      allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      const c4 = st.bag.reads;
+      await mark(sh);
+      await restore(sh);
+      const got401 = await moreReads(st.bag, c4, 1);
+      await drain(sh).catch(() => null);
+      const kept401 = await kept(sh).catch(() => null), path401 = new URL(sh.url()).pathname;
+      statsStatus = 200;
+      allow4xx.delete("/api/stats");
+      check("外壳·会话失效时角标读不另起导航：读答 401，文档还是原来那一份（页面的读自己会分流到登录页）",
+        got401 && st.bag.reads - c4 === 1 && kept401 === true && path401 === "/app/memories",
+        JSON.stringify({ got401, reads: st.bag.reads - c4, kept: kept401, path: path401 }));
       await sh.context().close();
     }
 
