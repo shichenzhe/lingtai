@@ -2371,7 +2371,7 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     let load = &load[..load.find("\n};\n").expect("函数应有结尾")];
     assert!(
         load.contains(
-            "state.loadError = e;\n    settledAt.set(state, Date.now());\n    if (!background) settle(); // 后台重验失败：画面不动，原因进横幅\n    banner(e.message);\n    return false;"
+            "state.loadError = e;\n    if (!background) settle(); // 后台重验失败：画面不动，原因进横幅\n    banner(e.message);\n    return false;"
         ),
         "加载失败须记下错误对象、复位并重渲染，原因写进横幅（空态选文案的依据）；后台重验（bfcache 恢复）失败时画面不动、只出横幅（字面标记：改写时同步这里）：{load}"
     );
@@ -2814,7 +2814,7 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "401 正在跳登录与过期的失败都不落地：不记错误、不渲染、不出横幅",
         ),
         (
-            "if (seq !== state.loadSeq) return false;\n  settledAt.set(state, Date.now());\n  const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n  landed.set(state, raw);\n  if (same) return \"same\";",
+            "if (seq !== state.loadSeq) return false;\n  landedAt.set(state, Date.now());\n  const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n  landed.set(state, raw);\n  if (same) return \"same\";",
             "过期的成功不落地；fn 返回的结果由助手并入 state——后台重验的返回值与上一次落地逐字相同时不并入、回 \"same\"",
         ),
         (
@@ -2977,8 +2977,8 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
     }
 }
 
-/// 回到本页的另两个触发面（切回标签页、网络恢复）：登记助手发的是 soft 票，`load` 入口按陈旧度（落定满 `STALE_MS`）、草稿
-/// （页面主体里用户改过、还连在文档里的控件）与在途情况放行，没放行回 `false`；这份登记起的重验在途时后到的触发算同一次。
+/// 回到本页的另两个触发面（切回标签页、网络恢复）：登记助手发的是 soft 票，`load` 入口按陈旧度（距上一次落地满 `STALE_MS`；失败不算
+/// 落地）、草稿（页面主体里用户改过、还连在文档里的控件）与在途情况放行，没放行回 `false`；这份登记起的重验在途时后到的触发算同一次。
 /// 深语义见 `docs/specs/2026-12-26-revalidate-on-visible.md` §二——这里只钉改变行为的字面，行为由页面套件验（K2 矩阵、K3 页面级流程）。
 #[test]
 fn a_return_triggers_respect_staleness_and_drafts() {
@@ -3002,7 +3002,11 @@ fn a_return_triggers_respect_staleness_and_drafts() {
             "网络恢复起一次重验，带 soft 票；页面不可见时不验，等回到可见那一次",
         ),
         (
-            "if (active) return;\n    const ticket = (restoreTicket = soft ? { soft: true } : {});\n    active = ticket;\n",
+            "const soft = () => attempt(true);\n",
+            "切回本页与网络恢复这两个触发面发的是 soft 票",
+        ),
+        (
+            "if (active) return;\n    const ticket = (restoreTicket = isSoft ? { soft: true } : {});\n    active = ticket;\n",
             "这份登记起的重验在途时后到的触发算同一次（真实恢复时 visibilitychange 先于 pageshow 到，不这么办一次恢复重发两遍读）；soft 票带标记",
         ),
         (
@@ -3020,14 +3024,20 @@ fn a_return_triggers_respect_staleness_and_drafts() {
         .expect("common.js 应有导出的页面加载助手 load");
     let load = &common[at..];
     let load = &load[..load.find("\n};\n").expect("函数应有结尾")];
+    // 取票那一行须在取票即清之前——读晚一步拿到的永远是空票，放行条件就再也认不出 soft 票
+    let take = load
+        .find("const ticket = restoreTicket;\n")
+        .expect("load 入口须先把票读出来");
+    assert!(
+        take < load
+            .find("restoreTicket = null;\n")
+            .expect("load 入口取票即清"),
+        "票须在取票即清之前读出来（字面标记：改写时同步这里）：{load}"
+    );
     for (marker, why) in [
         (
-            "const ticket = restoreTicket;\n",
-            "票在读之前取出来（切片里它在取票即清那一行之前）——放行条件要知道这张是不是 soft 票",
-        ),
-        (
-            "if (ticket?.soft && !((inflight.get(state) ?? 0) === 0 && !hasDraft() && Date.now() - (settledAt.get(state) ?? 0) >= STALE_MS)) return false;\n",
-            "soft 票的放行条件缺一不可：没有别的加载在途、页面主体里没有用户的草稿、落定满 STALE_MS（没落定过算陈旧）；没放行回 false——不发读、不动画面与 state",
+            "if (ticket?.soft && !((inflight.get(state) ?? 0) === 0 && !hasDraft() && Date.now() - (landedAt.get(state) ?? 0) >= STALE_MS)) return false;\n",
+            "soft 票的放行条件缺一不可：没有别的加载在途、页面主体里没有用户的草稿、距上一次落地满 STALE_MS（没落地过算陈旧）；没放行回 false——不发读、不动画面与 state",
         ),
         (
             "inflight.set(state, (inflight.get(state) ?? 0) + 1);\n  try {\n    result = await fn();\n",
@@ -3038,12 +3048,8 @@ fn a_return_triggers_respect_staleness_and_drafts() {
             "取数落定（成功、失败都算）之后减回来",
         ),
         (
-            "if (seq !== state.loadSeq) return false;\n  settledAt.set(state, Date.now());\n",
-            "落地（含没变的那一次）记下落定时刻——soft 票的陈旧度看它",
-        ),
-        (
-            "state.loadError = e;\n    settledAt.set(state, Date.now());\n",
-            "失败（没有 401 的）也记下落定时刻——刚失败过不重验",
+            "if (seq !== state.loadSeq) return false;\n  landedAt.set(state, Date.now());\n",
+            "落地（含没变的那一次）记下落地时刻——soft 票的陈旧度看它",
         ),
     ] {
         assert!(
@@ -3051,15 +3057,28 @@ fn a_return_triggers_respect_staleness_and_drafts() {
             "{why}（字面标记：改写时同步这里）：{load}"
         );
     }
+    assert_eq!(
+        load.matches("landedAt.set(").count(),
+        1,
+        "落地时刻只在成功落地那一处记、失败不记——记了，合盖睡醒时切回那次失败会把一两秒后的网络恢复挡在陈旧度外面（字面标记：改写时同步这里）：{load}"
+    );
     for (marker, why) in [
-        ("const STALE_MS = 5000;", "落定多久算陈旧：5 秒"),
+        ("const STALE_MS = 5000;", "落地多久算陈旧：5 秒"),
         (
-            "const settledAt = new WeakMap();",
-            "落定时刻按 state 记（弱引用——页面的 state 换了，旧条目跟着回收）",
+            "const landedAt = new WeakMap();",
+            "落地时刻按 state 记（弱引用——页面的 state 换了，旧条目跟着回收）",
         ),
         (
             "const inflight = new WeakMap();",
             "在途计数按 state 记（弱引用）",
+        ),
+        (
+            "const dropGone = () => {\n  for (const el of drafts) if (!el.isConnected) drafts.delete(el);\n};\n",
+            "控件随重画离开文档就不再算草稿",
+        ),
+        (
+            "const noteEdit = (e) => {\n  dropGone();\n",
+            "每来一个输入 / 改选事件先清掉离开文档的控件——它们钉着旧的页面主体子树",
         ),
         (
             "if (e.isTrusted && e.target instanceof Element && e.target.closest(\"#page-body\")) drafts.add(e.target);",
@@ -3070,8 +3089,8 @@ fn a_return_triggers_respect_staleness_and_drafts() {
             "输入与改选都记",
         ),
         (
-            "if (!el.isConnected) drafts.delete(el);",
-            "控件随重画离开文档就不再算草稿",
+            "const hasDraft = () => {\n  dropGone();\n  return drafts.size > 0;\n};\n",
+            "判草稿之前也清一遍，之后看集合空不空",
         ),
     ] {
         assert!(common.contains(marker), "{why}（字面标记：改写时同步这里）");
@@ -3127,7 +3146,7 @@ fn a_restore_revalidation_runs_in_the_background() {
     let restore = &restore[..restore.find("\n};\n").expect("登记助手应有结尾")];
     for (marker, why) in [
         (
-            "const ticket = (restoreTicket = soft ? { soft: true } : {});\n",
+            "const ticket = (restoreTicket = isSoft ? { soft: true } : {});\n",
             "回到本页之后先发票（恢复那一张不带 soft）——紧随其后的第一次加载凭它认出自己是后台重验、凭 soft 认出要不要按陈旧度放行",
         ),
         (

@@ -448,7 +448,7 @@ module.exports = async (ctx) => {
         delete document.visibilityState;
       }, vis);
     const backOnline = (pg) => pg.evaluate(() => { dispatchEvent(new Event("online")); });
-    // 把页面上的时钟往前拨 ms：只包一层 Date.now（同一个文档里可以重复拨）。切回 / 网络恢复的重验看「上一次落定之后过了多久」，
+    // 把页面上的时钟往前拨 ms：只包一层 Date.now（同一个文档里可以重复拨）。切回 / 网络恢复的重验看「上一次落地之后过了多久」，
     // 等真时间太慢
     const age = (pg, ms) => pg.evaluate((x) => {
       if (!window.__uiAge) {
@@ -1724,7 +1724,7 @@ module.exports = async (ctx) => {
 
     // K2 助手级时序矩阵（切回本页 / 网络恢复那两个触发面）：宿主、替身与读数口径同 K1——触发用合成事件（覆盖 visibilityState、
     // 派发 visibilitychange / online），陈旧度用页面内包一层的 Date.now 往前拨。草稿那一条这里造不出来（页面内派不出用户的事件），
-    // 在 K3 的页面级流程里用 fill 量。读数键 A … L 对应规格 §四 的 K2-1 … K2-8
+    // 在 K3 的页面级流程里用 fill 量。读数键 A … O 对应规格 §四 的 K2-1 … K2-10
     {
       const wpage = await newPage(browser, "visible-matrix");
       await wpage.goto(base + `/?token=${rootTok}`);
@@ -1888,21 +1888,62 @@ module.exports = async (ctx) => {
             out.J = { during, landed: await first, loaded: r.st.loaded === true, reads: r.reads };
             target = null;
           }
-          { // K：没成功加载过的页面——首载失败；刚失败过切回不重试，失败够久之后切回照首载分支重跑（置 loading、入口渲染、不盖遮罩）、成功落地
+          { // K：没成功加载过的页面——首载失败；紧接着切回就照首载分支重跑（置 loading、入口渲染、不盖遮罩）、成功落地；落地之后紧接着再切回：数据新，不重验
+            // （reads 数的是全部取数：首载失败那一次 1、重跑那一次 1、第二次切回没放行不再发）
             tidy();
             const r = rig();
             r.run = async () => { r.reads += 1; throw new Error("boom"); };
             r.last = await load(r.st, r.render, () => r.run());
             const failed = { last: r.last, loadError: r.st.loadError?.message ?? null, loaded: r.st.loaded === true, renders: r.renders };
             target = r;
-            reshow(); await tick(); await tick();
-            const fresh = r.reads;
             const d = defer();
             r.run = () => { r.reads += 1; return d.promise; };
-            age(60000); reshow(); await tick();
+            reshow(); await tick();
             const during = { ...view(), loading: r.st.loading === true, renders: r.renders - failed.renders, arg: r.arg };
-            d.resolve({ n: 1 }); await tick(); target = null;
-            out.K = { failed, fresh, during, last: r.last, loaded: r.st.loaded === true, n: r.st.n, reads: r.reads };
+            d.resolve({ n: 1 }); await tick();
+            const landed = { last: r.last, loaded: r.st.loaded === true, n: r.st.n, reads: r.reads }; // 第二次切回没放行时回调照样把 false 记进 last：落地那一刻的读数先存下来
+            reshow(); await tick(); await tick(); target = null;
+            out.K = { failed, during, landed, fresh: r.reads, after: r.last };
+          }
+          { // M：软票被拒之后紧跟恢复票——陈旧度不够被拒的：恢复照旧重验（读恰一次、落地）
+            tidy();
+            const r = await armed(async () => ({ n: 1 }));
+            reshow(); await tick(); await tick(); // 刚落地：被拒
+            const refused = r.reads;
+            restore(); await tick(); await tick();
+            out.M = { refused, reads: r.reads, last: r.last };
+            target = null;
+          }
+          { // N：软票被拒之后紧跟恢复票——取数在途被拒的：恢复照旧顶掉在途的那次并落地
+            tidy();
+            const r = rig();
+            const d = defer();
+            r.run = () => { r.reads += 1; return d.promise; };
+            await load(r.st, r.render, async () => ({ n: 1 }));
+            target = r;
+            const fg = load(r.st, r.render, () => r.run()); // 用户发起的重取：取数挂着
+            const fgDuring = { ...view() };
+            age(60000); reshow(); await tick(); await tick();
+            const during = { ...view(), reads: r.reads };
+            restore(); await tick();
+            const bgDuring = { ...view(), reads: r.reads };
+            d.resolve({ n: 5 });
+            out.N = { fgDuring, during, bgDuring, landed: await fg, reads: r.reads, n: r.st.n, after: view() };
+            target = null;
+          }
+          { // O：失败不推迟下一次触发——切回起的那次重验失败（合盖睡醒：网络还没好）之后，网络恢复紧接着到：再试一次；再切回也再试；
+            // 试成了就落地、横幅收起。三次触发一次都没被挡
+            tidy();
+            let fail = true;
+            const r = await armed(async () => { if (fail) throw new Error("boom"); return { n: 1 }; });
+            const r0 = r.renders;
+            age(60000); reshow(); await tick(); await tick();
+            const first = { reads: r.reads, last: r.last, ...view() };
+            online(); await tick(); await tick();
+            const second = { reads: r.reads, last: r.last, ...view() };
+            fail = false; reshow(); await tick(); await tick();
+            out.O = { first, second, third: { reads: r.reads, last: r.last, ...view() }, renders: r.renders - r0, n: r.st.n };
+            target = null;
           }
           { // G / U：软票的失败出口——重验失败：回 false、不重画、记下错误、横幅带原因；答 401：回 false、什么都不动
             tidy();
@@ -1937,6 +1978,7 @@ module.exports = async (ctx) => {
       // 修前矩阵里没有这些键——断言条件全用严格比较与可选链，「缺键」只能红、不会抛
       const A = vMatrix.A ?? {}, B = vMatrix.B ?? {}, C = vMatrix.C ?? {}, D = vMatrix.D ?? {}, E = vMatrix.E ?? {}, H = vMatrix.H ?? {};
       const I = vMatrix.I ?? {}, J = vMatrix.J ?? {}, K = vMatrix.K ?? {}, G = vMatrix.G ?? {}, U = vMatrix.U ?? {}, L = vMatrix.L ?? {};
+      const M = vMatrix.M ?? {}, N = vMatrix.N ?? {}, O = vMatrix.O ?? {};
       check("加载助手·切回本页：落地够久之后切回——走后台（实参 { background: true }、不盖遮罩、不置 inert、入口不渲染），数据没变回 \"same\"、不重画、state 不动；数据变了落地回 true、重画一次、state 并入新结果",
         wReady && A.arg === '{"background":true}' && A.reads === 1 && A.during?.refetch === false && A.during?.busy === null && A.during?.inert === false
           && A.during?.renders === 0 && A.during?.banner === "none" && A.last === "same" && A.renders === 0 && A.stateSame === true
@@ -1960,11 +2002,21 @@ module.exports = async (ctx) => {
           && I.landed === true && I.n === 5 && I.after?.refetch === false && I.reads === 1
           && J.during === 1 && J.landed === true && J.loaded === true && J.reads === 1,
         JSON.stringify(vMatrix));
-      check("加载助手·没成功加载过的页面：失败够久之后切回，照首载分支重跑一遍（置 loading、入口渲染、不盖遮罩），加载函数收到的实参是 { background: true }；刚失败过不重验",
-        wReady && K.failed?.last === false && K.failed?.loadError === "boom" && K.failed?.loaded === false && K.fresh === 1 && K.during?.loading === true
+      check("加载助手·没成功加载过的页面：首载失败之后紧接着切回，照首载分支重跑一遍（置 loading、入口渲染、不盖遮罩），加载函数收到的实参是 { background: true }；成功落地——落地之后紧接着再切回：数据新，不重验",
+        wReady && K.failed?.last === false && K.failed?.loadError === "boom" && K.failed?.loaded === false && K.during?.loading === true
           && K.during?.renders === 1 && K.during?.refetch === false && K.during?.inert === false && K.during?.arg === '{"background":true}'
-          && K.last === true && K.loaded === true && K.n === 1 && K.reads === 2,
+          && K.landed?.last === true && K.landed?.loaded === true && K.landed?.n === 1 && K.landed?.reads === 2 && K.fresh === 2 && K.after === false,
         JSON.stringify(vMatrix));
+      check("加载助手·被拒的软票之后紧跟恢复票：陈旧度不够被拒的——恢复照旧重验（读恰一次、落地）；取数在途被拒的——恢复照旧顶掉在途的那次并落地",
+        wReady && M.refused === 0 && M.reads === 1 && M.last === "same"
+          && N.fgDuring?.refetch === true && N.during?.reads === 1 && N.during?.refetch === true && N.bgDuring?.reads === 2 && N.bgDuring?.refetch === false
+          && N.landed === false && N.reads === 2 && N.n === 5 && N.after?.refetch === false,
+        JSON.stringify({ M, N }));
+      check("加载助手·失败不推迟下一次触发：切回起的重验失败之后，网络恢复紧接着到——再试一次；再切回也再试；试成了就落地、横幅收起",
+        wReady && O.first?.reads === 1 && O.first?.last === false && O.first?.banner === "flex" && O.first?.bannerText === "boom" && O.first?.refetch === false
+          && O.second?.reads === 2 && O.second?.last === false && O.second?.banner === "flex" && O.third?.reads === 3 && O.third?.last === "same"
+          && O.third?.banner === "none" && O.third?.refetch === false && O.renders === 0 && O.n === 1,
+        JSON.stringify(O));
       check("加载助手·软票的失败出口：重验失败——回 false、不重画、记下错误、横幅带原因；答 401——回 false、什么都不动；加载函数没走到 load——票收回，之后的加载照旧是前台",
         wReady && G.reads === 1 && G.last === false && G.renders === 0 && G.n === 1 && G.loadError === "boom" && G.banner === "flex" && G.bannerText === "boom"
           && U.reads === 1 && U.last === false && U.renders === 0 && U.n === 1 && U.stateSame === true && U.banner === "none"
@@ -2039,7 +2091,7 @@ module.exports = async (ctx) => {
       await hpage.context().close();
 
       // 记忆列表页：① 服务端的数据变了 → 切回：落地重画（列表带上新的一条、首行上的标记不在了）；② 重验答 500：旧行留屏、
-      // 原因进横幅、没有遮罩；刚失败过不重验
+      // 原因进横幅、没有遮罩；紧接着网络恢复就再试一次
       const cpage = await newPage(browser, "visible-changed");
       await cpage.goto(base + `/?token=${rootTok}`);
       await cpage.waitForSelector(".lt-sider nav");
@@ -2077,17 +2129,19 @@ module.exports = async (ctx) => {
       const fv = await lv(cpage);
       const rowStayed = await marked(cpage, ROW1);
       const c2 = cgets.n;
-      await reshow(cpage); // 刚失败过：不重验
-      await until(() => cgets.n > c2, 600);
-      const retried = cgets.n - c2;
+      await backOnline(cpage); // 紧接着网络恢复：失败不推迟下一次触发——再试一次
+      const retried = await until(() => cgets.n >= c2 + 1, 4000);
+      await drain(cpage);
+      const rowStayed2 = await marked(cpage, ROW1);
+      const v2 = await lv(cpage);
       cgets.off();
-      check("切回本页时重验失败：旧行留屏（标记还在）、画面不动、原因进横幅、没有遮罩；刚失败过不重验",
-        failSeen && c2 - c1 === 1 && retried === 0 && rowStayed && fv.rows === cv.rows && !fv.refetch && !fv.inert && fv.busy === null
-          && fv.banner === "flex" && fv.bannerText === "HTTP 500 重验失败探针",
-        JSON.stringify({ failSeen, again: c2 - c1, retried, rowStayed, ...fv }));
+      check("切回本页时重验失败：旧行留屏（标记还在）、画面不动、原因进横幅、没有遮罩；网络恢复紧接着到就再试一次——没变不重画、横幅收起",
+        failSeen && c2 - c1 === 1 && retried && cgets.n - c2 === 1 && rowStayed && fv.rows === cv.rows && !fv.refetch && !fv.inert && fv.busy === null
+          && fv.banner === "flex" && fv.bannerText === "HTTP 500 重验失败探针" && rowStayed2 && v2.rows === cv.rows && !v2.refetch && v2.banner === "none",
+        JSON.stringify({ failSeen, again: c2 - c1, retried, gets: cgets.n - c2, rowStayed, rowStayed2, failed: fv, retriedView: v2 }));
       await cpage.context().close();
 
-      // 记忆列表页：首次加载答 500 → 失败空态留在屏上；撤掉改写之后——刚失败不重试，把时钟拨旧再切回：清单读恰多发一次、行出来了
+      // 记忆列表页：首次加载答 500 → 失败空态留在屏上；撤掉改写之后——紧接着切回就重试（失败不推迟下一次触发）：清单读恰多发一次、行出来了
       const fpage = await newPage(browser, "visible-retry");
       await fpage.goto(base + `/?token=${rootTok}`);
       await fpage.waitForSelector(".lt-sider nav");
@@ -2101,20 +2155,16 @@ module.exports = async (ctx) => {
       allow4xx.delete("/api/memories");
       const fgets = countGets(fpage, MGET);
       const f0 = fgets.n;
-      await reshow(fpage); // 刚失败过：不重试
-      await until(() => fgets.n > f0, 600);
-      const retriedEarly = fgets.n - f0;
-      await age(fpage, 60000);
-      await reshow(fpage);
+      await reshow(fpage); // 紧接着切回：失败不推迟下一次触发——重试
       const healed = await until(() => fgets.n >= f0 + 1, 4000);
       await lvLoaded(fpage);
       await drain(fpage);
       const hv2 = await lv(fpage);
       fgets.off();
-      check("切回本页时重验：首次加载失败的页面自愈——失败空态留在屏上；刚失败不重试，过了陈旧度切回：清单读恰多发一次、行出来了、横幅收起、没有骨架",
-        bootFailed && f0v.empty === "加载失败" && f0v.skeleton === 0 && retriedEarly === 0 && healed && fgets.n - f0 === 1 && hv2.rows > 0
+      check("切回本页时重验：首次加载失败的页面自愈——失败空态留在屏上；紧接着切回就重试：清单读恰多发一次、行出来了、横幅收起、没有骨架",
+        bootFailed && f0v.empty === "加载失败" && f0v.skeleton === 0 && healed && fgets.n - f0 === 1 && hv2.rows > 0
           && hv2.empty === null && hv2.skeleton === 0 && hv2.spinmask === 0 && hv2.banner === "none" && !hv2.refetch,
-        JSON.stringify({ bootFailed, first: f0v, retriedEarly, healed, gets: fgets.n - f0, ...hv2 }));
+        JSON.stringify({ bootFailed, first: f0v, healed, gets: fgets.n - f0, ...hv2 }));
       await fpage.context().close();
     }
 

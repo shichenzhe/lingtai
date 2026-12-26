@@ -145,17 +145,18 @@ export const loadView = (state, skeleton) => {
   return null;
 };
 // 回到本页的三个触发面——bfcache 恢复（带 persisted 的 pageshow）、切回本页（visibilitychange 到 visible）、网络恢复
-// （online，且页面可见）：都让页面把自己的加载重跑一遍，那一次走后台（见 load；数据没变不重画）。恢复出来的是离开前的那一帧——
-// 数据可能已旧，401 早退的那一次加载也停在跳转之前，所以必验；另两个带 soft 票，由 load 按陈旧度、草稿与在途情况放行。
-// 这份登记起的重验在途时后到的触发算同一次（真实恢复时 visibilitychange 先于 pageshow 到）。一份文档只登记一次。加载之前
-// 发一张票，紧随其后的第一次加载取票即清；加载函数没走到 load 的（检索页没有查询词、个人设置页自助面关闭或会话已失效）在
-// 它落定之后收票——票不漏到之后的某一次加载上。实参 { background: true } 给要在 load 之前动界面态的页面读，不在意的页面不用接
+// （online，且页面可见）：都让页面把自己的加载重跑一遍——加载过的页面那一次走后台（见 load；数据没变不重画），没加载过的照首载
+// 分支。恢复出来的是离开前的那一帧——数据可能已旧，401 早退的那一次加载也停在跳转之前，所以必验；另两个带 soft 票，由 load 按
+// 陈旧度、草稿与在途情况放行。这份登记起的重验在途时后到的触发算同一次（真实恢复时 visibilitychange 先于 pageshow 到）；在途的
+// 那次失败了也不补跑被忽略的那一次，等下一次触发。一份文档只登记一次。加载之前发一张票，紧随其后的第一次加载取票即清；加载
+// 函数没走到 load 的（检索页没有查询词、个人设置页自助面关闭或会话已失效）在它落定之后收票——票不漏到之后的某一次加载上。
+// 实参 { background: true } 给要在 load 之前动界面态的页面读，不在意的页面不用接
 let restoreTicket = null;
 export const refetchOnRestore = (reload) => {
   let active = null; // 这份登记起的重验在途：它那张票
-  const attempt = (soft) => {
+  const attempt = (isSoft) => {
     if (active) return;
-    const ticket = (restoreTicket = soft ? { soft: true } : {});
+    const ticket = (restoreTicket = isSoft ? { soft: true } : {});
     active = ticket;
     Promise.resolve()
       .then(() => reload({ background: true }))
@@ -177,26 +178,29 @@ export const banner = (msg) => {
 };
 // 上一次落地的返回值（按 state 记，规范化文本）：后台重验拿它判「数据没变」
 const landed = new WeakMap();
-// 上一次落定的时刻（按 state 记：落地，或没有 401 的失败）——soft 票的陈旧度看它；没落定过的算陈旧
-const settledAt = new WeakMap();
+// 上一次落地的时刻（按 state 记，「没变」的那一次也算）——soft 票的陈旧度看它；没落地过的算陈旧。失败不记：失败不让数据
+// 变新，紧接着的切回 / 网络恢复照常再试（合盖睡醒：切回那一次常在网络恢复之前失败，网络恢复那一次要补得上）
+const landedAt = new WeakMap();
 // 在途的加载次数（按 state 记，取数在途才算）——soft 票不顶掉在途的那一次
 const inflight = new WeakMap();
-// 落定多久算陈旧：切回本页 / 网络恢复只在这之后重验（bfcache 恢复不看）
+// 落地多久算陈旧：切回本页 / 网络恢复只在这之后重验（bfcache 恢复不看）
 const STALE_MS = 5000;
 // 页面主体里用户改过的表单控件：落地会重画页面主体、连它们的内容一起丢——soft 票遇到还连在文档里的就让路。只认用户的事件
-// （isTrusted；页面代码自己派发的不算）；模态框挂在 body 下、不在页面主体里，不算
+// （isTrusted；页面代码自己派发的不算）；模态框挂在 body 下、不在页面主体里，不算。被重画换掉的控件钉着旧的页面主体子树，
+// 每来一个事件、每次判草稿都先把它们清掉
 const drafts = new Set();
+const dropGone = () => {
+  for (const el of drafts) if (!el.isConnected) drafts.delete(el);
+};
 const noteEdit = (e) => {
+  dropGone();
   if (e.isTrusted && e.target instanceof Element && e.target.closest("#page-body")) drafts.add(e.target);
 };
 document.addEventListener("input", noteEdit);
 document.addEventListener("change", noteEdit);
 const hasDraft = () => {
-  for (const el of drafts) {
-    if (!el.isConnected) drafts.delete(el); // 随某次重画换掉了：不算
-    else return true;
-  }
-  return false;
+  dropGone();
+  return drafts.size > 0;
 };
 // 页面取数：首次加载画骨架，重取（成功加载过之后）留着旧行到新数据来——页面主体盖一层轻遮罩与转圈、置 inert
 // （遮罩挡指针；inert 让页面主体里的控件聚焦不了、点不到、读屏读不到——页面级的键盘流〔审核页的 j / k、命令面板〕
@@ -206,7 +210,8 @@ const hasDraft = () => {
 // 引用或 BigInt 的返回值会让那一步抛出，加载函数的 promise 没有人接）。fn 抛出时记下错误、复位并重渲染
 // （没有行出空态，有旧行留着旧行，原因在横幅里）；401 正在跳登录：画面与横幅都不动。回这次加载的结果：true 落地并
 // 重画；"same" 后台重验落地而返回值与上一次落地逐字相同、没重画；false 没落地（soft 票没放行 / 过期完成 / 401 / 失败）。
-// 回到本页的另两个触发面（切回标签页 / 网络恢复）带 soft 票：入口按陈旧度、草稿与在途情况放行，没放行回 false、什么都不做
+// 回到本页的另两个触发面（切回标签页 / 网络恢复）带 soft 票：入口按陈旧度（距上一次落地满 STALE_MS；失败不算落地）、草稿与
+// 在途情况放行，没放行回 false、什么都不做
 export const load = async (state, render, fn) => {
   const ticket = restoreTicket;
   // 后台重验 = 带票的那一次（取票即清：bfcache 恢复，或放行的 soft 票）且已成功加载过：不盖遮罩、不置 inert、入口不渲染；
@@ -214,7 +219,7 @@ export const load = async (state, render, fn) => {
   const background = restoreTicket !== null && state.loaded === true;
   restoreTicket = null;
   // soft 票（切回本页 / 网络恢复）：数据够旧、页面主体里没有用户的草稿、没有别的加载在途（在途的那次会带着新数据落定）才重验
-  if (ticket?.soft && !((inflight.get(state) ?? 0) === 0 && !hasDraft() && Date.now() - (settledAt.get(state) ?? 0) >= STALE_MS)) return false;
+  if (ticket?.soft && !((inflight.get(state) ?? 0) === 0 && !hasDraft() && Date.now() - (landedAt.get(state) ?? 0) >= STALE_MS)) return false;
   const seq = (state.loadSeq = (state.loadSeq ?? 0) + 1);
   const body = $("page-body");
   // 401 早退留下的重取那一帧带着遮罩与 inert 进 bfcache——后台入口把它们撤掉
@@ -245,7 +250,6 @@ export const load = async (state, render, fn) => {
   } catch (e) {
     if (e.status === 401 || seq !== state.loadSeq) return false;
     state.loadError = e;
-    settledAt.set(state, Date.now());
     if (!background) settle(); // 后台重验失败：画面不动，原因进横幅
     banner(e.message);
     return false;
@@ -253,7 +257,7 @@ export const load = async (state, render, fn) => {
     inflight.set(state, inflight.get(state) - 1);
   }
   if (seq !== state.loadSeq) return false;
-  settledAt.set(state, Date.now());
+  landedAt.set(state, Date.now());
   const raw = JSON.stringify(result ?? {});
   const same = background && raw === landed.get(state);
   landed.set(state, raw);
