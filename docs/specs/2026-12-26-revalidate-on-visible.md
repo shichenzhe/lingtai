@@ -1,7 +1,7 @@
 # 批 N 二十八级：切回标签页 / 网络恢复时也重验——带陈旧度、有草稿就让路、在途不另起
 
 > 来源：批 N 二十七级规格 §七-6；仓库主人 2026-12-26 在批 N 二十七级的合并确认点上回「合并然后继续 (Recommended)」（批 N 二十七级规格 §六 合入记档）。
-> 状态：在做（2026-12-26 开工；分支 `revalidate-on-visible`，基线 main `25101231`；两个任务：T0 验证脚本先行 → T1 实现与守卫；两次任务审查都已回，T1 审查处置〔在做〕。）
+> 状态：在做（2026-12-26 开工；分支 `revalidate-on-visible`，基线 main `25101231`；两个任务：T0 验证脚本先行 → T1 实现与守卫；两次任务审查与 T1 审查处置之后的定向复审都已回〔九条处置全部到位，处置差异的两条 Minor 文档缺口已补〕。）
 
 ## 一、问题与事实
 
@@ -121,7 +121,7 @@
 10. **Ruling R-28-9（实现迁就守卫的找法，守卫只同步字面）**：`load` 不拆函数——四个守卫用例按它的签名切片找字面，拆成计数外壳与内层函数就得跟着改四处找法；在途计数改为围着取数那一段的 `try / finally`。同步的字面四处：成功分支多一行记落地时刻（`a_reload_keeps_the_old_row_and_drops_stale_completions`；失败分支那一处在 T1 审查处置之后退回基线原样——处置之前同步过），登记助手的头（`a_page_revalidates_when_restored_from_the_back_forward_cache`），切片终点与发票那一行、`finally` 那一段（`a_restore_revalidation_runs_in_the_background`）；另加新用例 `a_return_triggers_respect_staleness_and_drafts`（除字面之外另有两处结构断言：取票那一行在取票即清之前、`landedAt.set(` 在 `load` 切片里恰一处——T1 审查处置时补的）。——理由：找法越少动，钉着的旧字面越不会被顺手改走样。代价：在途的口径是「取数还没落定」，取数落定之后到落地渲染之间的同步段落不在计数里（那一大段里没有可以让事件插进来的等待）。
 11. **失败出口与恢复重验同形**：软票起的重验失败（5xx / 403 / 网络）画面不动、原因进横幅，`state.loadError` 记着；答 401 画面不动、直接跳登录；「没变」之后上一次失败留下的 `state.loadError` 留旧值（批 N 二十七级规格 §三-9 已记，不在改动面）。
 12. **不动的东西**：`refetchOnRestore` 传给加载函数的实参仍是 `{ background: true }`；`load` 的返回值契约不变（`true` / `false` / `"same"`，软票没放行回 `false`）；用户发起的重取、首载、恢复重验三条路的行为不变。
-13. **Ruling R-28-10（失败不算落地——撤销「刚失败过不重验」）**：陈旧度只锚在上一次**成功落地**上（含「没变」的那一次），没有 401 的失败不记时刻。——理由：T1 任务审查的 Important 1——合盖睡醒这条主线场景里，切回那一次取数常在网络恢复之前失败，失败锚点把一两秒后到的 `online` 票挡在陈旧度外面，报错横幅不会自己消失；Ruling R-28-2 的代价分析漏了这一种时序。主流数据层的陈旧度锚在数据上：TanStack `useQuery` 参考里 `isStale`「Will be true if the data in the cache is invalidated or if the data is older than the given staleTime」——只提数据失效与 `staleTime`，失败不在其列（`dataUpdatedAt` 与 `errorUpdatedAt` 是两个量）。触发面由用户动作与网络状态变化驱动、不会自己循环，失败锚点要防的「打挂掉的服务」并不存在。审查者给的另一条路（`online` 票不以失败为锚、切回票保留失败锚）要多一个票种与一个时刻表。代价：服务不可达时用户每切回一次多一次失败的读（主流也是这样）；`settledAt` 改名 `landedAt`；K2-7 / P-21 / P-22 三条断言改写，新增 K2-10；变异 VA13 改成反义（失败也算落地）。
+13. **Ruling R-28-10（失败不算落地——撤销「刚失败过不重验」）**：陈旧度只锚在上一次**成功落地**上（含「没变」的那一次），没有 401 的失败不记时刻。——理由：T1 任务审查的 Important 1——合盖睡醒这条主线场景里，切回那一次取数常在网络恢复之前失败，失败锚点把一两秒后到的 `online` 票挡在陈旧度外面，报错横幅不会自己消失；Ruling R-28-2 的代价分析漏了这一种时序。主流数据层的陈旧度锚在数据上：TanStack `useQuery` 参考里 `isStale`「Will be true if the data in the cache is invalidated or if the data is older than the given staleTime」——只提数据失效与 `staleTime`，失败不在其列（`dataUpdatedAt` 与 `errorUpdatedAt` 是两个量）。触发面由用户动作与网络状态变化驱动、不会自己循环，失败锚点要防的「打挂掉的服务」并不存在。审查者给的另一条路（`online` 票不以失败为锚、切回票保留失败锚）要多一个票种与一个时刻表。代价：服务不可达时用户每切回一次多一次失败的读，答 403 / 404 之类从未落地的页面（落地时刻从未记过，恒陈旧）每次切回 / 网络恢复重读一次——触发面只有三个监听，由用户动作与网络状态变化驱动、不会自己循环，每次一到几条读（主流也是这样）；`settledAt` 改名 `landedAt`；K2-7 / P-21 / P-22 三条断言改写，新增 K2-10；变异 VA13 改成反义（失败也算落地）。
 14. **Ruling R-28-11（在途期间被忽略的触发，若在途那次失败不补跑）**：登记助手照旧「在途时后到的触发忽略」；若在途那一次失败，被忽略的那一次不补跑，等下一次触发。——理由：补跑要让 `load` 把结果写回票上、助手再判，是一套新的状态机；这一种时序比 Important 1 的窄得多（取数在没网时多半立刻失败、在途窗口只有几毫秒）。判错的代价：睡醒时偶发一次「横幅留着、要再切回一次才刷新」。**已知边界**，记后续账（§七-9）。
 15. **Ruling R-28-12（草稿集合每来一个事件就清理）**——T1 任务审查的 Minor 2：清理原先只在判草稿时做，被换掉的控件经父子链钉着整棵旧的页面主体子树，逐字搜索、反复提交又不切标签页的会话里按重画次数线性增长。抽 `dropGone()`，`noteEdit` 与 `hasDraft` 开头都调。
 16. **Ruling R-28-13（后台重验入口照旧收横幅）**——T1 任务审查的 Minor 5：切回 / 网络恢复起的重验在入口一律收横幅，与「数据没变画面不动」字面不符。这是批 N 二十七级给恢复定的同一条语义，改它要动上一批的断言与变异——本批不改，记后续账（§七-8）。判错的代价：带着报错横幅切走、切回时数据没变的那一次，横幅在入口就没了（画面因此动了一处）。
@@ -195,7 +195,7 @@ T0 落定之后的两次订正（记档）：**订正一**——P-22 故意造�
 | HB21 | `if (e.isTrusted && e.target instanceof Element && e.target.closest("#page-body")) drafts.add(e.target);` | 草稿只认用户的事件、只认页面主体里的控件 |
 | HB22 | `document.addEventListener("input", noteEdit);` 与 `document.addEventListener("change", noteEdit);` | 输入与改选都记 |
 | HB23 | `const hasDraft = () => {` 之后紧跟 `dropGone();` 与 `return drafts.size > 0;` | 判草稿之前也清一遍，之后看集合空不空 |
-登记行的注释不钉（守卫只钉改变行为的字面）。HB1 在 `a_page_revalidates_when_restored_from_the_back_forward_cache` 里另钉一次；HB5 的发票那一行与 HB6 的 `finally` 那一段在 `a_restore_revalidation_runs_in_the_background` 里另钉；HB14 在 `a_reload_keeps_the_old_row_and_drops_stale_completions` 里另钉；HB15 反过来——失败分支那一行在 `a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton` 里钉着原样（`state.loadError = e;` 之后紧跟 `settle`，中间不记时刻）。HB19 / HB20 改的是行为不变的字面（清离开文档的控件那一段两处调用共用，删掉一处调用、清空函数体都不改行为）——钉它们是防改写时把清理顺手挪走（T1 任务审查 Minor 4）。
+登记行的注释不钉（守卫只钉改变行为的字面）。HB1 在 `a_page_revalidates_when_restored_from_the_back_forward_cache` 里另钉一次；HB5 的发票那一行与 HB6 的 `finally` 那一段在 `a_restore_revalidation_runs_in_the_background` 里另钉；HB14 在 `a_reload_keeps_the_old_row_and_drops_stale_completions` 里另钉；HB15 反过来——失败分支那一行在 `a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton` 里钉着原样（`state.loadError = e;` 之后紧跟 `settle`，中间不记时刻）。HB19 / HB20 改的是行为不变的字面（清离开文档的控件那一段两处调用共用，删掉一处调用、清空函数体都不改行为）——钉它们是防改写时把清理顺手挪走（T1 任务审查 Minor 4）。HB17 / HB18（`WeakMap` 换 `Map`）同样行为不变——十七个模块的 `state` 都是模块级对象，一份文档里一个页面一份，换成 `Map` 只是这些条目跟着文档活到完、页面套件上分不出差别；钉的是字面，防改写时把弱引用换成强引用（同一条 Minor 点名记一笔）。
 
 守卫变异与字面同号（控制目录变异表的 HB1–HB23，每条把对应的那一处字面改走样，新用例须红）；其中 HB1 / HB2 / HB3 / HB10 / HB11 / HB14 / HB15 / HB21 与浏览器级的 VA12 / VA1 / VA2 / VA4 / VA3 / VA14（第一处）/ VA13 / VA7 是同一处改动，HB8 / HB9 与 VA5 / VA9 是同一处改动，HB5 另与上一批的守卫变异 HA8 同一处改动；HB12 / HB13（取数计数）与 HB16 … HB20 / HB22 / HB23 只给守卫。
 
