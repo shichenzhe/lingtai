@@ -1,0 +1,213 @@
+# 批 N 二十八级：切回标签页 / 网络恢复时也重验——带陈旧度、有草稿就让路、在途不另起
+
+> 来源：批 N 二十七级规格 §七-6；仓库主人 2026-12-26 在批 N 二十七级的合并确认点上回「合并然后继续 (Recommended)」（批 N 二十七级规格 §六 合入记档）。
+> 状态：在做（2026-12-26 开工；分支 `revalidate-on-visible`，基线 main `25101231`；两个任务：T0 验证脚本先行 → T1 实现与守卫。）
+
+## 一、问题与事实
+
+1. **页面数据只在三种时候重读**：进页面（首载）、用户发起的重取（筛选 / 翻页 / 写操作之后的 `reload()`）、bfcache 恢复（批 N 二十七级——不盖遮罩，数据没变不重画）。用户切到别的标签页看了几分钟再切回来、合盖睡醒、断网恢复之后，屏上还是离开时的那一帧：别的 Agent、别的客户端这期间写进来的记忆、提案、交接单都不出现，要用户自己改一次筛选才刷。
+2. **外壳只刷角标**：审核角标 30 秒轮询，带可见门（`static/js/common.js:463-481`——`document.visibilityState !== "visible"` 时跳过）。页面主体没有任何「回到本页就看看新不新」的机制。
+3. **登记助手是单触发的**：`refetchOnRestore(reload)`（`common.js:147-159`）只听带 `persisted` 的 `pageshow`，发票之后调页面的加载函数、带 `{ background: true }`；`load`（`common.js:176-224`）凭票走后台——有票且成功加载过才走后台（`:179-180`）：不盖遮罩、不置 `inert`、入口不渲染（`:184-196`），返回值与上一次落地逐字相同回 `"same"`、不重画（`:215-218`）。十七个页面模块各恰一处登记（清单见控制目录账本的「现状盘点」；行尾注释都是「后退 / 前进回到本页：把自己的加载重跑一遍」）。
+4. **实测一：真实恢复的事件顺序**（Chromium 156.0.8078.4，完整 Chromium、bfcache 开；探针与读数在批次控制目录）：离开时 `pagehide{persisted:true}` → `visibilitychange`（hidden）；回来时 **`visibilitychange`（visible）先到，同一毫秒 `pageshow{persisted:true}` 后到**，现实现之下主读 1 次。新文档首载只发 `pageshow{persisted:false}`、没有 `visibilitychange`。——给「切回」加了触发之后，真实恢复会让两个触发面接连到，必须算同一次。
+5. **实测二：无头下造不出真实的可见性切换**：同一 context 的另一页面 `bringToFront()` 再切回，本页 `visibilitychange` 0 次、`visibilityState` 始终 `visible`（完整 Chromium 与缺省无头都一样）。合成法可行：在页面上 `Object.defineProperty(document, "visibilityState", { configurable: true, get })` 覆盖后派发 `visibilitychange`，处理器里读到覆盖值；`window` 上派发 `online` 收得到。
+6. **实测三：哪些事件算「用户改的」**：Playwright 的 `fill` / `type` / 点击复选框 / 键盘拨复选框发出的事件 `isTrusted` 为真；`selectOption` 发的 `input` / `change` 是合成派发、`isTrusted` 为假（真实用户改选下拉是可信事件）。
+7. **加载函数的形态决定了「后台」这个身份只能靠票传**：十三个模块登记的是 `async function reload()`、不接形参；audit.js:87、memory-detail.js:147、stats.js:45 接 `{ background }`（给要在 `load` 之前动界面态的页面读）；search.js:44 的 `run()` 没有查询词早退；profile.js:20-45 的 `reload()` 在 `load` 之前画一次骨架、等 `selfFace` 的结论。十七个模块各恰一处 `load(state, render, …)`。
+8. **用 `load` 返回值的五个模块都只认 `=== true` / `=== "same"`**（audit.js:97、memory-detail.js:165、stats.js:63、entities.js:35-38、transcript-detail.js:74）——「这次没有落地」回 `false` 对它们是空操作。
+9. **模态框挂在 `document.body`**（`common.js:263-266`，在 `#page-body` 之外）；外壳的页头与侧栏没有输入控件（`common.js:575-592`）。页面模块的模板里有文本类 `<input>` 的是八个（audit 的操作者 / 起止时间、entities 的别名 / 检索词 / 范围、memories 的范围〔范围名取不到时回落成输入框〕、profile 的显示名 / 邮箱、search 的查询词 / 范围、transcripts 的五个筛选框、users 与 webhooks 的检索词框），有复选框的是两个（handoffs 1 个、review 2 个）；四个详情页、stats、system、acl 没有文本框。
+10. **守卫钉着、本批要随改的字面**：`crates/lingtai-server/tests/static_ui.rs` 的 `a_restore_revalidation_runs_in_the_background`（`:2979`）按 `export const load = async (state, render, fn) => {` 切到第一个 `\n};\n` 钉 `load` 的五处（`:2988` / `:2992` / `:2996` / `:3000` / `:3004`）、另钉 `const landed = new WeakMap();`（`:3014`）；登记助手按 `export const refetchOnRestore = (reload) =>` 切到第一个 `\n  });\n` 钉两处（`:3024` / `:3028`）。`a_page_revalidates_when_restored_from_the_back_forward_cache`（`:2930`）钉十七个模块各恰一处 `refetchOnRestore(x);` 与引入字面——不动。
+
+## 二、设计
+
+### 1. 触发面：三条，同走后台重验（`common.js`，T1）
+
+`refetchOnRestore(reload)` 之内登记三个监听，都走同一条路——发票，紧随其后页面的加载函数凭票认出自己该走后台：
+
+| 触发 | 监听 | 票 |
+|---|---|---|
+| bfcache 恢复 | `pageshow` 且 `persisted` | 必验（批 N 二十七级的现状，一字不改） |
+| 切回本页 | `document` 的 `visibilitychange` 且 `document.visibilityState === "visible"` | `soft`——按下面三条放行 |
+| 网络恢复 | `window` 的 `online`，且此刻页面可见 | 同上 |
+
+`soft` 票在 `load` 的入口判四件事，全过才重验，否则回 `false`、什么都不做（不发读、不动画面、不动 `state`）：
+
+- **陈旧**：距上一次**落定**（落地，或没有 401 的失败）满 `STALE_MS = 5000` 毫秒。没落定过的算陈旧。
+- **没有草稿**：页面主体里没有「用户改过、且还连在文档里」的表单控件。
+- **没有别的加载在途**：在途的那一次会带着新数据落定，不另起、也不顶掉它。
+- （可见门在监听里判，见上表。）
+
+恢复那一张票不走这四条：它是「离开前那一帧可能已经旧了、也可能停在 401 早退上」的补跑。
+
+### 2. 去重：这份登记起的重验在途时，后到的触发算同一次
+
+真实恢复时 `visibilitychange` 先于 `pageshow` 到（§一-4）。数据已旧的话切回那一张票先起了一次重验，紧接着恢复那一张若再起一次，一次恢复就重发两遍主读。登记助手自己记着「在途」：发票时记下这一张，加载函数落定时清掉；在途期间新的触发直接忽略。顺序反过来（先 `pageshow` 后 `visibilitychange`）同理。它落定之后再来的触发照常处理。
+
+### 3. 草稿：只认用户的事件，只认还在屏上的控件
+
+`common.js` 在 `document` 上听 `input` / `change`（冒泡阶段），事件 `isTrusted`、目标是 `#page-body` 里的元素就把目标记进一个集合。判「有没有草稿」时遍历集合：元素还连在文档里就算有；已经离开文档的（随某次重画换掉了）顺手删掉、不算。模态框挂在 `document.body` 下，里面的输入不算——落地重画的是 `#page-body`，碰不到它。
+
+让路是静默的：没有提示条。用户要新数据，改一次筛选或点一次查询就是一次用户发起的重取（已知边界，见 §三-4）。
+
+### 4. 没成功加载过的页面：陈旧之后照首载分支重跑
+
+首次加载失败（5xx / 403 / 网络）的页面留在失败空态上。切回本页 / 网络恢复时若距那次失败满了 `STALE_MS`，`soft` 票放行——此时「有票且加载过」不成立，走的正是批 N 二十七级给恢复那张票定下的首载分支（`static_ui.rs` 的 K1-H 钉着：置 `loading`、入口渲染、不盖遮罩；profile.js 的「没加载过先画一次骨架」也与它同形）。成功就出画面；再失败回到失败空态、原因在横幅里。刚失败过的不重试（锚点是落定时刻）。
+
+### 5. 代码落点
+
+`common.js`：
+
+- `refetchOnRestore`（替换 `:147-159`）：闭包里 `let active = null;`，`attempt(soft)` 发票（`restoreTicket = soft ? { soft: true } : {}`）并在 `.finally` 里清票与 `active`；`pageshow` → `attempt(false)`，`visibilitychange`（visible）与 `online`（可见）→ `attempt(true)`。
+- `load` 拆成两层：外壳 `load` 只管在途计数（`inflight`：`state` → 次数，`try / finally` 增减）；原函数体改名 `loadNow`，入口先取票：
+
+  ```js
+  const ticket = restoreTicket;
+  const background = restoreTicket !== null && state.loaded === true;
+  restoreTicket = null;
+  // 软票：陈旧、页面主体里没有用户的草稿、没有别的加载在途（在途的那次会带着新数据落定）才重验
+  if (ticket?.soft && !(inflight.get(state) === 1 && !hasDraft() && Date.now() - (settledAt.get(state) ?? 0) >= STALE_MS)) return false;
+  ```
+
+  其后原样，只加两处记时刻：过期的完成那一行之后 `settledAt.set(state, Date.now());`；失败分支 `state.loadError = e;` 之后同一句（401 早退与过期的完成不记）。
+- 新增模块级：`const STALE_MS = 5000;`、`const settledAt = new WeakMap();`、`const inflight = new WeakMap();`、`const drafts = new Set();` 与 `noteEdit` / `hasDraft` 两个内部函数。
+- 登记行注释（十七个页面模块各一行，代码不动）：「后退 / 前进回到本页：把自己的加载重跑一遍」→「回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js」；memories / search 两处原有的括注保留。
+
+### 6. 行为对照
+
+| 场景 | 改前 | 改后 |
+|---|---|---|
+| 切到别的标签页 ≥ 5 秒再切回 | 停在离开前的那一帧 | 后台重验：数据没变画面不动；变了落地重画；失败画面不动、原因进横幅 |
+| 切走又立刻切回（< 5 秒） | 不动 | 不动（未到陈旧度） |
+| 离开页面（变 hidden） | 不动 | 不动 |
+| 网络恢复且页面可见、数据已旧 | 不动 | 后台重验；页面不可见时不验，等回到可见那一次 |
+| 页面主体里有用户改过的输入 | 不动 | 让路：不重验（主读不增、输入还在） |
+| 模态框里打着字 | 不动 | 照常重验；模态框与里面的字不受影响 |
+| 用户发起的重取在途时切回 | 不动 | 不另起、不顶掉在途的那次 |
+| 首载在途时切回 | 不动 | 不另起 |
+| 首次加载失败的页面，切回 | 停在失败空态 | 满了 5 秒照首载分支重跑：成功出画面，失败回失败空态 |
+| bfcache 恢复 | 必验，主读恰重发一遍（批 N 二十七级） | 不变；数据已旧时切回与恢复两个触发算同一次，仍恰重发一遍 |
+| 用户发起的重取（筛选 / 翻页 / 写操作之后） | 前台：盖遮罩、置 `inert`、入口与落地各画一次 | 不变 |
+
+## 三、边界与裁定
+
+1. **Ruling R-28-1（触发面取哪几条）**：`visibilitychange`（到 visible）与 `online`，两条都带可见门；不接 `focus`。——理由：主流数据层的缺省就是这两条（§五）；同仓的审核角标已经只设可见门；桌面双窗并排时 `focus` 一来一回过于频繁。代价：并排两个窗口之间点来点去不重验——用户要新数据仍可自己发起重取。
+2. **Ruling R-28-2（陈旧度）**：两个新触发面看陈旧度，`STALE_MS = 5000`；bfcache 恢复不看。——理由：主流缺省是每次聚焦都重取、靠在途去重兜底；本仓是自托管单机服务、每次重验是一到几条读，5 秒的窗口吸收「切走立刻切回」与 `visibilitychange` / `online` 同时到这类抖动；恢复是离开前那一帧的补跑，语义不同。代价：切回后最多晚 5 秒才看到新数据——只在「落地不到 5 秒就离开、离开超过一会儿再回来」这一种时序下发生，且下一次切回 / 网络恢复会补上。常量写死不进配置（§七）。批 N 二十七级规格 §七-6 把它与「加载态延迟」的耗时分布量测（批 N 二十六级规格 §七-3）绑在一起议——本批拆开：陈旧度是一个时间窗，加载态延迟（骨架闪不闪的阈值）是另一件事，照旧挂账。
+3. **Ruling R-28-3（去重与在途）**：这份登记起的重验在途时后到的触发忽略；`soft` 票遇到任何在途加载都不另起；恢复那张票照旧可以顶掉在途的前台重取（批 N 二十七级的行为，K1-E / K1-F / J7′ 钉着）。——理由：软票的触发远比恢复频繁，不能让「切回标签页」去顶掉用户刚点的那次重取（顶掉之后那次重取的收尾没人做——批 N 二十七级终审 M-1 那一类问题）。
+4. **已知边界：让路是静默的**：页面主体里有草稿时切回不重验、也不提示「有新数据没显示」。用户清掉草稿（提交 / 重置）之后的下一次切回照常重验。与「恢复必验、数据变了草稿丢」（批 N 二十七级规格 §七-2）相比，这里是另一头的保守：宁可旧一会儿，不丢没提交的输入。提示条记后续账（§七-1）。
+5. **Ruling R-28-4（草稿怎么认）**：事件法（用户的事件 + 目标是否还在文档里），不取「落地时拍一份控件值快照、触发时比对」。——理由：页面在落地之后还会异步补画（会话详情页的提炼产出卡、范围名称回填），值快照会把它们认成改动；事件法只认用户真改过的。代价：改回去（打字又删光）的控件仍算草稿，直到它随重画换掉。
+6. **Ruling R-28-5（没成功加载过的页面）**：`soft` 票放行之后走既有的首载分支，不另开「后台重试」形态。——理由：`background` 的判据「有票且加载过」不动（守卫钉着的那一行一字不改），profile.js「没加载过先画一次骨架」之类的页面代码与前台路径自洽；批 N 二十六级规格 §七-1 的手动重试入口照旧是另一批。
+7. **Ruling R-28-6（登记助手不改名）**：名字里的 Restore 现在只说对三分之一，但十七处调用、守卫字面、批 N 二十七级的规格与套件都建在它上面；本批只改调用点的注释。改名记后续账（§七-3）。
+8. **Ruling R-28-7（审核角标不并入）**：角标读的也是 `/api/stats`，与统计页主读同一条路径，套件分不开；「切回即刷角标」与外壳的身份信息刷新（批 N 二十六级规格 §七-6）同属外壳域，另批做（§七-2）。
+9. **Ruling R-28-8（时钟与套件的造法）**：落定时刻取 `Date.now()`；套件在页面里包一层 `Date.now` 往前拨（60 秒造陈旧、4.9 / 5.1 秒卡边界），不等真时间。
+10. **Ruling R-28-9（守卫切片随实现结构同步）**：`load` 拆成计数外壳与 `loadNow` 之后，旧用例按 `export const load = …` 切片找不到那五处——切片起点改到 `loadNow`、外壳另钉计数两处；登记助手的切片终点从 `\n  });\n` 改成 `\n};\n`。钉的东西不变，只改找法。
+11. **失败出口与恢复重验同形**：软票起的重验失败（5xx / 403 / 网络）画面不动、原因进横幅，`state.loadError` 记着；答 401 画面不动、直接跳登录；「没变」之后上一次失败留下的 `state.loadError` 留旧值（批 N 二十七级规格 §三-9 已记，不在改动面）。
+12. **不动的东西**：`refetchOnRestore` 传给加载函数的实参仍是 `{ background: true }`；`load` 的返回值契约不变（`true` / `false` / `"same"`，软票没放行回 `false`）；用户发起的重取、首载、恢复重验三条路的行为不变。
+
+## 四、验证计划
+
+只动前端、验证脚本与文档——按 `docs/testing.md` §3.7 分级：不跑全量门；分级门 = `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p lingtai-server --all-targets`；改了 `static/`，浏览器级全套 `scripts/ui-verify.sh --form both --build` 在分支尖端上跑。
+
+### T0：验证脚本先行（`scripts/ui-verify/suite-pages.cjs`）
+
+夹具（放在既有 `restore` / `countGets` 旁）：
+
+- `reshow(pg, vis = "visible")`：页面上覆盖 `document.visibilityState`、派发 `visibilitychange`、删掉覆盖——合成「回到可见」；传 `"hidden"` 合成「离开」。
+- `backOnline(pg)`：`window` 上派发 `online`。
+- `age(pg, ms)`：页面里包一层 `Date.now`（同一个文档里可以重复拨），把时钟往前拨 `ms`。
+
+新增断言（名字落定后就是变异表点名的对象；「修前红」= 在未实现的代码上红）：
+
+| 编号 | 断言名（逐字） | 修前 |
+|---|---|---|
+| K2-1 | 加载助手·切回本页：落地够久之后切回——走后台（实参 { background: true }、不盖遮罩、不置 inert、入口不渲染），数据没变回 "same"、不重画、state 不动；数据变了落地回 true、重画一次、state 并入新结果 | 红 |
+| K2-2 | 加载助手·陈旧度：落地后 4.9 秒切回不重验、5.1 秒重验；刚重验过的那一次也算落定——紧接着再切回不重验 | 红 |
+| K2-3 | 加载助手·可见门：离开（visibilitychange 到 hidden）不重验；页面不可见时网络恢复不重验 | 绿（靠变异 VA10 / VA11） |
+| K2-4 | 加载助手·网络恢复：落地未到陈旧度不重验；陈旧之后重验一遍（走后台、数据没变不重画） | 红 |
+| K2-5 | 加载助手·在途去重：切回起的那次重验在途时，紧随其后的恢复与再一次切回都不另起（读恰一次）；它落定之后恢复照旧重验 | 红 |
+| K2-6 | 加载助手·切回不顶掉在途的加载：用户发起的重取在途时切回——不另起、在途的那次照旧盖着遮罩并落地；首载在途时切回——不另起 | 绿（靠变异 VA9；修前切回根本不起读） |
+| K2-7 | 加载助手·没成功加载过的页面：失败够久之后切回，照首载分支重跑一遍（置 loading、入口渲染、不盖遮罩），加载函数收到的实参是 { background: true }；刚失败过不重验 | 红 |
+| K2-8 | 加载助手·软票的失败出口：重验失败——回 false、不重画、记下错误、横幅带原因；答 401——回 false、什么都不动；加载函数没走到 load——票收回，之后的加载照旧是前台 | 红 |
+| P-1…P-17 | 切回本页时重验：〈页面〉——落地未到 5 秒不重验；过了之后切回：主读恰重发一遍、数据没变、页面主体没有重画（没有遮罩、不置 inert、没有横幅）（十七个页面各一条，接在既有的十七页循环里） | 红 |
+| P-18 | 切回本页时让路：检索页的查询框里打着字——切回与网络恢复都不重验（主读不增）、打进去的字还在；提交之后（控件随重画换掉）切回照常重验 | 红 |
+| P-19 | 切回本页时重验：模态框里打着字不算草稿——Webhook 页打开新建模态框、在里面打字之后切回：清单重验一遍（主读恰多发一次），模态框还在、打进去的字还在 | 红 |
+| P-20 | 切回本页时重验：服务端的数据变了——落地重画：列表带上新的一条、离开前打在首行上的标记不在了、没有遮罩 | 红 |
+| P-21 | 切回本页时重验失败：旧行留屏（标记还在）、画面不动、原因进横幅、没有遮罩；刚失败过不重验 | 红 |
+| P-22 | 切回本页时重验：首次加载失败的页面自愈——失败空态留在屏上；刚失败不重试，过了陈旧度切回：清单读恰多发一次、行出来了、横幅收起、没有骨架 | 红 |
+| N1C | bfcache 真实往返·数据已旧：恢复之前把页面的时钟拨旧——真实恢复先发 visibilitychange 再发 pageshow（persisted = true），两个触发算同一次：主读恰重发一次、没有遮罩、不置 inert、画面不动 | 红 |
+
+K2（助手级时序矩阵，宿主 = 团队页，与 K1 同一套替身与读数口径）在 `page.evaluate` 里合成事件、拨时钟；草稿那几条在矩阵里造不出来（页面内派不出用户的事件），放在页面级流程里用 `fill` 量。
+
+### T1：实现与守卫
+
+- `crates/lingtai-server/static/js/common.js`：§二-1 … §二-5。
+- 十七个页面模块的登记行注释。
+- `crates/lingtai-server/tests/static_ui.rs`：`a_restore_revalidation_runs_in_the_background` 的找法随改（Ruling R-28-9）；新增 `a_return_triggers_respect_staleness_and_drafts`，钉改变行为的字面：
+
+| 编号 | 字面 | 守卫变异（各一条） |
+|---|---|---|
+| GA1 | `addEventListener("pageshow", (e) => { if (e.persisted) attempt(false); });` | GA1：必验那张票改成 soft |
+| GA2 | `document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") soft(); });` | GA2：删这一行 |
+| GA3 | `addEventListener("online", () => { if (document.visibilityState === "visible") soft(); });` | GA3：删可见门 |
+| GA4 | `if (active) return;` | GA4：删这一行 |
+| GA5 | `const ticket = (restoreTicket = soft ? { soft: true } : {});` | GA5：两个分支都发 `{}` |
+| GA6 | 软票放行那一行（`if (ticket?.soft && !(inflight.get(state) === 1 && !hasDraft() && Date.now() - (settledAt.get(state) ?? 0) >= STALE_MS)) return false;`） | GA6：去掉 `!hasDraft() &&` |
+| GA7 | `const STALE_MS = 5000;` | GA7：改成 `0` |
+| GA8 | 外壳的计数两行（`inflight.set(state, (inflight.get(state) ?? 0) + 1);` 与 `finally` 里的减一） | GA8：去掉减一 |
+| GA9 | `if (e.isTrusted && e.target instanceof Element && e.target.closest("#page-body")) drafts.add(e.target);` | GA9：去掉 `e.isTrusted &&` |
+| GA10 | `if (!el.isConnected) drafts.delete(el);` | GA10：删这一行 |
+| GA11 | 过期的完成之后记时刻（`if (seq !== state.loadSeq) return false;\n  settledAt.set(state, Date.now());`） | GA11：删那一行 |
+| GA12 | 失败分支记时刻（`state.loadError = e;\n    settledAt.set(state, Date.now());\n`） | GA12：删那一行 |
+
+登记行的注释不钉（守卫只钉改变行为的字面）。
+
+### 变异表（浏览器级前端变异，改 `common.js` 一处；预登记「预期点名」）
+
+| 编号 | 变异 | 预期点名（对着各条断言的合取项推的——「不触发」类的断言在删登记的变异下本来就绿） | 预期 |
+|---|---|---|---|
+| VA1 | 删 `visibilitychange` 的登记 | K2-1、K2-2、K2-5、K2-7、K2-8、P-1…P-17、P-18（后半：提交之后切回照常重验）、P-19 … P-22 | killed |
+| VA2 | 删 `online` 的登记 | K2-4 | killed |
+| VA3 | 陈旧度判反（`>=` → `<`） | K2-1、K2-2、K2-4、K2-5、K2-7、K2-8、P-1…P-17（两半都红）、P-18（后半）、P-19 … P-22 | killed |
+| VA4 | 陈旧度恒真（去掉时间比较） | K2-2、K2-7（后半：刚失败过不重验）、P-1…P-17（前半）、P-21、P-22 | killed |
+| VA5 | 去掉草稿判定 | P-18 | killed |
+| VA6 | 草稿不限页面主体（去掉 `closest`） | P-19 | killed |
+| VA7 | 去掉 `isTrusted` | —（套件里没有页面代码自己派发 `input` / `change` 的流程能分出它；K2 的合成事件都不可信、页面级的草稿都走 `fill`） | 存活（GA9 盖） |
+| VA8 | 删在途去重 | K2-5、N1C | killed |
+| VA9 | 去掉「没有别的加载在途」 | K2-6（两半：在途的前台重取被顶掉、首载在途时另起一次） | killed |
+| VA10 | 删 `online` 的可见门 | K2-3（后半） | killed |
+| VA11 | 删 `visibilitychange` 的可见门 | K2-3（前半） | killed |
+| VA12 | 恢复那张票也套软票的放行 | 批 N 二十七级的恢复断言（K1 的五条、十七页的恢复循环、N1） | killed |
+| VA13 | 失败不记落定时刻 | K2-7、P-21、P-22 | killed |
+| VA14 | 「没变」那一次不记落定时刻 | K2-2 | killed |
+| VA15 | 软票遇没成功加载过的页面也走后台 | K2-7 | killed |
+
+预登记在 T0 落定、实跑之前对着断言行序逐条订正（批 N 二十七级规格 §四 的规矩：订正对实读、不按同组同形类推）。
+
+### 流程
+
+1. T0 落盘 → `node --check` → 页面套件（源码树形态）在未实现的代码上跑一遍，修前红读数落盘（预期 K2 / P / N1C 里标「红」的都红、标「绿」的绿、其余存量断言不变）。
+2. T1 落盘 → 守卫（`cargo test -p lingtai-server --test static_ui`）→ 页面套件转绿 → 分级门。
+3. 任务审查（T0、T1）→ 处置 → 变异批 → 浏览器级全套 → 整分支终审 → 处置 → 定向复审 → 收口五道 → 合并确认点。
+
+## 五、对标（产品事实取一手出处；2026-12-26 取页核过原句，存档在批次控制目录）
+
+| 产品 | 做法（原句） | 本仓改前 | 差距 | 本批 |
+|---|---|---|---|---|
+| TanStack Query（`useQuery` 参考） | `refetchOnWindowFocus` 缺省 `true`：「If set to `true`, the query will refetch on window focus if the data is stale.」；`refetchOnReconnect`：「If set to `true`, the query will refetch on reconnect if the data is stale.」「Defaults to `true` unless `networkMode` is `'always'`.」；`staleTime` 缺省 `0`：「The time in milliseconds after data is considered stale.」 | 只有 bfcache 恢复一条触发面 | 聚焦与重连两条缺省触发面都没有 | 补上；陈旧度取 5 秒而不是 0（Ruling R-28-2） |
+| SWR（Revalidation） | 「When you re-focus a page or switch between tabs, SWR automatically revalidates data.」「This is helpful for refreshing data in scenarios like stale mobile tabs, or laptops that went to sleep. This feature is enabled by default.」；「To make sure the data is always up-to-date, SWR automatically revalidates when network recovers. This feature is enabled by default.」 | 同上 | 同上；SWR 点名的场景（手机上的旧标签页、睡醒的笔记本）正是本仓缺的 | 同上 |
+| MDN（事件定义） | `visibilitychange`：「fired at the document when its visibility status changes — for example, when the user switches browser tabs, navigates to a new page, minimizes or closes the browser, or on mobile, switches to a different app.」；`online`：「fired when the browser has gained access to the network and the value of Navigator.onLine switches to true.」 | — | — | 两个事件都按定义用；`online` 不保证某个站点可达，所以它起的也只是一次可能失败的重验（失败出口同恢复重验） |
+| 本仓审核角标 | 30 秒轮询 + 可见门（`common.js:459-481` 的注释：「不可见跳 fetch——业界默认」） | 页面主体没有对应物 | 外壳与页面主体两套口径 | 页面主体的新触发面也只带可见门（Ruling R-28-7：角标的「切回即刷」另批） |
+| 虚拟 DOM 类数据层（React Query + 表单） | 重取之后重渲染不丢输入——组件树按 key 复用（**推断**：各家表单库行为不同，这里没有取一手出处） | 本仓整块重写 `#page-body`，落地重画会丢输入 | 结构性差异 | 用「有草稿就让路」做保守近似（Ruling R-28-4、§三-4） |
+
+没取到的（不引）：TanStack Query 的「Window Focus Management」专页（试过的三个路径都 404）、SWR 的 options 页（404 / 超时）。
+
+## 六、门与审查链
+
+（收口时填：分级门读数、守卫变异、浏览器级全套、浏览器级变异的判决、审查链与处置、Ruling R-28-10 起。）
+
+## 七、后续账
+
+1. **让路时给一句提示**：页面主体里有草稿、切回时让了路，用户不知道屏上的数据可能已旧——一句轻提示（「有未提交的输入，已暂停自动刷新」之类；文案与两语键要先定）。见 §三-4。
+2. **外壳的「切回即刷」**：审核角标在回到可见时立刻刷一次（不等 30 秒那一次）、身份信息随恢复刷新（批 N 二十六级规格 §七-6）——同属外壳域，一起做（Ruling R-28-7）。
+3. **登记助手改名**：`refetchOnRestore` 现在管三个触发面；连同十七处调用、守卫字面、套件注释一起换成贴切的名字（Ruling R-28-6）。
+4. **`STALE_MS` 进配置**：有「某个部署想关掉 / 调长」的需求再说（Ruling R-28-2）。
+5. **恢复那一张票上的草稿保护**：批 N 二十七级规格 §七-2（数据变了未提交输入丢）仍在——本批只给两个新触发面加了让路，恢复必验那一条路没动。
+6. **下拉框的草稿在套件里造不出来**：`selectOption` 发的是合成事件（§一-6），真实用户改选下拉会让路这件事目前只有守卫字面与 `isTrusted` 的语义保证；要钉行为得给 harness 加一个走真实键盘的助手（方向键 / 首字母跳选在本机无头 Chromium 上的行为要先实测）。
+7. 批 N 二十六级规格 §七的其余各条（失败空态的手动重试入口 §七-1、写请求在途时动作按钮禁用 §七-2、`tests/static_ui.rs` 拆分）与批 N 二十七级规格 §七的其余各条照旧挂账。
