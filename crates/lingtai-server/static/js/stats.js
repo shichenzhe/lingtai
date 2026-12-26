@@ -4,7 +4,7 @@
 // GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
 // M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」四段
 // （auto_review/auth/prospective/llm_usage——additive 逐节隐去）。
-import { $, api, esc, fmtAt, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, loadView, scopeLabel, refetchOnRestore } from "./common.js";
+import { $, api, esc, fmtAt, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, loadView, scopeLabel, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { loading: false, data: null, runs: null, loadError: null };
@@ -336,4 +336,4 @@ function dreamSummary(pass, p) {
 }
 
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

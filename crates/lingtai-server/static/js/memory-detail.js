@@ -4,7 +4,7 @@
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
 //        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚；
 //        请求带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag, emptyState, refetchOnRestore } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag, emptyState, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -143,7 +143,7 @@ function sourceLink(s, scope) {
 // 提案批准流程的点击序号：弹框前有一次重取的 await，只认最后一次点击
 let approveSeq = 0;
 
-// background：bfcache 恢复起的那一次（refetchOnRestore 传的）——助手在返回值没变时不重画页面主体
+// background：回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）起的重验那一次（refetchOnReturn 传的）——助手在返回值没变时不重画页面主体
 async function reload({ background } = {}) {
   if (!id) {
     // URL 没带 id：没有「这一条」可找——页面主体出空态，不留空白
@@ -504,4 +504,4 @@ async function setStatus(status) {
 }
 
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

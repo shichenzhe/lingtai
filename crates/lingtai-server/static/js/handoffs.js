@@ -1,7 +1,7 @@
 // 交接单（AntD 风格静态前端）：筛选 + 分页；行点击进独立详情页（流转操作在详情页）
 // 数据面：GET /api/handoffs?direction&status；POST /api/handoffs（建单模态）
 // 详情/流转 → /app/handoffs/detail?id=（独立路由页）
-import { $, api, esc, fmtAt, init, message, modalForm, loadView, userHtml, refetchOnRestore } from "./common.js";
+import { $, api, esc, fmtAt, init, message, modalForm, loadView, userHtml, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], loading: false, loadError: null };
@@ -166,4 +166,4 @@ app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ ${t("hd
 $("btn-new").onclick = openCreate;
 
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

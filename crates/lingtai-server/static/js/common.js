@@ -152,7 +152,7 @@ export const loadView = (state, skeleton) => {
 // 函数没走到 load 的（检索页没有查询词、个人设置页自助面关闭或会话已失效）在它落定之后收票——票不漏到之后的某一次加载上。
 // 实参 { background: true } 给要在 load 之前动界面态的页面读，不在意的页面不用接
 let restoreTicket = null;
-export const refetchOnRestore = (reload) => {
+export const refetchOnReturn = (reload) => {
   let active = null; // 这份登记起的重验在途：它那张票
   const attempt = (isSoft) => {
     if (active) return;

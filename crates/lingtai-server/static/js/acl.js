@@ -2,7 +2,7 @@
 // 数据面：GET /api/acl；PUT /api/acl/{scope} {user, role}；DELETE /api/acl/{scope}?user=
 // 下拉源：在册团队 / 项目 / 用户 ∪ 既有授权行——全新范围请先建实体（团队 / 项目 / 用户）。
 // 新增与更新是同一张表单（PUT 幂等覆盖），入口分两处：页头「新增授权」、行内「编辑」。
-import { $, api, esc, init, message, confirmAction, busy, modalForm, loadScopeNames, loadView, rememberProjects, rememberTeams, rememberUsers, scopeHtml, scopeLabel, scopeOptions, userLabel, refetchOnRestore } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, modalForm, loadScopeNames, loadView, rememberProjects, rememberTeams, rememberUsers, scopeHtml, scopeLabel, scopeOptions, userLabel, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], users: [], scopes: [], loading: false, loadError: null };
@@ -168,4 +168,4 @@ function openForm(row) {
 }
 
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

@@ -2319,7 +2319,7 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     // 并行取；查的是去掉注释行之后的代码
     let at = detail
         .find("async function reload({ background } = {})")
-        .expect("memory-detail 的 reload 须接 refetchOnRestore 传来的 background（字面标记：改写时同步这里）");
+        .expect("memory-detail 的 reload 须接 refetchOnReturn 传来的 background（字面标记：改写时同步这里）");
     let load = &detail[at..];
     let load = &load[..load.find("\n}\n").expect("函数应有结尾")];
     let code = load
@@ -2652,7 +2652,7 @@ fn list_pages_load_through_the_shared_helper() {
             imports.join(", ")
         );
         // 加载函数：经 load；取数回调只返回结果、不写 state、不写模块级的可变状态（audit / stats / entities 的加载函数接
-        // refetchOnRestore 传来的 background——展开态在入口、落地与失败之后动，不在回调里）
+        // refetchOnReturn 传来的 background——展开态在入口、落地与失败之后动，不在回调里）
         let sig = if matches!(file, "audit.js" | "stats.js" | "entities.js") {
             format!("async function {loader}({{ background }} = {{}}) {{")
         } else {
@@ -2924,14 +2924,14 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
     }
 }
 
-/// 回到本页（bfcache 恢复、切回标签页、网络恢复）：`refetchOnRestore` 在带 `persisted` 的 `pageshow` 上必验，在回到可见与网络
+/// 回到本页（bfcache 恢复、切回标签页、网络恢复）：`refetchOnReturn` 在带 `persisted` 的 `pageshow` 上必验，在回到可见与网络
 /// 恢复上带 soft 票（放行条件在 `a_return_triggers_respect_staleness_and_drafts`）；接了加载助手的十七个页面模块各登记恰一处。
 /// 深语义见 `docs/specs/2026-12-25-list-pages-load.md` §二-5 与 `docs/specs/2026-12-26-revalidate-on-visible.md` §二——这里只钉判据与登记。
 #[test]
 fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     assert!(
-        common.contains("export const refetchOnRestore = (reload) => {\n"),
+        common.contains("export const refetchOnReturn = (reload) => {\n"),
         "登记助手的导出字面（字面标记：改写时同步这里）"
     );
     assert!(
@@ -2962,17 +2962,17 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
     ] {
         let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
         assert!(
-            src.contains(&format!("refetchOnRestore({call});")),
-            "{file} 须登记恢复后重验——漏了，后退回来停在离开前的那一帧（401 早退的那一帧带遮罩与 inert）（字面标记：改写时同步这里）"
+            src.contains(&format!("refetchOnReturn({call});")),
+            "{file} 须登记回到本页重验——漏了，后退回来停在离开前的那一帧（401 早退的那一帧带遮罩与 inert）（字面标记：改写时同步这里）"
         );
         assert_eq!(
-            src.matches("refetchOnRestore(").count(),
+            src.matches("refetchOnReturn(").count(),
             1,
-            "{file} 的恢复后重验只登记一次——多登记一次，恢复时的重读就重发几次"
+            "{file} 的回到本页重验只登记一次——多登记一次，恢复时的重读就重发几次"
         );
         assert!(
-            src.contains("refetchOnRestore } from \"./common.js\";"),
-            "{file} 须从 common.js 引入 refetchOnRestore"
+            src.contains("refetchOnReturn } from \"./common.js\";"),
+            "{file} 须从 common.js 引入 refetchOnReturn"
         );
     }
 }
@@ -2984,7 +2984,7 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
 fn a_return_triggers_respect_staleness_and_drafts() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     let at = common
-        .find("export const refetchOnRestore = (reload) =>")
+        .find("export const refetchOnReturn = (reload) =>")
         .expect("common.js 应有导出的回到本页重验登记助手");
     let restore = &common[at..];
     let restore = &restore[..restore.find("\n};\n").expect("登记助手应有结尾")];
@@ -3140,8 +3140,8 @@ fn a_restore_revalidation_runs_in_the_background() {
         "助手须按 state 记上一次落地的返回值（弱引用——页面的 state 换了，旧条目跟着回收）（字面标记：改写时同步这里）"
     );
     let at = common
-        .find("export const refetchOnRestore = (reload) =>")
-        .expect("common.js 应有导出的恢复后重验登记助手");
+        .find("export const refetchOnReturn = (reload) =>")
+        .expect("common.js 应有导出的回到本页重验登记助手");
     let restore = &common[at..];
     let restore = &restore[..restore.find("\n};\n").expect("登记助手应有结尾")];
     for (marker, why) in [
@@ -3186,7 +3186,7 @@ fn a_restore_revalidation_runs_in_the_background() {
         let at = src
             .find("async function reload({ background } = {}) {")
             .unwrap_or_else(|| {
-                panic!("{file} 的 reload 须接 refetchOnRestore 传来的 background（字面标记：改写时同步这里）")
+                panic!("{file} 的 reload 须接 refetchOnReturn 传来的 background（字面标记：改写时同步这里）")
             });
         let reload = &src[at..];
         let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];

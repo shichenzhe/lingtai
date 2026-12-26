@@ -3,7 +3,7 @@
 //        + /api/scope-facets（R7-I① scope 下拉单源）+ X-Total-Count（R7-I②）
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
 //        置顶开关：PATCH /api/memories/{id} body {pinned}
-import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, loadView, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions, refetchOnRestore } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, loadView, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -334,4 +334,4 @@ ${pager}`;
 
 loadUrl();
 loadScopeFacets().then(reload);
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js（范围门面已就位，直接重读）
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js（范围门面已就位，直接重读）

@@ -1,6 +1,6 @@
 // 会话详情页（独立路由 /app/transcripts/detail?id=）：全文/分段对话 + 元信息 + 提炼产出
 // 数据面：GET /api/transcripts/{id}；GET /api/memories?source=lt:t:<machine>:<session>:
-import { $, api, emptyState, esc, fmtAt, init, relAt, userHtml, refetchOnRestore } from "./common.js";
+import { $, api, emptyState, esc, fmtAt, init, relAt, userHtml, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -165,4 +165,4 @@ function render() {
   };
 }
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

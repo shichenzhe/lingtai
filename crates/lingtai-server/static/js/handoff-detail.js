@@ -1,6 +1,6 @@
 // 交接单详情页（独立路由 /app/handoffs/detail?id=）：note 四键 + 附件 + 状态流转
 // 数据面：GET /api/handoffs/{id}；POST .../accept|done|cancel|redirect|decline
-import { $, api, emptyState, esc, fmtAt, init, message, confirmAction, busy, modalForm, userHtml, refetchOnRestore } from "./common.js";
+import { $, api, emptyState, esc, fmtAt, init, message, confirmAction, busy, modalForm, userHtml, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -157,4 +157,4 @@ async function runAction(act, btn) {
 }
 
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

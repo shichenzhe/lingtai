@@ -1588,7 +1588,7 @@ module.exports = async (ctx) => {
       await vpage.context().close();
     }
 
-    // K1 助手级时序矩阵（后台重验那一面）：真实浏览器里直接 import common.js 的 load 与 refetchOnRestore——state 与 render 是替身，
+    // K1 助手级时序矩阵（后台重验那一面）：真实浏览器里直接 import common.js 的 load 与 refetchOnReturn——state 与 render 是替身，
     // fn 的完成时刻由测试控制；读的是真实 #page-body 上的遮罩、inert 与真实横幅。宿主用团队页：它的模块不登记 pageshow
     // （登记了的页面，合成恢复时页面自己的处理器会抢票）。登记只有一份、靶子可换——多个替身各登记一次也会互相抢票
     {
@@ -1599,7 +1599,7 @@ module.exports = async (ctx) => {
       const kReady = await lvLoaded(kpage);
       await drain(kpage);
       const kMatrix = await kpage.evaluate(async () => {
-        const { load, refetchOnRestore } = await import("/static/js/common.js");
+        const { load, refetchOnReturn } = await import("/static/js/common.js");
         const body = document.querySelector("#page-body");
         const alert = document.querySelector("#lt-alert");
         const unhandled = [];
@@ -1626,7 +1626,7 @@ module.exports = async (ctx) => {
         const restore = () => dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
         const snap = (r) => JSON.stringify({ n: r.st.n, loadError: r.st.loadError?.message ?? null, loaded: r.st.loaded === true, loading: r.st.loading === true });
         let target = null;
-        refetchOnRestore(async (a) => {
+        refetchOnReturn(async (a) => {
           const t = target;
           if (!t) return;
           t.arg = JSON.stringify(a);
@@ -1798,7 +1798,7 @@ module.exports = async (ctx) => {
       const wReady = await lvLoaded(wpage);
       await drain(wpage);
       const vMatrix = await wpage.evaluate(async () => {
-        const { load, refetchOnRestore } = await import("/static/js/common.js");
+        const { load, refetchOnReturn } = await import("/static/js/common.js");
         const body = document.querySelector("#page-body");
         const alert = document.querySelector("#lt-alert");
         const defer = () => {
@@ -1834,7 +1834,7 @@ module.exports = async (ctx) => {
         const age = (ms) => { skew += ms; };
         const snap = (r) => JSON.stringify({ n: r.st.n, loadError: r.st.loadError?.message ?? null, loaded: r.st.loaded === true, loading: r.st.loading === true });
         let target = null;
-        refetchOnRestore(async (a) => {
+        refetchOnReturn(async (a) => {
           const t = target;
           if (!t) return;
           t.arg = JSON.stringify(a);

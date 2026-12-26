@@ -5,7 +5,7 @@
 // 无档案身份（has_profile=false：配置里的 bootstrap 超管，没有 users 行）
 // 只出说明不出表单；鉴权关闭形态（没有登录身份，/api/me/* 恒 401）同样只出
 // 说明——不走 api() 取数，免得被它的 401 分流踢去 /login（该形态下是 404）。
-import { $, api, esc, fmtAt, init, message, busy, loadView, refetchOnRestore } from "./common.js";
+import { $, api, esc, fmtAt, init, message, busy, loadView, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { profile: null, tokens: [], loading: false, authOff: false, loadError: null };
@@ -140,4 +140,4 @@ function render() {
 }
 
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

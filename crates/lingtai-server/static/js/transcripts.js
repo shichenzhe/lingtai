@@ -2,7 +2,7 @@
 // 数据面：GET /api/transcripts?q&machine&session_id&project&owner&limit&offset
 //        + X-Total-Count（M113/R7-I②「共 N 条」）
 //        全文 → /app/transcripts/detail?id=（独立路由页）
-import { $, api, apiMeta, esc, init, relAt, loadView, userHtml, refetchOnRestore } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt, loadView, userHtml, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -140,4 +140,4 @@ ${pager}`;
 
 loadUrl();
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

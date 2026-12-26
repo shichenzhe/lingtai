@@ -1,7 +1,7 @@
 // 用户管理（AntD 风格静态前端）：工具栏搜索 + 清单；行点击进独立详情页
 // 数据面：GET+POST /api/users（建号模态 → secret 一次可见）
 // 详情/令牌族/操作 → /app/users/detail?username=（独立路由页）
-import { $, api, esc, fmtAt, init, modalForm, fieldTaken, loadView, showSecret, refetchOnRestore } from "./common.js";
+import { $, api, esc, fmtAt, init, modalForm, fieldTaken, loadView, showSecret, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], loading: false, loadError: null };
@@ -134,4 +134,4 @@ app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ ${t("us
 $("btn-new").onclick = openCreate;
 
 reload();
-refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js
