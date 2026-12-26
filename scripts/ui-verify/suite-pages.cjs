@@ -668,7 +668,7 @@ module.exports = async (ctx) => {
       await ppage.context().close();
     }
 
-    // I2′ 实体页三条 + J7：展开的行详情不在页面状态里（按需取回、写进当时的占位）。恢复重验走后台、数据没变：那一块不动、详情不重取；
+    // 实体页几条：展开的行详情不在页面状态里（按需取回、写进当时的占位）。恢复重验走后台、数据没变：那一块不动、详情不重取；
     // 那一行的数据变了、或那一行已不在清单里，落地重画之后照旧：前者重取详情、后者收起占位；用户发起的重读失败收起占位（旧行与横幅照留），后台重验失败时展开的是完整详情卡——留着它、那一块不重画（屏上还是占位的照旧收起）。
     // 实体夹具：team:demo 下两实体一关系（段首直插）。行数只数清单行（tr.rowlink）——详情里还套着别名表与关系表
     {
@@ -869,6 +869,7 @@ module.exports = async (ctx) => {
           ready === "ok" && sent && held && during.placeholder && resent && filled && dgets.n === 1 && mid.detail && !mid.placeholder
             && !mid.refetch && v.spinmask === 0 && !v.refetch && v.banner === "none",
           JSON.stringify({ ready, sent, held, gets: gets.n, dgets: dgets.n, during, resent, filled, mid, after: v }));
+      }
       {
         // 上一条夹具的失败版：恢复那一次清单读答 500——屏上那一行还是占位，收尾把它收起（不留一个转不停的占位）。后台重验失败时
         // 只有屏上还是占位的才收起；展开着完整详情卡的留着卡片（上面两条）。在途的那一条扣着时不等请求归零（等不到）。放行之后
@@ -907,7 +908,6 @@ module.exports = async (ctx) => {
             && mid.listRows === during.listRows && mid.banner === "flex" && mid.bannerText === "HTTP 500 entity restore probe"
             && v.spinmask === 0 && !v.refetch && v.banner === "flex",
           JSON.stringify({ ready, sent, held, during, seen, mid, after: v }));
-      }
       }
     }
 
