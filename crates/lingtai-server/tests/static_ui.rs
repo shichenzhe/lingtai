@@ -3411,7 +3411,7 @@ fn a_shell_refreshes_on_return() {
         &s[..j + upto.len()]
     }
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
-    // 三个监听各登记一次、各带各的门；角标只有必读那一次不看陈旧度
+    // 三个监听各登记一次、各带各的门；角标只有必读那一次不看陈旧度；建文档时记下的结论、档案、语言与两个起读时刻各有来源
     for (what, marker) in [
         (
             "恢复只认带 persisted 的 pageshow，必读必探",
@@ -3432,6 +3432,23 @@ fn a_shell_refreshes_on_return() {
         (
             "建文档那一次必读（不钉行尾——那一行后面带一句注释）",
             "refreshReviewBadge(true);",
+        ),
+        (
+            "建文档那次探到的结论记下来（回到本页时拿它比）",
+            "face = got;\n",
+        ),
+        (
+            "建文档那次的档案记下来（回到本页时拿它比）",
+            "profile = p;\n",
+        ),
+        (
+            "角标每读一次记下起读时刻（陈旧度从它算）",
+            "badgeAt = Date.now();\n",
+        ),
+        ("建文档时的语言取自 cookie", "const builtLang = lang();\n"),
+        (
+            "建文档时身份面的结论与起读时刻（不钉行尾——那一行后面带一句注释）",
+            "let face = \"unknown\"; let faceAt = Date.now();",
         ),
     ] {
         assert_eq!(
@@ -3482,6 +3499,14 @@ fn a_shell_refreshes_on_return() {
         identity.matches("location.reload()").count(),
         1,
         "checkIdentity 里的整页重载只有一处"
+    );
+    assert_eq!(
+        identity
+            .lines()
+            .filter(|l| l.trim() == "location.reload();")
+            .count(),
+        1,
+        "身份面探到之后的整页重载独占一行、前面不带条件"
     );
     assert_eq!(
         common.matches("location.reload()").count(),
