@@ -2979,8 +2979,7 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
 
 /// 回到本页的另两个触发面（切回标签页、网络恢复）：登记助手发的是 soft 票，`load` 入口按陈旧度（落定满 `STALE_MS`）、草稿
 /// （页面主体里用户改过、还连在文档里的控件）与在途情况放行，没放行回 `false`；这份登记起的重验在途时后到的触发算同一次。
-/// 深语义见 `docs/specs/2026-12-26-revalidate-on-visible.md` §二——这里只钉改变行为的字面，行为由浏览器套件验
-/// （页面套件的 K2 矩阵与 K3 页面级流程）。
+/// 深语义见 `docs/specs/2026-12-26-revalidate-on-visible.md` §二——这里只钉改变行为的字面，行为由页面套件验（K2 矩阵、K3 页面级流程）。
 #[test]
 fn a_return_triggers_respect_staleness_and_drafts() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
