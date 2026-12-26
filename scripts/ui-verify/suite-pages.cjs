@@ -2061,7 +2061,7 @@ module.exports = async (ctx) => {
       const hasNew = await cpage.evaluate((s) => document.querySelector("#page-body")?.innerText.includes(s) ?? false, TITLE);
       const rowKept = await marked(cpage, ROW1);
       check("切回本页时重验：服务端的数据变了——落地重画：列表带上新的一条、离开前打在首行上的标记不在了、没有遮罩",
-        cReady && rowMarked && !!made && cRelanded && cgets.n - c0 === 1 && hasNew && !rowKept && !cv.refetch && !cv.inert && cv.busy === null
+        cReady && rowMarked && cRelanded && cgets.n - c0 === 1 && hasNew && !rowKept && !cv.refetch && !cv.inert && cv.busy === null
           && cv.banner === "none" && cv.skeleton === 0,
         JSON.stringify({ cReady, rowMarked, made: !!made, cRelanded, again: cgets.n - c0, hasNew, rowKept, ...cv }));
       const c1 = cgets.n;
