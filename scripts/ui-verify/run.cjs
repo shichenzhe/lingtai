@@ -284,7 +284,8 @@ function makeHarness({ browser, base, check, chromium }) {
     );
     /** 在途账：request 记入、requestfinished / requestfailed 划掉。主文档发出跨文档导航的请求时整账划掉——旧文档里还没结束的请求
      *  再也等不到结束事件（读答 401 的页面不读响应体就跳登录页，那条读如此；扣着没应答的、服务端还没答的也一样），不划掉
-     *  账就归不了零，之后每次 drain 都等满上限。 */
+     *  账就归不了零，之后每次 drain 都等满上限。前提是「导航请求发出 ⇒ 文档会走」：发了请求而文档没走时账会少数
+     *  （那种读之后照常结束，只是不再被等）——现有套件里没有这种流程。 */
     const st = { live: new Set(), idleSince: Date.now() };
     page.on("request", (r) => {
       if (isMainDocNavigation(page, r)) st.live.clear();
