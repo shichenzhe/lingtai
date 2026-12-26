@@ -1813,7 +1813,7 @@ module.exports = async (ctx) => {
             d.resolve({ n: 2 }); await tick(); target = null;
             out.B = { during, last: r.last, renders: r.renders - r0, n: r.st.n, reads: r.reads };
           }
-          { // C：陈旧度的边界——落地后 4.9 秒切回不重验、再过 0.2 秒重验（没变 → "same"）；刚重验过的那一次也算落定——紧接着再切回不重验
+          { // C：陈旧度的边界——落地后 4.9 秒切回不重验、再过 0.2 秒重验（没变 → "same"）；刚重验过的那一次也算落定——紧接着再切回不重验（登记助手照样调加载函数、入口没放行回 false）
             tidy();
             const r = await armed(async () => ({ n: 1 }));
             age(4900); reshow(); await tick(); await tick();
@@ -1943,7 +1943,7 @@ module.exports = async (ctx) => {
           && B.reads === 1 && B.during?.refetch === false && B.during?.inert === false && B.during?.renders === 0 && B.last === true && B.renders === 1 && B.n === 2,
         JSON.stringify(vMatrix));
       check("加载助手·陈旧度：落地后 4.9 秒切回不重验、5.1 秒重验；刚重验过的那一次也算落定——紧接着再切回不重验",
-        wReady && C.at4900 === 0 && C.at5100?.reads === 1 && C.at5100?.last === "same" && C.reads === 1 && C.last === "same",
+        wReady && C.at4900 === 0 && C.at5100?.reads === 1 && C.at5100?.last === "same" && C.reads === 1 && C.last === false,
         JSON.stringify(vMatrix));
       check("加载助手·可见门：离开（visibilitychange 到 hidden）不重验；页面不可见时网络恢复不重验",
         wReady && D.hidden === 0 && D.reads === 0,
