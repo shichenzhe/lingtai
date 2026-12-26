@@ -871,7 +871,8 @@ module.exports = async (ctx) => {
           JSON.stringify({ ready, sent, held, gets: gets.n, dgets: dgets.n, during, resent, filled, mid, after: v }));
       {
         // 上一条夹具的失败版：恢复那一次清单读答 500——屏上那一行还是占位，收尾把它收起（不留一个转不停的占位）。后台重验失败时
-        // 只有屏上还是占位的才收起；展开着完整详情卡的留着卡片（上面两条）。在途的那一条扣着时不等请求归零（等不到）
+        // 只有屏上还是占位的才收起；展开着完整详情卡的留着卡片（上面两条）。在途的那一条扣着时不等请求归零（等不到）。放行之后
+        // 加别名那一步的收尾（toggleDetail）会把已收起的那一行重新展开——这一条不量它
         const ready = await openFirst();
         const rxAdd = /\/api\/entities\/[^/?]+\/aliases(\?|$)/;
         const stubAdd = (route) => (route.request().method() === "POST"
