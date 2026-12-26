@@ -382,6 +382,16 @@ module.exports = async (ctx) => {
         JSON.stringify(run));
     }
 
+    // 夹具自检：上面五条流程（L6 两条、L7 三条）各在这个页面上留下一条读答 401 的请求——页面不读响应体就跳登录页，它等不到
+    // 结束事件；回应用用的那次跨文档导航要把在途账整个划掉，否则这个页面之后每次 drain 都等满上限（每次白等 5 秒）
+    {
+      const t0 = Date.now();
+      const settled = await drain(lpage);
+      check("夹具：读答 401 跳转登录页的流程之后 drain 落定——不为旧文档留下的请求等满上限",
+        settled === true,
+        JSON.stringify({ settled, ms: Date.now() - t0 }));
+    }
+
     // L9 检索页首屏（不带 q）：检索框之下是提示卡——不是骨架、不是字面 null（?token= 进来落的就是这一页）。
     // 渲染分叉的三支都以 loadView 回 null 为前提：未检索 → 提示卡 / 无命中 / 有命中；第一支写成空分支的话提示卡的赋值
     // 就落在够不着的一支上，页面主体拼出字面 null——首屏此前没有任何断言盖住

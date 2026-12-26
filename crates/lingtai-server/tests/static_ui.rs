@@ -2106,6 +2106,49 @@ fn ui_verify_browsers_bypass_system_proxies() {
     );
 }
 
+/// 浏览器级验证的在途账：主文档一走，它名下还没结束的请求就再等不到结束事件（读答 401 的页面不读响应体就跳登录页）——
+/// 主文档发出跨文档导航的请求时整账划掉，`drain` 才不为它们等满上限；页面套件有一条自检断言看 `drain` 的返回值
+/// （字面标记：改写时同步这里）。
+#[test]
+fn ui_verify_inflight_ledger_is_cleared_when_the_main_document_leaves() {
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    let mark = |needle: &str, what: &str| {
+        run.find(needle)
+            .unwrap_or_else(|| panic!("run.cjs 须{what}（字面标记：改写时同步这里）"))
+    };
+    let helper = mark(
+        "function isMainDocNavigation(page, r) {",
+        "有「主文档的跨文档导航请求」的判定助手",
+    );
+    let judge = mark(
+        "return r.isNavigationRequest() && r.frame() === page.mainFrame();",
+        "只认主框架的导航请求",
+    );
+    let trigger = mark(
+        "if (isMainDocNavigation(page, r)) st.live.clear();",
+        "在导航请求发出时整账划掉",
+    );
+    assert!(
+        helper < judge && judge < trigger,
+        "判定助手须在先、划账在后"
+    );
+    let add = mark("st.live.add(r);", "把请求记入在途账");
+    assert!(trigger < add, "划账须排在记入之前——导航请求自己留在账上");
+    mark(
+        "if (!st.live.size && Date.now() - st.idleSince >= 500) return true;\n    }\n    return false;",
+        "drain 落定时回 true、等到上限回 false",
+    );
+    let pages = std::fs::read_to_string("../../scripts/ui-verify/suite-pages.cjs")
+        .expect("suite-pages.cjs readable");
+    let at = pages.find("const settled = await drain(lpage);").expect(
+        "页面套件须在 L6 / L7 的 401 流程之后自检 drain 是否落定（字面标记：改写时同步这里）",
+    );
+    assert!(
+        pages[at..].contains("settled === true,"),
+        "自检断言须看 drain 的返回值"
+    );
+}
+
 /// 归档面的前后端常量同源、死路退役：「已应用」的前端常量须与
 /// `lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED` 逐字一致；归档行的「启用」
 ///（必答 422）不再出现在详情页与文案表里，入口是「恢复」（发既有的回滚端点）。

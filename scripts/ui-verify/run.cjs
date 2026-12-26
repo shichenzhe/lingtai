@@ -248,6 +248,16 @@ async function sweepStatic({ base, check, staticDir, form }) {
   );
 }
 
+/** 这条请求是不是 page 主文档的跨文档导航请求（同文档导航不发请求事件——history.replaceState / pushState、改 hash 都量过）。
+ *  request.frame() 对「发出时框架还没建」的导航请求会抛（Playwright 文档），抛了就不算。 */
+function isMainDocNavigation(page, r) {
+  try {
+    return r.isNavigationRequest() && r.frame() === page.mainFrame();
+  } catch {
+    return false;
+  }
+}
+
 /** 浏览器夹具：建上下文（zh-CN + 记录报错 + 捕获 cytoscape 实例）与 REST 助手。 */
 function makeHarness({ browser, base, check, chromium }) {
   const errors = {};
@@ -272,8 +282,12 @@ function makeHarness({ browser, base, check, chromium }) {
     page.on("requestfailed", (r) =>
       bag.push(`reqfail ${new URL(r.url()).pathname} ${r.failure()?.errorText ?? ""}`),
     );
+    /** 在途账：request 记入、requestfinished / requestfailed 划掉。主文档发出跨文档导航的请求时整账划掉——旧文档里还没结束的请求
+     *  再也等不到结束事件（读答 401 的页面不读响应体就跳登录页，那条读如此；扣着没应答的、服务端还没答的也一样），不划掉
+     *  账就归不了零，之后每次 drain 都等满上限。 */
     const st = { live: new Set(), idleSince: Date.now() };
     page.on("request", (r) => {
+      if (isMainDocNavigation(page, r)) st.live.clear();
       st.live.add(r);
       st.idleSince = 0;
     });
@@ -288,12 +302,15 @@ function makeHarness({ browser, base, check, chromium }) {
 
   /** 等页面上的请求落定：在途数归零后再静满 500 毫秒才返回；限 5 秒，等不到也不抛。撤「期望 4xx」白名单、
    *  导航、关上下文之前调用——主读之外并行发出的请求若还在途，应答到达时白名单已撤会记成 4xx、被导航中止会记成
-   *  reqfail。不用 networkidle：它是文档级的一次性状态，同一文档里再等就立刻返回。没经 newPage 建的页面没有在途记录，直接返回。 */
+   *  reqfail。不用 networkidle：它是文档级的一次性状态，同一文档里再等就立刻返回。没经 newPage 建的页面没有在途记录，
+   *  直接回 true。回「是否落定」：等到上限回 false（页面套件有一条自检断言看它）。 */
   async function drain(page, timeout = 5000) {
     const st = inflight.get(page);
-    for (const t0 = Date.now(); st && Date.now() - t0 < timeout; await new Promise((r) => setTimeout(r, 25))) {
-      if (!st.live.size && Date.now() - st.idleSince >= 500) return;
+    if (!st) return true;
+    for (const t0 = Date.now(); Date.now() - t0 < timeout; await new Promise((r) => setTimeout(r, 25))) {
+      if (!st.live.size && Date.now() - st.idleSince >= 500) return true;
     }
+    return false;
   }
 
   /** 新建页面；报错落在 errors[key]（套件收尾时统一断言为空）。 */
