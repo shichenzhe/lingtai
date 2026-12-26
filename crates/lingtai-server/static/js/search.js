@@ -162,7 +162,7 @@ const snippet = (body) => {
 };
 
 loadUrl();
-refetchOnRestore(run); // 后退 / 前进回到本页：把自己的加载重跑一遍（没有查询词时 run 早退）
+refetchOnRestore(run); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js（没有查询词时 run 早退）
 if (state.q.trim()) run();
 else {
   render();

@@ -334,4 +334,4 @@ ${pager}`;
 
 loadUrl();
 loadScopeFacets().then(reload);
-refetchOnRestore(reload); // 后退 / 前进回到本页：把自己的加载重跑一遍（范围门面已就位，直接重读）
+refetchOnRestore(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）：后台重验，见 common.js（范围门面已就位，直接重读）
