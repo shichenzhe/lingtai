@@ -3397,9 +3397,10 @@ fn page_scripts_have_no_empty_branch_bodies() {
 }
 /// 外壳在回到本页时跟上（`common.js` 的 `init`）：恢复必读角标、必探一次身份面；切回与网络恢复按陈旧度 / 可见门补读；恢复与切回时
 /// 语言在别处切过就整页重载、主题就地重套；身份面探到 `on` 且与建文档时不同才整页重载；两条读排到下一个任务、同一轮里接连到的触发
-/// 并成一次。深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二——只钉改变行为的字面，行为由页面套件验（「外壳·」十六条）。
+/// 并成一次，起读时刻记在读成 / 探出结论之后（失败不算读过）。只钉改变行为的字面，行为由页面套件验（「外壳·」二十条）。
 #[test]
 fn a_shell_refreshes_on_return() {
+    // 深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二 与 `docs/specs/2026-12-27-shell-staleness-on-success.md` §二
     fn body<'a>(common: &'a str, from: &str, upto: &str) -> &'a str {
         let i = common
             .find(from)
@@ -3410,8 +3411,18 @@ fn a_shell_refreshes_on_return() {
             .unwrap_or_else(|| panic!("{from} 之后应有 {upto}"));
         &s[..j + upto.len()]
     }
+    // 几段字面在切片里各恰一次、依次出现（钉「记在哪一步之后」）
+    let ordered = |text: &str, marks: &[&str], what: &str| {
+        let mut at = 0usize;
+        for m in marks {
+            let i = text.find(m).unwrap_or_else(|| panic!("{what}：应有 {m:?}"));
+            assert_eq!(text.matches(m).count(), 1, "{what}：{m:?} 应恰一次");
+            assert!(i >= at, "{what}：{m:?} 应排在前面几段之后");
+            at = i + m.len();
+        }
+    };
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
-    // 三个监听各登记一次、各带各的门；角标只有必读那一次不看陈旧度；建文档时记下的结论、档案、语言与两个起读时刻各有来源
+    // 三个监听各登记一次、各带各的门；角标只有必读那一次不看陈旧度；建文档时记下的结论、档案、语言与两个时刻各有来源
     for (what, marker) in [
         (
             "恢复只认带 persisted 的 pageshow，必读必探",
@@ -3442,7 +3453,7 @@ fn a_shell_refreshes_on_return() {
             "profile = p;\n",
         ),
         (
-            "角标每读一次记下起读时刻（陈旧度从它算）",
+            "角标读成才记下时刻（记在哪一步之后另钉）",
             "badgeAt = Date.now();\n",
         ),
         ("建文档时的语言取自 cookie", "const builtLang = lang();\n"),
@@ -3482,6 +3493,16 @@ fn a_shell_refreshes_on_return() {
         !badge_read.contains("api("),
         "refreshReviewBadge 不走 api()——它的 401 分支会起导航"
     );
+    // 时刻记在读成之后：非 2xx 早退、体读完才记——读失败不算读过，紧接着的切回 / 网络恢复照常再试
+    ordered(
+        badge_read,
+        &[
+            "if (!r.ok) return;\n",
+            "const s = await r.json();\n",
+            "badgeAt = Date.now();\n",
+        ],
+        "角标的时刻",
+    );
     // 语言变了才重载；主题重套；两条读排到下一个任务，同一轮里接连到的触发并进同一个待执行的槽
     let shell_return = body(&common, "const shellReturn = (force) => {", "\n  };\n");
     for marker in [
@@ -3506,13 +3527,14 @@ fn a_shell_refreshes_on_return() {
         1,
         "shellReturn 里的整页重载只有语言那一次"
     );
-    // 身份面：建文档时没探出结论不比；探到 on 且（换了人 / 权限面变了 / 建文档时不是 on）才重载；探不出结论不动
+    // 身份面：建文档时没探出结论不比；探到 on 且（换了人 / 权限面变了 / 建文档时不是 on）才重载；探不出结论不动。
+    // 回到本页时拿它比的两个来源（建文档的结论、再探的那一次）与早退都钉死
     let identity = body(&common, "const checkIdentity = () => {", "\n  };\n");
     for marker in [
         "if (face === \"unknown\") return;\n",
-        "faceAt = Date.now();\n",
+        "const built = face;\n",
+        "probeSelfFace().then(({ face: now, profile: p }) => {\n",
         "if (now !== \"on\") return;\n",
-        "built === \"on\" && p?.username === profile?.username && p?.is_super === profile?.is_super",
         "{ profile = p; return; }\n",
         "location.reload();\n",
     ] {
@@ -3521,6 +3543,40 @@ fn a_shell_refreshes_on_return() {
             "checkIdentity 缺 {marker:?}（字面标记：改写时同步这里）"
         );
     }
+    // 时刻记在探出结论之后：探不出结论（unknown）早退、不记——紧接着的切回照常再探
+    ordered(
+        identity,
+        &[
+            "if (now === \"unknown\") return;\n",
+            "faceAt = Date.now();\n",
+            "if (now !== \"on\") return;\n",
+        ],
+        "身份面的时刻",
+    );
+    // 早退恰这三处、依次如此：另起一行「建文档时不是 on 就走」会让它变四条
+    assert_eq!(
+        identity
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.ends_with("return;"))
+            .collect::<Vec<_>>(),
+        [
+            "if (face === \"unknown\") return;",
+            "if (now === \"unknown\") return;",
+            "if (now !== \"on\") return;",
+        ],
+        "checkIdentity 的早退恰三处、依次如此"
+    );
+    // 「同一个人只换档案」的判定：去空白的整行相等——后面追加子句（判定收窄）也钉得住
+    assert_eq!(
+        identity
+            .lines()
+            .map(str::trim)
+            .filter(|l| *l == "if (built === \"on\" && p?.username === profile?.username && p?.is_super === profile?.is_super) { profile = p; return; }")
+            .count(),
+        1,
+        "同一个人的判定整行相等（字面标记：改写时同步这里）"
+    );
     assert_eq!(
         identity.matches("location.reload()").count(),
         1,

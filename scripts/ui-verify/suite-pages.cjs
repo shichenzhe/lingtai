@@ -1715,6 +1715,27 @@ module.exports = async (ctx) => {
       check("外壳·变不可见不读角标；网络恢复时再读一次",
         hiddenReads === 0 && got3 && st.bag.reads - c2 === 1 && b11.text === "11" && kept11,
         JSON.stringify({ hiddenReads, got3, reads: st.bag.reads - c2, badge: b11, kept: kept11 }));
+      // 读失败不算读过：切回那次角标读答 500，紧接着的网络恢复会再读一次、换上新值（与页面主体的 landedAt 同款——失败不记起读时刻）。
+      // 时钟先拨旧：切回那一次要读。修前红在 got4——那次读已把起读时刻记下，网络恢复那一次被陈旧度挡掉
+      await age(sh, 60000);
+      allow4xx.add("/api/stats"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      statsStatus = 500;
+      const cFail = st.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const failedRead = await moreReads(st.bag, cFail, 1);
+      await drain(sh);
+      statsStatus = 200; pending = 13;
+      allow4xx.delete("/api/stats");
+      await backOnline(sh);
+      // 限 3 秒（不用 moreReads 的 4 秒）：修前 / 变异之下这一次读永远不来，等的这段时间里 30 秒轮询的某一拍若恰落在「失败那次读之后
+      // 满 5 秒」就会把它洗绿——上一行的 drain 不超过 1.9 秒时这个面为零
+      const got4 = await until(() => st.bag.reads >= cFail + 2, 3000);
+      await drain(sh);
+      const b13 = await badge(sh), kept12 = await kept(sh);
+      check("外壳·读失败不算读过：切回那次角标读答 500，紧接着的网络恢复会再读一次、换上新值",
+        failedRead && got4 && st.bag.reads - cFail === 2 && b13.text === "13" && kept12,
+        JSON.stringify({ failedRead, got4, reads: st.bag.reads - cFail, badge: b13, kept: kept12 }));
 
       // 身份面：恢复时再探一次——同一个人（只是显示名变了）不重载
       who = me("root", true, "改过的显示名");
@@ -1789,6 +1810,24 @@ module.exports = async (ctx) => {
         freshId === 0 && re4 && !kept6,
         JSON.stringify({ freshId, reloaded: re4, kept: kept6 }));
       await settle();
+      // 探失败不算探过：切回那次身份面探答 500，未到 5 秒再切回会再探一次（同一个人、不重载）。时钟先拨旧：切回那一次要探
+      await age(sh, 60000);
+      allow4xx.add("/api/me/profile"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      profStatus = 500;
+      const pFail = pr.bag.reads;
+      await mark(sh); // 上一条重载过：这是新文档，「没重载」的标记要重新打
+      await reshow(sh);
+      const failedProbe = await moreReads(pr.bag, pFail, 1);
+      await drain(sh);
+      profStatus = 200;
+      allow4xx.delete("/api/me/profile");
+      await reshow(sh);
+      const got5 = await until(() => pr.bag.reads >= pFail + 2, 3000); // 同上：限 3 秒
+      await drain(sh);
+      const keptP = await kept(sh);
+      check("外壳·探失败不算探过：切回那次身份面探答 500，未到 5 秒再切回会再探一次（同一个人、不重载）",
+        failedProbe && got5 && pr.bag.reads - pFail === 2 && keptP,
+        JSON.stringify({ failedProbe, got5, reads: pr.bag.reads - pFail, kept: keptP }));
       // 信任态（鉴权关闭的形态）变成了有登录身份：整页重载，「个人设置」入口回来。另一份文档：建文档时档案读答 401
       const sh2 = await newPage(browser, "shell-trust-return");
       let profStatus2 = 401;

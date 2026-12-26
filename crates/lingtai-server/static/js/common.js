@@ -507,17 +507,18 @@ export function alertHost() {
    invalidation.conflict_open，零后端改动）；30s 轮询 + 页面可见门
    （不可见跳 fetch——业界默认）；失败静默（badge 保持旧值不刷错）。
    回到本页另读一次（init 的 shellReturn）：恢复必读，切回 / 网络恢复
-   按陈旧度。原生 fetch 而非 api()：401 时页面的读自己会分流到登录页，
-   外壳再起一次导航只会与它抢（同 URL 的两次导航，先发的那次被中止）。 */
-let badgeAt = 0; // 上一次读角标起读的时刻：建文档、轮询、恢复、切回、网络恢复都算
+   按陈旧度——从读成那一刻算，失败不记（与页面主体的 landedAt 同款）。原生 fetch 而非
+   api()：401 时页面的读自己会分流到登录页，外壳再起一次导航只会与它抢（同 URL 的两次导航，
+   先发的那次被中止）。 */
+let badgeAt = 0; // 上一次读成角标的时刻：建文档、轮询、恢复、切回、网络恢复都算
 async function refreshReviewBadge(force = false) {
   if (document.visibilityState !== "visible") return;
   if (!force && Date.now() - badgeAt < STALE_MS) return;
-  badgeAt = Date.now();
   try {
     const r = await fetch("/api/stats", { credentials: "same-origin" });
     if (!r.ok) return;
     const s = await r.json();
+    badgeAt = Date.now();
     const pending = s?.memories?.by_status?.pending ?? 0;
     const conflict = s?.invalidation?.conflict_open ?? 0;
     const n = pending + conflict;
@@ -679,7 +680,7 @@ export function init(opts = {}) {
   // 结论的分流在这里：on → 记档案、按 is_super 裁管理组；off → 摘「个人设置」入口；gone / unknown → 静默
   // （后续 api() 调用自会分流）；缺席键不裁 = 信任态全显（降级铁则）。
   let profile = null; // /api/me/profile 的档案（已登录身份才有）
-  let face = "unknown"; let faceAt = Date.now(); // 建文档时探到的身份面结论；上一次探身份面起读的时刻
+  let face = "unknown"; let faceAt = Date.now(); // 建文档时探到的身份面结论；上一次探成身份面的时刻
   const selfFace = probeSelfFace()
     .then(({ face: got, profile: p }) => {
       if (got === "on") {
@@ -697,16 +698,18 @@ export function init(opts = {}) {
   //   · 语言在别处切过 → 整页重载（t() 现读 cookie：不重载，之后每一次重画都是新语言、外壳还是旧的）；
   //   · 主题 → 按 localStorage 就地重套（跟随系统那一档顺带重看系统配色）；
   //   · 身份面 → 再探一次，探到有登录身份且与建文档时不同（换了人 / 权限面变了 / 信任态变成了有登录身份）才整页重载
-  //     （侧栏按权限裁过，摘掉的入口接不回来）；探不出结论不动——会话失效时页面自己的重验读会分流到登录页；
+  //     （侧栏按权限裁过，摘掉的入口接不回来）；探不出结论不动——会话失效时页面自己的重验读会分流到登录页，
+  //     也不算探过（不记时刻，紧接着的切回照常再探）；
   //   · 审核角标 → 另读一次。
-  // 切回标签页时同样核一遍：语言与主题不用读网络；角标与身份面距上一次读满 STALE_MS 才读。两条读排到下一个任务、同一轮里
-  // 接连到的触发并成一次（真实恢复先 visibilitychange 再 pageshow）：页面的重验读先发，同一次回来不重复读。
+  // 切回标签页时同样核一遍：语言与主题不用读网络；角标与身份面距上一次读成 / 探成满 STALE_MS 才读。两条读排到下一个任务、
+  // 同一轮里接连到的触发并成一次（真实恢复先 visibilitychange 再 pageshow）：页面的重验读先发，同一次回来不重复读。
   const builtLang = lang();
   const checkIdentity = () => {
     if (face === "unknown") return;
     const built = face;
-    faceAt = Date.now();
     probeSelfFace().then(({ face: now, profile: p }) => {
+      if (now === "unknown") return;
+      faceAt = Date.now();
       if (now !== "on") return;
       if (built === "on" && p?.username === profile?.username && p?.is_super === profile?.is_super) { profile = p; return; }
       location.reload();
