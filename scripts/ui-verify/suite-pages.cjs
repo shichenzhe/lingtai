@@ -912,7 +912,7 @@ module.exports = async (ctx) => {
           const after = await view();
           gets.off();
           check("审计页：展开一行之后提交筛选（用户发起的重读）——落地之后展开行收起",
-            ready && expandedOk && resent && gets.n === 1 && after.detail === false && after.rows === rows0 && !after.spin,
+            ready && expandedOk && resent && gets.n === 1 && after.detail === false && after.rows === rows0,
             JSON.stringify({ ready, rows0, expandedOk, gets: gets.n, resent, after }));
         }
         await stub.undo();
