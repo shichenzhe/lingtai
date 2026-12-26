@@ -438,6 +438,27 @@ module.exports = async (ctx) => {
       c.off = () => pg.off("request", c.on);
       return c;
     };
+    // ---- 回到本页的另两个触发面：合成「切回本页」「网络恢复」、把页面的时钟往前拨 ----
+    // 无头下 bringToFront 不会让页面真的变隐藏 / 可见（实测 0 次 visibilitychange）——在页面上覆盖 document.visibilityState、派发
+    // visibilitychange，派完删掉覆盖；vis 给 "hidden" 合成「离开」。网络恢复在 window 上派发 online
+    const reshow = (pg, vis = "visible") =>
+      pg.evaluate((v) => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete document.visibilityState;
+      }, vis);
+    const backOnline = (pg) => pg.evaluate(() => { dispatchEvent(new Event("online")); });
+    // 把页面上的时钟往前拨 ms：只包一层 Date.now（同一个文档里可以重复拨）。切回 / 网络恢复的重验看「上一次落定之后过了多久」，
+    // 等真时间太慢
+    const age = (pg, ms) => pg.evaluate((x) => {
+      if (!window.__uiAge) {
+        const real = Date.now;
+        let skew = 0;
+        Date.now = () => real() + skew;
+        window.__uiAge = (d) => { skew += d; };
+      }
+      window.__uiAge(x);
+    }, ms);
     // 焦点读数：先把焦点放到 startSel（页面主体之外、排在它前面的一个控件），再对页面主体里的第一个按钮 focus()——页面主体
     // 带 inert 时聚焦不生效；最后从 startSel 起连按 Tab，数焦点落进页面主体的次数。起点控件不在时 hasStart 为假——那几项读数
     // 不算数（读它的断言在合取里带上 hasStart）
@@ -1276,6 +1297,27 @@ module.exports = async (ctx) => {
               && markedBefore && stillMarked,
             JSON.stringify({ ready, left, shown, settled, ...st, gets: gets.n, markedBefore, stillMarked, before, after }));
 
+          // 数据已旧的真实恢复：恢复之前把页面的时钟拨旧——真实恢复先发 visibilitychange（回到可见）、同一毫秒再发 pageshow
+          // （persisted），两个触发面接连到、算同一次：主读仍恰重发一次、后台、画面不动。__ps 是每次 pageshow 的 persisted：
+          // 这一份文档第 2 次恢复出来的
+          const N1C = "bfcache 真实往返·数据已旧：恢复之前把页面的时钟拨旧——真实恢复先发 visibilitychange 再发 pageshow（persisted = true），两个触发算同一次：主读恰重发一次、没有遮罩、不置 inert、画面不动";
+          await age(bpage, 60000);
+          const gets3 = countGets(bpage, /\/api\/memories\?/);
+          const left3 = await nav("/app/profile", "离开（个人设置页·数据已旧）")
+            && await bpage.waitForFunction(() => location.pathname === "/app/profile" && !!document.querySelector("#page-body")?.children.length, null, { timeout: 8000 }).then(() => true, () => false);
+          await drain(bpage);
+          await bpage.goBack({ waitUntil: "commit", timeout: 8000 }).catch(() => {});
+          const settled3 = await until(() => gets3.n >= 1); // 先等那一条主读发出，落地靠 drain
+          await drain(bpage);
+          const shown3 = await bpage.evaluate(() => (window.__ps ?? []).filter(Boolean).length).catch(() => -1) === 2;
+          const after3 = await lv(bpage);
+          gets3.off();
+          const stillMarked3 = await marked(bpage, ROWM);
+          check(N1C,
+            left3 && shown3 && settled3 && gets3.n === 1 && after3.rows === before.rows && stillMarked3
+              && !after3.refetch && !after3.inert && after3.busy === null && after3.skeleton === 0 && after3.banner === "none",
+            JSON.stringify({ left3, shown3, settled3, gets: gets3.n, stillMarked3, after: after3 }));
+
           // N1′ 的草稿那一半在个人设置页上量（列表页的筛选栏没有文本输入框）：前进回到刚才离开的那一页（恢复的是同一份文档）→
           // 在显示名里打字 → 后退 → 再前进——草稿还在，主读恰重发一次、没有遮罩。每一步限时、失败落红不抛。焦点回不回得来
           // 由浏览器的 bfcache 决定、不是这一批的改动面：只记进读数，不当断言
@@ -1456,11 +1498,27 @@ module.exports = async (ctx) => {
         await drain(vpage);
         const stillMarked = await marked(vpage, FIRST);
         const v = await lv(vpage);
-        gets.off();
         check(`恢复重验走后台：${name}——主读恰重发一遍、数据没变、页面主体没有重画（没有遮罩、不置 inert、没有横幅）`,
           ready && markedBefore && relanded && gets.n - first === (AGAIN[name] ?? 1) && stillMarked && !v.refetch && !v.inert && v.busy === null
             && v.skeleton === 0 && v.banner === "none",
           JSON.stringify({ ready, markedBefore, first, again: gets.n - first, relanded, stillMarked, ...v }));
+        // 切回本页（合成 visibilitychange）：落地未到 5 秒不重验；把时钟拨旧之后重验一遍，口径同恢复那一条。这一份文档里的时钟
+        // 还没拨过（每一页都是新文档）
+        const base2 = gets.n;
+        await reshow(vpage);
+        await until(() => gets.n > base2, 600);
+        const freshReads = gets.n - base2;
+        await age(vpage, 60000);
+        await reshow(vpage);
+        const relanded2 = await until(() => gets.n >= base2 + (AGAIN[name] ?? 1), 4000);
+        await drain(vpage);
+        const stillMarked2 = await marked(vpage, FIRST);
+        const v2 = await lv(vpage);
+        gets.off();
+        check(`切回本页时重验：${name}——落地未到 5 秒不重验；过了之后切回：主读恰重发一遍、数据没变、页面主体没有重画（没有遮罩、不置 inert、没有横幅）`,
+          freshReads === 0 && relanded2 && gets.n - base2 === (AGAIN[name] ?? 1) && stillMarked2 && !v2.refetch && !v2.inert && v2.busy === null
+            && v2.skeleton === 0 && v2.banner === "none",
+          JSON.stringify({ freshReads, again: gets.n - base2, relanded2, stillMarked2, ...v2 }));
       }
       await vpage.context().close();
     }
@@ -1662,6 +1720,402 @@ module.exports = async (ctx) => {
           && J.last === true && J.during?.refetch === true && J.during?.inert === true && J.after?.refetch === false && J.unhandled?.[0] === "加载函数在 load 之前抛出",
         JSON.stringify(kMatrix));
       await kpage.context().close();
+    }
+
+    // K2 助手级时序矩阵（切回本页 / 网络恢复那两个触发面）：宿主、替身与读数口径同 K1——触发用合成事件（覆盖 visibilityState、
+    // 派发 visibilitychange / online），陈旧度用页面内包一层的 Date.now 往前拨。草稿那一条这里造不出来（页面内派不出用户的事件），
+    // 在 K3 的页面级流程里用 fill 量。读数键 A … L 对应规格 §四 的 K2-1 … K2-8
+    {
+      const wpage = await newPage(browser, "visible-matrix");
+      await wpage.goto(base + `/?token=${rootTok}`);
+      await wpage.waitForSelector(".lt-sider nav");
+      await wpage.goto(base + "/app/teams");
+      const wReady = await lvLoaded(wpage);
+      await drain(wpage);
+      const vMatrix = await wpage.evaluate(async () => {
+        const { load, refetchOnRestore } = await import("/static/js/common.js");
+        const body = document.querySelector("#page-body");
+        const alert = document.querySelector("#lt-alert");
+        const defer = () => {
+          let resolve, reject;
+          const promise = new Promise((a, b) => { resolve = a; reject = b; });
+          return { promise, resolve, reject };
+        };
+        const view = () => ({
+          refetch: body.classList.contains("lt-refetch"),
+          busy: body.getAttribute("aria-busy"),
+          inert: body.inert,
+          banner: alert.style.display,
+          bannerText: alert.querySelector("[data-text]")?.textContent ?? "",
+        });
+        const tidy = () => {
+          body.classList.remove("lt-refetch");
+          body.removeAttribute("aria-busy");
+          body.inert = false;
+          alert.style.display = "none";
+        };
+        const tick = () => new Promise((r) => setTimeout(r, 0));
+        const restore = () => dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        const override = (vis, fire) => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, get: () => vis });
+          fire();
+          delete document.visibilityState;
+        };
+        const reshow = (vis = "visible") => override(vis, () => document.dispatchEvent(new Event("visibilitychange")));
+        const online = (vis = "visible") => override(vis, () => dispatchEvent(new Event("online")));
+        const real = Date.now;
+        let skew = 0;
+        Date.now = () => real() + skew;
+        const age = (ms) => { skew += ms; };
+        const snap = (r) => JSON.stringify({ n: r.st.n, loadError: r.st.loadError?.message ?? null, loaded: r.st.loaded === true, loading: r.st.loading === true });
+        let target = null;
+        refetchOnRestore(async (a) => {
+          const t = target;
+          if (!t) return;
+          t.arg = JSON.stringify(a);
+          if (t.skip) return;
+          t.last = await load(t.st, t.render, () => t.run());
+          return t.last;
+        });
+        const rig = (run) => {
+          const r = { st: { n: 0 }, run, renders: 0, last: "没跑", arg: "没调", reads: 0 };
+          r.render = () => { r.renders += 1; };
+          return r;
+        };
+        // 加载过一次、取数走 run、登记助手的靶子指向它（reads 数取数次数）
+        const armed = async (run) => {
+          const r = rig();
+          r.run = () => { r.reads += 1; return run(); };
+          await load(r.st, r.render, async () => ({ n: 1 }));
+          target = r;
+          return r;
+        };
+        const unauth = () => Object.assign(new Error("unauth"), { status: 401 });
+        const out = {};
+        try {
+          { // A：切回 × 陈旧 × 没变——走后台（实参 { background: true }、不盖遮罩、不置 inert、入口不渲染）；落地回 "same"、不重画、state 不动
+            tidy();
+            const d = defer();
+            const r = await armed(() => d.promise);
+            const r0 = r.renders, s0 = snap(r);
+            age(60000); reshow(); await tick();
+            const during = { ...view(), renders: r.renders - r0 };
+            d.resolve({ n: 1 }); await tick(); target = null;
+            out.A = { arg: r.arg, during, last: r.last, renders: r.renders - r0, stateSame: snap(r) === s0, reads: r.reads };
+          }
+          { // B：切回 × 陈旧 × 变了——入口不渲染；落地回 true、重画一次、state 并入新结果
+            tidy();
+            const d = defer();
+            const r = await armed(() => d.promise);
+            const r0 = r.renders;
+            age(60000); reshow(); await tick();
+            const during = { refetch: view().refetch, inert: view().inert, renders: r.renders - r0 };
+            d.resolve({ n: 2 }); await tick(); target = null;
+            out.B = { during, last: r.last, renders: r.renders - r0, n: r.st.n, reads: r.reads };
+          }
+          { // C：陈旧度的边界——落地后 4.9 秒切回不重验、再过 0.2 秒重验（没变 → "same"）；刚重验过的那一次也算落定——紧接着再切回不重验
+            tidy();
+            const r = await armed(async () => ({ n: 1 }));
+            age(4900); reshow(); await tick(); await tick();
+            const at4900 = r.reads;
+            age(200); reshow(); await tick(); await tick();
+            const at5100 = { reads: r.reads, last: r.last };
+            reshow(); await tick(); await tick();
+            out.C = { at4900, at5100, reads: r.reads, last: r.last };
+            target = null;
+          }
+          { // D：可见门——离开（到 hidden）不重验；页面不可见时网络恢复不重验
+            tidy();
+            const r = await armed(async () => ({ n: 1 }));
+            age(60000);
+            reshow("hidden"); await tick(); await tick();
+            const hidden = r.reads;
+            online("hidden"); await tick(); await tick();
+            out.D = { hidden, reads: r.reads };
+            target = null;
+          }
+          { // E：网络恢复——落地未到陈旧度不重验；陈旧之后重验一遍（走后台、数据没变不重画）
+            tidy();
+            const d = defer();
+            const r = await armed(() => d.promise);
+            const r0 = r.renders, s0 = snap(r);
+            online(); await tick(); await tick();
+            const fresh = r.reads;
+            age(60000); online(); await tick();
+            const during = { ...view(), renders: r.renders - r0 };
+            d.resolve({ n: 1 }); await tick(); target = null;
+            out.E = { fresh, during, last: r.last, renders: r.renders - r0, stateSame: snap(r) === s0, reads: r.reads };
+          }
+          { // H：在途去重——切回起的那次重验在途时，紧随其后的恢复、再一次切回与网络恢复都不另起（读恰一次）；它落定之后恢复照旧重验
+            tidy();
+            const d = defer();
+            const r = await armed(() => d.promise);
+            age(60000); reshow(); await tick();
+            const first = r.reads;
+            restore(); await tick(); reshow(); await tick(); online(); await tick();
+            const during = r.reads;
+            d.resolve({ n: 1 }); await tick();
+            const landed = { reads: r.reads, last: r.last, n: r.st.n };
+            restore(); await tick(); await tick();
+            out.H = { first, during, landed, after: r.reads };
+            target = null;
+          }
+          { // I：用户发起的重取在途时切回——不另起、不顶掉：在途的那次照旧盖着遮罩并落地
+            tidy();
+            const r = rig();
+            const d = defer();
+            r.run = () => { r.reads += 1; return d.promise; };
+            await load(r.st, r.render, async () => ({ n: 1 }));
+            target = r;
+            const fg = load(r.st, r.render, () => r.run());
+            const fgDuring = { ...view() };
+            age(60000); reshow(); await tick(); await tick();
+            const during = { ...view(), reads: r.reads };
+            d.resolve({ n: 5 });
+            out.I = { fgDuring, during, landed: await fg, n: r.st.n, after: view(), reads: r.reads };
+            target = null;
+          }
+          { // J：首载在途时切回——不另起
+            tidy();
+            const r = rig();
+            const d = defer();
+            r.run = () => { r.reads += 1; return d.promise; };
+            target = r;
+            const first = load(r.st, r.render, () => r.run());
+            age(60000); reshow(); await tick(); await tick();
+            const during = r.reads;
+            d.resolve({ n: 1 });
+            out.J = { during, landed: await first, loaded: r.st.loaded === true, reads: r.reads };
+            target = null;
+          }
+          { // K：没成功加载过的页面——首载失败；刚失败过切回不重试，失败够久之后切回照首载分支重跑（置 loading、入口渲染、不盖遮罩）、成功落地
+            tidy();
+            const r = rig();
+            r.run = async () => { r.reads += 1; throw new Error("boom"); };
+            r.last = await load(r.st, r.render, () => r.run());
+            const failed = { last: r.last, loadError: r.st.loadError?.message ?? null, loaded: r.st.loaded === true, renders: r.renders };
+            target = r;
+            reshow(); await tick(); await tick();
+            const fresh = r.reads;
+            const d = defer();
+            r.run = () => { r.reads += 1; return d.promise; };
+            age(60000); reshow(); await tick();
+            const during = { ...view(), loading: r.st.loading === true, renders: r.renders - failed.renders, arg: r.arg };
+            d.resolve({ n: 1 }); await tick(); target = null;
+            out.K = { failed, fresh, during, last: r.last, loaded: r.st.loaded === true, n: r.st.n, reads: r.reads };
+          }
+          { // G / U：软票的失败出口——重验失败：回 false、不重画、记下错误、横幅带原因；答 401：回 false、什么都不动
+            tidy();
+            const g = await armed(async () => { throw new Error("boom"); });
+            const g0 = g.renders;
+            age(60000); reshow(); await tick(); await tick(); target = null;
+            out.G = { last: g.last, renders: g.renders - g0, n: g.st.n, loadError: g.st.loadError?.message ?? null, ...view(), reads: g.reads };
+            tidy();
+            const u = await armed(async () => { throw unauth(); });
+            const u0 = u.renders, s0 = snap(u);
+            age(60000); reshow(); await tick(); await tick(); target = null;
+            out.U = { last: u.last, renders: u.renders - u0, stateSame: snap(u) === s0, n: u.st.n, ...view(), reads: u.reads };
+          }
+          { // L：加载函数没走到 load——票收回，之后的加载照旧是前台
+            tidy();
+            const r = rig();
+            await load(r.st, r.render, async () => ({ n: 1 }));
+            target = { skip: true };
+            age(60000); reshow(); await tick(); await tick(); target = null;
+            const d = defer();
+            const p = load(r.st, r.render, () => d.promise);
+            const during = { ...view() };
+            d.resolve({ n: 1 });
+            out.L = { last: await p, during, after: view() };
+          }
+          tidy();
+        } finally {
+          Date.now = real;
+        }
+        return out;
+      }).catch((e) => ({ error: String(e).slice(0, 300) }));
+      // 修前矩阵里没有这些键——断言条件全用严格比较与可选链，「缺键」只能红、不会抛
+      const A = vMatrix.A ?? {}, B = vMatrix.B ?? {}, C = vMatrix.C ?? {}, D = vMatrix.D ?? {}, E = vMatrix.E ?? {}, H = vMatrix.H ?? {};
+      const I = vMatrix.I ?? {}, J = vMatrix.J ?? {}, K = vMatrix.K ?? {}, G = vMatrix.G ?? {}, U = vMatrix.U ?? {}, L = vMatrix.L ?? {};
+      check("加载助手·切回本页：落地够久之后切回——走后台（实参 { background: true }、不盖遮罩、不置 inert、入口不渲染），数据没变回 \"same\"、不重画、state 不动；数据变了落地回 true、重画一次、state 并入新结果",
+        wReady && A.arg === '{"background":true}' && A.reads === 1 && A.during?.refetch === false && A.during?.busy === null && A.during?.inert === false
+          && A.during?.renders === 0 && A.during?.banner === "none" && A.last === "same" && A.renders === 0 && A.stateSame === true
+          && B.reads === 1 && B.during?.refetch === false && B.during?.inert === false && B.during?.renders === 0 && B.last === true && B.renders === 1 && B.n === 2,
+        JSON.stringify(vMatrix));
+      check("加载助手·陈旧度：落地后 4.9 秒切回不重验、5.1 秒重验；刚重验过的那一次也算落定——紧接着再切回不重验",
+        wReady && C.at4900 === 0 && C.at5100?.reads === 1 && C.at5100?.last === "same" && C.reads === 1 && C.last === "same",
+        JSON.stringify(vMatrix));
+      check("加载助手·可见门：离开（visibilitychange 到 hidden）不重验；页面不可见时网络恢复不重验",
+        wReady && D.hidden === 0 && D.reads === 0,
+        JSON.stringify(vMatrix));
+      check("加载助手·网络恢复：落地未到陈旧度不重验；陈旧之后重验一遍（走后台、数据没变不重画）",
+        wReady && E.fresh === 0 && E.reads === 1 && E.during?.refetch === false && E.during?.inert === false && E.during?.renders === 0
+          && E.last === "same" && E.renders === 0 && E.stateSame === true,
+        JSON.stringify(vMatrix));
+      check("加载助手·在途去重：切回起的那次重验在途时，紧随其后的恢复与再一次切回都不另起（读恰一次）；它落定之后恢复照旧重验",
+        wReady && H.first === 1 && H.during === 1 && H.landed?.reads === 1 && H.landed?.last === "same" && H.landed?.n === 1 && H.after === 2,
+        JSON.stringify(vMatrix));
+      check("加载助手·切回不顶掉在途的加载：用户发起的重取在途时切回——不另起、在途的那次照旧盖着遮罩并落地；首载在途时切回——不另起",
+        wReady && I.fgDuring?.refetch === true && I.fgDuring?.inert === true && I.during?.reads === 1 && I.during?.refetch === true && I.during?.inert === true
+          && I.landed === true && I.n === 5 && I.after?.refetch === false && I.reads === 1
+          && J.during === 1 && J.landed === true && J.loaded === true && J.reads === 1,
+        JSON.stringify(vMatrix));
+      check("加载助手·没成功加载过的页面：失败够久之后切回，照首载分支重跑一遍（置 loading、入口渲染、不盖遮罩），加载函数收到的实参是 { background: true }；刚失败过不重验",
+        wReady && K.failed?.last === false && K.failed?.loadError === "boom" && K.failed?.loaded === false && K.fresh === 1 && K.during?.loading === true
+          && K.during?.renders === 1 && K.during?.refetch === false && K.during?.inert === false && K.during?.arg === '{"background":true}'
+          && K.last === true && K.loaded === true && K.n === 1 && K.reads === 2,
+        JSON.stringify(vMatrix));
+      check("加载助手·软票的失败出口：重验失败——回 false、不重画、记下错误、横幅带原因；答 401——回 false、什么都不动；加载函数没走到 load——票收回，之后的加载照旧是前台",
+        wReady && G.reads === 1 && G.last === false && G.renders === 0 && G.n === 1 && G.loadError === "boom" && G.banner === "flex" && G.bannerText === "boom"
+          && U.reads === 1 && U.last === false && U.renders === 0 && U.n === 1 && U.stateSame === true && U.banner === "none"
+          && L.last === true && L.during?.refetch === true && L.during?.inert === true && L.after?.refetch === false,
+        JSON.stringify(vMatrix));
+      await wpage.context().close();
+    }
+
+    // K3 页面级：草稿让路（检索页的查询框里打着字）、模态框里的输入不算草稿（挂在 body 下）、数据变了落地重画、重验失败画面不动、
+    // 首次加载失败的页面自愈。切回 / 网络恢复用合成事件、陈旧度用拨时钟（夹具见上）；草稿走 fill（发的是可信事件）
+    {
+      // 检索页：查询框里打着字（没提交）→ 切回、网络恢复都不重验，打进去的字还在；提交之后（查询框随重画换掉）切回照常重验
+      const qpage = await newPage(browser, "visible-draft");
+      await qpage.goto(base + `/?token=${rootTok}`);
+      await qpage.waitForSelector(".lt-sider nav");
+      await qpage.goto(base + `/app/search?q=${encodeURIComponent("列表页")}`);
+      const qReady = await lvLoaded(qpage);
+      await drain(qpage);
+      const QGET = /\/api\/search\?/;
+      const qgets = countGets(qpage, QGET);
+      const q0 = qgets.n;
+      await qpage.fill("#q", "没提交的草稿词");
+      const afterFill = qgets.n - q0; // 打字不发读
+      await age(qpage, 60000);
+      await reshow(qpage);
+      await until(() => qgets.n > q0, 600);
+      const afterReshow = qgets.n - q0;
+      await backOnline(qpage);
+      await until(() => qgets.n > q0, 600);
+      const afterOnline = qgets.n - q0;
+      const draftAfter = await qpage.evaluate(() => document.querySelector("#q")?.value ?? null);
+      await qpage.press("#q", "Enter"); // 提交：用户发起的重取，落地整块重画（查询框换成新元素）
+      const submitted = await until(() => qgets.n >= q0 + 1);
+      await drain(qpage);
+      await age(qpage, 60000);
+      await reshow(qpage);
+      const relanded = await until(() => qgets.n >= q0 + 2, 4000);
+      await drain(qpage);
+      const qv = await lv(qpage);
+      qgets.off();
+      check("切回本页时让路：检索页的查询框里打着字——切回与网络恢复都不重验（主读不增）、打进去的字还在；提交之后（控件随重画换掉）切回照常重验",
+        qReady && afterFill === 0 && afterReshow === 0 && afterOnline === 0 && draftAfter === "没提交的草稿词" && submitted && relanded
+          && qgets.n - q0 === 2 && !qv.refetch && !qv.inert && qv.banner === "none",
+        JSON.stringify({ qReady, afterFill, afterReshow, afterOnline, draftAfter, submitted, relanded, gets: qgets.n - q0, ...qv }));
+      await qpage.context().close();
+
+      // Webhook 页：新建模态框（挂在 body 下、在页面主体之外）里打着字 → 切回：清单照常重验一遍，模态框与打进去的字都还在
+      const hpage = await newPage(browser, "visible-modal");
+      await hpage.goto(base + `/?token=${rootTok}`);
+      await hpage.waitForSelector(".lt-sider nav");
+      await hpage.goto(base + "/app/webhooks");
+      const hReady = await lvLoaded(hpage);
+      await drain(hpage);
+      const HGET = /\/api\/webhooks(\?|$)/;
+      const hgets = countGets(hpage, HGET);
+      const h0 = hgets.n;
+      await hpage.click("#btn-new");
+      const MURL = "dialog[open] input[name='url']";
+      const modalOpened = await hpage.waitForSelector(MURL, { timeout: 5000 }).then(() => true, () => false);
+      await hpage.fill(MURL, "https://example.test/hook-draft");
+      await age(hpage, 60000);
+      await reshow(hpage);
+      const hRelanded = await until(() => hgets.n >= h0 + 1, 4000);
+      await drain(hpage);
+      const modal = await hpage.evaluate((s) => ({ open: !!document.querySelector("dialog[open]"), value: document.querySelector(s)?.value ?? null }), MURL);
+      const hv = await lv(hpage);
+      hgets.off();
+      check("切回本页时重验：模态框里打着字不算草稿——Webhook 页打开新建模态框、在里面打字之后切回：清单重验一遍（主读恰多发一次），模态框还在、打进去的字还在",
+        hReady && modalOpened && hRelanded && hgets.n - h0 === 1 && modal.open && modal.value === "https://example.test/hook-draft"
+          && !hv.refetch && !hv.inert && hv.banner === "none",
+        JSON.stringify({ hReady, modalOpened, hRelanded, again: hgets.n - h0, modal, ...hv }));
+      await hpage.context().close();
+
+      // 记忆列表页：① 服务端的数据变了 → 切回：落地重画（列表带上新的一条、首行上的标记不在了）；② 重验答 500：旧行留屏、
+      // 原因进横幅、没有遮罩；刚失败过不重验
+      const cpage = await newPage(browser, "visible-changed");
+      await cpage.goto(base + `/?token=${rootTok}`);
+      await cpage.waitForSelector(".lt-sider nav");
+      await cpage.goto(base + "/app/memories");
+      const MGET = /\/api\/memories\?/;
+      const ROW1 = "#page-body table tbody tr";
+      const cReady = await lvLoaded(cpage);
+      await drain(cpage);
+      const cgets = countGets(cpage, MGET);
+      const c0 = cgets.n;
+      const rowMarked = await markEl(cpage, ROW1);
+      const TITLE = "切回时重验 · 服务端新写的一条";
+      const made = await mk(TITLE);
+      await age(cpage, 60000);
+      await reshow(cpage);
+      const cRelanded = await until(() => cgets.n >= c0 + 1, 4000);
+      await drain(cpage);
+      const cv = await lv(cpage);
+      const hasNew = await cpage.evaluate((s) => document.querySelector("#page-body")?.innerText.includes(s) ?? false, TITLE);
+      const rowKept = await marked(cpage, ROW1);
+      check("切回本页时重验：服务端的数据变了——落地重画：列表带上新的一条、离开前打在首行上的标记不在了、没有遮罩",
+        cReady && rowMarked && !!made && cRelanded && cgets.n - c0 === 1 && hasNew && !rowKept && !cv.refetch && !cv.inert && cv.busy === null
+          && cv.banner === "none" && cv.skeleton === 0,
+        JSON.stringify({ cReady, rowMarked, made: !!made, cRelanded, again: cgets.n - c0, hasNew, rowKept, ...cv }));
+      const c1 = cgets.n;
+      await markEl(cpage, ROW1);
+      allow4xx.add("/api/memories"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain，免得晚到的应答被记下
+      const undoFail = await failNext(cpage, MGET, 500, "重验失败探针");
+      await age(cpage, 60000);
+      await reshow(cpage);
+      const failSeen = await waitBanner(cpage, "重验失败探针");
+      await drain(cpage);
+      await undoFail();
+      allow4xx.delete("/api/memories");
+      const fv = await lv(cpage);
+      const rowStayed = await marked(cpage, ROW1);
+      const c2 = cgets.n;
+      await reshow(cpage); // 刚失败过：不重验
+      await until(() => cgets.n > c2, 600);
+      const retried = cgets.n - c2;
+      cgets.off();
+      check("切回本页时重验失败：旧行留屏（标记还在）、画面不动、原因进横幅、没有遮罩；刚失败过不重验",
+        failSeen && c2 - c1 === 1 && retried === 0 && rowStayed && fv.rows === cv.rows && !fv.refetch && !fv.inert && fv.busy === null
+          && fv.banner === "flex" && fv.bannerText === "HTTP 500 重验失败探针",
+        JSON.stringify({ failSeen, again: c2 - c1, retried, rowStayed, ...fv }));
+      await cpage.context().close();
+
+      // 记忆列表页：首次加载答 500 → 失败空态留在屏上；撤掉改写之后——刚失败不重试，把时钟拨旧再切回：清单读恰多发一次、行出来了
+      const fpage = await newPage(browser, "visible-retry");
+      await fpage.goto(base + `/?token=${rootTok}`);
+      await fpage.waitForSelector(".lt-sider nav");
+      allow4xx.add("/api/memories"); // 同上：故意触发的首载 500
+      const undoBoot = await failGets(fpage, MGET, 500, "首载失败探针");
+      await fpage.goto(base + "/app/memories");
+      const bootFailed = await waitBanner(fpage, "首载失败探针");
+      const f0v = await lv(fpage);
+      await drain(fpage);
+      await undoBoot();
+      allow4xx.delete("/api/memories");
+      const fgets = countGets(fpage, MGET);
+      const f0 = fgets.n;
+      await reshow(fpage); // 刚失败过：不重试
+      await until(() => fgets.n > f0, 600);
+      const retriedEarly = fgets.n - f0;
+      await age(fpage, 60000);
+      await reshow(fpage);
+      const healed = await until(() => fgets.n >= f0 + 1, 4000);
+      await lvLoaded(fpage);
+      await drain(fpage);
+      const hv2 = await lv(fpage);
+      fgets.off();
+      check("切回本页时重验：首次加载失败的页面自愈——失败空态留在屏上；刚失败不重试，过了陈旧度切回：清单读恰多发一次、行出来了、横幅收起、没有骨架",
+        bootFailed && f0v.empty === "加载失败" && f0v.skeleton === 0 && retriedEarly === 0 && healed && fgets.n - f0 === 1 && hv2.rows > 0
+          && hv2.empty === null && hv2.skeleton === 0 && hv2.spinmask === 0 && hv2.banner === "none" && !hv2.refetch,
+        JSON.stringify({ bootFailed, first: f0v, retriedEarly, healed, gets: fgets.n - f0, ...hv2 }));
+      await fpage.context().close();
     }
 
     await lpage.context().close();
