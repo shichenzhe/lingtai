@@ -604,6 +604,7 @@ module.exports = async (ctx) => {
       await ppage.fill(INPUT, DRAFT); // fill 之后焦点在这个输入框里
       const draftBefore = await draftOf();
       const focusBefore = await focusIn();
+      // 恢复时外壳也在同一条路径上读一次（回到本页探一次身份面，排在页面主读之后）：下面数的是「页面主读一条 + 外壳一条」
       const gets = countGets(ppage, /\/api\/me\/profile/);
       const hold = await holdNext(ppage, "/api/me/profile");
       await restore(ppage);
@@ -629,7 +630,7 @@ module.exports = async (ctx) => {
       await hold.undo();
       gets.off();
       check("恢复后重验走后台：个人设置页——persisted: true 之后重读被扣住时旧档案（编辑表单卡）留在屏上、没有遮罩、不置 inert（不是骨架）；放行之后数据没变、落地不重画",
-        ready && before.rows > 0 && held && gets.n === 1 && formDuring && !during.refetch && !during.inert && during.busy === null
+        ready && before.rows > 0 && held && gets.n === 2 && formDuring && !during.refetch && !during.inert && during.busy === null
           && during.skeleton === 0 && draftDuring === DRAFT && !after.refetch && !after.inert && after.busy === null
           && after.skeleton === 0 && after.rows === before.rows && after.banner === "none",
         JSON.stringify({ ready, held, gets: gets.n, formDuring, before: brief(before), during, after: brief(after) }));
@@ -1023,7 +1024,7 @@ module.exports = async (ctx) => {
           run_id: `ui-run-${n}`, started_at: "2026-12-25T08:00:00Z", ended_at: "2026-12-25T08:00:03Z", pass_count: passCount,
           passes: Array.from({ length: passCount }, (_, i) => ({ kind: i % 2 ? "dream.entity" : "dream.encode", at: `2026-12-25T08:00:0${i}Z`, payload: {} })),
         });
-        const rxs = /\/api\/stats(\?|$)/;
+        const rxs = /\/api\/stats(\?|$)/; // 统计页的主读与侧栏角标同路径：恢复时角标也读一次（排在页面主读之后）——下面数「主读一条 + 外壳一条」
         const list = await stubGets(stpage, /\/api\/dream\/runs(\?|$)/, [run("aaaa", 2)]);
         const detail = await stubGets(stpage, /\/api\/dream\/runs\/[^/?]+$/, run("aaaa", 2));
         const view = () => rowView(stpage, ROW);
@@ -1052,7 +1053,7 @@ module.exports = async (ctx) => {
           const after = await view();
           gets.off();
           check("恢复重验走后台：统计页——展开一个 run 之后恢复，数据没变：页面主体没有重画、展开行还在且明细不重取；点同一行一次即收起",
-            ready && before.rows === 1 && expandedOk && markedBefore && resent && gets.n === 1 && same.detail && !same.spin && !same.refetch
+            ready && before.rows === 1 && expandedOk && markedBefore && resent && gets.n === 2 && same.detail && !same.spin && !same.refetch
               && !same.inert && same.busy === null && same.banner === "none" && stillMarked && clicked && !after.detail
               && detail.s.reads === d0 && !after.refetch,
             JSON.stringify({ ready, before, expandedOk, markedBefore, gets: gets.n, resent, same, stillMarked, clicked, after, detailReads: detail.s.reads - d0 }));
@@ -1069,7 +1070,7 @@ module.exports = async (ctx) => {
           const stillMarked = await marked(stpage, TOP);
           gets.off();
           check("恢复重验走后台：统计页——run 列表变了（多了一个 run）：落地重画之后展开行收起、runs 段带上新的行",
-            ready && expandedOk && markedBefore && resent && gets.n === 1 && v.rows === 2 && !v.detail && !stillMarked
+            ready && expandedOk && markedBefore && resent && gets.n === 2 && v.rows === 2 && !v.detail && !stillMarked
               && !v.refetch && !v.inert && v.busy === null && v.banner === "none",
             JSON.stringify({ ready, expandedOk, markedBefore, gets: gets.n, resent, stillMarked, ...v }));
         }
@@ -1410,7 +1411,7 @@ module.exports = async (ctx) => {
             await bpage.goBack({ waitUntil: "commit", timeout: 8000 }).catch(() => {});
             back1 = await atPath("/app/memories");
             await drain(bpage);
-            pgets = countGets(bpage, /\/api\/me\/profile/);
+            pgets = countGets(bpage, /\/api\/me\/profile/); // 页面主读一条 + 外壳回到本页探身份面一条
             await bpage.goForward({ waitUntil: "commit", timeout: 8000 }).catch(() => {});
             fwd2 = await shownAgain();
             await drain(bpage);
@@ -1422,7 +1423,7 @@ module.exports = async (ctx) => {
             await atPath("/app/memories");
           }
           check(N1B,
-            fwd1 && back1 && fwd2 && pgets.n === 1 && draftAfter === DRAFT
+            fwd1 && back1 && fwd2 && pgets.n === 2 && draftAfter === DRAFT
               && !pv.refetch && !pv.inert && pv.skeleton === 0 && pv.banner === "none",
             JSON.stringify({ fwd1, back1, fwd2, gets: pgets.n, draftAfter, focusAfter, ...pv }));
 
@@ -1430,6 +1431,7 @@ module.exports = async (ctx) => {
           // 再答 401、再去登录页（修前停在这一帧上：遮罩不撤、点不动）
           allow4xx.add("/api/memories");
           allow4xx.add("/api/stats");
+          allow4xx.add("/api/me/profile"); // 恢复时外壳也探一次身份面（common.js 的 shellReturn）——清了 cookie，这一条同样答 401
           await bpage.context().clearCookies();
           await bpage.evaluate(() => { document.querySelector("#filter-form").requestSubmit(); });
           const landed = await bpage.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 }).then(() => true, () => false);
@@ -1441,6 +1443,7 @@ module.exports = async (ctx) => {
           await drain(bpage);
           allow4xx.delete("/api/memories");
           allow4xx.delete("/api/stats");
+          allow4xx.delete("/api/me/profile");
           gets2.off();
           check(N2,
             landed && shown2 && again && gets2.n === 1,
@@ -1561,6 +1564,9 @@ module.exports = async (ctx) => {
       await vpage.waitForSelector(".lt-sider nav");
       const FIRST = "#page-body > *";
       const AGAIN = { review: 2 }; // 恢复之后主读重发几条：缺省一条；审核页一次加载读两段
+      // 外壳在回到本页时也读（common.js 的 init：恢复必刷审核角标、必探一次身份面；切回时距上一次读满 5 秒才读）——统计页与个人
+      // 设置页的主读和它们是同一条路径。[恢复, 落地未到 5 秒切回, 过了之后切回] 时外壳另读几条
+      const SHELL = { stats: [1, 0, 1], profile: [1, 0, 1] };
       for (const [name, route, main] of P17) {
         const gets = countGets(vpage, main); // 首载先数一遍（只记读数：侧栏角标、身份探测会让首载比恢复多读——stats / profile）
         await vpage.goto(base + route);
@@ -1569,33 +1575,277 @@ module.exports = async (ctx) => {
         const first = gets.n; // 别叫 base——那是 harness 的站点地址
         const markedBefore = await markEl(vpage, FIRST);
         await restore(vpage);
-        const relanded = await until(() => gets.n >= first + (AGAIN[name] ?? 1));
+        const want = (AGAIN[name] ?? 1) + (SHELL[name]?.[0] ?? 0); // 主读几条 + 外壳几条：先等这些读都发出去，落地靠 drain
+        const relanded = await until(() => gets.n >= first + want);
         await drain(vpage);
         const stillMarked = await marked(vpage, FIRST);
         const v = await lv(vpage);
         check(`恢复重验走后台：${name}——主读恰重发一遍、数据没变、页面主体没有重画（没有遮罩、不置 inert、没有横幅）`,
-          ready && markedBefore && relanded && gets.n - first === (AGAIN[name] ?? 1) && stillMarked && !v.refetch && !v.inert && v.busy === null
+          ready && markedBefore && relanded && gets.n - first === want && stillMarked && !v.refetch && !v.inert && v.busy === null
             && v.skeleton === 0 && v.banner === "none",
           JSON.stringify({ ready, markedBefore, first, again: gets.n - first, relanded, stillMarked, ...v }));
         // 切回本页（合成 visibilitychange）：落地未到 5 秒不重验；把时钟拨旧之后重验一遍，口径同恢复那一条。这一份文档里的时钟
         // 还没拨过（每一页都是新文档）
         const base2 = gets.n;
         await reshow(vpage);
-        await until(() => gets.n > base2, 600);
+        await until(() => gets.n >= base2 + 1 + (SHELL[name]?.[1] ?? 0), 600);
         const freshReads = gets.n - base2;
         await age(vpage, 60000);
         await reshow(vpage);
-        const relanded2 = await until(() => gets.n >= base2 + (AGAIN[name] ?? 1), 4000);
+        const want2 = (AGAIN[name] ?? 1) + (SHELL[name]?.[2] ?? 0);
+        const relanded2 = await until(() => gets.n >= base2 + want2, 4000);
         await drain(vpage);
         const stillMarked2 = await marked(vpage, FIRST);
         const v2 = await lv(vpage);
         gets.off();
         check(`切回本页时重验：${name}——落地未到 5 秒不重验；过了之后切回：主读恰重发一遍、数据没变、页面主体没有重画（没有遮罩、不置 inert、没有横幅）`,
-          freshReads === 0 && relanded2 && gets.n - base2 === (AGAIN[name] ?? 1) && stillMarked2 && !v2.refetch && !v2.inert && v2.busy === null
+          freshReads === (SHELL[name]?.[1] ?? 0) && relanded2 && gets.n - base2 === want2 && stillMarked2 && !v2.refetch && !v2.inert && v2.busy === null
             && v2.skeleton === 0 && v2.banner === "none",
           JSON.stringify({ freshReads, again: gets.n - base2, relanded2, stillMarked2, ...v2 }));
       }
       await vpage.context().close();
+    // ---- 外壳的切回即刷（common.js 的 init）：回到本页时审核角标、身份面、语言与主题跟上 ----
+    // 三个触发面与页面主体的重验同款：恢复（带 persisted 的 pageshow）必刷角标、必探一次身份面；切回（visibilitychange 到可见）按陈旧度；
+    // 网络恢复（online）只补读角标。身份面探得出「确实换了」才整页重载；语言在别处切过整页重载；主题就地重套。这一块用真实的外壳：
+    // 角标与身份面那两条读用替身接住（装在页面加载之前、应答随时换），期望按「建文档时各读一次 + 回到本页时读几次」数。重载与否看
+    // 页面上的标记（window.__shellMark）在不在——重载之后是一份新文档
+    {
+      const RXS = /\/api\/stats(\?|$)/, RXP = /\/api\/me\/profile(\?|$)/;
+      const me = (username, isSuper = true, displayName = null) => ({ username, display_name: displayName, email: null, created_at: null, disabled_at: null, is_super: isSuper, has_profile: true });
+      const statsBody = (pending) => ({ memories: { by_status: { pending } }, invalidation: { conflict_open: 0 } });
+      // 一个路径上的 GET 用 make() 此刻给的应答回（status + body；非 GET 原样放行）；读过几次 = bag.reads
+      const reply = async (pg, rx, make) => {
+        const bag = { reads: 0 };
+        const handler = (route) => {
+          if (route.request().method() !== "GET") return route.continue();
+          bag.reads += 1;
+          const r = make();
+          return route.fulfill({ status: r.status, contentType: "application/json", body: JSON.stringify(r.body) });
+        };
+        await pg.route(rx, handler);
+        return { bag, undo: () => pg.unroute(rx, handler) };
+      };
+      const badge = (pg) => pg.evaluate(() => { const el = document.getElementById("nav-badge-review"); return { text: el?.textContent ?? null, hidden: el?.hidden ?? null }; });
+      const theme = (pg) => pg.evaluate(() => document.documentElement.dataset.bsTheme ?? null);
+      const htmlLang = (pg) => pg.evaluate(() => document.documentElement.lang);
+      const hasAdmin = (pg) => pg.evaluate(() => !!document.querySelector('.lt-sider nav a[href="/app/users"]'));
+      const hasProfileEntry = (pg) => pg.evaluate(() => !!document.querySelector('.lt-sider nav a[href="/app/profile"]'));
+      const mark = (pg) => pg.evaluate(() => { window.__shellMark = "old document"; });
+      const kept = (pg) => pg.evaluate(() => window.__shellMark === "old document");
+      // 重载之后：新文档落成（标记没了、外壳与页面主体就位）并等读落定；限时不成立回 false（没有重载）
+      const reloaded = async (pg) => {
+        const ok = await pg.waitForFunction(() => !window.__shellMark && !!document.querySelector(".lt-sider nav") && !!document.querySelector("#page-body")?.children.length, null, { timeout: 8000 }).then(() => true, () => false);
+        await drain(pg);
+        return ok;
+      };
+      // 等某条路径上比 n0 多读 n 次；限时不成立回 false
+      const moreReads = (bag, n0, n) => until(() => bag.reads >= n0 + n, 4000);
+      let pending = 5, who = me("root"), profStatus = 200;
+      const sh = await newPage(browser, "shell-return");
+      const st = await reply(sh, RXS, () => ({ status: 200, body: statsBody(pending) }));
+      const pr = await reply(sh, RXP, () => ({ status: profStatus, body: who }));
+      await sh.goto(base + `/?token=${rootTok}`);
+      await sh.waitForSelector(".lt-sider nav");
+      await drain(sh);
+      const s0 = st.bag.reads, p0 = pr.bag.reads;
+      await sh.goto(base + "/app/memories");
+      const ready = await lvLoaded(sh);
+      await drain(sh);
+      const b5 = await badge(sh);
+      check("外壳·首载：角标与身份面各读一次（首次加载的 pageshow 不带 persisted，不算回到本页）",
+        ready && st.bag.reads - s0 === 1 && pr.bag.reads - p0 === 1 && b5.text === "5" && b5.hidden === false,
+        JSON.stringify({ ready, stats: st.bag.reads - s0, profile: pr.bag.reads - p0, badge: b5 }));
+
+      // 角标：恢复必读、换成新值，文档不重载
+      pending = 7;
+      const c0 = st.bag.reads;
+      await mark(sh);
+      await restore(sh);
+      const got = await moreReads(st.bag, c0, 1);
+      await drain(sh);
+      const b7 = await badge(sh), kept7 = await kept(sh);
+      check("外壳·恢复即刷角标：persisted 的 pageshow 之后角标再读一次（不等 30 秒轮询）、换成新值；文档还是原来那一份",
+        got && st.bag.reads - c0 === 1 && b7.text === "7" && b7.hidden === false && kept7,
+        JSON.stringify({ got, reads: st.bag.reads - c0, badge: b7, kept: kept7 }));
+      // 切回：上一次读未到 5 秒不读；过了之后读
+      const c1 = st.bag.reads;
+      await reshow(sh);
+      await until(() => st.bag.reads > c1, 600);
+      const fresh = st.bag.reads - c1;
+      pending = 9;
+      await age(sh, 60000);
+      await mark(sh);
+      await reshow(sh);
+      const got2 = await moreReads(st.bag, c1, 1);
+      await drain(sh);
+      const b9 = await badge(sh), kept9 = await kept(sh);
+      check("外壳·切回即刷角标：上一次读未到 5 秒不读；过了之后切回再读一次（不等 30 秒轮询）",
+        fresh === 0 && got2 && st.bag.reads - c1 === 1 && b9.text === "9" && kept9,
+        JSON.stringify({ fresh, got2, reads: st.bag.reads - c1, badge: b9, kept: kept9 }));
+      // 变不可见不读；网络恢复读
+      const c2 = st.bag.reads;
+      await reshow(sh, "hidden");
+      await until(() => st.bag.reads > c2, 600);
+      const hiddenReads = st.bag.reads - c2;
+      pending = 11;
+      await age(sh, 60000);
+      await backOnline(sh);
+      const got3 = await moreReads(st.bag, c2, 1);
+      await drain(sh);
+      const b11 = await badge(sh), kept11 = await kept(sh);
+      check("外壳·变不可见不读角标；网络恢复时再读一次",
+        hiddenReads === 0 && got3 && st.bag.reads - c2 === 1 && b11.text === "11" && kept11,
+        JSON.stringify({ hiddenReads, got3, reads: st.bag.reads - c2, badge: b11, kept: kept11 }));
+
+      // 身份面：恢复时再探一次——同一个人（只是显示名变了）不重载
+      who = me("root", true, "改过的显示名");
+      const p1 = pr.bag.reads;
+      await mark(sh);
+      await restore(sh);
+      const probed = await moreReads(pr.bag, p1, 1);
+      await drain(sh);
+      const kept1 = await kept(sh);
+      check("外壳·恢复时再探一次身份面：还是同一个人（只是显示名变了）——重读一次、不重载",
+        probed && pr.bag.reads - p1 === 1 && kept1,
+        JSON.stringify({ probed, reads: pr.bag.reads - p1, kept: kept1 }));
+      // 换了人：整页重载，落在同一路径（这一次读两条：回到本页探的一次 + 新文档建文档时探的一次）
+      who = me("someone-else");
+      const p2 = pr.bag.reads;
+      await mark(sh);
+      await restore(sh);
+      const re1 = await reloaded(sh);
+      const path1 = new URL(sh.url()).pathname, kept2 = await kept(sh);
+      check("外壳·恢复时换了人：整页重载，落在同一路径（这一次读两条：回到本页探的一次 + 新文档建文档时探的一次）",
+        re1 && path1 === "/app/memories" && pr.bag.reads - p2 === 2 && !kept2,
+        JSON.stringify({ reloaded: re1, path: path1, reads: pr.bag.reads - p2 }));
+      // 权限面变了：整页重载，侧栏的管理入口按新身份裁掉；变回来入口回来
+      const adminBefore = await hasAdmin(sh);
+      who = me("someone-else", false);
+      const p3 = pr.bag.reads;
+      await mark(sh);
+      await restore(sh);
+      const re2 = await reloaded(sh);
+      const adminAfter = await hasAdmin(sh);
+      check("外壳·恢复时权限面变了（超管变成普通用户）：整页重载，侧栏的管理入口按新身份裁掉",
+        adminBefore && re2 && !adminAfter && pr.bag.reads - p3 === 2,
+        JSON.stringify({ adminBefore, reloaded: re2, adminAfter, reads: pr.bag.reads - p3 }));
+      who = me("someone-else", true);
+      const p4 = pr.bag.reads;
+      await mark(sh);
+      await restore(sh);
+      const re3 = await reloaded(sh);
+      const adminBack = await hasAdmin(sh);
+      check("外壳·恢复时权限面变回来（普通用户变成超管）：整页重载，管理入口回来",
+        re3 && adminBack && pr.bag.reads - p4 === 2,
+        JSON.stringify({ reloaded: re3, adminBack, reads: pr.bag.reads - p4 }));
+      // 探不出结论（档案读答 500）：不重载、侧栏照旧
+      allow4xx.add("/api/me/profile"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      profStatus = 500;
+      const p5 = pr.bag.reads;
+      await mark(sh);
+      await restore(sh);
+      const probed5 = await moreReads(pr.bag, p5, 1);
+      await drain(sh);
+      const kept5 = await kept(sh), admin5 = await hasAdmin(sh);
+      profStatus = 200;
+      allow4xx.delete("/api/me/profile");
+      check("外壳·恢复时身份面探不出结论（档案读答 500）：不重载、侧栏照旧",
+        probed5 && pr.bag.reads - p5 === 1 && kept5 && admin5,
+        JSON.stringify({ probed5, reads: pr.bag.reads - p5, kept: kept5, admin: admin5 }));
+      // 切回时也探身份面：上一次探未到 5 秒不探；过了之后切回，换了人同样整页重载
+      const p6 = pr.bag.reads;
+      await reshow(sh);
+      await until(() => pr.bag.reads > p6, 600);
+      const freshId = pr.bag.reads - p6;
+      who = me("third-person");
+      await age(sh, 60000);
+      await mark(sh);
+      await reshow(sh);
+      const re4 = await reloaded(sh);
+      const kept6 = await kept(sh);
+      check("外壳·切回时也探身份面：上一次探未到 5 秒不探；过了之后切回，换了人同样整页重载",
+        freshId === 0 && re4 && !kept6,
+        JSON.stringify({ freshId, reloaded: re4, kept: kept6 }));
+      // 信任态（鉴权关闭的形态）变成了有登录身份：整页重载，「个人设置」入口回来。另一份文档：建文档时档案读答 401
+      const sh2 = await newPage(browser, "shell-trust-return");
+      let profStatus2 = 401;
+      const pr2 = await reply(sh2, RXP, () => ({ status: profStatus2, body: me("root") }));
+      allow4xx.add("/api/me/profile"); // 这一份文档建文档时档案读就是 401（合成信任态）
+      await sh2.goto(base + `/?token=${rootTok}`);
+      await sh2.waitForSelector(".lt-sider nav");
+      await sh2.goto(base + "/app/memories");
+      const ready2 = await lvLoaded(sh2);
+      await drain(sh2);
+      allow4xx.delete("/api/me/profile");
+      const entryBefore = await hasProfileEntry(sh2);
+      profStatus2 = 200;
+      await mark(sh2);
+      await restore(sh2);
+      const re5 = await reloaded(sh2);
+      const entryAfter = await hasProfileEntry(sh2), kept7b = await kept(sh2);
+      check("外壳·恢复时信任态变成了有登录身份：整页重载，「个人设置」入口回来",
+        ready2 && !entryBefore && re5 && entryAfter && !kept7b,
+        JSON.stringify({ ready2, entryBefore, reloaded: re5, entryAfter }));
+      await sh2.context().close();
+      // 同一轮里先切回再恢复（真实恢复的事件顺序）：两个触发算同一次——角标与身份面各读一次。时钟先拨旧：不并的话切回那次也会各发一条
+      const c3 = st.bag.reads, p7 = pr.bag.reads;
+      await age(sh, 60000);
+      await mark(sh);
+      await sh.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete document.visibilityState;
+        dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+      const both = await until(() => st.bag.reads >= c3 + 1 && pr.bag.reads >= p7 + 1, 4000);
+      await drain(sh);
+      const kept8 = await kept(sh);
+      check("外壳·同一轮里先切回再恢复（真实恢复的事件顺序）：两个触发算同一次——角标与身份面各读一次",
+        both && st.bag.reads - c3 === 1 && pr.bag.reads - p7 === 1 && kept8,
+        JSON.stringify({ both, stats: st.bag.reads - c3, profile: pr.bag.reads - p7, kept: kept8 }));
+
+      // 语言在别处切过：恢复与切回都整页重载，新文档按新语言建（上下文是 zh-CN、建文档时没有 cookie：建文档时是 zh）
+      const lang0 = await htmlLang(sh);
+      await sh.evaluate(() => { document.cookie = "lt-lang=en; path=/; max-age=31536000; samesite=lax"; });
+      await mark(sh);
+      await restore(sh);
+      const re6 = await reloaded(sh);
+      const lang1 = await htmlLang(sh), kept9b = await kept(sh);
+      check("外壳·恢复时语言在别处切过：整页重载，新文档按新语言建",
+        lang0 === "zh" && re6 && lang1 === "en" && !kept9b,
+        JSON.stringify({ lang0, reloaded: re6, lang1 }));
+      await sh.evaluate(() => { document.cookie = "lt-lang=zh; path=/; max-age=31536000; samesite=lax"; });
+      await mark(sh);
+      await reshow(sh);
+      const re7 = await reloaded(sh);
+      const lang2 = await htmlLang(sh), kept10 = await kept(sh);
+      check("外壳·切回时语言在别处切过：同样整页重载，新文档按新语言建",
+        re7 && lang2 === "zh" && !kept10,
+        JSON.stringify({ reloaded: re7, lang2 }));
+
+      // 主题在别处切过：恢复与切回都就地重套、不重载
+      await sh.evaluate(() => { localStorage.setItem("lt-theme", "dark"); });
+      await mark(sh);
+      await restore(sh);
+      await drain(sh);
+      const t1 = await theme(sh), keptT = await kept(sh);
+      check("外壳·恢复时主题在别处切过：就地重套、不重载",
+        t1 === "dark" && keptT,
+        JSON.stringify({ theme: t1, kept: keptT }));
+      // 切回那一条换成「当前套着的另一档」：修前这一份文档一直是浅色，写死浅色的话修前也绿、分不出（修前红第一遍 16 条里只有它没红）
+      const cur = await theme(sh);
+      const next = cur === "dark" ? "light" : "dark";
+      await sh.evaluate((v) => { localStorage.setItem("lt-theme", v); }, next);
+      await mark(sh);
+      await reshow(sh);
+      await drain(sh);
+      const t2 = await theme(sh), keptT2 = await kept(sh);
+      check("外壳·切回时主题在别处切过：同样就地重套、不重载",
+        cur === "dark" && t2 === "light" && keptT2,
+        JSON.stringify({ before: cur, theme: t2, kept: keptT2 }));
+      await sh.context().close();
+    }
+
     }
 
     // K1 助手级时序矩阵（后台重验那一面）：真实浏览器里直接 import common.js 的 load 与 refetchOnReturn——state 与 render 是替身，

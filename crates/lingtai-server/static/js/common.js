@@ -505,9 +505,14 @@ export function alertHost() {
 /* ---------- 审核 MENU badge（M107/R7-C） ---------- */
 /* 数据源 = /api/stats 现有键（memories.by_status.pending +
    invalidation.conflict_open，零后端改动）；30s 轮询 + 页面可见门
-   （不可见跳 fetch——业界默认）；失败静默（badge 保持旧值不刷错）。 */
-async function refreshReviewBadge() {
+   （不可见跳 fetch——业界默认）；失败静默（badge 保持旧值不刷错）。
+   回到本页另读一次（init 的 shellReturn）：恢复必读，切回 / 网络恢复
+   按陈旧度。 */
+let badgeAt = 0; // 上一次读角标起读的时刻：建文档、轮询、恢复、切回、网络恢复都算
+async function refreshReviewBadge(force = false) {
   if (document.visibilityState !== "visible") return;
+  if (!force && Date.now() - badgeAt < STALE_MS) return;
+  badgeAt = Date.now();
   try {
     const s = await api("/api/stats");
     const pending = s?.memories?.by_status?.pending ?? 0;
@@ -522,7 +527,7 @@ async function refreshReviewBadge() {
 }
 
 function startReviewBadge() {
-  refreshReviewBadge();
+  refreshReviewBadge(true); // 角标此刻还没有值
   setInterval(refreshReviewBadge, 30000);
 }
 
@@ -596,6 +601,21 @@ function trimMenuForRole(isSuper) {
 
 // 无自助面形态（鉴权关闭的信任态）：摘掉「个人设置」入口——没有登录身份
 // 就没有「本人」，该页只剩说明。DOM 与 MENU 数组双同步（palette 重读数组）。
+
+// 探一次身份面（建文档时与回到本页时各探）：原生 fetch 而非 api()——api() 的 401 分支跳 /login，而 401 在这里有
+// 正常形态：鉴权关闭的信任态无身份（本端点恒 401，且该形态下 /login 是 404）。401 时再探 /api/stats（身份无关的
+// 已认证全局门）：匿名可读 = 鉴权关闭 → off；401 = 会话已失效 → gone；其余失败一律 unknown（信任态全显，降级铁则）
+const probeSelfFace = async () => {
+  try {
+    const r = await fetch("/api/me/profile", { credentials: "same-origin" });
+    if (r.ok) return { face: "on", profile: await r.json() };
+    if (r.status !== 401) return { face: "unknown" };
+    const s = await fetch("/api/stats", { credentials: "same-origin" });
+    return s.ok ? { face: "off" } : { face: s.status === 401 ? "gone" : "unknown" };
+  } catch {
+    return { face: "unknown" };
+  }
+};
 function hideProfileEntry() {
   document.querySelector('.lt-sider nav a[href="/app/profile"]')?.remove();
   const i = MENU.findIndex((m) => m[0] === "/app/profile");
@@ -652,30 +672,61 @@ export function init(opts = {}) {
   initI18n();
   startReviewBadge();
   installPalette(); // 全局命令面板（M112/R7-H）：任意页面 Cmd/Ctrl+K 唤起
-  // 自助面可用性（异步不阻塞骨架；profile 取一次裁管理组）。原生 fetch 而非
-  // api()——api() 的 401 分支跳 /login，而 401 在这里有正常形态：鉴权关闭的
-  // 信任态无身份（本端点恒 401，且该形态下 /login 是 404）。401 时再探
-  // /api/stats（身份无关的已认证全局门）：匿名可读 = 鉴权关闭 → 摘「个人
-  // 设置」入口；401 = 会话已失效 → 静默（后续 api() 调用自会分流）。其余
-  // 失败 / 缺席键一律静默 = 信任态全显（降级铁则）。
+  // 自助面可用性（异步不阻塞骨架；profile 取一次裁管理组）。探测在 probeSelfFace 里——建文档时与回到本页时各探一次；
+  // 结论的分流在这里：on → 记档案、按 is_super 裁管理组；off → 摘「个人设置」入口；gone / unknown → 静默
+  // （后续 api() 调用自会分流）；缺席键不裁 = 信任态全显（降级铁则）。
   let profile = null; // /api/me/profile 的档案（已登录身份才有）
-  const selfFace = fetch("/api/me/profile", { credentials: "same-origin" })
-    .then(async (r) => {
-      if (r.ok) {
-        const p = await r.json();
+  let face = "unknown"; let faceAt = Date.now(); // 建文档时探到的身份面结论；上一次探身份面起读的时刻
+  const selfFace = probeSelfFace()
+    .then(({ face: got, profile: p }) => {
+      if (got === "on") {
         profile = p;
         if (typeof p?.is_super === "boolean") trimMenuForRole(p.is_super);
-        return "on";
-      }
-      if (r.status !== 401) return "unknown";
-      const s = await fetch("/api/stats", { credentials: "same-origin" });
-      if (s.ok) {
+      } else if (got === "off") {
         hideProfileEntry();
-        return "off";
       }
-      return s.status === 401 ? "gone" : "unknown";
+      face = got;
+      return got;
     })
     .catch(() => "unknown");
+
+  // 回到本页时外壳跟上——三个触发面与页面主体的重验同款（refetchOnReturn）。恢复出来的文档是离开前那一帧：
+  //   · 语言在别处切过 → 整页重载（t() 现读 cookie：不重载，之后每一次重画都是新语言、外壳还是旧的）；
+  //   · 主题 → 按 localStorage 就地重套（跟随系统那一档顺带重看系统配色）；
+  //   · 身份面 → 再探一次，探到有登录身份且与建文档时不同（换了人 / 权限面变了 / 信任态变成了有登录身份）才整页重载
+  //     （侧栏按权限裁过，摘掉的入口接不回来）；探不出结论不动——会话失效时页面自己的重验读会分流到登录页；
+  //   · 审核角标 → 另读一次。
+  // 切回标签页时同样核一遍：语言与主题不用读网络；角标与身份面距上一次读满 STALE_MS 才读。两条读排到下一个任务、同一轮里
+  // 接连到的触发并成一次（真实恢复先 visibilitychange 再 pageshow）：页面的重验读先发，同一次回来不重复读。
+  const builtLang = lang();
+  const checkIdentity = () => {
+    if (face === "unknown") return;
+    const built = face;
+    faceAt = Date.now();
+    probeSelfFace().then(({ face: now, profile: p }) => {
+      if (now !== "on") return;
+      if (built === "on" && p?.username === profile?.username && p?.is_super === profile?.is_super) { profile = p; return; }
+      location.reload();
+    }).catch(() => { /* 静默：下一次回到本页再探 */ });
+  };
+  let returnTimer = null; let returnForce = false; // 待执行的那一次回到本页；它是不是「必读」的那一次
+  const shellReturn = (force) => {
+    if (lang() !== builtLang) { location.reload(); return; }
+    applyTheme(localStorage.getItem(THEME_KEY) ?? "auto");
+    returnForce = returnForce || force;
+    if (returnTimer === null) {
+      returnTimer = setTimeout(() => {
+        returnTimer = null;
+        const forced = returnForce;
+        returnForce = false;
+        refreshReviewBadge(forced);
+        if (forced || Date.now() - faceAt >= STALE_MS) checkIdentity();
+      }, 0);
+    }
+  };
+  addEventListener("pageshow", (e) => { if (e.persisted) shellReturn(true); });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") shellReturn(false); });
+  addEventListener("online", () => { if (document.visibilityState === "visible") setTimeout(() => refreshReviewBadge(), 0); });
 
   // 动作包装：开头清横幅；fn 抛出就把原因写进横幅（页面取数走 load）
   const guard = async (fn, okMsg) => {

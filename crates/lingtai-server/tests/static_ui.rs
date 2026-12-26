@@ -3395,3 +3395,114 @@ fn page_scripts_have_no_empty_branch_bodies() {
         offenders.join("、")
     );
 }
+/// 外壳在回到本页时跟上（`common.js` 的 `init`）：恢复必读角标、必探一次身份面；切回与网络恢复按陈旧度 / 可见门补读；恢复与切回时
+/// 语言在别处切过就整页重载、主题就地重套；身份面探到 `on` 且与建文档时不同才整页重载；两条读排到下一个任务、同一轮里接连到的触发
+/// 并成一次。深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二——只钉改变行为的字面，行为由页面套件验（「外壳·」十六条）。
+#[test]
+fn a_shell_refreshes_on_return() {
+    fn body<'a>(common: &'a str, from: &str, upto: &str) -> &'a str {
+        let i = common
+            .find(from)
+            .unwrap_or_else(|| panic!("common.js 应有 {from}"));
+        let s = &common[i..];
+        let j = s
+            .find(upto)
+            .unwrap_or_else(|| panic!("{from} 之后应有 {upto}"));
+        &s[..j + upto.len()]
+    }
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    // 三个监听各登记一次、各带各的门；角标只有必读那一次不看陈旧度
+    for (what, marker) in [
+        (
+            "恢复只认带 persisted 的 pageshow，必读必探",
+            "addEventListener(\"pageshow\", (e) => { if (e.persisted) shellReturn(true); });\n",
+        ),
+        (
+            "切回只认变可见，按陈旧度",
+            "document.addEventListener(\"visibilitychange\", () => { if (document.visibilityState === \"visible\") shellReturn(false); });\n",
+        ),
+        (
+            "网络恢复只补读角标，可见才读",
+            "addEventListener(\"online\", () => { if (document.visibilityState === \"visible\") setTimeout(() => refreshReviewBadge(), 0); });\n",
+        ),
+        (
+            "角标的陈旧度：只有必读那一次不看",
+            "if (!force && Date.now() - badgeAt < STALE_MS) return;\n",
+        ),
+        (
+            "建文档那一次必读（不钉行尾——那一行后面带一句注释）",
+            "refreshReviewBadge(true);",
+        ),
+    ] {
+        assert_eq!(
+            common.matches(marker).count(),
+            1,
+            "{what}（字面标记：改写时同步这里）"
+        );
+    }
+    // 语言变了才重载；主题重套；两条读排到下一个任务，同一轮里接连到的触发并进同一个待执行的槽
+    let shell_return = body(&common, "const shellReturn = (force) => {", "\n  };\n");
+    for marker in [
+        "if (lang() !== builtLang) { location.reload(); return; }\n",
+        "applyTheme(localStorage.getItem(THEME_KEY) ?? \"auto\");\n",
+        "returnForce = returnForce || force;\n",
+        "if (returnTimer === null) {\n",
+        "returnTimer = setTimeout(() => {\n",
+        "returnTimer = null;\n",
+        "const forced = returnForce;\n",
+        "refreshReviewBadge(forced);\n",
+        "if (forced || Date.now() - faceAt >= STALE_MS) checkIdentity();\n",
+    ] {
+        assert!(
+            shell_return.contains(marker),
+            "shellReturn 缺 {marker:?}（字面标记：改写时同步这里）"
+        );
+    }
+    assert_eq!(
+        shell_return.matches("location.reload()").count(),
+        1,
+        "shellReturn 里的整页重载只有语言那一次"
+    );
+    // 身份面：建文档时没探出结论不比；探到 on 且（换了人 / 权限面变了 / 建文档时不是 on）才重载；探不出结论不动
+    let identity = body(&common, "const checkIdentity = () => {", "\n  };\n");
+    for marker in [
+        "if (face === \"unknown\") return;\n",
+        "faceAt = Date.now();\n",
+        "if (now !== \"on\") return;\n",
+        "built === \"on\" && p?.username === profile?.username && p?.is_super === profile?.is_super",
+        "{ profile = p; return; }\n",
+        "location.reload();\n",
+    ] {
+        assert!(
+            identity.contains(marker),
+            "checkIdentity 缺 {marker:?}（字面标记：改写时同步这里）"
+        );
+    }
+    assert_eq!(
+        identity.matches("location.reload()").count(),
+        1,
+        "checkIdentity 里的整页重载只有一处"
+    );
+    assert_eq!(
+        common.matches("location.reload()").count(),
+        2,
+        "外壳自己发起的整页重载只有语言与身份面这两处"
+    );
+    // 建文档那次探测的分流没变：探测抽在 probeSelfFace 里，两条读都是原生 fetch、不走 api()
+    let probe = body(&common, "const probeSelfFace = async () => {", "\n};\n");
+    for marker in [
+        "fetch(\"/api/me/profile\", { credentials: \"same-origin\" })",
+        "if (r.status !== 401) return { face: \"unknown\" };\n",
+        "fetch(\"/api/stats\", { credentials: \"same-origin\" })",
+        "return s.ok ? { face: \"off\" } : { face: s.status === 401 ? \"gone\" : \"unknown\" };\n",
+    ] {
+        assert!(
+            probe.contains(marker),
+            "probeSelfFace 缺 {marker:?}（字面标记：改写时同步这里）"
+        );
+    }
+    assert!(
+        common.contains("const selfFace = probeSelfFace()\n"),
+        "建文档那次探测走 probeSelfFace"
+    );
+}
