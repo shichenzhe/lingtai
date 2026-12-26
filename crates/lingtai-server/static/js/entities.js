@@ -21,9 +21,9 @@ const srcTag = (s) => String(s ?? "").startsWith("human")
 // 展开的行详情不在 state 里（按需取回、写进当时的占位）——重读会把那一行重画成占位转圈：列表落地之后照原样重取详情；这一次
 // 重读失败（记下的错误对象换了）、或那一行已不在清单里，就把占位收起（旧行与横幅照留）；401 / 过期完成不落地，展开态不动。
 // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时起的后台重验数据没变时不重画（助手回 "same"），那一块不动、详情也不重取——
-// 除非屏上那一行还是占位：用户发起的重读在途时恢复，那一次被顶成过期、不落地，占位没有人填。后台重验失败时展开的是完整详情卡
-// 就留着它、那一块不重画（原因在横幅里）；屏上还是占位的才收起
-async function reload({ background } = {}) {
+// 除非屏上那一行还是占位：用户发起的重读在途时恢复，那一次被顶成过期、不落地，占位没有人填。失败收起只认屏上是占位：后台重验
+// 失败时展开的是完整详情卡，留着它、那一块不重画（原因在横幅里）
+async function reload() {
   const open = expanded;
   const err0 = state.loadError;
   const params = new URLSearchParams();
@@ -36,7 +36,7 @@ async function reload({ background } = {}) {
   if (!open || expanded !== open) return;
   if (landed === true && state.rows.some((e) => e.id === open)) await openDetail(open);
   else if (landed === "same" && detailPending(open)) await openDetail(open);
-  else if (landed === true || (state.loadError !== err0 && (!background || detailPending(open)))) { expanded = null; render(); }
+  else if (landed === true || (state.loadError !== err0 && detailPending(open))) { expanded = null; render(); }
 }
 
 async function toggleDetail(id) {

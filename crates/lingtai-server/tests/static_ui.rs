@@ -2651,9 +2651,9 @@ fn list_pages_load_through_the_shared_helper() {
             "{file} 须 import loadView（字面标记：改写时同步这里）：{}",
             imports.join(", ")
         );
-        // 加载函数：经 load；取数回调只返回结果、不写 state、不写模块级的可变状态（audit / stats / entities 的加载函数接
-        // refetchOnReturn 传来的 background——展开态在入口、落地与失败之后动，不在回调里）
-        let sig = if matches!(file, "audit.js" | "stats.js" | "entities.js") {
+        // 加载函数：经 load；取数回调只返回结果、不写 state、不写模块级的可变状态（audit / stats 的加载函数接
+        // refetchOnReturn 传来的 background——展开态在入口与落地之后动，不在回调里）
+        let sig = if matches!(file, "audit.js" | "stats.js") {
             format!("async function {loader}({{ background }} = {{}}) {{")
         } else {
             format!("async function {loader}() {{")
@@ -2707,14 +2707,15 @@ fn list_pages_load_through_the_shared_helper() {
             );
         }
         if file == "entities.js" {
-            // 展开的行详情不在 state 里（按需取回、写进当时的占位）：列表重读落地之后照原样重取；用户发起的重读失败、后台重验
-            // 失败而屏上那一行还是占位、或那一行已不在清单里就收起占位——不然后者恢复 / 重取之后那一行停在转圈上；恢复重验没变
-            // （回 "same"）时那一块不动，除非屏上那一行还是占位（用户发起的重读在途时恢复，那一次被顶成过期）——补取；后台重验
-            // 失败而展开的是完整详情卡时留着它（页面套件的「恢复…：实体页」「切回…：实体页」几条量的是行为，这里钉字面）
+            // 展开的行详情不在 state 里（按需取回、写进当时的占位）：列表重读落地之后照原样重取；失败收起只认屏上那一行还是
+            // 占位（用户发起的重读失败、后台重验失败而屏上是占位），或那一行已不在清单里——不然后者恢复 / 重取之后那一行停在转圈
+            // 上；恢复重验没变（回 "same"）时那一块不动，除非屏上那一行还是占位（用户发起的重读在途时恢复，那一次被顶成过期）——
+            // 补取；后台重验失败而展开的是完整详情卡时留着它（页面套件的「恢复…：实体页」「切回…：实体页」几条量的是行为，这里
+            // 钉字面）
             assert!(
-                src.contains("\n  if (!open || expanded !== open) return;\n  if (landed === true && state.rows.some((e) => e.id === open)) await openDetail(open);\n  else if (landed === \"same\" && detailPending(open)) await openDetail(open);\n  else if (landed === true || (state.loadError !== err0 && (!background || detailPending(open)))) { expanded = null; render(); }\n")
+                src.contains("\n  if (!open || expanded !== open) return;\n  if (landed === true && state.rows.some((e) => e.id === open)) await openDetail(open);\n  else if (landed === \"same\" && detailPending(open)) await openDetail(open);\n  else if (landed === true || (state.loadError !== err0 && detailPending(open))) { expanded = null; render(); }\n")
                     && src.contains("const detailPending = (id) => !!document.querySelector(`tr[data-detail=\"${CSS.escape(id)}\"] > td > .lt-spinmask`);"),
-                "entities.js 的列表重读之后须重取展开行的详情、恢复重验没变而屏上还是占位时也重取、用户发起的重读失败或那一行已不在清单里须收起占位（字面标记：改写时同步这里）"
+                "entities.js 的列表重读之后须重取展开行的详情、恢复重验没变而屏上还是占位时也重取、失败而屏上还是占位或那一行已不在清单里须收起占位（字面标记：改写时同步这里）"
             );
         }
         assert_eq!(
@@ -3216,22 +3217,21 @@ fn a_restore_revalidation_runs_in_the_background() {
     );
 }
 
-/// 实体页的后台重验失败不收起展开的详情卡：加载函数接登记助手传来的 `background`，失败收起只认用户发起的重读（入口已把
-/// 那一行画成占位）或屏上那一行还是占位；落地之后那一行已不在清单里的收起照旧。行为由页面套件的三条实体页断言验
-/// （重读失败 / 切回重验失败时详情卡留着、屏上是占位的收起）——这里钉字面。
+/// 实体页的后台重验失败不收起展开的详情卡：收尾的失败收起只认「屏上那一行还是占位」（用户发起的重读失败、后台重验失败
+/// 而屏上是占位）；展开的是完整详情卡时留着它。行为由页面套件的三条实体页断言验（重读失败 / 切回重验失败时详情卡留着、
+/// 屏上是占位的收起）——这里钉字面。
 #[test]
 fn a_failed_background_revalidation_keeps_the_expanded_entity_detail() {
     let src = std::fs::read_to_string("static/js/entities.js").expect("entities.js readable");
-    let sig = "async function reload({ background } = {}) {";
-    let at = src.find(sig).unwrap_or_else(|| {
-        panic!("entities.js 的 reload 须接登记助手传来的 background（字面标记：改写时同步这里）")
-    });
+    let at = src
+        .find("async function reload() {")
+        .expect("entities.js 应有页面自己的重读函数 reload");
     let reload = &src[at..];
     let reload = &reload[..reload.find("\n}\n").expect("函数应有结尾")];
-    let marker = "else if (landed === true || (state.loadError !== err0 && (!background || detailPending(open)))) { expanded = null; render(); }";
+    let marker = "else if (landed === true || (state.loadError !== err0 && detailPending(open))) { expanded = null; render(); }";
     assert!(
         reload.contains(marker),
-        "实体页的失败收起只认用户发起的重读或屏上那一行还是占位——后台重验失败而展开的是完整详情卡时留着它、那一块不重画（字面标记：改写时同步这里）：{reload}"
+        "实体页的失败收起只认屏上那一行还是占位——后台重验失败而展开的是完整详情卡时留着它、那一块不重画（字面标记：改写时同步这里）：{reload}"
     );
 }
 
