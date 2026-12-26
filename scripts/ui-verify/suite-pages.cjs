@@ -669,7 +669,7 @@ module.exports = async (ctx) => {
     }
 
     // I2′ 实体页三条 + J7：展开的行详情不在页面状态里（按需取回、写进当时的占位）。恢复重验走后台、数据没变：那一块不动、详情不重取；
-    // 那一行的数据变了、或那一行已不在清单里，落地重画之后照旧：前者重取详情、后者收起占位；这一次重读失败也收起占位（旧行与横幅照留）。
+    // 那一行的数据变了、或那一行已不在清单里，落地重画之后照旧：前者重取详情、后者收起占位；用户发起的重读失败收起占位（旧行与横幅照留），后台重验失败时展开的是完整详情卡——留着它、那一块不重画（屏上还是占位的照旧收起）。
     // 实体夹具：team:demo 下两实体一关系（段首直插）。行数只数清单行（tr.rowlink）——详情里还套着别名表与关系表
     {
       const entView = (pg) => pg.evaluate(() => {
@@ -732,7 +732,11 @@ module.exports = async (ctx) => {
           JSON.stringify({ ready, held, gets: gets.n, dgets: dgets.n, markedBefore, markedDuring, stillMarked, during, after }));
       }
       {
+        // 后台重验失败时展开的是完整详情卡（入口不渲染）：留着它、那一块不重画，原因进横幅——与加载助手「后台重验失败画面不动」的
+        // 契约一致。打在展开行上的标记还读得到 = 那一块没有被重画
         const ready = await openFirst();
+        const ROW = "#page-body tr[data-detail]";
+        const markedBefore = await markEl(lpage, ROW);
         const before = await entView(lpage);
         allow4xx.add("/api/entities");
         const undo = await failNext(lpage, /\/api\/entities(\?|$)/, 500, "list restore probe");
@@ -740,12 +744,34 @@ module.exports = async (ctx) => {
         const seen = await waitBanner(lpage, "list restore probe");
         await drain(lpage);
         const v = await entView(lpage);
+        const stillMarked = await marked(lpage, ROW);
         await undo();
         allow4xx.delete("/api/entities");
-        check("恢复后重验：实体页·重读失败——旧行留着、原因在顶部横幅里；展开行收起（不留一个转不停的占位）",
-          ready === "ok" && seen && v.listRows === before.listRows && !v.detail && v.spinmask === 0 && !v.refetch
-            && v.banner === "flex" && v.bannerText === "HTTP 500 list restore probe",
-          JSON.stringify({ ready, seen, before, ...v }));
+        check("恢复重验走后台：实体页·重读失败——旧行留着、展开的详情卡留着且那一块没有重画（里面不是转圈）、原因在顶部横幅里",
+          ready === "ok" && seen && markedBefore && stillMarked && v.listRows === before.listRows && v.detail && !v.placeholder && v.spinmask === 0
+            && !v.refetch && v.banner === "flex" && v.bannerText === "HTTP 500 list restore probe",
+          JSON.stringify({ ready, seen, markedBefore, stillMarked, before, ...v }));
+      }
+      {
+        // 切回标签页那一条触发面同理：时钟拨旧（数据已旧）之后切回，重验失败——详情卡留着
+        const ready = await openFirst();
+        const ROW = "#page-body tr[data-detail]";
+        const markedBefore = await markEl(lpage, ROW);
+        const before = await entView(lpage);
+        await age(lpage, 60000);
+        allow4xx.add("/api/entities");
+        const undo = await failNext(lpage, /\/api\/entities(\?|$)/, 500, "entity tab probe");
+        await reshow(lpage);
+        const seen = await waitBanner(lpage, "entity tab probe");
+        await drain(lpage);
+        const v = await entView(lpage);
+        const stillMarked = await marked(lpage, ROW);
+        await undo();
+        allow4xx.delete("/api/entities");
+        check("切回重验走后台：实体页——重验失败：旧行留着、展开的详情卡留着且那一块没有重画（里面不是转圈）、原因在顶部横幅里",
+          ready === "ok" && seen && markedBefore && stillMarked && v.listRows === before.listRows && v.detail && !v.placeholder && v.spinmask === 0
+            && !v.refetch && v.banner === "flex" && v.bannerText === "HTTP 500 entity tab probe",
+          JSON.stringify({ ready, seen, markedBefore, stillMarked, before, ...v }));
       }
       {
         // 那一行已不在清单里：重读的应答里摘掉展开的那一行（取真实应答来改，不是凭空造的清单）；放行之后那一行回到清单里。
@@ -843,6 +869,44 @@ module.exports = async (ctx) => {
           ready === "ok" && sent && held && during.placeholder && resent && filled && dgets.n === 1 && mid.detail && !mid.placeholder
             && !mid.refetch && v.spinmask === 0 && !v.refetch && v.banner === "none",
           JSON.stringify({ ready, sent, held, gets: gets.n, dgets: dgets.n, during, resent, filled, mid, after: v }));
+      {
+        // 上一条夹具的失败版：恢复那一次清单读答 500——屏上那一行还是占位，收尾把它收起（不留一个转不停的占位）。后台重验失败时
+        // 只有屏上还是占位的才收起；展开着完整详情卡的留着卡片（上面两条）。在途的那一条扣着时不等请求归零（等不到）
+        const ready = await openFirst();
+        const rxAdd = /\/api\/entities\/[^/?]+\/aliases(\?|$)/;
+        const stubAdd = (route) => (route.request().method() === "POST"
+          ? route.fulfill({ status: 200, contentType: "application/json", body: "{}" })
+          : route.continue());
+        await lpage.route(rxAdd, stubAdd);
+        const rx = /\/api\/entities(\?|$)/;
+        const hold = await holdNext(lpage, rx);
+        const sent = await lpage.evaluate(() => {
+          const form = document.querySelector("#page-body tr[data-detail] form[data-add]");
+          if (!form) return false;
+          form.querySelector("input[name='alias']").value = "在途探针";
+          form.requestSubmit();
+          return true;
+        });
+        const held = await until(() => hold.gate.held);
+        const during = await entView(lpage);
+        allow4xx.add("/api/entities");
+        const undo = await failNext(lpage, rx, 500, "entity restore probe"); // 后登记的先应答：答给恢复那一次；在途的那一条已经扣着
+        await restore(lpage);
+        const seen = await waitBanner(lpage, "entity restore probe");
+        const mid = await entView(lpage);
+        hold.gate.release();
+        await drain(lpage);
+        const v = await entView(lpage);
+        await lpage.unroute(rxAdd, stubAdd);
+        await hold.undo();
+        await undo();
+        allow4xx.delete("/api/entities");
+        check("恢复重验走后台：实体页——用户发起的重读在途时恢复，恢复那一次失败：屏上的占位收起（不留一个转不停的占位）、旧行留着、原因在顶部横幅里；在途的那一条放行之后没有遮罩与转圈",
+          ready === "ok" && sent && held && during.placeholder && seen && !mid.detail && mid.spinmask === 0 && !mid.refetch
+            && mid.listRows === during.listRows && mid.banner === "flex" && mid.bannerText === "HTTP 500 entity restore probe"
+            && v.spinmask === 0 && !v.refetch && v.banner === "flex",
+          JSON.stringify({ ready, sent, held, during, seen, mid, after: v }));
+      }
       }
     }
 
