@@ -3832,20 +3832,21 @@ fn a_shell_refreshes_on_return() {
         "身份面的在途计数与再探的次序",
     );
     // 结论只在回调里读：再探那一环之前不出现 face 这个标识符（换名字在链外先读一次也红；selfFace / probeSelfFace 是别的标识符），
-    // 回调体的第一条语句就是取结论
+    // 回调体的第一条语句就是取结论。先剔注释再判（与 NA-2 同一个口径）：注释里提到 face、回调开头挂一句说明都不算
+    let identity_code = blank_js_comments(&identity);
     const THEN_LINE: &str = ".then(({ face: now, profile: p }) => {\n";
-    let then_at = identity
+    let then_at = identity_code
         .find(THEN_LINE)
         .expect("checkIdentity 应有再探的那一环");
-    let built_at = identity
+    let built_at = identity_code
         .find("const built = face;")
         .expect("checkIdentity 应有「建文档时的结论」那一行");
     assert!(
         !Regex::new(r"\bface\b")
             .unwrap()
-            .is_match(&identity[..then_at])
+            .is_match(&identity_code[..then_at])
             && built_at > then_at + THEN_LINE.len()
-            && identity[then_at + THEN_LINE.len()..built_at]
+            && identity_code[then_at + THEN_LINE.len()..built_at]
                 .trim()
                 .is_empty(),
         "checkIdentity 的结论在再探的回调之外读了、或不是回调的第一条语句（字面标记：改写时同步这里）"
@@ -4115,14 +4116,15 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         "在途的探共用一个 Promise、落定清位（字面标记：改写时同步这里）"
     );
     // 探针违约时兜底：控制台报出来、按「探不出结论」落地，不把探针的错抛给调用方——落定值不合形与 reject 各有报出口，
-    // 两个兜底都在清在途位之前
+    // 两个兜底都在清在途位之前。归一化那一段在这里只钉两端（那一环的起点、收尾紧接 reject 的兜底）：那一段里的判据与兜底
+    // 另钉两处——整段逐字钉的话，改动判据或报错的变异永远先红在这一枚，后两枚钉轮不到
     ordered(
         probe_face,
         &[
             "probing ??= Promise.resolve()",
             ".then(() => faceProbe())",
-            ".then((r) => {\n    if (r && typeof r.face === \"string\") return r;\n    console.error(\"face probe malformed\", r);\n    return { face: \"unknown\" };\n  })",
-            ".catch((e) => { console.error(\"face probe rejected\", e); return { face: \"unknown\" }; })",
+            ".then((r) => {\n",
+            "  })\n  .catch((e) => { console.error(\"face probe rejected\", e); return { face: \"unknown\" }; })\n",
             ".finally(() => { probing = null; })",
         ],
         "probeFace",

@@ -1843,18 +1843,23 @@ module.exports = async (ctx) => {
         ready && st.bag.reads - s0 === 1 && pr.bag.reads - p0 === 1 && b5.text === "5" && b5.hidden === false,
         JSON.stringify({ ready, stats: st.bag.reads - s0, profile: pr.bag.reads - p0, badge: b5 }));
 
-      // 夹具自检：轮询那一拍由断言掌控。真节拍被门挡着（这份文档里此后不会再有轮询落进任何窗口）；时钟先拨过陈旧度门，开门触发一拍——
-      // 读带标记头、只计进 polls、不进 reads，角标那条读照常应答（文档不重载）。基线即绿（只动夹具）
+      // 夹具自检：轮询那一拍由断言掌控。门的两面都读到：门关着时直接调这份文档里留下的 30 秒回调（= 真节拍来了、门没开）——回调不跑、
+      // 只计数（被挡的拍数恰多出调用的次数，读没有发出）；开门再触发一拍——读带标记头、只计进 polls、不进 reads，角标那条读照常应答
+      // （文档不重载）。基线即绿（只动夹具）；门那一行删掉时前一半红
       const pollReads0 = st.bag.reads, pollPolls0 = st.bag.polls;
       await age(sh, 60000);
       await mark(sh); // 「文档不重载」看的是这份文档有没有走掉：触发那一拍之前打标记
+      const held0 = await sh.evaluate(() => window.__pollHeld ?? 0);
+      const fnsClosed = await sh.evaluate(() => { const fns = window.__pollTicks ?? []; for (const f of fns) f(); return fns.length; }); // 门关着：直接调留下的回调
+      const held1 = await sh.evaluate(() => window.__pollHeld ?? 0);
+      const pollsClosed = st.bag.polls - pollPolls0; // 门关着调过之后 polls 的增量——应为 0
       const pollFns0 = await pollTick(sh);
       const pollGot0 = await until(() => st.bag.polls >= pollPolls0 + 1, 4000);
       await drain(sh);
       const pollKept0 = await kept(sh);
-      check("夹具：轮询那一拍由断言掌控——真节拍被门挡着；开门触发的一拍读带标记头、只计进 polls、不进 reads，文档不重载",
-        pollGot0 && pollFns0 >= 1 && st.bag.polls - pollPolls0 === 1 && st.bag.reads === pollReads0 && pollKept0,
-        JSON.stringify({ polled: pollGot0, fns: pollFns0, polls: st.bag.polls - pollPolls0, reads: st.bag.reads - pollReads0, kept: pollKept0 }));
+      check("夹具：轮询那一拍由断言掌控——门关着时留下的回调不跑、只计数（读不发出）；开门触发的一拍读带标记头、只计进 polls、不进 reads，文档不重载",
+        fnsClosed >= 1 && held1 - held0 === fnsClosed && pollsClosed === 0 && pollGot0 && pollFns0 >= 1 && st.bag.polls - pollPolls0 === 1 && st.bag.reads === pollReads0 && pollKept0,
+        JSON.stringify({ fns: fnsClosed, held: held1 - held0, pollsWhileClosed: pollsClosed, polled: pollGot0, polls: st.bag.polls - pollPolls0, reads: st.bag.reads - pollReads0, kept: pollKept0 }));
 
       // 角标：恢复必读、换成新值，文档不重载
       pending = 7;
@@ -1917,8 +1922,8 @@ module.exports = async (ctx) => {
       statsStatus = 200; pending = 13;
       allow4xx.delete("/api/stats");
       await backOnline(sh);
-      // 限 3 秒（不用 moreReads 的 4 秒）：修前 / 变异之下这一次读永远不来，等的这段时间里 30 秒轮询的某一拍若恰落在「失败那次读之后
-      // 满 5 秒」就会把它洗绿——上一行的 drain 不超过 1.9 秒时这个面为零
+      // 限 3 秒（不用 moreReads 的 4 秒）：修前 / 变异之下这一次读永远不来——等满上限只是少等 1 秒。轮询那一拍由门挡着（见首载之后的
+      // 夹具自检），等的过程中不存在「被一拍轮询洗绿」的面
       const got4 = await until(() => st.bag.reads >= cFail + 2, 3000);
       await drain(sh);
       const b13 = await badge(sh), kept12 = await kept(sh);
@@ -2078,7 +2083,7 @@ module.exports = async (ctx) => {
       profStatus = 200;
       allow4xx.delete("/api/me/profile");
       await reshow(sh);
-      const got5 = await until(() => pr.bag.reads >= pFail + 2, 3000); // 同上：限 3 秒
+      const got5 = await until(() => pr.bag.reads >= pFail + 2, 3000); // 同上：修前 / 变异之下这一次读不来，限 3 秒少等
       await drain(sh);
       const keptP = await kept(sh);
       check("外壳·探失败不算探过：切回那次身份面探答 500，未到 5 秒再切回会再探一次（同一个人、不重载）",
@@ -2273,14 +2278,19 @@ module.exports = async (ctx) => {
         return { pg, bag: pr.bag, base: base0, held, release: () => gate.resolve() };
       };
       // 切回（软的那一路）：再探等建文档那一探落定之后才发（在途期间档案读恰一次），拿它落定的结论比——同一个人、不重载；它落定之后
-      // 紧接着的那一次再探照发。修前红在 extra：切回立刻另起一探（不等），它在建文档那一探落定之前就到了结论、拿初值当「建文档时的
-      // 结论」比，放行之后白重载一次（文档走掉）。时钟先拨旧：faceAt 是建文档时的时刻，拨过陈旧度那道门
+      // 紧接着的那一次再探照发；排队的这一段里再来的切回被在途门挡住（在途位在排队之前置位）。修前红在 extra / keptDuring / kept /
+      // reads：切回立刻另起一探（不等），它在建文档那一探落定之前就到了结论、拿初值当「建文档时的结论」比，放行之后白重载一次
+      // （文档走掉，新文档建文档时又探一次）。时钟先拨旧：faceAt 是建文档时的时刻，拨过陈旧度那道门
       {
         const d = await inflightDoc("shell-probe-inflight");
         await age(d.pg, 60000);
         await mark(d.pg);
         await reshow(d.pg);
         await until(() => d.bag.reads >= d.base + 2, 600); // 等不到：再探不抢在建文档那一探落定之前
+        // 排队的这一段里再来一次切回：在途位已置、在途门把它挡住——不另排一条（放行之后档案读仍是恰两次）。在途位置位挪到再探发出时的
+        // 变异体之下，这一次会再排一条、放行后多探一次——读数落在 reads 上
+        await reshow(d.pg);
+        await until(() => d.bag.reads >= d.base + 2, 600);
         const extra5 = d.bag.reads - d.base - 1; // 那一探还在途时另起的探——应为 0
         const kept5 = await kept(d.pg).catch(() => null);
         d.release(); // 放行建文档那一探：它落定之后紧接着的那一次再探发出（不扣）
@@ -2289,7 +2299,7 @@ module.exports = async (ctx) => {
         await d.pg.waitForLoadState("load").catch(() => {});
         const kept5b = await kept(d.pg).catch(() => null);
         await drain(d.pg).catch(() => null);
-        check("外壳·建文档那一探还在途时切回：再探等它落定之后才发（在途期间档案读恰一次）、拿它落定的结论比——同一个人、不重载；它落定之后紧接着的那一次再探照发",
+        check("外壳·建文档那一探还在途时切回：再探等它落定之后才发（在途期间档案读恰一次）、拿它落定的结论比——同一个人、不重载；它落定之后紧接着的那一次再探照发；排队期间再来的切回被在途门挡住、不另探",
           d.held && extra5 === 0 && kept5 === true && probed5 && kept5b === true && d.bag.reads - d.base === 2,
           JSON.stringify({ held: d.held, extra: extra5, keptDuring: kept5, probed: probed5, kept: kept5b, reads: d.bag.reads - d.base }));
         await d.pg.context().close();
