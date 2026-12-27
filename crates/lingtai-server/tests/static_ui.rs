@@ -3567,6 +3567,12 @@ fn a_shell_refreshes_on_return() {
         ],
         "checkIdentity 的早退恰三处、依次如此"
     );
+    // 总数另按 return 词元数钉：上面按「行尾 return;」数，钉不住不带分号、行尾带注释、写成单行块的三种等价写法（各多一个词元）
+    assert_eq!(
+        identity.matches("return").count(),
+        4,
+        "checkIdentity 里的 return 恰四个：三处早退 + 「同一个人只换档案」那一处"
+    );
     // 「同一个人只换档案」的判定：去空白的整行相等——后面追加子句（判定收窄）也钉得住
     assert_eq!(
         identity
