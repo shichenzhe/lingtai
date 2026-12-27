@@ -392,6 +392,46 @@ module.exports = async (ctx) => {
         JSON.stringify({ settled, ms: Date.now() - t0 }));
     }
 
+    // 同一轮三条读都答 401（会话列表页首次加载：主读 /api/transcripts、外壳的在册用户 /api/users 与同事姓名 /api/me/peers）：
+    // 去登录只发起一次——卸载前对话框恰弹一次；在途的身份面探共用——档案读恰一次（基线：没有这一步）。跳转被拦下时文档留着，
+    // 三条读的错都是「正在跳登录」：画面停在骨架上，不出空态、不出横幅。另开一个页面——对话框登记在当前文档上，不能留给后面的流程
+    {
+      const dpage = await newPage(browser, "dedupe-401");
+      await dpage.goto(base + `/?token=${rootTok}`);
+      await dpage.waitForSelector(".lt-sider nav");
+      await drain(dpage);
+      const allow = ["/api/transcripts", "/api/users", "/api/me/peers"];
+      allow.forEach((p) => allow4xx.add(p));
+      const holds = [
+        await holdNext(dpage, /\/api\/transcripts\?/, 401),
+        await holdNext(dpage, /\/api\/users(\?|$)/, 401),
+        await holdNext(dpage, /\/api\/me\/peers(\?|$)/, 401),
+      ];
+      const profReads = { n: 0, on: null };
+      profReads.on = (r) => { if (/\/api\/me\/profile(\?|$)/.test(r.url())) profReads.n += 1; };
+      dpage.goto(base + "/app/transcripts", { waitUntil: "commit" }).catch(() => {});
+      const held = await until(() => holds.every((h) => h.gate.held));
+      dpage.on("request", profReads.on); // 从三条读被扣住之后起算——建文档那一探在此之前已经发出，不进读数
+      const arm = await armUnload(dpage);
+      holds.forEach((h) => h.gate.release());
+      const dialog = await until(() => arm.came() > 0);
+      await drain(dpage);
+      await new Promise((r) => setTimeout(r, 1200)); // 同一轮里迟到的导航（基线：另两条读各起一次）也要落进读数
+      const came = arm.came();
+      const profiles = profReads.n;
+      const frame = await lv(dpage);
+      const path = new URL(dpage.url()).pathname;
+      dpage.off("request", profReads.on);
+      holds.forEach((h) => h.undo());
+      await arm.undo();
+      allow.forEach((p) => allow4xx.delete(p));
+      check("401 分流：同一轮三条读都答 401——去登录只发起一次（卸载前对话框恰弹一次）、在途的身份面探共用（档案读恰一次）；跳转被拦下时文档停在骨架上、不出空态、不出横幅",
+        held && dialog && came === 1 && profiles === 1 && path === "/app/transcripts"
+          && frame.skeleton > 0 && frame.empty === null && frame.banner === "none",
+        JSON.stringify({ held, dialog, came, profiles, path, ...frame }));
+      await dpage.context().close();
+    }
+
     // L9 检索页首屏（不带 q）：检索框之下是提示卡——不是骨架、不是字面 null（?token= 进来落的就是这一页）。
     // 渲染分叉的三支都以 loadView 回 null 为前提：未检索 → 提示卡 / 无命中 / 有命中；第一支写成空分支的话提示卡的赋值
     // 就落在够不着的一支上，页面主体拼出字面 null——首屏此前没有任何断言盖住
@@ -1656,11 +1696,14 @@ module.exports = async (ctx) => {
         const realSI = window.setInterval.bind(window);
         const realFetch = window.fetch.bind(window);
         let polling = false;
-        window.setInterval = (fn, ms, ...rest) =>
-          realSI(function (...a) {
+        window.setInterval = (fn, ms, ...rest) => {
+          const tick = function (...a) { // 回调执行期间 polling 置真：这段时间里发起的 /api/stats 读带标记头（见下）
             polling = ms === 30000;
             try { return fn(...a); } finally { polling = false; }
-          }, ms, ...rest);
+          };
+          if (ms === 30000) (window.__pollTicks ??= []).push(tick); // 30 秒那一拍的回调留句柄（包装之后的这个）：有的断言不等真节拍，直接触发它（见段末）
+          return realSI(tick, ms, ...rest);
+        };
         window.fetch = (input, init) => {
           const url = typeof input === "string" ? input : input.url;
           if (polling && /\/api\/stats(\?|$)/.test(url)) {
@@ -1972,30 +2015,9 @@ module.exports = async (ctx) => {
         JSON.stringify({ held: heldD, both: bothD, got: gotD, reads: pr.bag.reads - p9, kept: keptD }));
       await settle();
       // 探出 gone（档案读答 401、/api/stats 也答 401 = 会话已失效）算探成：5 秒内再切回不探，过了再探；探到 gone 不重载。修前也绿——
-      // 时刻记在「不是 on 就走」那一行之前是一条行为裁定（探出了确定结论就算探过）；配的变异是把那一行挪进 on 支（红在 fresh）
-      allow4xx.add("/api/me/profile"); allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；撤白名单之前先 drain
-      profStatus = 401; statsStatus = 401;
-      await age(sh, 60000);
-      const p10 = pr.bag.reads;
-      await mark(sh);
-      await reshow(sh);
-      const probedGone = await moreReads(pr.bag, p10, 1);
-      await drain(sh);
-      const keptG1 = await kept(sh);
-      await reshow(sh);
-      await until(() => pr.bag.reads > p10 + 1, 600);
-      const freshGone = pr.bag.reads - p10 - 1;
-      await age(sh, 60000);
-      await reshow(sh);
-      const againGone = await moreReads(pr.bag, p10, 2);
-      await drain(sh);
-      profStatus = 200; statsStatus = 200;
-      allow4xx.delete("/api/me/profile"); allow4xx.delete("/api/stats");
-      const keptG2 = await kept(sh);
-      check("外壳·探出 gone 算探成：5 秒内再切回不探，过了再探（不重载）",
-        probedGone && keptG1 && freshGone === 0 && againGone && pr.bag.reads - p10 === 2 && keptG2,
-        JSON.stringify({ probed: probedGone, kept: keptG1, fresh: freshGone, again: againGone, reads: pr.bag.reads - p10, keptAfter: keptG2 }));
-      await settle();
+      // 这里原有一条「外壳·探出 gone 算探成：5 秒内再切回不探，过了再探（不重载）」——批 N 三十一级把角标那条读改成 401 静默期间写的（夹具把档案与统计都
+      // 答成 401、期望文档不动）。角标读回到 api() 之后（批 N 三十五级），会话失效时切回那一拍就把文档带到登录页，「探出 gone 算探成」不再有
+      // 可观察的行为面（字面仍由守卫钉着）；期望随动的那一条挪到段末——「外壳·会话失效时切回那一拍把页面带到登录页」
 
       // 合盖睡醒：切回那次身份面探不出结论（答 500，不算探过），紧接着的网络恢复会再探一次——探失败不记时刻，这一过得了陈旧度那道门——
       // 换了人就整页重载。修前红在 reNet——网络恢复不探身份面。时钟先拨旧：切回那一次要探
@@ -2175,21 +2197,60 @@ module.exports = async (ctx) => {
         cur === "dark" && t2 === "light" && keptT2,
         JSON.stringify({ before: cur, theme: t2, kept: keptT2 }));
 
-      // 会话失效时（这一条读答 401）外壳不另起导航：页面的读自己会分流到登录页，外壳再起一次就是同 URL 的两次导航——先发的那次
-      // 被中止。放在段末：变异体下这一条会让文档走掉；之后的读都容错，断言记得下来
+      // 会话已失效时切回（档案与统计都答 401——身份面探出 gone，不重载）：角标那条读答 401，文档被带到登录页——回到本页的两个触发面
+      // （切回 / 恢复）走同一条读，下一条是恢复那一拍。基线（批 N 三十一级 Ruling R-31-10）：这条读静默、文档留在原页
+      profStatus = 401; statsStatus = 401;
+      allow4xx.add("/api/me/profile"); allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；文档走掉之后再撤
+      await age(sh, 60000);
+      const gS = st.bag.reads, gP = pr.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const goneLanded = await sh.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 }).then(() => true, () => false);
+      await drain(sh).catch(() => null);
+      profStatus = 200; statsStatus = 200;
+      allow4xx.delete("/api/me/profile"); allow4xx.delete("/api/stats");
+      check("外壳·会话失效时切回那一拍把页面带到登录页：档案与统计都答 401（探出 gone、不重载），角标读答 401 就走",
+        goneLanded,
+        JSON.stringify({ landed: goneLanded, stats: st.bag.reads - gS, profile: pr.bag.reads - gP }));
+
+      // 会话失效时（这一条读答 401）角标那条读把页面带到登录页：它回到 api()，401 经封装的统一处置（去登录只发起一次、先现探身份面）。
+      // 换一份没有登记回到本页重验的文档（设置页）——页面上只有外壳这一条读会答 401。基线（批 N 三十一级 Ruling R-31-10）：这条读静默、
+      // 文档还是原来那一份。放在段末：文档会走掉
+      await sh.goto(base + "/app/settings");
+      await sh.waitForSelector(".lt-sider nav");
+      await drain(sh);
       statsStatus = 401;
-      allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；文档走掉之后再撤
       const c4 = st.bag.reads;
       await mark(sh);
       await restore(sh);
-      const got401 = await moreReads(st.bag, c4, 1);
+      const landed = await sh.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 }).then(() => true, () => false);
       await drain(sh).catch(() => null);
-      const kept401 = await kept(sh).catch(() => null), path401 = new URL(sh.url()).pathname;
       statsStatus = 200;
       allow4xx.delete("/api/stats");
-      check("外壳·会话失效时角标读不另起导航：读答 401，文档还是原来那一份（页面的读自己会分流到登录页）",
-        got401 && st.bag.reads - c4 === 1 && kept401 === true && path401 === "/app/memories",
-        JSON.stringify({ got401, reads: st.bag.reads - c4, kept: kept401, path: path401, polls: st.bag.polls }));
+      check("外壳·会话失效时角标读把页面带到登录页：回到本页那一拍读答 401，落到 /app/login（设置页没有页面主体的重验——只有外壳这条读）",
+        landed && st.bag.reads - c4 >= 1,
+        JSON.stringify({ landed, reads: st.bag.reads - c4, polls: st.bag.polls }));
+
+      // 会话失效后只剩 30 秒轮询在跑的页面（批 N 三十一级 §七-7 的接回）：换一份没有登记回到本页重验的文档（设置页），不切回、不恢复，
+      // 直接触发轮询那一拍（这份文档里包 setInterval 时留下的回调；时钟先往前拨，过陈旧度那道门）——角标那条读答 401 就走。档案与统计
+      // 都答 401 = 会话真失效（身份面现探出 gone）。基线（批 N 三十一级 Ruling R-31-10）：这条读静默、文档还是原来那一份。放在段末：文档会走掉
+      await sh.goto(base + "/app/settings");
+      await sh.waitForSelector(".lt-sider nav");
+      await drain(sh);
+      profStatus = 401; statsStatus = 401;
+      allow4xx.add("/api/me/profile"); allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；文档走掉之后再撤
+      await age(sh, 60000);
+      const pollBase = st.bag.polls, profBasePoll = pr.bag.reads;
+      const vis = await sh.evaluate(() => document.visibilityState);
+      const ticks = await sh.evaluate(() => { const fns = window.__pollTicks ?? []; for (const f of fns) f(); return fns.length; });
+      const pollLanded = await sh.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 }).then(() => true, () => false);
+      await drain(sh).catch(() => null);
+      profStatus = 200; statsStatus = 200;
+      allow4xx.delete("/api/me/profile"); allow4xx.delete("/api/stats");
+      check("外壳·会话失效后只剩 30 秒轮询的页面也被带到登录页：不切回不恢复，轮询那一拍读答 401 就走（档案与统计都答 401，现探出 gone、不重载）",
+        vis === "visible" && ticks >= 1 && pollLanded && st.bag.polls - pollBase >= 1,
+        JSON.stringify({ vis, ticks, landed: pollLanded, polls: st.bag.polls - pollBase, profile: pr.bag.reads - profBasePoll }));
       await sh.context().close();
 
       // 外壳发起的整页重载给草稿让路（common.js 的 reloadShell）。另一份文档——检索页的查询框里打着字（fill 发的是可信事件）：
@@ -2368,7 +2429,7 @@ module.exports = async (ctx) => {
           return r;
         };
         const prime = async (r) => { await load(r.st, r.render, async () => ({ n: 1 })); return r; };
-        const unauth = () => Object.assign(new Error("unauth"), { status: 401 });
+        const unauth = () => Object.assign(new Error("unauth"), { status: 401, redirecting: true }); // 带「正在跳登录」的标记
         const out = {};
         { // A：后台 × 没变——不盖遮罩、不置 inert、入口不渲染；落地回 "same"，渲染次数不变、state 不动
           tidy();
@@ -2400,7 +2461,7 @@ module.exports = async (ctx) => {
           target = r; restore(); await tick(); await tick(); target = null;
           out.C = { last: r.last, renders: r.renders - r0, n: r.st.n, loadError: r.st.loadError?.message ?? null, ...view() };
         }
-        { // D：后台 × 401——回 false、什么都不动（state 与放之前相同；401 正在跳登录，不记错误、不出横幅）
+        { // D：后台 × 正在跳登录的 401——回 false、什么都不动（state 与放之前相同；不记错误、不出横幅）
           tidy();
           const r = await prime(rig());
           r.run = () => Promise.reject(unauth());
@@ -2582,7 +2643,7 @@ module.exports = async (ctx) => {
           target = r;
           return r;
         };
-        const unauth = () => Object.assign(new Error("unauth"), { status: 401 });
+        const unauth = () => Object.assign(new Error("unauth"), { status: 401, redirecting: true }); // 带「正在跳登录」的标记
         const out = {};
         try {
           { // A：切回 × 陈旧 × 没变——走后台（实参 { background: true }、不盖遮罩、不置 inert、入口不渲染）；落地回 "same"、不重画、state 不动
@@ -2737,7 +2798,7 @@ module.exports = async (ctx) => {
             out.O = { first, second, third: { reads: r.reads, last: r.last, ...view() }, renders: r.renders - r0, n: r.st.n };
             target = null;
           }
-          { // G / U：软票的失败出口——重验失败：回 false、不重画、记下错误、横幅带原因；答 401：回 false、什么都不动
+          { // G / U：软票的失败出口——重验失败：回 false、不重画、记下错误、横幅带原因；答正在跳登录的 401：回 false、什么都不动
             tidy();
             const g = await armed(async () => { throw new Error("boom"); });
             const g0 = g.renders;
@@ -3193,10 +3254,10 @@ module.exports = async (ctx) => {
           const after = { n: c.st.n, loadError: c.st.loadError?.message ?? null, ...view() };
           out.D = { r2, r1, landed, after };
         }
-        { // F：401 不落地——首次加载停在 loading、重取留着遮罩；都不写 loadError、不出横幅
+        { // F：正在跳登录的 401（带 redirecting）不落地——首次加载停在 loading、重取留着遮罩；都不写 loadError、不出横幅
           tidy(); // 场景隔离：上一个场景留在真实页面主体上的类与横幅不带进来
           const c = fresh();
-          const unauth = () => Object.assign(new Error("unauth"), { status: 401 });
+          const unauth = () => Object.assign(new Error("unauth"), { status: 401, redirecting: true }); // 带「正在跳登录」的标记
           const r1 = await load(c.st, c.render, () => Promise.reject(unauth()));
           const first = { r1, loading: c.st.loading, loaded: c.st.loaded === true, loadError: c.st.loadError?.message ?? null, ...view() };
           const c2 = fresh();
@@ -3207,12 +3268,19 @@ module.exports = async (ctx) => {
           const r2 = await p2;
           const again = { r2, n: c2.st.n, loadError: c2.st.loadError?.message ?? null, ...view() };
           out.F = { first, again };
+        { // H：答 401 而没有「正在跳登录」的标记（信任态的「无身份」——api() 的 401 分流先探身份面，探出信任态就按普通失败抛）——
+          // 按普通失败落地：回 false、记 loadError、出横幅
+          tidy();
+          const c3 = fresh();
+          const r3 = await load(c3.st, c3.render, () => Promise.reject(Object.assign(new Error("unauth without identity"), { status: 401 })));
+          out.H = { r3, loadError: c3.st.loadError?.message ?? null, ...view() };
+        }
         }
         tidy();
         return out;
       }).catch((e) => ({ error: String(e).slice(0, 300) }));
       // 修前 matrix 里没有这些键——断言条件全用严格比较与可选链，「缺键」只能红、不会抛
-      const rmE = rmMatrix.E ?? {}, rmB = rmMatrix.B ?? {}, rmC = rmMatrix.C ?? {}, rmD = rmMatrix.D ?? {}, rmF = rmMatrix.F ?? {}, rmG = rmMatrix.G ?? {};
+      const rmE = rmMatrix.E ?? {}, rmB = rmMatrix.B ?? {}, rmC = rmMatrix.C ?? {}, rmD = rmMatrix.D ?? {}, rmF = rmMatrix.F ?? {}, rmG = rmMatrix.G ?? {}, rmH = rmMatrix.H ?? {};
       check("加载助手：首次加载置 loading、不加重取遮罩；成功后 loaded；之后的加载是重取——loading 不动，只给页面主体加 lt-refetch 与 aria-busy，落定后撤掉",
         rmReady && rmE.first?.loading === true && rmE.first?.refetch === false && rmE.first?.banner === "none"
           && rmE.r1 === true && rmE.n1 === 1 && rmE.loaded === true
@@ -3235,11 +3303,14 @@ module.exports = async (ctx) => {
         rmG.r === false && rmG.n === 1 && rmG.loadError === "boom" && rmG.loading === false && rmG.refetch === false
           && rmG.banner === "flex" && /boom/.test(rmG.bannerText ?? ""),
         JSON.stringify(rmMatrix));
-      check("加载助手：401 不落地——首次加载停在 loading、重取留着遮罩；都不写 loadError、不出横幅",
+      check("加载助手：正在跳登录的 401（带 redirecting）不落地——首次加载停在 loading、重取留着遮罩；都不写 loadError、不出横幅",
         rmF.first?.r1 === false && rmF.first?.loading === true && rmF.first?.loaded === false && rmF.first?.loadError === null
           && rmF.first?.banner === "none" && rmF.first?.refetch === false
           && rmF.again?.r2 === false && rmF.again?.n === 1 && rmF.again?.loadError === null
           && rmF.again?.refetch === true && rmF.again?.banner === "none",
+        JSON.stringify(rmMatrix));
+      check("加载助手：答 401 而没有「正在跳登录」的标记（信任态的「无身份」）——按普通失败落地：回 false、记 loadError、出横幅",
+        rmH.r3 === false && rmH.loadError === "unauth without identity" && rmH.banner === "flex" && /unauth without identity/.test(rmH.bannerText ?? ""),
         JSON.stringify(rmMatrix));
 
       await drain(mpage);
@@ -6067,6 +6138,51 @@ module.exports = async (ctx) => {
     const zh = await note();
     check("鉴权关闭：显示未开启鉴权的说明", /未开启鉴权/.test(zh), zh.slice(0, 80));
     await page.screenshot({ path: path.join(shots, "profile-authoff.png"), fullPage: true });
+    // 建文档时探不出结论的文档（建文档那一次档案读答 500 → 结论 unknown：「个人设置」入口还在——夹具前提）在信任态下经 api()
+    // 读到 401：不去 /login（该形态下 404），停在原页、按普通失败落地。基线：被带去 /login。两条都先等建文档那一探落定再撤改写
+    {
+      const undoProbe = await failNext(page, "/api/me/profile", 500, "probe down");
+      allow4xx.add("/api/me/tokens");
+      await page.goto(base + "/app/profile");
+      await drain(page);
+      await undoProbe();
+      const entryKept = (await page.$('.lt-sider nav a[href="/app/profile"]')) !== null;
+      const banner = await waitBanner(page, "HTTP 401");
+      const cPath = new URL(page.url()).pathname;
+      const cEmpty = await page.textContent("#page-body .lt-empty").catch(() => null);
+      const cSkeleton = await page.$$eval("#page-body .skeleton", (els) => els.length).catch(() => -1);
+      await page.screenshot({ path: path.join(shots, "profile-authoff-unknown-401.png"), fullPage: true });
+      allow4xx.delete("/api/me/tokens");
+      check("鉴权关闭·建文档时探不出结论：/app/profile 主读答 401 不去登录页——停在原页，空态说「加载失败」、原因在顶部横幅里（HTTP 401）",
+        entryKept && cPath === "/app/profile" && banner && /加载失败/.test(cEmpty ?? "") && cSkeleton === 0,
+        JSON.stringify({ entryKept, path: cPath, empty: cEmpty?.trim() ?? null, skeleton: cSkeleton, banner }));
+      await drain(page);
+    }
+    {
+      // 同一类文档打开交接单页：页面加载流程里的同事姓名读（/api/me/peers）先答 401——不去 /login、停在原页；再点「新建」，
+      // /api/me/teams 真答 401——建单模态照常打开（团队下拉只剩占位项）。基线：一打开就被带去 /login，页面上没有「新建」按钮
+      // （读数全部容错——基线与变异体下这一条红在读数上，不中止套件）
+      const undoProbe = await failNext(page, "/api/me/profile", 500, "probe down");
+      allow4xx.add("/api/me/teams");
+      allow4xx.add("/api/me/peers");
+      await page.goto(base + "/app/handoffs");
+      const ready = await page.waitForSelector("#btn-new", { timeout: 8000 }).then(() => true, () => false);
+      await drain(page);
+      await undoProbe();
+      const entryKept = ready && (await page.$('.lt-sider nav a[href="/app/profile"]')) !== null;
+      const hPath = new URL(page.url()).pathname;
+      if (ready) await page.click("#btn-new");
+      const opened = await page.waitForSelector("#lt-modal-form[open]", { timeout: 8000 }).then(() => true, () => false);
+      const bPath = new URL(page.url()).pathname;
+      const teamOpts = await page.$$eval('#lt-modal-form [name="to_team"] option', (os) => os.map((o) => o.textContent.trim())).catch(() => null);
+      await page.evaluate(() => document.getElementById("lt-modal-form")?.close()).catch(() => {});
+      await drain(page);
+      allow4xx.delete("/api/me/teams");
+      allow4xx.delete("/api/me/peers");
+      check("鉴权关闭·建文档时探不出结论：交接单页停在原页（同事姓名读答 401 不去登录页），点「新建」读 /api/me/teams 答 401 也不去——建单模态照常打开（团队下拉只剩占位项）",
+        entryKept && hPath === "/app/handoffs" && bPath === "/app/handoffs" && opened && Array.isArray(teamOpts) && teamOpts.length === 1,
+        JSON.stringify({ ready, entryKept, path: hPath, afterClick: bPath, opened, teamOpts }));
+    }
     await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
     await page.goto(base + "/app/profile");
     await page.waitForSelector("#profile-noprofile", { timeout: 15000 }).catch(() => {});
@@ -6077,8 +6193,8 @@ module.exports = async (ctx) => {
       en.slice(0, 80),
     );
     // 同事姓名表消费页（会话 / 交接单的列表与详情）：/api/me/peers 属自助
-    // 面，本形态恒 401——页面不得经 api() 去取（401 分流会把页面踢去登录
-    // 提示页），须照常停在原页。详情页用不存在的行：数据面 404 是预期
+    // 面，本形态恒 401——页面先问身份、无身份就不取（基线：经 api() 去取会被 401 分流踢去登录
+    // 提示页；现在 api() 的 401 分流先探身份面，探出信任态只按失败落地——不取是省一次注定失败的读），须照常停在原页。详情页用不存在的行：数据面 404 是预期
     check(
       "鉴权关闭：/api/me/peers 仍 401（契约不变）",
       (await fetch(base + "/api/me/peers")).status === 401,

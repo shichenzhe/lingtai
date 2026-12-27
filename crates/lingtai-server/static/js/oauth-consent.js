@@ -68,10 +68,10 @@ const cardBox = el("div", { class: "lt-card" });
 cardBox.append(card);
 app.body.append(cardBox);
 
-// 出错态：不出表单（服务端拒绝的请求无从同意）。401 由 api() 分流去登录页，
-// 页面即将跳走，不再叠一张「请求无效」的横幅。
+// 出错态：不出表单（服务端拒绝的请求无从同意）。正在跳登录的 401（api() 已分流、
+// 页面即将跳走）不再叠一张「请求无效」的横幅；信任态的「无身份」按普通失败落到出错态。
 function fail(e) {
-  if (e && e.message === t("api.unauth")) return;
+  if (e && e.redirecting) return;
   status.remove();
   if (e && e.message) detail.textContent = e.message;
   invalid.style.display = "flex";

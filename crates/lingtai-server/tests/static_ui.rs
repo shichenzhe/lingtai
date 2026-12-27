@@ -2854,8 +2854,8 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "落地时撤掉重取遮罩、解掉 inert、复位并重渲染",
         ),
         (
-            "if (e.status === 401 || seq !== state.loadSeq) return false;\n    state.loadError = e;\n",
-            "401 正在跳登录与过期的失败都不落地：不记错误、不渲染、不出横幅",
+            "if (e.redirecting || seq !== state.loadSeq) return false;\n    state.loadError = e;\n",
+            "正在跳登录（错上带 redirecting——api() 的 401 分流已置跳转）与过期的失败都不落地：不记错误、不渲染、不出横幅；信任态的 401 没有这个标记，照常落地",
         ),
         (
             "if (seq !== state.loadSeq) return false;\n  landedAt.set(state, Date.now());\n  const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n  landed.set(state, raw);\n  if (same) return \"same\";",
@@ -2926,23 +2926,23 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             && tr.contains("if (landed === true) await loadRels();"),
         "会话详情页须按加载有没有「落地并重画」决定取不取提炼产出——恢复重验没变（回 \"same\"）时不取（字面标记：改写时同步这里）"
     );
-    // 401 的错带 status：三处分流共用 unauth()，跳转不变
+    // 401 的错带 status 与 redirecting：三个入口共用 unauth()（在 reject 里抛），跳转只在 toLogin 一处
     let api = std::fs::read_to_string("static/js/api.js").expect("api.js readable");
     assert!(
         api.contains(
-            "const unauth = () => Object.assign(new Error(t(\"api.unauth\")), { status: 401 });"
+            "const unauth = () => Object.assign(new Error(t(\"api.unauth\")), { status: 401, redirecting: true });"
         ),
-        "401 分流抛出的错须挂 status = 401（字面标记：改写时同步这里）"
+        "401 分流抛出的错须挂 status = 401 与 redirecting = true（字面标记：改写时同步这里）"
     );
     assert_eq!(
         api.matches("throw unauth();").count(),
-        3,
-        "api / apiRaw / apiMeta 三处 401 分流都须经 unauth()"
+        1,
+        "三个入口的 401 分流都经 reject()——unauth() 只在那里抛"
     );
     assert_eq!(
         api.matches("location.href = \"/login\";").count(),
-        3,
-        "三处分流的跳转不变"
+        1,
+        "去登录页的导航只在 toLogin 一处"
     );
     // 重取遮罩的样式：定位基准在 .lt-refetch 上，遮罩与转圈都画在伪元素上（页面重渲染重写 innerHTML 不会冲掉）
     let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
@@ -3483,16 +3483,15 @@ fn a_shell_refreshes_on_return() {
             .contains("refreshReviewBadge(true);"),
         "建文档那一次必读角标（字面标记：改写时同步这里）"
     );
-    // 角标那条读：走原生 fetch（401 时不起导航——页面的读自己会分流，外壳再起一次就是同 URL 的两次导航）、
-    // 非 2xx 静默返回、自己带可见门
+    // 角标那条读：走 api()（401 交封装的统一处置——去登录只发起一次、先探身份面；函数自己不写 401 的分支）、
+    // 其余失败静默返回、自己带可见门
     let badge_read = body(
         &common,
         "async function refreshReviewBadge(force = false) {",
         "\n}\n",
     );
     for marker in [
-        "fetch(\"/api/stats\", { credentials: \"same-origin\" });\n",
-        "if (!r.ok) return;\n",
+        "const s = await api(\"/api/stats\");\n",
         "if (document.visibilityState !== \"visible\") return;\n",
     ] {
         assert!(
@@ -3501,25 +3500,24 @@ fn a_shell_refreshes_on_return() {
         );
     }
     assert!(
-        !badge_read.contains("api("),
-        "refreshReviewBadge 不走 api()——它的 401 分支会起导航"
+        !badge_read.contains("fetch(") && !badge_read.contains("if (!r.ok) return;"),
+        "refreshReviewBadge 走 api()——原生 fetch 与静默的非 2xx 早退是批 N 三十一级的取舍，401 的处置已收进封装"
     );
-    // 时刻记在读成之后：非 2xx 早退、体读完才记——读失败不算读过，紧接着的切回 / 网络恢复照常再试
+    // 时刻记在读成之后：读失败（抛出）不算读过，紧接着的切回 / 网络恢复照常再试
     ordered(
         badge_read,
         &[
-            "if (!r.ok) return;\n",
-            "const s = await r.json();\n",
+            "const s = await api(\"/api/stats\");\n",
             "badgeAt = Date.now();\n",
         ],
         "角标的时刻",
     );
-    // 在途计数：置位在发读之前、清位挂在 finally 上（读成、非 2xx 早退、抛出都清位）——读在途时来的切回 / 网络恢复 / 轮询不另起
+    // 在途计数：置位在发读之前、清位挂在 finally 上（读成、抛出都清位）——读在途时来的切回 / 网络恢复 / 轮询不另起
     ordered(
         badge_read,
         &[
             "badgeInflight += 1;\n",
-            "fetch(\"/api/stats\", { credentials: \"same-origin\" });\n",
+            "const s = await api(\"/api/stats\");\n",
             "} finally { badgeInflight -= 1; }\n",
         ],
         "角标的在途计数",
@@ -3732,5 +3730,238 @@ fn a_shell_refreshes_on_return() {
     assert!(
         common.contains("const selfFace = probeSelfFace()\n"),
         "建文档那次探测走 probeSelfFace"
+    );
+}
+
+/// `api()` 的 401 分流：去登录收成 `api.js` 的一个入口、整份文档只导航一次；读答 401 先现探身份面，
+/// 信任态的 401 不去登录页（该形态下 `/login` 是 404）而按普通失败落地；加载助手认显式的「正在跳登录」标记；
+/// 角标那条读回到 `api()`。深语义见 `docs/specs/2026-12-27-api-401-routing.md` §二——这里只钉字面。
+#[test]
+fn api_401_redirect_is_deduped_and_face_aware() {
+    fn body<'a>(src: &'a str, head: &str, tail: &str) -> &'a str {
+        let i = src.find(head).unwrap_or_else(|| panic!("应有 {head}"));
+        let s = &src[i..];
+        let j = s
+            .find(tail)
+            .unwrap_or_else(|| panic!("{head} 之后应有 {tail}"));
+        &s[..j + tail.len()]
+    }
+    fn ordered(slice: &str, markers: &[&str], why: &str) {
+        let mut at = 0;
+        for m in markers {
+            let hit = slice[at..].find(m).unwrap_or_else(|| {
+                panic!("{why}：{m:?} 不在位或次序不对（字面标记：改写时同步这里）")
+            });
+            at += hit + m.len();
+        }
+    }
+    let read = |f: &str| {
+        std::fs::read_to_string(format!("static/js/{f}"))
+            .unwrap_or_else(|e| panic!("{f} readable: {e}"))
+    };
+    let api = read("api.js");
+    let common = read("common.js");
+    let profile = read("profile.js");
+    let consent = read("oauth-consent.js");
+    const REDIRECT: &str = "location.href = \"/login\";";
+    // 去登录的单点：判重、置位、导航三步依次——一次离开只导航一次
+    let to_login = body(&api, "export const toLogin = () => {", "\n};\n");
+    ordered(
+        to_login,
+        &["if (leaving) return;\n", "leaving = true;\n", REDIRECT],
+        "toLogin",
+    );
+    // 去重的状态是模块级的；文档从 bfcache 恢复出来时复位——那份文档又活了，会话仍失效时重验读答 401 要能再去登录页
+    assert!(
+        api.contains("let leaving = false;\n"),
+        "去重的状态是模块级的"
+    );
+    assert!(
+        api.contains(
+            "addEventListener(\"pageshow\", (e) => { if (e.persisted) leaving = false; });\n"
+        ),
+        "去重的状态须在文档从 bfcache 恢复出来时复位（字面标记：改写时同步这里）"
+    );
+    assert_eq!(
+        api.matches("leaving = false;").count(),
+        2,
+        "状态只在声明时与恢复时是 false——别处再清，同一轮里后到的 401 又会各起一次导航"
+    );
+    // 全前端脚本里去登录页的导航只此一处（vendor 除外）
+    let mut redirecting = Vec::new();
+    for path in tree_files("static/js") {
+        let name = path.to_string_lossy().replace('\\', "/");
+        if name.contains("/vendor/") {
+            continue;
+        }
+        let n = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()))
+            .matches(REDIRECT)
+            .count();
+        if n > 0 {
+            redirecting.push(format!("{name}×{n}"));
+        }
+    }
+    assert_eq!(
+        redirecting,
+        vec!["static/js/api.js×1".to_string()],
+        "去登录页的导航只许在 api.js 的 toLogin 里——页面模块经 toLogin()"
+    );
+    // 401 的处置：先现探身份面，信任态（off）不去登录页；其余去。判定在导航之前
+    let on_401 = body(&api, "export async function on401() {", "\n}\n");
+    ordered(
+        on_401,
+        &[
+            "if (faceProbe && (await probeFace()).face === \"off\") return false;\n",
+            "toLogin();\n",
+            "return true;\n",
+        ],
+        "on401",
+    );
+    assert_eq!(
+        on_401.matches("toLogin();").count(),
+        1,
+        "on401 里去登录只一次"
+    );
+    // 探针由外壳注册：api.js 不 import common.js（依赖方向是 common.js → api.js）；注册在 probeSelfFace 定义之后
+    assert!(
+        api.contains("export const setFaceProbe = "),
+        "api.js 须导出探针的注册口"
+    );
+    assert!(
+        !api.contains("from \"./common.js\""),
+        "api.js 不得 import common.js"
+    );
+    assert_eq!(
+        common.matches("setFaceProbe(probeSelfFace);").count(),
+        1,
+        "外壳恰注册一次"
+    );
+    let probe_at = common
+        .find("const probeSelfFace = ")
+        .expect("common.js 应有 probeSelfFace");
+    let register_at = common
+        .find("setFaceProbe(probeSelfFace);")
+        .expect("common.js 应注册探针");
+    assert!(
+        register_at > probe_at,
+        "注册在 probeSelfFace 定义之后（模块体顶层语句）"
+    );
+    // 在途的探共用：同一轮里多个 401 只发一次档案读
+    let probe_face = body(&api, "const probeFace = ", ";\n");
+    assert!(
+        probe_face.contains("probing ??=")
+            && probe_face.contains(".finally(() => { probing = null; })"),
+        "在途的探共用一个 Promise、落定清位（字面标记：改写时同步这里）"
+    );
+    // 三个入口共用 reject()：401 之后不再各自导航
+    const ENTRY: &str = "if (resp.status === 401) await reject(resp);";
+    for (name, head) in [
+        ("api", "export async function api(path, opts = {}) {"),
+        ("apiRaw", "export async function apiRaw(path) {"),
+        (
+            "apiMeta",
+            "export async function apiMeta(path, opts = {}) {",
+        ),
+    ] {
+        let f = body(&api, head, "\n}\n");
+        assert_eq!(
+            f.matches(ENTRY).count(),
+            1,
+            "{name} 的 401 分流须经 reject()"
+        );
+        assert!(!f.contains("location.href"), "{name} 不得自己导航");
+    }
+    assert_eq!(
+        api.matches(ENTRY).count(),
+        3,
+        "三个入口的 401 分流都经 reject()"
+    );
+    // reject()：去了登录页才抛 unauth()（带 redirecting——加载助手据此早退）；信任态的 401 走 fail()，按普通失败抛
+    let reject = body(&api, "const reject = async (resp) => {", "\n};\n");
+    ordered(
+        reject,
+        &[
+            "if (await on401()) throw unauth();\n",
+            "await fail(resp);\n",
+        ],
+        "reject",
+    );
+    assert!(
+        api.contains(
+            "const unauth = () => Object.assign(new Error(t(\"api.unauth\")), { status: 401, redirecting: true });"
+        ),
+        "unauth() 须挂 redirecting = true（字面标记：改写时同步这里）"
+    );
+    assert_eq!(
+        api.matches("throw unauth();").count(),
+        1,
+        "unauth() 只在 reject() 里抛"
+    );
+    // 加载助手认显式的「正在跳登录」标记，不再按状态码认——信任态的 401 照常落地
+    assert!(
+        common.contains(
+            "if (e.redirecting || seq !== state.loadSeq) return false;\n    state.loadError = e;\n"
+        ),
+        "加载助手的早退须认 redirecting（字面标记：改写时同步这里）"
+    );
+    assert!(
+        !common.contains("e.status === 401"),
+        "加载助手不再按状态码认「正在跳登录」"
+    );
+    // 角标那条读回到 api()：401 交封装的统一处置；在途计数置位在发读之前、时刻记在读成之后
+    let badge = body(
+        &common,
+        "async function refreshReviewBadge(force = false) {",
+        "\n}\n",
+    );
+    assert!(
+        !badge.contains("fetch("),
+        "角标那条读不走原生 fetch——401 的处置只在封装一处"
+    );
+    ordered(
+        badge,
+        &[
+            "badgeInflight += 1;\n",
+            "const s = await api(\"/api/stats\");\n",
+            "badgeAt = Date.now();\n",
+        ],
+        "角标读",
+    );
+    // 个人设置页「会话已失效」的跳转经同一个入口；页面模块统一从 common.js 取
+    const FROM_COMMON: &str = "} from \"./common.js\";";
+    let profile_import = profile
+        .lines()
+        .find(|l| l.starts_with("import {") && l.ends_with(FROM_COMMON))
+        .expect("profile.js 须从 common.js 取助手");
+    let imported: Vec<&str> = profile_import
+        ["import {".len()..profile_import.len() - FROM_COMMON.len()]
+        .split(',')
+        .map(str::trim)
+        .collect();
+    assert!(
+        imported.contains(&"toLogin"),
+        "profile.js 须 import toLogin：{profile_import}"
+    );
+    assert!(
+        profile.contains("toLogin();"),
+        "个人设置页的跳转须经 toLogin()"
+    );
+    assert!(
+        !profile.contains(REDIRECT),
+        "profile.js 不得自己导航去登录页"
+    );
+    assert!(
+        common.contains("export { $, api, esc, toLogin };\n"),
+        "common.js 须再导出 toLogin"
+    );
+    // 授权同意页认同一个标记（此前按文案字面认）
+    assert!(
+        consent.contains("if (e && e.redirecting) return;\n"),
+        "授权同意页须认 redirecting（字面标记：改写时同步这里）"
+    );
+    assert!(
+        !consent.contains("e.message === t(\"api.unauth\")"),
+        "授权同意页不再按文案字面认「正在跳登录」"
     );
 }

@@ -1,6 +1,6 @@
 // 灵台静态前端 · 页面公共层（AntD 交互原语 + 主题 + Layout 注入）
 // 每页 html 只写 <main> 结构与页面 js；Sider/Header 由 init() 注入。
-import { api, esc } from "./api.js";
+import { api, esc, setFaceProbe, toLogin } from "./api.js";
 import { t, lang, setLang, initI18n } from "./i18n.js";
 import { installPalette } from "./command-palette.js";
 import { multiFieldHtml, multiValue, wireMulti } from "./pick.js";
@@ -208,21 +208,22 @@ const hasDraft = () => {
 // fn 返回的对象只在这一次仍是最近一次加载时才并入 state：连点起的两次重读里先起的那次，连同它的
 // 错误一起丢弃——fn 要这份保护就把结果返回出来，别直接写 state；返回值须 JSON 兼容（判没变拿它的 JSON 文本比——带循环
 // 引用或 BigInt 的返回值会让那一步抛出，加载函数的 promise 没有人接）。fn 抛出时记下错误、复位并重渲染
-// （没有行出空态，有旧行留着旧行，原因在横幅里）；401 正在跳登录：画面与横幅都不动。回这次加载的结果：true 落地并
-// 重画；"same" 后台重验落地而返回值与上一次落地逐字相同、没重画；false 没落地（soft 票没放行 / 过期完成 / 401 / 失败）。
+// （没有行出空态，有旧行留着旧行，原因在横幅里）；正在跳登录的 401（错上带 redirecting）：画面与横幅都不动——信任态的「无身份」
+// 没有这个标记，照常按失败落地。回这次加载的结果：true 落地并
+// 重画；"same" 后台重验落地而返回值与上一次落地逐字相同、没重画；false 没落地（soft 票没放行 / 过期完成 / 正在跳登录 / 失败）。
 // 回到本页的另两个触发面（切回标签页 / 网络恢复）带 soft 票：入口按陈旧度（距上一次落地满 STALE_MS；失败不算落地）、草稿与
 // 在途情况放行，没放行回 false、什么都不做
 export const load = async (state, render, fn) => {
   const ticket = restoreTicket;
   // 后台重验 = 带票的那一次（取票即清：bfcache 恢复，或放行的 soft 票）且已成功加载过：不盖遮罩、不置 inert、入口不渲染；
-  // 401 早退留下的首载那一帧不算（loaded 还是假，照旧走首载分支）
+  // 正在跳登录的早退留下的首载那一帧不算（loaded 还是假，照旧走首载分支）
   const background = restoreTicket !== null && state.loaded === true;
   restoreTicket = null;
   // soft 票（切回本页 / 网络恢复）：数据够旧、页面主体里没有用户的草稿、没有别的加载在途（在途的那次会带着新数据落定）才重验
   if (ticket?.soft && !((inflight.get(state) ?? 0) === 0 && !hasDraft() && Date.now() - (landedAt.get(state) ?? 0) >= STALE_MS)) return false;
   const seq = (state.loadSeq = (state.loadSeq ?? 0) + 1);
   const body = $("page-body");
-  // 401 早退留下的重取那一帧带着遮罩与 inert 进 bfcache——后台入口把它们撤掉
+  // 正在跳登录的早退留下的重取那一帧带着遮罩与 inert 进 bfcache——后台入口把它们撤掉
   if (background) {
     body.classList.remove("lt-refetch");
     body.removeAttribute("aria-busy");
@@ -248,7 +249,7 @@ export const load = async (state, render, fn) => {
   try {
     result = await fn();
   } catch (e) {
-    if (e.status === 401 || seq !== state.loadSeq) return false;
+    if (e.redirecting || seq !== state.loadSeq) return false;
     state.loadError = e;
     if (!background) settle(); // 后台重验失败：画面不动，原因进横幅
     banner(e.message);
@@ -505,12 +506,11 @@ export function alertHost() {
 /* ---------- 审核 MENU badge（M107/R7-C） ---------- */
 /* 数据源 = /api/stats 现有键（memories.by_status.pending +
    invalidation.conflict_open，零后端改动）；30s 轮询 + 页面可见门
-   （不可见跳 fetch——业界默认）；失败静默（badge 保持旧值不刷错）。
+   （不可见跳 fetch——业界默认）；非 401 的失败静默（badge 保持旧值不刷错）。
    回到本页另读一次（init 的 shellReturn）：恢复必读，切回 / 网络恢复
    按陈旧度——从读成那一刻算，失败不记（与页面主体的 landedAt 同款）；读在途时切回 / 网络恢复 / 轮询不另起
-   （在途的那次会带着新数据落定，它失败了也不补——与页面主体 load 的在途门同款），恢复必读那一次不看在途。原生 fetch 而非
-   api()：401 时页面的读自己会分流到登录页，外壳再起一次导航只会与它抢（同 URL 的两次导航，
-   先发的那次被中止）。 */
+   （在途的那次会带着新数据落定，它失败了也不补——与页面主体 load 的在途门同款），恢复必读那一次不看在途。走 api()：
+   401 交封装的统一处置（先探身份面，去登录只发起一次）——会话失效之后只剩这条读的页面也被带到登录页。 */
 let badgeAt = 0; // 上一次读成角标的时刻：建文档、轮询、恢复、切回、网络恢复都算
 let badgeInflight = 0; // 在途的角标读：切回 / 网络恢复 / 轮询在途时不另起；恢复必读那一次不看它
 async function refreshReviewBadge(force = false) {
@@ -518,9 +518,7 @@ async function refreshReviewBadge(force = false) {
   if (!force && (badgeInflight > 0 || Date.now() - badgeAt < STALE_MS)) return;
   badgeInflight += 1;
   try {
-    const r = await fetch("/api/stats", { credentials: "same-origin" });
-    if (!r.ok) return;
-    const s = await r.json();
+    const s = await api("/api/stats");
     badgeAt = Date.now();
     const pending = s?.memories?.by_status?.pending ?? 0;
     const conflict = s?.invalidation?.conflict_open ?? 0;
@@ -609,9 +607,9 @@ function trimMenuForRole(isSuper) {
 // 无自助面形态（鉴权关闭的信任态）：摘掉「个人设置」入口——没有登录身份
 // 就没有「本人」，该页只剩说明。DOM 与 MENU 数组双同步（palette 重读数组）。
 
-// 探一次身份面（建文档时与回到本页时各探）：原生 fetch 而非 api()——api() 的 401 分支跳 /login，而 401 在这里有
-// 正常形态：鉴权关闭的信任态无身份（本端点恒 401，且该形态下 /login 是 404）。401 时再探 /api/stats（身份无关的
-// 已认证全局门）：匿名可读 = 鉴权关闭 → off；401 = 会话已失效 → gone；其余失败一律 unknown（信任态全显，降级铁则）
+// 探一次身份面（建文档时与回到本页时各探；api() 读答 401 时也经它现探——注册在下面）：两条读都是原生 fetch 而非
+// api()，不然成环。401 在这里有正常形态：鉴权关闭的信任态无身份（本端点恒 401，且该形态下 /login 是 404）。401 时再探
+// /api/stats（身份无关的已认证全局门）：匿名可读 = 鉴权关闭 → off；401 = 会话已失效 → gone；其余失败一律 unknown（信任态全显，降级铁则）
 const probeSelfFace = async () => {
   try {
     const r = await fetch("/api/me/profile", { credentials: "same-origin" });
@@ -623,6 +621,7 @@ const probeSelfFace = async () => {
     return { face: "unknown" };
   }
 };
+setFaceProbe(probeSelfFace); // api() 读答 401 时的现探——与建文档、回到本页用的是同一条判定
 function hideProfileEntry() {
   document.querySelector('.lt-sider nav a[href="/app/profile"]')?.remove();
   const i = MENU.findIndex((m) => m[0] === "/app/profile");
@@ -786,9 +785,8 @@ export function init(opts = {}) {
     }
     return face === "off" ? "default" : null;
   };
-  // 同事姓名表属 /api/me 自助面：鉴权关闭形态没有身份、该端点恒 401，而
-  // api() 的 401 分流会把页面踢去登录提示页——先问身份，无身份就不取
-  // （adminUsers 同法）
+  // 同事姓名表属 /api/me 自助面：鉴权关闭形态没有身份、该端点恒 401——先问身份，
+  // 无身份就不取，省一次注定失败的读（adminUsers 同法；api() 读答 401 时自己会先探身份面，不会再去 /login）
   const peersNames = async () =>
     (await selfFace) === "off"
       ? []
@@ -812,7 +810,7 @@ export function init(opts = {}) {
   return { banner, guard, load, actions: $("page-actions"), body: $("page-body"), selfFace, adminLists, adminUsers, whoami, people };
 }
 
-export { $, api, esc };
+export { $, api, esc, toLogin };
 export { apiMeta } from "./api.js"; // 页面模块统一从 common.js 取数据面助手
 export { loadScopeNames, scopeChoices, scopeDatalistHtml, scopeHtml, scopeLabel, scopeOptions, rememberProjects, rememberScopeNames, rememberTeams, rememberUsers, userLabel, userHtml } from "./scope.js";
 export { loadKindCatalog, kindTitle, kindHtml, kindPicker, kindGroups, domainLabel, actorTitle } from "./kinds.js";
