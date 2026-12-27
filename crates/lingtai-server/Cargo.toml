@@ -78,3 +78,5 @@ reqwest.workspace = true
 lingtai-store = { path = "../lingtai-store", features = ["test-util"] }
 # export zip 测试面读回压缩包（与 store 的 zip_tree 装配同版本同特性）
 zip.workspace = true
+# 守卫的源码扫描用正则（tests/static_ui.rs：去登录页的导航）
+regex.workspace = true

@@ -36,18 +36,22 @@ export const toLogin = () => {
 };
 
 // 身份面探针由外壳注册（依赖方向是 common.js → api.js，这里不 import 它）；没注册时按「有登录身份」处置。
-// 契约：探针不得 reject（失败须自己兜成 unknown）——reject 的话 on401 会把它的错原样抛给调用方
+// 契约：探针不得 reject（失败须自己兜成 unknown）——违约时的处置在 probeFace 的兜底里
 let faceProbe = null;
 export const setFaceProbe = (fn) => {
   faceProbe = fn;
 };
 // 在途的那一次探共用：同一轮里多个 401 只发一次档案读
 let probing = null;
-const probeFace = () => (probing ??= Promise.resolve().then(() => faceProbe()).finally(() => { probing = null; }));
+// 探针违约（reject）时在控制台报出来、按「探不出结论」落地——这条 401 照旧去登录页，不把探针的错抛给调用方
+const probeFace = () => (probing ??= Promise.resolve()
+  .then(() => faceProbe())
+  .catch((e) => { console.error("face probe rejected", e); return { face: "unknown" }; })
+  .finally(() => { probing = null; }));
 
 // 读答 401 的处置：先现探一次身份面——鉴权关闭的信任态下 /api/me/* 的 401 只表示「无身份」，该形态下 /login
 // 是 404，不去；其余形态（有登录身份 / 会话已失效 / 探不出结论）去登录页。回 true = 去登录页了
-export async function on401() {
+async function on401() {
   if (faceProbe && (await probeFace()).face === "off") return false;
   toLogin();
   return true;

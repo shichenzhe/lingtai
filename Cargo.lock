@@ -2309,6 +2309,7 @@ dependencies = [
  "lingtai-types",
  "metrics",
  "metrics-exporter-prometheus",
+ "regex",
  "reqwest",
  "ring",
  "rmcp",

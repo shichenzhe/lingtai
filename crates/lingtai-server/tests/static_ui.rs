@@ -10,6 +10,8 @@ use common::{DataDir, authed_test_app};
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
+use regex::Regex;
+use std::sync::LazyLock;
 use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-static-ui-bootstrap";
@@ -40,6 +42,211 @@ fn tree_files(root: &str) -> Vec<std::path::PathBuf> {
         }
     }
     files
+}
+
+/// 把 JS 源码里的注释换成等长的空白（换行保留）——源码守卫找字面之前先过这一道，注释里的字面不参与。
+/// 按字节走的状态机，只认得出定界在哪（行注释、块注释、串、模板串〔含 `${}` 插值〕、正则字面量），不做解析；
+/// 认不出正则起点就当除号、只剔注释不剔串内容——两个方向的误差都只会多命中、不会漏。
+fn blank_js_comments(src: &str) -> String {
+    const KEYWORDS: [&str; 14] = [
+        "return",
+        "typeof",
+        "case",
+        "in",
+        "of",
+        "instanceof",
+        "new",
+        "delete",
+        "void",
+        "do",
+        "else",
+        "yield",
+        "await",
+        "throw",
+    ];
+    #[derive(Clone, Copy, PartialEq)]
+    enum St {
+        Code,
+        Line,
+        Block,
+        Str(u8),
+        Tmpl,
+        Regex,
+    }
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let is_ws = |c: u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c);
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let (mut i, mut prev, mut prev_at) = (0usize, 0u8, usize::MAX);
+    let (mut st, mut depth, mut stack, mut in_class) =
+        (St::Code, 0usize, Vec::<usize>::new(), false);
+    while i < b.len() {
+        let (c, nxt) = (b[i], if i + 1 < b.len() { b[i + 1] } else { 0 });
+        // 进串 / 模板串 / 正则时不更新 prev（prev = 上一个非空白字节）；闭合后把定界符当作上一个词元
+        match st {
+            St::Code if c == b'/' && nxt == b'/' => {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                st = St::Line;
+                i += 2;
+            }
+            St::Code if c == b'/' && nxt == b'*' => {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                st = St::Block;
+                i += 2;
+            }
+            St::Code if c == b'/' => {
+                // 正则字面量的起点：上一个非空白字节是开括号 / 运算符，或一个关键字（`return /re/`）
+                let start = prev_at == usize::MAX
+                    || b"(,=:[!&|?{};+-*%^~<>".contains(&prev)
+                    || (is_ident(prev) && {
+                        let mut k = prev_at;
+                        while k > 0 && is_ident(b[k - 1]) {
+                            k -= 1;
+                        }
+                        let word = &src[k..=prev_at];
+                        KEYWORDS.contains(&word)
+                    });
+                if start {
+                    st = St::Regex;
+                    in_class = false;
+                } else {
+                    prev = c;
+                    prev_at = i;
+                }
+                i += 1;
+            }
+            St::Code if c == b'"' || c == b'\'' || c == b'`' => {
+                st = if c == b'`' { St::Tmpl } else { St::Str(c) };
+                i += 1;
+            }
+            St::Code if c == b'{' => {
+                depth += 1;
+                prev = c;
+                prev_at = i;
+                i += 1;
+            }
+            St::Code if c == b'}' => {
+                // 这个 } 关的是模板串插值的 {：减回深度、回到模板串（栈里记的是进插值时的深度）
+                if stack.last() == Some(&depth) {
+                    depth -= 1;
+                    stack.pop();
+                    st = St::Tmpl;
+                } else {
+                    depth = depth.saturating_sub(1);
+                    prev = c;
+                    prev_at = i;
+                }
+                i += 1;
+            }
+            St::Code => {
+                if !is_ws(c) {
+                    prev = c;
+                    prev_at = i;
+                }
+                i += 1;
+            }
+            St::Line => {
+                if c == b'\n' {
+                    st = St::Code;
+                } else {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            St::Block => {
+                if c == b'*' && nxt == b'/' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    st = St::Code;
+                    i += 2;
+                } else {
+                    if c != b'\n' {
+                        out[i] = b' ';
+                    }
+                    i += 1;
+                }
+            }
+            St::Str(q) => {
+                if c == b'\\' {
+                    i += 2;
+                } else {
+                    if c == q {
+                        st = St::Code;
+                        prev = c;
+                        prev_at = i;
+                    } else if c == b'\n' {
+                        st = St::Code; // 没闭合的串（容错）：到行尾当它结束
+                    }
+                    i += 1;
+                }
+            }
+            St::Tmpl => {
+                if c == b'\\' {
+                    i += 2;
+                } else if c == b'$' && nxt == b'{' {
+                    stack.push(depth + 1);
+                    depth += 1;
+                    st = St::Code;
+                    prev = b'{';
+                    prev_at = i;
+                    i += 2;
+                } else {
+                    if c == b'`' {
+                        st = St::Code;
+                        prev = c;
+                        prev_at = i;
+                    }
+                    i += 1;
+                }
+            }
+            St::Regex => {
+                if c == b'\\' {
+                    i += 2;
+                } else {
+                    if c == b'[' {
+                        in_class = true;
+                    } else if c == b']' {
+                        in_class = false;
+                    } else if c == b'/' && !in_class {
+                        st = St::Code;
+                        prev = c;
+                        prev_at = i;
+                    } else if c == b'\n' {
+                        st = St::Code; // 正则里不能有换行（容错）：当它结束
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    String::from_utf8(out).expect("注释换成等长空白：字节值变了，编码不变")
+}
+
+/// 去登录页的导航在 `src` 里的字节偏移（先剔注释）：给 location（或它的 href / pathname）赋登录页地址、对 location 调 assign / replace。
+/// 地址取 /login 或 /app/login（登录页壳的地址；/login 由服务端落到它），后面跟 ?、#、引号、$（模板串续接）或行尾。
+fn login_navigations(src: &str) -> Vec<usize> {
+    static NAVIGATE: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        let tail = r#"(?:/app)?/login(?:[?#"'\x60$]|$)"#;
+        [
+            Regex::new(&format!(
+                r#"(?m)\blocation(?:\.(?:href|pathname))?\s*=\s*["'\x60]{tail}"#
+            ))
+            .unwrap(),
+            Regex::new(&format!(
+                r#"(?m)\blocation\s*\.\s*(?:assign|replace)\s*\(\s*["'\x60]{tail}"#
+            ))
+            .unwrap(),
+        ]
+    });
+    let blanked = blank_js_comments(src);
+    let mut at: Vec<usize> = NAVIGATE
+        .iter()
+        .flat_map(|re| re.find_iter(&blanked).map(|m| m.start()))
+        .collect();
+    at.sort_unstable();
+    at
 }
 
 #[tokio::test]
@@ -3627,11 +3834,13 @@ fn a_shell_refreshes_on_return() {
     );
     // 时刻记在探出结论之后：探不出结论（unknown）早退、不记——紧接着的切回照常再探。从记时刻那一行到比较行开头钉成一整段
     // （邻接钉）：中间插任何语句都红——另起一行 throw 这种不用 return 的退出也钉得住；早退的行数与 return 词元数两条留作第二道
+    // 邻接钉两侧逐行去掉首尾空白再比（空行不去）：缩进一改、内容不变不该红
+    let strip_indent = |s: &str| s.lines().map(str::trim).collect::<Vec<_>>().join("\n");
     ordered(
-        identity,
+        &strip_indent(identity),
         &[
             "if (now === \"unknown\") return;\n",
-            "      faceAt = Date.now();\n      if (now === \"off\" && built !== \"off\") { reloadShell(forced); return; }\n      if (now !== \"on\") return;\n      if (built === \"on\" && ",
+            "faceAt = Date.now();\nif (now === \"off\" && built !== \"off\") { reloadShell(forced); return; }\nif (now !== \"on\") return;\nif (built === \"on\" && ",
         ],
         "身份面的时刻",
     );
@@ -3787,15 +3996,9 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         2,
         "状态只在声明时与恢复时是 false——别处再清，同一轮里后到的 401 又会各起一次导航"
     );
-    // 全前端脚本里去登录页的导航只此一处（vendor 除外）——赋值与 assign / replace 三种写法、单双引号都算
-    const NAVIGATE: [&str; 6] = [
-        "location.href = \"/login\";",
-        "location.href = '/login';",
-        "location.assign(\"/login\")",
-        "location.assign('/login')",
-        "location.replace(\"/login\")",
-        "location.replace('/login')",
-    ];
+    // 全前端脚本里去登录页的导航只此一处（vendor 除外），且正是 toLogin 里导航那一行：先剔注释再找——赋值与 assign / replace、
+    // 三种引号、/login 与 /app/login、带查询串或锚点都算（扫描器的自检样例见 login_navigation_scanner_examples）
+    let redirect_at = api.find(REDIRECT).expect("api.js 的 toLogin 里应有导航");
     let mut redirecting = Vec::new();
     for path in tree_files("static/js") {
         let name = path.to_string_lossy().replace('\\', "/");
@@ -3804,18 +4007,24 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         }
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
-        let n: usize = NAVIGATE.iter().map(|lit| src.matches(*lit).count()).sum();
-        if n > 0 {
-            redirecting.push(format!("{name}×{n}"));
-        }
+        redirecting.extend(
+            login_navigations(&src)
+                .into_iter()
+                .map(|at| format!("{name}@{at}")),
+        );
     }
     assert_eq!(
         redirecting,
-        vec!["static/js/api.js×1".to_string()],
+        vec![format!("static/js/api.js@{redirect_at}")],
         "去登录页的导航只许在 api.js 的 toLogin 里——页面模块经 toLogin()"
     );
-    // 401 的处置：先现探身份面，信任态（off）不去登录页；其余去。判定在导航之前
-    let on_401 = body(&api, "export async function on401() {", "\n}\n");
+    // 401 的处置：先现探身份面，信任态（off）不去登录页；其余去。判定在导航之前。on401 是模块内部的函数，不导出
+    let on_401 = body(&api, "async function on401() {", "\n}\n");
+    assert_eq!(
+        api.matches("on401").count(),
+        2,
+        "on401 在 api.js 里只有定义与 reject 里的调用——导出回来、注释里再提这个名字都会多出来"
+    );
     ordered(
         on_401,
         &[
@@ -3866,6 +4075,17 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         probe_face.contains("probing ??=")
             && probe_face.contains(".finally(() => { probing = null; })"),
         "在途的探共用一个 Promise、落定清位（字面标记：改写时同步这里）"
+    );
+    // 探针违约（reject）时兜底：控制台报出来、按「探不出结论」落地，不把探针的错抛给调用方；兜底在清在途位之前
+    ordered(
+        probe_face,
+        &[
+            "probing ??= Promise.resolve()",
+            ".then(() => faceProbe())",
+            ".catch((e) => { console.error(\"face probe rejected\", e); return { face: \"unknown\" }; })",
+            ".finally(() => { probing = null; })",
+        ],
+        "probeFace",
     );
     // 三个入口共用 reject()：401 之后不再各自导航
     const ENTRY: &str = "if (resp.status === 401) await reject(resp);";
@@ -3977,4 +4197,69 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         !consent.contains("e.message === t(\"api.unauth\")"),
         "授权同意页不再按文案字面认「正在跳登录」"
     );
+}
+
+/// 源码守卫的登录导航扫描器（`blank_js_comments` + `login_navigations`）的自检样例：写法都认、注释里的字面不算、
+/// 像注释定界的东西在串 / 正则 / 模板串里不截断扫描、地址之后的边界。改扫描器先红在这里。
+#[test]
+fn login_navigation_scanner_examples() {
+    const CASES: &[(&str, usize)] = &[
+        // 导航的写法都认
+        ("location.href = \"/login\";\n", 1),
+        ("location.href='/login';\n", 1),
+        ("location.href = `/login`;\n", 1),
+        ("window.location.assign(\"/app/login\")\n", 1),
+        ("document.location.replace('/login?next=%2Fapp')\n", 1),
+        ("location = \"/login\"\n", 1),
+        ("location.href = \"/login#top\";\n", 1),
+        // 注释里的字面不算：行注释、块注释、行尾注释
+        ("// location.href = \"/login\";\n", 0),
+        ("/* location.assign(\"/login\") */\n", 0),
+        (
+            "// 去登录页：location.href = \"/login\";\nexport const go = () => toLogin();\n",
+            0,
+        ),
+        ("const u = \"/login\"; // location.href = \"/login\";\n", 0),
+        // 串里的字面照算（保守方向：只认得出注释，不剔串内容）
+        ("const tip = 'location.href = \"/login\"';\n", 1),
+        ("const tip = \"location.assign('/login')\";\n", 1),
+        (
+            "const k = `a ${ { b: 1 } } // b`; location.href = \"/app/\";\n",
+            0,
+        ),
+        // 像注释定界的东西在串 / 正则 / 模板串里不截断扫描
+        (
+            "const s = \"// not a comment\"; location.href = \"/login\";\n",
+            1,
+        ),
+        (
+            "const s = '/* not a comment */'; location.href = \"/login\";\n",
+            1,
+        ),
+        (
+            "esc = (s) => s.replace(/[&<>\"']/g, \"\"); location.href = \"/login\";\n",
+            1,
+        ),
+        (
+            "x.replace(/\\/*_/g, \"\"); location.href = \"/login\";\n",
+            1,
+        ),
+        ("const t = `https:////x`; location.href = \"/login\";\n", 1),
+        // 模板串插值里的注释与花括号
+        (
+            "const s = `${ /* location.href = \"/login\"; */ 1 }`; location.href = \"/app/\";\n",
+            0,
+        ),
+        ("const s = `${x /* } */}`; location.href = \"/login\";\n", 1),
+        // 地址之后的边界：不是登录页地址的不算
+        ("location.href = \"/login/callback\";\n", 0),
+        ("location.href = \"/app/loginx\";\n", 0),
+        ("location.href = \"/x/login\";\n", 0),
+        ("location.href = \"/api/login\";\n", 0),
+    ];
+    for (src, want) in CASES {
+        let blanked = blank_js_comments(src);
+        assert_eq!(blanked.len(), src.len(), "剔注释换等长空白：{src:?}");
+        assert_eq!(login_navigations(src).len(), *want, "{src:?}");
+    }
 }

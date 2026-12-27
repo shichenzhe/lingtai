@@ -33,7 +33,7 @@ const cyState = (page) =>
   });
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf } = ctx;
+  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf, errors } = ctx;
 
   // ---- A. 未登录面 ----
   const r0 = await fetch(base + "/login", { redirect: "manual" });
@@ -395,6 +395,8 @@ module.exports = async (ctx) => {
     // 同一轮三条读都答 401（会话列表页首次加载：主读 /api/transcripts、外壳的在册用户 /api/users 与同事姓名 /api/me/peers）：
     // 去登录只发起一次——卸载前对话框恰弹一次；在途的身份面探共用——档案读恰一次（基线：没有这一步）。跳转被拦下时文档留着，
     // 三条读的错都是「正在跳登录」：画面停在骨架上，不出空态、不出横幅。另开一个页面——对话框登记在当前文档上，不能留给后面的流程
+    // 不靠时序：探针那条档案读也扣住——三条读的结束事件都到齐（页面里三次 on401 都已走到现探）、现探确已被扣住之后才放行它。
+    // 探在途期间在途位不清，后到的 401 只能共用它；档案读的计数器在三条读被扣住之后就挂上（建文档那一探已落定，不进读数）
     {
       const dpage = await newPage(browser, "dedupe-401");
       await dpage.goto(base + `/?token=${rootTok}`);
@@ -407,13 +409,23 @@ module.exports = async (ctx) => {
         await holdNext(dpage, /\/api\/users(\?|$)/, 401),
         await holdNext(dpage, /\/api\/me\/peers(\?|$)/, 401),
       ];
-      const profReads = { n: 0, on: null };
-      profReads.on = (r) => { if (/\/api\/me\/profile(\?|$)/.test(r.url())) profReads.n += 1; };
       dpage.goto(base + "/app/transcripts", { waitUntil: "commit" }).catch(() => {});
       const held = await until(() => holds.every((h) => h.gate.held));
-      dpage.on("request", profReads.on); // 从三条读被扣住之后起算——建文档那一探在此之前已经发出，不进读数
-      const arm = await armUnload(dpage);
+      const profReads = { n: 0, on: null };
+      profReads.on = (r) => { if (/\/api\/me\/profile(\?|$)/.test(r.url())) profReads.n += 1; };
+      dpage.on("request", profReads.on); // 从三条读被扣住之后起算——建文档那一探在此之前已经落定（/api/users 与 /api/me/peers 都排在它之后才发出），不进读数
+      // 探针那条档案读也扣住（放行时原样通过）：三条读的结束事件都到齐、现探确已被扣住之后才放行它——探在途期间后到的 401 都共用它，
+      // 探落定之前谁也导航不了；计数器起算之后的档案读是这一轮的现探（恰一次），多出来的是另起的探
+      const profHold = await holdNext(dpage, /\/api\/me\/profile(\?|$)/);
+      const ended = { n: 0, on: null };
+      ended.on = (r) => { if (/\/api\/(transcripts\?|users(\?|$)|me\/peers(\?|$))/.test(r.url())) ended.n += 1; };
+      dpage.on("requestfinished", ended.on);
+      dpage.on("requestfailed", ended.on); // 读答 401 的页面不读响应体，走哪一个结束事件不确定——两个都算
+      const arm = await armUnload(dpage); // 放行三条读之前备好：不现探的变异形态下导航立刻发起，也要被拦在这一份文档上
       holds.forEach((h) => h.gate.release());
+      const settled = await until(() => ended.n >= 3); // 三条读的结束事件都到齐
+      const probed = await until(() => profHold.gate.held); // 现探那条读确已发出并被扣住——探已在途
+      profHold.gate.release();
       const dialog = await until(() => arm.came() > 0);
       await drain(dpage);
       await new Promise((r) => setTimeout(r, 1200)); // 同一轮里迟到的导航（基线：另两条读各起一次）也要落进读数
@@ -422,14 +434,45 @@ module.exports = async (ctx) => {
       const frame = await lv(dpage);
       const path = new URL(dpage.url()).pathname;
       dpage.off("request", profReads.on);
+      dpage.off("requestfinished", ended.on);
+      dpage.off("requestfailed", ended.on);
       holds.forEach((h) => h.undo());
+      await profHold.undo();
       await arm.undo();
       allow.forEach((p) => allow4xx.delete(p));
-      check("401 分流：同一轮三条读都答 401——去登录只发起一次（卸载前对话框恰弹一次）、在途的身份面探共用（档案读恰一次）；跳转被拦下时文档停在骨架上、不出空态、不出横幅",
-        held && dialog && came === 1 && profiles === 1 && path === "/app/transcripts"
+      check("401 分流：同一轮三条读都答 401——去登录只发起一次（卸载前对话框恰弹一次）、在途的身份面探共用（现探的档案读恰一次）；跳转被拦下时文档停在骨架上、不出空态、不出横幅",
+        held && settled && probed && dialog && came === 1 && profiles === 1 && path === "/app/transcripts"
           && frame.skeleton > 0 && frame.empty === null && frame.banner === "none",
-        JSON.stringify({ held, dialog, came, profiles, path, ...frame }));
+        JSON.stringify({ held, settled: ended.n, probed, dialog, came, profiles, path, ...frame }));
       await dpage.context().close();
+    }
+
+    // 探针违约（契约：探针不得 reject）：把探针换成 reject 的那一种，同一份文档里读答 401——违约在控制台报出来、这条 401 照旧去登录页
+    // （不让编程错误把失效的会话留在原地）。那条报错是本流程预期的：从报错账里摘掉——摘掉的恰一条、打头的文案对得上；账里的其余
+    // 交给收尾的「控制台无报错」。页面上下文里 import 到的 api.js 与页面模块是同一个模块实例（地址都不带查询串）
+    {
+      const gpage = await newPage(browser, "probe-rejects");
+      await gpage.goto(base + `/?token=${rootTok}`);
+      await gpage.waitForSelector(".lt-sider nav");
+      await gpage.goto(base + "/app/memories");
+      const ready = await lvLoaded(gpage);
+      await drain(gpage);
+      await gpage.evaluate(async () => {
+        const m = await import("/static/js/api.js");
+        m.setFaceProbe(() => Promise.reject(new Error("probe contract violated (fixture)")));
+      });
+      allow4xx.add("/api/memories");
+      // 提交加容错：页面不在（变异形态下已被带走）时提交不了——落在断言上（landed 为假），不抛
+      const run = await through401(gpage, /\/api\/memories\?/, () => gpage.evaluate(() => document.querySelector("#filter-form")?.requestSubmit()));
+      allow4xx.delete("/api/memories");
+      const bag = errors["probe-rejects"] ?? [];
+      const reported = bag.filter((s) => s.startsWith("console: face probe rejected")).length;
+      const rest = bag.filter((s) => !s.startsWith("console: face probe rejected"));
+      bag.splice(0, bag.length, ...rest); // 就地摘掉——夹具的监听闭包还往这个数组里记，换一个数组会让之后的报错漏出收尾检查
+      check("探针违约：探针 reject 时读答 401 照旧去登录页，违约在控制台报出来（恰一条；摘掉它之后报错账里没有别的）",
+        ready && run.landed && reported === 1 && rest.length === 0,
+        JSON.stringify({ ready, landed: run.landed, reported, rest: rest.slice(0, 3) }));
+      await gpage.context().close();
     }
 
     // L9 检索页首屏（不带 q）：检索框之下是提示卡——不是骨架、不是字面 null（?token= 进来落的就是这一页）。
