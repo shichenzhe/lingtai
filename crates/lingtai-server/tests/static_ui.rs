@@ -4020,10 +4020,16 @@ fn api_401_redirect_is_deduped_and_face_aware() {
     );
     // 401 的处置：先现探身份面，信任态（off）不去登录页；其余去。判定在导航之前。on401 是模块内部的函数，不导出
     let on_401 = body(&api, "async function on401() {", "\n}\n");
+    // 不导出：定义行不带 export。计数钉数的是名字出现的次数——export 不带名字，钉不住它；导出块（export { on401 }）与注释里再提都多一次名字，计数钉管
+    assert!(
+        !api.lines()
+            .any(|l| l.contains("function on401(") && l.contains("export")),
+        "on401 不导出——定义行带 export 就红"
+    );
     assert_eq!(
         api.matches("on401").count(),
         2,
-        "on401 在 api.js 里只有定义与 reject 里的调用——导出回来、注释里再提这个名字都会多出来"
+        "on401 在 api.js 里只有定义与 reject 里的调用——注释里再提这个名字会多出来"
     );
     ordered(
         on_401,
