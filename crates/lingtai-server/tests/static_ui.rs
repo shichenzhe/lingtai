@@ -46,7 +46,7 @@ fn tree_files(root: &str) -> Vec<std::path::PathBuf> {
 
 /// 把 JS 源码里的注释换成等长的空白（换行保留）——源码守卫找字面之前先过这一道，注释里的字面不参与。按字节走的状态机，
 /// 只认得出定界在哪（行注释、块注释、串、模板串〔含 `${}` 插值〕、正则字面量），不做解析；认不出正则起点就当除号、只剔注释不剔串内容——宁可多命中。
-/// 会漏的口子来自正则的起点认错：紧跟在 ) 之后起头的正则（`if (x) /\//.test(s)` 这一类）里带着注释或模板串的起点时，其后的真代码可能被抹掉。
+/// 会漏的口子来自正则的起点认错：紧跟在 ) 之后起头的正则（`if (x) /\//.test(s)` 这一类）里带着注释、串或模板串的起点时，其后的真代码可能被抹掉（行注释与串抹到行尾，块注释抹到文件里下一个 */ 或末尾）。
 fn blank_js_comments(src: &str) -> String {
     const KEYWORDS: [&str; 14] = [
         "return",
@@ -3146,8 +3146,11 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
         1,
         "三个入口的 401 分流都经 reject()——unauth() 只在那里抛"
     );
+    // 字面标记先剔注释再数：注释里留着旧写法不算导航（全前端只此一处，另由扫描器那条断言管）
     assert_eq!(
-        api.matches("location.href = \"/login\";").count(),
+        blank_js_comments(&api)
+            .matches("location.href = \"/login\";")
+            .count(),
         1,
         "去登录页的导航只在 toLogin 一处"
     );
@@ -3974,7 +3977,8 @@ fn api_401_redirect_is_deduped_and_face_aware() {
     let consent = read("oauth-consent.js");
     const REDIRECT: &str = "location.href = \"/login\";";
     // 去登录的单点：判重、置位、导航三步依次——一次离开只导航一次
-    let to_login = body(&api, "export const toLogin = () => {", "\n};\n");
+    const TO_LOGIN: &str = "export const toLogin = () => {";
+    let to_login = body(&api, TO_LOGIN, "\n};\n");
     ordered(
         to_login,
         &["if (leaving) return;\n", "leaving = true;\n", REDIRECT],
@@ -3998,7 +4002,12 @@ fn api_401_redirect_is_deduped_and_face_aware() {
     );
     // 全前端脚本里去登录页的导航只此一处（vendor 除外），且正是 toLogin 里导航那一行：先剔注释再找——赋值与 assign / replace、
     // 三种引号、/login 与 /app/login、带查询串或锚点都算（扫描器的自检样例见 login_navigation_scanner_examples）
-    let redirect_at = api.find(REDIRECT).expect("api.js 的 toLogin 里应有导航");
+    // 偏移取自 toLogin 切片本身（先剔注释）：对整份 api.js 取首个字面的话，toLogin 之前的注释里写了这个字面就会误红
+    let to_login_at = api.find(TO_LOGIN).expect("api.js 里应有 toLogin");
+    let in_to_login = blank_js_comments(to_login)
+        .find(REDIRECT)
+        .expect("api.js 的 toLogin 里应有导航");
+    let redirect_at = to_login_at + in_to_login;
     let mut redirecting = Vec::new();
     for path in tree_files("static/js") {
         let name = path.to_string_lossy().replace('\\', "/");
@@ -4020,11 +4029,13 @@ fn api_401_redirect_is_deduped_and_face_aware() {
     );
     // 401 的处置：先现探身份面，信任态（off）不去登录页；其余去。判定在导航之前。on401 是模块内部的函数，不导出
     let on_401 = body(&api, "async function on401() {", "\n}\n");
-    // 不导出：定义行不带 export。计数钉数的是名字出现的次数——export 不带名字，钉不住它；导出块（export { on401 }）与注释里再提都多一次名字，计数钉管
+    // 不导出：定义不带 export——同一行或另起一行都算，export default 也算（先剔注释，注释里写着不算）。
+    // 计数钉数的是名字出现的次数——export 不带名字，钉不住它；导出块（export { on401 }）与注释里再提都多一次名字，计数钉管
     assert!(
-        !api.lines()
-            .any(|l| l.contains("function on401(") && l.contains("export")),
-        "on401 不导出——定义行带 export 就红"
+        !Regex::new(r"\bexport\s+(?:default\s+)?async\s+function\s+on401\s*\(")
+            .unwrap()
+            .is_match(&blank_js_comments(&api)),
+        "on401 不导出——定义带 export 就红（export default 也算）"
     );
     assert_eq!(
         api.matches("on401").count(),
@@ -4229,10 +4240,6 @@ fn login_navigation_scanner_examples() {
         // 串里的字面照算（保守方向：只认得出注释，不剔串内容）
         ("const tip = 'location.href = \"/login\"';\n", 1),
         ("const tip = \"location.assign('/login')\";\n", 1),
-        (
-            "const k = `a ${ { b: 1 } } // b`; location.href = \"/app/\";\n",
-            0,
-        ),
         // 像注释定界的东西在串 / 正则 / 模板串里不截断扫描
         (
             "const s = \"// not a comment\"; location.href = \"/login\";\n",
@@ -4257,6 +4264,10 @@ fn login_navigation_scanner_examples() {
             0,
         ),
         ("const s = `${x /* } */}`; location.href = \"/login\";\n", 1),
+        (
+            "const k = `a ${ { b: 1 } } // b`; location.href = \"/app/\";\n",
+            0,
+        ),
         // 地址之后的边界：不是登录页地址的不算
         ("location.href = \"/login/callback\";\n", 0),
         ("location.href = \"/app/loginx\";\n", 0),
