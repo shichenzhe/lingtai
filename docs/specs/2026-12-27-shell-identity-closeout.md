@@ -89,17 +89,18 @@
 ### 4. 守卫（只动钉法，行为由页面套件验）
 
 - 文件级：online 那一行换成新字面；`"const checkIdentity = (forced) => {"`。
-- `identity` 切片：去掉 `if (face === "unknown") return;\n` 这一条钉；加 `if (now === "off" && built !== "off") { reloadShell(forced); return; }` 整行去空白相等；`location.reload()` 恰 0；「行尾 `return;`」由三条变两条（`if (now === "unknown") return;`、`if (now !== "on") return;`）；「`return` 词元恰四个」的组成变（多出 `off` 支那一行末尾的一个）；邻接钉与「同一个人的判定整行相等」不变；重载结构钉改成「比较行之后是独占一行的 `reloadShell(forced);`、再下一行 `}).catch(`」。
-- 新切片 `reloadShell`（`"const reloadShell = (forced) => {"` 到 `"\n  };\n"`）：`if (!forced && hasDraft()) return false;` 整行去空白相等恰一次、`location.reload();` 恰一次、`return true;` 恰一次。
+- `identity` 切片（头换成 `"const checkIdentity = (forced) => {"`）：去掉 `if (face === "unknown") return;\n` 这一条钉；加 `if (now === "off" && built !== "off") { reloadShell(forced); return; }` 整行去空白相等；`location.reload()` 恰 0、`reloadShell(forced);` 恰 2 且独占一行恰一处；「行尾 `return;`」由三条变两条（`if (now === "unknown") return;`、`if (now !== "on") return;`）；「`return` 词元恰四个」的组成变（多出 `off` 支那一行末尾的一个）；邻接钉由「记时刻那一行 + 比较行」扩成四行连钉（`unknown` 早退 → `faceAt = Date.now();` → `off` 支 → `if (now !== "on") return;` → 比较行开头），另钉 `faceAt = Date.now();` 在切片里只记一处；「同一个人的判定整行相等」不变；重载结构钉改成「比较行之后是独占一行的 `reloadShell(forced);`、再下一行 `}).catch(`」。
+- 新切片 `reloadShell`（`"const reloadShell = (forced) => {"` 到 `"\n  };\n"`）：`if (!forced && hasDraft()) return false;` 整行去空白相等恰一次、`location.reload();` 恰一次、`return true;` 恰一次、`return` 词元恰 2。
 - 新切片 `shellSoft`（`"const shellSoft = () => {"` 到 `"\n  };\n"`）：`refreshReviewBadge();` 恰一次、带陈旧度与在途两个子句的判定行整行去空白相等、`checkIdentity(false);` 恰一次。
-- `shell_return` 切片：语言那一行换新字面；`location.reload()` 恰 0；`if (forced) { refreshReviewBadge(true); checkIdentity(true); } else shellSoft();` 整行去空白相等恰一次（定时器回调里必探那一次带 `true`、软的那一路走 `shellSoft`）。online 处理器里的 `setTimeout(shellSoft, 0)` 钉在文件级的 online 整行里。
-- `common.js` 级 `location.reload()` 恰 1（只在 `reloadShell` 里）。
+- `shell_return` 切片：语言那一行换新字面；`location.reload()` 恰 0；`if (forced) { refreshReviewBadge(true); checkIdentity(true); } else shellSoft();` 整行去空白相等恰一次（定时器回调里必探那一次带 `true`、软的那一路走 `shellSoft`）。online 处理器里的 `setTimeout(shellSoft, 0)` 钉在文件级的 online 整行里。建文档那一次的 `refreshReviewBadge(true);` 与恢复必读那一次是同一字面，改钉在 `startReviewBadge` 切片里。
+- `common.js` 级 `location.reload()` 恰 1（只在 `reloadShell` 里）、`reloadShell(` 恰 3（语言 / 信任态 / 换了人；定义处写的是 `reloadShell = (`）。
 - rustdoc：断言条数与规格指针随动，仍 ≤ 3 行。
 
 ### 5. 套件（「外壳·」一段，二十五条 → 三十三条）
 
 夹具：
-- **轮询读可与切回读区分**：宿主文档的 context 上 `addInitScript` 包一层 `window.setInterval`——30 秒那一拍的回调执行期间置一个页面标志；再包 `fetch`，标志置位期间发起的 `/api/stats` 读计入 `window.__uiPollStats`。数角标读的两条相位面断言（`:1740`、`:1787`）取「总读数 − 轮询增量」。
+- **轮询读可与切回读区分**：外壳段的主文档上 `addInitScript` 包一层 `window.setInterval`——30 秒那一拍的回调执行期间置一个闭包里的标志；再包 `fetch`，标志置位期间发起的 `/api/stats` 读带一个标记头 `x-ui-poll: 1`。替身 `reply` 把带标记头的读单独计进 `bag.polls`、不计进 `bag.reads`——数角标读的断言（含两条相位面断言）取数不用改，轮询落进窗口时读数不再被它顶高；轮询那一拍的读照常应答（不关轮询、不改它的应答）。「会话失效时角标读不另起导航」的详情里带上 `polls`，读数里见得到那一拍。
+- **D 组的容错夹具**：`afterProbe(n0)`（等这一探落定、再留 400 毫秒给可能的重载）与页面读数容错（`evaluate` 失败回 `null`）——修前与变异体下重载照发，紧跟着的 `evaluate` 会撞上导航把套件整个中止（修前红第一遍就中止在读数 185 / 191；与批 N 三十一级 SB26 同款）。判据红在读数上，不红在中止上。
 - `settle()`（`:1658`）补在身份面组每条「期望不重载」的断言之后。
 - 断言名两处改准：「上一次读未到 5 秒」→「上一次读成未到 5 秒」。
 
@@ -128,9 +129,9 @@
   - 代价：让路期间文档按建文档时的身份形态运行。写动作照发——浏览器带的是当前 cookie，请求以新身份发出，界面显示的还是旧身份下的数据与入口；这个窗口在基线里也有（换了人之后、切回之前整段时间都是），本批只是把「切回之后」的那一段也留到草稿没了为止。代价若错：丢了草稿比晚一点重载更糟——重载可以推迟到下一次回到本页，丢掉的输入找不回来。
 - **Ruling R-34-5（`gone` 一律不动）**——沿批 N 三十一级 Ruling R-31-1：会话失效由页面自己的读分流到登录页，外壳再起一次导航只会抢在它前面。建文档时探到 `gone` 的文档之后探到 `on` / `off` 重载——`on` 是既有行为，`off` 是 Ruling R-34-3 的自然结果（`built !== "off"`）。只剩轮询的页面是批 B 的条目。
 - **Ruling R-34-6（`face` 仍只在建文档时写）**——让路期间文档停在建文档时的身份形态下（`profile` 也不换：换人那一支不落档案），下一次回到本页拿建文档时的结论再比。同一个人只换档案那一支不变。
-- **Ruling R-34-7（轮询区分夹具的做法）**——包 `setInterval` 与 `fetch` 记轮询那一拍发起的 `/api/stats` 读数，断言取差；不改产品的轮询、不给夹具加关闭轮询的开关（那会让相位面永远测不到）。只用在两条相位面断言上。
+- **Ruling R-34-7（轮询区分夹具的做法）**——包 `setInterval` 与 `fetch`：轮询那一拍发起的 `/api/stats` 读带标记头，替身单独计数（`bag.polls`）、不进 `bag.reads`，断言的取数不用改；不改产品的轮询、不给夹具加关闭轮询的开关（那会使相位面永远测不到）。只装在外壳段的主文档上。
 - **Ruling R-34-8（断言改名与预登记）**——断言名改了的，预登记里按「新名 ↔ 旧名」映射钉命中数（沿 Ruling R-33-8）。
-- **Ruling R-34-9（旧变异的重跑范围）**——守卫级：旧 47 条整份 + 本批新配，都重跑。浏览器级：落点在本批动过的几处（`checkIdentity` 及其调用处、`shellReturn`、online 处理器）里的旧变异全部重跑——批 N 三十一级浏览器级跑过的 SB3 / SB6 / SB7 / SB8 / SB9 / SB10 / SB11 / SB12 / SB13 / SB14 / SB21 / SB25 / SB28，批 N 三十二级跑过的 SC2 / SC3 / SC4 / SC7，批 N 三十三级跑过的 SD2 / SD4 / SD6（共二十一条）；六条升级（SB15–SB19 / SB23——批 N 三十一级只做了守卫级；SB24 不升级，理由见 §四-2）。等价变异不重复（SB27 与 SB25 是同一个变异体；SD8 与 SD2 同款、SD9 的 `throw` 形态与 SC6 同款——后三条只做守卫级）。落点与行为都不变的只跑守卫级：`refreshReviewBadge` 的函数体、门与缺省旗（SB5 / SB20 / SB22、SC1、SD1 / SD3 / SD5 / SD7），两个事件监听的登记行（SB1 / SB2 / SB4），以及本来就只做守卫级的 SC5 / SC6 / SC8–SC10。更早几批落在页面主体（`load` / `refetchOnReturn`）里的那六条（FA1 / FA6 / M1 / VC4 / VC6 / VA12）本批没动它们的落点，不重跑。预期红集在预登记里沿夹具时间线逐条推、先于实跑落盘；推的时候按「变异改的路径」把套件里数同一条路径（`/api/me/profile`、`/api/stats`）的断言全找出来过一遍，不限于「外壳·」一段（批 N 三十二级 §七-1）。
+- **Ruling R-34-9（旧变异的重跑范围）**——守卫级：旧 47 条整份 + 本批新配，都重跑。浏览器级：落点在本批动过的几处（`checkIdentity` 及其调用处、`shellReturn`、online 处理器）里的旧变异全部重跑——批 N 三十一级浏览器级跑过的 SB3 / SB6 / SB7 / SB8 / SB9 / SB10 / SB11 / SB12 / SB13 / SB14 / SB21 / SB25 / SB28，批 N 三十二级跑过的 SC2 / SC3 / SC4 / SC7，批 N 三十三级跑过的 SD2 / SD4 / SD6（共二十条）；六条升级（SB15–SB19 / SB23——批 N 三十一级只做了守卫级；SB24 不升级，理由见 §四-2）。等价变异不重复（SB27 与 SB25 是同一个变异体；SD8 与 SD2 同款、SD9 的 `throw` 形态与 SC6 同款——后三条只做守卫级）。落点与行为都不变的只跑守卫级：`refreshReviewBadge` 的函数体、门与缺省旗（SB5 / SB20 / SB22、SC1、SD1 / SD3 / SD5 / SD7），两个事件监听的登记行（SB1 / SB2 / SB4），以及本来就只做守卫级的 SC5 / SC6 / SC8–SC10。更早几批落在页面主体（`load` / `refetchOnReturn`）里的那六条（FA1 / FA6 / M1 / VC4 / VC6 / VA12）本批没动它们的落点，不重跑。预期红集在预登记里沿夹具时间线逐条推、先于实跑落盘；推的时候按「变异改的路径」把套件里数同一条路径（`/api/me/profile`、`/api/stats`）的断言全找出来过一遍，不限于「外壳·」一段（批 N 三十二级 §七-1）。
 - **Ruling R-34-10（本批属小批，不派整分支终审）**——按 Ruling R-33-10 的四处判据：① 改动落在 `lingtai-server` 的一个面（Web UI 外壳），不动 store 契约 / 迁移 / types / 工具链 / 鉴权 / 写面 / REST 路由 / MCP schema；② 相对上一批是增量，没有新的跨模块接口（`reloadShell` / `shellSoft` 是 `init` 里的局部函数；`selfFace` 与页面模块的接口不变）；③ 看任务审查；④ 看两套变异与门。攒批计数由 1 变 2；其间任务审查出了 Important 及以上、或某道门判决不过，这一批照常派。
 - **流程**沿 Ruling R-30-3 / R-31-9 / R-32-5 / R-33-5：规格一笔 → T0 + T1 一笔（修前红读数在未提交的中间状态上取，文件副本留控制目录；main 上每笔提交保持绿）→ 分级门 ∥ 任务审查（一环，自含审查包）→ 守卫级变异 → 浏览器级变异 → 浏览器级全套 → 收口。直接在 main 上做、不派整分支终审，都是按仓库主人 2026-12-26 / 12-27 的话做的（交接清单第三节）。「文书减量」没有做。
 
@@ -140,7 +141,7 @@
 
 - **T0**：`suite-pages.cjs`「外壳·」一段——轮询区分夹具、`settle()` 补齐、断言名两处改准、「在途不另探」加一步网络恢复并改名、新断言八条；`static_ui.rs` 守卫重钉。
 - **T1**：`common.js`——`reloadShell`、`checkIdentity(forced)`、`shellSoft`、`shellReturn` 的回调与语言那一行、online 处理器、两段注释。
-- **修前红**：守卫先改、产品未改时单跑，预期红在新钉上；套件修前红预期 426 / 433（恰 A1、A2、B1、B2、C1、D1、D3 七条红）。修后守卫 58 passed，页面套件 dev 形态 433 / 433。
+- **修前红**：守卫先改、产品未改时单跑，预期红在新钉上；套件修前红预期恰 A1、A2、B1、B2、C1、D1、D3 七条红。修后守卫 58 passed，页面套件 dev 形态全绿。〔订正（T0 落地后、T1 提交前）：总条数原按「『外壳·』二十五条 → 三十三条」写成 433，漏了新开的三个页面对象（B1 / B2 / D1 各一份文档）各带一条收尾检查——是 438。实读记在 §六。〕
 
 ### 2. 变异（浏览器级；dev 形态页面套件；预登记先于实跑落盘）
 
@@ -156,7 +157,7 @@
 | SE6 | `reloadShell` | 让路认必探（`!forced && hasDraft()` → `hasDraft()`） | D2 |
 | SE7 | `shellReturn` | 语言让路之后不往下做（`if (lang() !== builtLang) { reloadShell(force); return; }`） | D3 |
 
-重跑的旧变异二十一条（定义与各自的表相同、锚点按 T1 之后的源码重配）：SB3（online 处理器）；SB6 / SB7 / SB13 / SB14 / SB21 / SB25（`shellReturn`；SB27 与 SB25 是同一个变异体，不重复）；SB8 / SB9 / SB10 / SB11 / SB12 / SB28（`checkIdentity` 及其调用处）；SC2 / SC3 / SC4 / SC7、SD2 / SD4 / SD6（`checkIdentity` 里的时刻、探与在途计数）。
+重跑的旧变异二十条（定义与各自的表相同、锚点按 T1 之后的源码重配）：SB3（online 处理器）；SB6 / SB7 / SB13 / SB14 / SB21 / SB25（`shellReturn`；SB27 与 SB25 是同一个变异体，不重复）；SB8 / SB9 / SB10 / SB11 / SB12 / SB28（`checkIdentity` 及其调用处）；SC2 / SC3 / SC4 / SC7、SD2 / SD4 / SD6（`checkIdentity` 里的时刻、探与在途计数）。
 
 六条升级到浏览器级实跑（批 N 三十一级只做了守卫级的那七条里，SB24 不升级——理由见表末），落点与预期要点如下，定义与批 N 三十一级的表相同、锚点按 T1 之后的源码重配：
 
@@ -180,7 +181,7 @@ SB24（角标读自己的可见门删掉）**不升级、不实跑**：合成夹
 ### 4. 分级门与浏览器级全套
 
 - 分级门：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p lingtai-server --all-targets`——预期 58 个测试目标、776 passed / 0 failed / 0 ignored（条数不变：守卫是既有函数，套件断言不在这里计数）。
-- 浏览器级全套：`scripts/ui-verify.sh --form both --build`——预期 1359 / 1359（页面套件两种形态各 427 + 8 = 435，OAuth 各 59，控制台各 190，沙箱自检 1）。
+- 浏览器级全套：`scripts/ui-verify.sh --form both --build`——预期 1375 / 1375（页面套件两种形态各 438 = 上一批 427 + 新断言八条 + 收尾检查三条，OAuth 各 59，控制台各 190，沙箱自检 1；上一批实读 1353 / 1353）。
 - 全量 `scripts/test-all.sh` 不跑：本批只动 `static/` 与守卫 / 套件，按 `docs/testing.md` §3.7 不触发（验收分级，仓库主人 2026-12-22 指示）。
 
 ## 五、对比业界成熟做法

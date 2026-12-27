@@ -700,30 +700,44 @@ export function init(opts = {}) {
   // 回到本页时外壳跟上——三个触发面与页面主体的重验同款（refetchOnReturn）。恢复出来的文档是离开前那一帧：
   //   · 语言在别处切过 → 整页重载（t() 现读 cookie：不重载，之后每一次重画都是新语言、外壳还是旧的）；
   //   · 主题 → 按 localStorage 就地重套（跟随系统那一档顺带重看系统配色）；
-  //   · 身份面 → 再探一次，探到有登录身份且与建文档时不同（换了人 / 权限面变了 / 信任态变成了有登录身份）才整页重载
-  //     （侧栏按权限裁过，摘掉的入口接不回来）；探不出结论不动——会话失效时页面自己的重验读会分流到登录页，
-  //     也不算探过（不记时刻，紧接着的切回照常再探）；
+  //   · 身份面 → 再探一次，探到的身份形态与建文档时不同才整页重载：换了人 / 权限面变了 / 有登录身份 ↔ 信任态 / 建文档时探不出
+  //     结论或会话已失效而现在有了确定形态（侧栏按建文档时那次结论裁过，摘掉的入口接不回来；页面模块手里的 selfFace 也是
+  //     那一次的结论）；探不出结论与会话已失效不动——页面自己的重验读会分流到登录页，探不出结论也不算探过（不记时刻，
+  //     紧接着的切回照常再探）；
   //   · 审核角标 → 另读一次。
-  // 切回标签页时同样核一遍：语言与主题不用读网络；角标与身份面距上一次读成 / 探成满 STALE_MS 才读，读在途时不另起（必读必探那一次
-  // 不看在途）。两条读排到下一个任务、同一轮里接连到的触发并成一次（真实恢复先 visibilitychange 再 pageshow）：页面的重验读先发，
-  // 同一次回来不重复读。
+  // 切回标签页与网络恢复同样核一遍（语言与主题不用读网络）：角标与身份面距上一次读成 / 探成满 STALE_MS 才读，读在途时不另起
+  // （必读必探那一次不看在途）。两条读排到下一个任务、同一轮里接连到的触发并成一次（真实恢复先 visibilitychange 再
+  // pageshow）：页面的重验读先发，同一次回来不重复读。
   const builtLang = lang();
-  let identityInflight = 0; // 在途的身份面探：切回那一次不另起；恢复必探那一次不看它
-  const checkIdentity = () => {
-    if (face === "unknown") return;
+  let identityInflight = 0; // 在途的身份面探：切回 / 网络恢复那一次不另起；恢复必探那一次不看它
+  // 外壳发起的整页重载都从这里走。切回 / 网络恢复那一次遇到页面主体里的草稿就让路（与页面主体的 soft 票同款）：重载会把没提交的
+  // 输入一起丢掉。让路时整份文档停在离开前那一帧——外壳不换档案、不重裁剪、不换语言（不重载就补不回来），下一次回到本页再核；
+  // 草稿随页面主体重画换掉之后的那一次才重载。恢复那一次必核，不让路（同页面主体的恢复必验）。回 true = 已发起重载
+  const reloadShell = (forced) => {
+    if (!forced && hasDraft()) return false;
+    location.reload();
+    return true;
+  };
+  const checkIdentity = (forced) => {
     const built = face;
     identityInflight += 1;
     probeSelfFace().then(({ face: now, profile: p }) => {
       if (now === "unknown") return;
       faceAt = Date.now();
+      if (now === "off" && built !== "off") { reloadShell(forced); return; }
       if (now !== "on") return;
       if (built === "on" && p?.username === profile?.username && p?.is_super === profile?.is_super) { profile = p; return; }
-      location.reload();
+      reloadShell(forced);
     }).catch(() => { /* 静默：下一次回到本页再探 */ }).finally(() => { identityInflight -= 1; });
+  };
+  // 软的那一路（切回 / 网络恢复）：角标与身份面都按陈旧度读，读在途时不另起（必读必探不在这里）
+  const shellSoft = () => {
+    refreshReviewBadge();
+    if (Date.now() - faceAt >= STALE_MS && identityInflight === 0) checkIdentity(false);
   };
   let returnTimer = null; let returnForce = false; // 待执行的那一次回到本页；它是不是「必读」的那一次
   const shellReturn = (force) => {
-    if (lang() !== builtLang) { location.reload(); return; }
+    if (lang() !== builtLang && reloadShell(force)) return;
     applyTheme(localStorage.getItem(THEME_KEY) ?? "auto");
     returnForce = returnForce || force;
     if (returnTimer === null) {
@@ -731,14 +745,13 @@ export function init(opts = {}) {
         returnTimer = null;
         const forced = returnForce;
         returnForce = false;
-        refreshReviewBadge(forced);
-        if (forced || (Date.now() - faceAt >= STALE_MS && identityInflight === 0)) checkIdentity();
+        if (forced) { refreshReviewBadge(true); checkIdentity(true); } else shellSoft();
       }, 0);
     }
   };
   addEventListener("pageshow", (e) => { if (e.persisted) shellReturn(true); });
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") shellReturn(false); });
-  addEventListener("online", () => { if (document.visibilityState === "visible") setTimeout(() => refreshReviewBadge(), 0); });
+  addEventListener("online", () => { if (document.visibilityState === "visible") setTimeout(shellSoft, 0); });
 
   // 动作包装：开头清横幅；fn 抛出就把原因写进横幅（页面取数走 load）
   const guard = async (fn, okMsg) => {

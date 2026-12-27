@@ -1605,10 +1605,11 @@ module.exports = async (ctx) => {
       }
       await vpage.context().close();
     // ---- 外壳的切回即刷（common.js 的 init）：回到本页时审核角标、身份面、语言与主题跟上 ----
-    // 三个触发面与页面主体的重验同款：恢复（带 persisted 的 pageshow）必刷角标、必探一次身份面；切回（visibilitychange 到可见）按陈旧度；
-    // 网络恢复（online）只补读角标。身份面探得出「确实换了」才整页重载；语言在别处切过整页重载；主题就地重套。这一块用真实的外壳：
-    // 角标与身份面那两条读用替身接住（装在页面加载之前、应答随时换），期望按「建文档时各读一次 + 回到本页时读几次」数。重载与否看
-    // 页面上的标记（window.__shellMark）在不在——重载之后是一份新文档
+    // 三个触发面与页面主体的重验同款：恢复（带 persisted 的 pageshow）必刷角标、必探一次身份面；切回（visibilitychange 到可见）与网络恢复
+    // （online）按陈旧度（角标与身份面同一道门）。身份面探出的身份形态与建文档时不同（换了人 / 权限面变了 / 有登录身份 ↔ 信任态 / 建文档时
+    // 探不出结论或会话已失效而现在有了确定形态）才整页重载；外壳发起的整页重载遇到页面主体里的草稿就让路（恢复必探那一次不让路）；
+    // 语言在别处切过整页重载；主题就地重套。这一块用真实的外壳：角标与身份面那两条读用替身接住（装在页面加载之前、应答随时换），
+    // 期望按「建文档时各读一次 + 回到本页时读几次」数。重载与否看页面上的标记（window.__shellMark）在不在——重载之后是一份新文档
     {
       const RXS = /\/api\/stats(\?|$)/, RXP = /\/api\/me\/profile(\?|$)/;
       const me = (username, isSuper = true, displayName = null) => ({ username, display_name: displayName, email: null, created_at: null, disabled_at: null, is_super: isSuper, has_profile: true });
@@ -1616,13 +1617,16 @@ module.exports = async (ctx) => {
       // 一个路径上的 GET 用 make() 此刻给的应答回（status + body；非 GET 原样放行）；读过几次 = bag.reads。应答里给了 hold（一个
       // promise）就先扣着这条读、等它落定再答——造「读在途」
       const reply = async (pg, rx, make) => {
-        const bag = { reads: 0 };
+        const bag = { reads: 0, polls: 0, done: 0 };
         const handler = async (route) => {
           if (route.request().method() !== "GET") return route.continue();
-          bag.reads += 1;
+          // 轮询那一拍发起的读（带标记头，见下）照常应答、单独计数——「期望不另读」的断言里不再有轮询落进窗口的相位面
+          if (route.request().headers()["x-ui-poll"]) bag.polls += 1;
+          else bag.reads += 1;
           const r = make();
           if (r.hold) await r.hold;
-          return route.fulfill({ status: r.status, contentType: "application/json", body: JSON.stringify(r.body) });
+          await route.fulfill({ status: r.status, contentType: "application/json", body: JSON.stringify(r.body) });
+          bag.done += 1;
         };
         await pg.route(rx, handler);
         return { bag, undo: () => pg.unroute(rx, handler) };
@@ -1646,6 +1650,27 @@ module.exports = async (ctx) => {
       const deferred = () => { const d = {}; d.promise = new Promise((r) => { d.resolve = r; }); return d; };
       let pending = 5, who = me("root"), profStatus = 200, statsStatus = 200, holdStats = null, holdProf = null;
       const sh = await newPage(browser, "shell-return");
+      // 轮询读可与切回读区分：这份文档里包一层 setInterval 与 fetch——30 秒那一拍（refreshReviewBadge）的回调执行期间发起的 /api/stats
+      // 读带一个标记头，替身分开计（bag.polls）。不关轮询、不改它的应答——关了，「期望不另读」的断言就永远测不到轮询那一拍
+      await sh.addInitScript(() => {
+        const realSI = window.setInterval.bind(window);
+        const realFetch = window.fetch.bind(window);
+        let polling = false;
+        window.setInterval = (fn, ms, ...rest) =>
+          realSI(function (...a) {
+            polling = ms === 30000;
+            try { return fn(...a); } finally { polling = false; }
+          }, ms, ...rest);
+        window.fetch = (input, init) => {
+          const url = typeof input === "string" ? input : input.url;
+          if (polling && /\/api\/stats(\?|$)/.test(url)) {
+            const h = new Headers(init?.headers);
+            h.set("x-ui-poll", "1");
+            return realFetch(input, { ...init, headers: h });
+          }
+          return realFetch(input, init);
+        };
+      });
       const st = await reply(sh, RXS, () => ({ status: statsStatus, body: statsBody(pending), hold: holdStats?.promise ?? null }));
       const pr = await reply(sh, RXP, () => ({ status: profStatus, body: who, hold: holdProf?.promise ?? null }));
       await sh.goto(base + `/?token=${rootTok}`);
@@ -1682,15 +1707,15 @@ module.exports = async (ctx) => {
       check("外壳·恢复即刷角标：persisted 的 pageshow 之后角标再读一次（不等 30 秒轮询）、换成新值；文档还是原来那一份",
         got && st.bag.reads - c0 === 1 && b7.text === "7" && b7.hidden === false && kept7,
         JSON.stringify({ got, reads: st.bag.reads - c0, badge: b7, kept: kept7 }));
-      // 网络恢复：上一次读未到 5 秒不另读（必读旗缺省为假，走陈旧度那道门）。负断言——修前也绿，配的变异是把缺省旗改成必读
+      // 网络恢复：上一次读成未到 5 秒不另读（必读旗缺省为假，走陈旧度那道门）。负断言——修前也绿，配的变异是把缺省旗改成必读
       const c0n = st.bag.reads;
       await backOnline(sh);
       await until(() => st.bag.reads > c0n, 600);
       const freshNet = st.bag.reads - c0n;
-      check("外壳·网络恢复：上一次读未到 5 秒不另读（走陈旧度那道门）",
+      check("外壳·网络恢复：上一次读成未到 5 秒不另读（走陈旧度那道门）",
         freshNet === 0,
         JSON.stringify({ freshNet }));
-      // 切回：上一次读未到 5 秒不读；过了之后读
+      // 切回：上一次读成未到 5 秒不读；过了之后读
       const c1 = st.bag.reads;
       await reshow(sh);
       await until(() => st.bag.reads > c1, 600);
@@ -1702,7 +1727,7 @@ module.exports = async (ctx) => {
       const got2 = await moreReads(st.bag, c1, 1);
       await drain(sh);
       const b9 = await badge(sh), kept9 = await kept(sh);
-      check("外壳·切回即刷角标：上一次读未到 5 秒不读；过了之后切回再读一次（不等 30 秒轮询）",
+      check("外壳·切回即刷角标：上一次读成未到 5 秒不读；过了之后切回再读一次（不等 30 秒轮询）",
         fresh === 0 && got2 && st.bag.reads - c1 === 1 && b9.text === "9" && kept9,
         JSON.stringify({ fresh, got2, reads: st.bag.reads - c1, badge: b9, kept: kept9 }));
       // 变不可见不读；网络恢复读。时钟先拨旧：不拨的话这一步起的读被陈旧度挡掉，分不出「变可见」这道门在不在
@@ -1788,6 +1813,24 @@ module.exports = async (ctx) => {
         heldB && bothB && gotB && st.bag.reads - c6 === 3 && b17.text === "17" && keptB,
         JSON.stringify({ held: heldB, both: bothB, got: gotB, reads: st.bag.reads - c6, badge: b17, kept: keptB }));
 
+      // 网络恢复也探身份面（与切回同一道门：距上一次探成满 5 秒才探、探在途时不另起）。修前红在 probed——网络恢复只读角标。
+      // 时钟先拨旧：上一次探成是建文档那一次
+      await age(sh, 60000);
+      const pN = pr.bag.reads;
+      await mark(sh);
+      await backOnline(sh);
+      const probedNet = await moreReads(pr.bag, pN, 1);
+      await drain(sh);
+      const keptNet = await kept(sh);
+      // 紧接着未到 5 秒再来一次网络恢复不另探。负断言——修前也绿；配的变异是这一路不认陈旧度
+      await backOnline(sh);
+      await until(() => pr.bag.reads > pN + 1, 600);
+      const freshNetId = pr.bag.reads - pN - 1;
+      check("外壳·网络恢复也探身份面：上一次探成已过 5 秒，网络恢复时再探一次（同一个人、不重载）；紧接着未到 5 秒再来一次网络恢复不另探",
+        probedNet && keptNet && pr.bag.reads - pN === 1 && freshNetId === 0,
+        JSON.stringify({ probed: probedNet, kept: keptNet, fresh: freshNetId, reads: pr.bag.reads - pN }));
+      await settle();
+
       // 身份面：恢复时再探一次——同一个人（只是显示名变了）不重载
       who = me("root", true, "改过的显示名");
       const p1 = pr.bag.reads;
@@ -1799,6 +1842,7 @@ module.exports = async (ctx) => {
       check("外壳·恢复时再探一次身份面：还是同一个人（只是显示名变了）——重读一次、不重载",
         probed && pr.bag.reads - p1 === 1 && kept1,
         JSON.stringify({ probed, reads: pr.bag.reads - p1, kept: kept1 }));
+      await settle();
       // 换了人：整页重载，落在同一路径（这一次读两条：回到本页探的一次 + 新文档建文档时探的一次）
       who = me("someone-else");
       const p2 = pr.bag.reads;
@@ -1846,6 +1890,7 @@ module.exports = async (ctx) => {
       check("外壳·恢复时身份面探不出结论（档案读答 500）：不重载、侧栏照旧",
         probed5 && pr.bag.reads - p5 === 1 && kept5 && admin5,
         JSON.stringify({ probed5, reads: pr.bag.reads - p5, kept: kept5, admin: admin5 }));
+      await settle();
       // 切回时也探身份面：上一次探成未到 5 秒不探；过了之后切回，换了人同样整页重载
       const p6 = pr.bag.reads;
       await reshow(sh);
@@ -1879,8 +1924,9 @@ module.exports = async (ctx) => {
       check("外壳·探失败不算探过：切回那次身份面探答 500，未到 5 秒再切回会再探一次（同一个人、不重载）",
         failedProbe && got5 && pr.bag.reads - pFail === 2 && keptP,
         JSON.stringify({ failedProbe, got5, reads: pr.bag.reads - pFail, kept: keptP }));
-      // 在途去重（common.js 的 identityInflight）：身份面那次探被扣着未落定时，紧随其后的切回不另起（同角标那条读）；它落定之后同一个人、
-      // 不重载。修前红在 extra
+      await settle();
+      // 在途去重（common.js 的 identityInflight）：身份面那次探被扣着未落定时，紧随其后的切回与网络恢复都不另起（同角标那条读）；它落定
+      // 之后同一个人、不重载。修前也绿；网络恢复那一步的牙靠变异（这一路不认在途）
       await age(sh, 60000);
       const holdC = deferred();
       holdProf = holdC;
@@ -1889,14 +1935,16 @@ module.exports = async (ctx) => {
       await reshow(sh);
       const heldC = await until(() => pr.bag.reads >= p8 + 1, 3000);
       await reshow(sh);
+      await backOnline(sh);
       await until(() => pr.bag.reads > p8 + 1, 600);
       const extraC = pr.bag.reads - p8 - 1;
       holdProf = null; holdC.resolve();
       await drain(sh);
       const keptC = await kept(sh);
-      check("外壳·在途不另探：身份面那次探未落定时，紧随其后的切回不另起；它落定之后同一个人、不重载",
+      check("外壳·在途不另探：身份面那次探未落定时，紧随其后的切回与网络恢复都不另起；它落定之后同一个人、不重载",
         heldC && extraC === 0 && pr.bag.reads - p8 === 1 && keptC,
         JSON.stringify({ held: heldC, extra: extraC, reads: pr.bag.reads - p8, kept: keptC }));
+      await settle();
       // 在途时恢复必探照旧另起（必探不认在途，同角标那条读）；两次都答 500 落定之后，下一次切回照旧探——失败也清在途。修前也绿；
       // 配的变异是在途门不认必探（both）、失败不清位（got）
       await age(sh, 60000);
@@ -1922,6 +1970,7 @@ module.exports = async (ctx) => {
       check("外壳·在途时恢复必探照旧另起；两次都失败落定之后，下一次切回照旧探（失败也清在途）",
         heldD && bothD && gotD && pr.bag.reads - p9 === 3 && keptD,
         JSON.stringify({ held: heldD, both: bothD, got: gotD, reads: pr.bag.reads - p9, kept: keptD }));
+      await settle();
       // 探出 gone（档案读答 401、/api/stats 也答 401 = 会话已失效）算探成：5 秒内再切回不探，过了再探；探到 gone 不重载。修前也绿——
       // 时刻记在「不是 on 就走」那一行之前是一条行为裁定（探出了确定结论就算探过）；配的变异是把那一行挪进 on 支（红在 fresh）
       allow4xx.add("/api/me/profile"); allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；撤白名单之前先 drain
@@ -1946,6 +1995,49 @@ module.exports = async (ctx) => {
       check("外壳·探出 gone 算探成：5 秒内再切回不探，过了再探（不重载）",
         probedGone && keptG1 && freshGone === 0 && againGone && pr.bag.reads - p10 === 2 && keptG2,
         JSON.stringify({ probed: probedGone, kept: keptG1, fresh: freshGone, again: againGone, reads: pr.bag.reads - p10, keptAfter: keptG2 }));
+      await settle();
+
+      // 合盖睡醒：切回那次身份面探不出结论（答 500，不算探过），紧接着的网络恢复会再探一次——探失败不记时刻，这一过得了陈旧度那道门——
+      // 换了人就整页重载。修前红在 reNet——网络恢复不探身份面。时钟先拨旧：切回那一次要探
+      await age(sh, 60000);
+      allow4xx.add("/api/me/profile"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      profStatus = 500;
+      const pNet = pr.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const failedNet = await moreReads(pr.bag, pNet, 1);
+      await drain(sh);
+      profStatus = 200; who = me("someone-else");
+      allow4xx.delete("/api/me/profile");
+      await backOnline(sh);
+      const reNet = await reloaded(sh);
+      const keptNet2 = await kept(sh);
+      check("外壳·切回那次探不出结论，紧接着的网络恢复会再探一次、换了人就整页重载（合盖睡醒）",
+        failedNet && reNet && !keptNet2 && pr.bag.reads - pNet === 3,
+        JSON.stringify({ failedProbe: failedNet, reloaded: reNet, reads: pr.bag.reads - pNet }));
+      await settle();
+
+      // 鉴权被关掉之后（有登录身份变成信任态：档案答 401、/api/stats 仍 200）：回到本页探到信任态就整页重载，新文档摘掉「个人设置」入口；
+      // 信任态再变成有登录身份，同样重载、入口回来（后一半是既有行为的对照）。修前红在 reOff——on → off 不重载。时钟先拨旧：切回那一次要探。
+      // 这一段里白名单不撤：新文档建文档时档案读也是 401
+      allow4xx.add("/api/me/profile");
+      profStatus = 401;
+      await age(sh, 60000);
+      const pOff = pr.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const reOff = await reloaded(sh);
+      const entryOff = await hasProfileEntry(sh);
+      profStatus = 200;
+      allow4xx.delete("/api/me/profile");
+      await mark(sh);
+      await restore(sh);
+      const reOn = await reloaded(sh);
+      const entryOn = await hasProfileEntry(sh);
+      check("外壳·鉴权被关掉之后：回到本页探到信任态就整页重载，新文档摘掉「个人设置」入口；信任态再变成有登录身份，同样重载、入口回来",
+        reOff && !entryOff && reOn && entryOn && pr.bag.reads - pOff === 4,
+        JSON.stringify({ reOff, entryOff, reOn, entryOn, reads: pr.bag.reads - pOff }));
+      await settle();
       // 信任态（鉴权关闭的形态）变成了有登录身份：整页重载，「个人设置」入口回来。另一份文档：建文档时档案读答 401
       const sh2 = await newPage(browser, "shell-trust-return");
       let profStatus2 = 401;
@@ -1967,6 +2059,62 @@ module.exports = async (ctx) => {
         ready2 && !entryBefore && re5 && entryAfter && !kept7b,
         JSON.stringify({ ready2, entryBefore, reloaded: re5, entryAfter }));
       await sh2.context().close();
+
+      // 建文档时探不出结论的文档（建文档时档案读答 500：侧栏全显、「个人设置」入口在）：回到本页时也探——仍探不出结论就照旧不动；
+      // 之后探到有登录身份就整页重载，新文档按新身份裁掉管理入口。另一份文档。修前红在 probedU——这类文档回到本页不再探身份面
+      const sh3 = await newPage(browser, "shell-unknown-built");
+      let profStatus3 = 500, who3 = me("root");
+      const pr3 = await reply(sh3, RXP, () => ({ status: profStatus3, body: who3 }));
+      allow4xx.add("/api/me/profile"); // 这一份文档建文档时档案读答 500
+      await sh3.goto(base + `/?token=${rootTok}`);
+      await sh3.waitForSelector(".lt-sider nav");
+      await drain(sh3);
+      const p3b = pr3.bag.reads;
+      await sh3.goto(base + "/app/memories");
+      const ready3 = await lvLoaded(sh3);
+      await drain(sh3);
+      const adminBuilt = await hasAdmin(sh3), entryBuilt = await hasProfileEntry(sh3);
+      await mark(sh3);
+      await restore(sh3);
+      const probedU = await moreReads(pr3.bag, p3b, 2); // 建文档 1 + 回到本页 1
+      await drain(sh3);
+      const keptU = await kept(sh3), adminU = await hasAdmin(sh3);
+      profStatus3 = 200; who3 = me("plain-user", false);
+      allow4xx.delete("/api/me/profile");
+      await age(sh3, 60000); // 时钟先拨旧：切回那一次要探
+      await mark(sh3);
+      await reshow(sh3);
+      const reU = await reloaded(sh3);
+      const adminAfterU = await hasAdmin(sh3);
+      check("外壳·建文档时探不出结论的文档：回到本页时也探；仍探不出结论就照旧不动；之后探到有登录身份就整页重载，新文档按新身份裁掉管理入口",
+        ready3 && adminBuilt && entryBuilt && probedU && keptU && adminU && reU && !adminAfterU && pr3.bag.reads - p3b === 4,
+        JSON.stringify({ ready: ready3, adminBuilt, entryBuilt, probed: probedU, kept: keptU, admin: adminU, reloaded: reU, adminAfter: adminAfterU, reads: pr3.bag.reads - p3b }));
+      await sh3.context().close();
+
+      // 建文档时探不出结论的文档，之后探到信任态就整页重载，新文档摘掉「个人设置」入口。/api/stats 这一份不装替身——走真实服务端
+      // （已登录，200）→ 探出信任态。又一份文档。修前红在 reT。这一段里白名单不撤：建文档时答 500、之后答 401、新文档建文档时也是 401
+      const sh4 = await newPage(browser, "shell-unknown-trust");
+      let profStatus4 = 500;
+      const pr4 = await reply(sh4, RXP, () => ({ status: profStatus4, body: me("root") }));
+      allow4xx.add("/api/me/profile"); // 建文档时档案读答 500
+      await sh4.goto(base + `/?token=${rootTok}`);
+      await sh4.waitForSelector(".lt-sider nav");
+      await drain(sh4);
+      const p4b = pr4.bag.reads;
+      await sh4.goto(base + "/app/memories");
+      const ready4 = await lvLoaded(sh4);
+      await drain(sh4);
+      const entryBuiltT = await hasProfileEntry(sh4);
+      profStatus4 = 401;
+      await mark(sh4);
+      await restore(sh4);
+      const reT = await reloaded(sh4);
+      const entryT = await hasProfileEntry(sh4);
+      check("外壳·建文档时探不出结论的文档：之后探到信任态就整页重载，新文档摘掉「个人设置」入口",
+        ready4 && entryBuiltT && reT && !entryT && pr4.bag.reads - p4b === 3, // 建文档 1 + 回到本页 1 + 新文档建文档时 1
+        JSON.stringify({ ready: ready4, entryBuilt: entryBuiltT, reloaded: reT, entry: entryT, reads: pr4.bag.reads - p4b }));
+      await sh4.context().close();
+      allow4xx.delete("/api/me/profile");
       // 同一轮里先切回再恢复（真实恢复的事件顺序）：两个触发算同一次——角标与身份面各读一次。时钟先拨旧：不并的话切回那次也会各发一条
       const c3 = st.bag.reads, p7 = pr.bag.reads;
       await age(sh, 60000);
@@ -1983,6 +2131,7 @@ module.exports = async (ctx) => {
       check("外壳·同一轮里先切回再恢复（真实恢复的事件顺序）：两个触发算同一次——角标与身份面各读一次",
         both && st.bag.reads - c3 === 1 && pr.bag.reads - p7 === 1 && kept8,
         JSON.stringify({ both, stats: st.bag.reads - c3, profile: pr.bag.reads - p7, kept: kept8 }));
+      await settle();
 
       // 语言在别处切过：恢复与切回都整页重载，新文档按新语言建（上下文是 zh-CN、建文档时没有 cookie：建文档时是 zh）
       const lang0 = await htmlLang(sh);
@@ -2040,8 +2189,95 @@ module.exports = async (ctx) => {
       allow4xx.delete("/api/stats");
       check("外壳·会话失效时角标读不另起导航：读答 401，文档还是原来那一份（页面的读自己会分流到登录页）",
         got401 && st.bag.reads - c4 === 1 && kept401 === true && path401 === "/app/memories",
-        JSON.stringify({ got401, reads: st.bag.reads - c4, kept: kept401, path: path401 }));
+        JSON.stringify({ got401, reads: st.bag.reads - c4, kept: kept401, path: path401, polls: st.bag.polls }));
       await sh.context().close();
+
+      // 外壳发起的整页重载给草稿让路（common.js 的 reloadShell）。另一份文档——检索页的查询框里打着字（fill 发的是可信事件）：
+      // 切回时身份面照探，探到换了人也不重载——整份文档停在离开前那一帧（打进去的字还在、侧栏还是建文档时那个身份的）；提交之后
+      // （查询框随重画换掉）再切回，换了人照样整页重载。修前红在 keptD1（基线：切回探到换了人直接重载，草稿随整页重载丢掉）
+      const sd = await newPage(browser, "shell-draft-yield");
+      let whoD = me("root"), pendingD = 5;
+      const stD = await reply(sd, RXS, () => ({ status: 200, body: statsBody(pendingD) }));
+      const prD = await reply(sd, RXP, () => ({ status: 200, body: whoD }));
+      await sd.goto(base + `/?token=${rootTok}`);
+      await sd.waitForSelector(".lt-sider nav");
+      await drain(sd);
+      const pD = prD.bag.reads;
+      await sd.goto(base + `/app/search?q=${encodeURIComponent("列表页")}`);
+      const readyD = await lvLoaded(sd);
+      await drain(sd);
+      const SGET = /\/api\/search\?/;
+      const sgets = countGets(sd, SGET);
+      // 探落定到重载发起之间隔着一拍：读页面状态之前先等这一探落定、再留 400 毫秒给可能的重载，读数本身容错——重载了（基线 / 变异体下）
+      // 这一条红在判据上，不把套件撞中止（探之后紧跟着的 evaluate 会撞上导航）
+      const afterProbe = async (n0) => {
+        const settled = await until(() => prD.bag.done >= n0, 4000);
+        await new Promise((r) => setTimeout(r, 400));
+        return settled;
+      };
+      const qValue = async () => sd.evaluate(() => document.querySelector("#q")?.value ?? null).catch(() => null);
+      await sd.fill("#q", "没提交的草稿词");
+      whoD = me("draft-other", false);
+      await age(sd, 60000); // 时钟先拨旧：切回那一次要探
+      const dD0 = prD.bag.done;
+      await mark(sd);
+      await reshow(sd);
+      const probedD = await moreReads(prD.bag, pD, 1);
+      const settledD = await afterProbe(dD0 + 1);
+      const keptD1 = await kept(sd).catch(() => null);
+      const draftD1 = await qValue();
+      const adminD1 = await hasAdmin(sd).catch(() => null);
+      await sd.press("#q", "Enter"); // 提交：用户发起的重取，落地整块重画（查询框换成新元素）——草稿随之没了
+      const submittedD = await until(() => sgets.n >= 1, 4000);
+      await drain(sd);
+      await age(sd, 60000);
+      await mark(sd); // 变异体下上一步已重载过：这是新文档，「没重载」的标记要重新打
+      await reshow(sd);
+      const reD1 = await reloaded(sd);
+      const adminD2 = await hasAdmin(sd).catch(() => null);
+      check("外壳·换人重载给草稿让路：检索页的查询框里打着字时切回——身份面照探、不重载，打进去的字还在、侧栏还是旧身份的；提交之后再切回，换了人照样整页重载",
+        readyD && probedD && settledD && keptD1 === true && draftD1 === "没提交的草稿词" && adminD1 === true && submittedD && reD1 && adminD2 === false && prD.bag.reads - pD === 4, // 检索页建文档 1 + 让路那一次 1 + 提交之后切回 1 + 新文档建文档时 1
+        JSON.stringify({ ready: readyD, probed: probedD, settled: settledD, kept: keptD1, draft: draftD1, admin: adminD1, submitted: submittedD, reloaded: reD1, adminAfter: adminD2, reads: prD.bag.reads - pD }));
+      // 恢复必核、不让路（与页面主体「恢复必验那一条路不受影响」同款）：查询框里打着字时恢复，换了人照样整页重载——草稿随重载丢掉。
+      // 修前也绿；配的变异是让路认必探
+      await sd.fill("#q", "第二份没提交的草稿");
+      whoD = me("draft-third");
+      const pD2 = prD.bag.reads;
+      await mark(sd);
+      await restore(sd);
+      const reD2 = await reloaded(sd);
+      const draftD2 = await qValue();
+      check("外壳·恢复必核、不让路：查询框里打着字时恢复，换了人照样整页重载",
+        reD2 && draftD2 !== null && draftD2 !== "第二份没提交的草稿" && prD.bag.reads - pD2 === 2,
+        JSON.stringify({ reloaded: reD2, draft: draftD2, reads: prD.bag.reads - pD2 }));
+      // 语言重载给草稿让路：查询框里打着字时在别处切过语言，切回不重载、文档还是旧语言；主题与角标不靠重载，照旧跟上；提交之后再切回，
+      // 照旧整页重载、新文档按新语言建（上下文是 zh-CN、建文档时没有 cookie：建文档时是 zh）。修前红在 keptD3
+      await sd.fill("#q", "第三份没提交的草稿");
+      await sd.evaluate(() => { document.cookie = "lt-lang=en; path=/; max-age=31536000; samesite=lax"; localStorage.setItem("lt-theme", "dark"); });
+      pendingD = 7;
+      await age(sd, 60000);
+      const dD3 = prD.bag.done;
+      await mark(sd);
+      await reshow(sd);
+      const settledD3 = await afterProbe(dD3 + 1);
+      await drain(sd);
+      const keptD3 = await kept(sd).catch(() => null), langD3 = await htmlLang(sd).catch(() => null), themeD3 = await theme(sd).catch(() => null);
+      const bD3 = await badge(sd).catch(() => ({ text: null }));
+      const draftD3 = await qValue();
+      const g0 = sgets.n;
+      await sd.press("#q", "Enter");
+      const submittedD3 = await until(() => sgets.n >= g0 + 1, 4000);
+      await drain(sd);
+      await age(sd, 60000);
+      await mark(sd);
+      await reshow(sd);
+      const reD3 = await reloaded(sd);
+      const langD4 = await htmlLang(sd).catch(() => null);
+      sgets.off();
+      check("外壳·语言重载给草稿让路：查询框里打着字时在别处切过语言，切回不重载、文档还是旧语言；主题与角标照旧跟上；提交之后再切回，照旧整页重载、新文档按新语言建",
+        settledD3 && keptD3 === true && langD3 === "zh" && themeD3 === "dark" && bD3.text === "7" && draftD3 === "第三份没提交的草稿" && submittedD3 && reD3 && langD4 === "en",
+        JSON.stringify({ settled: settledD3, kept: keptD3, lang: langD3, theme: themeD3, badge: bD3, draft: draftD3, submitted: submittedD3, reloaded: reD3, langAfter: langD4 }));
+      await sd.context().close();
     }
 
     }

@@ -3395,13 +3395,13 @@ fn page_scripts_have_no_empty_branch_bodies() {
         offenders.join("、")
     );
 }
-/// 外壳在回到本页时跟上（`common.js` 的 `init`）：恢复必读角标、必探一次身份面；切回与网络恢复按陈旧度 / 可见门补读，读在途时不另起
-/// （必读必探那一次不认在途）；语言与主题在别处切过分别重载 / 重套；身份面探到 `on` 且与建文档时不同才整页重载；两条读排到下一个
-/// 任务、同一轮里接连到的触发并成一次，时刻记在读成 / 探出结论之后（失败不算读过）。只钉改变行为的字面，行为由页面套件验（二十五条）。
+/// 外壳在回到本页时跟上（`common.js` 的 `init`）：恢复必读角标、必探一次身份面；切回与网络恢复走同一道门（陈旧度、读在途时不另起——
+/// 必读必探那一次不认在途）；身份面探到的形态与建文档时不同才整页重载，外壳发起的重载遇到页面主体里的草稿就让路（恢复必探那一次不让路）；
+/// 语言与主题在别处切过分别重载 / 重套。只钉改变行为的字面，行为由页面套件验（三十三条）。
 #[test]
 fn a_shell_refreshes_on_return() {
-    // 深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二、`docs/specs/2026-12-27-shell-staleness-on-success.md` §二 与
-    // `docs/specs/2026-12-27-shell-inflight-dedupe.md` §二
+    // 深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二、`docs/specs/2026-12-27-shell-staleness-on-success.md` §二、
+    // `docs/specs/2026-12-27-shell-inflight-dedupe.md` §二 与 `docs/specs/2026-12-27-shell-identity-closeout.md` §二
     fn body<'a>(common: &'a str, from: &str, upto: &str) -> &'a str {
         let i = common
             .find(from)
@@ -3434,8 +3434,8 @@ fn a_shell_refreshes_on_return() {
             "document.addEventListener(\"visibilitychange\", () => { if (document.visibilityState === \"visible\") shellReturn(false); });\n",
         ),
         (
-            "网络恢复只补读角标，可见才读",
-            "addEventListener(\"online\", () => { if (document.visibilityState === \"visible\") setTimeout(() => refreshReviewBadge(), 0); });\n",
+            "网络恢复走软的那一路（角标与身份面同一道门），可见才读",
+            "addEventListener(\"online\", () => { if (document.visibilityState === \"visible\") setTimeout(shellSoft, 0); });\n",
         ),
         (
             "角标的陈旧度与在途门：只有必读那一次不看（在途时来的切回 / 网络恢复 / 轮询不另起）",
@@ -3448,10 +3448,6 @@ fn a_shell_refreshes_on_return() {
         (
             "身份面的在途计数（初值 0，只声明一次）",
             "let identityInflight = 0;",
-        ),
-        (
-            "建文档那一次必读（不钉行尾——那一行后面带一句注释）",
-            "refreshReviewBadge(true);",
         ),
         (
             "建文档那次探到的结论记下来（回到本页时拿它比）",
@@ -3471,7 +3467,7 @@ fn a_shell_refreshes_on_return() {
             "let face = \"unknown\"; let faceAt = Date.now();",
         ),
         (
-            "角标的必读旗缺省为假：网络恢复那一次不传参，靠陈旧度那道门",
+            "角标的必读旗缺省为假：软的那一路不传参，靠陈旧度那道门",
             "async function refreshReviewBadge(force = false) {\n",
         ),
     ] {
@@ -3481,6 +3477,12 @@ fn a_shell_refreshes_on_return() {
             "{what}（字面标记：改写时同步这里）"
         );
     }
+    // 建文档那一次必读（钉在 startReviewBadge 里——恢复必读那一次在 shellReturn 的回调里，同一字面）
+    assert!(
+        body(&common, "function startReviewBadge() {", "\n}\n")
+            .contains("refreshReviewBadge(true);"),
+        "建文档那一次必读角标（字面标记：改写时同步这里）"
+    );
     // 角标那条读：走原生 fetch（401 时不起导航——页面的读自己会分流，外壳再起一次就是同 URL 的两次导航）、
     // 非 2xx 静默返回、自己带可见门
     let badge_read = body(
@@ -3522,10 +3524,11 @@ fn a_shell_refreshes_on_return() {
         ],
         "角标的在途计数",
     );
-    // 语言变了才重载；主题重套；两条读排到下一个任务，同一轮里接连到的触发并进同一个待执行的槽
+    // 语言变了才重载（重载给草稿让路——让路时往下照做，不 return）；主题重套；两条读排到下一个任务，同一轮里接连到的触发并进同一个
+    // 待执行的槽；必读必探那一次各带必读 / 必探旗，软的那一路走 shellSoft
     let shell_return = body(&common, "const shellReturn = (force) => {", "\n  };\n");
     for marker in [
-        "if (lang() !== builtLang) { location.reload(); return; }\n",
+        "if (lang() !== builtLang && reloadShell(force)) return;\n",
         "applyTheme(localStorage.getItem(THEME_KEY) ?? \"auto\");\n",
         "returnForce = returnForce || force;\n",
         "if (returnTimer === null) {\n",
@@ -3533,8 +3536,7 @@ fn a_shell_refreshes_on_return() {
         "returnTimer = null;\n",
         "const forced = returnForce;\n",
         "returnForce = false;\n",
-        "refreshReviewBadge(forced);\n",
-        "if (forced || (Date.now() - faceAt >= STALE_MS && identityInflight === 0)) checkIdentity();\n",
+        "if (forced) { refreshReviewBadge(true); checkIdentity(true); } else shellSoft();\n",
     ] {
         assert!(
             shell_return.contains(marker),
@@ -3543,27 +3545,73 @@ fn a_shell_refreshes_on_return() {
     }
     assert_eq!(
         shell_return.matches("location.reload()").count(),
-        1,
-        "shellReturn 里的整页重载只有语言那一次"
+        0,
+        "shellReturn 里不直接调整页重载——语言那一次也经 reloadShell（草稿让路只此一处）"
     );
-    // 身份面：建文档时没探出结论不比；探到 on 且（换了人 / 权限面变了 / 建文档时不是 on）才重载；探不出结论不动。
-    // 回到本页时拿它比的两个来源（建文档的结论、再探的那一次）与早退都钉死
-    let identity = body(&common, "const checkIdentity = () => {", "\n  };\n");
+    // 软的那一路（切回 / 网络恢复共用）：角标按陈旧度读（不传必读旗）；身份面的门在调用处那一行——陈旧度 + 在途，不传必探旗
+    let shell_soft = body(&common, "const shellSoft = () => {", "\n  };\n");
+    assert_eq!(
+        shell_soft
+            .lines()
+            .map(str::trim)
+            .filter(|l| *l == "refreshReviewBadge();")
+            .count(),
+        1,
+        "软的那一路：角标这条读不带必读旗（字面标记：改写时同步这里）"
+    );
+    assert_eq!(
+        shell_soft
+            .lines()
+            .map(str::trim)
+            .filter(|l| *l == "if (Date.now() - faceAt >= STALE_MS && identityInflight === 0) checkIdentity(false);")
+            .count(),
+        1,
+        "软的那一路：身份面过陈旧度与在途两道门才探、不带必探旗（字面标记：改写时同步这里）"
+    );
+    // 外壳发起的整页重载都从 reloadShell 走：软的那一次（不带必核旗）遇到页面主体里的草稿就让路，不让路才真的重载
+    let reload_shell = body(&common, "const reloadShell = (forced) => {", "\n  };\n");
     for marker in [
-        "if (face === \"unknown\") return;\n",
+        "if (!forced && hasDraft()) return false;\n",
+        "location.reload();\n",
+        "return true;\n",
+    ] {
+        assert!(
+            reload_shell.contains(marker),
+            "reloadShell 缺 {marker:?}（字面标记：改写时同步这里）"
+        );
+    }
+    assert_eq!(
+        reload_shell.matches("return").count(),
+        2,
+        "reloadShell 里的 return 恰两个：让路那一处与已发起重载那一处"
+    );
+    // 身份面：探到的形态与建文档时不同才整页重载——换了人 / 权限面变了 / 探到信任态而建文档时不是信任态 / 建文档时探不出结论或会话
+    // 已失效而现在探到 on；探不出结论与会话已失效不动。回到本页时拿它比的两个来源（建文档的结论、再探的那一次）与早退都钉死
+    let identity = body(&common, "const checkIdentity = (forced) => {", "\n  };\n");
+    for marker in [
         "const built = face;\n",
         "probeSelfFace().then(({ face: now, profile: p }) => {\n",
         "if (now !== \"on\") return;\n",
         "{ profile = p; return; }\n",
-        "location.reload();\n",
     ] {
         assert!(
             identity.contains(marker),
             "checkIdentity 缺 {marker:?}（字面标记：改写时同步这里）"
         );
     }
-    // 在途计数：建文档时没探出结论的那一支不置位；置位在再探之前、清位挂在链尾的 finally 上（探出结论 / unknown / 抛出都清位）——
-    // 探在途时来的切回不另起（门在调用处那一行，必探那一次不认它）
+    // 探到信任态而建文档时不是信任态才重载：去空白的整行相等（条件收窄 / 放宽都钉得住）
+    assert_eq!(
+        identity
+            .lines()
+            .map(str::trim)
+            .filter(|l| *l
+                == "if (now === \"off\" && built !== \"off\") { reloadShell(forced); return; }")
+            .count(),
+        1,
+        "信任态那一支整行相等（字面标记：改写时同步这里）"
+    );
+    // 在途计数：置位在再探之前、清位挂在链尾的 finally 上（探出结论 / unknown / 抛出都清位）——探在途时来的切回 / 网络恢复不另起
+    // （门在调用处那一行，必探那一次不认它）
     ordered(
         identity,
         &[
@@ -3579,18 +3627,22 @@ fn a_shell_refreshes_on_return() {
         ),
         "checkIdentity 的在途计数挂在链尾的 finally 上（字面标记：改写时同步这里）"
     );
-    // 时刻记在探出结论之后：探不出结论（unknown）早退、不记——紧接着的切回照常再探。「不是 on 就走」那一行与比较行钉成跨行字面
+    // 时刻记在探出结论之后：探不出结论（unknown）早退、不记——紧接着的切回照常再探。从记时刻那一行到比较行开头钉成一整段
     // （邻接钉）：中间插任何语句都红——另起一行 throw 这种不用 return 的退出也钉得住；早退的行数与 return 词元数两条留作第二道
     ordered(
         identity,
         &[
             "if (now === \"unknown\") return;\n",
-            "faceAt = Date.now();\n",
-            "if (now !== \"on\") return;\n      if (built === \"on\" && ",
+            "      faceAt = Date.now();\n      if (now === \"off\" && built !== \"off\") { reloadShell(forced); return; }\n      if (now !== \"on\") return;\n      if (built === \"on\" && ",
         ],
         "身份面的时刻",
     );
-    // 早退恰这三处、依次如此：另起一行「建文档时不是 on 就走」会让它变四条
+    assert_eq!(
+        identity.matches("faceAt = Date.now();\n").count(),
+        1,
+        "身份面的时刻只记一处（字面标记：改写时同步这里）"
+    );
+    // 早退恰这两处、依次如此：建文档时探不出结论的文档回到本页也探（早退里没有「建文档时探不出结论就走」那一条）
     assert_eq!(
         identity
             .lines()
@@ -3598,17 +3650,16 @@ fn a_shell_refreshes_on_return() {
             .filter(|l| l.ends_with("return;"))
             .collect::<Vec<_>>(),
         [
-            "if (face === \"unknown\") return;",
             "if (now === \"unknown\") return;",
             "if (now !== \"on\") return;",
         ],
-        "checkIdentity 的早退恰三处、依次如此"
+        "checkIdentity 的早退恰两处、依次如此"
     );
     // 总数另按 return 词元数钉：上面按「行尾 return;」数，钉不住不带分号、行尾带注释、写成单行块的三种等价写法（各多一个词元）
     assert_eq!(
         identity.matches("return").count(),
         4,
-        "checkIdentity 里的 return 恰四个：三处早退 + 「同一个人只换档案」那一处"
+        "checkIdentity 里的 return 恰四个：两处早退 + 信任态那一支 + 「同一个人只换档案」那一处"
     );
     // 「同一个人只换档案」的判定：去空白的整行相等——后面追加子句（判定收窄）也钉得住
     assert_eq!(
@@ -3622,16 +3673,21 @@ fn a_shell_refreshes_on_return() {
     );
     assert_eq!(
         identity.matches("location.reload()").count(),
-        1,
-        "checkIdentity 里的整页重载只有一处"
+        0,
+        "checkIdentity 里不直接调整页重载——两处都经 reloadShell（草稿让路只此一处）"
+    );
+    assert_eq!(
+        identity.matches("reloadShell(forced);").count(),
+        2,
+        "checkIdentity 里的整页重载两处：信任态那一支与换了人那一处，都经 reloadShell"
     );
     assert_eq!(
         identity
             .lines()
-            .filter(|l| l.trim() == "location.reload();")
+            .filter(|l| l.trim() == "reloadShell(forced);")
             .count(),
         1,
-        "身份面探到之后的整页重载独占一行、前面不带条件"
+        "换了人那一处的重载独占一行、前面不带条件"
     );
     let mut after = identity
         .lines()
@@ -3643,7 +3699,7 @@ fn a_shell_refreshes_on_return() {
     );
     assert_eq!(
         after.next(),
-        Some("location.reload();"),
+        Some("reloadShell(forced);"),
         "重载紧跟在那一行之后、前面不带条件（条件换行包花括号也钉得住）"
     );
     assert!(
@@ -3652,8 +3708,13 @@ fn a_shell_refreshes_on_return() {
     );
     assert_eq!(
         common.matches("location.reload()").count(),
-        2,
-        "外壳自己发起的整页重载只有语言与身份面这两处"
+        1,
+        "外壳自己发起的整页重载只在 reloadShell 里"
+    );
+    assert_eq!(
+        common.matches("reloadShell(").count(),
+        3,
+        "reloadShell 的调用恰三处：语言 / 信任态 / 换了人（定义另由切片头钉；字面标记：改写时同步这里）"
     );
     // 建文档那次探测的分流没变：探测抽在 probeSelfFace 里，两条读都是原生 fetch、不走 api()
     let probe = body(&common, "const probeSelfFace = async () => {", "\n};\n");
