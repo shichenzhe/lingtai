@@ -6161,7 +6161,8 @@ module.exports = async (ctx) => {
     {
       // 同一类文档打开交接单页：页面加载流程里的同事姓名读（/api/me/peers）先答 401——不去 /login、停在原页；再点「新建」，
       // /api/me/teams 真答 401——建单模态照常打开（团队下拉只剩占位项）。基线：一打开就被带去 /login，页面上没有「新建」按钮
-      // （读数全部容错——基线与变异体下这一条红在读数上，不中止套件）
+      // （读数全部容错——基线与变异体下这一条红在读数上，不中止套件；「新建」那一下点击也容错：变异体若在页面就位之后才把文档
+      //   带走，点击等不到按钮——原先这一下没有容错，30 秒超时把套件主流程截断，那条断言给不出红、其后的断言没跑）
       const undoProbe = await failNext(page, "/api/me/profile", 500, "probe down");
       allow4xx.add("/api/me/teams");
       allow4xx.add("/api/me/peers");
@@ -6171,7 +6172,7 @@ module.exports = async (ctx) => {
       await undoProbe();
       const entryKept = ready && (await page.$('.lt-sider nav a[href="/app/profile"]')) !== null;
       const hPath = new URL(page.url()).pathname;
-      if (ready) await page.click("#btn-new");
+      const clicked = ready ? await page.click("#btn-new", { timeout: 8000 }).then(() => true, () => false) : false;
       const opened = await page.waitForSelector("#lt-modal-form[open]", { timeout: 8000 }).then(() => true, () => false);
       const bPath = new URL(page.url()).pathname;
       const teamOpts = await page.$$eval('#lt-modal-form [name="to_team"] option', (os) => os.map((o) => o.textContent.trim())).catch(() => null);
@@ -6180,8 +6181,8 @@ module.exports = async (ctx) => {
       allow4xx.delete("/api/me/teams");
       allow4xx.delete("/api/me/peers");
       check("鉴权关闭·建文档时探不出结论：交接单页停在原页（同事姓名读答 401 不去登录页），点「新建」读 /api/me/teams 答 401 也不去——建单模态照常打开（团队下拉只剩占位项）",
-        entryKept && hPath === "/app/handoffs" && bPath === "/app/handoffs" && opened && Array.isArray(teamOpts) && teamOpts.length === 1,
-        JSON.stringify({ ready, entryKept, path: hPath, afterClick: bPath, opened, teamOpts }));
+        entryKept && clicked && hPath === "/app/handoffs" && bPath === "/app/handoffs" && opened && Array.isArray(teamOpts) && teamOpts.length === 1,
+        JSON.stringify({ ready, entryKept, path: hPath, clicked, afterClick: bPath, opened, teamOpts }));
     }
     await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
     await page.goto(base + "/app/profile");

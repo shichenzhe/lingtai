@@ -35,7 +35,8 @@ export const toLogin = () => {
   location.href = "/login";
 };
 
-// 身份面探针由外壳注册（依赖方向是 common.js → api.js，这里不 import 它）；没注册时按「有登录身份」处置
+// 身份面探针由外壳注册（依赖方向是 common.js → api.js，这里不 import 它）；没注册时按「有登录身份」处置。
+// 契约：探针不得 reject（失败须自己兜成 unknown）——reject 的话 on401 会把它的错原样抛给调用方
 let faceProbe = null;
 export const setFaceProbe = (fn) => {
   faceProbe = fn;

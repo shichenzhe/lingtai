@@ -114,10 +114,10 @@ const toTargetHtml = (h) => h.to_team
 /* ---------- 建单模态（页头按钮触发） ---------- */
 
 async function openCreate() {
-  // 团队池下拉数据源 /api/me/teams 属 me 面：鉴权关闭形态无身份恒 401，
-  // api() 的 401 分流会踢登录页（peersNames 同坑）——先问身份；失败 /
-  // 无身份 / 零团队一律降级为仅占位项，不挡建单模态（to_user 与 to_team
-  // 都留空 = serve 缺省物化，多团队的 400 文案走表单错误管道显示）
+  // 团队池下拉数据源 /api/me/teams 属 me 面：鉴权关闭形态无身份恒 401——先问身份，
+  // 无身份就不取，省一次注定失败的读（peersNames 同法；api() 读答 401 时自己会先探
+  // 身份面，不会再去 /login）；失败 / 无身份 / 零团队一律降级为仅占位项，不挡建单
+  // 模态（to_user 与 to_team 都留空 = serve 缺省物化，多团队的 400 文案走表单错误管道显示）
   const teams = (await app.selfFace) === "off"
     ? []
     : await api("/api/me/teams").then((r) => (Array.isArray(r?.teams) ? r.teams : [])).catch(() => []);

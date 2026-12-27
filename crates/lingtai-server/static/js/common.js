@@ -132,8 +132,8 @@ export async function proposalApproval({ id, m, stale }) {
 
 /* 加载失败的空态：没有错误对象（URL 没带定位参数、或读成功却没有行）与读答 404 →「未找到」，那一句由页面用静态键引用
    传入（键集守卫只认静态引用）；403 →「无权查看」；其它失败（5xx / 网络失败）→「加载失败」——原因在顶部横幅里，空态
-   不重复它。读答 401 在加载助手 load 里早退（画面不动、直接跳登录），到不了这里。列表页不传「未找到」——列表端点
-   答 404 是路由错，同说「加载失败」 */
+   不重复它。正在跳登录的 401（错上带 redirecting）在加载助手 load 里早退（画面不动、直接跳登录），到不了这里；信任态的
+   「无身份」没有这个标记，照常落「加载失败」。列表页不传「未找到」——列表端点答 404 是路由错，同说「加载失败」 */
 export const emptyState = (err, notFound = t("common.loadfail")) =>
   `<div class="lt-empty">${(!err || err.status === 404) ? notFound
     : err.status === 403 ? t("common.noperm") : t("common.loadfail")}</div>`;

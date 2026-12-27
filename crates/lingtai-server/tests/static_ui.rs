@@ -3733,8 +3733,8 @@ fn a_shell_refreshes_on_return() {
     );
 }
 
-/// `api()` 的 401 分流：去登录收成 `api.js` 的一个入口、整份文档只导航一次；读答 401 先现探身份面，
-/// 信任态的 401 不去登录页（该形态下 `/login` 是 404）而按普通失败落地；加载助手认显式的「正在跳登录」标记；
+/// `api()` 的 401 分流：去登录收成 `api.js` 的一个入口、一次离开只导航一次（bfcache 恢复时复位）；读答 401 先探
+/// 身份面，信任态的不去登录页（该形态下 `/login` 是 404）而按普通失败落地；加载助手认显式的「正在跳登录」标记；
 /// 角标那条读回到 `api()`。深语义见 `docs/specs/2026-12-27-api-401-routing.md` §二——这里只钉字面。
 #[test]
 fn api_401_redirect_is_deduped_and_face_aware() {
@@ -3787,17 +3787,24 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         2,
         "状态只在声明时与恢复时是 false——别处再清，同一轮里后到的 401 又会各起一次导航"
     );
-    // 全前端脚本里去登录页的导航只此一处（vendor 除外）
+    // 全前端脚本里去登录页的导航只此一处（vendor 除外）——赋值与 assign / replace 三种写法、单双引号都算
+    const NAVIGATE: [&str; 6] = [
+        "location.href = \"/login\";",
+        "location.href = '/login';",
+        "location.assign(\"/login\")",
+        "location.assign('/login')",
+        "location.replace(\"/login\")",
+        "location.replace('/login')",
+    ];
     let mut redirecting = Vec::new();
     for path in tree_files("static/js") {
         let name = path.to_string_lossy().replace('\\', "/");
         if name.contains("/vendor/") {
             continue;
         }
-        let n = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()))
-            .matches(REDIRECT)
-            .count();
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
+        let n: usize = NAVIGATE.iter().map(|lit| src.matches(*lit).count()).sum();
         if n > 0 {
             redirecting.push(format!("{name}×{n}"));
         }
@@ -3843,9 +3850,15 @@ fn api_401_redirect_is_deduped_and_face_aware() {
     let register_at = common
         .find("setFaceProbe(probeSelfFace);")
         .expect("common.js 应注册探针");
-    assert!(
-        register_at > probe_at,
-        "注册在 probeSelfFace 定义之后（模块体顶层语句）"
+    assert!(register_at > probe_at, "注册在 probeSelfFace 定义之后");
+    // 注册是模块体顶层的语句（行首顶格）——不挂进 init() 之类的函数体，页面模块调 init 之前探针就已就位
+    assert_eq!(
+        common
+            .lines()
+            .filter(|l| l.starts_with("setFaceProbe(probeSelfFace);"))
+            .count(),
+        1,
+        "探针注册在模块体顶层（行首顶格；字面标记：改写时同步这里）"
     );
     // 在途的探共用：同一轮里多个 401 只发一次档案读
     let probe_face = body(&api, "const probeFace = ", ";\n");
