@@ -3396,8 +3396,8 @@ fn page_scripts_have_no_empty_branch_bodies() {
     );
 }
 /// 外壳在回到本页时跟上（`common.js` 的 `init`）：恢复必读角标、必探一次身份面；切回与网络恢复走同一道门（陈旧度、读在途时不另起——
-/// 必读必探那一次不认在途）；身份面探到的形态与建文档时不同才整页重载，外壳发起的重载遇到页面主体里的草稿就让路（恢复必探那一次不让路）；
-/// 语言与主题在别处切过分别重载 / 重套。只钉改变行为的字面，行为由页面套件验（三十三条）。
+/// 必读必探那一次不认在途）；身份面探到的形态与建文档时不同才整页重载，外壳发起的重载遇到页面主体里的草稿或开着的模态框就让路
+/// （恢复必探那一次不让路）；语言与主题在别处切过分别重载 / 重套。只钉改变行为的字面，行为由页面套件验（三十四条）。
 #[test]
 fn a_shell_refreshes_on_return() {
     // 深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二、`docs/specs/2026-12-27-shell-staleness-on-success.md` §二、
@@ -3568,10 +3568,10 @@ fn a_shell_refreshes_on_return() {
         1,
         "软的那一路：身份面过陈旧度与在途两道门才探、不带必探旗（字面标记：改写时同步这里）"
     );
-    // 外壳发起的整页重载都从 reloadShell 走：软的那一次（不带必核旗）遇到页面主体里的草稿就让路，不让路才真的重载
+    // 外壳发起的整页重载都从 reloadShell 走：软的那一次（不带必核旗）遇到页面主体里的草稿或开着的模态框就让路，不让路才真的重载
     let reload_shell = body(&common, "const reloadShell = (forced) => {", "\n  };\n");
     for marker in [
-        "if (!forced && hasDraft()) return false;\n",
+        "if (!forced && (hasDraft() || document.querySelector(\"dialog[open]\"))) return false;\n",
         "location.reload();\n",
         "return true;\n",
     ] {

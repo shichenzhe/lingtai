@@ -2213,6 +2213,7 @@ module.exports = async (ctx) => {
       const afterProbe = async (n0) => {
         const settled = await until(() => prD.bag.done >= n0, 4000);
         await new Promise((r) => setTimeout(r, 400));
+        await sd.waitForLoadState("load").catch(() => {}); // 400 毫秒里已经发起的重载：等它落定，之后的读页面不再撞上导航
         return settled;
       };
       const qValue = async () => sd.evaluate(() => document.querySelector("#q")?.value ?? null).catch(() => null);
@@ -2227,8 +2228,9 @@ module.exports = async (ctx) => {
       const keptD1 = await kept(sd).catch(() => null);
       const draftD1 = await qValue();
       const adminD1 = await hasAdmin(sd).catch(() => null);
+      const g1 = sgets.n; // 变异体下上一步已重载过：新文档建文档那一次读已计入，提交那一次要从基线往后数
       await sd.press("#q", "Enter"); // 提交：用户发起的重取，落地整块重画（查询框换成新元素）——草稿随之没了
-      const submittedD = await until(() => sgets.n >= 1, 4000);
+      const submittedD = await until(() => sgets.n >= g1 + 1, 4000);
       await drain(sd);
       await age(sd, 60000);
       await mark(sd); // 变异体下上一步已重载过：这是新文档，「没重载」的标记要重新打
@@ -2277,6 +2279,37 @@ module.exports = async (ctx) => {
       check("外壳·语言重载给草稿让路：查询框里打着字时在别处切过语言，切回不重载、文档还是旧语言；主题与角标照旧跟上；提交之后再切回，照旧整页重载、新文档按新语言建",
         settledD3 && keptD3 === true && langD3 === "zh" && themeD3 === "dark" && bD3.text === "7" && draftD3 === "第三份没提交的草稿" && submittedD3 && reD3 && langD4 === "en",
         JSON.stringify({ settled: settledD3, kept: keptD3, lang: langD3, theme: themeD3, badge: bD3, draft: draftD3, submitted: submittedD3, reloaded: reD3, langAfter: langD4 }));
+      // 开着模态框时重载让路：模态框挂在 body 下、不在页面主体里，hasDraft() 不认它；重载会把模态框连同里面的输入一起丢掉——所以
+      // 让路的条件另有一条「有开着的模态框」。表单模态经产品的 modalForm 开（各页面的建单 / 编辑表单都是它）；模态框里打着字、页面
+      // 主体里没有草稿时切回——身份面照探、不重载，模态框还开着、打进去的字还在、侧栏还是旧身份的；关掉模态框之后再切回，换了人
+      // 照样整页重载。修前红在 keptD5（让路的判据原先只认页面主体里的控件）
+      const MODAL = "dialog[open] form#modal-form input[name='note']";
+      const openedD = await sd.evaluate(async (sel) => {
+        const { modalForm } = await import("/static/js/common.js");
+        modalForm({ title: "探针表单", fields: [{ name: "note", label: "备注" }], onSubmit: () => {} }); // 不返回句柄：关它按元素找
+        return !!document.querySelector(sel);
+      }, MODAL);
+      await sd.fill(MODAL, "模态框里的草稿");
+      whoD = me("modal-other", false);
+      const pD5 = prD.bag.reads;
+      await age(sd, 60000); // 时钟先拨旧：切回那一次要探
+      const dD5 = prD.bag.done;
+      await mark(sd);
+      await reshow(sd);
+      const probedD5 = await moreReads(prD.bag, pD5, 1);
+      const settledD5 = await afterProbe(dD5 + 1);
+      const keptD5 = await kept(sd).catch(() => null);
+      const valD5 = await sd.evaluate((sel) => document.querySelector(sel)?.value ?? null, MODAL).catch(() => null);
+      const adminD5 = await hasAdmin(sd).catch(() => null);
+      const closedD = await sd.evaluate(() => { document.getElementById("lt-modal-form")?.close(); return !document.querySelector("dialog[open]"); }); // 关掉模态框（页面主体里的查询框没动过：没有草稿）
+      await age(sd, 60000);
+      await mark(sd);
+      await reshow(sd);
+      const reD5 = await reloaded(sd);
+      const adminD6 = await hasAdmin(sd).catch(() => null);
+      check("外壳·开着模态框时重载让路：表单模态里打着字时切回——身份面照探、不重载，模态框还开着、打进去的字还在、侧栏还是旧身份的；关掉模态框之后再切回，换了人照样整页重载",
+        openedD && probedD5 && settledD5 && keptD5 === true && valD5 === "模态框里的草稿" && adminD5 === true && closedD === true && reD5 && adminD6 === false && prD.bag.reads - pD5 === 3, // 让路那一次 1 + 关掉之后切回 1 + 新文档建文档时 1
+        JSON.stringify({ opened: openedD, probed: probedD5, settled: settledD5, kept: keptD5, value: valD5, admin: adminD5, closed: closedD, reloaded: reD5, adminAfter: adminD6, reads: prD.bag.reads - pD5 }));
       await sd.context().close();
     }
 
