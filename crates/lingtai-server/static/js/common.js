@@ -507,13 +507,16 @@ export function alertHost() {
    invalidation.conflict_open，零后端改动）；30s 轮询 + 页面可见门
    （不可见跳 fetch——业界默认）；失败静默（badge 保持旧值不刷错）。
    回到本页另读一次（init 的 shellReturn）：恢复必读，切回 / 网络恢复
-   按陈旧度——从读成那一刻算，失败不记（与页面主体的 landedAt 同款）。原生 fetch 而非
+   按陈旧度——从读成那一刻算，失败不记（与页面主体的 landedAt 同款）；读在途时切回 / 网络恢复 / 轮询不另起
+   （在途的那次会带着新数据落定，它失败了也不补——与页面主体 load 的在途门同款），恢复必读那一次不看在途。原生 fetch 而非
    api()：401 时页面的读自己会分流到登录页，外壳再起一次导航只会与它抢（同 URL 的两次导航，
    先发的那次被中止）。 */
 let badgeAt = 0; // 上一次读成角标的时刻：建文档、轮询、恢复、切回、网络恢复都算
+let badgeInflight = 0; // 在途的角标读：切回 / 网络恢复 / 轮询在途时不另起；恢复必读那一次不看它
 async function refreshReviewBadge(force = false) {
   if (document.visibilityState !== "visible") return;
-  if (!force && Date.now() - badgeAt < STALE_MS) return;
+  if (!force && (badgeInflight > 0 || Date.now() - badgeAt < STALE_MS)) return;
+  badgeInflight += 1;
   try {
     const r = await fetch("/api/stats", { credentials: "same-origin" });
     if (!r.ok) return;
@@ -527,7 +530,7 @@ async function refreshReviewBadge(force = false) {
     el.textContent = n > 99 ? "99+" : (n > 0 ? String(n) : "");
     el.hidden = n <= 0;
     el.title = t("common.badge.review.title", { pending, conflict });
-  } catch { /* 静默降级 */ }
+  } catch { /* 静默降级 */ } finally { badgeInflight -= 1; }
 }
 
 function startReviewBadge() {
@@ -701,19 +704,22 @@ export function init(opts = {}) {
   //     （侧栏按权限裁过，摘掉的入口接不回来）；探不出结论不动——会话失效时页面自己的重验读会分流到登录页，
   //     也不算探过（不记时刻，紧接着的切回照常再探）；
   //   · 审核角标 → 另读一次。
-  // 切回标签页时同样核一遍：语言与主题不用读网络；角标与身份面距上一次读成 / 探成满 STALE_MS 才读。两条读排到下一个任务、
-  // 同一轮里接连到的触发并成一次（真实恢复先 visibilitychange 再 pageshow）：页面的重验读先发，同一次回来不重复读。
+  // 切回标签页时同样核一遍：语言与主题不用读网络；角标与身份面距上一次读成 / 探成满 STALE_MS 才读，读在途时不另起（必读必探那一次
+  // 不看在途）。两条读排到下一个任务、同一轮里接连到的触发并成一次（真实恢复先 visibilitychange 再 pageshow）：页面的重验读先发，
+  // 同一次回来不重复读。
   const builtLang = lang();
+  let identityInflight = 0; // 在途的身份面探：切回那一次不另起；恢复必探那一次不看它
   const checkIdentity = () => {
     if (face === "unknown") return;
     const built = face;
+    identityInflight += 1;
     probeSelfFace().then(({ face: now, profile: p }) => {
       if (now === "unknown") return;
       faceAt = Date.now();
       if (now !== "on") return;
       if (built === "on" && p?.username === profile?.username && p?.is_super === profile?.is_super) { profile = p; return; }
       location.reload();
-    }).catch(() => { /* 静默：下一次回到本页再探 */ });
+    }).catch(() => { /* 静默：下一次回到本页再探 */ }).finally(() => { identityInflight -= 1; });
   };
   let returnTimer = null; let returnForce = false; // 待执行的那一次回到本页；它是不是「必读」的那一次
   const shellReturn = (force) => {
@@ -726,7 +732,7 @@ export function init(opts = {}) {
         const forced = returnForce;
         returnForce = false;
         refreshReviewBadge(forced);
-        if (forced || Date.now() - faceAt >= STALE_MS) checkIdentity();
+        if (forced || (Date.now() - faceAt >= STALE_MS && identityInflight === 0)) checkIdentity();
       }, 0);
     }
   };

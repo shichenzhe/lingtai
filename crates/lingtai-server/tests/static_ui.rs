@@ -3395,12 +3395,13 @@ fn page_scripts_have_no_empty_branch_bodies() {
         offenders.join("、")
     );
 }
-/// 外壳在回到本页时跟上（`common.js` 的 `init`）：恢复必读角标、必探一次身份面；切回与网络恢复按陈旧度 / 可见门补读；恢复与切回时
-/// 语言在别处切过就整页重载、主题就地重套；身份面探到 `on` 且与建文档时不同才整页重载；两条读排到下一个任务、同一轮里接连到的触发
-/// 并成一次，起读时刻记在读成 / 探出结论之后（失败不算读过）。只钉改变行为的字面，行为由页面套件验（「外壳·」二十条）。
+/// 外壳在回到本页时跟上（`common.js` 的 `init`）：恢复必读角标、必探一次身份面；切回与网络恢复按陈旧度 / 可见门补读，读在途时不另起
+/// （必读必探那一次不认在途）；语言与主题在别处切过分别重载 / 重套；身份面探到 `on` 且与建文档时不同才整页重载；两条读排到下一个
+/// 任务、同一轮里接连到的触发并成一次，时刻记在读成 / 探出结论之后（失败不算读过）。只钉改变行为的字面，行为由页面套件验（二十五条）。
 #[test]
 fn a_shell_refreshes_on_return() {
-    // 深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二 与 `docs/specs/2026-12-27-shell-staleness-on-success.md` §二
+    // 深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二、`docs/specs/2026-12-27-shell-staleness-on-success.md` §二 与
+    // `docs/specs/2026-12-27-shell-inflight-dedupe.md` §二
     fn body<'a>(common: &'a str, from: &str, upto: &str) -> &'a str {
         let i = common
             .find(from)
@@ -3437,8 +3438,16 @@ fn a_shell_refreshes_on_return() {
             "addEventListener(\"online\", () => { if (document.visibilityState === \"visible\") setTimeout(() => refreshReviewBadge(), 0); });\n",
         ),
         (
-            "角标的陈旧度：只有必读那一次不看",
-            "if (!force && Date.now() - badgeAt < STALE_MS) return;\n",
+            "角标的陈旧度与在途门：只有必读那一次不看（在途时来的切回 / 网络恢复 / 轮询不另起）",
+            "if (!force && (badgeInflight > 0 || Date.now() - badgeAt < STALE_MS)) return;\n",
+        ),
+        (
+            "角标的在途计数（初值 0，只声明一次）",
+            "let badgeInflight = 0;",
+        ),
+        (
+            "身份面的在途计数（初值 0，只声明一次）",
+            "let identityInflight = 0;",
         ),
         (
             "建文档那一次必读（不钉行尾——那一行后面带一句注释）",
@@ -3503,6 +3512,16 @@ fn a_shell_refreshes_on_return() {
         ],
         "角标的时刻",
     );
+    // 在途计数：置位在发读之前、清位挂在 finally 上（读成、非 2xx 早退、抛出都清位）——读在途时来的切回 / 网络恢复 / 轮询不另起
+    ordered(
+        badge_read,
+        &[
+            "badgeInflight += 1;\n",
+            "fetch(\"/api/stats\", { credentials: \"same-origin\" });\n",
+            "} finally { badgeInflight -= 1; }\n",
+        ],
+        "角标的在途计数",
+    );
     // 语言变了才重载；主题重套；两条读排到下一个任务，同一轮里接连到的触发并进同一个待执行的槽
     let shell_return = body(&common, "const shellReturn = (force) => {", "\n  };\n");
     for marker in [
@@ -3515,7 +3534,7 @@ fn a_shell_refreshes_on_return() {
         "const forced = returnForce;\n",
         "returnForce = false;\n",
         "refreshReviewBadge(forced);\n",
-        "if (forced || Date.now() - faceAt >= STALE_MS) checkIdentity();\n",
+        "if (forced || (Date.now() - faceAt >= STALE_MS && identityInflight === 0)) checkIdentity();\n",
     ] {
         assert!(
             shell_return.contains(marker),
@@ -3543,13 +3562,31 @@ fn a_shell_refreshes_on_return() {
             "checkIdentity 缺 {marker:?}（字面标记：改写时同步这里）"
         );
     }
-    // 时刻记在探出结论之后：探不出结论（unknown）早退、不记——紧接着的切回照常再探
+    // 在途计数：建文档时没探出结论的那一支不置位；置位在再探之前、清位挂在链尾的 finally 上（探出结论 / unknown / 抛出都清位）——
+    // 探在途时来的切回不另起（门在调用处那一行，必探那一次不认它）
+    ordered(
+        identity,
+        &[
+            "const built = face;\n",
+            "identityInflight += 1;\n",
+            "probeSelfFace().then(",
+        ],
+        "身份面的在途计数",
+    );
+    assert!(
+        identity.contains(
+            "}).catch(() => { /* 静默：下一次回到本页再探 */ }).finally(() => { identityInflight -= 1; });\n"
+        ),
+        "checkIdentity 的在途计数挂在链尾的 finally 上（字面标记：改写时同步这里）"
+    );
+    // 时刻记在探出结论之后：探不出结论（unknown）早退、不记——紧接着的切回照常再探。「不是 on 就走」那一行与比较行钉成跨行字面
+    // （邻接钉）：中间插任何语句都红——另起一行 throw 这种不用 return 的退出也钉得住；早退的行数与 return 词元数两条留作第二道
     ordered(
         identity,
         &[
             "if (now === \"unknown\") return;\n",
             "faceAt = Date.now();\n",
-            "if (now !== \"on\") return;\n",
+            "if (now !== \"on\") return;\n      if (built === \"on\" && ",
         ],
         "身份面的时刻",
     );

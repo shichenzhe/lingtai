@@ -1613,13 +1613,15 @@ module.exports = async (ctx) => {
       const RXS = /\/api\/stats(\?|$)/, RXP = /\/api\/me\/profile(\?|$)/;
       const me = (username, isSuper = true, displayName = null) => ({ username, display_name: displayName, email: null, created_at: null, disabled_at: null, is_super: isSuper, has_profile: true });
       const statsBody = (pending) => ({ memories: { by_status: { pending } }, invalidation: { conflict_open: 0 } });
-      // 一个路径上的 GET 用 make() 此刻给的应答回（status + body；非 GET 原样放行）；读过几次 = bag.reads
+      // 一个路径上的 GET 用 make() 此刻给的应答回（status + body；非 GET 原样放行）；读过几次 = bag.reads。应答里给了 hold（一个
+      // promise）就先扣着这条读、等它落定再答——造「读在途」
       const reply = async (pg, rx, make) => {
         const bag = { reads: 0 };
-        const handler = (route) => {
+        const handler = async (route) => {
           if (route.request().method() !== "GET") return route.continue();
           bag.reads += 1;
           const r = make();
+          if (r.hold) await r.hold;
           return route.fulfill({ status: r.status, contentType: "application/json", body: JSON.stringify(r.body) });
         };
         await pg.route(rx, handler);
@@ -1640,10 +1642,12 @@ module.exports = async (ctx) => {
       };
       // 等某条路径上比 n0 多读 n 次；限时不成立回 false
       const moreReads = (bag, n0, n) => until(() => bag.reads >= n0 + n, 4000);
-      let pending = 5, who = me("root"), profStatus = 200, statsStatus = 200;
+      // 「读在途」：holdStats / holdProf 置为某个 deferred 时那条路径上新到的读都被扣着（等它的 promise），放行之前置回 null
+      const deferred = () => { const d = {}; d.promise = new Promise((r) => { d.resolve = r; }); return d; };
+      let pending = 5, who = me("root"), profStatus = 200, statsStatus = 200, holdStats = null, holdProf = null;
       const sh = await newPage(browser, "shell-return");
-      const st = await reply(sh, RXS, () => ({ status: statsStatus, body: statsBody(pending) }));
-      const pr = await reply(sh, RXP, () => ({ status: profStatus, body: who }));
+      const st = await reply(sh, RXS, () => ({ status: statsStatus, body: statsBody(pending), hold: holdStats?.promise ?? null }));
+      const pr = await reply(sh, RXP, () => ({ status: profStatus, body: who, hold: holdProf?.promise ?? null }));
       await sh.goto(base + `/?token=${rootTok}`);
       await sh.waitForSelector(".lt-sider nav");
       await drain(sh);
@@ -1715,7 +1719,7 @@ module.exports = async (ctx) => {
       check("外壳·变不可见不读角标；网络恢复时再读一次",
         hiddenReads === 0 && got3 && st.bag.reads - c2 === 1 && b11.text === "11" && kept11,
         JSON.stringify({ hiddenReads, got3, reads: st.bag.reads - c2, badge: b11, kept: kept11 }));
-      // 读失败不算读过：切回那次角标读答 500，紧接着的网络恢复会再读一次、换上新值（与页面主体的 landedAt 同款——失败不记起读时刻）。
+      // 读失败不算读过：切回那次角标读答 500，紧接着的网络恢复会再读一次、换上新值（与页面主体的 landedAt 同款——失败不记时刻）。
       // 时钟先拨旧：切回那一次要读。修前红在 got4——那次读已把起读时刻记下，网络恢复那一次被陈旧度挡掉
       await age(sh, 60000);
       allow4xx.add("/api/stats"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain
@@ -1736,6 +1740,53 @@ module.exports = async (ctx) => {
       check("外壳·读失败不算读过：切回那次角标读答 500，紧接着的网络恢复会再读一次、换上新值",
         failedRead && got4 && st.bag.reads - cFail === 2 && b13.text === "13" && kept12,
         JSON.stringify({ failedRead, got4, reads: st.bag.reads - cFail, badge: b13, kept: kept12 }));
+
+      // 在途去重（common.js 的 badgeInflight）：角标那条读被扣着未落定时，紧随其后的切回与网络恢复都不另起——在途的那次会带着新数据
+      // 落定。时钟先拨旧：切回那一次要过陈旧度那道门。修前红在 extra——第二次切回与网络恢复各另起一条（那两条也到替身、也被扣着）。
+      // 扣着的期间不 drain（在途账归不了零，drain 会等满上限）
+      await age(sh, 60000);
+      pending = 15;
+      const holdA = deferred();
+      holdStats = holdA;
+      const c5 = st.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const heldA = await until(() => st.bag.reads >= c5 + 1, 3000);
+      await reshow(sh);
+      await backOnline(sh);
+      await until(() => st.bag.reads > c5 + 1, 600);
+      const extraA = st.bag.reads - c5 - 1;
+      holdStats = null; holdA.resolve();
+      await drain(sh);
+      const b15 = await badge(sh), keptA = await kept(sh);
+      check("外壳·在途不另读：角标那条读未落定时，紧随其后的切回与网络恢复都不另起；它落定之后角标换成新值",
+        heldA && extraA === 0 && st.bag.reads - c5 === 1 && b15.text === "15" && keptA,
+        JSON.stringify({ held: heldA, extra: extraA, reads: st.bag.reads - c5, badge: b15, kept: keptA }));
+      // 在途时恢复必读照旧另起（必读不认在途：恢复出来的那一帧可能是旧的，在途的那条是上一轮发的）；两条都答 500 落定之后，下一次
+      // 切回照旧读——失败也清在途。修前也绿（没有在途门）；配的变异是在途门不认必读（both）、失败不清位（got）
+      await age(sh, 60000);
+      allow4xx.add("/api/stats"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      statsStatus = 500;
+      const holdB = deferred();
+      holdStats = holdB;
+      const c6 = st.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const heldB = await until(() => st.bag.reads >= c6 + 1, 3000);
+      await restore(sh);
+      const bothB = await until(() => st.bag.reads >= c6 + 2, 3000);
+      holdStats = null; holdB.resolve();
+      await drain(sh);
+      statsStatus = 200; pending = 17;
+      allow4xx.delete("/api/stats");
+      await age(sh, 60000);
+      await reshow(sh);
+      const gotB = await moreReads(st.bag, c6, 3);
+      await drain(sh);
+      const b17 = await badge(sh), keptB = await kept(sh);
+      check("外壳·在途时恢复必读照旧另起；两条都失败落定之后，下一次切回照旧读（失败也清在途）",
+        heldB && bothB && gotB && st.bag.reads - c6 === 3 && b17.text === "17" && keptB,
+        JSON.stringify({ held: heldB, both: bothB, got: gotB, reads: st.bag.reads - c6, badge: b17, kept: keptB }));
 
       // 身份面：恢复时再探一次——同一个人（只是显示名变了）不重载
       who = me("root", true, "改过的显示名");
@@ -1795,7 +1846,7 @@ module.exports = async (ctx) => {
       check("外壳·恢复时身份面探不出结论（档案读答 500）：不重载、侧栏照旧",
         probed5 && pr.bag.reads - p5 === 1 && kept5 && admin5,
         JSON.stringify({ probed5, reads: pr.bag.reads - p5, kept: kept5, admin: admin5 }));
-      // 切回时也探身份面：上一次探未到 5 秒不探；过了之后切回，换了人同样整页重载
+      // 切回时也探身份面：上一次探成未到 5 秒不探；过了之后切回，换了人同样整页重载
       const p6 = pr.bag.reads;
       await reshow(sh);
       await until(() => pr.bag.reads > p6, 600);
@@ -1806,7 +1857,7 @@ module.exports = async (ctx) => {
       await reshow(sh);
       const re4 = await reloaded(sh);
       const kept6 = await kept(sh);
-      check("外壳·切回时也探身份面：上一次探未到 5 秒不探；过了之后切回，换了人同样整页重载",
+      check("外壳·切回时也探身份面：上一次探成未到 5 秒不探；过了之后切回，换了人同样整页重载",
         freshId === 0 && re4 && !kept6,
         JSON.stringify({ freshId, reloaded: re4, kept: kept6 }));
       await settle();
@@ -1828,6 +1879,73 @@ module.exports = async (ctx) => {
       check("外壳·探失败不算探过：切回那次身份面探答 500，未到 5 秒再切回会再探一次（同一个人、不重载）",
         failedProbe && got5 && pr.bag.reads - pFail === 2 && keptP,
         JSON.stringify({ failedProbe, got5, reads: pr.bag.reads - pFail, kept: keptP }));
+      // 在途去重（common.js 的 identityInflight）：身份面那次探被扣着未落定时，紧随其后的切回不另起（同角标那条读）；它落定之后同一个人、
+      // 不重载。修前红在 extra
+      await age(sh, 60000);
+      const holdC = deferred();
+      holdProf = holdC;
+      const p8 = pr.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const heldC = await until(() => pr.bag.reads >= p8 + 1, 3000);
+      await reshow(sh);
+      await until(() => pr.bag.reads > p8 + 1, 600);
+      const extraC = pr.bag.reads - p8 - 1;
+      holdProf = null; holdC.resolve();
+      await drain(sh);
+      const keptC = await kept(sh);
+      check("外壳·在途不另探：身份面那次探未落定时，紧随其后的切回不另起；它落定之后同一个人、不重载",
+        heldC && extraC === 0 && pr.bag.reads - p8 === 1 && keptC,
+        JSON.stringify({ held: heldC, extra: extraC, reads: pr.bag.reads - p8, kept: keptC }));
+      // 在途时恢复必探照旧另起（必探不认在途，同角标那条读）；两次都答 500 落定之后，下一次切回照旧探——失败也清在途。修前也绿；
+      // 配的变异是在途门不认必探（both）、失败不清位（got）
+      await age(sh, 60000);
+      allow4xx.add("/api/me/profile"); // 故意触发的 500 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      profStatus = 500;
+      const holdD = deferred();
+      holdProf = holdD;
+      const p9 = pr.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const heldD = await until(() => pr.bag.reads >= p9 + 1, 3000);
+      await restore(sh);
+      const bothD = await until(() => pr.bag.reads >= p9 + 2, 3000);
+      holdProf = null; holdD.resolve();
+      await drain(sh);
+      profStatus = 200;
+      allow4xx.delete("/api/me/profile");
+      await age(sh, 60000);
+      await reshow(sh);
+      const gotD = await moreReads(pr.bag, p9, 3);
+      await drain(sh);
+      const keptD = await kept(sh);
+      check("外壳·在途时恢复必探照旧另起；两次都失败落定之后，下一次切回照旧探（失败也清在途）",
+        heldD && bothD && gotD && pr.bag.reads - p9 === 3 && keptD,
+        JSON.stringify({ held: heldD, both: bothD, got: gotD, reads: pr.bag.reads - p9, kept: keptD }));
+      // 探出 gone（档案读答 401、/api/stats 也答 401 = 会话已失效）算探成：5 秒内再切回不探，过了再探；探到 gone 不重载。修前也绿——
+      // 时刻记在「不是 on 就走」那一行之前是一条行为裁定（探出了确定结论就算探过）；配的变异是把那一行挪进 on 支（红在 fresh）
+      allow4xx.add("/api/me/profile"); allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；撤白名单之前先 drain
+      profStatus = 401; statsStatus = 401;
+      await age(sh, 60000);
+      const p10 = pr.bag.reads;
+      await mark(sh);
+      await reshow(sh);
+      const probedGone = await moreReads(pr.bag, p10, 1);
+      await drain(sh);
+      const keptG1 = await kept(sh);
+      await reshow(sh);
+      await until(() => pr.bag.reads > p10 + 1, 600);
+      const freshGone = pr.bag.reads - p10 - 1;
+      await age(sh, 60000);
+      await reshow(sh);
+      const againGone = await moreReads(pr.bag, p10, 2);
+      await drain(sh);
+      profStatus = 200; statsStatus = 200;
+      allow4xx.delete("/api/me/profile"); allow4xx.delete("/api/stats");
+      const keptG2 = await kept(sh);
+      check("外壳·探出 gone 算探成：5 秒内再切回不探，过了再探（不重载）",
+        probedGone && keptG1 && freshGone === 0 && againGone && pr.bag.reads - p10 === 2 && keptG2,
+        JSON.stringify({ probed: probedGone, kept: keptG1, fresh: freshGone, again: againGone, reads: pr.bag.reads - p10, keptAfter: keptG2 }));
       // 信任态（鉴权关闭的形态）变成了有登录身份：整页重载，「个人设置」入口回来。另一份文档：建文档时档案读答 401
       const sh2 = await newPage(browser, "shell-trust-return");
       let profStatus2 = 401;
