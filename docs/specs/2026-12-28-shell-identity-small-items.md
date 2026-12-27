@@ -45,8 +45,8 @@
 
 ### 3. 守卫（`tests/static_ui.rs`；只动钉法，行为由页面套件验）
 
-- **NA-5**：`probeFace` 切片的收尾改成 `}));\n`（§一-4）；次序钉里 `.then(() => faceProbe())` 与 `.catch` 之间插进归一化那一段（逐字）；另钉两处——判据整行相等（去首尾空白后 `if (r && typeof r.face === "string") return r;` 恰一行；放宽 / 收窄 / 判反 / 去掉空值短路都红）与「报出来 → 落 unknown」相邻（`console.error("face probe malformed", r);` 之后紧跟 `return { face: "unknown" };` 与收尾的 `})`；静默吞掉或落成别的形态都红）。
-- **identity 切片**（§一-3）：字面钉里 `probeSelfFace().then((…` 换成 `selfFace.then(() => probeSelfFace()).then(({ face: now, profile: p }) => {\n`；次序钉改成 `identityInflight += 1;` → `selfFace.then(() => probeSelfFace())` → `.then(({ face: now, profile: p }) => {\n` → `const built = face;\n`——置位在再探之前、再探排在建文档那一探之后、结论在回调里取。其余钉（`.catch(…).finally` 在链尾、`faceAt` 的邻接钉、早退恰两处、`return` 词元恰四个、同一个人的判定整行相等、`reloadShell` 的调用恰三处）不动。
+- **NA-5**：`probeFace` 切片的收尾改成 `}));\n`（§一-4）；次序钉里 `.then(() => faceProbe())` 与 `.catch` 之间插进归一化那一段（逐字）；另钉两处——判据整行相等（去首尾空白后 `if (r && typeof r.face === "string") return r;` 恰一行；放宽 / 收窄 / 判反 / 去掉空值短路都红）与「报出来 → 落 unknown」相邻（`console.error("face probe malformed", r);` 之后紧跟 `return { face: "unknown" };` 与收尾的 `})`，三段之间只许空白；静默吞掉、落成别的形态、中间夹语句都红）。
+- **identity 切片**（§一-3）：字面钉里 `probeSelfFace().then((…` 换成 `selfFace.then(() => probeSelfFace()).then(({ face: now, profile: p }) => {\n`；次序钉改成 `identityInflight += 1;` → `selfFace.then(() => probeSelfFace())` → `.then(({ face: now, profile: p }) => {\n` → `const built = face;\n`——置位在再探之前、再探排在建文档那一探之后、结论在回调里取。另钉一枚「结论只在回调里读」：再探那一环之前不出现 `face` 这个标识符（按词边界判；`selfFace` / `probeSelfFace` 是别的标识符），回调体的第一条语句就是 `const built = face;`——链外换个名字先读一次也红。其余钉（`.catch(…).finally` 在链尾、`faceAt` 的邻接钉、早退恰两处、`return` 词元恰四个、同一个人的判定整行相等、`reloadShell` 的调用恰三处）不动。
 - **扫描器的 rustdoc**（§一-5）：第 49 行改成批 N 三十六级定向复审给的措辞——「抹掉只经行注释 / 块注释发生（到行尾，或到文件里下一个 `*/` 或末尾）；串与模板串的误入只跳过、本身不抹，前者至多到行尾，后者到下一个反引号或 `${` 或末尾」。rustdoc 仍是三行。
 
 ### 4. 套件（`scripts/ui-verify/suite-pages.cjs`；夹具 `run.cjs` 不动）
@@ -55,7 +55,7 @@
 - **新流程两条「建文档那一探还在途」**（外壳段，接在「建文档时探不出结论的文档」那两条之后）：各用另一份文档——先不带扣子建一份落 cookie 的文档、等它的建文档那一探落定，再上扣子、进 `/app/memories`：这一份文档的档案读一发出就被扣住（替身在到达时取 `hold`，之后把扣子撤掉——再来的档案读不扣）。
   - **切回**：拨钟过陈旧度门 → 打标记 → 切回 → 等 600 毫秒档案读不增多（在途期间恰一次）→ 放行 → 再探紧接着发出（档案读共两次）→ 文档还是原来那一份。修前红在 `extra`（切回立刻另起一探、它先落定）与 `keptDuring`。
   - **恢复**：打标记 → 合成恢复 → 等 600 毫秒档案读不增多 → 放行 → 再探发出 → 文档不动。修前红同上（必探那一路强制重载）。
-- **夹具①轮询的门**（§一-6）：`setInterval` 的替身加一道门，缺省关着——门关着时 30 秒那一拍不跑回调、只计数（`window.__pollHeld`）；跑不跑由断言说了算：新助手 `pollTick(pg)` 开门、触发这份文档里留下的 30 秒回调、关门。首载之后加一条夹具自检（先拨钟过陈旧度门再 `pollTick`）：触发的那一拍读带标记头、只计进 `polls`、不进 `reads`。段末直接触发轮询的那一条（`:2289`）改走 `pollTick`。只装在外壳段的主文档上（`addInitScript` 的范围不变）。
+- **夹具①轮询的门**（§一-6）：`setInterval` 的替身加一道门，缺省关着——门关着时 30 秒那一拍不跑回调、只计数（`window.__pollHeld`）；跑不跑由断言说了算：新助手 `pollTick(pg)` 开门、触发这份文档里留下的 30 秒回调、关门。首载之后加一条夹具自检（先拨钟过陈旧度门、打上「没重载」的标记，再 `pollTick`）：触发的那一拍读带标记头、只计进 `polls`、不进 `reads`。段末直接触发轮询的那一条（`:2289`）改走 `pollTick`。只装在外壳段的主文档上（`addInitScript` 的范围不变）。
 - **夹具②`reloaded()` 记标记何时没的**（§一-8）：`mark(pg)` 打标记时记下时刻，并登记一个 `pagehide` 监听（重复打标记时替换、不叠加）——文档走的那一刻把「打上标记之后过了多少毫秒、`<html lang>`、cookie 里的 `lt-lang`、路径」写进 `sessionStorage`；`reloaded(pg)` 回布尔照旧，把读到的这一份挂在 `reloaded.gone` 上（文档没走过时是 null）。D 组四条与主文档语言那两条的详情里带上 `gone`。
 - **夹具③语言 / 主题那两条的读数容错**（§一-7）：主题那两条在 `drain` 之后加 `afterReturn(pg)`（留 400 毫秒 → `waitForLoadState("load")` 兜错，与 D 组同款），读页面状态的几步各自 `.catch(() => null)`；`settle()` 里的 `kept(sh)` 兜错（读不到按「没留着」收敛）。语言那两条本就走 `reloaded()`（自带兜错），不动。
 - **夹具④NB-A 只认 `requestfinished`**（§一-9）：结束事件只挂 `requestfinished`；`requestfailed` 另挂一个计数、断言为 0、详情里带上。
@@ -90,11 +90,12 @@
 | HA2 | 结论挪回链外（`const built = face;` 放回 `identityInflight += 1;` 之前） | 守卫：次序钉；套件：两条「还在途」流程红在 `kept` |
 | HA3 | 去掉归一化那一段（`.then((r) => {…})` 整段删——回到修前） | 守卫：NA-5 的次序钉；套件：「探针回 undefined」红在 `landed` |
 | HA4 | 归一化静默（去掉 `console.error("face probe malformed", r);` 那一行） | 守卫：「报出来 → 落 unknown」的相邻钉；套件：「探针回 undefined」红在 `reported` |
-| HA5 | 归一化判反（`!==` 改 `===`：合法结果当成不合形） | 守卫：判据整行相等；套件：「探针回 undefined」红在 `landed`，信任态的 401 去登录页——「鉴权关闭」那几条连带红（多红，逐条归因） |
+| HA5 | 归一化判反（判据里的 `===` 改 `!==`：合法结果当成不合形、不合形的当成合法） | 守卫：判据整行相等；套件：「探针回 undefined」红在 `landed`，信任态的 401 去登录页——「鉴权关闭」那几条连带红（多红，逐条归因） |
 | HA6 | 去掉空值短路（`r && ` 删掉：`undefined` / `null` 落进 reject 的兜底） | 守卫：判据整行相等；套件：「探针回 undefined」红在 `reported`（报的是 `face probe rejected`），摘掉之后账里还剩一条 |
 | HA7 | 在途位置位挪到再探发出时（`selfFace.then(() => { identityInflight += 1; return probeSelfFace(); })`——等建文档那一探落定的那段不算在途；只做守卫级：两条「还在途」流程各只触发一次，测不到它） | 守卫：次序钉的第一枚 |
+| HA8 | 链外换个名字先读一次结论（`const early = face;` 插在 `identityInflight += 1;` 之前；结论仍在回调里取——只做守卫级：行为与修后等价，套件测不到它） | 守卫：「结论只在回调里读」那枚钉 |
 
-  守卫级 103 + 7 = 110 条；浏览器级 57 组 = 带入 51（批 N 三十四级最终那一轮的 35 组 ∪ 批 N 三十六级的 17 组，交集 SB17 一组）+ 新配 6（HA1–HA6；HA7 只做守卫级）。预期存活沿带入的三条（GB14 / GB15 / GB17）——GB15 的锚是 `identity` 切片中段的六行，本批不动那六行。
+  守卫级 103 + 8 = 111 条；浏览器级 57 组 = 带入 51（批 N 三十四级最终那一轮的 35 组 ∪ 批 N 三十六级的 17 组，交集 SB17 一组）+ 新配 6（HA1–HA6；HA7 / HA8 只做守卫级）。预期存活沿带入的三条（GB14 / GB15 / GB17）——GB15 的锚是 `identity` 切片中段的六行，本批不动那六行。
 - **改锚点的六条**（§一-10）：GB10 重拼 `probeFace`（带上归一化那一段）；GB16 的锚换成改写后的那行注释；SC2 / SC4 / SC5 / SE2 换成新写法下的字面（SC5 / SE2 的锚多两格缩进）。本批没有「新配条目在旧钉上的读数」——旧钉钉的是旧写法的字面，在 T1 的源码上基线就红；新钉的牙靠干跑里带的「应当被杀」条目与整批逐条证。
 - **预登记**：沿批 N 三十六级的规则（主规则：红集不少于预登记即 killed；多红逐条归因；少红 / 零红判不过；中止照主规则）。带入的浏览器级 51 组按「上一批最终判决的红集 + 本批新断言在它之下红不红」重推：四条新断言（夹具自检、探针回 undefined、两条「还在途」）逐组推一遍并写进预登记；SB18 的红集随夹具③重推（不再中止，其后各条的走向逐条推）。判决规则随预登记一起机械带入；判决器的三处说明字串改成从表里算，`expect()` 对新配条目显式列预期（批 N 三十六级定向复审的范围外观察⑤ / Minor-5）。
 - **干跑**：守卫级与浏览器级各带一条「应当被杀」的新配条目（跑批器的几种结局各拿真读数过一遍——批 N 三十六级 Ruling R-36-9）；读数取完立刻改名留档，重跑会写同名输出的东西之前先把旧件改名。

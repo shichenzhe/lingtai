@@ -46,7 +46,7 @@ fn tree_files(root: &str) -> Vec<std::path::PathBuf> {
 
 /// 把 JS 源码里的注释换成等长的空白（换行保留）——源码守卫找字面之前先过这一道，注释里的字面不参与。按字节走的状态机，
 /// 只认得出定界在哪（行注释、块注释、串、模板串〔含 `${}` 插值〕、正则字面量），不做解析；认不出正则起点就当除号、只剔注释不剔串内容——宁可多命中。
-/// 会漏的口子来自正则的起点认错：紧跟在 ) 之后起头的正则（`if (x) /\//.test(s)` 这一类）里带着注释、串或模板串的起点时，其后的真代码可能被抹掉（行注释与串抹到行尾，块注释抹到文件里下一个 */ 或末尾）。
+/// 会漏的口子来自正则的起点认错：紧跟在 ) 之后起头的正则（`if (x) /\//.test(s)` 这一类）里带着注释、串或模板串的起点时，其后的真代码可能被抹掉——抹掉只经行注释 / 块注释发生（到行尾，或到文件里下一个 */ 或末尾）；串与模板串的误入只跳过、本身不抹，前者至多到行尾，后者到下一个反引号或 `${` 或末尾。
 fn blank_js_comments(src: &str) -> String {
     const KEYWORDS: [&str; 14] = [
         "return",
@@ -3798,7 +3798,7 @@ fn a_shell_refreshes_on_return() {
     let identity = body(&common, "const checkIdentity = (forced) => {", "\n  };\n");
     for marker in [
         "const built = face;\n",
-        "probeSelfFace().then(({ face: now, profile: p }) => {\n",
+        "selfFace.then(() => probeSelfFace()).then(({ face: now, profile: p }) => {\n",
         "if (now !== \"on\") return;\n",
         "{ profile = p; return; }\n",
     ] {
@@ -3819,15 +3819,36 @@ fn a_shell_refreshes_on_return() {
         "信任态那一支整行相等（字面标记：改写时同步这里）"
     );
     // 在途计数：置位在再探之前、清位挂在链尾的 finally 上（探出结论 / unknown / 抛出都清位）——探在途时来的切回 / 网络恢复不另起
-    // （门在调用处那一行，必探那一次不认它）
+    // （门在调用处那一行，必探那一次不认它）。再探排在建文档那一探（selfFace）之后：那一探还在途时 face 是初值 unknown，抢在它
+    // 前面再探、或在它落定之前取结论，都会把同一个人判成「建文档时探不出结论而现在有了」白重载一次——所以结论在再探的回调里取
     ordered(
         identity,
         &[
-            "const built = face;\n",
             "identityInflight += 1;\n",
-            "probeSelfFace().then(",
+            "selfFace.then(() => probeSelfFace())",
+            ".then(({ face: now, profile: p }) => {\n",
+            "const built = face;\n",
         ],
-        "身份面的在途计数",
+        "身份面的在途计数与再探的次序",
+    );
+    // 结论只在回调里读：再探那一环之前不出现 face 这个标识符（换名字在链外先读一次也红；selfFace / probeSelfFace 是别的标识符），
+    // 回调体的第一条语句就是取结论
+    const THEN_LINE: &str = ".then(({ face: now, profile: p }) => {\n";
+    let then_at = identity
+        .find(THEN_LINE)
+        .expect("checkIdentity 应有再探的那一环");
+    let built_at = identity
+        .find("const built = face;")
+        .expect("checkIdentity 应有「建文档时的结论」那一行");
+    assert!(
+        !Regex::new(r"\bface\b")
+            .unwrap()
+            .is_match(&identity[..then_at])
+            && built_at > then_at + THEN_LINE.len()
+            && identity[then_at + THEN_LINE.len()..built_at]
+                .trim()
+                .is_empty(),
+        "checkIdentity 的结论在再探的回调之外读了、或不是回调的第一条语句（字面标记：改写时同步这里）"
     );
     assert!(
         identity.contains(
@@ -4086,23 +4107,45 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         1,
         "探针注册在模块体顶层（行首顶格；字面标记：改写时同步这里）"
     );
-    // 在途的探共用：同一轮里多个 401 只发一次档案读
-    let probe_face = body(&api, "const probeFace = ", ";\n");
+    // 在途的探共用：同一轮里多个 401 只发一次档案读。切片收到链尾的 `}));` 为止——归一化那一段是多行、行内带分号，收到第一个 `;` 会截短
+    let probe_face = body(&api, "const probeFace = ", "}));\n");
     assert!(
         probe_face.contains("probing ??=")
             && probe_face.contains(".finally(() => { probing = null; })"),
         "在途的探共用一个 Promise、落定清位（字面标记：改写时同步这里）"
     );
-    // 探针违约（reject）时兜底：控制台报出来、按「探不出结论」落地，不把探针的错抛给调用方；兜底在清在途位之前
+    // 探针违约时兜底：控制台报出来、按「探不出结论」落地，不把探针的错抛给调用方——落定值不合形与 reject 各有报出口，
+    // 两个兜底都在清在途位之前
     ordered(
         probe_face,
         &[
             "probing ??= Promise.resolve()",
             ".then(() => faceProbe())",
+            ".then((r) => {\n    if (r && typeof r.face === \"string\") return r;\n    console.error(\"face probe malformed\", r);\n    return { face: \"unknown\" };\n  })",
             ".catch((e) => { console.error(\"face probe rejected\", e); return { face: \"unknown\" }; })",
             ".finally(() => { probing = null; })",
         ],
         "probeFace",
+    );
+    // 归一化的判据只认「带 face 字符串的对象」：去空白的整行相等——放宽 / 收窄 / 判反 / 去掉空值短路都红
+    assert_eq!(
+        probe_face
+            .lines()
+            .map(str::trim)
+            .filter(|l| *l == "if (r && typeof r.face === \"string\") return r;")
+            .count(),
+        1,
+        "归一化的判据整行相等（字面标记：改写时同步这里）"
+    );
+    // 报出来 → 落 unknown → 回调的收尾：三段逐一紧邻（只许空白）——静默吞掉、落成别的形态、中间夹语句都红
+    let after_report = probe_face
+        .split_once("console.error(\"face probe malformed\", r);\n")
+        .expect("归一化的兜底应把不合形的落定值报出来（字面标记：改写时同步这里）");
+    let after = after_report.1.trim_start();
+    const LANDED: &str = "return { face: \"unknown\" };\n";
+    assert!(
+        after.starts_with(LANDED) && after[LANDED.len()..].trim_start().starts_with("})"),
+        "归一化的兜底应在报出来之后紧跟落 unknown、再紧跟回调的收尾（字面标记：改写时同步这里）"
     );
     // 三个入口共用 reject()：401 之后不再各自导航
     const ENTRY: &str = "if (resp.status === 401) await reject(resp);";

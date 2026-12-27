@@ -36,16 +36,22 @@ export const toLogin = () => {
 };
 
 // 身份面探针由外壳注册（依赖方向是 common.js → api.js，这里不 import 它）；没注册时按「有登录身份」处置。
-// 契约：探针不得 reject（失败须自己兜成 unknown）——违约时的处置在 probeFace 的兜底里
+// 契约三条：须落定；落定值是带 face 字符串的对象；不得 reject（失败须自己兜成 unknown）。后两条违约时在 probeFace 里报出来、
+// 按「探不出结论」落地
 let faceProbe = null;
 export const setFaceProbe = (fn) => {
   faceProbe = fn;
 };
 // 在途的那一次探共用：同一轮里多个 401 只发一次档案读
 let probing = null;
-// 探针违约（reject）时在控制台报出来、按「探不出结论」落地——这条 401 照旧去登录页，不把探针的错抛给调用方
+// 探针违约（reject、落定值不合形）时在控制台报出来、按「探不出结论」落地——这条 401 照旧去登录页，不把探针的错抛给调用方
 const probeFace = () => (probing ??= Promise.resolve()
   .then(() => faceProbe())
+  .then((r) => {
+    if (r && typeof r.face === "string") return r;
+    console.error("face probe malformed", r);
+    return { face: "unknown" };
+  })
   .catch((e) => { console.error("face probe rejected", e); return { face: "unknown" }; })
   .finally(() => { probing = null; }));
 

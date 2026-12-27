@@ -708,7 +708,7 @@ export function init(opts = {}) {
   // （必读必探那一次不看在途）。两条读排到下一个任务；切回那一路同一轮里接连到的触发并成一次（真实恢复先 visibilitychange 再
   // pageshow）：页面的重验读先发，同一次回来不重复读。网络恢复那一路自己排到下一个任务、不并进这个槽，靠在途门挡。
   const builtLang = lang();
-  let identityInflight = 0; // 在途的身份面探：切回 / 网络恢复那一次不另起；恢复必探那一次不看它
+  let identityInflight = 0; // 在途的身份面探：切回 / 网络恢复那一次不另起；恢复必探那一次不看它；再探在等建文档那一探落定也算在途
   // 回到本页时外壳发起的整页重载都从这里走。切回 / 网络恢复那一次遇到没提交的输入就让路——重载会把它们一起丢掉，两类都算：
   // 页面主体里用户改过的控件（与页面主体的 soft 票同款）、开着模态框（挂在 body 下、不在页面主体里：soft 票的重画碰不到它，重载
   // 碰得到）。让路时整份文档停在离开前那一帧——外壳不换档案、不重裁剪、不换语言（不重载就补不回来），下一次回到本页再核（身份面
@@ -719,10 +719,13 @@ export function init(opts = {}) {
     location.reload();
     return true;
   };
+  // 再探排在建文档那一探（selfFace）之后：它还在途时 face 是初值，抢在它前面再探、或先取结论再等，都会把同一个人判成「建文档时
+  // 探不出结论而现在有了」白重载一次——结论在再探的回调里取（那时建文档那一探必然已落定）。在途计数在排队之前就置位：等它落定的
+  // 这一段里后来的软触发不另起
   const checkIdentity = (forced) => {
-    const built = face;
     identityInflight += 1;
-    probeSelfFace().then(({ face: now, profile: p }) => {
+    selfFace.then(() => probeSelfFace()).then(({ face: now, profile: p }) => {
+      const built = face;
       if (now === "unknown") return;
       faceAt = Date.now();
       if (now === "off" && built !== "off") { reloadShell(forced); return; }
