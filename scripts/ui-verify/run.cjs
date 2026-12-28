@@ -7,7 +7,7 @@
 // （沙箱屏蔽源码树 static/，只靠二进制内嵌副本）：只验前者会漏掉发布
 // 形态的回归。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
 //
-// 只跑指定断言（--scene / --only / --only-file / --list / --audit，docs/testing.md §4.3）：
+// 只跑指定断言（--scene / --only / --ignore-case / --only-file / --list / --audit，docs/testing.md §4.3）：
 // 套件把流程声明成场景（scene——自带文档的一段流程）与台（stage——共用一个作用域的区域，
 // 直写的语句是前置段、进台就跑，台里的场景可单独跳过）；筛选只执行选中的单元与它们
 // 声明的前置。断言名是运行时拼的自由文本，按名选要过「索引」——不带筛选的全量跑写下
@@ -41,7 +41,7 @@ const SUITE_LABEL = {
 
 const USAGE = `用法：scripts/ui-verify.sh [--form dev|shipped|both] [--suite pages|oauth|console|all]
                        [--bin <二进制>] [--build] [--keep]
-                       [--scene <id>…] [--only <正则>…] [--only-file <文件>…] [--list] [--audit]
+                       [--scene <id>…] [--only <正则>…] [--ignore-case] [--only-file <文件>…] [--list] [--audit]
   --form    跑哪种交付形态（缺省 macOS 上 both，其余平台 dev——替身依赖 sandbox-exec）
   --suite   pages / oauth / console / all（缺省 all）
   --bin     lingtai 二进制（缺省 <仓库>/target/debug/lingtai）
@@ -50,6 +50,7 @@ const USAGE = `用法：scripts/ui-verify.sh [--form dev|shipped|both] [--suite 
   --keep    成功时也保留工作目录（截图与数据；失败时一律保留并打印路径）
   --scene   只跑指定的场景 / 台（可重复），连同它们声明的前置
   --only    只跑断言名匹配这个正则的断言所在的单元（可重复；JS 正则；可与 --scene 叠加）
+  --ignore-case  让 --only 的正则不分大小写（要与 --only 同用；--only-file / --scene 是精确匹配，不受影响）
   --only-file 断言名清单文件：每行一条全名，# 起头与空行不计（变异批把预登记会红的名字写进来）
   --list    只列索引（单元、断言名、上次的用时），不跑；可叠加 --scene / --only 只列匹配的
   --audit   隔离自检：逐个单元单独跑（带声明的前置）并与全量读数比对；可叠加 --scene 只查几个
@@ -78,6 +79,7 @@ function parseArgs(argv) {
     only: [],
     onlyFile: [],
     list: false,
+    ignoreCase: false,
     audit: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -95,6 +97,7 @@ function parseArgs(argv) {
     else if (a === "--scene") opt.scene.push(val());
     else if (a === "--only") opt.only.push(val());
     else if (a === "--only-file") opt.onlyFile.push(val());
+    else if (a === "--ignore-case") opt.ignoreCase = true;
     else if (a === "--list") opt.list = true;
     else if (a === "--audit") opt.audit = true;
     else usageExit(`未知参数 ${a}`);
@@ -105,6 +108,7 @@ function parseArgs(argv) {
   if (opt.audit && (opt.only.length || opt.onlyFile.length)) {
     usageExit("--audit 只能叠加 --scene（按单元查，不按断言名）");
   }
+  if (opt.ignoreCase && !opt.only.length) usageExit("--ignore-case 只作用于 --only 的正则——先给 --only");
   return opt;
 }
 
@@ -237,7 +241,8 @@ function makeSandbox(work, staticDir) {
   return { sb, effective, probeErr: (probe.stderr || "").trim().split("\n")[0] };
 }
 
-/** 静态资产与壳页全量比对：每个文件可达、且与源码树字节一致。 */
+/** 静态资产与壳页全量比对：每个文件可达、且与源码树字节一致。两条断言名是纯字面——它们是索引与
+ *  --only-file 清单的键，不随 static/ 的文件数变；计数进 detail。 */
 async function sweepStatic({ base, check, staticDir, form }) {
   const files = walk(staticDir);
   const stale = form === "shipped" ? "（内嵌副本与源码树不一致：加 --build 重建二进制）" : "";
@@ -255,9 +260,9 @@ async function sweepStatic({ base, check, staticDir, form }) {
     }
   }
   check(
-    `静态资产全部可达且与源码树字节一致（${files.length} 个文件）`,
+    `静态资产全部可达且与源码树字节一致`,
     bad.length === 0,
-    bad.length ? bad.slice(0, 8).join(" | ") + stale : "",
+    bad.length ? bad.slice(0, 8).join(" | ") + stale : `共 ${files.length} 个文件`,
   );
 
   const shells = files.filter((f) => f.startsWith("html/") && f.endsWith(".html"));
@@ -276,9 +281,9 @@ async function sweepStatic({ base, check, staticDir, form }) {
     }
   }
   check(
-    `壳页全部可达、zh 形态与源码树字节一致（${shells.length} 页）`,
+    `壳页全部可达、zh 形态与源码树字节一致`,
     badShell.length === 0,
-    badShell.length ? badShell.slice(0, 8).join(" | ") + stale : "",
+    badShell.length ? badShell.slice(0, 8).join(" | ") + stale : `共 ${shells.length} 页`,
   );
 }
 
@@ -616,7 +621,9 @@ function writeIndex(root, suite, run) {
   if (dup.length) return { file, dup };
   const units = run.units.map((u) => ({ id: u.id, kind: u.kind, parent: u.parent, needs: u.needs, ms: u.ms, total: u.total }));
   const owner = run.results.map((r) => r.unit);
-  if (owner.includes(STATIC_UNIT)) units.push({ id: STATIC_UNIT, kind: "scene", parent: null, needs: [], ms: null, total: null });
+  // #static 的条目放最前：它执行上最先（sweepStatic 在套件声明之前跑）——--list、计划行与审计次序都按
+  // units 的这个次序（= 执行序）
+  if (owner.includes(STATIC_UNIT)) units.unshift({ id: STATIC_UNIT, kind: "scene", parent: null, needs: [], ms: null, total: null });
   const ix = {
     suite,
     generatedAt: new Date().toISOString(),
@@ -731,6 +738,12 @@ function near(names, want) {
   return `（名字最相近的几条：${hits.join(" | ")}）`;
 }
 
+/** --only 的正则：串就是正则的源文本，读法不随内容变——以 / 起头的写法（如 '/app/audit'）是匹配这个路径片段的
+ *  普通正则，不收 /正则/标志（那种写法与路径片段同形，分不开）。不分大小写由 --ignore-case 给。 */
+function onlyRegex(re, ignoreCase) {
+  return new RegExp(re, ignoreCase ? "i" : "");
+}
+
 /** 把命令行的筛选解成计划：--scene 的 id、--only-file 的全名、每条 --only 正则都必须命中，否则 UsageError
  *  （退出码 2，先于起浏览器）。筛选对选中的每个套件都生效——id / 断言名在哪个套件里就配 --suite 点名它。 */
 function resolve(ix, opt, suite) {
@@ -757,7 +770,7 @@ function resolve(ix, opt, suite) {
   for (const re of opt.only) {
     let rx;
     try {
-      rx = new RegExp(re);
+      rx = onlyRegex(re, opt.ignoreCase);
     } catch (e) {
       problems.push(`--only ${re}：正则不合法（${e.message}）`);
       continue;
@@ -775,7 +788,7 @@ function resolve(ix, opt, suite) {
   }
   if (problems.length) throw new UsageError(problems.join("\n"));
   const plan = makePlanner(ix)([...roots]);
-  return { ...plan, ix, exact: [...picked], regexes: opt.only.map((re) => ({ re, rx: new RegExp(re) })), roots: [...roots] };
+  return { ...plan, ix, exact: [...picked], regexes: opt.only.map((re) => ({ re, rx: onlyRegex(re, opt.ignoreCase) })), roots: [...roots] };
 }
 
 /** 一个套件跑一遍：自己的 serve、自己的结果与调度器；filter 为 null = 全量。收尾断言归开那个页面键的单元。
@@ -851,13 +864,20 @@ async function runSuite({ browser, chromium, bin, work, form, suite, staticDir, 
   return { results, units: units.list(), thrown, outside: outside.length };
 }
 
-/** 筛选那一行（跑批与 --list 同一句式）：选中的根、带上的前置有几个（整台的台内场景算台的一部分，不算前置）、其中整台几个。 */
+/** 计划里的单元按索引 units 的声明序列出——它就是执行序（makeUnits 按套件调用序执行，#static 的条目在最前）。
+ *  索引显式传：筛选的计划带着它（resolve 的返回值），审计循环里 makePlanner 给的计划不带。 */
+function plannedIds(plan, ix) {
+  return ix.units.filter((u) => plan.run.has(u.id)).map((u) => u.id);
+}
+
+/** 筛选那一行（跑批与 --list 同一句式）：选中的根、带上的前置有几个（整台的台内场景算台的一部分，不算前置）、其中整台几个；
+ *  单元按执行序列。 */
 function planLine(p) {
   const kids = p.ix.units.filter((u) => p.whole.has(u.parent)).map((u) => u.id);
   const carried = [...p.run].filter((id) => !p.roots.includes(id) && !kids.includes(id)).length;
   const whole = p.whole.size ? `，其中整台 ${p.whole.size} 个` : "";
   const paren = carried ? `（含前置 ${carried} 个${whole}）` : whole ? `（整台 ${p.whole.size} 个）` : "";
-  return `选中 ${p.roots.length} 个单元、${p.exact.length} 条断言 → 执行 ${p.run.size} 个单元${paren}：${[...p.run].join(" ")}`;
+  return `选中 ${p.roots.length} 个单元、${p.exact.length} 条断言 → 执行 ${p.run.size} 个单元${paren}：${plannedIds(p, p.ix).join(" ")}`;
 }
 
 /** --list：按索引列单元与断言名；带了筛选就标出命中与执行计划。 */
@@ -1004,7 +1024,7 @@ async function main() {
           if (!targets.length) console.log("== 这个套件里没有要查的单元 ==");
           for (const u of targets) {
             const plan = makePlanner(ix)([u.id]);
-            console.log(`\n-- 审计 ${u.id}：计划 ${[...plan.run].join(" ")} --`);
+            console.log(`\n-- 审计 ${u.id}：计划 ${plannedIds(plan, ix).join(" ")} --`);
             const t0 = Date.now();
             const run = await runSuite({ ...common, filter: plan, tag: `audit-${form}-${suite}-${u.id}`, quiet: true });
             const expect = ix.names.filter((_, i) => plan.run.has(ix.owner[i]));
@@ -1040,9 +1060,12 @@ async function main() {
           for (const { re, rx } of p.regexes) {
             if (!ran.some((n) => rx.test(n))) missing.push(`--only ${re}（匹配的断言一条都没跑到）`);
           }
+          // 过滤后的用时列表为空时省掉整段（只选 #static 一类时就是这样），不留空尾巴
+          const timed = run.units.filter((u) => u.ms > 0).map((u) => `${u.id} ${seconds(u.ms)} 秒`);
           console.log(
-            `== 筛选读数：实跑断言 ${ran.length} 条，墙钟 ${seconds(Date.now() - t0)} 秒；单元用时 ` +
-              `${run.units.filter((u) => u.ms > 0).map((u) => `${u.id} ${seconds(u.ms)} 秒`).join("、")} ==`,
+            `== 筛选读数：实跑断言 ${ran.length} 条，墙钟 ${seconds(Date.now() - t0)} 秒` +
+              (timed.length ? `；单元用时 ${timed.join("、")}` : "") +
+              ` ==`,
           );
         } else if (run.units.length && !run.thrown && !run.outside) {
           const ix = writeIndex(root, suite, run);

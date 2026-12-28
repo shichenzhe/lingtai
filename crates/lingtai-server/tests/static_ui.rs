@@ -224,6 +224,33 @@ fn blank_js_comments(src: &str) -> String {
     String::from_utf8(out).expect("注释换成等长空白：字节值变了，编码不变")
 }
 
+/// 头尾两个字面取切片（含首尾）。切片取自剔注释的全文——等长空白、字节偏移与原文一致。
+fn body<'a>(src: &'a str, head: &str, tail: &str) -> &'a str {
+    let i = src.find(head).unwrap_or_else(|| panic!("应有 {head}"));
+    let s = &src[i..];
+    let j = s
+        .find(tail)
+        .unwrap_or_else(|| panic!("{head} 之后应有 {tail}"));
+    &s[..j + tail.len()]
+}
+
+/// 几段字面在切片里在位且依次、各恰一次：先判在位与次序（缺的那一枚红在它自己的文案上），再判恰一次——
+/// 重复一行而次序不变的变异（多读一次、多置一次位）也红。
+fn ordered(slice: &str, markers: &[&str], why: &str) {
+    let mut at = 0;
+    for m in markers {
+        let hit = slice[at..]
+            .find(m)
+            .unwrap_or_else(|| panic!("{why}：{m:?} 不在位或次序不对（字面标记：改写时同步这里）"));
+        assert_eq!(
+            slice.matches(m).count(),
+            1,
+            "{why}：{m:?} 应恰一次（字面标记：改写时同步这里）"
+        );
+        at += hit + m.len();
+    }
+}
+
 /// 去登录页的导航在 `src` 里的字节偏移（先剔注释）：给 location（或它的 href / pathname）赋登录页地址、对 location 调 assign / replace。
 /// 地址取 /login 或 /app/login（登录页壳的地址；/login 由服务端落到它），后面跟 ?、#、引号、$（模板串续接）或行尾。
 fn login_navigations(src: &str) -> Vec<usize> {
@@ -2439,6 +2466,24 @@ fn ui_verify_scene_declarations_are_well_formed() {
     }
 }
 
+/// `#static` 两条断言名是纯字面（名字里没有插值、后面紧跟反引号）：断言名是 `--only-file` 清单与索引的键，
+/// 不随 `static/` 的文件数变——计数进 detail，不进名字。
+#[test]
+fn ui_verify_static_sweep_names_are_literal() {
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    for name in [
+        "静态资产全部可达且与源码树字节一致",
+        "壳页全部可达、zh 形态与源码树字节一致",
+    ] {
+        let pat = format!("{name}`");
+        assert_eq!(
+            run.matches(pat.as_str()).count(),
+            1,
+            "run.cjs 里这条断言名应是纯字面、恰一次、后面紧跟反引号（计数进 detail，不进名字——名字嵌了计数就随 static/ 的文件数换名，按名选对不上；字面标记：改写时同步这里）"
+        );
+    }
+}
+
 /// 归档面的前后端常量同源、死路退役：「已应用」的前端常量须与
 /// `lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED` 逐字一致；归档行的「启用」
 ///（必答 422）不再出现在详情页与文案表里，入口是「恢复」（发既有的回滚端点）。
@@ -2791,8 +2836,8 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
 /// 2026-12-25-list-pages-load §二、2026-12-25-restore-revalidate-background §四）；行为由浏览器套件验（页面套件的列表页加载段）。
 #[test]
 fn list_pages_load_through_the_shared_helper() {
-    // 取函数体：从 head 起到函数结尾（"\n}\n" 或 "\n};\n"）之前
-    fn body<'a>(src: &'a str, head: &str) -> &'a str {
+    // 取函数体：从 head 起到函数结尾（"\n}\n" 或 "\n};\n"）之前——与模块级 body 不同口径（取到函数结尾），另名不并
+    fn body_to_end<'a>(src: &'a str, head: &str) -> &'a str {
         let at = src.find(head).unwrap_or_else(|| panic!("应有 {head}"));
         let f = &src[at..];
         let end = [f.find("\n}\n"), f.find("\n};\n")]
@@ -2925,7 +2970,7 @@ fn list_pages_load_through_the_shared_helper() {
         "空态文案助手：403 →「无权查看」，其它失败 →「加载失败」（「未找到」那一句的判据钉在详情页的守卫里）（字面标记：改写时同步这里）"
     );
     assert!(
-        body(&common, "export const loadView = (state, skeleton) => {").contains(
+        body_to_end(&common, "export const loadView = (state, skeleton) => {").contains(
             "if (state.loading) return skeleton;\n  if (state.loadError && !state.loaded) return emptyState(state.loadError);\n  return null;"
         ),
         "加载三态：加载中 → 骨架；首次加载失败（还没有成功加载过）→ 失败空态；其余回 null——重取失败时 loadError 照样记着、旧内容留屏（字面标记：改写时同步这里）"
@@ -2991,7 +3036,7 @@ fn list_pages_load_through_the_shared_helper() {
         } else {
             format!("async function {loader}() {{")
         };
-        let f = body(&src, &sig);
+        let f = body_to_end(&src, &sig);
         let c = code(f);
         let head = "await load(state, render, async () => {";
         let at = c.find(head).unwrap_or_else(|| {
@@ -3033,7 +3078,7 @@ fn list_pages_load_through_the_shared_helper() {
         }
         if file == "profile.js" {
             assert!(
-                code(body(&src, "async function reload() {")).starts_with(
+                code(body_to_end(&src, "async function reload() {")).starts_with(
                     "async function reload() {\n  if (!state.loaded) {\n    state.loading = true;\n    render();\n  }\n",
                 ),
                 "profile.js 的「先画骨架过身份门」只属于首次加载——恢复 / 重取时旧档案留在屏上（字面标记：改写时同步这里）"
@@ -3069,7 +3114,7 @@ fn list_pages_load_through_the_shared_helper() {
     }
     // 两个带局部取数函数的页面：取数函数只返回结果；骨架态的早退随 loadView 的早退走了
     let audit = std::fs::read_to_string("static/js/audit.js").expect("audit.js readable");
-    let fp = code(body(&audit, "async function fetchPage("));
+    let fp = code(body_to_end(&audit, "async function fetchPage("));
     assert!(
         state_writes(&fp).is_empty() && fp.contains("return { audited:"),
         "audit.js 的 fetchPage 只返回结果、不写 state（字面标记：改写时同步这里）：{fp}"
@@ -3080,7 +3125,7 @@ fn list_pages_load_through_the_shared_helper() {
         "audit.js 的分类下拉从取回的审计白名单算出来；骨架态没有工具栏可绑的那一行随 loadView 的早退走了（字面标记：改写时同步这里）"
     );
     let review = std::fs::read_to_string("static/js/review.js").expect("review.js readable");
-    let seg = code(body(&review, "async function fetchSeg("));
+    let seg = code(body_to_end(&review, "async function fetchSeg("));
     assert!(
         state_writes(&seg).is_empty()
             && seg.contains("return { hasMore:")
@@ -3100,7 +3145,7 @@ fn list_pages_load_through_the_shared_helper() {
             "{file} 的 state 须声明 loadError: null（字面标记：改写时同步这里）"
         );
         // 取数回调同样不写模块级的可变状态（与上面十三个列表页同一条规则）
-        let c = code(body(&src, "async function reload("));
+        let c = code(body_to_end(&src, "async function reload("));
         let at = c
             .find("await load(state, render, async () => {")
             .expect("详情页的加载须经共用加载助手");
@@ -3695,27 +3740,10 @@ fn page_scripts_have_no_empty_branch_bodies() {
 fn a_shell_refreshes_on_return() {
     // 深语义见 `docs/specs/2026-12-27-shell-refresh-on-return.md` §二、`docs/specs/2026-12-27-shell-staleness-on-success.md` §二、
     // `docs/specs/2026-12-27-shell-inflight-dedupe.md` §二 与 `docs/specs/2026-12-27-shell-identity-closeout.md` §二
-    fn body<'a>(common: &'a str, from: &str, upto: &str) -> &'a str {
-        let i = common
-            .find(from)
-            .unwrap_or_else(|| panic!("common.js 应有 {from}"));
-        let s = &common[i..];
-        let j = s
-            .find(upto)
-            .unwrap_or_else(|| panic!("{from} 之后应有 {upto}"));
-        &s[..j + upto.len()]
-    }
-    // 几段字面在切片里各恰一次、依次出现（钉「记在哪一步之后」）
-    let ordered = |text: &str, marks: &[&str], what: &str| {
-        let mut at = 0usize;
-        for m in marks {
-            let i = text.find(m).unwrap_or_else(|| panic!("{what}：应有 {m:?}"));
-            assert_eq!(text.matches(m).count(), 1, "{what}：{m:?} 应恰一次");
-            assert!(i >= at, "{what}：{m:?} 应排在前面几段之后");
-            at = i + m.len();
-        }
-    };
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    // 全文先剔注释再切片（模块级 body / ordered）：切片上的钉同一个口径——头被注释劫持不误红、
+    // 块注释包住整段也漏不掉；等长空白，字节偏移与原文一致
+    let common_code = blank_js_comments(&common);
     // 三个监听各登记一次、各带各的门；角标只有必读那一次不看陈旧度；建文档时记下的结论、档案、语言与两个时刻各有来源
     for (what, marker) in [
         (
@@ -3772,14 +3800,14 @@ fn a_shell_refreshes_on_return() {
     }
     // 建文档那一次必读（钉在 startReviewBadge 里——恢复必读那一次在 shellReturn 的回调里，同一字面）
     assert!(
-        body(&common, "function startReviewBadge() {", "\n}\n")
+        body(&common_code, "function startReviewBadge() {", "\n}\n")
             .contains("refreshReviewBadge(true);"),
         "建文档那一次必读角标（字面标记：改写时同步这里）"
     );
     // 角标那条读：走 api()（401 交封装的统一处置——去登录只发起一次、先探身份面；函数自己不写 401 的分支）、
     // 其余失败静默返回、自己带可见门
     let badge_read = body(
-        &common,
+        &common_code,
         "async function refreshReviewBadge(force = false) {",
         "\n}\n",
     );
@@ -3817,7 +3845,7 @@ fn a_shell_refreshes_on_return() {
     );
     // 语言变了才重载（重载给草稿让路——让路时往下照做，不 return）；主题重套；两条读排到下一个任务，同一轮里接连到的触发并进同一个
     // 待执行的槽；必读必探那一次各带必读 / 必探旗，软的那一路走 shellSoft
-    let shell_return = body(&common, "const shellReturn = (force) => {", "\n  };\n");
+    let shell_return = body(&common_code, "const shellReturn = (force) => {", "\n  };\n");
     for marker in [
         "if (lang() !== builtLang && reloadShell(force)) return;\n",
         "applyTheme(localStorage.getItem(THEME_KEY) ?? \"auto\");\n",
@@ -3840,7 +3868,7 @@ fn a_shell_refreshes_on_return() {
         "shellReturn 里不直接调整页重载——语言那一次也经 reloadShell（草稿让路只此一处）"
     );
     // 软的那一路（切回 / 网络恢复共用）：角标按陈旧度读（不传必读旗）；身份面的门在调用处那一行——陈旧度 + 在途，不传必探旗
-    let shell_soft = body(&common, "const shellSoft = () => {", "\n  };\n");
+    let shell_soft = body(&common_code, "const shellSoft = () => {", "\n  };\n");
     assert_eq!(
         shell_soft
             .lines()
@@ -3860,7 +3888,11 @@ fn a_shell_refreshes_on_return() {
         "软的那一路：身份面过陈旧度与在途两道门才探、不带必探旗（字面标记：改写时同步这里）"
     );
     // 外壳发起的整页重载都从 reloadShell 走：软的那一次（不带必核旗）遇到页面主体里的草稿或开着的模态框就让路，不让路才真的重载
-    let reload_shell = body(&common, "const reloadShell = (forced) => {", "\n  };\n");
+    let reload_shell = body(
+        &common_code,
+        "const reloadShell = (forced) => {",
+        "\n  };\n",
+    );
     for marker in [
         "if (!forced && (hasDraft() || document.querySelector(\"dialog[open]\"))) return false;\n",
         "location.reload();\n",
@@ -3878,7 +3910,11 @@ fn a_shell_refreshes_on_return() {
     );
     // 身份面：探到的形态与建文档时不同才整页重载——换了人 / 权限面变了 / 探到信任态而建文档时不是信任态 / 建文档时探不出结论或会话
     // 已失效而现在探到 on；探不出结论与会话已失效不动。回到本页时拿它比的两个来源（建文档的结论、再探的那一次）与早退都钉死
-    let identity = body(&common, "const checkIdentity = (forced) => {", "\n  };\n");
+    let identity = body(
+        &common_code,
+        "const checkIdentity = (forced) => {",
+        "\n  };\n",
+    );
     for marker in [
         "const built = face;\n",
         "selfFace.then(() => probeSelfFace()).then(({ face: now, profile: p }) => {\n",
@@ -3915,30 +3951,30 @@ fn a_shell_refreshes_on_return() {
         "身份面的在途计数与再探的次序",
     );
     // 结论只在回调里读：再探那一环之前不出现 face 这个标识符（换名字在链外先读一次也红；selfFace / probeSelfFace 是别的标识符），
-    // 回调体的第一条语句就是取结论。先剔注释再判（与 NA-2 同一个口径）：注释里提到 face、回调体内独占一行的注释都不算；`.then(`
-    // 那一行行尾不挂注释——挂了下面的 THEN_LINE 找不到，守卫红
-    let identity_code = blank_js_comments(identity);
+    // 回调体的第一条语句就是取结论。切片取自剔注释的全文（与 NA-2 同一个口径）：注释里提到 face、回调体内独占一行的注释都不算；
+    // `.then(` 那一行行尾不挂注释——挂了下面的 THEN_LINE 找不到（它是 THEN_LINE 的尾字面，钉法不动），守卫红
     const THEN_LINE: &str = ".then(({ face: now, profile: p }) => {\n";
-    let then_at = identity_code
+    let then_at = identity
         .find(THEN_LINE)
         .expect("checkIdentity 应有再探的那一环");
-    let built_at = identity_code
+    let built_at = identity
         .find("const built = face;")
         .expect("checkIdentity 应有「建文档时的结论」那一行");
     assert!(
         !Regex::new(r"\bface\b")
             .unwrap()
-            .is_match(&identity_code[..then_at])
+            .is_match(&identity[..then_at])
             && built_at > then_at + THEN_LINE.len()
-            && identity_code[then_at + THEN_LINE.len()..built_at]
+            && identity[then_at + THEN_LINE.len()..built_at]
                 .trim()
                 .is_empty(),
         "checkIdentity 的结论在再探的回调之外读了、或不是回调的第一条语句（字面标记：改写时同步这里）"
     );
+    // 标记里嵌着产品代码的块注释：标记也先过一遍 blank_js_comments 再比（两边都剔注释）——比较不再依赖注释的文案
+    // （改文案不红），改长度仍红（与修前一样由「字面标记：改写时同步这里」管）
+    const IDENTITY_TAIL: &str = "}).catch(() => { /* 静默：下一次回到本页再探 */ }).finally(() => { identityInflight -= 1; });\n";
     assert!(
-        identity.contains(
-            "}).catch(() => { /* 静默：下一次回到本页再探 */ }).finally(() => { identityInflight -= 1; });\n"
-        ),
+        identity.contains(&blank_js_comments(IDENTITY_TAIL)),
         "checkIdentity 的在途计数挂在链尾的 finally 上（字面标记：改写时同步这里）"
     );
     // 时刻记在探出结论之后：探不出结论（unknown）早退、不记——紧接着的切回照常再探。从记时刻那一行到比较行开头钉成一整段
@@ -4033,7 +4069,11 @@ fn a_shell_refreshes_on_return() {
         "reloadShell 的调用恰三处：语言 / 信任态 / 换了人（定义另由切片头钉；字面标记：改写时同步这里）"
     );
     // 建文档那次探测的分流没变：探测抽在 probeSelfFace 里，两条读都是原生 fetch、不走 api()
-    let probe = body(&common, "const probeSelfFace = async () => {", "\n};\n");
+    let probe = body(
+        &common_code,
+        "const probeSelfFace = async () => {",
+        "\n};\n",
+    );
     for marker in [
         "fetch(\"/api/me/profile\", { credentials: \"same-origin\" })",
         "if (r.status !== 401) return { face: \"unknown\" };\n",
@@ -4056,42 +4096,23 @@ fn a_shell_refreshes_on_return() {
 /// 角标那条读回到 `api()`。深语义见 `docs/specs/2026-12-27-api-401-routing.md` §二——这里只钉字面。
 #[test]
 fn api_401_redirect_is_deduped_and_face_aware() {
-    fn body<'a>(src: &'a str, head: &str, tail: &str) -> &'a str {
-        let i = src.find(head).unwrap_or_else(|| panic!("应有 {head}"));
-        let s = &src[i..];
-        let j = s
-            .find(tail)
-            .unwrap_or_else(|| panic!("{head} 之后应有 {tail}"));
-        &s[..j + tail.len()]
-    }
-    // 在位且依次；另判每个字面在切片里恰一次——重复一行而次序不变的变异（多探一次、多置一次位）也红。先判在位与次序（缺的那一枚
-    // 红在它自己的文案上），再判恰一次
-    fn ordered(slice: &str, markers: &[&str], why: &str) {
-        let mut at = 0;
-        for m in markers {
-            let hit = slice[at..].find(m).unwrap_or_else(|| {
-                panic!("{why}：{m:?} 不在位或次序不对（字面标记：改写时同步这里）")
-            });
-            assert_eq!(
-                slice.matches(m).count(),
-                1,
-                "{why}：{m:?} 应恰一次（字面标记：改写时同步这里）"
-            );
-            at += hit + m.len();
-        }
-    }
     let read = |f: &str| {
         std::fs::read_to_string(format!("static/js/{f}"))
             .unwrap_or_else(|e| panic!("{f} readable: {e}"))
     };
     let api = read("api.js");
     let common = read("common.js");
+    // 全文先剔注释再切片（模块级 body / ordered）：切片上的钉同一个口径——头被注释劫持不误红、块注释包住整段
+    // 也漏不掉；等长空白，字节偏移与原文一致（下面的导航偏移照旧对得上扫描器）
+    let code = blank_js_comments(&api);
+    // 角标那条读的切片取自剔注释的 common.js（同一个口径）
+    let common_code = blank_js_comments(&common);
     let profile = read("profile.js");
     let consent = read("oauth-consent.js");
     const REDIRECT: &str = "location.href = \"/login\";";
     // 去登录的单点：判重、置位、导航三步依次——一次离开只导航一次
     const TO_LOGIN: &str = "export const toLogin = () => {";
-    let to_login = body(&api, TO_LOGIN, "\n};\n");
+    let to_login = body(&code, TO_LOGIN, "\n};\n");
     ordered(
         to_login,
         &["if (leaving) return;\n", "leaving = true;\n", REDIRECT],
@@ -4115,9 +4136,10 @@ fn api_401_redirect_is_deduped_and_face_aware() {
     );
     // 全前端脚本里去登录页的导航只此一处（vendor 除外），且正是 toLogin 里导航那一行：先剔注释再找——赋值与 assign / replace、
     // 三种引号、/login 与 /app/login、带查询串或锚点都算（扫描器的自检样例见 login_navigation_scanner_examples）
-    // 偏移取自 toLogin 切片本身（先剔注释）：对整份 api.js 取首个字面的话，toLogin 之前的注释里写了这个字面就会误红
-    let to_login_at = api.find(TO_LOGIN).expect("api.js 里应有 toLogin");
-    let in_to_login = blank_js_comments(to_login)
+    // 偏移取自 toLogin 切片本身：对全文取首个字面的话，toLogin 之前出现的同款字面（如串里的样例文本——剔注释
+    // 不剔串内容）会让偏移指到别处；这一枚钉的是「恰在 toLogin 里」
+    let to_login_at = code.find(TO_LOGIN).expect("api.js 里应有 toLogin");
+    let in_to_login = to_login
         .find(REDIRECT)
         .expect("api.js 的 toLogin 里应有导航");
     let redirect_at = to_login_at + in_to_login;
@@ -4141,13 +4163,13 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         "去登录页的导航只许在 api.js 的 toLogin 里——页面模块经 toLogin()"
     );
     // 401 的处置：先现探身份面，信任态（off）不去登录页；其余去。判定在导航之前。on401 是模块内部的函数，不导出
-    let on_401 = body(&api, "async function on401() {", "\n}\n");
+    let on_401 = body(&code, "async function on401() {", "\n}\n");
     // 不导出：定义不带 export——同一行或另起一行都算，export default 也算（先剔注释，注释里写着不算）。
     // 计数钉数的是名字出现的次数——export 不带名字，钉不住它；导出块（export { on401 }）与注释里再提都多一次名字，计数钉管
     assert!(
         !Regex::new(r"\bexport\s+(?:default\s+)?async\s+function\s+on401\s*\(")
             .unwrap()
-            .is_match(&blank_js_comments(&api)),
+            .is_match(&code),
         "on401 不导出——定义带 export 就红（export default 也算）"
     );
     assert_eq!(
@@ -4200,7 +4222,7 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         "探针注册在模块体顶层（行首顶格；字面标记：改写时同步这里）"
     );
     // 在途的探共用：同一轮里多个 401 只发一次档案读。切片收到链尾的 `}));` 为止——归一化那一段是多行、行内带分号，收到第一个 `;` 会截短
-    let probe_face = body(&api, "const probeFace = ", "}));\n");
+    let probe_face = body(&code, "const probeFace = ", "}));\n");
     assert!(
         probe_face.contains("probing ??=")
             && probe_face.contains(".finally(() => { probing = null; })"),
@@ -4220,10 +4242,10 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         ],
         "probeFace",
     );
-    // 归一化的判据只认「带 face 字符串的对象」：先剔注释（与 NA-2 同一个口径：行尾的注释不算）、去空白的整行相等——放宽 / 收窄 / 判反 / 去掉空值短路都红
-    let blank = blank_js_comments(probe_face);
+    // 归一化的判据只认「带 face 字符串的对象」：切片取自剔注释的全文（与 NA-2 同一个口径：行尾的注释不算）、
+    // 去空白的整行相等——放宽 / 收窄 / 判反 / 去掉空值短路都红
     assert_eq!(
-        blank
+        probe_face
             .lines()
             .map(str::trim)
             .filter(|l| *l == "if (r && typeof r.face === \"string\") return r;")
@@ -4231,10 +4253,14 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         1,
         "归一化的判据整行相等（字面标记：改写时同步这里）"
     );
-    // probeFace 的函数体先剔注释、逐行去空白之后恰是下面九行（与 NA-2 同一个口径：段间与行尾的注释不算；第九行是切片的尾——它行尾挂注释时
-    // `}));` 后面跟的不是换行，body() 取不到尾，红在「之后应有 }));」）——整段里任何一处夹语句、少一行、换次序都红。放在次序钉与判据钉之后：
+    // probeFace 的函数体逐行去空白之后恰是下面九行（切片取自剔注释的全文，与 NA-2 同一个口径：段间与行尾的注释不算；
+    // 第九行是切片的尾——它行尾挂注释时 `}));` 后面跟的不是换行，body() 取不到尾，红在「之后应有 }));」）——
+    // 整段里任何一处夹语句、少一行、换次序都红。放在次序钉与判据钉之后：
     // 去掉归一化那一环、改动判据一类的变异先红在各自的专钉上，这一枚接住它们盖不到的（判据之前夹语句、环与环之间再挂一环、报出来之后夹语句……）
-    let mut body_lines = blank.split('\n').map(str::trim).filter(|l| !l.is_empty());
+    let mut body_lines = probe_face
+        .split('\n')
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
     for want in [
         "const probeFace = () => (probing ??= Promise.resolve()",
         ".then(() => faceProbe())",
@@ -4262,7 +4288,7 @@ fn api_401_redirect_is_deduped_and_face_aware() {
             "export async function apiMeta(path, opts = {}) {",
         ),
     ] {
-        let f = body(&api, head, "\n}\n");
+        let f = body(&code, head, "\n}\n");
         assert_eq!(
             f.matches(ENTRY).count(),
             1,
@@ -4276,7 +4302,7 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         "三个入口的 401 分流都经 reject()"
     );
     // reject()：去了登录页才抛 unauth()（带 redirecting——加载助手据此早退）；信任态的 401 走 fail()，按普通失败抛
-    let reject = body(&api, "const reject = async (resp) => {", "\n};\n");
+    let reject = body(&code, "const reject = async (resp) => {", "\n};\n");
     ordered(
         reject,
         &[
@@ -4309,7 +4335,7 @@ fn api_401_redirect_is_deduped_and_face_aware() {
     );
     // 角标那条读回到 api()：401 交封装的统一处置；在途计数置位在发读之前、时刻记在读成之后
     let badge = body(
-        &common,
+        &common_code,
         "async function refreshReviewBadge(force = false) {",
         "\n}\n",
     );
