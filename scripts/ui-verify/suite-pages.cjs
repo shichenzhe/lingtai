@@ -2296,8 +2296,9 @@ module.exports = async (ctx) => {
         await reshow(d.pg);
         await until(() => d.bag.reads >= d.base + 2, 600); // 等不到：再探不抢在建文档那一探落定之前
         // 排队的这一段里再来一次切回：在途位已置、在途门把它挡住——不另排一条（放行之后档案读仍是恰两次）。在途位置位挪到再探发出时的
-        // 变异体之下，这一次会再排一条、放行后多探一次——读数落在 reads 上
-        await reshow(d.pg);
+        // 变异体之下，这一次会再排一条、放行后多探一次——读数落在 reads 上。这一发只是触发：上一个触发在会于第一窗口里起重载的变异体
+        // 之下已经起了重载，这一发撞上就兜住——套件不在这里中止，读数照旧落在 kept / reads 上
+        await reshow(d.pg).catch(() => null);
         await until(() => d.bag.reads >= d.base + 2, 600);
         const extra5 = d.bag.reads - d.base - 1; // 那一探还在途时另起的探——应为 0
         const kept5 = await kept(d.pg).catch(() => null);

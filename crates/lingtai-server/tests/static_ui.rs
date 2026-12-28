@@ -3915,7 +3915,8 @@ fn a_shell_refreshes_on_return() {
         "身份面的在途计数与再探的次序",
     );
     // 结论只在回调里读：再探那一环之前不出现 face 这个标识符（换名字在链外先读一次也红；selfFace / probeSelfFace 是别的标识符），
-    // 回调体的第一条语句就是取结论。先剔注释再判（与 NA-2 同一个口径）：注释里提到 face、回调开头挂一句说明都不算
+    // 回调体的第一条语句就是取结论。先剔注释再判（与 NA-2 同一个口径）：注释里提到 face、回调体内独占一行的注释都不算；`.then(`
+    // 那一行行尾不挂注释——挂了下面的 THEN_LINE 找不到，守卫红
     let identity_code = blank_js_comments(identity);
     const THEN_LINE: &str = ".then(({ face: now, profile: p }) => {\n";
     let then_at = identity_code
@@ -4063,12 +4064,19 @@ fn api_401_redirect_is_deduped_and_face_aware() {
             .unwrap_or_else(|| panic!("{head} 之后应有 {tail}"));
         &s[..j + tail.len()]
     }
+    // 在位且依次；另判每个字面在切片里恰一次——重复一行而次序不变的变异（多探一次、多置一次位）也红。先判在位与次序（缺的那一枚
+    // 红在它自己的文案上），再判恰一次
     fn ordered(slice: &str, markers: &[&str], why: &str) {
         let mut at = 0;
         for m in markers {
             let hit = slice[at..].find(m).unwrap_or_else(|| {
                 panic!("{why}：{m:?} 不在位或次序不对（字面标记：改写时同步这里）")
             });
+            assert_eq!(
+                slice.matches(m).count(),
+                1,
+                "{why}：{m:?} 应恰一次（字面标记：改写时同步这里）"
+            );
             at += hit + m.len();
         }
     }
@@ -4199,8 +4207,8 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         "在途的探共用一个 Promise、落定清位（字面标记：改写时同步这里）"
     );
     // 探针违约时兜底：控制台报出来、按「探不出结论」落地，不把探针的错抛给调用方——落定值不合形与 reject 各有报出口，
-    // 两个兜底都在清在途位之前。归一化那一段在这里只钉两端（那一环的起点、收尾紧接 reject 的兜底）：那一段里的判据与兜底
-    // 另钉两处——整段逐字钉的话，改动判据或报错的变异永远先红在这一枚，后两枚钉轮不到
+    // 两个兜底都在清在途位之前。归一化那一段钉三层、专钉在前：这里只钉两端（那一环的起点、收尾紧接 reject 的兜底），判据另钉一枚，
+    // 整段钉一枚兜底压在后头——改动判据或两端的变异先红在各自的专钉上
     ordered(
         probe_face,
         &[
@@ -4222,15 +4230,31 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         1,
         "归一化的判据整行相等（字面标记：改写时同步这里）"
     );
-    // 报出来 → 落 unknown → 回调的收尾：三段逐一紧邻（只许空白）——静默吞掉、落成别的形态、中间夹语句都红
-    let after_report = probe_face
-        .split_once("console.error(\"face probe malformed\", r);\n")
-        .expect("归一化的兜底应把不合形的落定值报出来（字面标记：改写时同步这里）");
-    let after = after_report.1.trim_start();
-    const LANDED: &str = "return { face: \"unknown\" };\n";
+    // probeFace 的函数体先剔注释、逐行去空白之后恰是下面九行（与 NA-2 同一个口径：段间与行尾的注释不算）——整段里任何一处夹语句、
+    // 少一行、换次序都红。放在次序钉与判据钉之后：去掉归一化那一环、改动判据一类的变异先红在各自的专钉上，这一枚接住它们盖不到的
+    // （判据之前夹语句、环与环之间再挂一环、报出来之后夹语句……）
+    let blank = blank_js_comments(probe_face);
+    let mut body_lines = blank.split('\n').map(str::trim).filter(|l| !l.is_empty());
+    for want in [
+        "const probeFace = () => (probing ??= Promise.resolve()",
+        ".then(() => faceProbe())",
+        ".then((r) => {",
+        "if (r && typeof r.face === \"string\") return r;",
+        "console.error(\"face probe malformed\", r);",
+        "return { face: \"unknown\" };",
+        "})",
+        ".catch((e) => { console.error(\"face probe rejected\", e); return { face: \"unknown\" }; })",
+        ".finally(() => { probing = null; }));",
+    ] {
+        let got = body_lines.next().unwrap_or("");
+        assert!(
+            got == want,
+            "probeFace 的函数体应恰是这九行——先剔注释、逐行去空白（字面标记：改写时同步这里）：应见 {want:?}，实见 {got:?}"
+        );
+    }
     assert!(
-        after.starts_with(LANDED) && after[LANDED.len()..].trim_start().starts_with("})"),
-        "归一化的兜底应在报出来之后紧跟落 unknown、再紧跟回调的收尾（字面标记：改写时同步这里）"
+        body_lines.next().is_none(),
+        "probeFace 的函数体应恰是这九行——九行之后不应再有行（字面标记：改写时同步这里）"
     );
     // 三个入口共用 reject()：401 之后不再各自导航
     const ENTRY: &str = "if (resp.status === 401) await reject(resp);";
