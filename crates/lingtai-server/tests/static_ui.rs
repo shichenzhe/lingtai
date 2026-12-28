@@ -4220,9 +4220,10 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         ],
         "probeFace",
     );
-    // 归一化的判据只认「带 face 字符串的对象」：去空白的整行相等——放宽 / 收窄 / 判反 / 去掉空值短路都红
+    // 归一化的判据只认「带 face 字符串的对象」：先剔注释（与 NA-2 同一个口径：行尾的注释不算）、去空白的整行相等——放宽 / 收窄 / 判反 / 去掉空值短路都红
+    let blank = blank_js_comments(probe_face);
     assert_eq!(
-        probe_face
+        blank
             .lines()
             .map(str::trim)
             .filter(|l| *l == "if (r && typeof r.face === \"string\") return r;")
@@ -4230,10 +4231,9 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         1,
         "归一化的判据整行相等（字面标记：改写时同步这里）"
     );
-    // probeFace 的函数体先剔注释、逐行去空白之后恰是下面九行（与 NA-2 同一个口径：段间与行尾的注释不算）——整段里任何一处夹语句、
-    // 少一行、换次序都红。放在次序钉与判据钉之后：去掉归一化那一环、改动判据一类的变异先红在各自的专钉上，这一枚接住它们盖不到的
-    // （判据之前夹语句、环与环之间再挂一环、报出来之后夹语句……）
-    let blank = blank_js_comments(probe_face);
+    // probeFace 的函数体先剔注释、逐行去空白之后恰是下面九行（与 NA-2 同一个口径：段间与行尾的注释不算；第九行是切片的尾——它行尾挂注释时
+    // `}));` 后面跟的不是换行，body() 取不到尾，红在「之后应有 }));」）——整段里任何一处夹语句、少一行、换次序都红。放在次序钉与判据钉之后：
+    // 去掉归一化那一环、改动判据一类的变异先红在各自的专钉上，这一枚接住它们盖不到的（判据之前夹语句、环与环之间再挂一环、报出来之后夹语句……）
     let mut body_lines = blank.split('\n').map(str::trim).filter(|l| !l.is_empty());
     for want in [
         "const probeFace = () => (probing ??= Promise.resolve()",
@@ -4252,10 +4252,6 @@ fn api_401_redirect_is_deduped_and_face_aware() {
             "probeFace 的函数体应恰是这九行——先剔注释、逐行去空白（字面标记：改写时同步这里）：应见 {want:?}，实见 {got:?}"
         );
     }
-    assert!(
-        body_lines.next().is_none(),
-        "probeFace 的函数体应恰是这九行——九行之后不应再有行（字面标记：改写时同步这里）"
-    );
     // 三个入口共用 reject()：401 之后不再各自导航
     const ENTRY: &str = "if (resp.status === 401) await reject(resp);";
     for (name, head) in [
