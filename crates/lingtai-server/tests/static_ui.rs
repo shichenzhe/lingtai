@@ -2298,8 +2298,8 @@ fn ui_verify_all_runs_every_suite_on_disk() {
 }
 
 /// 浏览器级验证开跑前先过脚本语法门，且排在 `--build` 之前：坏脚本到了
-/// 浏览器里是整页空白，等构建完、套件跑到一半才暴露（全量门不执行任何
-/// JS，拦不住）。
+/// 浏览器里是整页空白，等构建完、套件跑到一半才暴露（cargo 侧只跑跑批器
+/// 的自检、不查前端脚本的语法，拦不住）。
 #[test]
 fn ui_verify_checks_script_syntax_before_build() {
     let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
@@ -2506,6 +2506,118 @@ fn ui_verify_plans_do_not_carry_the_index() {
     assert!(
         reads.is_empty(),
         "run.cjs 里计划对象不带索引——不许从计划上读 ix（索引显式传给 plannedIds / planLine）；读的行：{reads:?}（字面标记：改写时同步这里）"
+    );
+}
+
+/// 跑批器自检在 cargo 侧常设：起 `node` 跑 `scripts/ui-verify/run.test.cjs`，按退出码与
+/// 「== n/n passed ==」末行判——纯调度函数的等价回归不必再靠起浏览器的探针抓。node 是
+/// 可选工具链，PATH 上没有时打印跳过（沿 `scripts/ui-verify.sh` 缺工具链退出码 3 的口径）。
+#[test]
+fn ui_verify_runner_selftest_passes() {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/ui-verify/run.test.cjs"
+    );
+    let out = match std::process::Command::new("node")
+        .arg(script)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "跳过：PATH 上没有 node——跑批器自检没跑（`node scripts/ui-verify/run.test.cjs` 可手工跑）"
+            );
+            return;
+        }
+        Err(e) => panic!("起 node 跑跑批器自检失败：{e}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let Some(code) = out.status.code() else {
+        panic!("跑批器自检被信号终止（{}）——stderr：\n{stderr}", out.status);
+    };
+    assert_eq!(
+        code, 0,
+        "跑批器自检退出码非 0——stdout：\n{stdout}\nstderr：\n{stderr}"
+    );
+    // regex 无反引用，两个数分两步比：先钉「== n/n passed ==」的形，再比相等与下界
+    let tail = Regex::new(r"^== (\d+)/(\d+) passed ==$").expect("末行正则");
+    let finals: Vec<&str> = stdout.lines().filter(|l| tail.is_match(l)).collect();
+    assert_eq!(
+        finals.len(),
+        1,
+        "标准输出应恰有一行「== n/n passed ==」末行——实得 {finals:?}"
+    );
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    assert_eq!(
+        last, finals[0],
+        "「== n/n passed ==」须是标准输出的最后一个非空行——实得末行 {last:?}（对上的那行：{:?}）",
+        finals[0]
+    );
+    let caps = tail.captures(finals[0]).expect("已验匹配的末行");
+    let (n, total) = (
+        caps[1].parse::<usize>().unwrap_or(0),
+        caps[2].parse::<usize>().unwrap_or(0),
+    );
+    assert!(
+        n == total && n >= 1,
+        "末行两个数须相等且至少是 1——实得「== {n}/{total} passed ==」"
+    );
+    assert_eq!(
+        stdout.lines().filter(|l| l.starts_with("FAIL  ")).count(),
+        0,
+        "自检不应有「FAIL  」行——stdout：\n{stdout}"
+    );
+    let pass: Vec<&str> = stdout.lines().filter(|l| l.starts_with("PASS  ")).collect();
+    assert_eq!(
+        pass.len(),
+        n,
+        "「PASS  」行数须与末行的数（{n}）相等——实得 {}",
+        pass.len()
+    );
+    let mut names: Vec<&str> = pass
+        .iter()
+        .map(|l| {
+            let rest = &l["PASS  ".len()..];
+            rest.split_once("  — ").map_or(rest, |(name, _)| name)
+        })
+        .collect();
+    names.sort_unstable();
+    let dups: Vec<&str> = names
+        .windows(2)
+        .filter(|w| w[0] == w[1])
+        .map(|w| w[0])
+        .collect();
+    assert!(dups.is_empty(), "「PASS  」行里的断言名有重复：{dups:?}");
+}
+
+/// 跑批器的调用点走那五个纯函数，不另留内联的一份：自检只盖函数本身，接线错了要起浏览器之后
+/// 才走到、自检看不见——守卫是源码钉，钉的是调用点的写法。
+#[test]
+fn ui_verify_runner_wires_the_pure_functions() {
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    let mut problems = Vec::new();
+    for (literal, want) in [
+        ("const forms = planForms(opt.form, process.platform);", 1),
+        ("const { thrown, outside } = judgeRun(results);", 1),
+        ("} else if (keepsIndex(run)) {", 1),
+        ("missing.push(...missingOf(p, ran));", 1),
+        ("const code = verdict({ failed, missing, dupNames });", 1),
+        ("process.exit(code);", 4),
+    ] {
+        let got = run.matches(literal).count();
+        if got != want {
+            problems.push(format!("{literal}——应有 {want} 处，实得 {got} 处"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "run.cjs 的调用点须走纯调度函数（planForms / judgeRun / keepsIndex / missingOf / verdict），不另留内联的一份；对不上的字面：{problems:?}"
     );
 }
 

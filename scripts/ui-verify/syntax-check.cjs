@@ -1,8 +1,9 @@
 // 脚本语法门：对目录下全部 .js / .cjs 逐个 node --check，返回坏文件清单。
 //
 // node --check 对带 import 的 .js 不报错（Node 26.7.0 实测恒回 0），这类
-// 文件复制成 .mjs 再查才可信。全量门不执行任何 JS，前端脚本的语法错误
-// 在浏览器里是整页空白——放到这里拦，不必等构建完、套件跑到一半。
+// 文件复制成 .mjs 再查才可信。cargo 侧只执行跑批器的自检、不查前端脚本
+// 的语法，前端脚本的语法错误在浏览器里是整页空白——放到这里拦，不必等
+// 构建完、套件跑到一半。
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");

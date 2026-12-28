@@ -970,6 +970,7 @@ The full suite is a pre-push and cross-crate gate, not a per-batch step: a batch
 | A tip about to be pushed; a merge that resolved conflicts or brought another session's code onto main | — | `scripts/test-all.sh`, once on that tip |
 | Serve start-up, the core REST chain, a store backend, snapshot / restore, search | — | `scripts/accept-m3.sh`, once |
 | `static/`, the `/app` / `/static` / `/login` routes, the OAuth consent flow | — | `scripts/ui-verify.sh`, once |
+| `scripts/ui-verify/run.cjs` and `run.test.cjs` | `cargo test -p lingtai-server --all-targets` (the runner self-test runs inside it; prints a skip when `node` is missing) | `scripts/ui-verify.sh`, once — the index fingerprint covers `run.cjs`, so changing it always forces an index refresh |
 | An LLM prompt, a parse rule, retrieval visibility, an injection | — | a behaviour gate on a real model |
 | An assertion added without a failing-first reading (a fix-round addition); an ordering / concurrency / conditional-update assertion | — | a mutation check on the lines that assertion guards — applied in the batch worktree, no second checkout or cache |
 | Transactions, concurrency, auth, retrieval visibility or prompts touched; more than about 150 lines of production diff; the task review raised an Important finding | — | the whole-branch final review (otherwise the task review is the only review) |
@@ -1011,7 +1012,7 @@ The distribution-face verification (CI 5-target builds + serve smoke, the local 
 
 ### 4.3 Web UI browser-level verification (`scripts/ui-verify.sh`)
 
-`test-all` executes no JavaScript: the cargo guards over `static/` are source-marker assertions (routes, markers, dictionary key sets). `scripts/ui-verify.sh` closes that gap with a real browser against a real `serve` process. It is **not** part of `test-all` — the toolchain is optional, and when it is missing the script prints install guidance and exits with code 3 (skipped, not failed). `--suite all` (the default) expands to **every** suite on disk — the source guard `ui_verify_all_runs_every_suite_on_disk` reconciles that list, so a new suite that is not registered turns the guard red instead of being silently skipped under `all`.
+`test-all` executes no browser — the one JavaScript it executes is the runner self-test `scripts/ui-verify/run.test.cjs` (run by hand with `node scripts/ui-verify/run.test.cjs`; sub-second to a few seconds, no browser started, and the cargo guard prints a skip when `node` is missing). The cargo guards over `static/` are otherwise source-marker assertions (routes, markers, dictionary key sets). `scripts/ui-verify.sh` closes that gap with a real browser against a real `serve` process. It is **not** part of `test-all` — the toolchain is optional, and when it is missing the script prints install guidance and exits with code 3 (skipped, not failed). `--suite all` (the default) expands to **every** suite on disk — the source guard `ui_verify_all_runs_every_suite_on_disk` reconciles that list, so a new suite that is not registered turns the guard red instead of being silently skipped under `all`.
 
 ```bash
 scripts/ui-verify.sh                     # both delivery forms × all three suites

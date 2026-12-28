@@ -39,7 +39,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 - **经 test-all.sh 跑时容器未起是响亮红，不是降级**——脚本恒注入并 export 两路 PG DSN 与 LDAP URL，用例的「env 未设即跳过」门不触发（PG 报「已设但连接失败」）；静默跳过（skip-warn、测试数不变）只发生在裸 `cargo test` 且环境变量未设时。跑前用 `docker --context colima-dev ps` 确认容器活着。
 - **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。**中断重跑前先清 lingtai% 库的 idle 客户端后端**（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。另全量跑时勿在同一 15436 实例上并行跑 PG 多臂评测（实证相撞；评测走 sqlite 副本不冲突）——守卫锁本身按 **database** 互斥（PG advisory lock 的键空间是库级的，PG17 实测同实例跨库不互斥），相撞的确切机理未定位。
 - **plain `cargo test --workspace` 不执行 example 单测**（只编译）——全量口径必须 `--all-targets`。
-- **全量门不执行任何 JS**——cargo 对 `static/` 的守卫是源码标记断言。改 `static/`、`ui.rs`/`auth.rs` 的 `/app`、`/static`、`/login` 路由或 OAuth 授权流后须另跑 `scripts/ui-verify.sh`（真浏览器对真 serve，源码树形态与发布形态替身各一遍；工具链缺失退出码 3 = 跳过，改过 static/ 带 `--build`）。
+- **全量门不执行浏览器；唯一的 JS 是跑批器自检 `scripts/ui-verify/run.test.cjs`（毫秒到秒级、不起浏览器、缺 node 跳过）**——cargo 对 `static/` 的守卫是源码标记断言。改 `static/`、`ui.rs`/`auth.rs` 的 `/app`、`/static`、`/login` 路由或 OAuth 授权流后须另跑 `scripts/ui-verify.sh`（真浏览器对真 serve，源码树形态与发布形态替身各一遍；工具链缺失退出码 3 = 跳过，改过 static/ 带 `--build`）。
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
 
 ## 架构

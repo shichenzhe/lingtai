@@ -11,7 +11,7 @@
 3. **一次性探针。** 批 N 三十八级规格 §七-8 的五条分支（索引不是合法 JSON / 形不对、全量趟套件抛错不写索引、`--only` 命中一条没跑到、`--form both` 叠筛选、选台 + 台内场景混选）由批 N 四十级的探针 PB-08 … PB-13 盖过、不入库；那一批规格 §七-4 的记档是「再动 `run.cjs` 的装载 / 索引路径时要么带上它们、要么给 `scripts/ui-verify` 配一个常设的自检入口」。
 4. **五处判读写在流程中间、没法单独调用**：形态展开（`:981–986`）；抛错与场景外断言的判读（`:854–855`，结果在 `:856–864` 用掉）；索引写入条件（`:1070`）；选中却没跑到的检出（`:1059–1062`）；退出码（`:1101–1128`）。
 5. **上一批的「不做」要推翻。** 批 N 四十级规格 §二-3 写了「`planLine` 一类纯函数不抽成可单测的模块（全量门不执行任何 JS，抽了也不进 test-all）」——见 Ruling R-41-1。
-6. **文档四处写「全量门不执行任何 JS」**：`CLAUDE.md:42`、`docs/testing.md:1014`、`docs/testing.zh-CN.md:1009`、`scripts/ui-verify/syntax-check.cjs:4`（注释）。`docs/testing.md` §3.7 的分级表（`:963–975`；中文 `:963–971`）没有 `run.cjs` 这一行，§4.3 自 `:1012` 起（中文 `:1007`）。
+6. **文档四处写「全量门不执行任何 JS」**：`CLAUDE.md:42`、`docs/testing.md:1014`、`docs/testing.zh-CN.md:1009`、`scripts/ui-verify/syntax-check.cjs:4`（注释）。〔订正（Ruling R-41-13）：还有第五处——`static_ui.rs:2300–2302` 旧测试 `ui_verify_checks_script_syntax_before_build` 的 `///` 注释（跨行写的「全量门不执行任何 / JS，拦不住」），T1 的实现者报的；随修复回合改。〕`docs/testing.md` §3.7 的分级表（`:963–975`；中文 `:963–971`）没有 `run.cjs` 这一行，§4.3 自 `:1012` 起（中文 `:1007`）。
 7. **现成的缝。** `syntax-check.cjs` 已经是「只导出、不执行」的模块（文件末 `module.exports = { checkScriptSyntax }`）。`main` 的语法门 `checkScriptSyntax([path.join(staticDir, "js"), __dirname])`（`:928`）排在 `--list` 分支（`:942–945`）之前、扫的是整个 `scripts/ui-verify/` 目录（`SCRIPT = /\.(?:js|cjs|mjs)$/`）——落在那里的新脚本自动被查语法；`walk`（`syntax-check.cjs:14–19`）对不存在的目录直接抛，所以临时根下要有 `crates/lingtai-server/static/js/` 这个目录。`node --check` 每个脚本约 0.02 秒（本机 Node v26.7.0，五个脚本各一遍实测）。
 8. **守卫读文件是点名的**：`run.cjs`、`syntax-check.cjs`、`suite-<名>.cjs`；`read_dir` 只数 `suite-` 起头的（`:2274`）——新文件不被现有七枚扫到，也不进套件清单。
 9. **Node 自带测试运行器的缺省发现模式**含 `**/*.test.{cjs,mjs,js}`（`nodejs.org/api/test.html`，「Running tests from the command line」）。
@@ -26,7 +26,7 @@
 
    | 函数 | 取自 | 契约 |
    |---|---|---|
-   | `planForms(form, platform)` | `:981–986` | 回实际要跑的形态数组：`both` 展开成 `["dev", "shipped"]`；非 `darwin` 去掉 `shipped`；单值原样。`main` 里的提示行改按 `["both", "shipped"].includes(opt.form) && !forms.includes("shipped")` 打 |
+   | `planForms(form, platform)` | `:981–986` | 回实际要跑的形态数组：`both` 展开成 `["dev", "shipped"]`；非 `darwin` 去掉 `shipped`（单值的 `shipped` 也去掉——回空数组）；单值形态不展开。〔订正（Ruling R-41-9）：原写「单值原样」——原 `:981–986` 的剔除条件对任何含 `shipped` 的数组都生效，T0 的实现者对码时指出。〕`main` 里的提示行改按 `["both", "shipped"].includes(opt.form) && !forms.includes("shipped")` 打 |
    | `judgeRun(results)` | `:854–855` | 回 `{ thrown, outside }`：`thrown` =「脚本执行未抛异常」那条红着；`outside` = 场景外断言（`unit` 为空）的名字数组，抛错那条不算。`runSuite` 的「断言都在场景 / 台里」那条红与返回值改读它 |
    | `keepsIndex(run)` | `:1070` | 回布尔：声明过单元、没抛错、没有场景外断言三者齐备 |
    | `missingOf(p, ran)` | `:1059–1062` | 回「选中却没跑到」的条目数组：`p.exact` 里没在 `ran` 的逐条；`p.regexes` 里一条都没有断言名匹配的报 `--only ${re}（匹配的断言一条都没跑到）`。次序同现在（先精确名、后正则） |
@@ -37,7 +37,7 @@
    - 输出与 `run.cjs` 同款：每条断言一行 `PASS  <断言名>` 或 `FAIL  <断言名>  — <读数>`，末行 `== n/n passed ==`。退出码：全绿 0、有红 1、自检自身异常 2。没有参数（整份一两秒，不给 `--only` / `--list`）。
    - 临时目录建在 `os.tmpdir()` 下，全绿时删掉、有红时保留并把路径打进末行之前。**先 `process.chdir(临时目录)`` 再 `require("./run.cjs")`**：缺了 `require.main` 守卫时 `main` 会在 require 时跑起来，落到「不在仓库内运行」退出 2——起不了浏览器。
    - 夹具索引（进程内组装，不经套件）：`units` 依次是 `#static`（scene，`ms` / `total` 为 null）、`list-load`（stage，`ms` 3、`total` 9）、`probe-malformed`（scene，`parent` `list-load`）、`shell-return`（scene，`parent` `list-load`、`needs` `["probe-malformed"]`）；`names` 与 `owner` 依次是「静态资产全部可达且与源码树字节一致」/「壳页全部可达、zh 形态与源码树字节一致」（`#static`）、「列表首屏可达」（`list-load`）、「畸形输入被拒」（`probe-malformed`）、「/app/audit 审核页可达」/「切回标签页重验」（`shell-return`）、「OAuth 回调可达」（`list-load`）；`suite` 取 `pages`、`sources` 取 `sourcePrints("pages")`。黑盒趟的临时根下建 `crates/lingtai-server/static/js/`（空目录）与 `writeIndex` 写出的索引。
-   - **断言名是契约**（唯一、不再改；下表的读数在规格落笔前用一份不入库的干跑脚本对着 `8fbcfec4` 的 `run.cjs` 求值核过——`/tmp/lt-n41-ctrl/dry-spec.out`）：
+   - **断言名是契约**（唯一、不再改；下表的读数里，落笔前用不入库的干跑脚本对着 `8fbcfec4` 的 `run.cjs` 机械核过的只有当时已经存在的函数能算的那部分——A1 … A4、A19 / A20、A21 的四种用法错、A22、A23、A25 的键集、A26、A27〔`/tmp/lt-n41-ctrl/dry-spec.out`〕；A5 … A18、A24、A28 … A35 与 B1 … B6 是对着源码读出来的，落笔前没有机械核，T0 之后自检 42 / 42 是它们的第一次机械核——A30 就是读错的那一条（Ruling R-41-10））：
 
    | 编号 | 断言名 | 读数 |
    |---|---|---|
@@ -71,7 +71,7 @@
    | A27 | `planLine：按执行序打，整台与前置的个数对得上` | `--only 重验`：`选中 1 个单元、1 条断言 → 执行 3 个单元（含前置 2 个）：list-load probe-malformed shell-return`；`--scene '#static' --scene list-load`：`选中 2 个单元、0 条断言 → 执行 4 个单元（整台 1 个）：#static list-load probe-malformed shell-return`；`--scene '#static'`：`选中 1 个单元、0 条断言 → 执行 1 个单元：#static` |
    | A28 | `planForms：both 在 darwin 上展开成 dev + shipped` | `planForms("both", "darwin")` 是 `dev shipped` |
    | A29 | `planForms：both 在非 darwin 上只剩 dev` | `planForms("both", "linux")` 是 `dev` |
-   | A30 | `planForms：单值形态原样` | `dev` / `shipped` 各回只含自身的一项，与平台无关 |
+   | A30 | `planForms：单值形态不展开——dev 原样，shipped 只在 darwin 上留` | `planForms("dev", …)` 在 `darwin` / `win32` 上都是 `dev`；`planForms("shipped", "darwin")` 是 `shipped`；`planForms("shipped", "win32")` 是 `[]`。〔订正（Ruling R-41-9）：原名「planForms：单值形态原样」、原读数「`dev` / `shipped` 各回只含自身的一项，与平台无关」——与原行为不符；断言体 T0 起就按原行为写，名字随修复回合改。〕 |
    | A31 | `judgeRun：抛错那条红算 thrown、场景外断言单列且抛错那条不算` | 结果里「脚本执行未抛异常」红着：`thrown` 真、`outside` 里没有它；再加一条 `unit` 为 null 的别的断言：`outside` 恰是它的名字；全绿的结果 `thrown` 假、`outside` 空 |
    | A32 | `keepsIndex：声明过单元、没抛错、没有场景外断言三者齐备才写索引` | 三者齐备是真；各缺一个是假；`outside` 是 0 以外的数是假 |
    | A33 | `missingOf：精确名没跑到逐条列出、正则一条都没匹配时报那条正则` | `exact` 两条里跑到一条、`regexes` 一条没匹配：回 `[没跑到的那条, "--only nope-xyz（匹配的断言一条都没跑到）"]`；正则匹配到了就不出现 |
@@ -93,6 +93,7 @@
 - PATH 上找不到 `node`（`io::ErrorKind::NotFound`）：打印一行「跳过：PATH 上没有 node——跑批器自检没跑（`node scripts/ui-verify/run.test.cjs` 可手工跑）」后返回——可选工具链的既有口径（`scripts/ui-verify.sh` 缺工具链退出码 3，Ruling R-41-2）。
 - 起了但失败（别的 `io::Error`、被信号终止）：panic，带 stderr。
 - 退出码非 0：panic，带 stdout 与 stderr。
+- 〔修复回合 T2（Ruling R-41-13）补两处〕① 那一行「== n/n passed ==」须是标准输出的**最后一个非空行**（原来只核「恰有一行匹配」，末行之后再有别的输出它看不见）；② 紧跟在这枚之后另加一枚源码钉 `ui_verify_runner_wires_the_pure_functions`：`run.cjs` 里五个纯函数的调用点字面 `const forms = planForms(opt.form, process.platform);`、`const { thrown, outside } = judgeRun(results);`、`} else if (keepsIndex(run)) {`、`missing.push(...missingOf(p, ran));`、`const code = verdict({ failed, missing, dupNames });` 各恰 1 处，`process.exit(code);` 恰 4 处——调用点在起浏览器之后才走到，自检只盖函数本身、接线错了它看不见（任务审查的 ⚠️-4）。
 - 退出码 0 时再核三件事：标准输出恰有一行匹配 `^== (\d+)/(\1) passed ==$` 且两个数相等、至少是 1（正则里的反引用 Rust 不支持就分两步比）；`PASS  ` 起头的行数等于那个数；`FAIL  ` 起头的行数是 0；`PASS  ` 行里的断言名没有重复。
 
 ### 3. 文档
@@ -100,6 +101,7 @@
 - `docs/testing.md` 与 `docs/testing.zh-CN.md`：§3.7 分级表各加一行「`scripts/ui-verify/run.cjs` 与 `run.test.cjs`｜每次都跑：`cargo test -p lingtai-server --all-targets`（跑批器自检在那里面；缺 node 时打印跳过）｜只在必要时：`scripts/ui-verify.sh` 一次——索引的指纹盖 `run.cjs`，改了它索引必刷」；§4.3 首段各改一句（「`test-all` 不执行任何 JS」改成「`test-all` 不执行浏览器——唯一的例外是跑批器的自检」并给出手工跑的命令与缺 node 的行为）。
 - `CLAUDE.md:42`：「全量门不执行任何 JS」改成「全量门不执行浏览器；唯一的 JS 是跑批器自检 `scripts/ui-verify/run.test.cjs`（毫秒到秒级、不起浏览器、缺 node 跳过）」，后半句（改哪些东西后须另跑 `scripts/ui-verify.sh`）不动。
 - `scripts/ui-verify/syntax-check.cjs:4` 的注释里那半句改成「cargo 侧只执行跑批器的自检、不查前端脚本的语法」。
+- 〔修复回合 T2 补〕`crates/lingtai-server/tests/static_ui.rs` 里 `ui_verify_checks_script_syntax_before_build` 上方那三行 `///`：括号里改成「cargo 侧只跑跑批器的自检、不查前端脚本的语法，拦不住」（§一-6 的第五处）。
 - `docs/specs/README.md` 加「在做」一行，收口时改状态格。
 
 ### 4. 不做
@@ -117,9 +119,14 @@
 - **Ruling R-41-3（「变异仪器接筛子并收拢」顺延）**：批 N 三十八级规格 §七-3 原样成立（§一-10），但本批不跑浏览器级变异批，没有真实的用法能给「收拢」当验据——仪器不靠用法改等于空改。下一次配浏览器级变异批的批次开工时做，用那一批的变异表验。常设化的那一半（跑批器自己的行为断言）由本批做掉。
 - **Ruling R-41-4（文件名与发现模式）**：叫 `run.test.cjs`——落在 Node 自带测试运行器的缺省发现模式里（§一-9），不叫 `suite-` 起头所以不进套件清单（§一-8）。自检不是套件：它不进索引、`--suite all` 不跑它。
 - **Ruling R-41-5（抽取范围的界）**：只抽「给了输入、读结果就能判」的五处（§二-2）；每处的等价性由自检的函数级断言加变异批证，流程级的等价性由浏览器级全套一次证。
-- **Ruling R-41-6（自检的牙只认变异批）**：A 组在基线上整份红是构造出来的（`require` 即跑 `main`），不是有意义的修前红——自检的每条断言都要有自己的一条变异压过；B 组在基线的 `run.cjs` 上应全绿，是 T0 行为不变的一份读数（B 组断言写进自检之前，`run.cjs` 不可 require，所以这份读数取在 T0 之后：把工作树里的 `run.cjs` 换回基线那一份、只留自检文件跑一遍）。
+- **Ruling R-41-6（自检的牙只认变异批）**：A 组在基线上整份红是构造出来的（`require` 即跑 `main`），不是有意义的修前红——自检的每条断言都要有自己的一条变异压过；B 组在基线的 `run.cjs` 上应全绿，是 T0 行为不变的一份读数（B 组断言写进自检之前，`run.cjs` 不可 require，所以这份读数取在 T0 之后：把工作树里的 `run.cjs` 换回基线那一份、只留自检文件跑一遍〔订正（Ruling R-41-12）：括号里的取法行不通——基线的 `run.cjs` 一被 require 就跑 `main`，自检在第一条断言之前就退出 2。改成进程外比，见 §四-7。〕）。
 - **Ruling R-41-7（验证范围）**：分级门三段；自检的变异批与守卫新测试的牙（§四-1、§四-2）；浏览器级全套一次（`run.cjs` 的指纹进索引——先整跑刷索引）；不跑浏览器级变异批（本批不改任何断言所依赖的 `static/` 产品代码段与夹具）；全量门不跑。
 - **Ruling R-41-8（任务切分）**：T0 = §二-1 的四条（`run.cjs` 的导出、五处抽取、`run.test.cjs`——自检要调新函数，放同一任务）；T1 = 守卫与文档。两次任务的改动攒在同一个工作树里，提交由批会话做；分级门与浏览器级全套在最终工作树上各跑一次。
+- **Ruling R-41-9（A30 的读数写错）**：规格原写 `planForms` 的「单值形态原样、与平台无关」，原代码在非 darwin 上对单值的 `shipped` 同样剔掉（回空数组）。以原行为为准（「运行行为一个字不变」），规格订正、断言改名「planForms：单值形态不展开——dev 原样，shipped 只在 darwin 上留」。T0 的实现者没有改实现去迁就规格，处置对。
+- **Ruling R-41-10（干跑只盖了已存在的函数）**：规格与规格提交 `ec96551e` 的说明里「断言表的读数在落笔前……核过」说宽了——五处抽取与 `loadIndex` / `writeIndex` / `makeUnits` 那些行是读码推的，没有机械核。以后等价抽取的预期要把原文那几行原样求值来核（不必等新函数存在）；提交说明不回改，订正挂在 §二-1。
+- **Ruling R-41-12（Ruling R-41-6 的取法订正）**：自检的 B 组拿基线的 `run.cjs` 跑不起来（它在加载时就跑 `main`），所以「T0 行为不变」的黑盒读数改在进程外取：基线的 `run.cjs`（`git show 8fbcfec4:scripts/ui-verify/run.cjs`）与工作树的各放一棵影子树，同一批命令行、同一个临时根路径，比退出码与两路输出（§四-7）。
+- **Ruling R-41-11（变异预期实跑前的三条订正）**：SA2 / SA23 / SA30 的预期红集按 §四-1 表后那段订正；订正件写于任何实跑之前，成文时与原件分列。
+- **Ruling R-41-13（任务审查之后）**：T0 的任务审查 0 Critical / 0 Important / 8 Minor，两个判词都是 APPROVE。M1–M6 进修复回合 T2a：自检自身异常（退出码 2）那条路把保留的临时目录路径打到标准错误；`cli()` 按「起不来 / 超时 / 被信号终止」分报；两个助手补 `/** */`；A30 断言体里的注释改成陈述现行事实（不叙述抽取前的文本）；B3 不白建临时根；三条退出路径改成只设 `process.exitCode`、自然结束——Node 文档明说 `process.exit()` 不等标准输出的写完成，而末行是守卫要解析的契约。M7（提示行条件与 `skipped` 是同一个谓词算两遍）、M8（手写的断言原语）记档不改。批会话另加三处进修复回合 T2b：末行钉、源码钉 `ui_verify_runner_wires_the_pure_functions`（审查的 ⚠️-4：`main` 里四处调用点只能读码证）、第五处旧说法。`run.cjs` 自己「打完末行紧接 `process.exit`」同款（M6 的同类）本批不动——记进 §七。
 
 ## 四、验证计划
 
@@ -160,6 +167,8 @@
    | SA31 | `hasSelection`：删掉 `onlyFile` 那一项 | A6 |
    | SA32 | `near`：恒回空串 | A21 |
 
+   预登记（`/tmp/lt-n41-ctrl/prereg-sm.json`，写于 T0 派单之前）的预期就是上表「预期红」一列。实跑之前对着 T0 的代码把 32 条逐条重推，三条要订正（Ruling R-41-11；订正另落 `prereg-sm-sup1.json`，写于任何实跑之前；预登记原件不回改）：**SA2** 多 A30（A30 订正后对平台敏感：`shipped` 在 darwin 上被剔、在别的平台上留下）；**SA23** 多 A27（第二个计划行 `--scene '#static' --scene list-load` 选的是台，台内场景不再进 `run`）；**SA30** 少 B6（自检写索引也走 `indexPath`，坏 JSON 跟着落到改过的路径上，读数不变）。
+
 2. **守卫新测试的牙**（影子工作树里替换 `run.test.cjs`，重编测试二进制后只跑 `ui_verify_runner_selftest_passes`）：
 
    | 编号 | 替身 | 预期 |
@@ -169,10 +178,14 @@
    | SB3 | 打 `PASS  a`、`FAIL  b` 与 `== 1/2 passed ==`、退出 0 | 守卫红（`FAIL  ` 行数、两个数不等） |
    | SB4 | 打两行 `PASS  same` 与 `== 2/2 passed ==`、退出 0 | 守卫红（断言名重复） |
    | SB5 | 本体不变，PATH 里去掉 `node` | 守卫绿、打印跳过那一行（预期跳过） |
+   | SB6 | 打 `PASS  a`、`== 1/1 passed ==`、再打一行「尾巴一行」、退出 0 | 守卫红（末行之后还有输出——修复回合加的那枚钉） |
+
+   新源码钉的牙（修复回合 T2b 加的断言；预登记在 `prereg-g.json`，写于任何实跑之前）：**SC0** 不变异——两枚守卫都绿；**SC1–SC6** 把工作树里 `run.cjs` 的调用点逐处改回内联（第一个 `process.exit(code);` → `process.exit(EXIT_OK);`；`keepsIndex` / `missingOf` / `planForms` / `judgeRun` / `verdict` 五处调用点各改成内联的等价写法）——每条新钉红、自检守卫仍绿（自检看不见接线，正是这枚钉的立身之本）。替身与变异都落在工作树里、跑完逐字节还原（sha256 核）；守卫二进制已编好时 Rust 源没动就不重编。
 
 3. **分级门三段**（最终工作树）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p lingtai-server --all-targets`——最后一项里含新守卫与七枚旧钉；读数与上一批（58 个目标 781 / 0 / 0）逐目标比。
 4. **浏览器级全套一次**：`scripts/ui-verify.sh`（源码树形态与发布形态替身），先整跑刷索引；读数与上一遍（1407 / 1407）逐条比。
 5. **任务审查一环**（对照规格 + 代码质量；任务书带「对比业界成熟做法」）。
+7. **T0 行为不变的黑盒读数**（`/tmp/lt-n41-ctrl/_b_equiv.py`）：15 个命令行——自检 B 组的 6 个加 9 个不进自检的（缺省套件 `--list`、`--scene '#static'` 叠选台、`--only` 叠 `--only-file`、`--only` 正则不合法、`--scene` 的 id 不在索引里、`--suite` 取值非法、未知参数、坏索引叠筛选、既没有 static 目录也不带筛选）——在基线的 `run.cjs` 与工作树的 `run.cjs` 上逐字比退出码与两路输出；比对器带自检（对照树落一处变异时恰 B3 不同）。
 6. **全量门不跑**（`docs/testing.md` §3.7 的触发行都不成立）。
 
 ## 五、对比业界成熟做法

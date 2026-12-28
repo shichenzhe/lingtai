@@ -640,6 +640,11 @@ function writeIndex(root, suite, run) {
   return { file, dup };
 }
 
+/** 这趟结果要不要写索引：声明过单元、没抛错、没有场景外的断言三者齐备——缺一就不写。 */
+function keepsIndex(run) {
+  return run.units.length > 0 && !run.thrown && !run.outside;
+}
+
 /** 场景调度：套件把流程声明成场景（scene——自带文档的一段流程）与台（stage——共用一个作用域的区域：直写的
  *  语句是前置段、进台就跑，台里的场景可单独跳过）。filter 为 null 时全部照序执行；带了只执行计划里的单元
  *  （run = 要执行的单元，whole = 整个都跑的台）。声明在执行时核：id 唯一、前置只指向更早声明的单元。 */
@@ -791,6 +796,14 @@ function resolve(ix, opt, suite) {
   return { ...plan, exact: [...picked], regexes: opt.only.map((re) => ({ re, rx: onlyRegex(re, opt.ignoreCase) })), roots: [...roots] };
 }
 
+/** 判读一趟套件的结果：thrown = 「脚本执行未抛异常」那条红着（套件本身抛了错）；outside = 场景外断言
+ *  （unit 为空）的名字数组——抛错那条自己不算场景外。 */
+function judgeRun(results) {
+  const thrown = results.some((r) => r.name === "脚本执行未抛异常" && !r.ok);
+  const outside = results.filter((r) => r.unit === null && r.name !== "脚本执行未抛异常").map((r) => r.name);
+  return { thrown, outside };
+}
+
 /** 一个套件跑一遍：自己的 serve、自己的结果与调度器；filter 为 null = 全量。收尾断言归开那个页面键的单元。
  *  quiet = 不逐条打 PASS（隔离自检用：只看红的与每个单元的结论行）。 */
 async function runSuite({ browser, chromium, bin, work, form, suite, staticDir, sandboxInfo, filter, tag, quiet = false }) {
@@ -851,13 +864,12 @@ async function runSuite({ browser, chromium, bin, work, form, suite, staticDir, 
       owner ? { id: owner } : null,
     );
   }
-  const thrown = results.some((r) => r.name === "脚本执行未抛异常" && !r.ok);
-  const outside = results.filter((r) => r.unit === null && r.name !== "脚本执行未抛异常");
+  const { thrown, outside } = judgeRun(results);
   if (!thrown && units.size && outside.length) {
     check(
       "断言都在场景 / 台里（场景外的断言恒跑、选不中）",
       false,
-      outside.map((r) => r.name).slice(0, 8).join(" | "),
+      outside.slice(0, 8).join(" | "),
       null,
     );
   }
@@ -878,6 +890,35 @@ function planLine(p, ix) {
   const whole = p.whole.size ? `，其中整台 ${p.whole.size} 个` : "";
   const paren = carried ? `（含前置 ${carried} 个${whole}）` : whole ? `（整台 ${p.whole.size} 个）` : "";
   return `选中 ${p.roots.length} 个单元、${p.exact.length} 条断言 → 执行 ${p.run.size} 个单元${paren}：${plannedIds(p, ix).join(" ")}`;
+}
+
+/** 实际要跑的交付形态序列：both 展开成 dev + shipped；非 darwin 平台去掉 shipped（替身依赖 macOS
+ *  的 sandbox-exec）；单值形态不展开（shipped 同样只在 darwin 上留）。 */
+function planForms(form, platform) {
+  const forms = form === "both" ? ["dev", "shipped"] : [form];
+  if (platform !== "darwin") {
+    const i = forms.indexOf("shipped");
+    if (i >= 0) forms.splice(i, 1);
+  }
+  return forms;
+}
+
+/** 选中却没跑到的条目：exact 里没出现在 ran 的断言名在前、regexes 里一条都没有断言名匹配的正则在后
+ *  （次序同整份收集时：先精确名、后正则）。 */
+function missingOf(p, ran) {
+  const out = [];
+  for (const n of p.exact) if (!ran.includes(n)) out.push(n);
+  for (const { re, rx } of p.regexes) {
+    if (!ran.some((n) => rx.test(n))) out.push(`--only ${re}（匹配的断言一条都没跑到）`);
+  }
+  return out;
+}
+
+/** 汇总退出码：有失败项 → EXIT_FAIL；断言名重复或选中却没跑到 → EXIT_ERROR；否则 EXIT_OK。失败优先于另两段。 */
+function verdict({ failed, missing, dupNames }) {
+  if (failed.length) return EXIT_FAIL;
+  if (dupNames.length || missing.length) return EXIT_ERROR;
+  return EXIT_OK;
 }
 
 /** --list：按索引列单元与断言名；带了筛选就标出命中与执行计划。 */
@@ -978,11 +1019,9 @@ async function main() {
     );
   }
 
-  const forms =
-    opt.form === "both" ? ["dev", "shipped"] : [opt.form];
-  if (forms.includes("shipped") && process.platform !== "darwin") {
+  const forms = planForms(opt.form, process.platform);
+  if (["both", "shipped"].includes(opt.form) && !forms.includes("shipped")) {
     console.log("== 提示：发布形态替身依赖 macOS sandbox-exec，本平台只跑源码树形态 ==");
-    forms.splice(forms.indexOf("shipped"), 1);
   }
 
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "lingtai-ui-verify-"));
@@ -1056,10 +1095,7 @@ async function main() {
         if (plans[suite]) {
           const p = plans[suite];
           const ran = run.results.map((r) => r.name);
-          for (const n of p.exact) if (!ran.includes(n)) missing.push(n);
-          for (const { re, rx } of p.regexes) {
-            if (!ran.some((n) => rx.test(n))) missing.push(`--only ${re}（匹配的断言一条都没跑到）`);
-          }
+          missing.push(...missingOf(p, ran));
           // 过滤后的用时列表为空时省掉整段（只选 #static 一类时就是这样），不留空尾巴
           const timed = run.units.filter((u) => u.ms > 0).map((u) => `${u.id} ${seconds(u.ms)} 秒`);
           console.log(
@@ -1067,7 +1103,7 @@ async function main() {
               (timed.length ? `；单元用时 ${timed.join("、")}` : "") +
               ` ==`,
           );
-        } else if (run.units.length && !run.thrown && !run.outside) {
+        } else if (keepsIndex(run)) {
           const ix = writeIndex(root, suite, run);
           if (ix.dup.length) {
             dupNames.push(...ix.dup);
@@ -1102,6 +1138,7 @@ async function main() {
   const skipped = ["both", "shipped"].includes(opt.form) && !forms.includes("shipped");
   if (skipped) console.log("\n提示：发布形态替身未跑（非 macOS）。");
   console.log(`\n== ${results.length - failed.length}/${results.length} passed ==`);
+  const code = verdict({ failed, missing, dupNames });
   if (missing.length) {
     console.log("选中却没跑到（套件在那条断言之前中止了，或单元声明与索引对不上）：");
     for (const m of missing) console.log(`  - ${m}`);
@@ -1109,30 +1146,61 @@ async function main() {
   if (failed.length) {
     console.log(`失败项（工作目录保留：${work}）：`);
     for (const f of failed) console.log(`  - ${f.name}`);
-    process.exit(EXIT_FAIL);
+    process.exit(code);
   }
   if (dupNames.length) {
     const uniq = dupNames.filter((n, i) => dupNames.indexOf(n) === i);
     console.log(`== 断言名重复 ${uniq.length} 条（索引没有写、按名选不了）：${uniq.slice(0, 8).join(" | ")} ==`);
-    process.exit(EXIT_ERROR);
+    process.exit(code);
   }
   if (missing.length) {
     console.log(`工作目录保留：${work}`);
-    process.exit(EXIT_ERROR);
+    process.exit(code);
   }
   if (opt.keep) {
     console.log(`工作目录已保留：${work}`);
   } else {
     fs.rmSync(work, { recursive: true, force: true });
   }
-  process.exit(EXIT_OK);
+  process.exit(code);
 }
 
-main().catch((e) => {
-  if (e instanceof UsageError) {
-    console.error(`${e.message}\n\n${USAGE}`);
+if (require.main === module) {
+  main().catch((e) => {
+    if (e instanceof UsageError) {
+      console.error(`${e.message}\n\n${USAGE}`);
+      process.exit(EXIT_ERROR);
+    }
+    console.error(`脚本自身异常：${e && e.stack || e}`);
     process.exit(EXIT_ERROR);
-  }
-  console.error(`脚本自身异常：${e && e.stack || e}`);
-  process.exit(EXIT_ERROR);
-});
+  });
+}
+
+/** 供 run.test.cjs 与后续仪器 require 的导出面：常量、用法错与纯调度函数（起浏览器 / serve 的流程级不导出）。
+ *  require 时不读 process.argv、不打印、不退出。 */
+module.exports = {
+  EXIT_OK,
+  EXIT_FAIL,
+  EXIT_ERROR,
+  EXIT_SKIP,
+  UsageError,
+  STATIC_UNIT,
+  hasSelection,
+  parseArgs,
+  indexPath,
+  sourcePrints,
+  loadIndex,
+  writeIndex,
+  makeUnits,
+  makePlanner,
+  near,
+  onlyRegex,
+  resolve,
+  plannedIds,
+  planLine,
+  planForms,
+  judgeRun,
+  keepsIndex,
+  missingOf,
+  verdict,
+};

@@ -965,6 +965,7 @@ Webhook 通配订阅按点分界批（2026-12-22）没有跑全量——第一�
 | 分支尖端待推送；合并解过冲突或把别的会话的代码带上了 main | — | `scripts/test-all.sh`，在那个尖端上跑一次 |
 | serve 启动、REST 核心链、存储后端、快照 / 恢复、检索 | — | `scripts/accept-m3.sh` 一次 |
 | `static/`、`/app` / `/static` / `/login` 路由、OAuth 授权流 | — | `scripts/ui-verify.sh` 一次 |
+| `scripts/ui-verify/run.cjs` 与 `run.test.cjs` | `cargo test -p lingtai-server --all-targets`（跑批器自检在那里面；缺 node 时打印跳过） | `scripts/ui-verify.sh` 一次——索引的指纹盖 `run.cjs`，改了它索引必刷 |
 | LLM prompt、解析规则、检索可见性、注入类改动 | — | 真模型行为门 |
 | 没有修前红读数就加上的断言（修复波次里补的）；时序 / 并发 / 条件更新类断言 | — | 对这条断言守的那几行做变异核验——就在批次工作树里做，不另开检出与缓存 |
 | 动了事务、并发、鉴权、检索可见性或 prompt；生产代码改动超过约 150 行；任务审查提了 Important | — | 整分支终审（否则任务审查就是唯一的审查） |
@@ -1006,7 +1007,7 @@ Webhook 通配订阅按点分界批（2026-12-22）没有跑全量——第一�
 
 ### 4.3 Web UI 浏览器级行为验证（`scripts/ui-verify.sh`）
 
-`test-all` 不执行任何 JS：cargo 对 `static/` 的守卫都是源码标记断言（路由、标记串、字典键集）。`scripts/ui-verify.sh` 用真浏览器对真 `serve` 进程补上这一面。它**不在** `test-all` 里——工具链是可选依赖，缺失时脚本打印安装指引并以退出码 3 退出（跳过，不算失败）。`--suite all`（缺省）展开为磁盘上的**全部**套件——源码守卫 `ui_verify_all_runs_every_suite_on_disk` 逐个对账，新增套件没登记进 `all` 会红，而不是在 `all` 下被静默少跑。
+`test-all` 不执行浏览器——唯一执行的 JS 是跑批器自检 `scripts/ui-verify/run.test.cjs`（手工跑：`node scripts/ui-verify/run.test.cjs`；毫秒到秒级、不起浏览器，缺 node 时 cargo 守卫打印跳过）。其余 cargo 对 `static/` 的守卫都是源码标记断言（路由、标记串、字典键集）。`scripts/ui-verify.sh` 用真浏览器对真 `serve` 进程补上这一面。它**不在** `test-all` 里——工具链是可选依赖，缺失时脚本打印安装指引并以退出码 3 退出（跳过，不算失败）。`--suite all`（缺省）展开为磁盘上的**全部**套件——源码守卫 `ui_verify_all_runs_every_suite_on_disk` 逐个对账，新增套件没登记进 `all` 会红，而不是在 `all` 下被静默少跑。
 
 ```bash
 scripts/ui-verify.sh                     # 两种交付形态 × 三个套件
