@@ -2356,10 +2356,9 @@ fn ui_verify_inflight_ledger_is_cleared_when_the_main_document_leaves() {
     );
 }
 
-/// 浏览器级验证的「只跑指定断言」：三份套件里的场景 / 台声明要自洽——id 唯一、前置只
-/// 指向在同一份套件里更早声明的单元；跑批器留着筛子与索引新鲜度的校验。声明写成单行
-/// `await scene("id", ["前置", …], async () => {` / `await stage("id", […], async (scene) => {`
-/// （字面形态：改写法时同步这里）。「断言只许出现在单元里」那一条跑批器跑的时候核。
+/// 浏览器级验证的「只跑指定断言」：三份套件里的场景 / 台声明要自洽——id 唯一且形态合法、前置只
+/// 指向在同一份套件里更早声明的单元、每一条调度调用都是单行声明（台带 `scene` 参、场景不带；注释先打空
+/// 再数；改写法时同步这里）；跑批器留着筛子与索引指纹的字面标记。
 #[test]
 fn ui_verify_scene_declarations_are_well_formed() {
     let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
@@ -2375,25 +2374,40 @@ fn ui_verify_scene_declarations_are_well_formed() {
             "run.cjs 须留着筛子或索引指纹（字面标记 {marker:?}：改写时同步这里）"
         );
     }
-    let decl = Regex::new(
-        r#"^await (scene|stage)\("([a-z0-9-]+)", \[([^\]]*)\], async \((scene)?\) => \{$"#,
-    )
-    .expect("decl regex");
+    let decl =
+        Regex::new(r#"^await (scene|stage)\("([^"]*)", \[([^\]]*)\], async \((scene)?\) => \{$"#)
+            .expect("decl regex");
     let call = Regex::new(r"\b(scene|stage)\(").expect("call regex");
     for suite in ["pages", "oauth", "console"] {
         let src = std::fs::read_to_string(format!("../../scripts/ui-verify/suite-{suite}.cjs"))
             .unwrap_or_else(|e| panic!("suite-{suite}.cjs readable: {e}"));
+        // 注释先打空（换行保留）：块注释与行尾注释里的 scene( 字面不参与计数——与跑批器的判据同一套字面
+        let code = blank_js_comments(&src);
         let mut ids: Vec<&str> = Vec::new();
         let mut calls = 0usize;
-        for (no, raw) in src.lines().enumerate() {
+        for (no, raw) in code.lines().enumerate() {
             let line = raw.trim();
-            if !line.starts_with("//") && call.is_match(line) {
+            if call.is_match(line) {
                 calls += 1;
             }
             let Some(caps) = decl.captures(line) else {
                 continue;
             };
             let id = caps.get(2).expect("id 组").as_str();
+            assert!(
+                (caps.get(1).expect("类别组").as_str() == "stage") == caps.get(4).is_some(),
+                "suite-{suite}.cjs:{} 只有台的声明带 scene 参（台体靠它登记台内场景）、场景的声明不带：{id}",
+                no + 1
+            );
+            let shape = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+            assert!(
+                id.as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && id.bytes().all(shape),
+                "suite-{suite}.cjs:{} 单元 id 只用小写字母、数字与连字符、不以连字符起头：{id}",
+                no + 1
+            );
             assert!(
                 ids.iter().all(|x| *x != id),
                 "suite-{suite}.cjs:{} 单元 id 重复：{id}",

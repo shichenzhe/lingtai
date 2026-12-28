@@ -54,7 +54,8 @@ const USAGE = `用法：scripts/ui-verify.sh [--form dev|shipped|both] [--suite 
   --list    只列索引（单元、断言名、上次的用时），不跑；可叠加 --scene / --only 只列匹配的
   --audit   隔离自检：逐个单元单独跑（带声明的前置）并与全量读数比对；可叠加 --scene 只查几个
             筛选、--list 与 --audit 读的是不带筛选参数的全量跑写下的索引
-            （<仓库>/target/ui-verify/index-<套件>.json）；套件或 run.cjs 改过就先全量跑一遍`;
+            （<仓库>/target/ui-verify/index-<套件>.json）；套件或 run.cjs 改过就先全量跑一遍
+            带筛选时配 --suite 点名套件（缺省 all）：单元 id 与断言名只在某一个套件里，筛选对每个选中的套件都要命中`;
 
 /** 用法 / 参数 / 索引一类的错：退出码 2（脚本自身异常），与「断言红」分开。 */
 class UsageError extends Error {}
@@ -594,6 +595,10 @@ function loadIndex(root, suite) {
   if (ix.suite !== suite || !Array.isArray(ix.units) || !Array.isArray(ix.names) || !Array.isArray(ix.owner)) {
     throw new UsageError(`索引的形不对（${file}）——删掉它，${how}`);
   }
+  const dup = ix.names.filter((n, i) => ix.names.indexOf(n) !== i);
+  if (dup.length) {
+    throw new UsageError(`${suite} 套件的索引里断言名重复：${dup.slice(0, 3).join(" | ")}——按名选认不出归哪个单元；删掉它，${how}`);
+  }
   for (const [name, got] of Object.entries(sourcePrints(suite))) {
     if (!ix.sources || ix.sources[name] !== got) {
       throw new UsageError(`索引过期：${name} 在索引写下之后改过——${how}`);
@@ -602,8 +607,13 @@ function loadIndex(root, suite) {
   return ix;
 }
 
-/** 索引只在「套件没抛错、没有场景外的断言、套件声明过单元」的全量趟之后写。 */
+/** 索引只在「套件没抛错、没有场景外的断言、套件声明过单元」的全量趟之后写。断言名重复的不写（按名选认不出
+ *  归哪个单元）：回 dup，调用处报出来、退出码 2。 */
 function writeIndex(root, suite, run) {
+  const names = run.results.map((r) => r.name);
+  const dup = names.filter((n, i) => names.indexOf(n) !== i);
+  const file = indexPath(root, suite);
+  if (dup.length) return { file, dup };
   const units = run.units.map((u) => ({ id: u.id, kind: u.kind, parent: u.parent, needs: u.needs, ms: u.ms, total: u.total }));
   const owner = run.results.map((r) => r.unit);
   if (owner.includes(STATIC_UNIT)) units.push({ id: STATIC_UNIT, kind: "scene", parent: null, needs: [], ms: null, total: null });
@@ -613,15 +623,14 @@ function writeIndex(root, suite, run) {
     sources: sourcePrints(suite),
     allPass: run.results.every((r) => r.ok),
     units,
-    names: run.results.map((r) => r.name),
+    names,
     owner,
   };
-  const file = indexPath(root, suite);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(ix, null, 1) + "\n");
   fs.renameSync(tmp, file);
-  return file;
+  return { file, dup };
 }
 
 /** 场景调度：套件把流程声明成场景（scene——自带文档的一段流程）与台（stage——共用一个作用域的区域：直写的
@@ -725,11 +734,7 @@ function near(names, want) {
 /** 把命令行的筛选解成计划：--scene 的 id、--only-file 的全名、每条 --only 正则都必须命中，否则 UsageError
  *  （退出码 2，先于起浏览器）。筛选对选中的每个套件都生效——id / 断言名在哪个套件里就配 --suite 点名它。 */
 function resolve(ix, opt, suite) {
-  const byName = new Map();
-  ix.names.forEach((n, i) => {
-    if (byName.has(n)) throw new UsageError(`${suite} 套件的索引里断言名重复：${n}`);
-    byName.set(n, ix.owner[i]);
-  });
+  const byName = new Map(ix.names.map((n, i) => [n, ix.owner[i]])); // 重名在 loadIndex 里已经拒了
   const problems = [];
   const roots = new Set();
   const exact = [];
@@ -922,6 +927,23 @@ async function main() {
     skip("页面套件要用 sqlite3 命令直插实体图数据——请先安装 sqlite3");
   }
 
+  // 筛选与隔离自检先解析再起浏览器：索引缺失 / 过期、id / 全名 / 正则对不上都以退出码 2 收，不留浏览器进程、不建工作目录
+  const filtered = !opt.audit && hasSelection(opt);
+  const indexes = {};
+  if (filtered || opt.audit) {
+    for (const suite of suites) indexes[suite] = loadIndex(root, suite);
+  }
+  const plans = {};
+  if (filtered) {
+    for (const suite of suites) plans[suite] = resolve(indexes[suite], opt, suite);
+  } else if (opt.audit) {
+    for (const id of opt.scene) {
+      if (!suites.some((s) => indexes[s].units.some((u) => u.id === id))) {
+        throw new UsageError(`--audit --scene ${id}：选中的套件的索引里都没有这个单元`);
+      }
+    }
+  }
+
   let browser;
   try {
     browser = await chromium.launch({
@@ -943,26 +965,11 @@ async function main() {
     forms.splice(forms.indexOf("shipped"), 1);
   }
 
-  const filtered = !opt.audit && hasSelection(opt);
-  const indexes = {};
-  if (filtered || opt.audit) {
-    for (const suite of suites) indexes[suite] = loadIndex(root, suite);
-  }
-  const plans = {};
-  if (filtered) {
-    for (const suite of suites) plans[suite] = resolve(indexes[suite], opt, suite);
-  } else if (opt.audit) {
-    for (const id of opt.scene) {
-      if (!suites.some((s) => indexes[s].units.some((u) => u.id === id))) {
-        throw new UsageError(`--audit --scene ${id}：选中的套件的索引里都没有这个单元`);
-      }
-    }
-  }
-
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "lingtai-ui-verify-"));
   console.log(`工作目录：${work}`);
   const results = [];
   const missing = []; // 选中却没跑到的断言名（或没命中的正则）
+  const dupNames = []; // 重名的断言（有这样的套件不写索引）
   let auditN = 0;
   let auditBad = 0;
   /** 跑批器自己的门（沙箱自检）：不归任何单元。 */
@@ -987,7 +994,8 @@ async function main() {
         }
       }
       for (const suite of suites) {
-        console.log(`\n== [${FORM_LABEL[form]}] ${SUITE_LABEL[suite]} ==`);
+        const head = `== [${FORM_LABEL[form]}] ${SUITE_LABEL[suite]} ==`;
+        console.log(plans[suite] ? `\n== 筛选：${planLine(plans[suite])} ==\n${head}` : `\n${head}`);
         const common = { browser, chromium, bin, work, form, suite, staticDir, sandboxInfo };
         if (opt.audit) {
           // 隔离自检：逐个单元按「只选它」算计划，另起 serve 从建数据跑一遍，与索引里的断言名序列逐位比
@@ -1022,7 +1030,6 @@ async function main() {
           }
           continue;
         }
-        if (plans[suite]) console.log(`== 筛选：${planLine(plans[suite])} ==`);
         const t0 = Date.now();
         const run = await runSuite({ ...common, filter: plans[suite] ?? null });
         for (const r of run.results) results.push({ suite, ...r });
@@ -1038,7 +1045,13 @@ async function main() {
               `${run.units.filter((u) => u.ms > 0).map((u) => `${u.id} ${seconds(u.ms)} 秒`).join("、")} ==`,
           );
         } else if (run.units.length && !run.thrown && !run.outside) {
-          console.log(`== 索引已更新：${writeIndex(root, suite, run)} ==`);
+          const ix = writeIndex(root, suite, run);
+          if (ix.dup.length) {
+            dupNames.push(...ix.dup);
+            console.log(`== 索引没有写：${ix.file}——这个套件里有重名断言 ${ix.dup.length} 条：${ix.dup.slice(0, 3).join(" | ")} ==`);
+          } else {
+            console.log(`== 索引已更新：${ix.file} ==`);
+          }
         } else if (!run.units.length) {
           console.log("== 提示：这个套件还没有声明场景 / 台——--scene / --only 选不中它 ==");
         }
@@ -1074,6 +1087,11 @@ async function main() {
     console.log(`失败项（工作目录保留：${work}）：`);
     for (const f of failed) console.log(`  - ${f.name}`);
     process.exit(EXIT_FAIL);
+  }
+  if (dupNames.length) {
+    const uniq = dupNames.filter((n, i) => dupNames.indexOf(n) === i);
+    console.log(`== 断言名重复 ${uniq.length} 条（索引没有写、按名选不了）：${uniq.slice(0, 8).join(" | ")} ==`);
+    process.exit(EXIT_ERROR);
   }
   if (missing.length) {
     console.log(`工作目录保留：${work}`);
