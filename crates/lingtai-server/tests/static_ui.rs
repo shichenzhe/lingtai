@@ -2466,8 +2466,8 @@ fn ui_verify_scene_declarations_are_well_formed() {
     }
 }
 
-/// `#static` 两条断言名是纯字面（名字里没有插值、后面紧跟反引号）：断言名是 `--only-file` 清单与索引的键，
-/// 不随 `static/` 的文件数变——计数进 detail，不进名字。
+/// `#static` 两条断言名是纯字面、且是 `check` 的整个第一实参：字面前后紧跟反引号，字面之后只能是逗号或右括号。
+/// 断言名是 `--only-file` 清单与索引的键，不随 `static/` 的文件数变——计数进 detail，不进名字；拼接（同行或换行）与插值都算带上别的东西。
 #[test]
 fn ui_verify_static_sweep_names_are_literal() {
     let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
@@ -2475,13 +2475,38 @@ fn ui_verify_static_sweep_names_are_literal() {
         "静态资产全部可达且与源码树字节一致",
         "壳页全部可达、zh 形态与源码树字节一致",
     ] {
-        let pat = format!("{name}`");
+        let lit = format!("`{name}`");
+        let hits: Vec<usize> = run.match_indices(lit.as_str()).map(|(at, _)| at).collect();
         assert_eq!(
-            run.matches(pat.as_str()).count(),
+            hits.len(),
             1,
-            "run.cjs 里这条断言名应是纯字面、恰一次、后面紧跟反引号（计数进 detail，不进名字——名字嵌了计数就随 static/ 的文件数换名，按名选对不上；字面标记：改写时同步这里）"
+            "run.cjs 里这条断言名应是纯字面（字面前后紧跟反引号、名字里没有插值）、恰一次（计数进 detail，不进名字——名字嵌了计数就随 static/ 的文件数换名，按名选对不上；字面标记：改写时同步这里）"
+        );
+        let rest = run[hits[0] + lit.len()..].trim_start();
+        assert!(
+            rest.starts_with(',') || rest.starts_with(')'),
+            "run.cjs 里这条断言名的字面必须是整个实参：字面之后只能是逗号或右括号——拼接（同行或换行）会让断言名带上计数或别的东西，同样按名选对不上（字面标记：改写时同步这里）"
         );
     }
+}
+
+/// `run.cjs` 里不许从计划上读索引（`ix` 只由调用点显式传给 `plannedIds` / `planLine`）。
+/// 审计循环里 makePlanner 给的计划不带索引，从计划上取会让 `--audit` 整条坏；守卫是源码钉、不执行脚本，钉的是写法。
+#[test]
+fn ui_verify_plans_do_not_carry_the_index() {
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    let reads: Vec<usize> = run
+        .match_indices(".ix")
+        .filter(|(at, _)| {
+            !run[..*at].ends_with('.')
+                && !run[*at + 3..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+        .map(|(at, _)| run[..at].matches('\n').count() + 1)
+        .collect();
+    assert!(
+        reads.is_empty(),
+        "run.cjs 里计划对象不带索引——不许从计划上读 ix（索引显式传给 plannedIds / planLine）；读的行：{reads:?}（字面标记：改写时同步这里）"
+    );
 }
 
 /// 归档面的前后端常量同源、死路退役：「已应用」的前端常量须与

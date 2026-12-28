@@ -788,7 +788,7 @@ function resolve(ix, opt, suite) {
   }
   if (problems.length) throw new UsageError(problems.join("\n"));
   const plan = makePlanner(ix)([...roots]);
-  return { ...plan, ix, exact: [...picked], regexes: opt.only.map((re) => ({ re, rx: onlyRegex(re, opt.ignoreCase) })), roots: [...roots] };
+  return { ...plan, exact: [...picked], regexes: opt.only.map((re) => ({ re, rx: onlyRegex(re, opt.ignoreCase) })), roots: [...roots] };
 }
 
 /** 一个套件跑一遍：自己的 serve、自己的结果与调度器；filter 为 null = 全量。收尾断言归开那个页面键的单元。
@@ -865,19 +865,19 @@ async function runSuite({ browser, chromium, bin, work, form, suite, staticDir, 
 }
 
 /** 计划里的单元按索引 units 的声明序列出——它就是执行序（makeUnits 按套件调用序执行，#static 的条目在最前）。
- *  索引显式传：筛选的计划带着它（resolve 的返回值），审计循环里 makePlanner 给的计划不带。 */
+ *  索引显式传：计划对象不带索引——调用点给（守卫 ui_verify_plans_do_not_carry_the_index 钉着 run.cjs 里没有对它的属性读取）。 */
 function plannedIds(plan, ix) {
   return ix.units.filter((u) => plan.run.has(u.id)).map((u) => u.id);
 }
 
 /** 筛选那一行（跑批与 --list 同一句式）：选中的根、带上的前置有几个（整台的台内场景算台的一部分，不算前置）、其中整台几个；
- *  单元按执行序列。 */
-function planLine(p) {
-  const kids = p.ix.units.filter((u) => p.whole.has(u.parent)).map((u) => u.id);
+ *  单元按执行序列。索引与 plannedIds 同一个契约：显式传。 */
+function planLine(p, ix) {
+  const kids = ix.units.filter((u) => p.whole.has(u.parent)).map((u) => u.id);
   const carried = [...p.run].filter((id) => !p.roots.includes(id) && !kids.includes(id)).length;
   const whole = p.whole.size ? `，其中整台 ${p.whole.size} 个` : "";
   const paren = carried ? `（含前置 ${carried} 个${whole}）` : whole ? `（整台 ${p.whole.size} 个）` : "";
-  return `选中 ${p.roots.length} 个单元、${p.exact.length} 条断言 → 执行 ${p.run.size} 个单元${paren}：${plannedIds(p, p.ix).join(" ")}`;
+  return `选中 ${p.roots.length} 个单元、${p.exact.length} 条断言 → 执行 ${p.run.size} 个单元${paren}：${plannedIds(p, ix).join(" ")}`;
 }
 
 /** --list：按索引列单元与断言名；带了筛选就标出命中与执行计划。 */
@@ -887,7 +887,7 @@ function printIndex(ix, opt, file) {
     `\n== 索引：${file}（写于 ${new Date(ix.generatedAt).toLocaleString("zh-CN", { hour12: false })}；` +
       `源文件指纹相符；那次全量${ix.allPass ? "全绿" : "有红"}）==`,
   );
-  if (picked) console.log(`== 筛选：${planLine(picked)} ==`);
+  if (picked) console.log(`== 筛选：${planLine(picked, ix)} ==`);
   for (const u of ix.units) {
     const names = ix.names.filter((_, i) => ix.owner[i] === u.id);
     const mark = !picked ? "" : picked.whole.has(u.id) ? " → 整台" : picked.run.has(u.id) ? " → 执行" : "（跳过）";
@@ -1015,7 +1015,7 @@ async function main() {
       }
       for (const suite of suites) {
         const head = `== [${FORM_LABEL[form]}] ${SUITE_LABEL[suite]} ==`;
-        console.log(plans[suite] ? `\n== 筛选：${planLine(plans[suite])} ==\n${head}` : `\n${head}`);
+        console.log(plans[suite] ? `\n== 筛选：${planLine(plans[suite], indexes[suite])} ==\n${head}` : `\n${head}`);
         const common = { browser, chromium, bin, work, form, suite, staticDir, sandboxInfo };
         if (opt.audit) {
           // 隔离自检：逐个单元按「只选它」算计划，另起 serve 从建数据跑一遍，与索引里的断言名序列逐位比
