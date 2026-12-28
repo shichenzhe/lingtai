@@ -976,6 +976,8 @@ The full suite is a pre-push and cross-crate gate, not a per-batch step: a batch
 
 A fix round re-runs only what the fix touches: docs → nothing; tests → those test targets; production code → that crate. A tip that moved does not restart a mutation check from baseline.
 
+Mutation checks and the final review stay inside this table (settled 2026-12-28 — both had grown beyond it): a mutation check covers the assertions this batch added or rewrote; mutations carried over from earlier batches run only when this batch changed the product code or the fixture they depend on, and the batch spec names them and why. The whole-branch final review covers this batch's own commits and is dispatched only on the trigger row above — there is no accumulate-several-batches final review.
+
 What one full run costs (2026-12-22, rollback-reembed tip, host load1 190.91 at launch): 643 s — about 287 s of compile and link, 320 s of test execution across 103 binaries, 35 s for examples / clippy / fmt. No single case takes minutes; the slowest binaries are the `lingtai_store` unit tests (45 s / 308 cases), `pg_facade` (33 s / 21), `mcp_stateless` (23 s / 21) and `rollback_reembed` (21 s / 7). By crate: lingtai-server about 100 s, lingtai-memory 80 s, lingtai-cli 47 s, lingtai-store 45 s, lingtai-dream 26 s.
 
 Build caches: one worktree and one `CARGO_TARGET_DIR` for the whole batch chain (about 35 GB; prune when it passes about 60 GB) instead of one pair per batch.
