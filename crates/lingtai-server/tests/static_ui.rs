@@ -3833,7 +3833,7 @@ fn a_shell_refreshes_on_return() {
     );
     // 结论只在回调里读：再探那一环之前不出现 face 这个标识符（换名字在链外先读一次也红；selfFace / probeSelfFace 是别的标识符），
     // 回调体的第一条语句就是取结论。先剔注释再判（与 NA-2 同一个口径）：注释里提到 face、回调开头挂一句说明都不算
-    let identity_code = blank_js_comments(&identity);
+    let identity_code = blank_js_comments(identity);
     const THEN_LINE: &str = ".then(({ face: now, profile: p }) => {\n";
     let then_at = identity_code
         .find(THEN_LINE)
