@@ -27,7 +27,7 @@ const dialogShape = (page, sel) =>
   }, sel);
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, shots, check, newPage, api, allow4xx, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401 } = ctx;
+  const { browser, base, boot, shots, check, newPage, api, allow4xx, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, scene } = ctx;
 
   /** 登录后的页面：?token= 换 cookie，再等指定元素出现。 */
   const openApp = async (key, url, waitSel) => {
@@ -58,7 +58,7 @@ module.exports = async (ctx) => {
   };
 
   // ---- A. 标准弹框（用户页：新建 / 行内校验 / 重名 / 密钥 / 确认） ----
-  {
+  await scene("console-modal", [], async () => {
     const page = await openApp("console-modal", "/app/users", "#btn-new");
     let userPosts = 0;
     page.on("request", (r) => {
@@ -201,10 +201,10 @@ module.exports = async (ctx) => {
       (await api("/api/users")).json.some((u) => u.username === "erin"),
     );
     await page.context().close();
-  }
+  });
   // ---- B. 范围友好显示：线值 personal:x / team:x / project:x 一律显示
   // 「个人：姓名」「团队：名称」「项目：名称」，线值进悬停提示与详情 code 位 ----
-  {
+  await scene("console-scope", [], async () => {
     // 建数据：带名称的团队与项目 + 三个范围各一条记忆 + 带姓名的用户
     for (const [path, body] of [
       ["/api/teams", { code: "demo", name: "演示团队" }],
@@ -352,9 +352,9 @@ module.exports = async (ctx) => {
       JSON.stringify(aclOpts),
     );
     await page.context().close();
-  }
+  });
   // ---- C. 记忆写入面：置信度由服务端判定，界面不给手填 ----
-  {
+  await scene("console-compose", [], async () => {
     // 在册但还没有数据的团队——新建记忆时也要能选到它的范围
     const seed = await api("/api/teams", { method: "POST", body: JSON.stringify({ code: "empty", name: "空团队" }) });
     if (seed.status >= 300) throw new Error("seed team failed " + seed.status + " " + seed.text);
@@ -400,10 +400,10 @@ module.exports = async (ctx) => {
     const editNames = await page.evaluate(() => [...document.querySelectorAll("#lt-modal-form [data-field]")].map((f) => f.dataset.field));
     check("编辑记忆：表单不再提供置信度输入", !editNames.includes("confidence"), editNames.join(","));
     await page.context().close();
-  }
+  });
 
   // ---- D. 团队·项目：新建 / 编辑信息 / 批量成员 / 项目归属 / 删除 ----
-  {
+  await scene("console-teams", ["console-modal", "console-scope"], async () => {
     for (const u of ["frank", "grace"]) {
       const r = await api("/api/users", {
         method: "POST", body: JSON.stringify({ username: u, is_admin: false, display_name: `姓名${u}` }),
@@ -728,12 +728,12 @@ module.exports = async (ctx) => {
     );
     await page.screenshot({ path: path.join(shots, "console-teams.png"), fullPage: true });
     await page.context().close();
-  }
+  });
   // ---- D2. 团队页：结构 / 布局 / 交互回归 ----
   // 这一节锁的是「功能能用、但呈现层坏掉」的那类缺陷：团队视图多出一张常驻
   // 骨架卡、未归属视图有死按钮、项目表操作列被裁、窄屏溢出、勾选与搜索丢焦点、
   // 时间列是 UTC、天花板 409 甩原始英文、网址不记状态——源码标记断言看不见。
-  {
+  await scene("console-teams-2", [], async () => {
     const must = (r, what) => {
       if (r.status >= 300) throw new Error(`seed failed ${what} ${r.status} ${r.text}`);
     };
@@ -1310,9 +1310,9 @@ module.exports = async (ctx) => {
       JSON.stringify(forbidden),
     );
     await p2.context().close();
-  }
+  });
   // ---- E. 订阅：事件类型是可搜索多选（服务端目录单源，带中文名称） ----
-  {
+  await scene("console-webhooks", [], async () => {
     const page = await openApp("console-webhooks", "/app/webhooks", "#btn-new");
     const bodies = [];
     page.on("request", (r) => {
@@ -1403,10 +1403,10 @@ module.exports = async (ctx) => {
       JSON.stringify([pre, saved]),
     );
     await page.context().close();
-  }
+  });
 
   // ---- F. 审计事件：类型给中文标题，筛选条件不中英混排 ----
-  {
+  await scene("console-audit", ["console-scope"], async () => {
     const page = await openApp("console-audit", "/app/audit", "#toolbar");
     const read = () =>
       page.evaluate(() => {
@@ -1472,10 +1472,10 @@ module.exports = async (ctx) => {
     check("审计事件：展开行可见载荷", /team/.test(detail), detail.slice(0, 80));
     await page.screenshot({ path: path.join(shots, "console-audit.png"), fullPage: true });
     await page.context().close();
-  }
+  });
 
   // ---- G. 导出：范围用勾选（可搜索多选），不再手敲线值 ----
-  {
+  await scene("console-export", ["console-scope"], async () => {
     const page = await openApp("console-export", "/app/export", "#export-form");
     const opts = await page.evaluate(() => [...document.querySelectorAll('#export-form [data-multi="scope"] .lt-multi-opt')].map((o) => [
       o.querySelector(".lb").textContent.trim(), o.querySelector("input").value,
@@ -1506,10 +1506,10 @@ module.exports = async (ctx) => {
       JSON.stringify([qs.get("scope"), md.split("\n").slice(0, 6)]),
     );
     await page.context().close();
-  }
+  });
 
   // ---- H. 系统设置：模型接入在界面配置（页签 / 存库、加密、脱敏、即时生效） ----
-  {
+  await scene("console-settings", [], async () => {
     const page = await openApp("console-settings", "/app/settings", "#settings [data-slot]");
     const puts = [], tests = [];
     page.on("request", (r) => {
@@ -1893,10 +1893,10 @@ module.exports = async (ctx) => {
     await new Promise((r) => rerankFake.close(r));
     await page.screenshot({ path: path.join(shots, "console-settings.png"), fullPage: true });
     await page.context().close();
-  }
+  });
 
   // ---- I. 其余模块的表单弹框同一套规范（交接单：新建 / 改派） ----
-  {
+  await scene("console-handoff", [], async () => {
     const page = await openApp("console-handoff", "/app/handoffs", "#btn-new");
     let posts = 0;
     page.on("request", (r) => {
@@ -1931,9 +1931,9 @@ module.exports = async (ctx) => {
     await page.click("#lt-modal-form .lt-modal-close");
     await page.waitForFunction(() => !document.querySelector("#lt-modal-form[open]"));
     await page.context().close();
-  }
+  });
   // ---- J. 人读姓名与原文可读性：所有者 / 收发人显示姓名；超管可读他人底账行 ----
-  {
+  await scene("console-people", [], async () => {
     // 建号（带姓名）→ 以其身份落一条底账 → 超管自己落一条、发给 TA 一张交接单
     const seed = async (path, opts, token) => {
       const r = await api(path, opts, token);
@@ -2094,9 +2094,9 @@ module.exports = async (ctx) => {
       JSON.stringify(fromName),
     );
     await danaPage.context().close();
-  }
+  });
   // ---- K. 溯源指针链接：记忆详情页 → 会话详情页（指针径带 owner=范围所有者） ----
-  {
+  await scene("console-pointer", ["console-people"], async () => {
     const me = (await api("/api/me/profile")).json.username;
     const pointer = `lt:t:mac-1:sess-admin-1:${"a".repeat(16)}`;
     // 写面不收 `lt:` 打头的条目：400、文案点名条目
@@ -2177,11 +2177,11 @@ module.exports = async (ctx) => {
       JSON.stringify({ path: shown2.path, owner: shown2.owner }),
     );
     await page2.context().close();
-  }
+  });
 
   // ---- 审计摘要的治理位：两个应用类型的摘要把目标置顶位与
   // 知情位前置，再是提案与目标的短 id；存量事件（没有知情位键）不出知情 tag ----
-  {
+  await scene("console-audit-brief", [], async () => {
     const mkRow = async (title) => {
       const r = await api("/api/memories", {
         method: "POST",
@@ -2272,11 +2272,11 @@ module.exports = async (ctx) => {
     check("审计摘要：存量应用事件（载荷没有知情位键）——摘要不出任何知情 tag、短 id 照旧",
       legacyDone && legacy.tags.length === 0 && legacy.code.join() === pb.code.join(), JSON.stringify(legacy));
     await page.context().close();
-  }
+  });
   // ---- 审计摘要的回滚分支：回滚落的 memories.rolled_back 在审计页有本地化标题，
   // 摘要是记忆的短 id 加回滚到的版本号与状态变化（两语）；状态名认不得的线值
   // 回落原样（不落原型链） ----
-  {
+  await scene("console-audit-rollback", [], async () => {
     const title = "审计摘要 · 回滚";
     const r = await api("/api/memories", {
       method: "POST",
@@ -2351,12 +2351,12 @@ module.exports = async (ctx) => {
     check("审计摘要：状态名认不得的线值回落原样——改写成 constructor 的 from_status 显示线值本身，不出函数源码",
       oddShown && odd === `${short} Rolled back to v2: constructor → Active`, odd);
     await page.context().close();
-  }
+  });
   // ---- L0. 列表页接共用加载助手（页面套件「列表页接共用加载助手」那一段的镜像，挑三条）：用户页首次加载答 500 的空态、
   // 非超管打开用户页的真实 403、记忆页重取失败留旧行 ----
   // 修前：首次加载失败停在骨架上（只有横幅）、403 与 500 不分家；重读先画骨架。只读不建数据（另建一个非超管账号）。
   // 放在详情页加载段之前：那一段建的账号与吊销令牌的动作不扰动它，它也不扰动前面按条数立的断言
-  {
+  await scene("console-list-load", ["console-scope"], async () => {
     const lv = (page) => page.evaluate(() => ({
       empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
       skeleton: document.querySelectorAll("#page-body .skeleton").length,
@@ -2426,13 +2426,13 @@ module.exports = async (ctx) => {
         false, `夹具没建起来：建号答 ${ida.status}`);
     }
     await other.context().close();
-  }
+  });
 
   // ---- L. 详情页加载：三个姊妹详情页首次加载失败 / 没带定位参数出空态；重读失败留旧行、重取不画骨架；行读答 401 跳转前画面不动 ----
   // 修前：首次加载失败停在骨架上（只有横幅）、没带定位参数时页面主体空白、动作之后的重读失败同样停在骨架上；
   // 会话详情页对指针缺行（端点答 200 + status=missing）照常渲染一张空卡片。放在套件末尾——本段建的用户 /
   // 交接单 / 会话与撤单、吊销令牌的动作不扰动前面按条数立的断言
-  {
+  await scene("console-detail-load", [], async () => {
     const seed = async (p, opts) => {
       const r = await api(p, opts);
       if (r.status >= 300) throw new Error(`seed ${p} failed ${r.status} ${r.text}`);
@@ -2733,5 +2733,5 @@ module.exports = async (ctx) => {
     check("en：详情页首次加载 500 的空态是「Failed to load」",
       enSettled && en.empty === "Failed to load", JSON.stringify({ settled: enSettled, ...en }));
     await page.context().close();
-  }
+  });
 };

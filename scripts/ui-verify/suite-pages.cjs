@@ -33,44 +33,46 @@ const cyState = (page) =>
   });
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf, errors } = ctx;
+  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf, errors, scene, stage } = ctx;
 
   // ---- A. 未登录面 ----
-  const r0 = await fetch(base + "/login", { redirect: "manual" });
-  check(
-    "GET /login 未配置 LDAP → 303",
-    r0.status === 303,
-    `status=${r0.status} location=${r0.headers.get("location")}`,
-  );
-  check(
-    "GET /login 分流目标 = /app/login?notice=token",
-    r0.headers.get("location") === "/app/login?notice=token",
-  );
-  for (const p of ["/graph", "/graph/entities", "/ui/export", "/ui/export/download", "/review", "/memories/01AAAA"]) {
-    const r = await api(p);
-    check(`退役路由 ${p} → 404`, r.status === 404, `status=${r.status}`);
-  }
-  // 记忆图谱数据面须是路由层 404（响应体为空）——处理器若还在，答的是带 JSON 的 404
-  for (const p of ["/api/graph", "/api/graph?seed=01AAAAAAAAAAAAAAAAAAAAAAAA"]) {
-    const r = await api(p);
+  await scene("a-unauth", [], async () => {
+    const r0 = await fetch(base + "/login", { redirect: "manual" });
     check(
-      `退役路由 ${p} → 404 空体`,
-      r.status === 404 && r.text === "",
-      `status=${r.status} body=${JSON.stringify(r.text).slice(0, 80)}`,
+      "GET /login 未配置 LDAP → 303",
+      r0.status === 303,
+      `status=${r0.status} location=${r0.headers.get("location")}`,
     );
-  }
-  {
-    const r = await fetch(base + "/app/graph");
-    check("退役页 /app/graph → 404", r.status === 404, `status=${r.status}`);
-  }
-  for (const p of ["/app/export"]) {
-    const r = await fetch(base + p);
     check(
-      `静态页 ${p} → 200 html`,
-      r.status === 200 && (r.headers.get("content-type") || "").includes("text/html"),
+      "GET /login 分流目标 = /app/login?notice=token",
+      r0.headers.get("location") === "/app/login?notice=token",
     );
-  }
-  {
+    for (const p of ["/graph", "/graph/entities", "/ui/export", "/ui/export/download", "/review", "/memories/01AAAA"]) {
+      const r = await api(p);
+      check(`退役路由 ${p} → 404`, r.status === 404, `status=${r.status}`);
+    }
+    // 记忆图谱数据面须是路由层 404（响应体为空）——处理器若还在，答的是带 JSON 的 404
+    for (const p of ["/api/graph", "/api/graph?seed=01AAAAAAAAAAAAAAAAAAAAAAAA"]) {
+      const r = await api(p);
+      check(
+        `退役路由 ${p} → 404 空体`,
+        r.status === 404 && r.text === "",
+        `status=${r.status} body=${JSON.stringify(r.text).slice(0, 80)}`,
+      );
+    }
+    {
+      const r = await fetch(base + "/app/graph");
+      check("退役页 /app/graph → 404", r.status === 404, `status=${r.status}`);
+    }
+    for (const p of ["/app/export"]) {
+      const r = await fetch(base + p);
+      check(
+        `静态页 ${p} → 200 html`,
+        r.status === 200 && (r.headers.get("content-type") || "").includes("text/html"),
+      );
+    }
+  });
+  await scene("login-notice", [], async () => {
     const page = await newPage(browser, "login");
     await page.goto(base + "/login");
     await page.waitForSelector("#notice", { state: "visible" });
@@ -102,7 +104,7 @@ module.exports = async (ctx) => {
     check("登录提示态（en）：无 zh 残留", !/鉴权|浏览器|请求头/.test(en));
     await page.screenshot({ path: path.join(shots, "login-notice-en.png"), fullPage: true });
     await page.context().close();
-  }
+  });
 
   // ---- 建数据：S（标题含 HTML 字符）与另三条记忆；bob 普通账号、root 超管账号 ----
   // 两个账号都用 POST /api/users 建（有 users 表行）；bootstrap 身份没有
@@ -143,7 +145,7 @@ module.exports = async (ctx) => {
   // 修前：首次加载失败停在骨架上（只有横幅）；每次重读都先画骨架——旧内容闪掉；读答 401 时横幅先出「未登录」再跳走；
   // 检索换词时上一个词的命中先清空。同样放在存量流程之前（理由见下一段）。读数是页面级的：骨架与转圈在 #page-body 里数，
   // 空态只认 #page-body 的直接子元素（卡片里嵌套的空态不算），行数是表格的 tbody 行、命中数是检索结果卡
-  {
+  await stage("list-load", [], async (scene) => {
     const lpage = await newPage(browser, "list-load");
     await lpage.goto(base + `/?token=${rootTok}`);
     await lpage.waitForSelector(".lt-sider nav");
@@ -192,36 +194,38 @@ module.exports = async (ctx) => {
     // L1 首次加载答 500：页面主体是「加载失败」的空态——不是骨架、不是各页的「暂无」；原因在顶部横幅里。
     // 首次加载的失败一律用 failGets（一条路径上的 GET 全改写）：有的路径一个页面上读两次（init 的身份探测、
     // 侧栏角标），failNext 只改写下一次，改写到的未必是页面主读
-    for (const [name, route, main, allow] of LISTS) {
-      allow4xx.add(allow);
-      const undo = await failGets(lpage, main, 500, "list load probe");
-      await lpage.goto(base + route);
-      const seen = await waitBanner(lpage, "list load probe");
-      const v = await lv(lpage);
-      await drain(lpage);
-      await undo();
-      allow4xx.delete(allow);
-      check(`列表页首次加载答 500：${name}——页面主体是「加载失败」的空态（不是骨架、不是「暂无」），原因在顶部横幅里`,
-        seen && v.empty === "加载失败" && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 500 list load probe",
-        JSON.stringify({ seen, ...v }));
-    }
-    // L2 首次加载答 403（改写）：空态说「无权查看」——有没有登录身份不改变结果，不说「加载失败」；原因在顶部横幅里
-    for (const [name, route, main, allow] of LISTS) {
-      allow4xx.add(allow);
-      const undo = await failGets(lpage, main, 403, "list denied probe");
-      await lpage.goto(base + route);
-      const seen = await waitBanner(lpage, "list denied probe");
-      const v = await lv(lpage);
-      await drain(lpage);
-      await undo();
-      allow4xx.delete(allow);
-      check(`列表页首次加载答 403：${name}——空态说「无权查看」（不说「加载失败」）、骨架不在，原因在顶部横幅里`,
-        seen && v.empty === "无权查看" && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 403 list denied probe",
-        JSON.stringify({ seen, ...v }));
-    }
+    await scene("list-first-load", [], async () => {
+      for (const [name, route, main, allow] of LISTS) {
+        allow4xx.add(allow);
+        const undo = await failGets(lpage, main, 500, "list load probe");
+        await lpage.goto(base + route);
+        const seen = await waitBanner(lpage, "list load probe");
+        const v = await lv(lpage);
+        await drain(lpage);
+        await undo();
+        allow4xx.delete(allow);
+        check(`列表页首次加载答 500：${name}——页面主体是「加载失败」的空态（不是骨架、不是「暂无」），原因在顶部横幅里`,
+          seen && v.empty === "加载失败" && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 500 list load probe",
+          JSON.stringify({ seen, ...v }));
+      }
+      // L2 首次加载答 403（改写）：空态说「无权查看」——有没有登录身份不改变结果，不说「加载失败」；原因在顶部横幅里
+      for (const [name, route, main, allow] of LISTS) {
+        allow4xx.add(allow);
+        const undo = await failGets(lpage, main, 403, "list denied probe");
+        await lpage.goto(base + route);
+        const seen = await waitBanner(lpage, "list denied probe");
+        const v = await lv(lpage);
+        await drain(lpage);
+        await undo();
+        allow4xx.delete(allow);
+        check(`列表页首次加载答 403：${name}——空态说「无权查看」（不说「加载失败」）、骨架不在，原因在顶部横幅里`,
+          seen && v.empty === "无权查看" && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 403 list denied probe",
+          JSON.stringify({ seen, ...v }));
+      }
+    });
     // L2 真实的 403：普通用户的会话打开只有超管能读的五页（页面路由本身答 200、读答 403）——空态同说「无权查看」，
     // 服务端原话在顶部横幅里
-    {
+    await scene("list-load-403", [], async () => {
       const bobPage = await newPage(browser, "list-load-403");
       await bobPage.goto(base + `/?token=${bobTok}`);
       await bobPage.waitForSelector(".lt-sider nav");
@@ -245,9 +249,9 @@ module.exports = async (ctx) => {
           JSON.stringify({ settled: got, ...v }));
       }
       await bobPage.context().close();
-    }
+    });
     // L3 首次加载答 404：列表没有「未找到」这一态——同样说「加载失败」
-    {
+    await scene("list-load-404", [], async () => {
       allow4xx.add("/api/users");
       const undo = await failGets(lpage, "/api/users", 404, "list gone probe");
       await lpage.goto(base + "/app/users");
@@ -259,7 +263,7 @@ module.exports = async (ctx) => {
       check("列表页首次加载答 404：users——列表没有「未找到」这一态，空态同说「加载失败」，原因在顶部横幅里",
         seen && v.empty === "加载失败" && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 404 list gone probe",
         JSON.stringify({ seen, ...v }));
-    }
+    });
 
     // 下面几段的数据：检索只出启用态记忆，而 mk 经 REST save 落 pending——单独建一条并批准；会话 / 交接单两页各种一行，
     // 重取留旧行的断言要有行可留
@@ -291,113 +295,117 @@ module.exports = async (ctx) => {
     const brief = (v) => ({ rows: v.rows, hits: v.hits, empty: v.empty, skeleton: v.skeleton, refetch: v.refetch, busy: v.busy, banner: v.banner });
 
     // L4 重取留旧内容：重读被扣住时旧内容留在屏上（不是骨架），页面主体带重取遮罩与 aria-busy，没有横幅；放行之后遮罩撤掉、内容照旧
-    for (const [name, route, form, main] of FORMS) {
-      await lpage.goto(base + route);
-      const ready = await lvLoaded(lpage);
-      await drain(lpage);
-      const before = await lv(lpage);
-      const hold = await holdNext(lpage, main);
-      await submit(form);
-      const held = await until(() => hold.gate.held);
-      const during = await lv(lpage);
-      hold.gate.release();
-      const settled = await lvQuiet(lpage);
-      await drain(lpage);
-      const after = await lv(lpage);
-      await hold.undo();
-      check(`列表页重取：${name}——重读被扣住时旧内容留在屏上（不是骨架），页面主体带重取遮罩与 aria-busy，没有横幅；放行之后遮罩撤掉、内容照旧`,
-        ready && before.skeleton === 0 && held && during.skeleton === 0 && during.spinmask === 0 && during.refetch && during.busy === "true"
-          && same(during, before) && during.banner === "none"
-          && settled && !after.refetch && after.busy === null && after.skeleton === 0 && after.spinmask === 0 && same(after, before) && after.banner === "none",
-        JSON.stringify({ ready, held, settled, before: brief(before), during, after: brief(after) }));
-    }
-    // L5 重取失败留旧内容：旧内容留在屏上（行数不变、没有骨架、空态没变），原因在顶部横幅里
-    for (const [name, route, form, main, allow] of FORMS) {
-      await lpage.goto(base + route);
-      const ready = await lvLoaded(lpage);
-      await drain(lpage);
-      const before = await lv(lpage);
-      allow4xx.add(allow);
-      const undo = await failNext(lpage, main, 500, "list reload probe");
-      await submit(form);
-      const seen = await waitBanner(lpage, "list reload probe");
-      const v = await lv(lpage);
-      await drain(lpage);
-      await undo();
-      allow4xx.delete(allow);
-      check(`列表页重取失败：${name}——旧内容留在屏上（行数不变、没有骨架、空态没变），原因在顶部横幅里`,
-        ready && before.skeleton === 0 && seen && v.skeleton === 0 && v.spinmask === 0 && same(v, before) && !v.refetch && v.busy === null
-          && v.banner === "flex" && v.bannerText === "HTTP 500 list reload probe",
-        JSON.stringify({ ready, seen, before: brief(before), ...v }));
-    }
-    // L5 的另一半：重取答 403 而页面有旧行——不说「无权查看」顶掉旧行，旧行留着，原因在顶部横幅里
-    {
-      await lpage.goto(base + "/app/memories");
-      const ready = await lvLoaded(lpage);
-      await drain(lpage);
-      const before = await lv(lpage);
-      allow4xx.add("/api/memories");
-      const undo = await failNext(lpage, /\/api\/memories\?/, 403, "list reload denied probe");
-      await submit("#filter-form");
-      const seen = await waitBanner(lpage, "list reload denied probe");
-      const v = await lv(lpage);
-      await drain(lpage);
-      await undo();
-      allow4xx.delete("/api/memories");
-      check("列表页重取失败：memories 重取答 403——旧行留着（不出「无权查看」的空态、没有骨架），原因在顶部横幅里",
-        ready && before.rows > 0 && seen && v.rows === before.rows && v.skeleton === 0 && v.spinmask === 0 && v.empty === before.empty
-          && v.banner === "flex" && v.bannerText === "HTTP 403 list reload denied probe",
-        JSON.stringify({ ready, seen, before: brief(before), ...v }));
-    }
+    await scene("list-refetch", [], async () => {
+      for (const [name, route, form, main] of FORMS) {
+        await lpage.goto(base + route);
+        const ready = await lvLoaded(lpage);
+        await drain(lpage);
+        const before = await lv(lpage);
+        const hold = await holdNext(lpage, main);
+        await submit(form);
+        const held = await until(() => hold.gate.held);
+        const during = await lv(lpage);
+        hold.gate.release();
+        const settled = await lvQuiet(lpage);
+        await drain(lpage);
+        const after = await lv(lpage);
+        await hold.undo();
+        check(`列表页重取：${name}——重读被扣住时旧内容留在屏上（不是骨架），页面主体带重取遮罩与 aria-busy，没有横幅；放行之后遮罩撤掉、内容照旧`,
+          ready && before.skeleton === 0 && held && during.skeleton === 0 && during.spinmask === 0 && during.refetch && during.busy === "true"
+            && same(during, before) && during.banner === "none"
+            && settled && !after.refetch && after.busy === null && after.skeleton === 0 && after.spinmask === 0 && same(after, before) && after.banner === "none",
+          JSON.stringify({ ready, held, settled, before: brief(before), during, after: brief(after) }));
+      }
+      // L5 重取失败留旧内容：旧内容留在屏上（行数不变、没有骨架、空态没变），原因在顶部横幅里
+      for (const [name, route, form, main, allow] of FORMS) {
+        await lpage.goto(base + route);
+        const ready = await lvLoaded(lpage);
+        await drain(lpage);
+        const before = await lv(lpage);
+        allow4xx.add(allow);
+        const undo = await failNext(lpage, main, 500, "list reload probe");
+        await submit(form);
+        const seen = await waitBanner(lpage, "list reload probe");
+        const v = await lv(lpage);
+        await drain(lpage);
+        await undo();
+        allow4xx.delete(allow);
+        check(`列表页重取失败：${name}——旧内容留在屏上（行数不变、没有骨架、空态没变），原因在顶部横幅里`,
+          ready && before.skeleton === 0 && seen && v.skeleton === 0 && v.spinmask === 0 && same(v, before) && !v.refetch && v.busy === null
+            && v.banner === "flex" && v.bannerText === "HTTP 500 list reload probe",
+          JSON.stringify({ ready, seen, before: brief(before), ...v }));
+      }
+      // L5 的另一半：重取答 403 而页面有旧行——不说「无权查看」顶掉旧行，旧行留着，原因在顶部横幅里
+      {
+        await lpage.goto(base + "/app/memories");
+        const ready = await lvLoaded(lpage);
+        await drain(lpage);
+        const before = await lv(lpage);
+        allow4xx.add("/api/memories");
+        const undo = await failNext(lpage, /\/api\/memories\?/, 403, "list reload denied probe");
+        await submit("#filter-form");
+        const seen = await waitBanner(lpage, "list reload denied probe");
+        const v = await lv(lpage);
+        await drain(lpage);
+        await undo();
+        allow4xx.delete("/api/memories");
+        check("列表页重取失败：memories 重取答 403——旧行留着（不出「无权查看」的空态、没有骨架），原因在顶部横幅里",
+          ready && before.rows > 0 && seen && v.rows === before.rows && v.skeleton === 0 && v.spinmask === 0 && v.empty === before.empty
+            && v.banner === "flex" && v.bannerText === "HTTP 403 list reload denied probe",
+          JSON.stringify({ ready, seen, before: brief(before), ...v }));
+      }
+    });
 
     // L6 重取答 401：页面有旧内容——跳转之前旧内容留在屏上（带重取遮罩），不出空态、不出横幅；随后落到登录页。
     // 画面取自卸载前的快照；每条流程末尾带着令牌回应用，下一条接着用这个页面
-    for (const [name, route, form, main, allow] of [FORMS[0], FORMS[5]]) {
-      await lpage.goto(base + route);
-      const ready = await lvLoaded(lpage);
-      await drain(lpage);
-      const before = await lv(lpage);
-      allow4xx.add(allow);
-      const run = await through401(lpage, main, () => submit(form), { reenter: rootTok });
-      allow4xx.delete(allow);
-      check(`列表页重取答 401：${name}——跳转之前旧内容留在屏上（带重取遮罩）、不出空态、不出横幅；随后落到登录页`,
-        ready && run.landed && !!run.snap && run.snap.path === new URL(route, base).pathname
-          && run.snap.rows === before.rows && run.snap.hits === before.hits && run.snap.skeleton === 0
-          && run.snap.empty === null && run.snap.refetch && run.snap.banner === "none",
-        JSON.stringify({ ready, before: brief(before), ...run }));
-    }
-    // L7 首次加载答 401：三种渲染形态各一页——跳转之前的画面不出空态也不出横幅（骨架留着）；随后落到登录页。
-    // 检索页的主读带查询串——改写用正则（glob 里的 ? 是单字符通配，字符串路径匹配不到它）
-    for (const [name, path, allow, route] of [
-      ["users", "/api/users", "/api/users", "/app/users"],
-      ["profile", "/api/me/tokens", "/api/me/tokens", "/app/profile"],
-      ["search", /\/api\/search\?/, "/api/search", `/app/search?q=${encodeURIComponent("列表页")}`],
-    ]) {
-      allow4xx.add(allow);
-      const run = await through401(lpage, path, () => lpage.goto(base + route), { reenter: rootTok });
-      allow4xx.delete(allow);
-      check(`列表页首次加载答 401：${name}——跳转之前的画面不出「加载失败」也不出横幅（骨架留着）；随后落到登录页`,
-        run.landed && !!run.snap && run.snap.path === new URL(route, base).pathname
-          && run.snap.skeleton > 0 && run.snap.empty === null && run.snap.banner === "none",
-        JSON.stringify(run));
-    }
+    await scene("list-read-401", [], async () => {
+      for (const [name, route, form, main, allow] of [FORMS[0], FORMS[5]]) {
+        await lpage.goto(base + route);
+        const ready = await lvLoaded(lpage);
+        await drain(lpage);
+        const before = await lv(lpage);
+        allow4xx.add(allow);
+        const run = await through401(lpage, main, () => submit(form), { reenter: rootTok });
+        allow4xx.delete(allow);
+        check(`列表页重取答 401：${name}——跳转之前旧内容留在屏上（带重取遮罩）、不出空态、不出横幅；随后落到登录页`,
+          ready && run.landed && !!run.snap && run.snap.path === new URL(route, base).pathname
+            && run.snap.rows === before.rows && run.snap.hits === before.hits && run.snap.skeleton === 0
+            && run.snap.empty === null && run.snap.refetch && run.snap.banner === "none",
+          JSON.stringify({ ready, before: brief(before), ...run }));
+      }
+      // L7 首次加载答 401：三种渲染形态各一页——跳转之前的画面不出空态也不出横幅（骨架留着）；随后落到登录页。
+      // 检索页的主读带查询串——改写用正则（glob 里的 ? 是单字符通配，字符串路径匹配不到它）
+      for (const [name, path, allow, route] of [
+        ["users", "/api/users", "/api/users", "/app/users"],
+        ["profile", "/api/me/tokens", "/api/me/tokens", "/app/profile"],
+        ["search", /\/api\/search\?/, "/api/search", `/app/search?q=${encodeURIComponent("列表页")}`],
+      ]) {
+        allow4xx.add(allow);
+        const run = await through401(lpage, path, () => lpage.goto(base + route), { reenter: rootTok });
+        allow4xx.delete(allow);
+        check(`列表页首次加载答 401：${name}——跳转之前的画面不出「加载失败」也不出横幅（骨架留着）；随后落到登录页`,
+          run.landed && !!run.snap && run.snap.path === new URL(route, base).pathname
+            && run.snap.skeleton > 0 && run.snap.empty === null && run.snap.banner === "none",
+          JSON.stringify(run));
+      }
 
-    // 夹具自检：上面五条流程（L6 两条、L7 三条）各在这个页面上留下一条读答 401 的请求——页面不读响应体就跳登录页，它等不到
-    // 结束事件；页面跳登录页的那次跨文档导航要把在途账整个划掉（修前这五条一直积到这儿），否则这个页面之后每次 drain 都等满上限（每次白等 5 秒）
-    {
-      const t0 = Date.now();
-      const settled = await drain(lpage);
-      check("夹具：读答 401 跳转登录页的流程之后 drain 落定——不为旧文档留下的请求等满上限",
-        settled === true,
-        JSON.stringify({ settled, ms: Date.now() - t0 }));
-    }
+      // 夹具自检：上面五条流程（L6 两条、L7 三条）各在这个页面上留下一条读答 401 的请求——页面不读响应体就跳登录页，它等不到
+      // 结束事件；页面跳登录页的那次跨文档导航要把在途账整个划掉（修前这五条一直积到这儿），否则这个页面之后每次 drain 都等满上限（每次白等 5 秒）
+      {
+        const t0 = Date.now();
+        const settled = await drain(lpage);
+        check("夹具：读答 401 跳转登录页的流程之后 drain 落定——不为旧文档留下的请求等满上限",
+          settled === true,
+          JSON.stringify({ settled, ms: Date.now() - t0 }));
+      }
+    });
 
     // 同一轮三条读都答 401（会话列表页首次加载：主读 /api/transcripts、外壳的在册用户 /api/users 与同事姓名 /api/me/peers）：
     // 去登录只发起一次——卸载前对话框恰弹一次；在途的身份面探共用——档案读恰一次（基线：没有这一步）。跳转被拦下时文档留着，
     // 三条读的错都是「正在跳登录」：画面停在骨架上，不出空态、不出横幅。另开一个页面——对话框登记在当前文档上，不能留给后面的流程
     // 不靠时序：探针那条档案读也扣住——三条读的结束事件都到齐（页面里三次 on401 都已走到现探）、现探确已被扣住之后才放行它。
     // 探在途期间在途位不清，后到的 401 只能共用它；档案读的计数器在三条读被扣住之后就挂上（建文档那一探已落定，不进读数）
-    {
+    await scene("dedupe-401", [], async () => {
       const dpage = await newPage(browser, "dedupe-401");
       await dpage.goto(base + `/?token=${rootTok}`);
       await dpage.waitForSelector(".lt-sider nav");
@@ -449,12 +457,12 @@ module.exports = async (ctx) => {
           && frame.skeleton > 0 && frame.empty === null && frame.banner === "none",
         JSON.stringify({ held, settled: ended.n, failed: ended.failed, probed, dialog, came, profiles, path, ...frame }));
       await dpage.context().close();
-    }
+    });
 
     // 探针违约（契约：探针不得 reject）：把探针换成 reject 的那一种，同一份文档里读答 401——违约在控制台报出来、这条 401 照旧去登录页
     // （不让编程错误把失效的会话留在原地）。那条报错是本流程预期的：从报错账里摘掉——摘掉的恰一条、打头的文案对得上；账里的其余
     // 交给收尾的「控制台无报错」。页面上下文里 import 到的 api.js 与页面模块是同一个模块实例（地址都不带查询串）
-    {
+    await scene("probe-rejects", [], async () => {
       const gpage = await newPage(browser, "probe-rejects");
       await gpage.goto(base + `/?token=${rootTok}`);
       await gpage.waitForSelector(".lt-sider nav");
@@ -477,12 +485,12 @@ module.exports = async (ctx) => {
         ready && run.landed && reported === 1 && rest.length === 0,
         JSON.stringify({ ready, landed: run.landed, reported, rest: rest.slice(0, 3) }));
       await gpage.context().close();
-    }
+    });
 
     // 探针违约的另一种（契约：落定值须是带 face 字符串的对象）：把探针换成回 undefined 的那一种，同一份文档里读答 401——违约在控制台报出来、
     // 这条 401 照旧去登录页（不让编程错误把失效的会话留在原地）。报错同样从账里摘掉——摘掉的恰一条、打头的文案对得上。
     // 修前红在 landed：on401 里读 undefined 的 face 抛 TypeError，这条 401 既不去登录页、也不按失败落地（抛给调用方）。批 N 三十七级
-    {
+    await scene("probe-malformed", [], async () => {
       const hpage = await newPage(browser, "probe-malformed");
       await hpage.goto(base + `/?token=${rootTok}`);
       await hpage.waitForSelector(".lt-sider nav");
@@ -505,12 +513,12 @@ module.exports = async (ctx) => {
         ready && run.landed && reported === 1 && rest.length === 0,
         JSON.stringify({ ready, landed: run.landed, reported, rest: rest.slice(0, 3) }));
       await hpage.context().close();
-    }
+    });
 
     // L9 检索页首屏（不带 q）：检索框之下是提示卡——不是骨架、不是字面 null（?token= 进来落的就是这一页）。
     // 渲染分叉的三支都以 loadView 回 null 为前提：未检索 → 提示卡 / 无命中 / 有命中；第一支写成空分支的话提示卡的赋值
     // 就落在够不着的一支上，页面主体拼出字面 null——首屏此前没有任何断言盖住
-    {
+    await scene("search-first-screen", [], async () => {
       await lpage.goto(base + "/app/search");
       const ready = await lpage.waitForSelector("#page-body #search-form", { timeout: 8000 }).then(() => true, () => false);
       const v = await lpage.evaluate(() => {
@@ -526,10 +534,10 @@ module.exports = async (ctx) => {
       });
       check("检索页首屏：不带 q 打开时页面主体是提示卡（检索框之下恰一张提示卡、没有骨架与命中），没有字面 null——?token= 进来落的就是这一页",
         ready && v.q === null && v.cards === 1 && v.hint === 1 && v.skeleton === 0 && v.hits === 0 && !v.stray, JSON.stringify({ ready, ...v }));
-    }
+    });
 
     // L8 检索换词：第二个词的重读被扣住时，第一个词的命中留在屏上（遮罩之下，不是骨架）；放行之后换成新结果（无命中）
-    {
+    await scene("search-requery", [], async () => {
       await lpage.goto(base + `/app/search?q=${encodeURIComponent("检索用")}`);
       const ready = await lvLoaded(lpage);
       await drain(lpage);
@@ -550,7 +558,7 @@ module.exports = async (ctx) => {
           && settled && after.hits === 0 && after.skeleton === 0 && after.spinmask === 0 && !after.refetch
           && typeof after.empty === "string" && after.empty.length > 0 && after.banner === "none",
         JSON.stringify({ ready, held, settled, before: brief(before), during, after: brief(after) }));
-    }
+    });
     // ---- 加载助手收尾：重取期间键盘进不来 / 后退或前进回到本页时页面重验 / 401 早退那一帧在恢复时补跑 / 转圈与光标 ----
     // 合成恢复 = 页面上派发带 persisted 的 pageshow（套件缺省的浏览器里 bfcache 是关着的）；真实的往返另起一个浏览器量，排在最后
     const restore = (pg, persisted = true) =>
@@ -610,7 +618,7 @@ module.exports = async (ctx) => {
     // I1 重取期间键盘进不来：筛选提交起重读、重读被扣住——页面主体带 inert：对它里面的按钮 focus() 不生效、从页头按钮起
     // 连按 Tab 焦点不落进去；放行之后 inert 撤掉、聚焦照常。（「原来在里面的焦点被移走」不拿来当断言：重读开头的重渲染
     // 本来就换掉了整个页面主体，里面的控件连同焦点一起没了——修前修后都成立）
-    {
+    await scene("refetch-inert", [], async () => {
       await lpage.goto(base + "/app/memories");
       const ready = await lvLoaded(lpage);
       await drain(lpage);
@@ -635,9 +643,9 @@ module.exports = async (ctx) => {
           && probe.hasStart && probe.startedOutside && !probe.focusInside && probe.tabLandedInside === 0
           && settled && !after.inert && !after.refetch && probeAfter.hasStart && probeAfter.focusInside && after.rows === before.rows && after.banner === "none",
         JSON.stringify({ ready, held, during, probe, settled, after, probeAfter }));
-    }
+    });
     // I1 记忆详情页一条：置顶开关触发重读、行读被扣住——同样的读数（详情页的页头没有按钮时从顶栏的语言按钮起按）
-    {
+    await scene("detail-inert", [], async () => {
       const dpage = await newPage(browser, "detail-inert");
       await dpage.goto(base + `/?token=${rootTok}`);
       await dpage.waitForSelector(".lt-sider nav");
@@ -669,11 +677,11 @@ module.exports = async (ctx) => {
         JSON.stringify({ ready, held, during, probe, settled, after, probeAfter }));
       await api(ivPath, { method: "PATCH", body: JSON.stringify({ pinned: false }) });
       await dpage.context().close();
-    }
+    });
 
     // I2′ 恢复后重验走后台：persisted: false 的 pageshow（首次加载那一次也是它）不起重读；persisted: true 让页面把自己的加载
     // 重跑一遍——重读在后台：扣住期间旧行留在屏上、没有遮罩、不置 inert；放行之后数据没变、页面主体没有重画（打过的标记还在）
-    {
+    await scene("restore-background", [], async () => {
       await lpage.goto(base + "/app/memories");
       const ready = await lvLoaded(lpage);
       await drain(lpage);
@@ -700,10 +708,10 @@ module.exports = async (ctx) => {
           && during.rows === before.rows && markedDuring && stillMarked
           && !after.refetch && !after.inert && after.busy === null && after.rows === before.rows && after.banner === "none",
         JSON.stringify({ ready, quiet, held, gets: gets.n, markedBefore, during, markedDuring, stillMarked, after }));
-    }
+    });
     // I2′ 个人设置页一条 + J1：这一页的 reload 开头有「首次加载先画骨架过身份门」的一步——恢复时的重读是重取，旧档案（编辑表单卡）
     // 留在屏上。重读走后台、不阻塞：输入框里打进去的草稿与焦点都留着、页面主体里的按钮能聚焦；数据没变，放行之后不重画
-    {
+    await scene("profile-restore", [], async () => {
       const ppage = await newPage(browser, "profile-restore");
       await ppage.goto(base + `/?token=${rootTok}`);
       await ppage.waitForSelector(".lt-sider nav");
@@ -792,12 +800,12 @@ module.exports = async (ctx) => {
           && v.banner === "flex" && v.bannerText === "HTTP 500 profile restore probe",
         JSON.stringify({ seen, draftAfter3, ...v }));
       await ppage.context().close();
-    }
+    });
 
     // 实体页几条：展开的行详情不在页面状态里（按需取回、写进当时的占位）。恢复重验走后台、数据没变：那一块不动、详情不重取；
     // 那一行的数据变了、或那一行已不在清单里，落地重画之后照旧：前者重取详情、后者收起占位；用户发起的重读失败收起占位（旧行与横幅照留），后台重验失败时展开的是完整详情卡——留着它、那一块不重画（屏上还是占位的照旧收起）。
     // 实体夹具：team:demo 下两实体一关系（段首直插）。行数只数清单行（tr.rowlink）——详情里还套着别名表与关系表
-    {
+    await scene("entity-restore", [], async () => {
       const entView = (pg) => pg.evaluate(() => {
         const body = document.querySelector("#page-body");
         const tr = document.querySelector("#page-body tr[data-detail]");
@@ -1035,12 +1043,12 @@ module.exports = async (ctx) => {
             && v.spinmask === 0 && !v.refetch && v.banner === "flex",
           JSON.stringify({ ready, sent, held, during, seen, mid, after: v }));
       }
-    }
+    });
 
     // 整分支终审 I-1 的两条 + 用户发起的重读一条：审计页的展开态、统计页 runs 段的展开态与明细缓存都是模块级变量、不在 state 里。
     // 后台重验数据没变时助手不重画——屏上展开着的那一行要与变量一致（点同一行一次即收起）；数据变了才在落地之后收起。
     // 清单读由路由替身应答（审计页 / 统计页的 runs 段在套件里没有可展开的夹具）：两次应答逐字相同 = 数据没变，换了应答 = 数据变了
-    {
+    await scene("audit-stats-restore", [], async () => {
       const rowView = (pg, rowSel) => pg.evaluate((sel) => {
         const body = document.querySelector("#page-body");
         const tr = document.querySelector("#page-body tr[data-detail]");
@@ -1193,11 +1201,11 @@ module.exports = async (ctx) => {
         await detail.undo();
         await stpage.context().close();
       }
-    }
+    });
 
     // I2′ 会话详情页一条 + J7：提炼产出卡是在主卡之后另取的。恢复之后主读重发一次、走后台；数据没变时主卡不重画（打过的标记还在）、
     // 提炼产出不重取（那条读恰 0 次新增）、没有横幅；主读的数据变了才跟着多取一次
-    {
+    await scene("detail-restore", [], async () => {
       const tpage = await newPage(browser, "detail-restore");
       await tpage.goto(base + `/?token=${rootTok}`);
       await tpage.waitForSelector(".lt-sider nav");
@@ -1247,10 +1255,10 @@ module.exports = async (ctx) => {
         !!trId && refetched && gets.n - added === 1 && mainAfter2 && v.skeleton === 0 && !v.refetch && !v.inert && v.banner === "none",
         JSON.stringify({ hasId: !!trId, refetched, added: gets.n - added, mainAfter2, ...v }));
       await tpage.context().close();
-    }
+    });
 
     // J3 memories 一条：后台重验失败不动画面——主读答 500：旧行留着（打过的标记还在、页面主体没有重画）、没有骨架与空态，原因在顶部横幅里
-    {
+    await scene("list-revalidate-fail", [], async () => {
       await lpage.goto(base + "/app/memories");
       const ready = await lvLoaded(lpage);
       await drain(lpage);
@@ -1269,10 +1277,10 @@ module.exports = async (ctx) => {
         ready && markedBefore && seen && stillMarked && v.rows > 0 && v.skeleton === 0 && v.empty === null && !v.refetch && !v.inert
           && v.banner === "flex" && v.bannerText === "HTTP 500 list restore probe",
         JSON.stringify({ ready, markedBefore, seen, stillMarked, ...v }));
-    }
+    });
 
     // J4 后台重验答 401：跳转之前的那一帧——旧行在、没有遮罩、没有横幅（卸载前的快照读出来）；随后落到登录页
-    {
+    await scene("restore-401", [], async () => {
       const upage = await newPage(browser, "restore-401");
       await upage.addInitScript(snapScript());
       await upage.goto(base + `/?token=${rootTok}`);
@@ -1291,11 +1299,11 @@ module.exports = async (ctx) => {
           && !snap.refetch && snap.banner === "none",
         JSON.stringify({ ready, landed: run.landed, snap }));
       await upage.context().close();
-    }
+    });
 
     // I3 401 早退的那一帧在恢复时补跑（合成恢复；真实的往返在下面另一个浏览器上）。跳转被用户中止 = 卸载前对话框弹出即取消，
     // 文档留着。两种帧——首次加载答 401 停在骨架上；重取答 401 停在「旧行加遮罩」上（带 inert）
-    {
+    await scene("unload-401-frames", [], async () => {
       await lpage.goto(base + `/?token=${rootTok}`);
       await lpage.waitForSelector(".lt-sider nav");
       allow4xx.add("/api/users");
@@ -1321,8 +1329,8 @@ module.exports = async (ctx) => {
         held && dialog && skeleton.skeleton > 0 && frame.skeleton > 0 && frame.rows === 0 && frame.empty === null && frame.banner === "none"
           && landed && gets.n === 1 && after.skeleton === 0 && after.rows > 0 && after.banner === "none",
         JSON.stringify({ held, dialog, skeleton, frame, landed, gets: gets.n, after }));
-    }
-    {
+    });
+    await scene("revalidate-401-frames", [], async () => {
       await lpage.goto(base + "/app/memories");
       const ready = await lvLoaded(lpage);
       await drain(lpage);
@@ -1356,12 +1364,12 @@ module.exports = async (ctx) => {
           && during.rows === before.rows && !during.refetch && !during.inert && during.busy === null && during.skeleton === 0
           && gets.n === 1 && stillMarked && after.rows === before.rows && !after.refetch && !after.inert && after.banner === "none",
         JSON.stringify({ ready, dialog, before, frame, markedBefore, held, during, gets: gets.n, stillMarked, after }));
-    }
+    });
 
     // I4 转圈与光标：矮视口（高 160）下的长页面，重读被扣住、滚到页尾——转圈画在伪元素上、固定定位，盒的中心落在视口里；
     // 指针落点（页面主体置 inert 之后命中穿到内容区）上的光标是 progress。夹具前提一并断言：转圈若还按页面主体的盒子居中
     // （改固定定位之前），滚到页尾之后它的中心在视口之外——页面不够长的话两种定位都落在视口里，这条断言分不出来
-    {
+    await scene("list-refetch-view", ["detail-inert"], async () => {
       const spage = await newPage(browser, "list-refetch-view", { viewport: { width: 1280, height: 160 } });
       await spage.goto(base + `/?token=${rootTok}`);
       await spage.waitForSelector(".lt-sider nav");
@@ -1404,7 +1412,7 @@ module.exports = async (ctx) => {
         ready && held && view.height > 600 && view.scrollY > 0 && view.refetch && !!box && centeredInBody < 0
           && cx > 0 && cx < 1280 && cy > 0 && cy < 160 && view.hit?.el === "lt-content" && view.hit?.cursor === "progress",
         JSON.stringify({ ready, held, ...view, 按盒子居中的纵坐标: centeredInBody, spinCenter: box ? [cx, cy] : null }));
-    }
+    });
 
     // 两个浏览器都不经代理（run.cjs 的 NO_PROXY）：系统配了 PAC 而取不到时，完整 Chromium 的首次导航卡在代理解析上。PAC 取得到的
     // 机器上带不带开关导航都通——流程红绿分不出开关在不在，这里读浏览器进程自己的启动参数（Windows 上没有 ps，不出这两条）
@@ -1417,7 +1425,7 @@ module.exports = async (ctx) => {
 
     // 真实的 bfcache 往返（另一个浏览器，见 harness 的 bfcacheBrowser）：列表页 → 离开（整页导航）→ 后退。恢复出来的是离开前的
     // 那份文档（标记变量还在、pageshow.persisted = true），页面自己重验——主读恰重发一次、重验走后台（没有遮罩、不置 inert）、数据没变不重画
-    {
+    await scene("list-bfcache", [], async () => {
       const bfc = await bfcacheBrowser("list-bfcache");
       if (bfc) {
         if (process.platform !== "win32") {
@@ -1571,11 +1579,11 @@ module.exports = async (ctx) => {
           await bfc.close();
         }
       }
-    }
+    });
 
     // J5 记忆详情页的版本对比：展开一行对比之后恢复——数据没变：对比还展开着（页面主体没有重画）；数据变了（REST 取消那一行的置顶）：
     // 落地之后收起。用户发起的重取照旧在重读一开始就收起（详情页重读那一条量的）
-    {
+    await scene("detail-diff-restore", [], async () => {
       const jpage = await newPage(browser, "detail-diff-restore");
       await jpage.goto(base + `/?token=${rootTok}`);
       await jpage.waitForSelector(".lt-sider nav");
@@ -1611,11 +1619,11 @@ module.exports = async (ctx) => {
           && relanded2 && afterOpen === 0 && buttons > 0,
         JSON.stringify({ ready, opened, markedBefore, relanded, sameOpen, stillMarked, toggled, reopened, pin: jPin.status, unpin: unpin.status, relanded2, afterOpen, buttons }));
       await jpage.context().close();
-    }
+    });
 
     // J6 票不漏：检索页带着查询词加载过 → 清空查询词提交（加载函数没走到 load 就返回）→ 恢复不起读；之后用户发起的检索照旧是
     // 前台重取（带遮罩与 inert）——没有被漏下来的票当成后台重验
-    {
+    await scene("search-ticket", [], async () => {
       const spage = await newPage(browser, "search-ticket");
       await spage.goto(base + `/?token=${rootTok}`);
       await spage.waitForSelector(".lt-sider nav");
@@ -1647,12 +1655,12 @@ module.exports = async (ctx) => {
           && !after.refetch && !after.inert && after.banner === "none",
         JSON.stringify({ ready, afterClear, quiet, held, during, after }));
       await spage.context().close();
-    }
+    });
 
     // 十七个接了加载助手的页面各来一遍：加载过 → 给页面主体的第一个元素打标记 → 合成恢复 → 主读恰重发一遍、数据没变、
     // 页面主体没有重画（没有遮罩、不置 inert、没有横幅）。「没变」认的是加载回调返回值的规范化 JSON——哪个页面的返回值里
     // 带着每次都变的字段，这一条就在哪一页红
-    {
+    await scene("shell-return", [], async () => {
       const vRow = await mk("恢复重验 · 十七页");
       const trList = await api("/api/transcripts?limit=5&offset=0");
       const trId = Array.isArray(trList.json) ? trList.json[0]?.id ?? "" : "";
@@ -2566,12 +2574,12 @@ module.exports = async (ctx) => {
       await sd.context().close();
     }
 
-    }
+    });
 
     // K1 助手级时序矩阵（后台重验那一面）：真实浏览器里直接 import common.js 的 load 与 refetchOnReturn——state 与 render 是替身，
     // fn 的完成时刻由测试控制；读的是真实 #page-body 上的遮罩、inert 与真实横幅。宿主用团队页：它的模块不登记 pageshow
     // （登记了的页面，合成恢复时页面自己的处理器会抢票）。登记只有一份、靶子可换——多个替身各登记一次也会互相抢票
-    {
+    await scene("restore-matrix", [], async () => {
       const kpage = await newPage(browser, "restore-matrix");
       await kpage.goto(base + `/?token=${rootTok}`);
       await kpage.waitForSelector(".lt-sider nav");
@@ -2765,12 +2773,12 @@ module.exports = async (ctx) => {
           && J.last === true && J.during?.refetch === true && J.during?.inert === true && J.after?.refetch === false && J.unhandled?.[0] === "加载函数在 load 之前抛出",
         JSON.stringify(kMatrix));
       await kpage.context().close();
-    }
+    });
 
     // K2 助手级时序矩阵（切回本页 / 网络恢复那两个触发面）：宿主、替身与读数口径同 K1——触发用合成事件（覆盖 visibilityState、
     // 派发 visibilitychange / online），陈旧度用页面内包一层的 Date.now 往前拨。草稿那一条这里造不出来（页面内派不出用户的事件），
     // 在 K3 的页面级流程里用 fill 量。读数键 A … O 对应规格 §四 的 K2-1 … K2-10
-    {
+    await scene("visible-matrix", [], async () => {
       const wpage = await newPage(browser, "visible-matrix");
       await wpage.goto(base + `/?token=${rootTok}`);
       await wpage.waitForSelector(".lt-sider nav");
@@ -3068,11 +3076,11 @@ module.exports = async (ctx) => {
           && L.last === true && L.during?.refetch === true && L.during?.inert === true && L.after?.refetch === false,
         JSON.stringify(vMatrix));
       await wpage.context().close();
-    }
+    });
 
     // K3 页面级：草稿让路（检索页的查询框里打着字）、模态框里的输入不算草稿（挂在 body 下）、数据变了落地重画、重验失败画面不动、
     // 首次加载失败的页面自愈。切回 / 网络恢复用合成事件、陈旧度用拨时钟（夹具见上）；草稿走 fill（发的是可信事件）
-    {
+    await scene("visible-others", [], async () => {
       // 检索页：查询框里打着字（没提交）→ 切回、网络恢复都不重验，打进去的字还在；提交之后（查询框随重画换掉）切回照常重验
       const qpage = await newPage(browser, "visible-draft");
       await qpage.goto(base + `/?token=${rootTok}`);
@@ -3211,15 +3219,15 @@ module.exports = async (ctx) => {
           && hv2.empty === null && hv2.skeleton === 0 && hv2.spinmask === 0 && hv2.banner === "none" && !hv2.refetch,
         JSON.stringify({ bootFailed, first: f0v, healed, gets: fgets.n - f0, ...hv2 }));
       await fpage.context().close();
-    }
+    });
 
     await lpage.context().close();
-  }
+  });
 
   // ---- 共用加载助手的重取行为：重取不画骨架 / 行读答 401 跳转前画面不动 / 助手的时序矩阵 ----
   // 放在存量流程之前：实现回退时存量流程会先超时中止（遮罩留下点不到按钮、重读之后的新状态出不来），
   // 放在后面就跑不到。段内的等待都是软等待——条件不成立落在断言上，不让套件异常中止
-  {
+  await scene("detail-reload", [], async () => {
     const dpage = await newPage(browser, "detail-reload");
     await dpage.goto(base + `/?token=${rootTok}`);
     await dpage.waitForSelector(".lt-sider nav");
@@ -3508,10 +3516,10 @@ module.exports = async (ctx) => {
       await drain(mpage);
       await mpage.context().close();
     }
-  }
+  });
 
   // ---- B. 超管：侧栏 / 实体页图区 ----
-  {
+  await scene("super", [], async () => {
     const page = await newPage(browser, "super");
     await page.goto(base + `/?token=${rootTok}`);
     await page.waitForSelector(".lt-sider nav");
@@ -3666,10 +3674,10 @@ module.exports = async (ctx) => {
     check("非法 max_chars → 页内横幅、不发请求", /非负整数/.test(await page.textContent("#lt-alert")));
     await page.screenshot({ path: path.join(shots, "export.png"), fullPage: true });
     await page.context().close();
-  }
+  });
 
   // ---- C2. 置顶面：记忆页开关与筛选 / 详情页开关 / 审核面标记（批 N）----
-  {
+  await scene("pins-archive-review", [], async () => {
     const patchPin = async (id, on) => {
       const r = await api(`/api/memories/${id}`, {
         method: "PATCH",
@@ -6008,10 +6016,10 @@ module.exports = async (ctx) => {
       JSON.stringify(sides));
     await qpage.screenshot({ path: path.join(shots, "pins-queue.png"), fullPage: true });
     await qpage.context().close();
-  }
+  });
 
   // ---- D. 普通用户 bob ----
-  {
+  await scene("bob", [], async () => {
     const page = await newPage(browser, "bob");
     await page.goto(base + `/?token=${bobTok}`);
     await page.waitForSelector(".lt-sider nav");
@@ -6039,10 +6047,10 @@ module.exports = async (ctx) => {
       /403/.test(await page.textContent("#lt-alert")) && page.url().endsWith("/app/export"),
     );
     await page.context().close();
-  }
+  });
 
   // ---- E. 回归：既有页面无 JS 报错且离开骨架态 ----
-  {
+  await scene("regress", [], async () => {
     const page = await newPage(browser, "regress");
     await page.goto(base + `/?token=${rootTok}`);
     await page.waitForSelector(".lt-sider nav");
@@ -6152,12 +6160,12 @@ module.exports = async (ctx) => {
       JSON.stringify(enStat),
     );
     await page.context().close();
-  }
+  });
 
   // ---- F. bootstrap 超管（auth_token，无 users 行）开个人设置页 ----
   // 有效凭据的「我是谁」必须成功：停在原页看说明，不被 401 分流踢去登录
   // 提示页。本段不设 4xx 白名单——/api/me/profile 回 401 即套件转红。
-  {
+  await scene("boot-profile", [], async () => {
     const page = await newPage(browser, "boot-profile");
     await page.goto(base + `/?token=${boot}`);
     await page.waitForSelector(".lt-sider nav");
@@ -6185,13 +6193,13 @@ module.exports = async (ctx) => {
     const en = await note();
     check("en：无档案说明英文", /no profile/.test(en) && !/档案|账号/.test(en), en.slice(0, 80));
     await page.context().close();
-  }
+  });
 
   // ---- F2. 时间显示：绝对时间按浏览器时区换算 ----
   // 服务端时间戳恒 UTC（RFC3339 …Z）；界面上的绝对时间要换算到浏览器时区——
   // 「截 ISO 串」显示的是 UTC 墙钟，比本地慢一个时差。本段把浏览器时区钉在
   // UTC+8、用固定的接口载荷验渲染，读数不依赖本机时区。
-  {
+  await scene("time-local", [], async () => {
     const AT = "2026-06-15T23:30:00.000000000Z"; // UTC 23:30 = 次日 07:30（UTC+8）
     const LOCAL = "2026-06-16 07:30:00";
     const page = await newPage(browser, "time-local", { timezoneId: "Asia/Shanghai" });
@@ -6298,12 +6306,12 @@ module.exports = async (ctx) => {
       JSON.stringify(atCell),
     );
     await page.context().close();
-  }
+  });
 
   // ---- G. 鉴权关闭形态（没配 auth_token）：无登录身份，也就没有自助面 ----
   // /api/me/* 恒 401 是既有契约（本段只对它放行 4xx）；页面须显示说明而不是
   // 被 401 分流踢去 /login——该形态下 /login 是 404，用户会落到空白页。
-  {
+  await scene("authoff", [], async () => {
     await serve.stop();
     serve.authOff = true;
     await serve.start();
@@ -6419,5 +6427,5 @@ module.exports = async (ctx) => {
     }
     await page.context().close();
     allow4xx.delete("/api/me/profile");
-  }
+  });
 };

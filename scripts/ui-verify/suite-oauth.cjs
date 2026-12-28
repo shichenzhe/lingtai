@@ -51,7 +51,7 @@ const settle = (page) =>
   );
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, shots, check, newPage, allow4xx, staticDir } = ctx;
+  const { browser, base, boot, shots, check, newPage, allow4xx, staticDir, scene } = ctx;
   const form = (pairs) => new URLSearchParams(pairs).toString();
 
   // Node 侧请求：手工带 cookie，重定向不跟随（读 3xx 的 Location——页内 fetch
@@ -127,62 +127,67 @@ module.exports = async (ctx) => {
     const carolTok = await mkUser("carol", false);
     const rootTok = await mkUser("root", true);
 
-    // ---- A. HTTP 面 ----
+    // 授权查询串两条（已注册的 client / 未注册的 client）：HTTP 面与后面几个场景共用。场景是闭包，
+    // 声明在场景里的变量出不去，所以这两条留在场景外
     const q = authQuery(evil);
-    let r = await req(`/oauth/authorize?${q}`);
-    check(
-      "匿名 GET /oauth/authorize → 302 /login?next=",
-      r.status === 302 && /^\/login\?next=%2Foauth%2Fauthorize%3F/.test(r.location || ""),
-      `${r.status} ${r.location}`,
-    );
-    // bootstrap cookie 直接经 ?token= 换发拿（HTTP 面不开浏览器页）
-    const ex = await fetch(base + `/?token=${boot}`, { redirect: "manual" });
-    const superCookie = `lingtai_auth=${/lingtai_auth=([^;]+)/.exec(ex.headers.get("set-cookie") || "")?.[1]}`;
-    check("bootstrap ?token= 换 cookie", ex.status === 302 && !superCookie.endsWith("=undefined"), `${ex.status}`);
-    r = await req(`/oauth/authorize?${q}`, { cookie: superCookie });
-    check("超管 cookie GET /oauth/authorize → 303", r.status === 303, `${r.status}`);
-    check("303 目标 = /app/oauth/consent + 原查询串逐字", r.location === `/app/oauth/consent?${q}`, r.location);
-    check("303 响应体不含 HTML", !r.text.includes("<"), r.text.slice(0, 80));
-    r = await req(`/api/oauth/consent?${q}`);
-    check(
-      "匿名 GET /api/oauth/consent → 401 JSON（非 302）",
-      r.status === 401 && r.json?.error === "unauthorized" && !r.location,
-      `${r.status} ${r.text}`,
-    );
-    r = await req(`/api/oauth/consent?${q}`, { cookie: superCookie });
-    check(
-      "超管 GET /api/oauth/consent → 200（client 名原样 JSON、resource null、is_super true）",
-      r.status === 200 && r.json?.client_name === evilName && r.json?.resource === null && r.json?.is_super === true,
-      r.text.slice(0, 160),
-    );
-    check("JSON 响应体不含 HTML 转义残留（名字按原文回）", r.text.includes("<img src=x"), r.text.slice(0, 120));
     const bad = authQuery("01aaaaaaaaaaaaaaaaaaaaaaaa");
-    r = await req(`/api/oauth/consent?${bad}`, { cookie: superCookie });
-    check("未注册 client → 400 中文错误 JSON", r.status === 400 && r.json?.error === "client_id 未知或未注册", r.text);
-    r = await req("/app/oauth/consent");
-    const shell = fs.readFileSync(path.join(staticDir, "html/oauth/consent.html"));
-    check(
-      "匿名 GET /app/oauth/consent → 200，壳页与源码树字节一致",
-      r.status === 200 && /text\/html/.test(r.type || "") && Buffer.compare(Buffer.from(r.text, "utf8"), shell) === 0,
-      `${r.status} ${r.type}`,
-    );
-    r = await req("/app/oauth/consent", { cookie: "lt-lang=en" });
-    check(
-      "en 壳页：title 服务端换译",
-      r.status === 200 && r.text.includes("<title>Authorize · LingTai</title>") && r.text.includes('<html lang="en"'),
-      "",
-    );
-    r = await req("/static/js/oauth-consent.js");
-    check(
-      "/static/js/oauth-consent.js 与源码树字节一致",
-      r.status === 200 && r.text === fs.readFileSync(path.join(staticDir, "js/oauth-consent.js"), "utf8"),
-      `${r.status}`,
-    );
-    r = await req("/static/app.css");
-    check("旧 /static/app.css → 404（已摘线）", r.status === 404, `${r.status}`);
+
+    // ---- A. HTTP 面 ----
+    await scene("oauth-http", [], async () => {
+      let r = await req(`/oauth/authorize?${q}`);
+      check(
+        "匿名 GET /oauth/authorize → 302 /login?next=",
+        r.status === 302 && /^\/login\?next=%2Foauth%2Fauthorize%3F/.test(r.location || ""),
+        `${r.status} ${r.location}`,
+      );
+      // bootstrap cookie 直接经 ?token= 换发拿（HTTP 面不开浏览器页）
+      const ex = await fetch(base + `/?token=${boot}`, { redirect: "manual" });
+      const superCookie = `lingtai_auth=${/lingtai_auth=([^;]+)/.exec(ex.headers.get("set-cookie") || "")?.[1]}`;
+      check("bootstrap ?token= 换 cookie", ex.status === 302 && !superCookie.endsWith("=undefined"), `${ex.status}`);
+      r = await req(`/oauth/authorize?${q}`, { cookie: superCookie });
+      check("超管 cookie GET /oauth/authorize → 303", r.status === 303, `${r.status}`);
+      check("303 目标 = /app/oauth/consent + 原查询串逐字", r.location === `/app/oauth/consent?${q}`, r.location);
+      check("303 响应体不含 HTML", !r.text.includes("<"), r.text.slice(0, 80));
+      r = await req(`/api/oauth/consent?${q}`);
+      check(
+        "匿名 GET /api/oauth/consent → 401 JSON（非 302）",
+        r.status === 401 && r.json?.error === "unauthorized" && !r.location,
+        `${r.status} ${r.text}`,
+      );
+      r = await req(`/api/oauth/consent?${q}`, { cookie: superCookie });
+      check(
+        "超管 GET /api/oauth/consent → 200（client 名原样 JSON、resource null、is_super true）",
+        r.status === 200 && r.json?.client_name === evilName && r.json?.resource === null && r.json?.is_super === true,
+        r.text.slice(0, 160),
+      );
+      check("JSON 响应体不含 HTML 转义残留（名字按原文回）", r.text.includes("<img src=x"), r.text.slice(0, 120));
+      r = await req(`/api/oauth/consent?${bad}`, { cookie: superCookie });
+      check("未注册 client → 400 中文错误 JSON", r.status === 400 && r.json?.error === "client_id 未知或未注册", r.text);
+      r = await req("/app/oauth/consent");
+      const shell = fs.readFileSync(path.join(staticDir, "html/oauth/consent.html"));
+      check(
+        "匿名 GET /app/oauth/consent → 200，壳页与源码树字节一致",
+        r.status === 200 && /text\/html/.test(r.type || "") && Buffer.compare(Buffer.from(r.text, "utf8"), shell) === 0,
+        `${r.status} ${r.type}`,
+      );
+      r = await req("/app/oauth/consent", { cookie: "lt-lang=en" });
+      check(
+        "en 壳页：title 服务端换译",
+        r.status === 200 && r.text.includes("<title>Authorize · LingTai</title>") && r.text.includes('<html lang="en"'),
+        "",
+      );
+      r = await req("/static/js/oauth-consent.js");
+      check(
+        "/static/js/oauth-consent.js 与源码树字节一致",
+        r.status === 200 && r.text === fs.readFileSync(path.join(staticDir, "js/oauth-consent.js"), "utf8"),
+        `${r.status}`,
+      );
+      r = await req("/static/app.css");
+      check("旧 /static/app.css → 404（已摘线）", r.status === 404, `${r.status}`);
+    });
 
     // ---- B. 超管同意（client 名含注入载荷）----
-    {
+    await scene("oauth-super", [], async () => {
       const page = await newPage(browser, "super");
       await login(page, rootTok);
       await page.goto(`${base}/oauth/authorize?${q}`);
@@ -277,10 +282,10 @@ module.exports = async (ctx) => {
         JSON.stringify(claims),
       );
       await page.context().close();
-    }
+    });
 
     // ---- C. 拒绝 ----
-    {
+    await scene("oauth-deny", [], async () => {
       const page = await newPage(browser, "deny");
       await login(page, rootTok);
       const q2 = authQuery(plain);
@@ -300,10 +305,10 @@ module.exports = async (ctx) => {
         page.url().slice(0, 140),
       );
       await page.context().close();
-    }
+    });
 
     // ---- D. 普通用户（非超管）+ resource indicator ----
-    {
+    await scene("oauth-normal", [], async () => {
       const page = await newPage(browser, "normal");
       await login(page, carolTok);
       const q3 = authQuery(plain, { resource: "https://lingtai.test/mcp" });
@@ -318,10 +323,10 @@ module.exports = async (ctx) => {
       check("普通用户：无超管警示横幅", st.alerts.every((a) => !a.shown), JSON.stringify(st.alerts).slice(0, 160));
       check("resource 入隐藏域", st.hidden?.resource === "https://lingtai.test/mcp", JSON.stringify(st.hidden).slice(0, 200));
       await page.context().close();
-    }
+    });
 
     // ---- E. 失效参数 / 无参数（出错不出表单）----
-    {
+    await scene("oauth-invalid", [], async () => {
       const page = await newPage(browser, "invalid");
       await login(page, rootTok);
       allow4xx.add("/api/oauth/consent");
@@ -362,10 +367,10 @@ module.exports = async (ctx) => {
         `overflow=${st3.overflow}`,
       );
       await page.context().close();
-    }
+    });
 
     // ---- F. 英文 ----
-    {
+    await scene("oauth-en", [], async () => {
       const page = await newPage(browser, "en");
       await login(page, rootTok);
       await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
@@ -390,11 +395,11 @@ module.exports = async (ctx) => {
       );
       await page.screenshot({ path: path.join(shots, "consent-en.png"), fullPage: true });
       await page.context().close();
-    }
+    });
 
     // ---- G. 无 JS：壳页给提示，不出表单 ----
     // 登录态靠 ?token= 换 cookie（纯 HTTP 重定向，不需要 JS）
-    {
+    await scene("oauth-nojs", [], async () => {
       const page = await newPage(browser, "nojs", { javaScriptEnabled: false });
       await page.goto(base + `/?token=${boot}`);
       await page.waitForURL((url) => url.pathname === "/app/search", { timeout: 15000 });
@@ -409,11 +414,11 @@ module.exports = async (ctx) => {
       check("无 JS：无表单", (await page.$("form")) === null);
       await page.screenshot({ path: path.join(shots, "consent-nojs.png"), fullPage: true });
       await page.context().close();
-    }
+    });
 
     // ---- H. bootstrap 超管（auth_token，无 users 行）：同意页同样走得通 ----
     // 全程不设 4xx 白名单：有效凭据的 /api/me/profile 须 200（回 401 即转红）
-    {
+    await scene("oauth-bootstrap", [], async () => {
       const page = await newPage(browser, "bootstrap");
       await page.goto(base + `/?token=${boot}`);
       await page.waitForSelector(".lt-sider nav");
@@ -428,10 +433,10 @@ module.exports = async (ctx) => {
       );
       check("bootstrap 超管：表单可见", st.formShown === true);
       await page.context().close();
-    }
+    });
 
     // ---- I. bootstrap-token-only 部署的文档配方：授权 URL 直接附 &token=<bootstrap> ----
-    {
+    await scene("oauth-booturl", [], async () => {
       const page = await newPage(browser, "booturl");
       await page.goto(`${base}/oauth/authorize?${q}&token=${boot}`);
       await settle(page);
@@ -451,7 +456,7 @@ module.exports = async (ctx) => {
         JSON.stringify(st.hidden).slice(0, 160),
       );
       await page.context().close();
-    }
+    });
   } finally {
     cbServer.close();
   }

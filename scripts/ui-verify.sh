@@ -5,8 +5,10 @@
 #
 #   scripts/ui-verify.sh [--form dev|shipped|both] [--suite pages|oauth|console|all]
 #                        [--bin <二进制>] [--build] [--keep]
+#                        [--scene <id>…] [--only <正则>…] [--only-file <文件>…] [--list] [--audit]
 #
-# 退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失（跳过，不算失败）。
+# 退出码：0 全过 / 1 有失败项 / 2 脚本自身异常（含用法错、索引缺失或过期、
+# 选中却没跑到）/ 3 前置缺失（跳过，不算失败）。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 

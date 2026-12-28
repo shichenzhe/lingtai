@@ -6,12 +6,19 @@
 // 两种交付形态各跑一遍——源码树形态（static/ 走磁盘）与发布形态替身
 // （沙箱屏蔽源码树 static/，只靠二进制内嵌副本）：只验前者会漏掉发布
 // 形态的回归。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
+//
+// 只跑指定断言（--scene / --only / --only-file / --list / --audit，docs/testing.md §4.3）：
+// 套件把流程声明成场景（scene——自带文档的一段流程）与台（stage——共用一个作用域的区域，
+// 直写的语句是前置段、进台就跑，台里的场景可单独跳过）；筛选只执行选中的单元与它们
+// 声明的前置。断言名是运行时拼的自由文本，按名选要过「索引」——不带筛选的全量跑写下
+// target/ui-verify/index-<套件>.json（不入库，带套件与 run.cjs 的 sha256；缺失或过期退出码 2）。
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync, execFileSync } = require("node:child_process");
 const { checkScriptSyntax } = require("./syntax-check.cjs");
+const crypto = require("node:crypto");
 
 const EXIT_OK = 0;
 const EXIT_FAIL = 1;
@@ -34,17 +41,29 @@ const SUITE_LABEL = {
 
 const USAGE = `用法：scripts/ui-verify.sh [--form dev|shipped|both] [--suite pages|oauth|console|all]
                        [--bin <二进制>] [--build] [--keep]
+                       [--scene <id>…] [--only <正则>…] [--only-file <文件>…] [--list] [--audit]
   --form    跑哪种交付形态（缺省 macOS 上 both，其余平台 dev——替身依赖 sandbox-exec）
   --suite   pages / oauth / console / all（缺省 all）
   --bin     lingtai 二进制（缺省 <仓库>/target/debug/lingtai）
   --build   先跑 cargo build -p lingtai-cli（改过 Rust 或 static/ 后用：
             发布形态替身验证的是二进制里的内嵌副本）
-  --keep    成功时也保留工作目录（截图与数据；失败时一律保留并打印路径）`;
+  --keep    成功时也保留工作目录（截图与数据；失败时一律保留并打印路径）
+  --scene   只跑指定的场景 / 台（可重复），连同它们声明的前置
+  --only    只跑断言名匹配这个正则的断言所在的单元（可重复；JS 正则；可与 --scene 叠加）
+  --only-file 断言名清单文件：每行一条全名，# 起头与空行不计（变异批把预登记会红的名字写进来）
+  --list    只列索引（单元、断言名、上次的用时），不跑；可叠加 --scene / --only 只列匹配的
+  --audit   隔离自检：逐个单元单独跑（带声明的前置）并与全量读数比对；可叠加 --scene 只查几个
+            筛选、--list 与 --audit 读的是不带筛选参数的全量跑写下的索引
+            （<仓库>/target/ui-verify/index-<套件>.json）；套件或 run.cjs 改过就先全量跑一遍`;
+
+/** 用法 / 参数 / 索引一类的错：退出码 2（脚本自身异常），与「断言红」分开。 */
+class UsageError extends Error {}
 
 function usageExit(msg) {
-  console.error(`${msg}\n\n${USAGE}`);
-  process.exit(EXIT_ERROR);
+  throw new UsageError(msg);
 }
+
+const hasSelection = (opt) => opt.scene.length > 0 || opt.only.length > 0 || opt.onlyFile.length > 0;
 
 function parseArgs(argv) {
   const opt = {
@@ -54,6 +73,11 @@ function parseArgs(argv) {
     build: false,
     keep: false,
     root: null,
+    scene: [],
+    only: [],
+    onlyFile: [],
+    list: false,
+    audit: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -67,10 +91,19 @@ function parseArgs(argv) {
     else if (a === "--build") opt.build = true;
     else if (a === "--keep") opt.keep = true;
     else if (a === "--root") opt.root = val(); // 供 ui-verify.sh 传入
+    else if (a === "--scene") opt.scene.push(val());
+    else if (a === "--only") opt.only.push(val());
+    else if (a === "--only-file") opt.onlyFile.push(val());
+    else if (a === "--list") opt.list = true;
+    else if (a === "--audit") opt.audit = true;
     else usageExit(`未知参数 ${a}`);
   }
   if (!["dev", "shipped", "both"].includes(opt.form)) usageExit(`--form 取值非法：${opt.form}`);
   if (!Object.keys(SUITE_LABEL).concat("all").includes(opt.suite)) usageExit(`--suite 取值非法：${opt.suite}`);
+  if (opt.list && opt.audit) usageExit("--list 与 --audit 不能一起用");
+  if (opt.audit && (opt.only.length || opt.onlyFile.length)) {
+    usageExit("--audit 只能叠加 --scene（按单元查，不按断言名）");
+  }
   return opt;
 }
 
@@ -259,8 +292,10 @@ function isMainDocNavigation(page, r) {
 }
 
 /** 浏览器夹具：建上下文（zh-CN + 记录报错 + 捕获 cytoscape 实例）与 REST 助手。 */
-function makeHarness({ browser, base, check, chromium }) {
+function makeHarness({ browser, base, check, chromium, unitNow = () => null }) {
   const errors = {};
+  /** 页面键 → 开它的单元的 id（收尾断言的归属）。 */
+  const owners = new Map();
   /** 脚本故意触发的负向用例（期望 4xx）路径——不计入「无 4xx」。 */
   const allow4xx = new Set();
   /** 每个页面的在途请求与它最近一次归零的时刻（watch 时建；drain 用）。 */
@@ -345,6 +380,7 @@ function makeHarness({ browser, base, check, chromium }) {
     });
     const page = await ctx.newPage();
     watch(page, (errors[key] = []));
+    owners.set(key, unitNow() ? unitNow().id : null);
     return page;
   }
 
@@ -525,7 +561,319 @@ function makeHarness({ browser, base, check, chromium }) {
     return { landed, snap };
   };
 
-  return { errors, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser, launchArgsOf };
+  return { errors, owners, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser, launchArgsOf };
+}
+
+const STATIC_UNIT = "#static"; // sweepStatic 那两条断言的归属（伪单元：不是套件声明出来的）
+const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+const seconds = (ms) => (Math.round(ms / 100) / 10).toFixed(1);
+
+/** 索引：不带筛选的全量跑写下的「断言名 → 单元」——断言名是运行时拼的自由文本，静态扫源码认不出模板串。
+ *  落 <仓库>/target/ui-verify/index-<套件>.json（不入库），带套件与 run.cjs 的 sha256：对不上就是过期。 */
+function indexPath(root, suite) {
+  return path.join(root, "target", "ui-verify", `index-${suite}.json`);
+}
+
+function sourcePrints(suite) {
+  return {
+    [`suite-${suite}.cjs`]: sha256(fs.readFileSync(path.join(__dirname, `suite-${suite}.cjs`))),
+    "run.cjs": sha256(fs.readFileSync(__filename)),
+  };
+}
+
+function loadIndex(root, suite) {
+  const file = indexPath(root, suite);
+  const how = `先不带筛选参数把这个套件跑一遍：scripts/ui-verify.sh --suite ${suite}`;
+  if (!fs.existsSync(file)) throw new UsageError(`没有 ${suite} 套件的索引（${file}）——${how}`);
+  let ix;
+  try {
+    ix = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    throw new UsageError(`索引不是合法的 JSON（${file}）：${e.message}——删掉它，${how}`);
+  }
+  if (ix.suite !== suite || !Array.isArray(ix.units) || !Array.isArray(ix.names) || !Array.isArray(ix.owner)) {
+    throw new UsageError(`索引的形不对（${file}）——删掉它，${how}`);
+  }
+  for (const [name, got] of Object.entries(sourcePrints(suite))) {
+    if (!ix.sources || ix.sources[name] !== got) {
+      throw new UsageError(`索引过期：${name} 在索引写下之后改过——${how}`);
+    }
+  }
+  return ix;
+}
+
+/** 索引只在「套件没抛错、没有场景外的断言、套件声明过单元」的全量趟之后写。 */
+function writeIndex(root, suite, run) {
+  const units = run.units.map((u) => ({ id: u.id, kind: u.kind, parent: u.parent, needs: u.needs, ms: u.ms, total: u.total }));
+  const owner = run.results.map((r) => r.unit);
+  if (owner.includes(STATIC_UNIT)) units.push({ id: STATIC_UNIT, kind: "scene", parent: null, needs: [], ms: null, total: null });
+  const ix = {
+    suite,
+    generatedAt: new Date().toISOString(),
+    sources: sourcePrints(suite),
+    allPass: run.results.every((r) => r.ok),
+    units,
+    names: run.results.map((r) => r.name),
+    owner,
+  };
+  const file = indexPath(root, suite);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(ix, null, 1) + "\n");
+  fs.renameSync(tmp, file);
+  return file;
+}
+
+/** 场景调度：套件把流程声明成场景（scene——自带文档的一段流程）与台（stage——共用一个作用域的区域：直写的
+ *  语句是前置段、进台就跑，台里的场景可单独跳过）。filter 为 null 时全部照序执行；带了只执行计划里的单元
+ *  （run = 要执行的单元，whole = 整个都跑的台）。声明在执行时核：id 唯一、前置只指向更早声明的单元。 */
+function makeUnits(filter) {
+  const declared = new Map();
+  const stack = [];
+  const current = () => (stack.length ? stack[stack.length - 1] : null);
+  const register = (kind, id, needs, parent) => {
+    if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(id)) {
+      throw new UsageError(`单元 id 只用小写字母、数字与连字符：${id}`);
+    }
+    if (!Array.isArray(needs)) throw new UsageError(`单元 ${id} 的前置要写成数组`);
+    if (declared.has(id)) throw new UsageError(`单元 id 重复：${id}`);
+    for (const n of needs) {
+      if (!declared.has(n)) {
+        throw new UsageError(`单元 ${id} 的前置 ${n} 没有在它之前声明——前置只能指向更早的单元`);
+      }
+    }
+    const u = { id, kind, parent, needs: [...needs], ms: 0, total: 0, nested: 0 };
+    declared.set(id, u);
+    return u;
+  };
+  const execute = async (u, fn, arg) => {
+    if (filter && !filter.run.has(u.id) && !(u.parent && filter.whole.has(u.parent))) return;
+    stack.push(u);
+    const parent = stack.length > 1 ? stack[stack.length - 2] : null;
+    const t0 = Date.now();
+    try {
+      await fn(arg);
+    } finally {
+      const ms = Date.now() - t0;
+      u.total = ms; // 含台内场景
+      u.ms = ms - u.nested; // 只算这个单元自己的语句（台 = 前置段）
+      if (parent) parent.nested += ms;
+      stack.pop();
+    }
+  };
+  return {
+    current,
+    get size() {
+      return declared.size;
+    },
+    list: () => [...declared.values()],
+    scene: (id, needs, fn) => execute(register("scene", id, needs, null), fn),
+    stage: (id, needs, fn) => {
+      const u = register("stage", id, needs, null);
+      return execute(
+        u,
+        fn,
+        (cid, cneeds, cfn) => execute(register("scene", cid, cneeds, u.id), cfn),
+      );
+    },
+  };
+}
+
+/** 计划：根单元 + 传递前置。add = 整份带到（是台就连台内场景一起）；enter = 只进台（跑它的前置段，
+ *  不带动别的台内场景）。 */
+function makePlanner(ix) {
+  const byId = new Map(ix.units.map((u) => [u.id, u]));
+  const run = new Set();
+  const whole = new Set();
+  const entered = new Set();
+  const enter = (id) => {
+    if (entered.has(id)) return;
+    entered.add(id);
+    const u = byId.get(id);
+    run.add(id);
+    if (u.parent) enter(u.parent);
+    for (const n of u.needs) add(n);
+  };
+  const add = (id) => {
+    const u = byId.get(id);
+    if (!u) throw new UsageError(`索引里的前置指向了不存在的单元：${id}`);
+    if (u.kind === "stage" && !whole.has(id)) {
+      whole.add(id);
+      for (const c of ix.units) if (c.parent === id) add(c.id);
+    }
+    enter(id);
+  };
+  return (roots) => {
+    for (const r of roots) add(r);
+    return { run, whole };
+  };
+}
+
+/** 断言名对不上时给提示：与它前缀相同最长的几条（至少 4 个字符）。 */
+function near(names, want) {
+  const score = (n) => {
+    let i = 0;
+    while (i < n.length && i < want.length && n[i] === want[i]) i += 1;
+    return i;
+  };
+  const best = Math.max(0, ...names.map(score));
+  if (best < 4) return "（没有名字相近的断言——用 --list 看全名）";
+  const hits = names.filter((n) => score(n) === best).slice(0, 5);
+  return `（名字最相近的几条：${hits.join(" | ")}）`;
+}
+
+/** 把命令行的筛选解成计划：--scene 的 id、--only-file 的全名、每条 --only 正则都必须命中，否则 UsageError
+ *  （退出码 2，先于起浏览器）。筛选对选中的每个套件都生效——id / 断言名在哪个套件里就配 --suite 点名它。 */
+function resolve(ix, opt, suite) {
+  const byName = new Map();
+  ix.names.forEach((n, i) => {
+    if (byName.has(n)) throw new UsageError(`${suite} 套件的索引里断言名重复：${n}`);
+    byName.set(n, ix.owner[i]);
+  });
+  const problems = [];
+  const roots = new Set();
+  const exact = [];
+  for (const id of opt.scene) {
+    if (ix.units.some((u) => u.id === id)) roots.add(id);
+    else problems.push(`--scene ${id}：${suite} 套件的索引里没有这个单元`);
+  }
+  for (const file of opt.onlyFile) {
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (e) {
+      problems.push(`--only-file ${file} 读不了：${e.message}`);
+      continue;
+    }
+    const lines = text.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+    if (!lines.length) problems.push(`--only-file ${file} 里没有断言名（每行一条全名，# 起头与空行不计）`);
+    exact.push(...lines);
+  }
+  for (const re of opt.only) {
+    let rx;
+    try {
+      rx = new RegExp(re);
+    } catch (e) {
+      problems.push(`--only ${re}：正则不合法（${e.message}）`);
+      continue;
+    }
+    const hit = ix.names.filter((n) => rx.test(n));
+    if (hit.length) exact.push(...hit);
+    else problems.push(`--only ${re}：${suite} 套件里没有断言名匹配`);
+  }
+  const picked = new Set();
+  for (const n of exact) {
+    if (picked.has(n)) continue;
+    picked.add(n);
+    if (byName.has(n)) roots.add(byName.get(n));
+    else problems.push(`断言名对不上：${n}${near(ix.names, n)}`);
+  }
+  if (problems.length) throw new UsageError(problems.join("\n"));
+  const plan = makePlanner(ix)([...roots]);
+  return { ...plan, ix, exact: [...picked], regexes: opt.only.map((re) => ({ re, rx: new RegExp(re) })), roots: [...roots] };
+}
+
+/** 一个套件跑一遍：自己的 serve、自己的结果与调度器；filter 为 null = 全量。收尾断言归开那个页面键的单元。
+ *  quiet = 不逐条打 PASS（隔离自检用：只看红的与每个单元的结论行）。 */
+async function runSuite({ browser, chromium, bin, work, form, suite, staticDir, sandboxInfo, filter, tag, quiet = false }) {
+  const suiteWork = path.join(work, tag ?? `${form}-${suite}`);
+  const shots = path.join(suiteWork, "shots");
+  fs.mkdirSync(shots, { recursive: true });
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const serve = new Serve({
+    bin,
+    work: suiteWork,
+    port,
+    sandbox: form === "shipped" ? sandboxInfo.sb : null,
+    oauth: suite === "oauth",
+  });
+  const results = [];
+  const units = makeUnits(filter);
+  const check = (name, ok, detail = "", unit = units.current()) => {
+    results.push({ name, ok, unit: unit ? unit.id : null });
+    if (!ok || !quiet) console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
+  };
+  const harness = makeHarness({ browser, base, check, chromium, unitNow: units.current });
+  try {
+    await serve.start();
+    if (suite === "pages" && (!filter || filter.run.has(STATIC_UNIT))) {
+      await sweepStatic({
+        base,
+        staticDir,
+        form,
+        check: (name, ok, detail) => check(name, ok, detail, { id: STATIC_UNIT }),
+      });
+    }
+    await require(`./suite-${suite}.cjs`)({
+      ...harness,
+      scene: units.scene,
+      stage: units.stage,
+      browser,
+      base,
+      boot: BOOT,
+      work: suiteWork,
+      shots,
+      serve,
+      staticDir,
+      form,
+    });
+  } catch (e) {
+    if (e instanceof UsageError) throw e;
+    check("脚本执行未抛异常", false, String(e && e.stack || e).slice(0, 400), null);
+  } finally {
+    await serve.stop();
+  }
+  for (const [k, v] of Object.entries(harness.errors)) {
+    const owner = harness.owners.get(k);
+    check(
+      `控制台无报错/无 4xx-5xx（${k}）`,
+      v.length === 0,
+      v.slice(0, 6).join(" | ").slice(0, 600),
+      owner ? { id: owner } : null,
+    );
+  }
+  const thrown = results.some((r) => r.name === "脚本执行未抛异常" && !r.ok);
+  const outside = results.filter((r) => r.unit === null && r.name !== "脚本执行未抛异常");
+  if (!thrown && units.size && outside.length) {
+    check(
+      "断言都在场景 / 台里（场景外的断言恒跑、选不中）",
+      false,
+      outside.map((r) => r.name).slice(0, 8).join(" | "),
+      null,
+    );
+  }
+  return { results, units: units.list(), thrown, outside: outside.length };
+}
+
+/** 筛选那一行（跑批与 --list 同一句式）：选中的根、带上的前置有几个（整台的台内场景算台的一部分，不算前置）、其中整台几个。 */
+function planLine(p) {
+  const kids = p.ix.units.filter((u) => p.whole.has(u.parent)).map((u) => u.id);
+  const carried = [...p.run].filter((id) => !p.roots.includes(id) && !kids.includes(id)).length;
+  const whole = p.whole.size ? `，其中整台 ${p.whole.size} 个` : "";
+  const paren = carried ? `（含前置 ${carried} 个${whole}）` : whole ? `（整台 ${p.whole.size} 个）` : "";
+  return `选中 ${p.roots.length} 个单元、${p.exact.length} 条断言 → 执行 ${p.run.size} 个单元${paren}：${[...p.run].join(" ")}`;
+}
+
+/** --list：按索引列单元与断言名；带了筛选就标出命中与执行计划。 */
+function printIndex(ix, opt, file) {
+  const picked = hasSelection(opt) ? resolve(ix, opt, ix.suite) : null;
+  console.log(
+    `\n== 索引：${file}（写于 ${new Date(ix.generatedAt).toLocaleString("zh-CN", { hour12: false })}；` +
+      `源文件指纹相符；那次全量${ix.allPass ? "全绿" : "有红"}）==`,
+  );
+  if (picked) console.log(`== 筛选：${planLine(picked)} ==`);
+  for (const u of ix.units) {
+    const names = ix.names.filter((_, i) => ix.owner[i] === u.id);
+    const mark = !picked ? "" : picked.whole.has(u.id) ? " → 整台" : picked.run.has(u.id) ? " → 执行" : "（跳过）";
+    const pad = u.parent ? "      " : "    ";
+    const parts = [`断言 ${names.length} 条`];
+    if (u.kind === "stage") parts.push(`前置段 ${seconds(u.ms)} 秒`, `含台内场景 ${seconds(u.total)} 秒`);
+    else if (u.ms !== null) parts.push(`上次 ${seconds(u.ms)} 秒`);
+    console.log(`[${u.kind}] ${u.id}（${parts.join("，")}；前置 ${u.needs.length ? u.needs.join("、") : "无"}）${mark}`);
+    for (const n of names) console.log(`${pad}${picked && picked.exact.includes(n) ? "*" : " "}${n}`);
+  }
+  if (!ix.units.length) console.log("（这个套件还没有声明场景 / 台）");
 }
 
 async function main() {
@@ -534,18 +882,21 @@ async function main() {
   const staticDir = path.join(root, "crates", "lingtai-server", "static");
   if (!fs.existsSync(staticDir)) usageExit(`不在仓库内运行：找不到 ${staticDir}`);
 
-  if (Number.parseInt(process.versions.node, 10) < 18) {
+  const listOnly = opt.list;
+  if (!listOnly && Number.parseInt(process.versions.node, 10) < 18) {
     skip(`需要 Node ≥ 18（用到内置 fetch），当前 ${process.versions.node}`);
   }
   let chromium;
-  try {
-    ({ chromium } = require("playwright-core"));
-  } catch {
-    skip(
-      "未找到 playwright-core。安装：\n" +
-        '  npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium\n' +
-        "装在别处时用环境变量 PLAYWRIGHT_NODE_PATH 指向它所在的 node_modules。",
-    );
+  if (!listOnly) {
+    try {
+      ({ chromium } = require("playwright-core"));
+    } catch {
+      skip(
+        "未找到 playwright-core。安装：\n" +
+          '  npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium\n' +
+          "装在别处时用环境变量 PLAYWRIGHT_NODE_PATH 指向它所在的 node_modules。",
+      );
+    }
   }
 
   // 语法门排在构建之前：坏脚本没必要等 cargo build 跑完再发现
@@ -558,11 +909,15 @@ async function main() {
     if (r.error) skip(`--build 需要 cargo 在 PATH 上（${r.error.code}）`);
     if (r.status !== 0) usageExit(`cargo build 失败（exit ${r.status}）`);
   }
-  if (!fs.existsSync(bin)) {
+  if (!listOnly && !fs.existsSync(bin)) {
     skip(`找不到二进制 ${bin}——加 --build 现场构建，或用 --bin 指定`);
   }
   // all = 磁盘上的全部套件（漏登记会静默少跑——static_ui 守卫逐个对账）
   const suites = opt.suite === "all" ? ["pages", "oauth", "console"] : [opt.suite];
+  if (listOnly) {
+    for (const suite of suites) printIndex(loadIndex(root, suite), opt, indexPath(root, suite));
+    process.exit(EXIT_OK);
+  }
   if (suites.includes("pages") && spawnSync("sqlite3", ["--version"]).status !== 0) {
     skip("页面套件要用 sqlite3 命令直插实体图数据——请先安装 sqlite3");
   }
@@ -588,10 +943,30 @@ async function main() {
     forms.splice(forms.indexOf("shipped"), 1);
   }
 
+  const filtered = !opt.audit && hasSelection(opt);
+  const indexes = {};
+  if (filtered || opt.audit) {
+    for (const suite of suites) indexes[suite] = loadIndex(root, suite);
+  }
+  const plans = {};
+  if (filtered) {
+    for (const suite of suites) plans[suite] = resolve(indexes[suite], opt, suite);
+  } else if (opt.audit) {
+    for (const id of opt.scene) {
+      if (!suites.some((s) => indexes[s].units.some((u) => u.id === id))) {
+        throw new UsageError(`--audit --scene ${id}：选中的套件的索引里都没有这个单元`);
+      }
+    }
+  }
+
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "lingtai-ui-verify-"));
   console.log(`工作目录：${work}`);
   const results = [];
-  const check = (name, ok, detail = "") => {
+  const missing = []; // 选中却没跑到的断言名（或没命中的正则）
+  let auditN = 0;
+  let auditBad = 0;
+  /** 跑批器自己的门（沙箱自检）：不归任何单元。 */
+  const record = (name, ok, detail = "") => {
     results.push({ name, ok });
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
   };
@@ -602,7 +977,7 @@ async function main() {
       if (form === "shipped") {
         sandboxInfo = makeSandbox(work, staticDir);
         console.log(`\n== [${FORM_LABEL[form]}] 沙箱自检 ==`);
-        check(
+        record(
           "发布形态替身：沙箱确实屏蔽了源码树 static/",
           sandboxInfo.effective,
           sandboxInfo.probeErr,
@@ -613,40 +988,59 @@ async function main() {
       }
       for (const suite of suites) {
         console.log(`\n== [${FORM_LABEL[form]}] ${SUITE_LABEL[suite]} ==`);
-        const suiteWork = path.join(work, `${form}-${suite}`);
-        const shots = path.join(suiteWork, "shots");
-        fs.mkdirSync(shots, { recursive: true });
-        const port = await freePort();
-        const base = `http://127.0.0.1:${port}`;
-        const serve = new Serve({
-          bin,
-          work: suiteWork,
-          port,
-          sandbox: form === "shipped" ? sandboxInfo.sb : null,
-          oauth: suite === "oauth",
-        });
-        const harness = makeHarness({ browser, base, check, chromium });
-        try {
-          await serve.start();
-          if (suite === "pages") await sweepStatic({ base, check, staticDir, form });
-          await require(`./suite-${suite}.cjs`)({
-            ...harness,
-            browser,
-            base,
-            boot: BOOT,
-            work: suiteWork,
-            shots,
-            serve,
-            staticDir,
-            form,
-          });
-        } catch (e) {
-          check("脚本执行未抛异常", false, String(e && e.stack || e).slice(0, 400));
-        } finally {
-          await serve.stop();
+        const common = { browser, chromium, bin, work, form, suite, staticDir, sandboxInfo };
+        if (opt.audit) {
+          // 隔离自检：逐个单元按「只选它」算计划，另起 serve 从建数据跑一遍，与索引里的断言名序列逐位比
+          const ix = indexes[suite];
+          const targets = ix.units.filter((u) => !opt.scene.length || opt.scene.includes(u.id));
+          if (!targets.length) console.log("== 这个套件里没有要查的单元 ==");
+          for (const u of targets) {
+            const plan = makePlanner(ix)([u.id]);
+            console.log(`\n-- 审计 ${u.id}：计划 ${[...plan.run].join(" ")} --`);
+            const t0 = Date.now();
+            const run = await runSuite({ ...common, filter: plan, tag: `audit-${form}-${suite}-${u.id}`, quiet: true });
+            const expect = ix.names.filter((_, i) => plan.run.has(ix.owner[i]));
+            const actual = run.results.map((r) => r.name);
+            const red = run.results.filter((r) => !r.ok).map((r) => r.name);
+            const lack = expect.filter((n) => !actual.includes(n));
+            const extra = actual.filter((n) => !expect.includes(n));
+            const order = !lack.length && !extra.length && expect.some((n, i) => n !== actual[i]);
+            auditN += 1;
+            const wall = seconds(Date.now() - t0);
+            if (!lack.length && !extra.length && !order && !red.length) {
+              console.log(`== 审计 ${u.id}：一致（断言 ${actual.length} 条，墙钟 ${wall} 秒）==`);
+              continue;
+            }
+            auditBad += 1;
+            console.log(
+              `== 审计 ${u.id}：不一致（期望 ${expect.length} 条、实跑 ${actual.length} 条；` +
+                `缺 ${lack.length}、多 ${extra.length}${order ? "、次序不同" : ""}、红 ${red.length}）==`,
+            );
+            for (const [what, arr] of [["缺", lack], ["多", extra], ["红", red]]) {
+              for (const n of arr.slice(0, 6)) console.log(`   ${what}：${n}`);
+            }
+          }
+          continue;
         }
-        for (const [k, v] of Object.entries(harness.errors)) {
-          check(`控制台无报错/无 4xx-5xx（${k}）`, v.length === 0, v.slice(0, 6).join(" | ").slice(0, 600));
+        if (plans[suite]) console.log(`== 筛选：${planLine(plans[suite])} ==`);
+        const t0 = Date.now();
+        const run = await runSuite({ ...common, filter: plans[suite] ?? null });
+        for (const r of run.results) results.push({ suite, ...r });
+        if (plans[suite]) {
+          const p = plans[suite];
+          const ran = run.results.map((r) => r.name);
+          for (const n of p.exact) if (!ran.includes(n)) missing.push(n);
+          for (const { re, rx } of p.regexes) {
+            if (!ran.some((n) => rx.test(n))) missing.push(`--only ${re}（匹配的断言一条都没跑到）`);
+          }
+          console.log(
+            `== 筛选读数：实跑断言 ${ran.length} 条，墙钟 ${seconds(Date.now() - t0)} 秒；单元用时 ` +
+              `${run.units.filter((u) => u.ms > 0).map((u) => `${u.id} ${seconds(u.ms)} 秒`).join("、")} ==`,
+          );
+        } else if (run.units.length && !run.thrown && !run.outside) {
+          console.log(`== 索引已更新：${writeIndex(root, suite, run)} ==`);
+        } else if (!run.units.length) {
+          console.log("== 提示：这个套件还没有声明场景 / 台——--scene / --only 选不中它 ==");
         }
       }
     }
@@ -654,14 +1048,36 @@ async function main() {
     await browser.close();
   }
 
+  if (opt.audit) {
+    console.log(`\n== 审计合计：${auditN} 个单元，一致 ${auditN - auditBad}、不一致 ${auditBad} ==`);
+    if (auditBad) {
+      console.log(`工作目录保留：${work}`);
+      process.exit(EXIT_FAIL);
+    }
+    if (opt.keep) {
+      console.log(`工作目录已保留：${work}`);
+    } else {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+    process.exit(EXIT_OK);
+  }
+
   const failed = results.filter((r) => !r.ok);
   const skipped = ["both", "shipped"].includes(opt.form) && !forms.includes("shipped");
   if (skipped) console.log("\n提示：发布形态替身未跑（非 macOS）。");
   console.log(`\n== ${results.length - failed.length}/${results.length} passed ==`);
+  if (missing.length) {
+    console.log("选中却没跑到（套件在那条断言之前中止了，或单元声明与索引对不上）：");
+    for (const m of missing) console.log(`  - ${m}`);
+  }
   if (failed.length) {
     console.log(`失败项（工作目录保留：${work}）：`);
     for (const f of failed) console.log(`  - ${f.name}`);
     process.exit(EXIT_FAIL);
+  }
+  if (missing.length) {
+    console.log(`工作目录保留：${work}`);
+    process.exit(EXIT_ERROR);
   }
   if (opt.keep) {
     console.log(`工作目录已保留：${work}`);
@@ -672,6 +1088,10 @@ async function main() {
 }
 
 main().catch((e) => {
+  if (e instanceof UsageError) {
+    console.error(`${e.message}\n\n${USAGE}`);
+    process.exit(EXIT_ERROR);
+  }
   console.error(`脚本自身异常：${e && e.stack || e}`);
   process.exit(EXIT_ERROR);
 });

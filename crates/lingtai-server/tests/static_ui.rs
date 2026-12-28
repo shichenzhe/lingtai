@@ -2356,6 +2356,75 @@ fn ui_verify_inflight_ledger_is_cleared_when_the_main_document_leaves() {
     );
 }
 
+/// 浏览器级验证的「只跑指定断言」：三份套件里的场景 / 台声明要自洽——id 唯一、前置只
+/// 指向在同一份套件里更早声明的单元；跑批器留着筛子与索引新鲜度的校验。声明写成单行
+/// `await scene("id", ["前置", …], async () => {` / `await stage("id", […], async (scene) => {`
+/// （字面形态：改写法时同步这里）。「断言只许出现在单元里」那一条跑批器跑的时候核。
+#[test]
+fn ui_verify_scene_declarations_are_well_formed() {
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    for marker in [
+        "--scene",
+        "--only-file",
+        "--audit",
+        "--list",
+        "createHash(\"sha256\")",
+    ] {
+        assert!(
+            run.contains(marker),
+            "run.cjs 须留着筛子或索引指纹（字面标记 {marker:?}：改写时同步这里）"
+        );
+    }
+    let decl = Regex::new(
+        r#"^await (scene|stage)\("([a-z0-9-]+)", \[([^\]]*)\], async \((scene)?\) => \{$"#,
+    )
+    .expect("decl regex");
+    let call = Regex::new(r"\b(scene|stage)\(").expect("call regex");
+    for suite in ["pages", "oauth", "console"] {
+        let src = std::fs::read_to_string(format!("../../scripts/ui-verify/suite-{suite}.cjs"))
+            .unwrap_or_else(|e| panic!("suite-{suite}.cjs readable: {e}"));
+        let mut ids: Vec<&str> = Vec::new();
+        let mut calls = 0usize;
+        for (no, raw) in src.lines().enumerate() {
+            let line = raw.trim();
+            if !line.starts_with("//") && call.is_match(line) {
+                calls += 1;
+            }
+            let Some(caps) = decl.captures(line) else {
+                continue;
+            };
+            let id = caps.get(2).expect("id 组").as_str();
+            assert!(
+                ids.iter().all(|x| *x != id),
+                "suite-{suite}.cjs:{} 单元 id 重复：{id}",
+                no + 1
+            );
+            for need in caps
+                .get(3)
+                .expect("前置组")
+                .as_str()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let need = need.trim_matches('"');
+                assert!(
+                    ids.contains(&need),
+                    "suite-{suite}.cjs:{} 单元 {id} 的前置 {need} 没有在它之前声明——前置只能指向更早的单元",
+                    no + 1
+                );
+            }
+            ids.push(id);
+        }
+        assert!(!ids.is_empty(), "suite-{suite}.cjs 须把流程声明成场景 / 台");
+        assert_eq!(
+            ids.len(),
+            calls,
+            "suite-{suite}.cjs 里有不是单行声明写法的 scene( / stage( 调用"
+        );
+    }
+}
+
 /// 归档面的前后端常量同源、死路退役：「已应用」的前端常量须与
 /// `lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED` 逐字一致；归档行的「启用」
 ///（必答 422）不再出现在详情页与文案表里，入口是「恢复」（发既有的回滚端点）。
