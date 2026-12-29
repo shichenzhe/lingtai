@@ -346,7 +346,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 
 - 两缺省都等于既有现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主）。`RUST_LOG` 诊断日志两面保持英文。
 - 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
-- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`；CLI 输出在 `lingtai-cli/locales/cli.yml`。三张字典均有键集守卫锁 zh/en 对齐与键数。
+- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（零新 JS 依赖），`t()` + `{name}` 插值；2026-12-29 起字典表按键首段前缀拆成七个 `static/js/i18n-<域>.js` 片段（admin / common / login / memories / nav / review / teams，各导出 `{ zh, en }`、每键独占一行），入口以 `Object.assign` 合并——重复键在运行时无防护，由键集守卫的「跨片段无重复」钉住；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`；CLI 输出在 `lingtai-cli/locales/cli.yml`。三张字典均有键集守卫锁 zh/en 对齐与键数。
 - **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-types::i18n`——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）
@@ -1537,11 +1537,9 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - PATCH 的 `expires_at` 只能设值或保旧值——没有显式清空（改回永续）的通道；
   - CLI `lingtai memory export` 的目录树只映射 `personal:` / `team:` 两类 scope（`personal/<u>/…`、`team/<name>/…`）；`project:*` 等其余 scope 形态仅 warn 跳过、不导出；
 - **PG 事件写序锁域**（2026-12-23 回滚审计进事务批的整分支终审核出，记档）：事件写序锁是进程级的——`append_event` 与事务内插事件的 fire / ack / 回滚都是先取锁后开事务，罩「ULID 生成 → 提交」整窗。锁域内等行锁只有回滚有上限（事务级 `lock_timeout` 5 秒：行锁被别的会话扣住不放时到点答 500、什么都不写、锁随事务释放）；fire / ack 持锁做的 `UPDATE memories` 等行锁没有上限——一条卡住的行锁（别的会话没提交的事务、半开连接）会让同进程全部事件写入跟着停，直到那把行锁放开或进程重启（连接池没有设 `statement_timeout` / `lock_timeout`）。另两处存量：`purge_user_data` 事务内落 `user.purged` 不取这把锁（「小 id 后提交」的漏投窗口）；api 副本拓扑下各进程各生成各提交——写序锁与单调 ULID 都只到进程级，跨进程的漏投窗口仍在（推断，未实测）。
-- **未关闭挂账**（如实记档；其中事件 payload 解码不对称与 engine.rs 超行数两条已于 2026-12-12 收口——两个事件读面在两后端上一律 fail-closed，七阶段管线移入 `engine/engine_stages.rs`）：
+- **未关闭挂账**（如实记档；其中事件 payload 解码不对称与 engine.rs 超行数两条已于 2026-12-12 收口——两个事件读面在两后端上一律 fail-closed，七阶段管线移入 `engine/engine_stages.rs`；generate.rs 与 i18n.js 两条超行数已于 2026-12-29 收口——generate.rs 生产面留在原处（800 行）、内联测试模块外置到 `generate_tests.rs`，`i18n.js` 改为 44 行合并入口 + 七个 49–529 行的 `i18n-<域>.js` 片段，键集守卫逐片段扫描并钉跨片段键唯一）：
   - 质量审计的 `stale` 维度判据偏弱（首次行为门读数：stale 命中 0/2，trivial 为 2/2）——没有可对照的底账时 stale 是弱判据，这也是该 pass 保持纯读数的原因（decay / quality pass 已退役，本条留作历史）；
   - promote 轮的 on-write cross-check 失败数只走 `tracing::warn`，不进 `dream.promote` payload——无法从 events 回放；
-  - `crates/lingtai-cli/src/cli/commands/generate.rs` 在交接单 Agent 消费面批次后 3667 行，同样超 2000 行硬上限——尚无拆分裁定（把交接单拉取迁出是已记档的后续候选）；
-  - `crates/lingtai-server/static/js/i18n.js`——双语文案字典表，前端唯一超 2000 行硬上限的文件（2026-12-24 实测 2138 行；行数随各批加键、退役键而变，不逐批维护，以 `wc -l` 为准）；按域拆表是已记档的后续候选（2026-12-18）；
   - `GET /api/export` 带 `with_transcripts=1` 时 transcript 部分（原始底账）不受 `scope` 过滤——记忆部分有过滤，transcripts 调用不带 scope；仅超管可用，这是其收敛面；导出页在勾选框旁明示、文件头在附带底账时标注（2026-12-12）；
   - `events` payload 行损坏（只可能来自服务端之外改库——写入方一律经 serde_json 序列化）不再被静默跳过：两个后端上事件读面一律 fail-closed，报错带行 id。修复该行之前，窗口覆盖到它的读方都会卡住：`GET /api/events` 与 `GET /api/audit` 答 500；受影响的 webhook 订阅自己这一轮失败（别的订阅照常投递，它的游标停在该行之前，行修好即恢复）；打开中的 MCP `subscriptions/listen` 流游标不前，按指数退避重试（1 秒起逐跳翻倍到 60 秒——至多每分钟一条 warn）。webhook 按订阅隔离与 listen 读退避已做（2026-12-12）；卡住的读方仍要等该行修好才恢复；
   - 段索引守卫是写入时生效：旧 `-p` 子串规则误排除的会话（如插件名 `my-plugin-w001`）重启后回到 BM25 召回（tantivy 段索引每次打开都按底账重建；pg_search 在 SQL 里过滤），它们的段向量当初没有写入；`backfill_embeddings` 现在也补缺向量的会话段（同一次调用、排在记忆行之后；只扫过得过写入时守卫的行），跑一次就能让这些会话回到向量召回里（2026-12-29 订正——这条原先写「段向量没有回填通道」，2026-12-12）。

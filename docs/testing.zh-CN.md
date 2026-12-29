@@ -1007,7 +1007,7 @@ Webhook 通配订阅按点分界批（2026-12-22）没有跑全量——第一�
 
 ### 4.3 Web UI 浏览器级行为验证（`scripts/ui-verify.sh`）
 
-`test-all` 不执行浏览器——唯一执行的 JS 是跑批器自检 `scripts/ui-verify/run.test.cjs`（手工跑：`node scripts/ui-verify/run.test.cjs`；毫秒到秒级、不起浏览器，缺 node 时 cargo 守卫打印跳过）。其余 cargo 对 `static/` 的守卫都是源码标记断言（路由、标记串、字典键集）。`scripts/ui-verify.sh` 用真浏览器对真 `serve` 进程补上这一面。它**不在** `test-all` 里——工具链是可选依赖，缺失时脚本打印安装指引并以退出码 3 退出（跳过，不算失败）。`--suite all`（缺省）展开为磁盘上的**全部**套件——源码守卫 `ui_verify_all_runs_every_suite_on_disk` 逐个对账，新增套件没登记进 `all` 会红，而不是在 `all` 下被静默少跑。
+`test-all` 不执行浏览器——唯一执行的 JS 是跑批器自检 `scripts/ui-verify/run.test.cjs`（手工跑：`node scripts/ui-verify/run.test.cjs`；毫秒到秒级、不起浏览器，缺 node 时 cargo 守卫打印跳过）。其余 cargo 对 `static/` 的守卫都是源码标记断言（路由、标记串、字典键集），住在 `tests/static_ui.rs` + `tests/static_ui/*.rs`——目标入口文件只是模块清单，助手与用例按域拆在 `static_ui/` 下（2026-12-29 起）。`scripts/ui-verify.sh` 用真浏览器对真 `serve` 进程补上这一面。它**不在** `test-all` 里——工具链是可选依赖，缺失时脚本打印安装指引并以退出码 3 退出（跳过，不算失败）。`--suite all`（缺省）展开为磁盘上的**全部**套件——源码守卫 `ui_verify_all_runs_every_suite_on_disk` 逐个对账，新增套件没登记进 `all` 会红，而不是在 `all` 下被静默少跑。验证脚本（`scripts/ui-verify/suite-*.cjs`）本轮不拆（2026-12-29）；触发拆分的条件：再往单个套件文件里加新台 / 场景导致它超过生产文件同款上限（2000 行），或需要两个以上的人并行改同一份套件。
 
 ```bash
 scripts/ui-verify.sh                     # 两种交付形态 × 三个套件
