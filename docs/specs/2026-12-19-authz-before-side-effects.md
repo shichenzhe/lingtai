@@ -121,3 +121,4 @@
 6. 批 N 七级规格 §七 的七条不变：保留期豁免按 owner 绑定、存量伪造行巡检与批量处置（等裁定）、pending / conflict 画像行口径、画像探测的前缀共享、画像轮探测与更新之间的窄窗、畸形 4+ 段 scope 与精确相等的交互（修法等裁定）、批 N 六级其余条目。
 7. 网关形态若日后带上非超管身份：工具层的 `needs_row_gate` 按身份判、`ScopeGuard::is_privileged` 按守卫判（`RestBackend::scope_guard` 恒回信任态、不读身份），两者会分叉——`memory_get` 会打两次 REST GET（目标行多触一次），判权仍由 REST 面承担、不漏判。要带身份时先让 `scope_guard` 读身份。
 8. 直连提案路径的角色门只判在工具层那次静默读到的 scope 上（`ensure_identity_row` → `propose_*_as` → `gated_target`）；`gated_target` 响读后的复判只覆盖 owner 门。行从调用者有角色的 scope 迁到无角色的 scope 的窄窗（只经 rollback 还原 scope 触达）里，直连形态仍会落提案，REST `row_for_write` 会拒。要补须把守卫带进后端契约（`propose_*_as` 加参数）。
+〔2026-12-29 清账回标：需仓库主人裁定——属收紧鉴权（守卫进后端契约、`propose_*_as` 加参），清账口径下安全类不由批会话自裁（清账台账 #65）。〕

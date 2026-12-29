@@ -18,14 +18,14 @@
 | N42 | 批 N 四十二级已关（规格 2026-12-29-llm-client-timeout-and-backfill-counters） | 5 | 5 | 0 | 0 | `524b2202`（规格 `d095fdd9`） |
 | 核实 | 清账前核实已由别的批次做掉 | 1 | 1 | 0 | 0 | — |
 | ① | hook 投递与采集面 | 6 | 6 | 0 | 0 | `b35d2430` |
-| ② | 向量回填 | 5 | 0 | 0 | 5 | — |
-| ③ | 回滚 / 提案 / 审核面后端 | 12 | 0 | 0 | 12 | — |
+| ② | 向量回填 | 5 | 3 | 0 | 2 | 9998b656（②a：#161 #162 #164）；②b（#180 #160）见下一行 |
+| ③ | 回滚 / 提案 / 审核面后端 | 12 | 0 | 1 | 11 | — |
 | ④ | 审核页 / 详情页 / 列表页前端 | 21 | 1 | 0 | 20 | — |
-| ⑤ | 鉴权 / 网关 / serve | 4 | 1 | 0 | 3 | — |
+| ⑤ | 鉴权 / 网关 / serve | 4 | 1 | 1 | 2 | — |
 | ⑥ | 超限文件拆分与文档过时说法 | 8 | 8 | 0 | 0 | `a883862d` |
 | ⑦ | 测试与验收脚本自身 | 19 | 4 | 6 | 9 | — |
 | ⑧ | 需要真模型评测或实机 | 3 | 0 | 0 | 3 | — |
-| 合计 | — | 84 | 26 | 6 | 52 | — |
+| 合计 | — | 84 | 29 | 8 | 47 | — |
 
 组一行里的「提交」只是该组的头一笔；逐条的提交号在下面各行。
 
@@ -39,7 +39,7 @@
 | 33 | 2026-12-12-code-audit-fixes §十二-观测 | 投递可观测性与入口（/dev/null、--drain rc0、积压年龄、认领租约） | ① | 后台投递进程的 stderr 落 `spool/drain.txt`（0600、超 256 KiB 先截断、打不开退回接空）；每回结束一行读数（有失败 / 残留 / 推迟告警级）；`--drain` 有失败或残留退出码 1；`--status` 与 doctor 显示最旧一条已等多久。认领租约那一点经对码不另做——排他锁本身就是租额，残留认领由下一回开头的 `sweep_claims` 回收 | fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑）；单测钉日志文件的权限 / 追加 / 截断 / 退回、退出码、时长写法 | 已做 |
 | 34 | 2026-12-12-code-audit-fixes §十二-端口 | eval free_port 先占后释竞态致全量门偶发假红 | ① | 换号重试早已有（2026-12-14），这一轮把骨架提成 `retry_on_port_taken`（各次日志尾进最终报错；没走到拉起的失败不按被占重试）并补用例 | `eval/tests/serve_spawn.rs` 新增四条（被占换号、非被占不重试、重试用尽、拉起前失败不重试）；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
 | 61 | 2026-12-19-authz-before-side-effects §七-4 | memory_add 的 sources 参数描述（prompt 面） | ⑤ | — | — | 待做 |
-| 65 | 2026-12-19-authz-before-side-effects §七-8 | 直连提案路径角色门窄窗（gated_target 复判只盖 owner） | ⑤ | — | — | 待做 |
+| 65 | 2026-12-19-authz-before-side-effects §七-8 | 直连提案路径角色门窄窗（gated_target 复判只盖 owner） | ⑤ | 没做。原文：直连提案路径的角色门只判在工具层那次静默读到的 scope 上，`gated_target` 响读后的复判只覆盖 owner 门——行从调用者有角色的 scope 迁到无角色的 scope 的窄窗（只经 rollback 还原 scope 触达）里，直连形态仍会落提案（REST `row_for_write` 会拒）；要补须把守卫带进后端契约（`propose_*_as` 加参数） | — | 没做（需仓库主人裁定：属于收紧鉴权——要把 scope 角色门带进 store 契约（`propose_memory_edit` / `propose_memory_deprecation` 加参），按清账口径安全类不由批会话自裁；窗口只经 rollback 还原 scope 触达） |
 | 69 | 2026-12-20-recency-creation-anchor §七-4 | 缺省 recency 权重未在真实时间结构上量过 | ⑧ | — | — | 待做 |
 | 77 | 2026-12-20-direct-search-quiet-backfill §六-4 | serve 优雅退出等一拍在途回写任务 | ⑤ | — | — | 待做 |
 | 83 | 2026-12-20-review-approve-pinned-precondition §七-1c | 预弹框 GET 无 busy 态 / 无超时 | ④ | — | — | 待做 |
@@ -69,9 +69,9 @@
 | 152 | 2026-12-23-proposal-apply-reembed-order §七-b | 嵌入调用超时不可配 | N42 | 同 #145（同一欠账在两份规格各记一次） | 同 #145 | 已做 |
 | 157 | 2026-12-23-vector-content-hash §七-2 | 可观测性：掉队行数与跳过次数无读数 | N42 | `BackfillReport` 加 `stale` / `skipped` 两键，贯通两个回填 REST 端点、调度器日志（判断抽成 `backfill_round_is_loggable`）与 CLI 解码；`/metrics` 计数与 CLI 摘要行那一半没做，记在批 N 四十二级规格 §七-1 | 矩阵用例（`crates/lingtai-memory/tests/rollback_reembed.rs`，sqlite + PG）与 `serve` 两条用例加断言、调度器纯函数单测；修前红两处是真断言失败（`serve` 两条、会话段的 `[sqlite]` 臂）；变异 MA 5 / MB 7 / MC 9 逐条符合预登记；提交前检查全绿：fmt、clippy（workspace）与受影响 crate 的 `--all-targets` 测试——llm 36 / search 55 / memory 197 / dream 282 / mcp 192 / server 789 / cli 526，失败 0（PG 臂真跑；读数件在控制目录 `cargo-n42-*.out`、`tier-n42-*.out`） | 已做 |
 | 160 | 2026-12-23-vector-content-hash §七-5 | 哈希不记嵌入模型（换模型不能自愈） | ② | — | — | 待做 |
-| 161 | 2026-12-23-vector-content-hash §七-6 | 毒行无退避、无「删了别再试」 | ② | — | — | 待做 |
-| 162 | 2026-12-23-vector-content-hash §七-7 | 回填并发不认领行（三处同跑各嵌一次） | ② | — | — | 待做 |
-| 164 | 2026-12-23-vector-content-hash §七-9 | memory_ids_after 每页从头扫索引（--force 游标） | ② | — | — | 待做 |
+| 161 | 2026-12-23-vector-content-hash §七-6 | 毒行无退避、无「删了别再试」 | ② | 向量回填的毒行按轮退避（进程内账，不落库、不改 schema）。只有「内容被端点拒」——恰 HTTP 400 / 413 / 422 三类——才记账，按 `2^fails − 1` 跳轮（封顶 63），成功即清账、轮末剪掉没再见到的行；端点类失败（宕机 / 超时 / 5xx / 限流 / 鉴权 / 维度守卫）不记账，恢复后下一轮即全部重试；换嵌入模型（`set_embedder`）与手动回填（REST 非 force，`SearchEngine::reset_backoff`）都先清账；同一行被拒不超过 3 次照旧 warn、之后降到 debug；`BackfillReport` 加 `backoff`（REST 响应与调度器日志字段都带上，只有 backoff 的轮不打日志）；强制重嵌（`lingtai embed --force`）是用户的显式动作，不退避。配套：`lingtai-llm` 把嵌入端点非 2xx 的错误类型化（`HttpStatusError`，文案逐字不变） | 矩阵（sqlite + PG 两臂）：修前红 `cargo-g2a-prered.out` 2 / 4（第二回 `(backoff, errors)` 实得 `(0, 2)`，断言失败）；审查后的修复回合新写「端点宕机三回后恢复——下一回立即全部重试」，在收窄前的代码上红 `cargo-g2a-fix1-prered2.out`（实得 `backoff 3`）、修后绿 `cargo-g2a-fix1-post.out` 8 / 0；「换模型清账」同批红绿；`backoff_rounds` 与 `is_content_rejection` 的定值单测（批会话把内容被拒收窄成恰好三类之后 search 58 / 0 重跑）；crate 全量 llm 37 / store 363 / search 58 / memory 203 / server 799 / cli 545，失败 0（PG 臂真跑）；fmt、clippy；变异两条（缺行循环不查账、判定恒真）都红 | 已做 |
+| 162 | 2026-12-23-vector-content-hash §七-7 | 回填并发不认领行（三处同跑各嵌一次） | ② | 回填的进程内单飞：`SearchEngine.backfill_guard`，`backfill_embeddings` / `reembed_step` 开头 `try_lock`，拿不到即答 `busy`（计数全 0；强制重嵌的游标原样回传）；REST 非 force 且 busy → 409 `embed backfill already running`，force 且 busy → 200 带 `busy: true` 与原样 cursor（不 busy 时响应不多键）；CLI `lingtai embed`（带不带 `--force`）撞上都按同一节奏等待——busy / 409 的那一步不计步数、每 2 秒重试、一段连续至多 150 次（约 5 分钟）后报错（`--force` 的报错带续跑点；文案键 `embed.force_waiting` / `embed.force_busy`，键集 88 → 90）；调度器不改 | 矩阵两条（第一条扣在桩上时第二条立即 busy、放行后那一行只嵌一份；扣住的强制重嵌在飞时回填也答 busy）；REST `embed_backfill_is_single_flight_over_rest`（409 正文只有 error 一键、force 的 busy + 原样 cursor、放行后不 busy 的 force 响应没有 `busy` 键）与 `embed_backfill_rest_round_clears_the_backoff_account`（修前红 `cargo-g2a-fix1-rest-prered.out` 0 / 1、修后 `cargo-g2a-fix1-rest-post.out` 4 / 0）；CLI 等待 / 放弃 / 非 409 不等三条（`cargo-g2a-fix1-cli-embed.out` 10 / 0）；修前红 `cargo-g2a-prered.out`（busy 实得 false）；一条既有用例随新行为改了预期——`rollback_reembed.rs` 的 `a_late_reembed_does_not_overwrite_the_newer_contents_vector`（回填与强制重嵌不再可能同时在飞，拆成两段各与内联形态并发，原断言没丢）；并发断言变异三条（回填不取锁、强制重嵌不取锁、REST 不答 409）都红 | 已做 |
+| 164 | 2026-12-23-vector-content-hash §七-9 | memory_ids_after 每页从头扫索引（--force 游标） | ② | 两后端六处游标枚举的谓词从 `(?) IS NULL OR id > ?` 改成恒 `id > ?1`、无游标绑空串（id 是服务端生成的 ULID 不会为空）；SQL 提成同模块的 `pub(crate) const`（实现与守卫共用一份）；新守卫 `crates/lingtai-store/src/sqlite/tests/cursor_plans.rs` 对三条 SQL 各跑 `EXPLAIN QUERY PLAN`——B-tree 行须 `SEARCH … USING [COVERING] INDEX`、vec0 虚表行须约束驱动（索引号非 0） | 守卫对旧 SQL 红 `cargo-g2a-164-prered4.out` 0 / 3（计划行 `SCAN … USING INDEX`）、对新 SQL 绿 `cargo-g2a-164-post2.out` 3 / 0；PG 臂真跑（store 363 / 0）。这条不是 bug 修复，没有先红后绿的行为断言；PG 侧没有既有的 EXPLAIN 用例，没加守卫 | 已做 |
 | 165 | 2026-12-23-vector-content-hash §七-10 | 缺行段条件写跳过无专属用例 | N42 | 补矩阵用例 `a_missing_row_rewritten_during_backfill_is_skipped_not_counted`、`a_segment_gone_while_embedding_is_skipped_not_counted`，另两条「embedder 中途被摘不算」（记忆行与会话段各一） | 修前红是 `[sqlite]` 臂的真断言失败（计成 (1, 0, 1)）；修复回合之后 `rollback_reembed` 16 / 0 / 0（PG 臂真跑）；MC 变异盖住；提交前检查全绿：fmt、clippy（workspace）与受影响 crate 的 `--all-targets` 测试——llm 36 / search 55 / memory 197 / dream 282 / mcp 192 / server 789 / cli 526，失败 0（PG 臂真跑；读数件在控制目录 `cargo-n42-*.out`、`tier-n42-*.out`） | 已做 |
 | 172 | 2026-12-23-vector-content-hash §七-17 | fresh_db 残库不跨进程清 | ⑦ | — | — | 待做 |
 | 173 | 2026-12-23-vector-content-hash §七-18 | 架构文档「段向量没有回填通道」是旧说法 | N42 | `docs/architecture.md` 与 `docs/architecture.zh-CN.md` 的已知边界改口：`backfill_embeddings` 也补缺向量的会话段（只扫过得过写入时守卫的行） | 文档订正脚本：11 个文件、17 处替换 + 7 处插入，锚点逐处核对，落盘后回读 | 已做 |
@@ -79,7 +79,7 @@
 | 175 | 2026-12-23-vector-content-hash §七-20 | new_ulid 同毫秒随机序：存量测试偶发红面 | ⑦ | 记档（无代码改动）：有界普查零发现——按 id 排序的读入口（`memories_without_vector` / `memory_ids_after` / `transcripts_without_vector` / `list_memories_by_source` 与两个 `*_by_ids`）的断言都已先排序再比（`want.sort()` 一类），没有按创建先后写下标的；普查有界，「同一事务批量改 `modified_at` 造成并列」那一类没扫到 | `git grep` 读入口的 `ORDER BY … id ASC` 与 `crates/lingtai-store/src/dual_tests/` 里的 `.sort()` 写法（分析者普查 + 批会话抽核） | 已做（记档：普查零发现，没有可修的点） |
 | 179 | 2026-12-23-rollback-audit-in-transaction §七-3 | 事件写序锁域三处欠账（purge 锁/行锁上限/跨进程） | ③ | — | — | 待做 |
 | 180 | 2026-12-23-rollback-audit-in-transaction §七-4 | rollback_memory 带回旧行 → 省 title/body 未变的嵌入 | ② | — | — | 待做 |
-| 181 | 2026-12-23-rollback-audit-in-transaction §七-5 | 审计姿态两记档点（旁路统一 / 失败可辨） | ③ | — | — | 待做 |
+| 181 | 2026-12-23-rollback-audit-in-transaction §七-5 | 审计姿态两记档点（旁路统一 / 失败可辨） | ③ | 没做。两个记档点是方向性候选、未立项：① 服务层其余旁路审计仍是「写失败仅告警」，与回滚的「同事务、写不进去则失败」并存（发件箱式统一要逐个写面评估代价）；② 审计写失败对管理员是通用 500 `internal error`，受「协议层英文是稳定契约」的既有裁定约束、日后可加 additive code | — | 没做（记档点、未立项：① 逐写面把审计事件收进事务是跨七个写面的事务改动，不在清账的颗粒度里；② 撞 2026-12-11「协议层英文不动」的裁定） |
 | 185 | 2026-12-23-rollback-precondition §七-2 | 保留 reason 结构化标记（回滚 EXISTS 读者跟） | ③ | — | — | 待做 |
 | 186 | 2026-12-23-rollback-precondition §七-3 | 显式 Archived → Active 转移带同款键 | ③ | — | — | 待做 |
 | 191 | 2026-12-23-rollback-precondition §七-8 | 批准面对提案行自身内容的版本前置条件 | ③ | — | — | 待做 |
@@ -125,4 +125,5 @@
 | N42 | `524b2202`（规格 `d095fdd9`） | 规格 `d095fdd9` → T0 + T1 + T2 + T3 一笔；按 12-29 清账口径收（不做独立审查与修复回合，变异批在飞的 MC 九条跑完即止，不跑这一批的全量门与浏览器级全套） |
 | 核实 | — | 批 N 十二级（`38e31a70`）早已做掉；清账时对码核实，本笔只回标 |
 | ① | `b35d2430` | 六条一笔；#146（⑤ 组的条目，与 #129 共用校验器）并入同一笔；不派审查者（不动事务 / 并发 / 鉴权 / 检索可见性），批会话看差异 |
+| ② | 9998b656（②a：#161 #162 #164）；②b（#180 #160）见下一行 | 向量回填分两笔：②a 退避 / 单飞 / 游标（审查者指出退避不区分失败种类，修复回合按失败种类记账）；②b 回滚带回旧行 + 哈希带嵌入模型指纹 |
 | ⑥ | `a883862d` | 七条一笔（三处纯搬移 + 四条文档）；提前到 ② 之前做——后面每批都要改这三个文件；不派审查者 |
