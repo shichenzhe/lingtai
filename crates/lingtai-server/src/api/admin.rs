@@ -6,6 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use lingtai_store::backend::{Role, Visibility};
+use lingtai_types::model::CoreError;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -21,13 +22,20 @@ use super::{error_response, guard_of, system_write_denied, user_mgmt_actor};
 /// backfill 缺省批量（与 CLI `lingtai embed --batch` 缺省一致）。
 const BACKFILL_DEFAULT_BATCH: usize = 32;
 
+/// 另一次回填在本进程内在飞时的 409 文案（协议层英文，`error` 键）。
+const BACKFILL_BUSY: &str = "embed backfill already running";
+
 /// POST /api/admin/embed-backfill[?batch=N]：补齐缺失向量并重算掉队的向量行
 /// （记忆与会话段，幂等），响应 `{"embedded": n, "errors": m, "stale": s,
-/// "skipped": k, "segments_embedded": a, "segment_errors": b}`。未配置
-/// `[llm.embedding]` 时全 0。
+/// "skipped": k, "segments_embedded": a, "segment_errors": b, "backoff": c}`。
+/// 未配置 `[llm.embedding]` 时全 0。
 /// `force=true` 为强制重嵌一步（换嵌入模型后重算已有向量）：每步至多
 /// `batch` 条，响应另带 `cursor`——原样回传即从本步之后续跑，`null` = 全库
 /// 完成；`cursor` 只与 `force` 搭配（单独出现 400）。
+/// 同一进程同一时刻只跑一次回填：另一次在飞时非 `force` 答 409
+/// `embed backfill already running`；`force` 答 200 且带 `"busy": true`
+/// 与原样回传的 `cursor`（客户端等一拍再续跑同一游标）。非 `force` 是手动
+/// 触发：先清引擎的毒行退避账（`SearchEngine::reset_backoff`），毒行这一回就重试。
 /// （embed=writer 裁定）：无 scope 的全库回填以本人
 /// `personal:<user>` 判 writer（[`system_write_denied`]）。
 #[derive(Deserialize)]
@@ -53,22 +61,35 @@ pub(super) async fn embed_backfill(
     let cursor = p.cursor.filter(|c| !c.trim().is_empty());
     let body = if p.force.unwrap_or(false) {
         match st.lt.reembed_step(batch, cursor.as_deref()).await {
-            Ok(step) => serde_json::json!({
-                "embedded": step.report.embedded,
-                "errors": step.report.errors,
-                "stale": step.report.stale,
-                "skipped": step.report.skipped,
-                "segments_embedded": step.report.segments_embedded,
-                "segment_errors": step.report.segment_errors,
-                "cursor": step.cursor,
-            }),
+            Ok(step) => {
+                let mut body = serde_json::json!({
+                    "embedded": step.report.embedded,
+                    "errors": step.report.errors,
+                    "stale": step.report.stale,
+                    "skipped": step.report.skipped,
+                    "segments_embedded": step.report.segments_embedded,
+                    "segment_errors": step.report.segment_errors,
+                    "backoff": step.report.backoff,
+                    "cursor": step.cursor,
+                });
+                // 另一次回填在飞：200 + `busy`（游标已原样回传），客户端等一拍续跑
+                if step.report.busy {
+                    body["busy"] = serde_json::Value::Bool(true);
+                }
+                body
+            }
             Err(e) => return error_response(e),
         }
     } else {
         if cursor.is_some() {
             return invalid_request("cursor requires force=true".into());
         }
+        // 人的显式动作：先清毒行退避账（与 `--force` 不退避同源）；调度器那条路照旧退避
+        st.lt.search.reset_backoff();
         match st.lt.backfill_embeddings(batch).await {
+            Ok(rep) if rep.busy => {
+                return error_response(CoreError::Stale(BACKFILL_BUSY.into()).into());
+            }
             Ok(rep) => serde_json::json!({
                 "embedded": rep.embedded,
                 "errors": rep.errors,
@@ -76,6 +97,7 @@ pub(super) async fn embed_backfill(
                 "skipped": rep.skipped,
                 "segments_embedded": rep.segments_embedded,
                 "segment_errors": rep.segment_errors,
+                "backoff": rep.backoff,
             }),
             Err(e) => return error_response(e),
         }

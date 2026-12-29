@@ -1,6 +1,18 @@
 //! transcripts 域 DAO（pg 侧真体）。镜像：`sqlite/transcripts.rs`
 use super::*;
 
+/// 水位之后未处理转录的枚举 SQL（[`PgStore::unprocessed_transcripts`]）：
+/// `{untrusted_pred}` 按调用面填 `` / ` AND NOT untrusted`（encode false / 导出
+/// true）。游标谓词恒为 `id > $1`、`None` 绑空串——id 是服务端生成的 ULID 不会为
+/// 空，`$1 IS NULL OR` 形态让规划器只能从头扫（`retrieval::MEMORY_IDS_AFTER_SQL`
+/// 同注记）。
+pub(crate) const UNPROCESSED_TRANSCRIPTS_SQL: &str =
+    "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+     untrusted
+     FROM transcripts
+     WHERE id > $1 AND purged_at IS NULL{untrusted_pred}
+     ORDER BY id ASC LIMIT $2";
+
 impl PgStore {
     /// 三态形态的 upsert（时间保真——显式 at 优先于墙钟；trait 唯一
     /// 形态）：`at = Some(RFC3339)` → 事件时间落库（timestamptz 列，
@@ -231,18 +243,13 @@ impl PgStore {
         } else {
             " AND NOT untrusted"
         };
-        let rows = sqlx::query(&format!(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
-             untrusted
-             FROM transcripts
-             WHERE ($1::text IS NULL OR id > $1::text) AND purged_at IS NULL{untrusted_pred}
-             ORDER BY id ASC LIMIT $2",
-        ))
-        .bind(after_id.map(str::to_string))
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("list unprocessed transcripts")?;
+        let rows =
+            sqlx::query(&UNPROCESSED_TRANSCRIPTS_SQL.replace("{untrusted_pred}", untrusted_pred))
+                .bind(after_id.map(str::to_string).unwrap_or_default())
+                .bind(limit as i64)
+                .fetch_all(&self.pool)
+                .await
+                .context("list unprocessed transcripts")?;
         rows.iter().map(row_to_transcript).collect()
     }
 

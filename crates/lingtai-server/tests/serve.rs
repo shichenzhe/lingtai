@@ -2785,6 +2785,210 @@ async fn embed_backfill_force_steps_with_cursor() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// 回填进程内单飞的接口面：第一个请求被嵌入端点扣住期间，第二个非 `force` 的
+/// `POST /api/admin/embed-backfill` 立即 409（`error` = `embed backfill already
+/// running`）；`force=true` 的答 200、`busy == true`、`cursor` 原样回传；放行后
+/// 第一个 200 且响应不多 `busy` 键，端点对那一行只收到一份嵌入请求；之后不再 busy。
+#[tokio::test]
+async fn embed_backfill_is_single_flight_over_rest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// 扣住时长：够第二、第三个请求跑完 handler 即可——只有第一条请求被扣，
+    /// 之后端点立刻回话
+    const HOLD: Duration = Duration::from_secs(2);
+    let dir = DataDir::new();
+    let server = MockServer::start().await;
+    // 端点：记请求数；只有第一条请求按 HOLD 扣住
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_stub = Arc::clone(&hits);
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let first = hits_for_stub.fetch_add(1, Ordering::SeqCst) == 0;
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+                }))
+                .set_delay(if first { HOLD } else { Duration::ZERO })
+        })
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: "personal:hjx".into(),
+        title: Some("单飞回填端点标题".into()),
+        body: "单飞回填端点正文：被扣住的那一行".into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+        pinned: None,
+    })
+    .await
+    .unwrap();
+
+    // 第一个请求：handler 走到端点、被扣住
+    let first = post_json(&app, "/api/admin/embed-backfill", "");
+    tokio::pin!(first);
+    let deadline = Instant::now() + HOLD * 2;
+    while hits.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "仪器：第一个请求没在窗口内打到端点"
+        );
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            out = &mut first => panic!("第一个请求在端点被扣住期间就返回了：{}", out.status()),
+        }
+    }
+
+    // 第二个非 force 请求：立即 409
+    let second = tokio::time::timeout(HOLD, post_json(&app, "/api/admin/embed-backfill", ""))
+        .await
+        .unwrap_or_else(|_| panic!("第二个请求没有立即返回"));
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    let v = json_body(second).await;
+    assert_eq!(v["error"], "embed backfill already running", "{v}");
+    assert_eq!(v.as_object().unwrap().len(), 1, "只有 error 键：{v}");
+
+    // force=true：200、busy、cursor 原样、步计数全 0
+    let forced = tokio::time::timeout(
+        HOLD,
+        post_json(
+            &app,
+            "/api/admin/embed-backfill?force=true&cursor=m%3A01AAA",
+            "",
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("force 请求没有立即返回"));
+    assert_eq!(forced.status(), StatusCode::OK);
+    let v = json_body(forced).await;
+    assert_eq!(v["busy"], true, "{v}");
+    assert_eq!(v["cursor"], "m:01AAA", "游标原样回传：{v}");
+    for key in [
+        "embedded",
+        "errors",
+        "stale",
+        "skipped",
+        "segments_embedded",
+        "segment_errors",
+        "backoff",
+    ] {
+        assert_eq!(v[key], 0, "busy 的步计数全 0：{v}");
+    }
+
+    // 放行：第一个请求照常 200，响应带 backoff 键、不多 busy 键
+    let first = tokio::time::timeout(HOLD * 2, &mut first)
+        .await
+        .unwrap_or_else(|_| panic!("第一个请求没能在扣住窗口内做完"));
+    assert_eq!(first.status(), StatusCode::OK);
+    let v = json_body(first).await;
+    assert_eq!(v["embedded"], 1, "{v}");
+    assert_eq!(v["backoff"], 0, "{v}");
+    assert!(v.get("busy").is_none(), "不 busy 时响应形状不变：{v}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "那一行只有一份嵌入请求");
+
+    // 锁随请求释放：之后不再 busy（非 force 与 force 两个响应都没有 busy 键）
+    let resp = post_json(&app, "/api/admin/embed-backfill", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("busy").is_none(), "{v}");
+    assert_eq!(v["embedded"], 0, "{v}");
+    let resp = post_json(&app, "/api/admin/embed-backfill?force=true", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(
+        v.get("busy").is_none(),
+        "force 且不 busy：响应形状不变：{v}"
+    );
+    assert!(v["cursor"].is_string(), "force 一步照常回游标：{v}");
+    assert_eq!(v["embedded"], 1, "强制重嵌那一步把这一行再嵌一次：{v}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "回填一次 + 强制重嵌一次");
+}
+
+/// 手动回填先清账：毒行（桩答 400——内容被端点拒）失败一回、记账退避之后把桩修好，
+/// 非 force 的 `POST /api/admin/embed-backfill` 是人的显式动作，先清退避账再跑——
+/// `embedded >= 1`、`backoff == 0`（调度器那条路直接调引擎、照旧退避）。
+#[tokio::test]
+async fn embed_backfill_rest_round_clears_the_backoff_account() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = DataDir::new();
+    let server = MockServer::start().await;
+    let poison_on = Arc::new(AtomicBool::new(true));
+    let poison_for_stub = Arc::clone(&poison_on);
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(move |req: &wiremock::Request| {
+            let text = req
+                .body_json::<serde_json::Value>()
+                .expect("嵌入请求体是 JSON")["input"][0]
+                .as_str()
+                .expect("嵌入请求的 input[0] 是字符串")
+                .to_string();
+            if text.contains("被端点拒") && poison_for_stub.load(Ordering::SeqCst) {
+                return ResponseTemplate::new(400).set_body_string(r#"{"error":"invalid input"}"#);
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+            }))
+        })
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    for body in [
+        "清账回填端点正文：被端点拒的那一行",
+        "清账回填端点正文：正常的一行",
+    ] {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some("清账回填端点标题".into()),
+            body: body.into(),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    // 第一回：好行补上、毒行被端点拒（计 errors、记账退避）
+    let resp = post_json(&app, "/api/admin/embed-backfill", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(
+        (
+            v["embedded"].as_u64(),
+            v["errors"].as_u64(),
+            v["backoff"].as_u64()
+        ),
+        (Some(1), Some(1), Some(0)),
+        "{v}"
+    );
+
+    // 把桩修好再手动触发：先清账——毒行这一回就重试成功，不在退避里坐着
+    poison_on.store(false, Ordering::SeqCst);
+    let resp = post_json(&app, "/api/admin/embed-backfill", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 1, "毒行补上：{v}");
+    assert_eq!(v["errors"], 0, "{v}");
+    assert_eq!(v["backoff"], 0, "手动触发先清账：{v}");
+    assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 2);
+}
+
 // ---- M2-10：POST /api/memories/upsert-by-source（watch 跨机同步的哑 upsert）----
 
 /// 当前 epoch + 余量（保证新于测试运行时刻新建条目的 modified_at）。

@@ -1,15 +1,126 @@
 //! 嵌入向量回填：缺行补齐 + 掉队向量重算（[`SearchEngine::backfill_embeddings`]，
 //! 体自 engine.rs 平移并扩到会话段）与强制重嵌
-//! （[`SearchEngine::reembed_step`]）；共享引擎模块私有面。
+//! （[`SearchEngine::reembed_step`]）；共享引擎模块私有面。编排面的两条进程内
+//! 状态在此：毒行按轮退避（[`RowBackoff`] / [`backoff_rounds`] / [`is_content_rejection`]，
+//! 账在 `SearchEngine::backoff`）与回填的单飞（`SearchEngine::backfill_guard`）。
 
 use super::*;
 use lingtai_types::model::CoreError;
+use std::collections::HashSet;
+use std::sync::Mutex;
 
 /// 强制重嵌游标的阶段前缀：记忆 / 会话段。
 const REEMBED_CURSOR_MEMORIES: &str = "m:";
 const REEMBED_CURSOR_SEGMENTS: &str = "t:";
 
+/// 退避跳轮数的封顶：`2^fails − 1` 自 fails = 6 起恒为它。63 轮 × 缺省 300 秒
+/// 已是半天的量级——毒行到了这个地步该由人看，不是再拉长。
+const BACKOFF_CAP_ROUNDS: u32 = 63;
+
+/// 同一行连续失败不超过这么多次时照旧 `warn`，之后降到 `debug`（每轮一条
+/// warn 正是退避要消的噪音；行有没有救回看报告里的 `embedded` / `errors`）。
+const POISON_WARN_FAILS: u32 = 3;
+
+/// 毒行失败的日志：同一行连续失败 [`POISON_WARN_FAILS`] 次以内 `warn`，之后
+/// 降到 `debug`。tracing 调用点的级别须是常量，只能两段各自选宏；`fails`
+/// 作为字段一并记下。`$($field)*` 是 tracing 的字段表连同末尾的消息字面量。
+macro_rules! poison_failure_log {
+    ($fails:expr, $($field:tt)*) => {
+        if $fails <= POISON_WARN_FAILS {
+            tracing::warn!(fails = $fails, $($field)*);
+        } else {
+            tracing::debug!(fails = $fails, $($field)*);
+        }
+    };
+}
+
+/// 一行嵌入失败的账：`fails` 是连续失败次数（成功即清账），`skip_rounds`
+/// 是接下来还要跳过的轮数（每轮减一，到 0 再试）。
+pub(super) struct RowBackoff {
+    fails: u32,
+    skip_rounds: u32,
+}
+
+/// 失败 `fails` 次之后跳过的轮数：1 / 3 / 7 / 15 / 31 / 63（`2^fails − 1`），
+/// 封顶 [`BACKOFF_CAP_ROUNDS`]；`fails = 0` 为 0。
+fn backoff_rounds(fails: u32) -> u32 {
+    // 移位量钳 6：2^6 − 1 恰是封顶，也防 fails 很大时溢出
+    ((1u32 << fails.min(6)) - 1).min(BACKOFF_CAP_ROUNDS)
+}
+
+/// 嵌入失败是不是「这份内容被端点拒」——只有确定性的、这一份输入特有的失败才按轮
+/// 退避：恰是 400 / 413 / 422 三类。其余 4xx（鉴权 401 / 403、路径或模型不对 404、
+/// 方法不对 405、超时 408、限流 429 ……）、一切 5xx、链路错误、空响应 / 索引不合法、
+/// 维度守卫、库写失败都不挑内容：端点恢复后的下一轮就该全部重试，不记账。
+fn is_content_rejection(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<lingtai_llm::HttpStatusError>() {
+        Some(h) => matches!(h.status.as_u16(), 400 | 413 | 422),
+        None => false,
+    }
+}
+
+/// 一轮回填里的退避账（账在 `SearchEngine::backoff`，这里只按行包三步：查账 /
+/// 记失败 / 清账）。本轮碰过的键记进 `touched`，轮末据此剪掉没再见到的行。
+struct RoundBackoff<'a> {
+    map: &'a Mutex<HashMap<String, RowBackoff>>,
+    touched: HashSet<String>,
+}
+
+impl RoundBackoff<'_> {
+    /// 这一行本轮是否跳过：在退避中就把剩余跳轮数减一；在账上但轮数已到 0
+    /// 的记为碰过、不跳。不在账上的不碰。
+    fn skips(&mut self, key: &str) -> bool {
+        let mut map = self.map.lock().unwrap();
+        match map.get_mut(key) {
+            Some(b) if b.skip_rounds > 0 => {
+                b.skip_rounds -= 1;
+                self.touched.insert(key.to_string());
+                true
+            }
+            Some(_) => {
+                self.touched.insert(key.to_string());
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// 嵌入失败：连续失败加一、按它定跳轮数；返回新的连续失败次数（定日志级别）。
+    fn record_failure(&mut self, key: &str) -> u32 {
+        let mut map = self.map.lock().unwrap();
+        let b = map.entry(key.to_string()).or_insert(RowBackoff {
+            fails: 0,
+            skip_rounds: 0,
+        });
+        b.fails = b.fails.saturating_add(1);
+        b.skip_rounds = backoff_rounds(b.fails);
+        self.touched.insert(key.to_string());
+        b.fails
+    }
+
+    /// 嵌入成功（写了 / 条件写跳过 / 行没了都算）：清账。
+    fn clear(&mut self, key: &str) {
+        self.map.lock().unwrap().remove(key);
+        self.touched.remove(key);
+    }
+
+    /// 轮末：本轮没再见到的键删掉（行删了或修好了，账不涨）。
+    fn prune(&self) {
+        self.map
+            .lock()
+            .unwrap()
+            .retain(|k, _| self.touched.contains(k));
+    }
+}
+
 impl SearchEngine {
+    /// 清空毒行退避账：人的显式动作（REST 非 force 的手动回填先调它）与换 embedder
+    /// （[`Self::set_embedder`]）——旧模型 / 旧端点对某一行下的「毒」结论对新配置
+    /// 不作数，下一回全部重试。调度器那条路不调它。
+    pub fn reset_backoff(&self) {
+        self.backoff.lock().unwrap().clear();
+    }
+
     /// 会话段的嵌入向量：嵌入 `content`（文档侧口径，无 query 前缀）；
     /// embedder 缺席 `Ok(None)`（向量路空转）。采集时的写入口
     /// （lingtai-memory 的 `LedgerHooks::embed_transcript`）与回填共用本口
@@ -47,12 +158,27 @@ impl SearchEngine {
     /// 补齐缺失向量、重算掉队向量：记忆缺行一次扫全（id 升序），掉队行按内容哈希扫出（没有哈希的
     /// 存量向量行来历不明，不在其中），逐条经 [`Self::embed_memory_written`]——写了才计数；会话段
     /// 按 `batch` 行一页顺着游标取全。幂等；单条失败计数后继续，失败行留给下次调用；embedder 为 `None` 时空转。
+    /// 内容被端点拒的毒行（[`is_content_rejection`]）按轮退避（[`RowBackoff`]）：失败一次跳
+    /// 1 轮、两次 3 轮……成功即清账，轮末把本轮没再见到的行从账上删掉；端点 / 链路 / 守卫类
+    /// 失败不挑内容，不记账、每轮照旧重试。`reembed_step` 不走这份账。进程内单飞：另一条
+    /// 回填 / 强制重嵌在飞时立即返回 `busy`（计数全 0），不排队。
     pub async fn backfill_embeddings(&self, batch: usize) -> Result<BackfillReport> {
+        // 单飞：拿不到锁就是「另一次回填在跑」——攥着它直到函数体结束
+        let Ok(_single_flight) = self.backfill_guard.try_lock() else {
+            return Ok(BackfillReport {
+                busy: true,
+                ..Default::default()
+            });
+        };
         let mut report = BackfillReport::default();
         if self.embedder.read().unwrap().is_none() {
             tracing::warn!("embed backfill: embedder not configured; nothing to do");
             return Ok(report);
         }
+        let mut backoff = RoundBackoff {
+            map: &self.backoff,
+            touched: HashSet::new(),
+        };
         let batch = batch.max(1);
         // 全量 id 扫描（与 get_all_vectors 同规模量级，README 注明上限）；
         // 逐批嵌入，避免失败行反复占住 SQL LIMIT 窗口
@@ -63,11 +189,19 @@ impl SearchEngine {
             .await?;
         for chunk in missing.chunks(batch) {
             for id in chunk {
+                if backoff.skips(id) {
+                    report.backoff += 1;
+                    continue;
+                }
                 match self.embed_memory_written(id).await {
-                    Ok(Some(true)) => report.embedded += 1,
+                    Ok(Some(true)) => {
+                        report.embedded += 1;
+                        backoff.clear(id);
+                    }
                     // 嵌入期间行被改写：条件写跳过——行仍缺向量，留给下一轮
                     Ok(Some(false)) => {
                         report.skipped += 1;
+                        backoff.clear(id);
                         tracing::debug!(memory_id = %id,
                             "embed backfill: memory row gone or changed while embedding; left for the next round");
                     }
@@ -76,8 +210,15 @@ impl SearchEngine {
                         "embed backfill: embedder removed while embedding; not counted"),
                     Err(e) => {
                         report.errors += 1;
-                        tracing::warn!(memory_id = %id, error = %e,
-                            "embed backfill: memory failed; stays missing until next backfill");
+                        if is_content_rejection(&e) {
+                            let fails = backoff.record_failure(id);
+                            poison_failure_log!(fails, memory_id = %id, error = %e,
+                                "embed backfill: memory failed; stays missing until next backfill");
+                        } else {
+                            // 端点 / 链路 / 守卫类失败不挑内容：不记账、每轮照旧重试、每轮 warn
+                            tracing::warn!(memory_id = %id, error = %e,
+                                "embed backfill: memory failed; stays missing until next backfill");
+                        }
                     }
                 }
             }
@@ -92,11 +233,19 @@ impl SearchEngine {
             .await?;
         report.stale = stale.len();
         for id in &stale {
+            if backoff.skips(id) {
+                report.backoff += 1;
+                continue;
+            }
             match self.embed_memory_written(id).await {
-                Ok(Some(true)) => report.embedded += 1,
+                Ok(Some(true)) => {
+                    report.embedded += 1;
+                    backoff.clear(id);
+                }
                 // 重算期间行又被改写：条件写跳过——留给后写者自己的重嵌或下一轮
                 Ok(Some(false)) => {
                     report.skipped += 1;
+                    backoff.clear(id);
                     tracing::debug!(memory_id = %id,
                         "embed backfill: stale memory row gone or changed while embedding; stays stale until next backfill");
                 }
@@ -105,8 +254,14 @@ impl SearchEngine {
                     "embed backfill: embedder removed while embedding; not counted"),
                 Err(e) => {
                     report.errors += 1;
-                    tracing::warn!(memory_id = %id, error = %e,
-                        "embed backfill: stale memory failed; stays stale until next backfill");
+                    if is_content_rejection(&e) {
+                        let fails = backoff.record_failure(id);
+                        poison_failure_log!(fails, memory_id = %id, error = %e,
+                            "embed backfill: stale memory failed; stays stale until next backfill");
+                    } else {
+                        tracing::warn!(memory_id = %id, error = %e,
+                            "embed backfill: stale memory failed; stays stale until next backfill");
+                    }
                 }
             }
         }
@@ -129,14 +284,30 @@ impl SearchEngine {
                 if self.embedder.read().unwrap().is_none() {
                     return Ok(report);
                 }
+                if backoff.skips(&t.id) {
+                    report.backoff += 1;
+                    continue;
+                }
                 match self.embed_transcript_vec(t).await {
-                    Ok(true) => report.segments_embedded += 1,
+                    Ok(true) => {
+                        report.segments_embedded += 1;
+                        backoff.clear(&t.id);
+                    }
                     // 段行在嵌入期间被重采或清理：条件写跳过——不写，计入 skipped
-                    Ok(false) => report.skipped += 1,
+                    Ok(false) => {
+                        report.skipped += 1;
+                        backoff.clear(&t.id);
+                    }
                     Err(e) => {
                         report.segment_errors += 1;
-                        tracing::warn!(transcript_id = %t.id, error = %e,
-                            "embed backfill: segment failed; stays missing until next backfill");
+                        if is_content_rejection(&e) {
+                            let fails = backoff.record_failure(&t.id);
+                            poison_failure_log!(fails, transcript_id = %t.id, error = %e,
+                                "embed backfill: segment failed; stays missing until next backfill");
+                        } else {
+                            tracing::warn!(transcript_id = %t.id, error = %e,
+                                "embed backfill: segment failed; stays missing until next backfill");
+                        }
                     }
                 }
             }
@@ -145,6 +316,8 @@ impl SearchEngine {
             }
             after = Some(page[page.len() - 1].id.clone());
         }
+        // 整轮扫完才剪账：中途因 embedder 被摘掉退出的那轮不算（没扫到的行不能当「没再见到」）
+        backoff.prune();
         Ok(report)
     }
 
@@ -154,8 +327,18 @@ impl SearchEngine {
     /// 续跑到 `None`：连接中断后从上次游标接着跑，不必从头。游标形态
     /// `m:<id>` / `t:<id>`（在该 id 之后继续），`None` 从头；畸形游标报
     /// Invalid（静默从头会把已处理的前缀再嵌一遍）。embedder 为 `None`
-    /// 时 0/0 且游标 `None`（能力关闭不报错）。
+    /// 时 0/0 且游标 `None`（能力关闭不报错）。用户的显式动作：不退避、不读
+    /// 不写毒行账；与缺行回填共用单飞锁——另一次回填在飞时答 `busy` 且游标原样回传。
     pub async fn reembed_step(&self, batch: usize, cursor: Option<&str>) -> Result<ReembedStep> {
+        let Ok(_single_flight) = self.backfill_guard.try_lock() else {
+            return Ok(ReembedStep {
+                report: BackfillReport {
+                    busy: true,
+                    ..Default::default()
+                },
+                cursor: cursor.map(str::to_string),
+            });
+        };
         let mut report = BackfillReport::default();
         if self.embedder.read().unwrap().is_none() {
             tracing::warn!("embed reembed: embedder not configured; nothing to do");
@@ -293,5 +476,97 @@ mod tests {
                 "{bad:?} 应是 Invalid：{err}"
             );
         }
+    }
+
+    /// 只有「内容被端点拒」才记账：恰是 400 / 413 / 422 三类；别的 4xx（鉴权 401 / 403、
+    /// 404、405、408、415、429）、一切 5xx、非 HTTP 状态类的失败都不是。
+    #[test]
+    fn is_content_rejection_table() {
+        let http = |code: u16| {
+            anyhow::Error::new(lingtai_llm::HttpStatusError {
+                what: "embeddings failed",
+                status: reqwest::StatusCode::from_u16(code).unwrap(),
+                body: String::new(),
+            })
+        };
+        for code in [400, 413, 422] {
+            assert!(is_content_rejection(&http(code)), "{code} 应是内容被拒");
+        }
+        for code in [401, 403, 404, 405, 408, 415, 429, 500, 502, 503, 504] {
+            assert!(
+                !is_content_rejection(&http(code)),
+                "{code} 不挑内容：不记账"
+            );
+        }
+        for e in [
+            anyhow::anyhow!("embeddings response empty for memory x"),
+            anyhow::anyhow!("POST http://x/embeddings: connection refused"),
+        ] {
+            assert!(!is_content_rejection(&e), "{e} 不是 HTTP 状态类失败");
+        }
+        // 经 `.context` 包一层仍认得（anyhow 的 downcast 穿过 context 层）
+        let wrapped = http(400).context("embed memory");
+        assert!(is_content_rejection(&wrapped));
+    }
+
+    /// 退避跳轮数：第 1 次失败跳 1 轮、第 2 次 3 轮、第 3 次 7 轮……（`2^fails − 1`），
+    /// 自第 6 次起封顶 63；很大的失败次数不溢出、仍是 63。
+    #[test]
+    fn backoff_rounds_table() {
+        assert_eq!((1u32 << 6) - 1, BACKOFF_CAP_ROUNDS, "封顶常量 = 2^6 − 1");
+        assert_eq!(backoff_rounds(0), 0);
+        assert_eq!(backoff_rounds(1), 1);
+        assert_eq!(backoff_rounds(2), 3);
+        assert_eq!(backoff_rounds(3), 7);
+        assert_eq!(backoff_rounds(4), 15);
+        assert_eq!(backoff_rounds(5), 31);
+        assert_eq!(backoff_rounds(6), 63);
+        assert_eq!(backoff_rounds(7), 63);
+        assert_eq!(backoff_rounds(100), 63);
+        assert_eq!(backoff_rounds(u32::MAX), 63);
+    }
+
+    /// 退避账的三步 + 轮末剪账：失败记账并定跳轮数、跳轮递减到 0 再试、成功
+    /// 清账、本轮没再见到的键删掉（行删了或修好了）。
+    #[test]
+    fn round_backoff_records_skips_clears_and_prunes() {
+        let map = Mutex::new(HashMap::new());
+        let fresh = || RoundBackoff {
+            map: &map,
+            touched: HashSet::new(),
+        };
+        // 第一轮：a 失败两次 → 跳 3 轮；gone 失败一次 → 跳 1 轮；不在账上的 b 不跳
+        let mut round = fresh();
+        assert!(!round.skips("b"));
+        assert_eq!(round.record_failure("a"), 1);
+        assert_eq!(round.record_failure("a"), 2);
+        assert_eq!(round.record_failure("gone"), 1);
+        round.prune();
+        assert_eq!(map.lock().unwrap().len(), 2, "碰过的两行留账");
+
+        // 第二轮：a 跳满 3 轮后不跳（记为碰过）；gone 跳它那 1 轮
+        let mut round = fresh();
+        assert!(round.skips("a"));
+        assert!(round.skips("a"));
+        assert!(round.skips("a"));
+        assert!(!round.skips("a"), "轮数用尽：记为碰过、不跳");
+        assert!(round.skips("gone"));
+        round.prune();
+        {
+            let map = map.lock().unwrap();
+            assert_eq!((map["a"].fails, map["a"].skip_rounds), (2, 0));
+            assert_eq!((map["gone"].fails, map["gone"].skip_rounds), (1, 0));
+        }
+
+        // 第三轮：两行都没再见到（行删了或修好了）→ 剪掉，账不涨
+        let round = fresh();
+        round.prune();
+        assert!(map.lock().unwrap().is_empty(), "没再见到的键删掉");
+
+        // 成功清账
+        let mut round = fresh();
+        round.record_failure("c");
+        round.clear("c");
+        assert!(map.lock().unwrap().is_empty());
     }
 }

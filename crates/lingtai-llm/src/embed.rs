@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 
+use crate::HttpStatusError;
 use crate::config::EmbedCfg;
 use crate::{endpoint, err_detail, http_with_timeout, resolve_timeout_secs};
 
@@ -45,7 +46,12 @@ impl EmbedClient {
         let resp = req.send().await.with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             let (status, body) = err_detail(resp).await;
-            bail!("embeddings failed: {status}: body {body}");
+            return Err(HttpStatusError {
+                what: "embeddings failed",
+                status,
+                body,
+            }
+            .into());
         }
         #[derive(serde::Deserialize)]
         struct EmbedResp {
@@ -215,6 +221,43 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("400"), "应含状态码：{msg}");
         assert!(msg.contains("empty input"), "应含错误体：{msg}");
+    }
+
+    /// 非 2xx 的错误是类型化的 [`HttpStatusError`]：`{}` 文案与取代前那句
+    /// `bail!("embeddings failed: {status}: body {body}")` 逐字相同，调用方能在 anyhow
+    /// 链上 `downcast_ref` 取回状态码（回填据此区分「这份输入被拒」与端点失败）。
+    /// 桩答 400 与 500 各一条。
+    #[tokio::test]
+    async fn embed_non_2xx_is_a_typed_status_error_with_the_same_text() {
+        use crate::HttpStatusError;
+        for (code, body) in [(400u16, r#"{"error":"empty input"}"#), (500, "boom")] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/embeddings"))
+                .respond_with(ResponseTemplate::new(code).set_body_string(body))
+                .mount(&server)
+                .await;
+            let err = EmbedClient::new(&embed_cfg(&server.uri()))
+                .unwrap()
+                .embed(&["文本"])
+                .await
+                .unwrap_err();
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            assert_eq!(
+                err.to_string(),
+                format!("embeddings failed: {status}: body {body}"),
+                "{code}：文案逐字不变"
+            );
+            let typed = err
+                .downcast_ref::<HttpStatusError>()
+                .unwrap_or_else(|| panic!("{code}：应能 downcast 回 HttpStatusError：{err:#}"));
+            assert_eq!(typed.status.as_u16(), code, "{code}");
+            assert_eq!(
+                (typed.what, typed.body.as_str()),
+                ("embeddings failed", body),
+                "{code}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -2277,6 +2277,7 @@ dependencies = [
  "lingtai-store",
  "lingtai-types",
  "metrics",
+ "reqwest",
  "schemars",
  "serde",
  "serde_json",

@@ -1,6 +1,27 @@
 //! retrieval 域 DAO（pg 侧真体）。镜像：`sqlite/retrieval.rs`
 use super::*;
 
+/// 记忆 id 的游标枚举 SQL（[`PgStore::memory_ids_after`]）：游标谓词恒为
+/// `id > $1`、`None` 绑空串——id 是服务端生成的 ULID 不会为空；`$1 IS NULL OR`
+/// 形态让规划器只能从头扫（SQLite 侧同注记、其查询计划由守卫钉住）。
+pub(crate) const MEMORY_IDS_AFTER_SQL: &str = "SELECT id FROM memories
+     WHERE id > $1
+     ORDER BY id ASC LIMIT $2";
+
+/// 无向量行的活段枚举 SQL（[`PgStore::transcripts_without_vector`]）：游标形态同
+/// [`MEMORY_IDS_AFTER_SQL`]；分块键守卫与 `transcript_bm25_native` 同一正则。
+pub(crate) const TRANSCRIPTS_WITHOUT_VECTOR_SQL: &str =
+    "SELECT t.id, t.machine, t.project, t.session_id, t.agent, t.content, t.at, t.owner, \
+     t.purged_at, t.untrusted
+     FROM transcripts t
+     LEFT JOIN transcript_vectors tv ON tv.transcript_id = t.id
+     WHERE t.id > $1
+       AND tv.transcript_id IS NULL
+       AND NOT t.untrusted
+       AND t.purged_at IS NULL
+       AND t.session_id !~ '-p[0-9]{3}(-|$)'
+     ORDER BY t.id ASC LIMIT $2";
+
 impl PgStore {
     /// 向量行 UPSERT（同 memory_id 整行覆盖；写出的向量来历不明，连带把内容哈希
     /// 清成 NULL）。dim 与 vec 长度不符拒绝（与 SQLite 同口径）；dim 与 connect
@@ -155,16 +176,12 @@ impl PgStore {
         after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<String>> {
-        let rows = sqlx::query(
-            "SELECT id FROM memories
-             WHERE ($1::text IS NULL OR id > $1)
-             ORDER BY id ASC LIMIT $2",
-        )
-        .bind(after_id.map(str::to_string))
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("memory ids after cursor")?;
+        let rows = sqlx::query(MEMORY_IDS_AFTER_SQL)
+            .bind(after_id.map(str::to_string).unwrap_or_default())
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .context("memory ids after cursor")?;
         rows.iter()
             .map(|r| r.try_get::<String, _>(0).context("decode id"))
             .collect()
@@ -172,29 +189,18 @@ impl PgStore {
 
     /// 无向量行的会话段完整行（段向量回填的扫描入口）：只取可入索引的
     /// 活行——不可信段、PDF 分块键段（守卫与 `transcript_bm25_native`
-    /// 同一正则）、墓碑段不在结果里。
+    /// 同一正则）、墓碑段不在结果里（SQL 单点 [`TRANSCRIPTS_WITHOUT_VECTOR_SQL`]）。
     pub(crate) async fn transcripts_without_vector(
         &self,
         after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        let rows = sqlx::query(
-            "SELECT t.id, t.machine, t.project, t.session_id, t.agent, t.content, t.at, t.owner, \
-             t.purged_at, t.untrusted
-             FROM transcripts t
-             LEFT JOIN transcript_vectors tv ON tv.transcript_id = t.id
-             WHERE ($1::text IS NULL OR t.id > $1)
-               AND tv.transcript_id IS NULL
-               AND NOT t.untrusted
-               AND t.purged_at IS NULL
-               AND t.session_id !~ '-p[0-9]{3}(-|$)'
-             ORDER BY t.id ASC LIMIT $2",
-        )
-        .bind(after_id)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("transcripts without vector")?;
+        let rows = sqlx::query(TRANSCRIPTS_WITHOUT_VECTOR_SQL)
+            .bind(after_id.unwrap_or(""))
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .context("transcripts without vector")?;
         rows.iter()
             .map(super::transcripts::row_to_transcript)
             .collect()

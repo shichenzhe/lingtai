@@ -27,6 +27,8 @@ mod engine_stages;
 #[cfg(test)]
 mod recency_anchor_tests;
 
+use engine_backfill::RowBackoff;
+
 /// 纯 BM25 加权路径的候选窗上限：窗口取
 /// `min(max(limit, hybrid_recall 槽位缺省), 本上限)`——既拉足候选供加权可见
 /// limit 页之外的条目，又防超大 limit 触发全表扫描与全量元数据加载。
@@ -86,6 +88,12 @@ pub struct BackfillReport {
     /// 补上 / 重嵌成功的会话段向量条数。
     pub segments_embedded: usize,
     pub segment_errors: usize,
+    /// 本轮因按轮退避没有试的行数（嵌入恒失败的毒行按失败次数跳轮，
+    /// 账在进程内；强制重嵌不退避，恒 0）。
+    pub backoff: usize,
+    /// 另一次回填 / 强制重嵌在本进程内在飞，本次没跑：计数全 0，
+    /// 强制重嵌的游标原样回传。
+    pub busy: bool,
 }
 
 /// 强制重嵌一步的产物（[`SearchEngine::reembed_step`]）：本步的报告 +
@@ -343,6 +351,14 @@ pub struct SearchEngine {
     /// 查询改写器（`[search] query_rewrite` + `[llm.chat]`）：注入后
     /// 混合检索 BM25 路先经 LLM 改写（向量路保持原查询）；None = 关。
     query_rewriter: RwLock<Option<ChatClient>>,
+    /// 回填的毒行失败账（[`SearchEngine::backfill_embeddings`] 按轮退避：键 =
+    /// memory id / transcript id，条目 [`RowBackoff`]）。进程内、不落库；只在
+    /// 嵌入前后各锁一下，不跨 await 持锁。
+    backoff: std::sync::Mutex<HashMap<String, RowBackoff>>,
+    /// 回填的单飞锁（`backfill_embeddings` / `reembed_step` 共用）：同一进程
+    /// 同一时刻只跑一次——调度器 tick 与 REST / CLI 撞车时后来者 `try_lock`
+    /// 拿不到即答 `busy`，不排队。
+    backfill_guard: tokio::sync::Mutex<()>,
     /// 存储视图（from_arc 共享同一后端 Arc）。
     store: lingtai_store::Store,
 }
@@ -451,6 +467,8 @@ impl SearchEngine {
             embedder: RwLock::new(None),
             reranker: RwLock::new(None),
             query_rewriter: RwLock::new(None),
+            backoff: std::sync::Mutex::new(HashMap::new()),
+            backfill_guard: tokio::sync::Mutex::new(()),
             store: lingtai_store::Store::from_arc(store),
         })
     }
@@ -467,9 +485,11 @@ impl SearchEngine {
     }
 
     /// 注入/移除嵌入器（`None` = 向量召回关闭）。serve 启动时按
-    /// `[llm.embedding]` 注入；降级铁则：缺配置即不注入，不报错。
+    /// `[llm.embedding]` 注入；降级铁则：缺配置即不注入，不报错。替换即清空
+    /// 毒行退避账（[`Self::reset_backoff`]）——旧配置下的「毒」结论对新配置不作数。
     pub fn set_embedder(&self, e: Option<Embedder>) {
         *self.embedder.write().unwrap() = e;
+        self.reset_backoff();
     }
 
     /// 嵌入器是否在场（无 embedder → 向量路整体 skip——降级铁则）。

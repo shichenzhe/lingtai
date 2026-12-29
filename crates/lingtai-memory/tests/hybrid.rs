@@ -2513,7 +2513,8 @@ async fn stale_segment_record_never_creates_placeholder_row() {
 /// 段回填按页取、按 id 游标推进：一页至多 `batch` 行完整行（不整批进内存）；
 /// 失败的段保持缺失，靠游标越过它而不是靠「退出缺行集」——所以不会卡在
 /// 失败行上打转。两个缺向量的段、每页一行、第一页的嵌入失败：恰一次失败、
-/// 一次成功，调用有界返回。
+/// 一次成功，调用有界返回。桩答的是 500——端点失败、不是内容被拒，不进退避
+/// （只有 4xx 里与内容有关的那几类才记账），所以紧接着的一回就重试成功。
 #[tokio::test]
 async fn segment_backfill_pages_past_failed_rows_without_looping() {
     let dir = tempfile::tempdir().unwrap();
@@ -2576,9 +2577,12 @@ async fn segment_backfill_pages_past_failed_rows_without_looping() {
         "后一页照常补上"
     );
 
-    // 再跑一次：只剩失败的那一页，这次成功
+    // 再跑一次：只剩失败的那一页，这次成功（端点类失败不记账——不在退避里坐着）
     let rep = lt.backfill_embeddings(1).await.unwrap();
-    assert_eq!((rep.segments_embedded, rep.segment_errors), (1, 0));
+    assert_eq!(
+        (rep.segments_embedded, rep.segment_errors, rep.backoff),
+        (1, 0, 0)
+    );
     assert_eq!(transcript_vec_rows(dir.path(), &ids[0]), 1);
 }
 

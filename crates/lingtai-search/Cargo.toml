@@ -23,3 +23,5 @@ metrics = "0.25.1"
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
+# 单测构造 HttpStatusError 用的状态码（lingtai-llm 的类型字段即 reqwest::StatusCode）
+reqwest.workspace = true

@@ -16,7 +16,9 @@
 //! （静默——`backfill_embeddings` 内部的 "not configured" warn 是手动
 //! 触发面文案，调度面每 5 分钟刷一次是噪音）；无缺行、无掉队行时
 //! `backfill_embeddings` 零嵌入调用（PG 缺行与掉队各一次扫描查询；SQLite 的掉队
-//! 扫描按块查询），零日志。
+//! 扫描按块查询），零日志。内容被端点拒的毒行在引擎里按轮退避（跳轮期间只计入
+//! `backoff`、不打日志）；端点宕机 / 5xx 这类不挑内容的失败每轮照旧重试、每轮一条
+//! warn；REST / CLI 的回填在飞时本轮拿到 busy 报告，同样不打。
 
 use std::sync::Arc;
 
@@ -67,7 +69,8 @@ fn clamp_backfill_secs(secs: u64) -> u64 {
 /// 本轮回填是否值得打日志（纯函数，测试锁）：`embedded` / `errors` / `skipped`
 /// / `segments_embedded` / `segment_errors` 任一大于 0 才打；`stale` 不进条件
 /// ——列出的掉队行各落入 embedded / skipped / errors 之一，「只有 stale 大于 0」
-/// 的唯一情形是 embedder 中途被摘掉，那一轮静默留给下一轮。
+/// 的唯一情形是 embedder 中途被摘掉，那一轮静默留给下一轮。`backoff`（毒行
+/// 退避）与 `busy`（另一次回填在飞、本轮没跑）同样不进条件——都不是新事件。
 fn backfill_round_is_loggable(report: &BackfillReport) -> bool {
     report.embedded > 0
         || report.errors > 0
@@ -91,6 +94,7 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
             skipped = report.skipped,
             segments_embedded = report.segments_embedded,
             segment_errors = report.segment_errors,
+            backoff = report.backoff,
             "embed backfill: 本轮回填（缺行补齐 + 掉队重算）"
         );
     }

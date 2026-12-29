@@ -707,9 +707,11 @@ async fn proposal_apply_keeps_the_apply_when_the_reembed_fails() {
     }
 }
 
-/// 内容写交错：回填重算掉队行的请求、写入面内联形态（`embed_memory`）与 `--force` 重嵌（`reembed_step`）
-/// 各一次，都还扣在嵌入端点上时第二次内容写整个做完；放行后三份迟到的结果都不覆盖后写者内容的向量，
-/// 回填与 `--force` 都不把输掉的这一次记成已嵌入，内联形态对调用方仍是 `Ok(())`（矩阵）。
+/// 内容写交错：回填重算掉队行的请求与写入面内联形态（`embed_memory`）各一次，都还扣在
+/// 嵌入端点上时第二次内容写整个做完；放行后两份迟到的结果都不覆盖后写者内容的向量，回填不把
+/// 输掉的这一次记成已嵌入、内联形态对调用方仍是 `Ok(())`。`--force` 重嵌（`reembed_step`）与
+/// 内联形态再来一遍同样的交错。回填与 `--force` 之间不再有竞争——同一进程同一时刻只跑一次，
+/// 另一条立即答 busy（见 backfill_matrix 的单飞用例），所以两段各与内联形态同时发（矩阵）。
 #[tokio::test]
 async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
     // 扣住时长：够第二次内容写（落库 + 一次不被扣的嵌入往返 + 落向量）做完即可——
@@ -724,6 +726,7 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
     );
     assert_ne!(v1, v2);
     assert_ne!(v2, v3, "夹具自检：两版内容的向量不同");
+    assert_ne!(v1, v3, "夹具自检：第一版与第三版内容的向量不同");
     for (name, b) in &h.cases {
         let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
         let id = write_embedded(&lt, None, T1).await;
@@ -732,34 +735,30 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
             v1,
             "[{name}] 夹具前提：向量是第一版内容的"
         );
+        let (t1, t2, t3) = (mem(T1), mem(T2), mem(T3));
 
+        // ---- 第一段：回填重算掉队行 + 内联重嵌 同时在飞，第二次内容写抢先 ----
         // 第一次内容写（T2）：落库，向量停在第一版内容上——这一行自此掉队
-        let (t2, t3) = (mem(T2), mem(T3));
         lt.update(&id, &t2, "human:hjx", "edit").await.unwrap();
         assert_eq!(
             lt.store.stale_vector_ids(10).await.unwrap(),
             vec![id.clone()],
             "[{name}] 夹具前提：内容已是第二版、向量还是第一版的——掉队"
         );
-
-        // 回填重算它（读到 T2）；写入面内联形态的 `embed_memory`、`--force` 重嵌（`reembed_step`）
-        // 同时再各发一次（同样读到 T2）：三个请求都被端点扣住。按「端点已记录的请求数」等
-        // ——三条都到了才放行后续请求
+        // 回填重算它（读到 T2）；写入面内联形态的 `embed_memory` 同时再发一次（同样读到
+        // T2）：两个请求都被端点扣住。按「端点已记录的请求数」等——两条都到了才放行后续请求
         emb.clear();
         emb.hold_for(HOLD);
         let run = lt.backfill_embeddings(10);
         tokio::pin!(run);
         let inline = lt.embed_memory(id.as_str());
         tokio::pin!(inline);
-        let force = lt.reembed_step(10, None);
-        tokio::pin!(force);
-        while emb.texts().len() < 3 {
+        while emb.texts().len() < 2 {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {}
                 out = &mut run => panic!("[{name}] 回填的重算在端点被扣住期间就返回了：{out:?}"),
                 out = &mut inline => panic!("[{name}] 内联重嵌在端点被扣住期间就返回了：{out:?}"),
-                out = &mut force => panic!("[{name}] --force 的重嵌在端点被扣住期间就返回了：{out:?}"),
             }
         }
         emb.hold_for(Duration::ZERO);
@@ -777,7 +776,7 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
             "[{name}] 扣住期间：后写者的向量已落"
         );
 
-        // 放行（应答到了才返回）：三份迟到的 T2 向量都不覆盖它，回填与 --force 那两次也不记成已嵌入
+        // 放行（应答到了才返回）：两份迟到的 T2 向量都不覆盖它，回填那一次也不记成已嵌入
         let rep = tokio::time::timeout(HOLD * 2, &mut run)
             .await
             .unwrap_or_else(|_| panic!("[{name}] 回填没能在扣住窗口内做完"))
@@ -785,10 +784,6 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
         tokio::time::timeout(HOLD * 2, &mut inline)
             .await
             .unwrap_or_else(|_| panic!("[{name}] 内联重嵌没能在扣住窗口内做完"))
-            .unwrap();
-        let force = tokio::time::timeout(HOLD * 2, &mut force)
-            .await
-            .unwrap_or_else(|_| panic!("[{name}] --force 的重嵌没能在扣住窗口内做完"))
             .unwrap();
         assert_eq!(
             vector_of(&lt, &id).await,
@@ -808,6 +803,64 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
             "[{name}] 掉队扫描列出恰一行；输掉的那一次条件写跳过计一次（实得 stale {} / skipped {}）",
             rep.stale,
             rep.skipped
+        );
+        // 先发出的两次谁先到端点没有保证，只断言它们都是第二版内容；后写者的那一次在最后
+        let texts = emb.texts();
+        assert_eq!(
+            texts.len(),
+            3,
+            "[{name}] 回填一次、内联一次、后写者一次，各恰一次"
+        );
+        assert!(
+            texts[..2].iter().all(|t| t == &embed_text(T2)),
+            "[{name}] 先发出的两次都读到第二版内容（实得 {texts:?}）"
+        );
+        assert_eq!(texts[2], embed_text(T3), "[{name}] 后写者的那一次在最后");
+
+        // ---- 第二段：`--force` 重嵌 + 内联重嵌 同时在飞，第三次内容写抢先 ----
+        // 回填已返回、单飞锁已释放；此刻行内容 T3、向量 v3。`reembed_step` 读到 T3，
+        // 内联形态同时再发一次（同样读到 T3）：两个请求都被端点扣住
+        emb.clear();
+        emb.hold_for(HOLD);
+        let force = lt.reembed_step(10, None);
+        tokio::pin!(force);
+        let inline = lt.embed_memory(id.as_str());
+        tokio::pin!(inline);
+        while emb.texts().len() < 2 {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut force => panic!("[{name}] --force 的重嵌在端点被扣住期间就返回了：{out:?}"),
+                out = &mut inline => panic!("[{name}] 内联重嵌在端点被扣住期间就返回了：{out:?}"),
+            }
+        }
+        emb.hold_for(Duration::ZERO);
+
+        // 扣住期间：第三次内容写（回到 T1）落库并做完它的重嵌，向量换成 v1
+        lt.update(&id, &t1, "human:hjx", "edit").await.unwrap();
+        tokio::time::timeout(HOLD * 2, lt.embed_memory(id.as_str()))
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 后写者的重嵌没能在扣住窗口内做完（第二段）"))
+            .unwrap();
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            v1,
+            "[{name}] 扣住期间（第二段）：后写者的向量已落"
+        );
+
+        // 放行：迟到的 T3 向量不覆盖它；--force 那一次不计嵌入、计条件写跳过、照旧越过
+        let force = tokio::time::timeout(HOLD * 2, &mut force)
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] --force 的重嵌没能在扣住窗口内做完"))
+            .unwrap();
+        tokio::time::timeout(HOLD * 2, &mut inline)
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 内联重嵌没能在扣住窗口内做完（第二段）"))
+            .unwrap();
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            v1,
+            "[{name}] 迟到的 --force 重嵌不覆盖后写者内容的向量"
         );
         assert_eq!(
             (force.report.embedded, force.report.errors),
@@ -831,23 +884,22 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
             Some(format!("m:{id}").as_str()),
             "[{name}] --force 输掉的那一行照旧越过：游标推进到它之后"
         );
-        // 先发出的三次谁先到端点没有保证，只断言它们都是第二版内容；后写者的那一次在最后
         let texts = emb.texts();
         assert_eq!(
             texts.len(),
-            4,
-            "[{name}] 回填一次、内联一次、--force 一次、后写者一次，各恰一次"
+            3,
+            "[{name}] --force 一次、内联一次、后写者一次，各恰一次（实得 {texts:?}）"
         );
         assert!(
-            texts[..3].iter().all(|t| t == &embed_text(T2)),
-            "[{name}] 先发出的三次都读到第二版内容（实得 {texts:?}）"
+            texts[..2].iter().all(|t| t == &embed_text(T3)),
+            "[{name}] 先发出的两次都读到第三版内容（实得 {texts:?}）"
         );
-        assert_eq!(texts[3], embed_text(T3), "[{name}] 后写者的那一次在最后");
+        assert_eq!(texts[2], embed_text(T1), "[{name}] 后写者的那一次在最后");
         let current = lt.store.get_memory_quiet(&id).await.unwrap().unwrap();
         assert_eq!(
             (current.title.as_deref(), current.body.as_str()),
-            (Some(T3.0), T3.1),
-            "[{name}] 行内容是第二次写的那一版"
+            (Some(T1.0), T1.1),
+            "[{name}] 行内容是第三次写的那一版"
         );
         assert!(
             lt.store.stale_vector_ids(100).await.unwrap().is_empty(),

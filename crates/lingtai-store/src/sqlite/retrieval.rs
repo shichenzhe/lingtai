@@ -24,6 +24,30 @@ fn write_mem_vec(conn: &Connection, memory_id: &str, blob: &[u8]) -> anyhow::Res
 /// （整轮持锁的话，别的库操作要等完整轮扫描）。
 pub(crate) const STALE_SCAN_CHUNK: usize = 512;
 
+/// 记忆 id 的游标枚举 SQL（[`SqliteStore::memory_ids_after`]；查询计划守卫
+/// 共用这一份）：游标谓词恒为 `id > ?1`、`None` 绑空串——id 是服务端生成的
+/// ULID 不会为空；`(?) IS NULL OR …` 形态下规划器只能顺着索引从头扫，游标
+/// 分步因此每页都从头（`tests/cursor_plans.rs` 钉住）。
+pub(crate) const MEMORY_IDS_AFTER_SQL: &str = "SELECT id FROM memories
+     WHERE id > ?1
+     ORDER BY id ASC LIMIT ?2";
+
+/// 无向量行的活段枚举 SQL（[`SqliteStore::transcripts_without_vector`]；查询
+/// 计划守卫共用）：游标形态同 [`MEMORY_IDS_AFTER_SQL`]；分块键的 GLOB 形态与
+/// [`crate::index::TranscriptIndexer::indexable`] 同义（PG 侧 `!~` 同一语义）。
+pub(crate) const TRANSCRIPTS_WITHOUT_VECTOR_SQL: &str =
+    "SELECT t.id, t.machine, t.project, t.session_id, t.agent, t.content, t.at, t.owner, \
+     t.purged_at, t.untrusted
+     FROM transcripts t
+     LEFT JOIN transcript_vec tv ON tv.transcript_id = t.id
+     WHERE t.id > ?1
+       AND tv.transcript_id IS NULL
+       AND t.untrusted = 0
+       AND t.purged_at IS NULL
+       AND t.session_id NOT GLOB '*-p[0-9][0-9][0-9]'
+       AND t.session_id NOT GLOB '*-p[0-9][0-9][0-9]-*'
+     ORDER BY t.id ASC LIMIT ?2";
+
 impl SqliteStore {
     /// 向量行 UPSERT（同 memory_id 同维度整行覆盖；写出的向量来历不明，顺手清掉
     /// 该行的内容哈希）。dim 与 vec 长度不符拒绝（防写坏行）；dim 与库内固定维度
@@ -200,40 +224,23 @@ impl SqliteStore {
         limit: usize,
     ) -> anyhow::Result<Vec<String>> {
         let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id FROM memories
-             WHERE (?1 IS NULL OR id > ?1)
-             ORDER BY id ASC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![after_id, limit], |r| r.get(0))?;
+        let mut stmt = conn.prepare(MEMORY_IDS_AFTER_SQL)?;
+        let rows = stmt.query_map(params![after_id.unwrap_or(""), limit], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// 无向量行的会话段完整行（段向量回填的扫描入口）：只取可入索引的
-    /// 活行——不可信段、PDF 分块键段、墓碑段不在结果里。分块键的 GLOB
-    /// 形态与 [`crate::index::TranscriptIndexer::indexable`] 同义
-    /// （`-p` + 恰三位 ASCII 数字 + 结尾或 `-`；PG 侧 `!~` 同一语义）。
+    /// 活行——不可信段、PDF 分块键段、墓碑段不在结果里（SQL 单点
+    /// [`TRANSCRIPTS_WITHOUT_VECTOR_SQL`]）。
     pub(crate) fn transcripts_without_vector(
         &self,
         after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.machine, t.project, t.session_id, t.agent, t.content, t.at, t.owner, \
-             t.purged_at, t.untrusted
-             FROM transcripts t
-             LEFT JOIN transcript_vec tv ON tv.transcript_id = t.id
-             WHERE (?1 IS NULL OR t.id > ?1)
-               AND tv.transcript_id IS NULL
-               AND t.untrusted = 0
-               AND t.purged_at IS NULL
-               AND t.session_id NOT GLOB '*-p[0-9][0-9][0-9]'
-               AND t.session_id NOT GLOB '*-p[0-9][0-9][0-9]-*'
-             ORDER BY t.id ASC LIMIT ?2",
-        )?;
+        let mut stmt = conn.prepare(TRANSCRIPTS_WITHOUT_VECTOR_SQL)?;
         let rows = stmt.query_map(
-            params![after_id, limit],
+            params![after_id.unwrap_or(""), limit],
             super::transcripts::row_to_transcript,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

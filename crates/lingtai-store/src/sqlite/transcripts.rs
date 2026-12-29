@@ -1,6 +1,18 @@
 //! transcripts 域 DAO（sqlite 侧真体）。镜像：`pg/transcripts.rs`
 use super::*;
 
+/// 水位之后未处理转录的枚举 SQL（[`SqliteStore::unprocessed_transcripts`]；
+/// 查询计划守卫共用）：`{untrusted_pred}` 按调用面填 `` / ` AND untrusted = 0`
+/// （encode false / 导出 true）。游标谓词恒为 `id > ?1`、`None` 绑空串——id 是
+/// 服务端生成的 ULID 不会为空，`(?) IS NULL OR …` 形态会让 SQLite 每页都从头
+/// 扫索引（`retrieval::MEMORY_IDS_AFTER_SQL` 同注记）。
+pub(crate) const UNPROCESSED_TRANSCRIPTS_SQL: &str =
+    "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+     untrusted
+     FROM transcripts
+     WHERE id > ?1 AND purged_at IS NULL{untrusted_pred}
+     ORDER BY id ASC LIMIT ?2";
+
 impl SqliteStore {
     /// 三态形态的 upsert：同事务内先取同
     /// (owner, machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录
@@ -218,14 +230,9 @@ impl SqliteStore {
         } else {
             " AND untrusted = 0"
         };
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
-             untrusted
-             FROM transcripts
-             WHERE (?1 IS NULL OR id > ?1) AND purged_at IS NULL{untrusted_pred}
-             ORDER BY id ASC LIMIT ?2",
-        ))?;
-        let rows = stmt.query_map(params![after_id, limit], row_to_transcript)?;
+        let mut stmt =
+            conn.prepare(&UNPROCESSED_TRANSCRIPTS_SQL.replace("{untrusted_pred}", untrusted_pred))?;
+        let rows = stmt.query_map(params![after_id.unwrap_or(""), limit], row_to_transcript)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

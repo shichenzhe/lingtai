@@ -4,6 +4,7 @@
 use super::migrations::{column_exists, migrate_v29, table_exists};
 use super::*;
 
+mod cursor_plans;
 mod export_purge;
 mod handoffs_proposals;
 mod memories;

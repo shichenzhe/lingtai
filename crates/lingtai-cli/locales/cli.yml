@@ -93,6 +93,12 @@ embed.force_resume:
 embed.force_resume_head:
   zh: '强制重嵌中断；重跑（不加 --cursor）即从头续跑'
   en: 'forced re-embed interrupted; rerun without --cursor to start over'
+embed.force_waiting:
+  zh: '另一次回填在跑：等它让出后接着跑（每等一次 %{s} 秒、至多 %{n} 次）'
+  en: 'another embed backfill is running: waiting for it to finish before resuming (%{s}s per wait, at most %{n} waits)'
+embed.force_busy:
+  zh: '另一次回填在跑：等了 %{n} 次仍在跑，稍后再试'
+  en: 'another embed backfill is still running: gave up after %{n} waits, try again later'
 
 # ---- ingest ----
 ingest.follow.hint:

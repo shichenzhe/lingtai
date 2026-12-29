@@ -55,6 +55,24 @@ fn truncate_chars(s: &str, n: usize) -> &str {
     }
 }
 
+/// 端点答了非 2xx：调用面名 + 状态码 + 截断后的响应体。做成类型是为了让调用方
+/// 能在 anyhow 链上 `downcast_ref` 取回状态码（区分「这份输入被拒」与端点 / 链路失败）；
+/// `Display` 与它取代的那句 `bail!` 逐字相同。
+#[derive(Debug)]
+pub struct HttpStatusError {
+    pub what: &'static str,
+    pub status: reqwest::StatusCode,
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}: body {}", self.what, self.status, self.body)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
 /// 失败响应 → `(状态码, 体前 200 字符)`。
 pub async fn err_detail(r: reqwest::Response) -> (reqwest::StatusCode, String) {
     let status = r.status();
