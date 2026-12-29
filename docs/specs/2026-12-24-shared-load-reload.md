@@ -273,6 +273,7 @@ export const load = async (state, render, fn) => {
 4. **页面套件上一批的五条失败流程与 `openApp` 通用形态改用 `drain(page)`**（上一批 §七-5）；harness 对 `net::ERR_ABORTED` 的 `requestfailed` 要不要放行另议。
 5. **写请求在途时动作按钮不禁用**（本批范围外观察：置顶开关 `btn-pin` 的 `onclick` 里没有 `busy`，连点会发两次 PATCH；本批之后两次重读的终态由序号保证，但多一次写照样落到服务端）：动作按钮统一经 `busy()` 另议。
 6. **文档事实漂移**（上一批 §七-6）：`generate.rs` 的行数与拆分史；验证脚本体量（`suite-pages.cjs` 3001 → 3311 行、`suite-console.cjs` 2609 → 2736 行——批 N 二十五级各长了这么多；再长下去迟早要按段拆文件）。
+〔2026-12-29 清账回标：已做——同 #220，清账 ⑥ 组 `a883862d`（清账台账 #229）。〕
 7. **骨架转圈的定位在动画里被改写**（范围外观察，未实跑确认）：`app.css:245` 的 `@keyframes antspin { to { transform: rotate(360deg); } }` 与 `.lt-spinmask .lt-spin` 的 `transform: translate(-50%, -50%)`（`:571-576`）落在同一个属性上——转圈的居中偏移在动画里被换掉。本批的 `.lt-refetch::before` 用 `inset: 0; margin: auto` 居中，不依赖 `transform`。
 8. **批 N 二十二级规格 §七 的九条继续挂**（上一批 §七-8）。
 9. **推送前欠的全量门**：尖端预期 2591 / 107（本批新增一条源码标记守卫），在推送尖端上跑。

@@ -22,10 +22,10 @@
 | ③ | 回滚 / 提案 / 审核面后端 | 12 | 0 | 0 | 12 | — |
 | ④ | 审核页 / 详情页 / 列表页前端 | 21 | 1 | 0 | 20 | — |
 | ⑤ | 鉴权 / 网关 / serve | 4 | 1 | 0 | 3 | — |
-| ⑥ | 超限文件拆分与文档过时说法 | 8 | 1 | 0 | 7 | — |
+| ⑥ | 超限文件拆分与文档过时说法 | 8 | 8 | 0 | 0 | `a883862d` |
 | ⑦ | 测试与验收脚本自身 | 19 | 4 | 6 | 9 | — |
 | ⑧ | 需要真模型评测或实机 | 3 | 0 | 0 | 3 | — |
-| 合计 | — | 84 | 19 | 6 | 59 | — |
+| 合计 | — | 84 | 26 | 6 | 52 | — |
 
 组一行里的「提交」只是该组的头一笔；逐条的提交号在下面各行。
 
@@ -47,7 +47,7 @@
 | 91 | 2026-12-20-review-approve-pinned-precondition §七-9 | flex-wrap 无断言；invalid/error 两值无用例 | ⑦ | 清账前核实：后一半早已做掉——批 N 十二级 `0df62b82`（`batch_failure` 的 code 映射单元用例 `batch_failure_code_by_variant`）、批 N 十三级 `3262d3ca`（批量面 `invalid` 的集成断言）；`.side-h` 的 `flex-wrap` 那一半不补断言 | 对码 `crates/lingtai-server/src/api/memories.rs` 的 `batch_failure_code_by_variant` 与 `tests/proposals.rs` 的 `"invalid"` 断言；`flex-wrap` 是纯视觉，断言只能钉 CSS 字面（与读源码等价），不补 | 已做（后一半早已做掉；`flex-wrap` 那一半不补，原因见左） |
 | 92 | 2026-12-20-review-approve-pinned-precondition §七-10 | console 套件新建团队段时序依赖（waitClosed 后立读） | ⑦ | 清账前核实：已由批 N 十二级 `0df62b82` 做掉（`waitClosed()` 之后软等清单与信息条都出现新团队再读，断言名与条数不变） | 对码 `scripts/ui-verify/suite-console.cjs` 新建团队段的 `waitForFunction` 与 `git log` | 已做（核实回标） |
 | 94 | 2026-12-21-review-batch-edges §七-1 | 提示条被模态 top layer 压暗（跨面） | ④ | — | — | 待做 |
-| 95 | 2026-12-21-review-batch-edges §七-2 | i18n.js 2140 行、generate.rs 2317 行超限拆分 | ⑥ | — | — | 待做 |
+| 95 | 2026-12-21-review-batch-edges §七-2 | i18n.js 2140 行、generate.rs 2317 行超限拆分 | ⑥ | `generate.rs`（2317 行）的内联测试模块外置到同目录 `generate_tests.rs`（`#[path]` 接法，照 `flush.rs` / `install.rs` 先例），生产面 800 行，纯搬移 | 搬移前后 `--list` 逐行相同（`static_ui` 剥模块前缀排序后 65 / 65、CLI 485 / 485）；批会话独立做行多重集比对——只有守卫随动、读取替换与 rustfmt 重排；`static_ui` 65 / 0、`lingtai-server` 797 / 0、`lingtai-cli` 540 / 0、fmt、clippy（workspace）；浏览器级页面套件 909 / 909（两形态） | 已做 |
 | 97 | 2026-12-21-review-batch-edges §七-4 | 大选择集重取无应用层并发上限 | ④ | — | — | 待做 |
 | 98 | 2026-12-21-review-batch-edges §七-5 | 超限提示 rev.batch.toomany 落成功样式 | ④ | — | — | 待做 |
 | 102 | 2026-12-21-review-batch-edges §七-9 | 批量提交期间无进行态、可重复提交 | ④ | — | — | 待做 |
@@ -61,7 +61,7 @@
 | 118 | 2026-12-21-archive-restore-proposal-audit §七-11 | 列表页的提案行终态标注（列表 DTO 回填或逐行取链） | ④ | — | — | 待做 |
 | 119 | 2026-12-21-archive-restore-proposal-audit §七-12 | 角色呈现：非 admin 见「恢复/禁用/批准」点了 403 | ④ | — | — | 待做 |
 | 120 | 2026-12-21-archive-restore-proposal-audit §七-13 | 预弹框 GET 无超时/busy（api.js AbortController） | ④ | — | — | 待做 |
-| 121 | 2026-12-21-archive-restore-proposal-audit §七-14 | i18n.js 拆表（存量超 2000 行） | ⑥ | — | — | 待做 |
+| 121 | 2026-12-21-archive-restore-proposal-audit §七-14 | i18n.js 拆表（存量超 2000 行） | ⑥ | `static/js/i18n.js`（2140 行）按键首段前缀拆成七个 `i18n-<域>.js` 片段（各导出 `{ zh, en }`），入口 44 行按文件名序 `Object.assign` 合并；页面模块的导入路径与接口不变。守卫随动：键集守卫逐片段提取、钉片段内与跨片段无重复键；`contains` 类守卫统一读 `i18n_src()` | 搬移前后 `--list` 逐行相同（`static_ui` 剥模块前缀排序后 65 / 65、CLI 485 / 485）；批会话独立做行多重集比对——只有守卫随动、读取替换与 rustfmt 重排；`static_ui` 65 / 0、`lingtai-server` 797 / 0、`lingtai-cli` 540 / 0、fmt、clippy（workspace）；浏览器级页面套件 909 / 909（两形态）；条目行多重集与旧表相等（2106 行、1053 键每键 zh / en 各一）；跨片段重复键的守卫红→绿各一次 | 已做 |
 | 129 | 2026-12-22-capture-kind-namespace §七-1 | kind 卫生：采集面无空白/长度/字符集校验 | ① | 采集面的 kind 与订阅条目共用形态校验 `event_kind_problem`（非空、至多 128 字符、不含空白 / 控制字符）；采集面不合的 400 零写入 | 先红后绿（`" hook.call"` 采集 204 → 400）；集成 `capture_rejects_malformed_kinds`；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
 | 130 | 2026-12-22-capture-kind-namespace §七-2 | 落库点 → 目录没有机械绑定（守卫缺口） | ① | ingest 三个事件常量下沉到 `lingtai-ingest`，落库点与目录同引一处；加两枚守卫——事件常量与生产段里的 kind 字面量必须在目录里（CLI 文案键按文案表顶层键机械放行） | 守卫现行树绿（13 / 0）、验牙两条（临时加常量与字面量各红一次）；对码 CLI 侧没有 `ingest.*` 的落库点；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
 | 145 | 2026-12-22-rollback-reembed §七-i | 嵌入调用超时不可配（缺省 60s） | N42 | `lingtai-llm`：`ChatCfg` / `EmbedCfg` / `RerankerCfg` 各加可选键 `timeout_secs`（缺省 60，`0` 不合法——判在 `resolve_timeout_secs` 一点），`ChatClient` 记住现行超时、`with_no_proxy` 沿用；serve 启动校验 `validate_llm_timeouts`；设置面 PUT 对这个键三态（键不在 = 沿用、`null` = 清除、数字 = 覆盖、`0` → 400）；配置参考、API、架构、部署两语与示例配置随动；连带订正架构文档里回滚重嵌「最长等 60 秒」与判别端「候选 × 60 秒」两处说法 | 新断言：`lingtai-llm` 11 条、`lingtai-server` 5 条（T1 的修前红是真断言失败：集成 `4 passed; 1 failed`）；提交前检查全绿：fmt、clippy（workspace）与受影响 crate 的 `--all-targets` 测试——llm 36 / search 55 / memory 197 / dream 282 / mcp 192 / server 789 / cli 526，失败 0（PG 臂真跑；读数件在控制目录 `cargo-n42-*.out`、`tier-n42-*.out`） | 已做 |
@@ -90,10 +90,10 @@
 | 200 | 2026-12-23-apply-applied-guard §七-6 | 已应用事实源不随导出走（import 未核） | ③ | — | — | 待做 |
 | 212 | 2026-12-24-detail-first-load §七-9 | 记忆页真实 403 流程（造 personal:<他人> 行） | ④ | — | — | 待做 |
 | 219 | 2026-12-24-detail-pages-first-load §七-5 | 页面套件五条失败流程与 openApp 改用 drain(page) | ⑦ | — | — | 待做 |
-| 220 | 2026-12-24-detail-pages-first-load §七-6 | 文档事实漂移：generate.rs 行数史 / 套件脚本迟早拆 | ⑥ | — | — | 待做 |
+| 220 | 2026-12-24-detail-pages-first-load §七-6 | 文档事实漂移：generate.rs 行数史 / 套件脚本迟早拆 | ⑥ | `docs/architecture.md` 两语：`generate.rs` 行数史那条挂账收口（实测 800 行生产面 + 外置测试），「套件迟早拆」记为触发条件 | 纯文档；随 `a883862d` 提交 | 已做 |
 | 227 | 2026-12-24-shared-load-reload §七-4 | 五条失败流程与 openApp 改 drain(page) | ⑦ | — | — | 待做 |
 | 228 | 2026-12-24-shared-load-reload §七-5 | 写请求在途时动作按钮不禁用（busy()） | ④ | — | — | 待做 |
-| 229 | 2026-12-24-shared-load-reload §七-6 | 文档事实漂移（generate.rs / 套件体量） | ⑥ | — | — | 待做 |
+| 229 | 2026-12-24-shared-load-reload §七-6 | 文档事实漂移（generate.rs / 套件体量） | ⑥ | 同 #220（同一欠账的重复条目） | 同 #220 | 已做 |
 | 230 | 2026-12-24-shared-load-reload §七-7 | 骨架转圈定位在动画里被改写（transform 冲突） | ④ | — | — | 待做 |
 | 235 | 2026-12-24-shared-load-reload §七-12 | 转圈位置与光标（长页滚出首屏 / 无 progress） | ④ | 清账前核实：已由批 N 二十六级 `f49aae8c` 做掉（`.lt-refetch::before` 由 absolute 改 fixed——长页面滚到页尾时转圈仍在视口里；忙碌光标挂内容区 `.lt-content:has(> .lt-refetch) { cursor: progress; }`） | 对码 `crates/lingtai-server/static/css/app.css` 的两条规则与该提交的说明（浏览器级 I4「转圈与光标」两条） | 已做（核实回标） |
 | 236 | 2026-12-24-shared-load-reload §七-13 | 两份套件同形夹具收进 harness（makeHarness） | ⑥ | 清账前核实：已由批 N 二十六级 `8ef4fe4e` 做掉（`until` / `holdNext` / `unauthGets` / `failNext` / `through401` / `snapScript` / `waitBanner` 收进 `run.cjs` 的 `makeHarness`，两份套件从 harness 解构；`SNAP` 全仓 0 处） | 对码 `scripts/ui-verify/run.cjs` 的 `makeHarness`、两份套件开头的解构、`grep -rn SNAP scripts/ui-verify` 0 处 | 已做（核实回标） |
@@ -101,16 +101,16 @@
 | 239 | 2026-12-25-list-pages-load §七-3 | 加载态延迟：先量重取耗时分布再定 | ⑦ | 没做；主流缺省（AntD Spin `delay` 缺省 0）是不加延迟，现行骨架与重取遮罩立即出现不变 | — | 没做（需仓库主人裁定：原文要「本地与远程部署各一」的重取耗时分布，远程读数只有仓库主人能取；要加就是一个 150 毫秒的常量） |
 | 241 | 2026-12-25-list-pages-load §七-5 | Firefox / Safari 实机（inert / 伪元素 / pageshow） | ⑧ | — | — | 待做 |
 | 243 | 2026-12-25-list-pages-load §七-7 | teams.js 接助手、登记回到本页重验、403 分工 | ④ | — | — | 待做 |
-| 244 | 2026-12-25-list-pages-load §七-8 | 文档事实漂移（generate.rs / 套件体量 / i18n 超限） | ⑥ | — | — | 待做 |
+| 244 | 2026-12-25-list-pages-load §七-8 | 文档事实漂移（generate.rs / 套件体量 / i18n 超限） | ⑥ | 同 #220，另加 `i18n.js` 超限那条挂账的收口记档 | 同 #220 | 已做 |
 | 245 | 2026-12-25-list-pages-load §七-9 | 骨架转圈定位在动画里被改写 | ⑦ | — | — | 待做 |
 | 246 | 2026-12-25-list-pages-load §七-10 | 五条失败流程与 openApp 改 drain(page) | ⑦ | — | — | 待做 |
-| 252 | 2026-12-25-list-pages-load §七-16 | tests/static_ui.rs 拆分（3214+ 行超限） | ⑥ | — | — | 待做 |
+| 252 | 2026-12-25-list-pages-load §七-16 | tests/static_ui.rs 拆分（3214+ 行超限） | ⑥ | `tests/static_ui.rs`（4593 行）拆成同一测试目标下的九个子模块 `tests/static_ui/*.rs`（入口 28 行；助手进 `support.rs`），纯搬移 | 搬移前后 `--list` 逐行相同（`static_ui` 剥模块前缀排序后 65 / 65、CLI 485 / 485）；批会话独立做行多重集比对——只有守卫随动、读取替换与 rustfmt 重排；`static_ui` 65 / 0、`lingtai-server` 797 / 0、`lingtai-cli` 540 / 0、fmt、clippy（workspace）；浏览器级页面套件 909 / 909（两形态）；机械扫描的 85 条命中全是原样搬移的测试行里的对齐双空格（搬移前就在 HEAD 里） | 已做 |
 | 253 | 2026-12-25-list-pages-load §七-17 | 转圈与短页面主体脱节 / 窄视口压侧栏 | ④ | — | — | 待做 |
 | 256 | 2026-12-25-list-pages-load §七-20 | /app/webhooks 403 文案把范围名写成 users | ④ | — | — | 待做 |
 | 262 | 2026-12-25-restore-revalidate-background §七-2 | 数据变了时未提交的输入仍丢 | ④ | — | — | 待做 |
 | 265 | 2026-12-25-restore-revalidate-background §七-5 | 控制台套件三组段序（FM2/M3/M8 只有中止读数） | ⑦ | 不做，回标关账 | — | 没做（口径已变：只有变异读数才受影响） |
 | 268 | 2026-12-25-restore-revalidate-background §七-8 | 被更新的加载顶掉之后读不中止 | ⑦ | — | — | 待做 |
-| 272 | 2026-12-25-restore-revalidate-background §七-12 | 验证脚本体量（suite-pages 4818 行等） | ⑥ | — | — | 待做 |
+| 272 | 2026-12-25-restore-revalidate-background §七-12 | 验证脚本体量（suite-pages 4818 行等） | ⑥ | 裁「本轮不拆」：验证脚本（`scripts/ui-verify/suite-*.cjs`）不拆，`docs/testing.md` §4.3 记触发条件（单个套件超 2000 行，或两人以上并行改同一份套件）；`tests/static_ui.rs` 的落点说法随动 | 纯文档；随 `a883862d` 提交 | 已做（裁不拆、记触发条件） |
 | 273 | 2026-12-25-restore-revalidate-background §七-13 | 连锁变异中止点：C2 硬点击 / J2 填写改软等 | ⑦ | 不做，回标关账 | — | 没做（口径已变：整条是变异批下的中止读数） |
 | 280 | 2026-12-26-revalidate-on-visible §七-5 | 恢复那一张票上的草稿保护（数据变了输入丢） | ④ | — | — | 待做 |
 | 281 | 2026-12-26-revalidate-on-visible §七-6 | 下拉框草稿在套件里造不出来 | ⑦ | — | — | 待做 |
@@ -125,3 +125,4 @@
 | N42 | `524b2202`（规格 `d095fdd9`） | 规格 `d095fdd9` → T0 + T1 + T2 + T3 一笔；按 12-29 清账口径收（不做独立审查与修复回合，变异批在飞的 MC 九条跑完即止，不跑这一批的全量门与浏览器级全套） |
 | 核实 | — | 批 N 十二级（`38e31a70`）早已做掉；清账时对码核实，本笔只回标 |
 | ① | `b35d2430` | 六条一笔；#146（⑤ 组的条目，与 #129 共用校验器）并入同一笔；不派审查者（不动事务 / 并发 / 鉴权 / 检索可见性），批会话看差异 |
+| ⑥ | `a883862d` | 七条一笔（三处纯搬移 + 四条文档）；提前到 ② 之前做——后面每批都要改这三个文件；不派审查者 |
