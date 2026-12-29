@@ -78,6 +78,7 @@ fn chat_cfg(base: &str) -> ChatCfg {
         model: "test-chat-model".to_string(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     }
 }
 
@@ -921,6 +922,7 @@ async fn encode_spawns_embedding_for_created_memories() {
             api_key: None,
             dims: None,
             query_prefix: None,
+            timeout_secs: None,
         })
         .unwrap(),
     ));
@@ -2409,6 +2411,7 @@ fn embedder_for(base: &str) -> lingtai_search::vector::Embedder {
         api_key: None,
         dims: None,
         query_prefix: None,
+        timeout_secs: None,
     })
     .unwrap()
 }
@@ -2727,6 +2730,7 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
         model: "m82-main-model".to_string(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     })
     .unwrap();
     let chat_audit = ChatClient::new(&ChatCfg {
@@ -2734,6 +2738,7 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
         model: "m82-audit-model".to_string(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     })
     .unwrap();
 

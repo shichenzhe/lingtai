@@ -11,7 +11,10 @@
 //!    且不落库；
 //! 3. 删除：整份清空回基线，审计 payload 点名被清槽位；
 //! 4. 探测：chat / embedding / reranker 对**未保存**的配置发真实请求，
-//!    结果内联回传（成功 / 失败 / 维度不符），不落库。
+//!    结果内联回传（成功 / 失败 / 维度不符），不落库；
+//! 5. `timeout_secs` 三态：键不在 = 沿用、`null` = 清除、数字 = 覆盖、
+//!    `0` → 400 字段 `<槽>.timeout_secs` 且视图不变；探测请求体带这个键
+//!    不被拒，探测预算仍是 15 秒。
 
 mod common;
 
@@ -464,4 +467,116 @@ async fn llm_settings_test_endpoint_probes_without_saving() {
         "探测不落库"
     );
     assert!(settings_events(&lt).await.is_empty(), "探测不落审计");
+}
+
+// ---- 5：timeout_secs 三态（沿用 / 清除 / 覆盖 / 0 拒）与探测预算 ----
+
+/// `timeout_secs` 在设置面的三态与 0 拒：三个形态（chat / embedding /
+/// reranker）各走一遍——带键保存 → GET 视图里是那个数；再存一次不带键
+/// → 还是那个数（沿用源与 `api_key` 同一条链）；`null` → 视图里不再有
+/// 这个键；`0` → 400、`field` 点名 `<槽>.timeout_secs`、视图不变。末尾
+/// 两步：探测请求体带 `timeout_secs`——chat 一支给 1、端点延时 2 秒 →
+/// 探测成功（预算 15 秒是覆盖，配置键不收紧它）；重排一支给 120 → 不是
+/// 400、探测成功。
+#[tokio::test]
+async fn llm_settings_timeout_secs_inherits_clears_and_rejects_zero() {
+    let (app, _lt) = app().await;
+
+    for (slot, fields, num) in [
+        (
+            "chat",
+            r#""base_url":"http://127.0.0.1:9/v1","model":"gpt-x""#,
+            300u64,
+        ),
+        (
+            "embedding",
+            r#""base_url":"http://127.0.0.1:9/v1","model":"bge-m3""#,
+            120,
+        ),
+        ("reranker", r#""base_url":"http://127.0.0.1:9""#, 45),
+    ] {
+        let put_slot = |extra: &str| format!(r#"{{"{slot}":{{{fields}{extra}}}}}"#);
+
+        // 带键保存 → 响应与 GET 视图里是那个数
+        let (status, v) = put(&app, &put_slot(&format!(",\"timeout_secs\":{num}"))).await;
+        assert_eq!(status, StatusCode::OK, "{slot}：{v}");
+        assert_eq!(v["saved"][slot]["timeout_secs"], num, "{slot}：{v}");
+        let (_, g) = get(&app).await;
+        assert_eq!(g["saved"][slot]["timeout_secs"], num, "{slot}：{g}");
+
+        // 再存一次不带键 → 还是那个数（沿用已存值）
+        let (status, v) = put(&app, &put_slot("")).await;
+        assert_eq!(status, StatusCode::OK, "{slot}：{v}");
+        assert_eq!(
+            v["saved"][slot]["timeout_secs"], num,
+            "{slot} 不带键沿用已存超时"
+        );
+
+        // null → 视图里不再有这个键（清除回缺省）
+        let (status, v) = put(&app, &put_slot(",\"timeout_secs\":null")).await;
+        assert_eq!(status, StatusCode::OK, "{slot}：{v}");
+        assert!(
+            v["saved"][slot].get("timeout_secs").is_none(),
+            "{slot} 清除后视图不再有该键：{v}"
+        );
+
+        // 0 → 400、field 点名该键、视图不变
+        let (_, before) = get(&app).await;
+        let (status, v) = put(&app, &put_slot(",\"timeout_secs\":0")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{slot}：{v}");
+        assert_eq!(
+            v["field"],
+            format!("{slot}.timeout_secs"),
+            "{slot} 0 应点名超时键：{v}"
+        );
+        let (_, after) = get(&app).await;
+        assert_eq!(before["saved"], after["saved"], "{slot} 400 不落库");
+    }
+
+    // 探测：chat 给 1、端点延时 2 秒 → 探测成功（探测预算 15 秒是覆盖，
+    // 配置键不收紧它）
+    let chat_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                }))
+                .set_delay(std::time::Duration::from_secs(2)),
+        )
+        .mount(&chat_srv)
+        .await;
+    let (status, v) = test_call(
+        &app,
+        &format!(
+            r#"{{"slot":"chat","config":{{"base_url":"{}","model":"m","timeout_secs":1}}}}"#,
+            base(&chat_srv)
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "探测预算 15 秒不被配置键收紧：{v}");
+
+    // 探测：重排一支给 120 → 不是 400、探测成功
+    let rr_srv = mock(
+        "/rerank",
+        200,
+        serde_json::json!([{"index": 0, "score": 0.9}, {"index": 1, "score": 0.1}]),
+    )
+    .await;
+    let (status, v) = test_call(
+        &app,
+        &format!(
+            r#"{{"slot":"reranker","config":{{"base_url":"{}","timeout_secs":120}}}}"#,
+            rr_srv.uri()
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "重排探测带 timeout_secs 不答 400：{v}"
+    );
+    assert_eq!(v["ok"], true, "{v}");
 }

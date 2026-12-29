@@ -179,6 +179,7 @@ fn embedder_for(base: &str) -> Embedder {
         api_key: None,
         dims: None,
         query_prefix: None,
+        timeout_secs: None,
     })
     .unwrap()
 }
@@ -3444,6 +3445,7 @@ async fn direct_search_single_rewrite_call_shared_by_both_channels() {
             model: "test-model".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         })
         .unwrap(),
     ));
@@ -4083,6 +4085,7 @@ async fn chat_returning(content: &str) -> (MockServer, AddExtractor) {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let ex = AddExtractor::new(
         ChatClient::new(&cfg).unwrap(),
@@ -4185,6 +4188,7 @@ async fn add_extract_fallbacks_keep_raw_single_entry() {
         model: "m".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let ex = AddExtractor::new(
         ChatClient::new(&cfg).unwrap(),
@@ -4269,6 +4273,7 @@ async fn add_extract_gate_skips_short_body() {
         model: "m".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let ex = AddExtractor::new(
         ChatClient::new(&cfg).unwrap(),
@@ -4318,6 +4323,7 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
         model: "m".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let ex = AddExtractor::new(
         ChatClient::new(&cfg).unwrap(),
@@ -4387,6 +4393,7 @@ async fn memory_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result<
         model: "m".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(AddExtractor::new(
         ChatClient::new(&cfg2).unwrap(),
@@ -4448,6 +4455,7 @@ async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result
         model: "m".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let ex = AddExtractor::new(
         ChatClient::new(&cfg).unwrap(),
@@ -4523,6 +4531,7 @@ async fn backend_add_reserved_pointer_skips_the_extract_call() -> anyhow::Result
         model: "m".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let b2 = DirectBackend::with_defaults(lt.clone()).with_judge(Some(Arc::new(
         LlmConfidenceJudge::new(ChatClient::new(&cfg2).unwrap()),

@@ -65,9 +65,15 @@ impl SearchEngine {
             for id in chunk {
                 match self.embed_memory_written(id).await {
                     Ok(Some(true)) => report.embedded += 1,
-                    // 嵌入期间行被改写：条件写跳过，不计——行仍缺向量，留给下一轮
-                    Ok(Some(false) | None) => tracing::debug!(memory_id = %id,
-                        "embed backfill: memory row gone or changed while embedding; left for the next round"),
+                    // 嵌入期间行被改写：条件写跳过——行仍缺向量，留给下一轮
+                    Ok(Some(false)) => {
+                        report.skipped += 1;
+                        tracing::debug!(memory_id = %id,
+                            "embed backfill: memory row gone or changed while embedding; left for the next round");
+                    }
+                    // embedder 中途被摘掉：能力没了，不是「这一行被跳过」
+                    Ok(None) => tracing::debug!(memory_id = %id,
+                        "embed backfill: embedder removed while embedding; not counted"),
                     Err(e) => {
                         report.errors += 1;
                         tracing::warn!(memory_id = %id, error = %e,
@@ -84,12 +90,19 @@ impl SearchEngine {
             .vectors()
             .stale_vector_ids(i64::MAX as usize)
             .await?;
+        report.stale = stale.len();
         for id in &stale {
             match self.embed_memory_written(id).await {
                 Ok(Some(true)) => report.embedded += 1,
-                // 重算期间行又被改写：条件写跳过，不计——留给后写者自己的重嵌或下一轮
-                Ok(Some(false) | None) => tracing::debug!(memory_id = %id,
-                    "embed backfill: stale memory row gone or changed while embedding; stays stale until next backfill"),
+                // 重算期间行又被改写：条件写跳过——留给后写者自己的重嵌或下一轮
+                Ok(Some(false)) => {
+                    report.skipped += 1;
+                    tracing::debug!(memory_id = %id,
+                        "embed backfill: stale memory row gone or changed while embedding; stays stale until next backfill");
+                }
+                // embedder 中途被摘掉：能力没了，不是「这一行被跳过」
+                Ok(None) => tracing::debug!(memory_id = %id,
+                    "embed backfill: embedder removed while embedding; not counted"),
                 Err(e) => {
                     report.errors += 1;
                     tracing::warn!(memory_id = %id, error = %e,
@@ -110,10 +123,16 @@ impl SearchEngine {
                 .await?;
             let full = page.len() == batch;
             for t in &page {
+                // embedder 中途被摘掉：`embed_transcript_vec` 的空转（Ok(None) 折成
+                // Ok(false)）与条件写跳过合流，分不开——须在循环里先判，停掉会话段
+                // 且不计 skipped（剩余行留给下一轮），不然会被错计成跳过
+                if self.embedder.read().unwrap().is_none() {
+                    return Ok(report);
+                }
                 match self.embed_transcript_vec(t).await {
                     Ok(true) => report.segments_embedded += 1,
-                    // 段行在嵌入期间被重采或清理：不写也不计
-                    Ok(false) => {}
+                    // 段行在嵌入期间被重采或清理：条件写跳过——不写，计入 skipped
+                    Ok(false) => report.skipped += 1,
                     Err(e) => {
                         report.segment_errors += 1;
                         tracing::warn!(transcript_id = %t.id, error = %e,
@@ -154,9 +173,15 @@ impl SearchEngine {
                 for id in &ids {
                     match self.embed_memory_written(id).await {
                         Ok(Some(true)) => report.embedded += 1,
-                        // 重嵌期间行被改写：条件写跳过，不计——留给后写者自己的重嵌或下一轮回填
-                        Ok(Some(false) | None) => tracing::debug!(memory_id = %id,
-                            "embed reembed: memory row gone or changed while embedding; not counted, re-run if it stays on the old model"),
+                        // 重嵌期间行被改写：条件写跳过——留给后写者自己的重嵌或下一轮回填
+                        Ok(Some(false)) => {
+                            report.skipped += 1;
+                            tracing::debug!(memory_id = %id,
+                                "embed reembed: memory row gone or changed while embedding; not counted, re-run if it stays on the old model");
+                        }
+                        // embedder 中途被摘掉：能力没了，不是「这一行被跳过」
+                        Ok(None) => tracing::debug!(memory_id = %id,
+                            "embed reembed: embedder removed while embedding; not counted"),
                         Err(e) => {
                             report.errors += 1;
                             tracing::warn!(memory_id = %id, error = %e,
@@ -180,10 +205,16 @@ impl SearchEngine {
             .unprocessed_transcripts(segments_after, batch as u32, true)
             .await?;
         for t in rows.iter().filter(|t| TranscriptIndexer::indexable(t)) {
+            // embedder 中途被摘掉：与 backfill 的会话段同因（空转与条件写跳过合流回
+            // `false`），先判后嵌——跳出本页，停下的行留在旧模型上，续跑时重算；
+            // 游标照旧按整页计算
+            if self.embedder.read().unwrap().is_none() {
+                break;
+            }
             match self.embed_transcript_vec(t).await {
                 Ok(true) => report.segments_embedded += 1,
-                // 段行在嵌入期间被重采或清理：不写也不计
-                Ok(false) => {}
+                // 段行在嵌入期间被重采或清理：条件写跳过——不写，计入 skipped
+                Ok(false) => report.skipped += 1,
                 Err(e) => {
                     report.segment_errors += 1;
                     tracing::warn!(transcript_id = %t.id, error = %e,

@@ -753,6 +753,7 @@ fn rewriter_for(base: &str) -> lingtai_llm::ChatClient {
         model: "test-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     })
     .unwrap()
 }
@@ -902,6 +903,7 @@ async fn query_rewrite_dsl_product_salvaged_hybrid_path() {
             api_key: None,
             dims: None,
             query_prefix: None,
+            timeout_secs: None,
         })
         .unwrap(),
     ));

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::config::ChatCfg;
-use crate::{DEFAULT_TIMEOUT_SECS, endpoint, err_detail, http_with_timeout};
+use crate::{endpoint, err_detail, http_with_timeout, resolve_timeout_secs};
 
 /// OpenAI 兼容 chat 客户端（非流式）。`Clone` 供门面快照（查询改写器
 /// 注入槽：RwLock 读锁内克隆后立即放锁，避免跨 await 持锁——同
@@ -15,6 +15,9 @@ use crate::{DEFAULT_TIMEOUT_SECS, endpoint, err_detail, http_with_timeout};
 #[derive(Clone)]
 pub struct ChatClient {
     http: reqwest::Client,
+    /// 现行总超时秒数（构造时由配置键落定，`with_timeout_secs` 覆盖）：
+    /// `with_no_proxy` 重建客户端时沿用，不重置回缺省。
+    timeout_secs: u64,
     cfg: ChatCfg,
 }
 
@@ -71,8 +74,10 @@ impl ChatClient {
     pub fn new(cfg: &ChatCfg) -> Result<Self> {
         reqwest::Url::parse(&cfg.base_url)
             .with_context(|| format!("invalid llm.chat base_url {}", cfg.base_url))?;
+        let timeout_secs = resolve_timeout_secs(cfg.timeout_secs)?;
         Ok(Self {
-            http: http_with_timeout(DEFAULT_TIMEOUT_SECS)?,
+            http: http_with_timeout(timeout_secs)?,
+            timeout_secs,
             cfg: cfg.clone(),
         })
     }
@@ -82,22 +87,24 @@ impl ChatClient {
     pub fn with_timeout_secs(self, secs: u64) -> Result<Self> {
         Ok(Self {
             http: http_with_timeout(secs)?,
+            timeout_secs: secs,
             cfg: self.cfg,
         })
     }
 
     /// 本客户端禁用一切代理（测试钩子；生产默认不受影响）。模拟"连接被拒"
     /// 的整轮不可达测试需要直连：带系统代理的环境（如 clash）会把目标
-    /// 端口不可达改写成 HTTP 502，混淆失败分类。不与 [`Self::with_timeout_secs`]
-    /// 组合使用（将重置回默认超时）。
+    /// 端口不可达改写成 HTTP 502，混淆失败分类。沿用现行超时（配置键或
+    /// [`Self::with_timeout_secs`] 给的）。
     pub fn with_no_proxy(self) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(self.timeout_secs))
             .no_proxy()
             .build()
             .context("build reqwest client (no_proxy)")?;
         Ok(Self {
             http,
+            timeout_secs: self.timeout_secs,
             cfg: self.cfg,
         })
     }
@@ -344,6 +351,7 @@ mod tests {
             model: "test-chat-model".to_string(),
             api_key: Some("test-key".to_string()),
             enable_thinking: None,
+            timeout_secs: None,
         }
     }
 
@@ -726,5 +734,109 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("500"), "应含状态码：{err:#}");
+    }
+
+    /// 配置键 timeout_secs 直达客户端：Some(1) + 3 秒延时的端点 →
+    /// 请求以超时错返回（不走 with_timeout_secs）。
+    #[tokio::test]
+    async fn chat_timeout_secs_config_reaches_the_client() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .mount(&server)
+            .await;
+
+        let mut cfg = chat_cfg(&server.uri());
+        cfg.timeout_secs = Some(1);
+        let res = tokio::time::timeout(
+            Duration::from_secs(20),
+            ChatClient::new(&cfg).unwrap().complete("s", "u", 8),
+        )
+        .await
+        .expect("20 秒内必须返回，不能挂死");
+        let err = match res {
+            Err(e) => e,
+            Ok(out) => panic!("配置 1 秒超时应失败，却成功了：{out:?}"),
+        };
+        assert!(
+            err.chain().any(|c| c
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
+            "应为超时错误：{err:#}"
+        );
+    }
+
+    /// with_no_proxy 沿用现行超时：配置 Some(1) + 3 秒延时端点，重建
+    /// 客户端后仍是超时错（不重置回默认 60）。
+    #[tokio::test]
+    async fn chat_no_proxy_keeps_the_configured_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .mount(&server)
+            .await;
+
+        let mut cfg = chat_cfg(&server.uri());
+        cfg.timeout_secs = Some(1);
+        let res = tokio::time::timeout(
+            Duration::from_secs(20),
+            ChatClient::new(&cfg)
+                .unwrap()
+                .with_no_proxy()
+                .unwrap()
+                .complete("s", "u", 8),
+        )
+        .await
+        .expect("20 秒内必须返回，不能挂死");
+        let err = match res {
+            Err(e) => e,
+            Ok(out) => panic!("重建后仍应超时，却成功了：{out:?}"),
+        };
+        assert!(
+            err.chain().any(|c| c
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
+            "应为超时错误：{err:#}"
+        );
+    }
+
+    /// Some(0) 在构造点拒绝：错误链含 timeout_secs must be >= 1。
+    #[test]
+    fn chat_client_rejects_zero_timeout_secs() {
+        let mut cfg = chat_cfg("http://127.0.0.1:9");
+        cfg.timeout_secs = Some(0);
+        let Err(err) = ChatClient::new(&cfg) else {
+            panic!("Some(0) 的构造应 Err");
+        };
+        assert!(
+            format!("{err:#}").contains("timeout_secs must be >= 1"),
+            "错误链应含 timeout_secs must be >= 1：{err:#}"
+        );
+    }
+
+    /// timeout_secs 是可选键：缺键 / null → None，数字 → Some；
+    /// None 序列化省略该键（toml 不支持 null，roundtrip 无损）。
+    #[test]
+    fn chat_cfg_timeout_secs_is_optional_and_omitted_when_unset() {
+        let cfg: ChatCfg =
+            serde_json::from_value(json!({"base_url": "http://x", "model": "m"})).unwrap();
+        assert_eq!(cfg.timeout_secs, None, "键不在应解出 None");
+        let ser = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            ser.get("timeout_secs").is_none(),
+            "None 序列化应省略该键：{ser}"
+        );
+        let cfg: ChatCfg = serde_json::from_value(
+            json!({"base_url": "http://x", "model": "m", "timeout_secs": null}),
+        )
+        .unwrap();
+        assert_eq!(cfg.timeout_secs, None, "null 应解出 None");
+        let cfg: ChatCfg = serde_json::from_value(
+            json!({"base_url": "http://x", "model": "m", "timeout_secs": 300}),
+        )
+        .unwrap();
+        assert_eq!(cfg.timeout_secs, Some(300), "数字应解出 Some");
     }
 }

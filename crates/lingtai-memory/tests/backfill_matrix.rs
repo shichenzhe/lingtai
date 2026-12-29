@@ -22,6 +22,7 @@ fn embedder_for(base: &str) -> Embedder {
         api_key: None,
         dims: None,
         query_prefix: None,
+        timeout_secs: None,
     })
     .unwrap()
 }

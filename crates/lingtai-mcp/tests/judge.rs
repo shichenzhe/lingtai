@@ -223,6 +223,7 @@ async fn extracted_facts_are_judged_individually() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let ex = AddExtractor::new(
         lingtai_llm::ChatClient::new(&chat_cfg).unwrap(),
@@ -264,6 +265,7 @@ async fn llm_judge_parses_score_and_fails_closed_on_garbage() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let judge = LlmConfidenceJudge::new(lingtai_llm::ChatClient::new(&chat_cfg).unwrap());
     let score = judge
@@ -283,6 +285,7 @@ async fn llm_judge_parses_score_and_fails_closed_on_garbage() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let judge = LlmConfidenceJudge::new(lingtai_llm::ChatClient::new(&bad_cfg).unwrap());
     let err = judge
@@ -315,6 +318,7 @@ async fn llm_judge_request_leaves_room_for_reasoning_tokens() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     let judge = LlmConfidenceJudge::new(lingtai_llm::ChatClient::new(&chat_cfg).unwrap());
     judge

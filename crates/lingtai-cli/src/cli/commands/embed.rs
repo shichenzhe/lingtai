@@ -21,12 +21,17 @@ use crate::config::settings::resolve_client;
 /// 放宽到 10 分钟。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// 端点响应形状：`{embedded, errors, segments_embedded, segment_errors,
-/// cursor}`；后三个键旧版服务端不带（`serde(default)` 按 0 / None）。
+/// 端点响应形状：`{embedded, errors, stale, skipped, segments_embedded,
+/// segment_errors, cursor}`；除前两键外旧版服务端可能不带（`serde(default)`
+/// 按 0 / None 补齐；只解码，摘要行不透出后几个计数）。
 #[derive(Debug, Deserialize, PartialEq, Eq, Default, Clone)]
 pub struct BackfillReportDto {
     pub embedded: usize,
     pub errors: usize,
+    #[serde(default)]
+    pub stale: usize,
+    #[serde(default)]
+    pub skipped: usize,
     #[serde(default)]
     pub segments_embedded: usize,
     #[serde(default)]
@@ -277,6 +282,7 @@ mod tests {
                 api_key: None,
                 dims: None,
                 query_prefix: None,
+                timeout_secs: None,
             })
             .unwrap(),
         ));
@@ -339,6 +345,7 @@ mod tests {
                 api_key: None,
                 dims: None,
                 query_prefix: None,
+                timeout_secs: None,
             })
             .unwrap(),
         ));

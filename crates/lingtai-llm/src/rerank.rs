@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 
-use crate::{default_timeout_secs, endpoint, err_detail, http_with_timeout};
+use crate::{endpoint, err_detail, http_with_timeout, resolve_timeout_secs};
 
 /// rerank 请求/响应形态（`[llm.reranker] format` 键）：
 /// - [`RerankFormat::Tei`]（**缺省**，现状逐字节零漂移——未配
@@ -44,6 +44,9 @@ pub struct RerankerCfg {
     /// Cohere 形态的 model 透传：缺省 None → 请求省略 model 字段。
     #[serde(default)]
     pub model: Option<String>,
+    /// 单次请求的总超时秒数（可选键）：缺省走 60；须 ≥ 1。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// reranker 客户端（双形态，见 [`RerankFormat`]）：`POST
@@ -64,7 +67,7 @@ impl Reranker {
         reqwest::Url::parse(&cfg.base_url)
             .with_context(|| format!("invalid llm.reranker base_url {}", cfg.base_url))?;
         Ok(Reranker {
-            http: http_with_timeout(default_timeout_secs())?,
+            http: http_with_timeout(resolve_timeout_secs(cfg.timeout_secs)?)?,
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             api_key: cfg.api_key.clone(),
             format: cfg.format,
@@ -155,6 +158,8 @@ impl Reranker {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use serde_json::json;
     use wiremock::matchers::{body_json, method, path};
@@ -267,6 +272,7 @@ mod tests {
             api_key: Some("sk-test".into()),
             format: RerankFormat::Cohere,
             model: Some("bge-reranker-v2-m3".into()),
+            timeout_secs: None,
         })
         .unwrap();
         let out = rr
@@ -346,6 +352,7 @@ mod tests {
             api_key: std::env::var("LINGTAI_TEST_RERANK_API_KEY").ok(),
             format,
             model: std::env::var("LINGTAI_TEST_RERANK_MODEL").ok(),
+            timeout_secs: None,
         })
         .expect("构造 reranker");
         let texts: Vec<String> = [
@@ -371,5 +378,73 @@ mod tests {
         // 真语义：强相关（连接池耗尽）必须精排到无关（午饭）之上
         let score = |i: usize| out.iter().find(|(j, _)| *j == i).map(|(_, s)| *s).unwrap();
         assert!(score(0) > score(1), "相关文本应高于无关文本：{out:?}");
+    }
+
+    /// 配置键 timeout_secs 直达客户端：Some(1) + 3 秒延时的端点 →
+    /// 请求以超时错返回（不走 with_timeout_secs）。
+    #[tokio::test]
+    async fn rerank_timeout_secs_config_reaches_the_client() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .mount(&server)
+            .await;
+
+        let rr = Reranker::new(&RerankerCfg {
+            base_url: server.uri(),
+            timeout_secs: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let res =
+            tokio::time::timeout(Duration::from_secs(20), rr.rerank("查询", &["文本".into()]))
+                .await
+                .expect("20 秒内必须返回，不能挂死");
+        let err = match res {
+            Err(e) => e,
+            Ok(out) => panic!("配置 1 秒超时应失败，却成功了：{out:?}"),
+        };
+        assert!(
+            err.chain().any(|c| c
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
+            "应为超时错误：{err:#}"
+        );
+    }
+
+    /// Some(0) 在构造点拒绝：错误链含 timeout_secs must be >= 1。
+    #[test]
+    fn reranker_rejects_zero_timeout_secs() {
+        let Err(err) = Reranker::new(&RerankerCfg {
+            base_url: "http://127.0.0.1:9".into(),
+            timeout_secs: Some(0),
+            ..Default::default()
+        }) else {
+            panic!("Some(0) 的构造应 Err");
+        };
+        assert!(
+            format!("{err:#}").contains("timeout_secs must be >= 1"),
+            "错误链应含 timeout_secs must be >= 1：{err:#}"
+        );
+    }
+
+    /// timeout_secs 是可选键：缺键 / null → None，数字 → Some；
+    /// None 序列化省略该键（toml 不支持 null，roundtrip 无损）。
+    #[test]
+    fn reranker_cfg_timeout_secs_is_optional_and_omitted_when_unset() {
+        let cfg: RerankerCfg = serde_json::from_value(json!({"base_url": "http://x"})).unwrap();
+        assert_eq!(cfg.timeout_secs, None, "键不在应解出 None");
+        let ser = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            ser.get("timeout_secs").is_none(),
+            "None 序列化应省略该键：{ser}"
+        );
+        let cfg: RerankerCfg =
+            serde_json::from_value(json!({"base_url": "http://x", "timeout_secs": null})).unwrap();
+        assert_eq!(cfg.timeout_secs, None, "null 应解出 None");
+        let cfg: RerankerCfg =
+            serde_json::from_value(json!({"base_url": "http://x", "timeout_secs": 300})).unwrap();
+        assert_eq!(cfg.timeout_secs, Some(300), "数字应解出 Some");
     }
 }

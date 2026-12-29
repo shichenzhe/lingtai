@@ -1022,6 +1022,7 @@ fn chat_cfg_from_env() -> ChatCfg {
         model: env_or("LINGTAI_DEVQA_CHAT_MODEL", "Qwen3.6-35B-A3B-4bit"),
         api_key: Some(env_or("LINGTAI_DEVQA_CHAT_KEY", DEVQA_KEY_PLACEHOLDER)),
         enable_thinking: Some(false),
+        timeout_secs: None,
     }
 }
 

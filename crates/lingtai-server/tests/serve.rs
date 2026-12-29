@@ -1056,6 +1056,7 @@ fn llm_cfg(chat: bool, embedding: bool) -> ServeConfig {
             model: "qwen2.5:14b".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         });
     }
     if embedding {
@@ -1065,6 +1066,7 @@ fn llm_cfg(chat: bool, embedding: bool) -> ServeConfig {
             api_key: None,
             dims: None,
             query_prefix: None,
+            timeout_secs: None,
         });
     }
     cfg
@@ -2137,6 +2139,7 @@ fn embedder_for(base: &str) -> Embedder {
         api_key: None,
         dims: None,
         query_prefix: None,
+        timeout_secs: None,
     })
     .unwrap()
 }
@@ -2547,19 +2550,58 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
     let v = json_body(resp).await;
     assert_eq!(v["embedded"], 3);
     assert_eq!(v["errors"], 0);
+    assert_eq!(v["stale"], 0, "无掉队行：stale 为 0");
+    assert_eq!(v["skipped"], 0, "无跳过：skipped 为 0");
     assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 3);
 
     // 幂等：再跑 → embedded=0；?batch=2 参数可用；坏 batch → 4xx
     let resp = post_json(&app, "/api/admin/embed-backfill?batch=2", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(json_body(resp).await["embedded"], 0);
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 0);
+    assert_eq!(v["stale"], 0, "幂等轮无掉队行");
+    assert_eq!(v["skipped"], 0, "幂等轮无跳过");
     let resp = post_json(&app, "/api/admin/embed-backfill?batch=abc", "").await;
     assert!(resp.status().is_client_error());
+
+    // 掉队计数可读：把一条已有向量的行在存储层直改内容（不经 REST 写面、不重嵌），
+    // 向量行仍挂旧内容哈希 → 再调端点：掉队扫描列出恰一行并重算它
+    let stale_id = lt.store.get_all_vectors().await.unwrap().remove(0).0;
+    lt.store
+        .update_memory(
+            &stale_id,
+            &NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:hjx".into(),
+                title: Some("回填端点标题（存储层直改）".into()),
+                body: "回填端点正文：存储层直改后的内容，与嵌入时的旧内容不同".into(),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+                expires_at: None,
+                trigger_at: None,
+                fired_at: None,
+                occurred_at: None,
+                pinned: None,
+            },
+            "human:hjx",
+            "edit",
+        )
+        .await
+        .unwrap();
+    let resp = post_json(&app, "/api/admin/embed-backfill", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["stale"], 1, "掉队扫描列出恰一行");
+    assert_eq!(v["embedded"], 1, "掉队行被重算");
+    assert_eq!(v["skipped"], 0, "无人抢先：不算跳过");
 }
 
 /// 强制重嵌的接口面：`force=true` 一步至多 `batch` 条并返回 `cursor`
-/// （原样回传即续跑，到尾为 null），`segments_embedded` / `segment_errors`
-/// 两键随响应新增；`cursor` 不与 `force` 搭配、或游标畸形 → 400。
+/// （原样回传即续跑，到尾为 null），`segments_embedded` / `segment_errors` /
+/// `stale` / `skipped` 诸键随响应透出；`cursor` 不与 `force` 搭配、或游标
+/// 畸形 → 400。
 #[tokio::test]
 async fn embed_backfill_force_steps_with_cursor() {
     let dir = DataDir::new();
@@ -2603,6 +2645,8 @@ async fn embed_backfill_force_steps_with_cursor() {
     let v = json_body(resp).await;
     assert_eq!(v["embedded"], 2);
     assert_eq!(v["segments_embedded"], 0);
+    assert_eq!(v["stale"], 0, "force 一步不扫掉队：stale 恒 0");
+    assert_eq!(v["skipped"], 0);
     let cursor = v["cursor"].as_str().unwrap().to_string();
     assert!(cursor.starts_with("m:"), "{cursor}");
 
@@ -2615,6 +2659,8 @@ async fn embed_backfill_force_steps_with_cursor() {
     .await;
     let v = json_body(resp).await;
     assert_eq!(v["embedded"], 1);
+    assert_eq!(v["stale"], 0);
+    assert_eq!(v["skipped"], 0);
     let next = v["cursor"].as_str().unwrap().to_string();
     assert!(next.starts_with("m:") && next != cursor, "{next}");
 
@@ -2627,6 +2673,8 @@ async fn embed_backfill_force_steps_with_cursor() {
     .await;
     let v = json_body(resp).await;
     assert_eq!(v["embedded"], 0);
+    assert_eq!(v["stale"], 0);
+    assert_eq!(v["skipped"], 0);
     assert_eq!(v["cursor"], serde_json::Value::Null);
     // 每行恰好两次：补缺 3 + 重嵌 3
     assert_eq!(server.received_requests().await.unwrap().len(), 6);
@@ -4867,6 +4915,7 @@ fn rewriter_for(base: &str) -> lingtai_llm::ChatClient {
         model: "test-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     })
     .unwrap()
 }

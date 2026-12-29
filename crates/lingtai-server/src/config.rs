@@ -188,6 +188,29 @@ pub fn validate_monitor_floats(cfg: &ServeConfig) -> anyhow::Result<()> {
     }
 }
 
+/// `[llm.*]` 五槽位 `timeout_secs` 启动校验（`validate_monitor_floats`
+/// 同形态）：非法值（0）启动明确报错——构造点的 `Err` 在 serve 里会被
+/// 吞成「能力关闭」，只在那里拦不住静默降级；判定单点是
+/// `lingtai_llm::resolve_timeout_secs`。
+pub fn validate_llm_timeouts(cfg: &ServeConfig) -> anyhow::Result<()> {
+    let llm = &cfg.llm;
+    let slots = [
+        ("chat", llm.chat.as_ref().map(|c| c.timeout_secs)),
+        (
+            "chat_small",
+            llm.chat_small.as_ref().map(|c| c.timeout_secs),
+        ),
+        ("embedding", llm.embedding.as_ref().map(|c| c.timeout_secs)),
+        ("reranker", llm.reranker.as_ref().map(|c| c.timeout_secs)),
+        ("vision", llm.vision.as_ref().map(|c| c.timeout_secs)),
+    ];
+    for (slot, timeout) in slots {
+        lingtai_llm::resolve_timeout_secs(timeout.flatten())
+            .map_err(|e| anyhow::anyhow!("[llm.{slot}] {e:#}"))?;
+    }
+    Ok(())
+}
+
 /// 增量采集配置（`[ingest]`，spec 2026-11-23 §7）：定时扫描各 Agent 的
 /// session 存储，静默后捕获新会话（ingest_sched 消费）。`agents` 空 =
 /// 不 spawn 调度（控制意图明确——与 dream `schedule_secs=0` 同语义）。

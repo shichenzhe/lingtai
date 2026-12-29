@@ -77,6 +77,12 @@ fn parse_rewrite_time(line: &str) -> Option<TimeRange> {
 pub struct BackfillReport {
     pub embedded: usize,
     pub errors: usize,
+    /// 本轮掉队扫描列出的记忆行数（进入重算的行数，不是「本轮之后还剩
+    /// 多少」；强制重嵌不扫掉队，恒 0）。
+    pub stale: usize,
+    /// 条件写跳过的次数（嵌入期间行被改写或已不在；embedder 中途被摘掉
+    /// 是能力没了，不算）。
+    pub skipped: usize,
     /// 补上 / 重嵌成功的会话段向量条数。
     pub segments_embedded: usize,
     pub segment_errors: usize,

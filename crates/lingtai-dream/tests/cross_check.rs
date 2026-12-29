@@ -64,6 +64,7 @@ fn chat_cfg(base: &str) -> ChatCfg {
         model: "test-chat-model".to_string(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn embedder_for(base: &str) -> Embedder {
         api_key: None,
         dims: None,
         query_prefix: None,
+        timeout_secs: None,
     })
     .unwrap()
 }

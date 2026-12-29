@@ -49,7 +49,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 | Crate | 职责 |
 |---|---|
 | `lingtai-store` | 存储基础设施：StoreBackend 异步契约 + sqlite/pg 双形态实现 + 13 窄 Repository 视图（禁止传整 Store）与双方言共享 IR。 |
-| `lingtai-llm` | OpenAI 兼容 LLM 客户端：chat/embed/rerank 三端口 + 共享 http 构造器；手写 reqwest 不引 SDK，缺省 60s 总超时。 |
+| `lingtai-llm` | OpenAI 兼容 LLM 客户端：chat/embed/rerank 三端口 + 共享 http 构造器；手写 reqwest 不引 SDK，缺省 60s 总超时（五槽位可选键 `timeout_secs`，须 ≥ 1）。 |
 | `lingtai-memory` | 记忆域核心：事件常量单点 + MemoryService/LedgerService + 跨域 hooks 端口 + `Lingtai` 组合门面（装配与 pub 方法族转发）。 |
 | `lingtai-search` | 检索域：SearchEngine BM25/向量双路融合 + 条件 rerank + transcripts 段通道 + tantivy/jieba 索引与余弦/RRF/时间加权纯函数。 |
 | `lingtai-graph` | 图谱域（实体面）：GraphService + graph_hits 管线（记忆边图谱的查询后端已退役）。 |

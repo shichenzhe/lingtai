@@ -1977,6 +1977,7 @@ async fn pgsearch_bm25_via_query_rewrite_hits() {
             model: "test-model".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         })
         .unwrap(),
     ));

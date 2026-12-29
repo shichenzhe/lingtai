@@ -2,6 +2,7 @@ use super::*;
 use lingtai_identity::ldap::validate_ldap;
 use lingtai_llm::ChatCfg;
 use lingtai_llm::EmbedCfg;
+use lingtai_llm::RerankerCfg;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
@@ -356,6 +357,105 @@ fn config_reranker_format_default_tei_cohere_overridable_unknown_rejected() {
         msg.contains("tei") && msg.contains("cohere"),
         "报错应列出合法值：{msg}"
     );
+}
+
+/// `[llm.*]` 可选键 `timeout_secs` 的解析面：五槽各自可选——一份配置
+/// 里五个槽都配了，只给 `[llm.embedding]` 写 120、`[llm.reranker]` 写
+/// 30，其余三槽缺键解成 None；`ServeConfig::default()` 五槽全 None。
+#[test]
+fn llm_timeout_secs_parses_per_slot_and_defaults_to_none() {
+    let cfg = parse_cfg(
+        "[llm.chat]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"gpt-x\"\n\
+         [llm.chat_small]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"gpt-small\"\n\
+         [llm.embedding]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"bge-m3\"\n\
+         timeout_secs = 120\n\
+         [llm.reranker]\nbase_url = \"http://127.0.0.1:9\"\ntimeout_secs = 30\n\
+         [llm.vision]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"vlm\"\n",
+    );
+    assert_eq!(
+        cfg.llm.embedding.as_ref().unwrap().timeout_secs,
+        Some(120),
+        "embedding 槽读到写入值"
+    );
+    assert_eq!(
+        cfg.llm.reranker.as_ref().unwrap().timeout_secs,
+        Some(30),
+        "reranker 槽读到写入值"
+    );
+    for (slot, c) in [
+        ("chat", cfg.llm.chat.as_ref()),
+        ("chat_small", cfg.llm.chat_small.as_ref()),
+        ("vision", cfg.llm.vision.as_ref()),
+    ] {
+        assert!(c.unwrap().timeout_secs.is_none(), "{slot} 缺键应解成 None");
+    }
+    let d = ServeConfig::default().llm;
+    assert!(
+        d.chat.is_none()
+            && d.chat_small.is_none()
+            && d.embedding.is_none()
+            && d.reranker.is_none()
+            && d.vision.is_none(),
+        "缺省配置五槽全 None"
+    );
+}
+
+/// `[llm.*]` `timeout_secs` 启动校验：五槽各一条——`Some(0)` → Err
+/// （报文含 `[llm.<槽位>]` 与 `timeout_secs must be >= 1`）；`Some(1)`
+/// 与缺键 → Ok；`ServeConfig::default()` → Ok。构造点的 `Err` 在 serve
+/// 里会被吞成「能力关闭」，故启动再拦一次。
+#[test]
+fn validate_llm_timeouts_rejects_zero_in_every_slot_and_accepts_the_rest() {
+    let chat = |t: Option<u64>| ChatCfg {
+        base_url: "http://127.0.0.1:9/v1".into(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+        timeout_secs: t,
+    };
+    let embed = |t: Option<u64>| EmbedCfg {
+        base_url: "http://127.0.0.1:9/v1".into(),
+        model: "bge-m3".into(),
+        api_key: None,
+        dims: None,
+        query_prefix: None,
+        timeout_secs: t,
+    };
+    let reranker = |t: Option<u64>| RerankerCfg {
+        base_url: "http://127.0.0.1:9".into(),
+        api_key: None,
+        format: lingtai_llm::RerankFormat::Tei,
+        model: None,
+        timeout_secs: t,
+    };
+    let cfg_with = |slot: &str, t: Option<u64>| {
+        let mut cfg = ServeConfig::default();
+        match slot {
+            "chat" => cfg.llm.chat = Some(chat(t)),
+            "chat_small" => cfg.llm.chat_small = Some(chat(t)),
+            "embedding" => cfg.llm.embedding = Some(embed(t)),
+            "reranker" => cfg.llm.reranker = Some(reranker(t)),
+            _ => cfg.llm.vision = Some(chat(t)),
+        }
+        cfg
+    };
+    for slot in ["chat", "chat_small", "embedding", "reranker", "vision"] {
+        let err = validate_llm_timeouts(&cfg_with(slot, Some(0))).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("[llm.{slot}]")) && msg.contains("timeout_secs must be >= 1"),
+            "{slot} 0 应拒且报文点名槽位：{msg}"
+        );
+        assert!(
+            validate_llm_timeouts(&cfg_with(slot, Some(1))).is_ok(),
+            "{slot} 1 合法"
+        );
+        assert!(
+            validate_llm_timeouts(&cfg_with(slot, None)).is_ok(),
+            "{slot} 缺键合法"
+        );
+    }
+    assert!(validate_llm_timeouts(&ServeConfig::default()).is_ok());
 }
 
 // ---- M8-T1：[server] auth_token 配置面 + 生效值校验 ----
@@ -747,6 +847,7 @@ async fn wire_query_rewriter_double_gate_matrix() {
         model: "test-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
 
     // 开关开 + chat 在场 → 注入生效：explain 带外返回改写词
@@ -1631,6 +1732,7 @@ async fn factory_pg_backend_integration_env_gated() {
         api_key: None,
         dims: Some(2),
         query_prefix: None,
+        timeout_secs: None,
     });
     let dir = tempfile::tempdir().unwrap();
     cfg.storage.data_dir = dir.path().display().to_string();

@@ -45,6 +45,7 @@ fn embedder_for(base: &str) -> Embedder {
         api_key: None,
         dims: None,
         query_prefix: None,
+        timeout_secs: None,
     })
     .unwrap()
 }
@@ -728,6 +729,7 @@ async fn transcript_search_consumes_shared_rewrite_single_llm_call() {
             model: "test-model".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         })
         .unwrap(),
     ));
@@ -1469,6 +1471,7 @@ async fn rewrite_both_feeds_rewriter_output_to_embed() {
             model: "test-model".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         })
         .unwrap(),
     ));
@@ -2128,6 +2131,8 @@ async fn backfill_embeds_missing_in_batches_and_idempotent() {
         BackfillReport {
             embedded: 0,
             errors: 0,
+            stale: 0,
+            skipped: 0,
             ..Default::default()
         }
     );
@@ -5127,6 +5132,7 @@ async fn rewrite_feeds_bm25_only_vector_leg_keeps_original_query() {
             model: "test-chat-model".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         })
         .unwrap(),
     ));

@@ -12,7 +12,7 @@ use lingtai_search::index::MemFilter;
 use lingtai_search::vector::Embedder;
 use lingtai_store::backend::StoreBackend;
 use lingtai_store::test_support::harness;
-use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, ProposalPatch};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript, ProposalPatch};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,7 @@ fn embedder_for(base: &str) -> Embedder {
         api_key: None,
         dims: None,
         query_prefix: None,
+        timeout_secs: None,
     })
     .unwrap()
 }
@@ -802,11 +803,28 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
             rep.errors
         );
         assert_eq!(
+            (rep.stale, rep.skipped),
+            (1, 1),
+            "[{name}] 掉队扫描列出恰一行；输掉的那一次条件写跳过计一次（实得 stale {} / skipped {}）",
+            rep.stale,
+            rep.skipped
+        );
+        assert_eq!(
             (force.report.embedded, force.report.errors),
             (0, 0),
             "[{name}] --force 一步里输掉的那一次不计入 embedded / errors（实得 embedded {} / errors {}）",
             force.report.embedded,
             force.report.errors
+        );
+        assert_eq!(
+            force.report.skipped, 1,
+            "[{name}] --force 一步里输掉的那一次同样计条件写跳过（实得 {}）",
+            force.report.skipped
+        );
+        assert_eq!(
+            force.report.stale, 0,
+            "[{name}] --force 不扫掉队：stale 恒 0（实得 {}）",
+            force.report.stale
         );
         assert_eq!(
             force.cursor.as_deref(),
@@ -922,5 +940,320 @@ async fn backfill_refreshes_stale_vectors_and_leaves_unhashed_ones() {
             "[{name}] 第二轮零条目"
         );
         assert!(emb.texts().is_empty(), "[{name}] 第二轮没有打嵌入端点");
+    }
+}
+
+/// 缺行段的条件写跳过可读：一行没有向量，回填列出它、嵌入请求被扣住期间行被改写、
+/// 后写者的内联重嵌先做完——放行后迟到的向量不覆盖后写者的，这一次计条件写跳过、
+/// 不计嵌入；下一轮四个计数全 0（矩阵）。
+#[tokio::test]
+async fn a_missing_row_rewritten_during_backfill_is_skipped_not_counted() {
+    // 扣住时长：够后写者的内容写与不被扣的内联重嵌做完即可——第一条请求拿到
+    // 「扣住」的应答模板之后，端点对后续请求立刻回话
+    const HOLD: Duration = Duration::from_secs(2);
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    let (v1, v2) = (text_vector(&embed_text(T1)), text_vector(&embed_text(T2)));
+    assert_ne!(v1, v2, "夹具自检：两版内容的向量不同");
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        // 缺行：写入路径不产记忆向量（`lt.add` 自己不嵌）
+        let id = lt.add(mem(T1)).await.unwrap().id;
+        assert!(
+            vector_of(&lt, &id).await.is_empty(),
+            "[{name}] 夹具前提：该行没有向量"
+        );
+
+        // 回填列出它（读到 T1），嵌入请求被端点扣住
+        emb.clear();
+        emb.hold_for(HOLD);
+        let run = lt.backfill_embeddings(10);
+        tokio::pin!(run);
+        while emb.texts().is_empty() {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut run => panic!("[{name}] 回填的嵌入在端点被扣住期间就返回了：{out:?}"),
+            }
+        }
+        emb.hold_for(Duration::ZERO);
+
+        // 扣住期间：第二次内容写（T2）落库并做完它的内联重嵌，向量换成 T2 的
+        lt.update(&id, &mem(T2), "human:hjx", "edit").await.unwrap();
+        tokio::time::timeout(HOLD * 2, lt.embed_memory(id.as_str()))
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 后写者的重嵌没能在扣住窗口内做完"))
+            .unwrap();
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            v2,
+            "[{name}] 扣住期间：后写者的向量已落"
+        );
+
+        // 放行：迟到的 T1 向量条件写跳过（内容已变）——计入 skipped、不计嵌入
+        let rep = tokio::time::timeout(HOLD * 2, &mut run)
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 回填没能在扣住窗口内做完"))
+            .unwrap();
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            v2,
+            "[{name}] 迟到的向量不覆盖后写者内容的"
+        );
+        assert_eq!(
+            (rep.embedded, rep.errors, rep.skipped, rep.stale),
+            (0, 0, 1, 0),
+            "[{name}] 缺行段的条件写跳过只计 skipped（实得 embedded {} / errors {} / skipped {} / stale {}）",
+            rep.embedded,
+            rep.errors,
+            rep.skipped,
+            rep.stale
+        );
+
+        // 再跑一轮：向量在场且对得上内容，四个计数全 0
+        emb.clear();
+        let again = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (again.embedded, again.errors, again.skipped, again.stale),
+            (0, 0, 0, 0),
+            "[{name}] 第二轮四个计数全 0"
+        );
+        assert!(emb.texts().is_empty(), "[{name}] 第二轮没有打嵌入端点");
+    }
+}
+
+/// embedder 中途被摘掉不算跳过：两行缺向量，第一行（id 序在前）的嵌入请求被
+/// 扣住期间 `set_embedder(None)`——第一行已带着 embedder 句柄在飞，条件写照落
+/// （embedded=1）；第二行 `Ok(None)` 空转，不计嵌入也不计跳过，行仍缺向量
+/// 留给下一轮（矩阵）。
+#[tokio::test]
+async fn a_row_listed_before_the_embedder_was_removed_is_left_for_the_next_round() {
+    const HOLD: Duration = Duration::from_secs(2);
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
+        let first = lt.add(mem(T1)).await.unwrap().id;
+        let second = lt.add(mem(T3)).await.unwrap().id;
+
+        // 回填列出两行，第一行的嵌入请求先到、被端点扣住
+        emb.clear();
+        emb.hold_for(HOLD);
+        let run = lt.backfill_embeddings(10);
+        tokio::pin!(run);
+        while emb.texts().is_empty() {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut run => panic!("[{name}] 回填的嵌入在端点被扣住期间就返回了：{out:?}"),
+            }
+        }
+        // 第一行的请求在飞：此刻摘掉 embedder，第二行取不到句柄（`Ok(None)`）
+        lt.set_embedder(None);
+        emb.hold_for(Duration::ZERO);
+
+        let rep = tokio::time::timeout(HOLD * 2, &mut run)
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 回填没能在扣住窗口内做完"))
+            .unwrap();
+        assert_eq!(
+            (rep.embedded, rep.errors, rep.skipped),
+            (1, 0, 0),
+            "[{name}] 第一行条件写照落；第二行 Ok(None) 不算跳过（实得 embedded {} / errors {} / skipped {}）",
+            rep.embedded,
+            rep.errors,
+            rep.skipped
+        );
+        assert_eq!(
+            vector_of(&lt, &first).await,
+            text_vector(&embed_text(T1)),
+            "[{name}] 第一行已带上向量"
+        );
+        assert!(
+            vector_of(&lt, &second).await.is_empty(),
+            "[{name}] 第二行仍缺向量，留给下一轮"
+        );
+        assert_eq!(
+            emb.texts(),
+            [embed_text(T1)],
+            "[{name}] 只有第一行打了嵌入端点"
+        );
+    }
+}
+
+/// 造一条活段（可入索引、无向量）的 NewTranscript；owner/machine/project/agent
+/// 与 backfill_matrix 同款，session_id 与正文由调用方区分。
+fn seg_input(session_id: &str, content: &str) -> NewTranscript {
+    NewTranscript {
+        owner: "o1".into(),
+        machine: "mac1".into(),
+        project: "p".into(),
+        session_id: session_id.into(),
+        agent: "claude-code".into(),
+        content: content.into(),
+        untrusted: false,
+    }
+}
+
+/// 会话段一路 embedder 中途被摘掉不算跳过：两条缺向量的活段（库里没有记忆行，
+/// 缺行 / 掉队两路扫描皆空），第一条的嵌入请求被扣住期间 `set_embedder(None)`
+/// ——第一条已带着 embedder 句柄在飞，条件写照落（segments_embedded=1）；第二条
+/// 不再打端点、不计 skipped，仍缺向量留给下一轮（矩阵）。
+#[tokio::test]
+async fn a_segment_listed_before_the_embedder_was_removed_is_left_for_the_next_round() {
+    const HOLD: Duration = Duration::from_secs(2);
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    for (name, b) in &h.cases {
+        // 没配 embedder 时采两条活段（采集写路径的向量路空转——段向量只由
+        // 回填或配了 embedder 的采集产生），再挂 embedder 跑回填
+        let (_dir, lt) = open(b, None).await;
+        let first = lt
+            .capture_transcript(&seg_input("seg-hold", "会话段正文甲：被扣住的第一条"))
+            .await
+            .unwrap()
+            .record
+            .id;
+        let second = lt
+            .capture_transcript(&seg_input("seg-next", "会话段正文乙：留给下一轮的第二条"))
+            .await
+            .unwrap()
+            .record
+            .id;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 回填的会话段一路列出两行，第一行的嵌入请求先到、被端点扣住
+        emb.clear();
+        emb.hold_for(HOLD);
+        let run = lt.backfill_embeddings(10);
+        tokio::pin!(run);
+        while emb.texts().is_empty() {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut run => panic!("[{name}] 回填的嵌入在端点被扣住期间就返回了：{out:?}"),
+            }
+        }
+        // 第一行的请求在飞：此刻摘掉 embedder，第二条取不到句柄——不是被跳过
+        lt.set_embedder(None);
+        emb.hold_for(Duration::ZERO);
+
+        let rep = tokio::time::timeout(HOLD * 2, &mut run)
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 回填没能在扣住窗口内做完"))
+            .unwrap();
+        assert_eq!(
+            (rep.segments_embedded, rep.segment_errors, rep.skipped),
+            (1, 0, 0),
+            "[{name}] 第一条条件写照落；第二条 embedder 没了不算跳过（实得 {} / {} / {}）",
+            rep.segments_embedded,
+            rep.segment_errors,
+            rep.skipped
+        );
+        assert_eq!(
+            emb.texts().len(),
+            1,
+            "[{name}] 端点恰收到一次请求（第二条不再打端点）"
+        );
+        let still_missing: Vec<String> = lt
+            .store
+            .transcripts_without_vector(None, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(
+            still_missing,
+            vec![second.clone()],
+            "[{name}] 第二条仍缺向量，留给下一轮"
+        );
+        assert_ne!(first, second, "仪器：两条段行 id 不同");
+    }
+}
+
+/// 会话段的条件写跳过：一条缺向量的活段被回填列出、嵌入请求被扣住期间按同会话
+/// 键重采（upsert 是 DELETE+INSERT 换 id，旧行物理删除——重采自身的嵌入请求同样
+/// 被扣住，两份都到端点后才放行）；放行后迟到的旧 id 向量对不活行不落——计条件
+/// 写跳过、不计嵌入（矩阵）。
+#[tokio::test]
+async fn a_segment_gone_while_embedding_is_skipped_not_counted() {
+    const HOLD: Duration = Duration::from_secs(2);
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    for (name, b) in &h.cases {
+        // 没配 embedder 时采一条活段（缺向量），再挂 embedder 跑回填
+        let (_dir, lt) = open(b, None).await;
+        let old = lt
+            .capture_transcript(&seg_input("seg-gone", "会话段正文丙：重采前的旧内容"))
+            .await
+            .unwrap()
+            .record
+            .id;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 回填列出它（读到旧内容），嵌入请求被端点扣住
+        emb.clear();
+        emb.hold_for(HOLD);
+        let run = lt.backfill_embeddings(10);
+        tokio::pin!(run);
+        while emb.texts().is_empty() {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut run => panic!("[{name}] 回填的嵌入在端点被扣住期间就返回了：{out:?}"),
+            }
+        }
+
+        // 扣住期间按同会话键重采：旧行物理删除（换新 id）；重采自身的内联段嵌入
+        // 请求同样被扣住——两份请求都到端点（第二份到了即旧行已删除、新行已落）
+        let re_input = seg_input("seg-gone", "会话段正文丙：重采后的新内容");
+        let recapture = lt.capture_transcript(&re_input);
+        tokio::pin!(recapture);
+        while emb.texts().len() < 2 {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                out = &mut recapture => panic!("[{name}] 重采在端点被扣住期间就返回了：{out:?}"),
+            }
+        }
+        emb.hold_for(Duration::ZERO);
+
+        // 放行：两份应答都到——重采的内联嵌入给新行落向量；回填那份迟到的旧 id
+        // 向量对不活行不落，计 skipped、不计 segments_embedded
+        let up = tokio::time::timeout(HOLD * 2, &mut recapture)
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 重采没能在扣住窗口内做完"))
+            .unwrap();
+        assert_ne!(
+            up.record.id, old,
+            "[{name}] 重采换 id：旧行物理删除、新行另起"
+        );
+        let rep = tokio::time::timeout(HOLD * 2, &mut run)
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] 回填没能在扣住窗口内做完"))
+            .unwrap();
+        assert_eq!(
+            (rep.segments_embedded, rep.segment_errors, rep.skipped),
+            (0, 0, 1),
+            "[{name}] 段行的条件写跳过只计 skipped（实得 {} / {} / {}）",
+            rep.segments_embedded,
+            rep.segment_errors,
+            rep.skipped
+        );
+        let texts = emb.texts();
+        assert_eq!(
+            texts.len(),
+            2,
+            "[{name}] 回填一次、重采的内联嵌入一次，各恰一次（实得 {texts:?}）"
+        );
+        assert_eq!(
+            texts[0], "会话段正文丙：重采前的旧内容",
+            "[{name}] 先到的是旧行"
+        );
+        assert_eq!(
+            texts[1], "会话段正文丙：重采后的新内容",
+            "[{name}] 后到的是重采"
+        );
     }
 }

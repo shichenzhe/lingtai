@@ -210,8 +210,11 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无 = 无精排段 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传（未配则请求省略该字段——TEI 无 model 概念）；未知 format 启动明确报错；设置页有对应的「接口形态」下拉 |
 | `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 无 = 图片引用原样保留（零漂移） | docs 摄取 + session 图片回填的 VLM 图片描述——详见下文 |
+| `llm.<槽>.timeout_secs`——五个槽位各一个：`llm.chat.timeout_secs`、`llm.chat_small.timeout_secs`、`llm.embedding.timeout_secs`、`llm.reranker.timeout_secs`、`llm.vision.timeout_secs` | 60 | 该槽客户端单次 HTTP 请求的总超时秒数（连接 + 等应答 + 读正文合计）。须 ≥ 1——配 0 启动即报错 `[llm.<槽>] timeout_secs must be >= 1`（请求必须会结束，没有「不超时」）。它是这个客户端发出请求的缺省值；自带预算的调用点不受它影响（设置面探测 15 秒、写入面置信度判定 15 秒、原子化抽取 30 秒、查询改写 10 秒、评测 300 秒） |
 
 **在界面上覆盖**——五个槽位也可以不写配置文件，改在 `/app/settings` 页填写：取值存库（用 `[security] secrets_key` 主密钥加密，见 §2.3），**按槽整份覆盖**配置文件的对应段；配置文件仍是基线，清除某槽的覆盖即回到基线。保存后**即时生效**（在处理请求的进程上原地热刷新；其余进程——别的 api 副本、worker——约 30 秒内收敛，各自每 30 秒从库里重读一次、变了才重建客户端；无须重启）；嵌入模型的 `dims` 锁定为库内向量维度。保存前先校验、校验不过不落库：每个槽位的 `base_url` 须为 http(s)，chat 形态各槽与嵌入槽的 `model` 须非空，嵌入槽若带 `dims` 则须等于库内维度——任一槽不过整次保存被拒（400 并指名字段）。每个槽位带「测试连接」——发一次最小真实请求，不落库。设置页按槽位分页签（网址带 `#槽位`，可直达）；重排槽在页面上选「接口形态」（TEI / Cohere），TEI 形态不收模型名。保存时留空的密钥沿用——先看上一份库内覆盖，没有则取配置文件里的密钥（所以配置文件里已有密钥的槽位，在页面上只改地址不会把密钥弄丢）。
+
+**运行时覆盖里的 `timeout_secs`**——`PUT /api/system/settings/llm` 的槽对象里这个键是三态：键不在 = 沿用（该槽的库内覆盖，没有则取配置文件基线）、`null` = 清除（回缺省 60）、数字 = 覆盖；配 0 → 400，`field` = `<槽>.timeout_secs`。设置页没有这个字段、也不发这个键，所以在页面上保存不会冲掉现行的超时（配置文件的值或先前经 API 存进去的值）。连通性探测恒用自己的 15 秒预算，不看这个键。
 
 **chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 encode 内的写入时校验（每条候选记忆入库前对照源段原文）/ 横向对账（encode 内挂的 on-write 钩子）/ entity / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。小模型太弱时写入时校验的调用失败更多、更慢（横向对账同槽位同机理，未单独量）——见上表该行的注。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
 

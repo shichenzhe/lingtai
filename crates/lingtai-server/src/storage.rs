@@ -374,6 +374,7 @@ mod judge_wiring_tests {
                 model: "test-chat-model".into(),
                 api_key: None,
                 enable_thinking: None,
+                timeout_secs: None,
             });
         }
         c.governance.judge_confidence = judge_confidence;

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 
 use crate::config::EmbedCfg;
-use crate::{DEFAULT_TIMEOUT_SECS, endpoint, err_detail, http_with_timeout};
+use crate::{endpoint, err_detail, http_with_timeout, resolve_timeout_secs};
 
 /// OpenAI 兼容 embedding 客户端（`Clone` 供门面快照：RwLock 读锁内克隆后
 /// 立即放锁，避免跨 await 持锁；reqwest::Client 内部是 Arc，克隆廉价）。
@@ -18,7 +18,7 @@ impl EmbedClient {
         reqwest::Url::parse(&cfg.base_url)
             .with_context(|| format!("invalid llm.embedding base_url {}", cfg.base_url))?;
         Ok(Self {
-            http: http_with_timeout(DEFAULT_TIMEOUT_SECS)?,
+            http: http_with_timeout(resolve_timeout_secs(cfg.timeout_secs)?)?,
             cfg: cfg.clone(),
         })
     }
@@ -110,6 +110,7 @@ mod tests {
             api_key: None,
             dims: None,
             query_prefix: None,
+            timeout_secs: None,
         }
     }
 
@@ -305,5 +306,74 @@ mod tests {
                 .is_some_and(reqwest::Error::is_timeout)),
             "应为超时错误：{err:#}"
         );
+    }
+
+    /// 配置键 timeout_secs 直达客户端：Some(1) + 3 秒延时的端点 →
+    /// 请求以超时错返回（不走 with_timeout_secs）。
+    #[tokio::test]
+    async fn embed_timeout_secs_config_reaches_the_client() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .mount(&server)
+            .await;
+
+        let mut cfg = embed_cfg(&server.uri());
+        cfg.timeout_secs = Some(1);
+        let res = tokio::time::timeout(
+            Duration::from_secs(20),
+            EmbedClient::new(&cfg).unwrap().embed(&["文本"]),
+        )
+        .await
+        .expect("20 秒内必须返回，不能挂死");
+        let err = match res {
+            Err(e) => e,
+            Ok(out) => panic!("配置 1 秒超时应失败，却成功了：{out:?}"),
+        };
+        assert!(
+            err.chain().any(|c| c
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
+            "应为超时错误：{err:#}"
+        );
+    }
+
+    /// Some(0) 在构造点拒绝：错误链含 timeout_secs must be >= 1。
+    #[test]
+    fn embed_client_rejects_zero_timeout_secs() {
+        let mut cfg = embed_cfg("http://127.0.0.1:9");
+        cfg.timeout_secs = Some(0);
+        let Err(err) = EmbedClient::new(&cfg) else {
+            panic!("Some(0) 的构造应 Err");
+        };
+        assert!(
+            format!("{err:#}").contains("timeout_secs must be >= 1"),
+            "错误链应含 timeout_secs must be >= 1：{err:#}"
+        );
+    }
+
+    /// timeout_secs 是可选键：缺键 / null → None，数字 → Some；
+    /// None 序列化省略该键（toml 不支持 null，roundtrip 无损）。
+    #[test]
+    fn embed_cfg_timeout_secs_is_optional_and_omitted_when_unset() {
+        let cfg: EmbedCfg =
+            serde_json::from_value(json!({"base_url": "http://x", "model": "m"})).unwrap();
+        assert_eq!(cfg.timeout_secs, None, "键不在应解出 None");
+        let ser = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            ser.get("timeout_secs").is_none(),
+            "None 序列化应省略该键：{ser}"
+        );
+        let cfg: EmbedCfg = serde_json::from_value(
+            json!({"base_url": "http://x", "model": "m", "timeout_secs": null}),
+        )
+        .unwrap();
+        assert_eq!(cfg.timeout_secs, None, "null 应解出 None");
+        let cfg: EmbedCfg = serde_json::from_value(
+            json!({"base_url": "http://x", "model": "m", "timeout_secs": 300}),
+        )
+        .unwrap();
+        assert_eq!(cfg.timeout_secs, Some(300), "数字应解出 Some");
     }
 }

@@ -107,6 +107,7 @@ pub(super) fn qa_chat_opts(
         model: "mock-judge-model".to_string(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     };
     QaChat {
         client: lingtai_llm::ChatClient::new(&cfg).unwrap(),

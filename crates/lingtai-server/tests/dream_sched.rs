@@ -140,6 +140,7 @@ async fn dream_scheduler_tick_writes_watermark() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -236,6 +237,7 @@ async fn dream_scheduler_checks_memory_before_write_same_tick() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -442,6 +444,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_encode() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -598,6 +601,7 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -706,6 +710,7 @@ async fn dream_scheduler_runs_profile_after_merge() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -807,6 +812,7 @@ async fn dream_scheduler_profile_off_skips() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -873,6 +879,7 @@ async fn dream_scheduler_zero_secs_is_off() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
 
     let task = spawn_dream_scheduler(state.clone(), &cfg);
@@ -988,6 +995,7 @@ async fn dream_scheduler_encode_log_carries_parse_retried() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
 
     let buf = global_log_buf();
@@ -1041,6 +1049,7 @@ async fn dream_scheduler_round_sets_and_clears_run_context() {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
     let task = spawn_dream_scheduler(state.clone(), &cfg);
 
@@ -1105,6 +1114,7 @@ async fn fake_chat(cfg: &mut ServeConfig) -> wiremock::MockServer {
         model: "test-chat-model".into(),
         api_key: None,
         enable_thinking: None,
+        timeout_secs: None,
     });
     server
 }

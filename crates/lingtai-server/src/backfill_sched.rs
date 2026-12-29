@@ -20,6 +20,8 @@
 
 use std::sync::Arc;
 
+use lingtai_search::engine::BackfillReport;
+
 use crate::AppState;
 
 /// 回填的批宽 / 页宽：`backfill_embeddings` 内部记忆按此分批、会话段按此
@@ -62,6 +64,18 @@ fn clamp_backfill_secs(secs: u64) -> u64 {
     secs.max(60)
 }
 
+/// 本轮回填是否值得打日志（纯函数，测试锁）：`embedded` / `errors` / `skipped`
+/// / `segments_embedded` / `segment_errors` 任一大于 0 才打；`stale` 不进条件
+/// ——列出的掉队行各落入 embedded / skipped / errors 之一，「只有 stale 大于 0」
+/// 的唯一情形是 embedder 中途被摘掉，那一轮静默留给下一轮。
+fn backfill_round_is_loggable(report: &BackfillReport) -> bool {
+    report.embedded > 0
+        || report.errors > 0
+        || report.skipped > 0
+        || report.segments_embedded > 0
+        || report.segment_errors > 0
+}
+
 /// 单轮：embedder 未配置短路空转（静默——缺省无 embedder 部署不刷日志）；
 /// 有 embedder 时补缺行、重算掉队的向量行（都没有时零嵌入调用零日志）。
 async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
@@ -69,14 +83,12 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
         return Ok(());
     }
     let report = state.lt.backfill_embeddings(BACKFILL_BATCH).await?;
-    if report.embedded > 0
-        || report.errors > 0
-        || report.segments_embedded > 0
-        || report.segment_errors > 0
-    {
+    if backfill_round_is_loggable(&report) {
         tracing::info!(
             embedded = report.embedded,
             errors = report.errors,
+            stale = report.stale,
+            skipped = report.skipped,
             segments_embedded = report.segments_embedded,
             segment_errors = report.segment_errors,
             "embed backfill: 本轮回填（缺行补齐 + 掉队重算）"
@@ -102,5 +114,29 @@ mod tests {
     #[test]
     fn backfill_batch_locked_at_32() {
         assert_eq!(BACKFILL_BATCH, 32);
+    }
+
+    /// 只有跳过的轮也打日志；全 0 与「只有 stale 大于 0」（embedder 中途
+    /// 被摘、掉队行一无所获）不打。
+    #[test]
+    fn a_round_with_only_skips_is_logged_and_a_bare_stale_scan_is_not() {
+        assert!(
+            !backfill_round_is_loggable(&BackfillReport::default()),
+            "全 0 不打"
+        );
+        assert!(
+            backfill_round_is_loggable(&BackfillReport {
+                skipped: 1,
+                ..Default::default()
+            }),
+            "只有跳过的轮要打——操作者分得清「没有跳过」和「有、被跳过了」"
+        );
+        assert!(
+            !backfill_round_is_loggable(&BackfillReport {
+                stale: 1,
+                ..Default::default()
+            }),
+            "只有掉队扫描列出而行未动：不打，留给下一轮"
+        );
     }
 }

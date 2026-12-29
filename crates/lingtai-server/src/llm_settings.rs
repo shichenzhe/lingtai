@@ -713,11 +713,32 @@ fn merge_key(incoming: Option<String>, prev: Option<String>) -> Option<String> {
     }
 }
 
-/// 重排槽对象补全（保存与探测共用）：键不在的形态 / 模型名沿用 `from`，
-/// 密钥三态合并同其它槽；空白模型名 = 未配。
-fn complete_reranker(r: RerankerPut, from: Option<RerankerCfg>) -> RerankerCfg {
+/// PUT 对象里 `timeout_secs` 的三态落定：键不在 = 沿用；`null` = 清除
+/// （回缺省）；数字 = 覆盖，0 不合法（判定经
+/// `lingtai_llm::resolve_timeout_secs`，不另写比较）。
+fn resolve_timeout(
+    incoming: Option<Option<u64>>,
+    inherited: Option<u64>,
+) -> Result<Option<u64>, &'static str> {
+    match incoming {
+        None => Ok(inherited),
+        Some(None) => Ok(None),
+        Some(Some(v)) => lingtai_llm::resolve_timeout_secs(Some(v))
+            .map(|_| Some(v))
+            .map_err(|_| "超时须为不小于 1 的整数秒"),
+    }
+}
+
+/// 重排槽对象补全（保存与探测共用）：键不在的形态 / 模型名 / 超时沿用
+/// `from`，密钥三态合并同其它槽；空白模型名 = 未配；`timeout_secs`
+/// 三态落定见 [`resolve_timeout`]（0 不合法）。
+fn complete_reranker(
+    r: RerankerPut,
+    timeout_secs: Option<Option<u64>>,
+    from: Option<RerankerCfg>,
+) -> Result<RerankerCfg, &'static str> {
     let from = from.unwrap_or_default();
-    RerankerCfg {
+    Ok(RerankerCfg {
         base_url: r.base_url,
         api_key: merge_key(r.api_key, from.api_key),
         format: r.format.unwrap_or(from.format),
@@ -725,7 +746,8 @@ fn complete_reranker(r: RerankerPut, from: Option<RerankerCfg>) -> RerankerCfg {
             .model
             .unwrap_or(from.model)
             .filter(|m| !m.trim().is_empty()),
-    }
+        timeout_secs: resolve_timeout(timeout_secs, from.timeout_secs)?,
+    })
 }
 
 fn validate_chat(slot: &'static str, c: &ChatCfg) -> Result<(), FieldErr> {
@@ -755,6 +777,11 @@ fn field(slot: &'static str, name: &'static str) -> &'static str {
         ("embedding", "model") => "embedding.model",
         ("embedding", "dims") => "embedding.dims",
         ("reranker", "base_url") => "reranker.base_url",
+        ("chat", "timeout_secs") => "chat.timeout_secs",
+        ("chat_small", "timeout_secs") => "chat_small.timeout_secs",
+        ("vision", "timeout_secs") => "vision.timeout_secs",
+        ("embedding", "timeout_secs") => "embedding.timeout_secs",
+        ("reranker", "timeout_secs") => "reranker.timeout_secs",
         _ => slot,
     }
 }
@@ -838,20 +865,64 @@ async fn get_settings(
 }
 
 /// PUT 入参：每槽三态——键不在 = 不动；`null` = 清除覆盖（回文件
-/// 基线）；对象 = 覆盖。对象里的 `api_key` 缺省沿用、空串清空；重排槽的
-/// `format` / `model` 键不在同样沿用（见 [`RerankerPut`]）。
+/// 基线）；对象 = 覆盖。对象里的 `api_key` 缺省沿用、空串清空；
+/// `timeout_secs` 三态见 [`SlotPut`]；重排槽的 `format` / `model` 键不在
+/// 同样沿用（见 [`RerankerPut`]）。
 #[derive(Deserialize, Default)]
 struct PutRequest {
-    #[serde(default, deserialize_with = "double_option")]
-    chat: Option<Option<ChatCfg>>,
-    #[serde(default, deserialize_with = "double_option")]
-    chat_small: Option<Option<ChatCfg>>,
-    #[serde(default, deserialize_with = "double_option")]
-    embedding: Option<Option<EmbedCfg>>,
-    #[serde(default, deserialize_with = "double_option")]
-    reranker: Option<Option<RerankerPut>>,
-    #[serde(default, deserialize_with = "double_option")]
-    vision: Option<Option<ChatCfg>>,
+    #[serde(default, deserialize_with = "slot_put_option")]
+    chat: Option<Option<SlotPut<ChatCfg>>>,
+    #[serde(default, deserialize_with = "slot_put_option")]
+    chat_small: Option<Option<SlotPut<ChatCfg>>>,
+    #[serde(default, deserialize_with = "slot_put_option")]
+    embedding: Option<Option<SlotPut<EmbedCfg>>>,
+    #[serde(default, deserialize_with = "slot_put_option")]
+    reranker: Option<Option<SlotPut<RerankerPut>>>,
+    #[serde(default, deserialize_with = "slot_put_option")]
+    vision: Option<Option<SlotPut<ChatCfg>>>,
+}
+
+/// PUT 槽对象的收法：配置本体 + 三态键 `timeout_secs`（键不在 = 沿用、
+/// `null` = 清除、数字 = 覆盖；配置文件里「键不在」与 `null` 同义，三态
+/// 只在 PUT 层做）。解法先摘掉这一个键、其余原样按配置结构体收——
+/// 槽对象的字段清单只在配置结构体一处，日后加字段不因漏抄一行被设置页
+/// 的保存静默清掉。
+#[derive(Debug, PartialEq)]
+struct SlotPut<C> {
+    cfg: C,
+    timeout_secs: Option<Option<u64>>,
+}
+
+/// [`SlotPut`] 的对象解法：摘 `timeout_secs` 键（摘不到 = `None`、
+/// `null` = `Some(None)`、其余按 `u64` 解），剩下的 `from_value` 成配置
+/// 本体（`deny_unknown_fields` 照旧生效；对象之外的形态由本体的解法拒）。
+fn slot_put_from_value<C: serde::de::DeserializeOwned>(
+    mut obj: serde_json::Value,
+) -> Result<SlotPut<C>, String> {
+    let timeout_secs = match obj.as_object_mut().and_then(|m| m.remove("timeout_secs")) {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(v) => Some(Some(
+            serde_json::from_value::<u64>(v).map_err(|e| e.to_string())?,
+        )),
+    };
+    let cfg = serde_json::from_value(obj).map_err(|e| e.to_string())?;
+    Ok(SlotPut { cfg, timeout_secs })
+}
+
+/// `PutRequest` 槽位字段的 `deserialize_with`：外层 `null` → `Some(None)`
+///（清槽，同 [`double_option`]）；对象 → [`slot_put_from_value`]。
+fn slot_put_option<'de, C, D>(de: D) -> Result<Option<Option<SlotPut<C>>>, D::Error>
+where
+    C: serde::de::DeserializeOwned,
+    D: Deserializer<'de>,
+{
+    match Option::<serde_json::Value>::deserialize(de)? {
+        None => Ok(Some(None)),
+        Some(obj) => slot_put_from_value(obj)
+            .map(|p| Some(Some(p)))
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 /// PUT 里重排槽的对象形态：`format` / `model` 键不在 = 沿用（上一份库内
@@ -892,11 +963,12 @@ struct Edit {
 }
 
 /// chat 形态三槽（chat / chat_small / vision）的合并：`incoming` 为 None
-/// = 键不在（不动）；校验失败回 [`FieldErr`]（端点层落 400）；`api_key` 缺省
-/// 沿用（沿用源 = 写前库内覆盖 → 文件基线 `base`，见 [`inherit`]）。
+/// = 键不在（不动）；校验失败回 [`FieldErr`]（端点层落 400）；`api_key` 与
+/// `timeout_secs` 缺省沿用（沿用源 = 写前库内覆盖 → 文件基线 `base`，
+/// 见 [`inherit`]；超时三态见 [`resolve_timeout`]）。
 fn merge_chat(
     slot: &'static str,
-    incoming: Option<Option<ChatCfg>>,
+    incoming: Option<Option<SlotPut<ChatCfg>>>,
     prev: &SavedLlm,
     base: &LlmCfg,
     next: &mut SavedLlm,
@@ -921,12 +993,21 @@ fn merge_chat(
                 edit.cleared.push(slot);
             }
         }
-        Some(mut c) => {
+        Some(SlotPut {
+            cfg: mut c,
+            timeout_secs,
+        }) => {
             validate_chat(slot, &c)?;
+            let inherited = inherit(prev.chat_slot(slot), base_slot);
             c.api_key = merge_key(
                 c.api_key,
-                inherit(prev.chat_slot(slot), base_slot).and_then(|p| p.api_key.clone()),
+                inherited.as_ref().and_then(|p| p.api_key.clone()),
             );
+            c.timeout_secs = resolve_timeout(
+                timeout_secs,
+                inherited.as_ref().and_then(|p| p.timeout_secs),
+            )
+            .map_err(|m| (field(slot, "timeout_secs"), m.into()))?;
             *cur = Some(c);
             edit.slots.push(slot);
         }
@@ -982,7 +1063,10 @@ async fn put_settings(
                     edit.cleared.push("embedding");
                 }
             }
-            Some(mut e) => {
+            Some(SlotPut {
+                cfg: mut e,
+                timeout_secs,
+            }) => {
                 if !is_http_url(&e.base_url) {
                     return invalid("embedding.base_url", "地址须为 http(s) URL");
                 }
@@ -998,11 +1082,18 @@ async fn put_settings(
                         ),
                     );
                 }
+                let inherited = inherit(prev.embedding.as_ref(), base.embedding.as_ref());
                 e.api_key = merge_key(
                     e.api_key,
-                    inherit(prev.embedding.as_ref(), base.embedding.as_ref())
-                        .and_then(|p| p.api_key.clone()),
+                    inherited.as_ref().and_then(|p| p.api_key.clone()),
                 );
+                e.timeout_secs = match resolve_timeout(
+                    timeout_secs,
+                    inherited.as_ref().and_then(|p| p.timeout_secs),
+                ) {
+                    Ok(t) => t,
+                    Err(m) => return invalid(field("embedding", "timeout_secs"), m),
+                };
                 e.dims = Some(dims);
                 next.embedding = Some(e);
                 edit.slots.push("embedding");
@@ -1016,15 +1107,24 @@ async fn put_settings(
                     edit.cleared.push("reranker");
                 }
             }
-            Some(r) => {
+            Some(SlotPut {
+                cfg: r,
+                timeout_secs,
+            }) => {
                 if !is_http_url(&r.base_url) {
                     return invalid("reranker.base_url", "地址须为 http(s) URL");
                 }
-                next.reranker = Some(complete_reranker(
+                match complete_reranker(
                     r,
+                    timeout_secs,
                     inherit(prev.reranker.as_ref(), base.reranker.as_ref()),
-                ));
-                edit.slots.push("reranker");
+                ) {
+                    Ok(full) => {
+                        next.reranker = Some(full);
+                        edit.slots.push("reranker");
+                    }
+                    Err(m) => return invalid(field("reranker", "timeout_secs"), m),
+                }
             }
         }
     }
@@ -1192,16 +1292,23 @@ async fn test_settings(
             }
         }
         "reranker" => {
-            let r: RerankerPut = match serde_json::from_value(req.config) {
-                Ok(r) => r,
+            // 槽对象与 PUT 同款收法（摘 `timeout_secs` 三态键），否则重排
+            // 槽的探测请求体会因为带这个键答 400
+            let slot = match slot_put_from_value::<RerankerPut>(req.config) {
+                Ok(p) => p,
                 Err(e) => return invalid("reranker", format!("配置字段不合法：{e}")),
             };
-            if !is_http_url(&r.base_url) {
+            if !is_http_url(&slot.cfg.base_url) {
                 return invalid("reranker.base_url", "地址须为 http(s) URL");
             }
-            let full =
-                complete_reranker(r, inherit(saved.reranker.as_ref(), base.reranker.as_ref()));
-            probe_reranker(&full).await.map(|_| None)
+            match complete_reranker(
+                slot.cfg,
+                slot.timeout_secs,
+                inherit(saved.reranker.as_ref(), base.reranker.as_ref()),
+            ) {
+                Ok(full) => probe_reranker(&full).await.map(|_| None),
+                Err(m) => Err(m.to_string()),
+            }
         }
         other => {
             return invalid(
@@ -1311,6 +1418,7 @@ mod tests {
             model: "m".into(),
             api_key: Some("sk-abcdef123456".into()),
             enable_thinking: None,
+            timeout_secs: None,
         });
         assert!(v.get("api_key").is_none(), "密钥不出现：{v}");
         assert_eq!(v["api_key_set"], true);
@@ -1320,6 +1428,7 @@ mod tests {
             model: "m".into(),
             api_key: Some("abc".into()),
             enable_thinking: None,
+            timeout_secs: None,
         });
         assert!(short.get("api_key_hint").is_none(), "短密钥不出尾位提示");
         let none = masked(&ChatCfg {
@@ -1327,6 +1436,7 @@ mod tests {
             model: "m".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         });
         assert_eq!(none["api_key_set"], false);
     }
@@ -1338,6 +1448,7 @@ mod tests {
             model: "file-model".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         };
         let mut llm = LlmCfg {
             chat: Some(file_chat.clone()),
@@ -1356,6 +1467,7 @@ mod tests {
                 model: "db-model".into(),
                 api_key: Some("k".into()),
                 enable_thinking: None,
+                timeout_secs: None,
             }),
             embedding: Some(EmbedCfg {
                 base_url: "http://db".into(),
@@ -1363,6 +1475,7 @@ mod tests {
                 api_key: None,
                 dims: Some(768),
                 query_prefix: None,
+                timeout_secs: None,
             }),
             ..Default::default()
         };
@@ -1387,8 +1500,79 @@ mod tests {
         assert_eq!(r.vision, None, "键不在 = 不动");
         let r: PutRequest =
             serde_json::from_str(r#"{"chat":{"base_url":"http://a","model":"m"}}"#).unwrap();
-        assert_eq!(r.chat.unwrap().unwrap().model, "m");
+        assert_eq!(r.chat.unwrap().unwrap().cfg.model, "m");
         assert!(r.embedding.is_none());
+    }
+
+    /// `resolve_timeout` 三态与 0 拒：键不在 = 沿用；`null` = 清除；
+    /// 数字 = 覆盖（盖过沿用源）；0 不合法（文案沿字段错中文口径）。
+    #[test]
+    fn resolve_timeout_inherits_clears_and_rejects_zero() {
+        assert_eq!(
+            resolve_timeout(None, Some(120)).unwrap(),
+            Some(120),
+            "键不在 = 沿用"
+        );
+        assert_eq!(resolve_timeout(None, None).unwrap(), None);
+        assert_eq!(
+            resolve_timeout(Some(None), Some(120)).unwrap(),
+            None,
+            "null = 清除"
+        );
+        assert_eq!(
+            resolve_timeout(Some(Some(300)), Some(9)).unwrap(),
+            Some(300),
+            "数字 = 覆盖"
+        );
+        assert_eq!(
+            resolve_timeout(Some(Some(0)), Some(120)).unwrap_err(),
+            "超时须为不小于 1 的整数秒",
+            "0 不合法"
+        );
+    }
+
+    /// 槽对象里 `timeout_secs` 三态各一条：键不在 = `None`（沿用）、
+    /// `null` = `Some(None)`（清除）、数字 = `Some(Some(_))`（覆盖）；
+    /// 摘键之外未知键照旧被拒；给字符串被拒。
+    #[test]
+    fn put_request_separates_absent_null_and_value_timeout_secs() {
+        let r: PutRequest =
+            serde_json::from_str(r#"{"chat":{"base_url":"http://a","model":"m"}}"#).unwrap();
+        let slot = r.chat.unwrap().unwrap();
+        assert_eq!(slot.timeout_secs, None, "键不在 = None");
+        assert_eq!(slot.cfg.model, "m", "其余字段原样按配置结构体收");
+        let r: PutRequest = serde_json::from_str(
+            r#"{"chat":{"base_url":"http://a","model":"m","timeout_secs":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.chat.unwrap().unwrap().timeout_secs,
+            Some(None),
+            "null = 清除"
+        );
+        let r: PutRequest = serde_json::from_str(
+            r#"{"chat":{"base_url":"http://a","model":"m","timeout_secs":300}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.chat.unwrap().unwrap().timeout_secs,
+            Some(Some(300)),
+            "数字 = 覆盖"
+        );
+        assert!(
+            serde_json::from_str::<PutRequest>(
+                r#"{"chat":{"base_url":"http://a","model":"m","bogus":1}}"#
+            )
+            .is_err(),
+            "摘键之外的未知键照旧被拒"
+        );
+        assert!(
+            serde_json::from_str::<PutRequest>(
+                r#"{"chat":{"base_url":"http://a","model":"m","timeout_secs":"300"}}"#
+            )
+            .is_err(),
+            "timeout_secs 给字符串被拒"
+        );
     }
 
     #[test]

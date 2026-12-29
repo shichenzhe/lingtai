@@ -1370,6 +1370,7 @@ async fn purge_full_cleans_transcript_vectors_and_segment_index() {
             api_key: None,
             dims: None,
             query_prefix: None,
+            timeout_secs: None,
         })
         .unwrap(),
     ));

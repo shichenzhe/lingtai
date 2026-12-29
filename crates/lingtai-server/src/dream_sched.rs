@@ -740,6 +740,7 @@ mod m82_tests {
                 model: m.into(),
                 api_key: None,
                 enable_thinking: None,
+                timeout_secs: None,
             });
         }
         c
@@ -764,6 +765,7 @@ mod m82_tests {
             model: "small".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         });
         let dc = DreamChats::build(&c.llm);
         assert!(!Arc::ptr_eq(&dc.main.unwrap(), &dc.small.unwrap()));
@@ -778,6 +780,7 @@ mod m82_tests {
             model: "small".into(),
             api_key: None,
             enable_thinking: None,
+            timeout_secs: None,
         });
         let dc = DreamChats::build(&c.llm);
         assert!(Arc::ptr_eq(&dc.main.unwrap(), &dc.small.unwrap()));

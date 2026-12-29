@@ -19,6 +19,9 @@ pub struct ChatCfg {
     /// Qwen3 系思考模型需 `enable_thinking = false` 关闭思考模式。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    /// 单次请求的总超时秒数（可选键）：缺省走 60；须 ≥ 1。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// embedding 配置（`[llm.embedding]`），形状同 [`ChatCfg`]。
@@ -42,4 +45,7 @@ pub struct EmbedCfg {
     /// （零漂移）。例：`"Instruct: 检索相关记忆\nQuery: "`。
     #[serde(default)]
     pub query_prefix: Option<String>,
+    /// 单次请求的总超时秒数（可选键）：缺省走 60；须 ≥ 1。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }

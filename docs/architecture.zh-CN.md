@@ -99,8 +99,8 @@ lingtai/
 │   │   │                #   test-util feature 门）
 │   │   └── export.rs    #   Markdown 逃生舱导出（compliance 面）
 │   ├── lingtai-llm      # LLM 客户端，OpenAI 兼容、端口分文件——
-│   │   ├── chat.rs      #   ChatClient（补全；缺省 60s 总超时，with_timeout_secs
-│   │   │                #   可收紧预算）
+│   │   ├── chat.rs      #   ChatClient（补全）；缺省总超时 = 槽位键
+│   │   │                #   timeout_secs（缺省 60），with_timeout_secs 逐调用覆盖
 │   │   ├── embed.rs     #   EmbedClient（embed / embed_queries）
 │   │   ├── rerank.rs    #   RerankFormat（tei/cohere）+ RerankerCfg +
 │   │   │                #   Reranker HTTP 客户端（4 个 wiremock 测试 + 1 个
@@ -1231,7 +1231,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：六 pass 
   - **contradictory 且给得出更正** → 正文换成更正（脱敏后、去首尾空白）、标题不带（原题可能同错，更正自含事实），草稿的提醒时刻（`trigger_at`）一并摘掉（更正是另一句陈述，原时刻对它未必成立），换了正文的条目再过一次条目级判重，照写 active——它的 `memories.approved` payload 带 additive 键 `check: "corrected"`、`check_reason`（判词）与 `draft_body`（被换掉的草稿），都已脱敏；
   - **contradictory 无更正** → 留 **pending**：落 `memories.added`（actor `dream`，payload `{memory_id, scope, check, check_reason}`——判词随行），不落 `memories.approved`、不做后台嵌入、不进横向对账；带提醒时刻的留审条目原样带着 `trigger_at`，批准之后才触发（到期扫描只读 active 行）；
   - **调用失败或输出不可解析** → 照写 active，计 `check_errors`。
-- 失败放行与熔断：校验是增益件非正确性前置——失败或不可解析一律放行；连续 5 次失败后本轮余下条目不再校验（每条仍计 `check_errors`），端点不可达时一轮最多白等几次超时。熔断只兜调用失败，不兜「慢而不坏」：判别端迟迟不回时，一轮最多被拖长「候选条数 × 60 秒」（尚无专用超时或轮预算——§10）。判别端长期失效由监控器的 `encode_check_error_ewma` 规则告警（§9.4）。
+- 失败放行与熔断：校验是增益件非正确性前置——失败或不可解析一律放行；连续 5 次失败后本轮余下条目不再校验（每条仍计 `check_errors`），端点不可达时一轮最多白等几次超时。熔断只兜调用失败，不兜「慢而不坏」：判别端迟迟不回时，一轮最多被拖长「候选条数 × 60 秒」（判别客户端的缺省总超时，`[llm.chat_small] timeout_secs` 可调；尚无专用超时或轮预算——§10）。判别端长期失效由监控器的 `encode_check_error_ewma` 规则告警（§9.4）。
 - 开关：`[dream] audit_on_write`（缺省 `true`）同管两道写入时检查——本道与 cross_check 横向对账；`false` 两道一并短路。
 - 报告：`dream.encode` payload 带 additive 四键——`check_checked`（拿到有效判决的条数）、`check_corrected`（正文换成更正的条数）、`check_pending`（相反无更正留 pending 的条数）、`check_errors`（没拿到有效判决的条数）——四键都只记落库的条目（更正后被随后的判重跳过的条目不计）。
 - 召回有限：校准认定无据或相反的 5 条记忆，判决器首轮只拦到 1 条——漏掉的多是「局部相反」（核心事实有据，某一个要素与源文相悖）；提高召回要改判决 prompt 或同一条多判几次。
@@ -1479,7 +1479,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 **已知边界**（均有测试或文档锁定，改动需过对应门槛）：
 
 - **检索与排序**：over-fetch 截断语义（§6.1——极端同分挤占下界内项仍可能被截）；亚 µs 时间滑窗（§6.3）；reranker 其余形状端点不进管线（tei/cohere 双形态在管）；redact 漏检面（§9.3）。
-- **写入时校验的判别端**（§7.4）：熔断只兜调用失败——判别端「慢而不坏」时一轮 encode 最多被拖长「候选条数 × 60 秒」（尚无专用超时或轮预算）；召回有限（校准认定的 5 条坏记忆首轮只拦到 1 条）；留审条目的判词在它的 `memories.added` 事件上，评审页暂不显示；带提醒时刻的留审条目原样带着 `trigger_at`，批准之后才触发。留痕键里带着正文（更正行被换掉的草稿与判词）：`/api/events` 的投影不出它们（只出 id 键），`/api/audit` 与 webhook 投递看得到全量 payload，与 `memory.due` 的正文一样不随 per-user 抹除清理。
+- **写入时校验的判别端**（§7.4）：熔断只兜调用失败——判别端「慢而不坏」时一轮 encode 最多被拖长「候选条数 × 60 秒」（判别客户端的缺省总超时，`[llm.chat_small] timeout_secs` 可调；尚无专用超时或轮预算）；召回有限（校准认定的 5 条坏记忆首轮只拦到 1 条）；留审条目的判词在它的 `memories.added` 事件上，评审页暂不显示；带提醒时刻的留审条目原样带着 `trigger_at`，批准之后才触发。留痕键里带着正文（更正行被换掉的草稿与判词）：`/api/events` 的投影不出它们（只出 id 键），`/api/audit` 与 webhook 投递看得到全量 payload，与 `memory.due` 的正文一样不随 per-user 抹除清理。
 - **压缩边界唤醒**（§7.1）：图片没描述成的压缩登记不投递（仅在配了 `[llm.vision]` 且图片模型出错或超时时）——会话结束时照常采集；被跳过的这一次不留痕（不进 `failed/`、`lingtai doctor` 不报）。同一会话文件的登记会覆盖此前仍在待发的记录——压缩登记没投递就会话结束时，它被普通的会话结束登记盖掉，这一段内容等下一个定时轮（或 `lingtai session ingest`）。encode 每轮每个 owner 至多提炼 20 段（`ENCODE_BATCH`），长会话超出的部分等后面的轮。落在仍在跑的一轮里的采集，这一轮结束后才探测。守卫只管「占位 → 描述」一个方向（压缩时带着描述入库、会话结束时图片缓存已丢且描述不同，仍判改写——既有边界，见 [integrations.zh-CN.md](integrations.zh-CN.md) §3.1）。
 - **transcripts 租户隔离**：
   - **default_user 同名冲突**——配置为具名 owner 同名值时同落 `personal:alice`，profile 反解恒取 default、画像单键后写覆盖（版本链留痕可回滚）；
@@ -1544,7 +1544,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - `crates/lingtai-server/static/js/i18n.js`——双语文案字典表，前端唯一超 2000 行硬上限的文件（2026-12-24 实测 2138 行；行数随各批加键、退役键而变，不逐批维护，以 `wc -l` 为准）；按域拆表是已记档的后续候选（2026-12-18）；
   - `GET /api/export` 带 `with_transcripts=1` 时 transcript 部分（原始底账）不受 `scope` 过滤——记忆部分有过滤，transcripts 调用不带 scope；仅超管可用，这是其收敛面；导出页在勾选框旁明示、文件头在附带底账时标注（2026-12-12）；
   - `events` payload 行损坏（只可能来自服务端之外改库——写入方一律经 serde_json 序列化）不再被静默跳过：两个后端上事件读面一律 fail-closed，报错带行 id。修复该行之前，窗口覆盖到它的读方都会卡住：`GET /api/events` 与 `GET /api/audit` 答 500；受影响的 webhook 订阅自己这一轮失败（别的订阅照常投递，它的游标停在该行之前，行修好即恢复）；打开中的 MCP `subscriptions/listen` 流游标不前，按指数退避重试（1 秒起逐跳翻倍到 60 秒——至多每分钟一条 warn）。webhook 按订阅隔离与 listen 读退避已做（2026-12-12）；卡住的读方仍要等该行修好才恢复；
-  - 段索引守卫是写入时生效：旧 `-p` 子串规则误排除的会话（如插件名 `my-plugin-w001`）重启后回到 BM25 召回（tantivy 段索引每次打开都按底账重建；pg_search 在 SQL 里过滤），但它们的段向量当初没有写入，而段向量没有回填通道（`backfill_embeddings` 只覆盖记忆）——这些会话的向量召回仍是空的（2026-12-12）。
+  - 段索引守卫是写入时生效：旧 `-p` 子串规则误排除的会话（如插件名 `my-plugin-w001`）重启后回到 BM25 召回（tantivy 段索引每次打开都按底账重建；pg_search 在 SQL 里过滤），它们的段向量当初没有写入；`backfill_embeddings` 现在也补缺向量的会话段（同一次调用、排在记忆行之后；只扫过得过写入时守卫的行），跑一次就能让这些会话回到向量召回里（2026-12-29 订正——这条原先写「段向量没有回填通道」，2026-12-12）。
 - **DDD 重构终态豁免面**（收官裁定记档 EX-1~12——裁定豁免口径，逐条有出处，改动需先翻对应裁定）：
   - `Lingtai` 门面 struct 名保留不改（95+ 消费面纯 churn 零收益，EX-1）；门面 sync `search()` 保留（生产 0 消费，但 hybrid 等价锁 sync 臂 ~15 断言依赖，EX-2）；门面三便捷口 snapshot/index_view/export_md 维持一行委托归属（物理已 store/search，组合根合理形态，EX-3）；
   - EX-4（2026-12-10 翻案；2026-12-14 起被取代）：`skill_list` / `skill_read` 描述曾保留已退役的命令词位 `lingtai gen --target skill-md`——豁免依据 wire 冻结本身已被 D2 解除，且 agent 照描述会去跑一个不存在的命令；两处当时改指真实命令 `lingtai generate --target skill-md`，CLI crate 的守卫测试把 lingtai-mcp 里每处 `lingtai <子命令>` 提示对照 clap 命令树核验；两个工具与 `skill-md` 目标其后已于 2026-12-14 退役（奥卡姆批 D——§6.7），提示守卫保留；
