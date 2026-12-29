@@ -62,7 +62,7 @@ mod events;
 mod export;
 mod graph;
 mod handoffs;
-mod kind_catalog;
+pub(crate) mod kind_catalog;
 mod me;
 mod memories;
 mod search;

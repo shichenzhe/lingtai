@@ -55,6 +55,14 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+/// 响应正文原文（校验错误只看文案）。
+async fn body_text(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// CRUD 全链：创建（secret 一次性可见）→ 列表脱敏 → 部分更新 → 删除
 /// 404 收口；audit created 事件 payload 无 secret。
 #[tokio::test]
@@ -207,6 +215,112 @@ async fn webhook_validation_rejects_bad_inputs() {
     assert_eq!(resp.status(), StatusCode::CREATED);
     let created = json_body(resp).await;
     assert_eq!(created["secret"], "user-provided-32-byte-secret!!");
+}
+
+/// kinds 条目的形态约束（与采集面的 kind 共用校验器）：trim 之后含空白或
+/// 控制字符 → 400；含 `*` 的条目只接受「前缀.*」一种写法（投递侧只认这一种，
+/// 别的写法收下了也永远匹配不上——死订阅）→ 400，正文点名原因；前后空白
+/// 照旧 trim 后接受；合法通配与精确 kind 照旧 201，PATCH 同一道门。
+#[tokio::test]
+async fn webhook_kinds_reject_whitespace_and_malformed_wildcards() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let created = || async { lt.store.list_webhooks().await.unwrap().len() };
+
+    for (kinds, why) in [
+        (r#"["hook call"]"#, "中间空白"),
+        (
+            r#"["hook\u0001call"]"#,
+            "控制字符（JSON 转义，裸控制字符在 JSON 解析就被拒）",
+        ),
+        (r#"["memories*"]"#, "星号不在末尾"),
+        (r#"["*.created"]"#, "星号在前"),
+        (r#"["a.**"]"#, "两个星号"),
+        (r#"["a.*.b"]"#, "星号在中间"),
+        (r#"["*"]"#, "单个星号"),
+        (r#"[".*"]"#, "空前缀"),
+        (r#"["memories..*"]"#, "前缀以点结尾"),
+        (r#"["memories.*","memory.created","*.x"]"#, "夹在合法条目里"),
+    ] {
+        let body = format!(r#"{{"url":"http://a.example/h","kinds":{kinds}}}"#);
+        let resp = bearer(&app, BOOTSTRAP, "POST", "/api/webhooks", &body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{why} {kinds} 应 400"
+        );
+        let text = body_text(resp).await;
+        if kinds.contains("call") {
+            assert!(text.contains("含空白或控制字符"), "{why}：{text:?}");
+        } else {
+            assert!(text.contains("通配只能写作 前缀.*"), "{why}：{text:?}");
+        }
+    }
+    assert_eq!(created().await, 0, "被拒的请求一条订阅都不建");
+
+    // 文案回显截到 32 个字符（与既有超长那条同款）
+    let bad = format!("{}**", "a.b.".repeat(20));
+    let body = format!(r#"{{"url":"http://a.example/h","kinds":["{bad}"]}}"#);
+    let resp = bearer(&app, BOOTSTRAP, "POST", "/api/webhooks", &body).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let text = body_text(resp).await;
+    // （正文是 JSON，引号被转义——只比回显的前 32 个字符与省略号）
+    let head: String = bad.chars().take(32).collect();
+    assert!(
+        text.contains(&head) && text.contains('…') && !text.contains(&bad),
+        "回显截断：{text:?}"
+    );
+
+    // 照旧接受：前后空白 trim 后入库；合法通配与精确 kind
+    for (kinds, want) in [
+        (r#"[" memory.created "]"#, r#"["memory.created"]"#),
+        (r#"[" memories.* "]"#, r#"["memories.*"]"#),
+        (
+            r#"["memory.created","memories.*","handoff.redirected.*"]"#,
+            r#"["memory.created","memories.*","handoff.redirected.*"]"#,
+        ),
+    ] {
+        let body = format!(r#"{{"url":"http://a.example/h","kinds":{kinds}}}"#);
+        let resp = bearer(&app, BOOTSTRAP, "POST", "/api/webhooks", &body).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "{kinds}");
+        let made = json_body(resp).await;
+        assert_eq!(
+            made["kinds"],
+            serde_json::from_str::<serde_json::Value>(want).unwrap(),
+            "{kinds}"
+        );
+        let id = made["id"].as_str().unwrap().to_string();
+        // PATCH 同一道门：坏条目 400、订阅不动
+        let resp = bearer(
+            &app,
+            BOOTSTRAP,
+            "PATCH",
+            &format!("/api/webhooks/{id}"),
+            r#"{"kinds":["memories*"]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "PATCH {kinds}");
+        let resp = bearer(&app, BOOTSTRAP, "GET", "/api/webhooks", "").await;
+        let list = json_body(resp).await;
+        let row = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .unwrap();
+        let kept: serde_json::Value = serde_json::from_str(kinds).unwrap();
+        let kept: Vec<String> = kept
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().trim().to_string())
+            .collect();
+        assert_eq!(
+            row["kinds"],
+            serde_json::json!(kept),
+            "被拒的 PATCH 不动订阅"
+        );
+    }
 }
 
 /// 管理门：多用户形态普通用户 403（users 族同门）；bootstrap 超管放行。

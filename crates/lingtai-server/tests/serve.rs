@@ -308,8 +308,9 @@ async fn capture_rejects_server_owned_event_domains() {
             "kind {kind:?} 的正文应点名域与 kind，得 {text:?}"
         );
     }
-    // 回显截断：超长 kind 的错误正文不跟着放大（kind 来自请求体）
-    let long = format!("memories.{}", "x".repeat(300));
+    // 回显截断：超过 64 个字符的保留域 kind，错误正文不跟着放大（kind 来自
+    // 请求体）；仍按保留域拒——形态约束（≤128 字符）它还够得上
+    let long = format!("memories.{}", "x".repeat(100));
     let body = format!(r#"{{"kind":"{long}","payload":{{}}}}"#);
     let resp = post_json(&app, "/api/capture", &body).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "超长 kind 应被拒");
@@ -319,10 +320,20 @@ async fn capture_rejects_server_owned_event_domains() {
         "超长 kind 的错误正文应截断回显，得 {} 个字符",
         text.chars().count()
     );
+    // 形态约束排在保留域判定之前：超过 128 个字符的 kind 先按形态拒，回显同样截断
+    let huge = format!("memories.{}", "x".repeat(300));
+    let body = format!(r#"{{"kind":"{huge}","payload":{{}}}}"#);
+    let resp = post_json(&app, "/api/capture", &body).await;
+    let text = body_string(resp.into_body()).await;
+    assert!(
+        text.contains("invalid kind (longer than 128 characters)") && text.chars().count() < 160,
+        "{text:?}"
+    );
     assert_eq!(count(dir.path(), "events"), e0, "保留域的 kind 零写入");
 
-    // writer 自有的 kind 照旧落库：带点 / 大小写与前导空白不折叠的形似值
-    for kind in ["tool.done", "Memories.rolled_back", " memories.rolled_back"] {
+    // writer 自有的 kind 照旧落库：带点 / 大小写不折叠的形似值；前导空白
+    // 的形似值另按 kind 形态约束拒（见 capture_rejects_malformed_kinds）
+    for kind in ["tool.done", "Memories.rolled_back"] {
         let body = format!(r#"{{"kind":"{kind}","payload":{{"n":1}}}}"#);
         let resp = post_json(&app, "/api/capture", &body).await;
         assert_eq!(
@@ -331,7 +342,95 @@ async fn capture_rejects_server_owned_event_domains() {
             "kind {kind:?} 应落库"
         );
     }
+    assert_eq!(count(dir.path(), "events"), e0 + 2);
+}
+
+/// 采集面的 kind 形态约束（与订阅面条目共用一个校验器）：空串、含空白 /
+/// 控制字符、超长 → 400 零写入，正文点名原因、回显截到 64 个字符；原样
+/// 判、不 trim（`" hook.call"` 也拒——带空白的 kind 订阅面写不出来，等于采集
+/// 了也没人能订）；合法的照旧 2xx。
+#[tokio::test]
+async fn capture_rejects_malformed_kinds() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let e0 = count(dir.path(), "events");
+
+    let long = "a.".to_string() + &"x".repeat(127);
+    assert_eq!(long.chars().count(), 129, "夹具自检");
+    let exactly_128 = "a.".to_string() + &"x".repeat(126);
+    for (kind, why) in [
+        (" hook.call".to_string(), "前导空白"),
+        ("hook call".to_string(), "中间空白"),
+        ("hook\tcall".to_string(), "控制字符"),
+        ("".to_string(), "空串"),
+        (long.clone(), "超长"),
+    ] {
+        let body = format!(
+            r#"{{"kind":{},"payload":{{"n":1}}}}"#,
+            serde_json::json!(kind)
+        );
+        let resp = post_json(&app, "/api/capture", &body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{why} {kind:?} 应被拒"
+        );
+        let text = body_string(resp.into_body()).await;
+        assert!(text.contains("invalid kind ("), "{why}：{text:?}");
+        assert!(
+            text.chars().count() < 160,
+            "错误正文不跟着 kind 放大：{text:?}"
+        );
+    }
+    // 文案点名原因
+    for (kind, problem) in [
+        (" hook.call", "contains whitespace or control characters"),
+        ("", "must not be empty"),
+        ("hook call", "contains whitespace or control characters"),
+    ] {
+        let body = format!(
+            r#"{{"kind":{},"payload":{{"n":1}}}}"#,
+            serde_json::json!(kind)
+        );
+        let resp = post_json(&app, "/api/capture", &body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{kind:?}");
+        let text = body_string(resp.into_body()).await;
+        assert!(
+            text.contains(&format!("invalid kind ({problem})")),
+            "{kind:?} 的正文应点名 {problem:?}：{text:?}"
+        );
+    }
+    let body = format!(
+        r#"{{"kind":{},"payload":{{"n":1}}}}"#,
+        serde_json::json!(long)
+    );
+    let resp = post_json(&app, "/api/capture", &body).await;
+    let text = body_string(resp.into_body()).await;
+    assert!(
+        text.contains("invalid kind (longer than 128 characters)"),
+        "{text:?}"
+    );
+    assert_eq!(count(dir.path(), "events"), e0, "不合形态的 kind 零写入");
+
+    // 合法的照旧：恰 128 个字符、带点的 writer 自有 kind；transcript 走它自己的
+    // 载荷校验（这里给全字段 → 204）
+    for kind in [&exactly_128, "hook.call", "a.**"] {
+        let body = format!(
+            r#"{{"kind":{},"payload":{{"n":1}}}}"#,
+            serde_json::json!(kind)
+        );
+        let resp = post_json(&app, "/api/capture", &body).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT, "{kind:?} 应落库");
+    }
     assert_eq!(count(dir.path(), "events"), e0 + 3);
+    let resp = post_json(
+        &app,
+        "/api/capture",
+        r#"{"kind":"transcript","payload":{"machine":"mac-1","project":"lingtai",
+            "session_id":"s-k","agent":"claude","content":"用户要求先写测试再实现"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

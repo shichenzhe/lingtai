@@ -257,8 +257,8 @@ flush.summary:
   zh: '会话待发队列：已投递 %{delivered} 份会话（%{segments} 段），挪进 failed/ %{failed} 条，转送旧版待发文件 %{legacy} 条，仍在待发 %{pending} 条。'
   en: 'session spool: delivered %{delivered} session(s) (%{segments} segment(s)), %{failed} moved to failed/, %{legacy} legacy outbox file(s) relayed, %{pending} still pending.'
 flush.status:
-  zh: '会话待发队列：待发 %{pending} 条，失败 %{failed} 条，最旧一条登记于 %{oldest}。'
-  en: 'session spool: %{pending} pending, %{failed} failed, the oldest enqueued at %{oldest}.'
+  zh: '会话待发队列：待发 %{pending} 条，失败 %{failed} 条，最旧一条登记于 %{oldest}（已等 %{waited}）。'
+  en: 'session spool: %{pending} pending, %{failed} failed, the oldest enqueued at %{oldest} (waiting %{waited}).'
 flush.busy:
   zh: '另一个投递进程正在跑，本次不重复投递。'
   en: 'another drainer is running; this run does nothing.'
@@ -268,6 +268,9 @@ doctor.hook_drift:
 doctor.spool:
   zh: '提示：会话待发队列里有 %{pending} 条待发、%{failed} 条投递失败——看 lingtai session flush。failed/ 里的待发记录挪回 pending/ 即可重送；旧版待发文件（session-end-*.json）没留会话原文，重送不了，要补这份会话用 lingtai session ingest。'
   en: 'note: the session outbox has %{pending} pending and %{failed} failed deliveries — see lingtai session flush. Move a failed record from failed/ back to pending/ to resend it; legacy outbox files (session-end-*.json) keep no session text and cannot be resent — backfill those with lingtai session ingest.'
+doctor.spool_age:
+  zh: '提示：待发队列里最旧的一条已等了 %{waited}——投递只靠会话开始与结束触发，没有新会话时积压不会自己动；跑一次 lingtai session flush --drain（日志在 ~/.lingtai/spool/drain.txt）。'
+  en: 'note: the oldest pending record has been waiting %{waited} — delivery is triggered only by session start and end, so a backlog does not move without a new session; run lingtai session flush --drain once (log at ~/.lingtai/spool/drain.txt).'
 doctor.spool_unreadable:
   zh: '提示：会话待发队列读不出来（%{error}）——看 ~/.lingtai/spool/ 的属主与权限。'
   en: 'note: the session outbox cannot be read (%{error}) — check the owner and permissions of ~/.lingtai/spool/.'

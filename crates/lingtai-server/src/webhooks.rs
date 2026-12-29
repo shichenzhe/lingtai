@@ -113,7 +113,21 @@ fn validate_url(url: &str) -> Result<String, String> {
     Ok(url)
 }
 
-/// kinds 校验：每条 trim 非空、至多 128 字符（`prefix.*` 通配条目同限）。
+/// 含 `*` 的条目只有一种合法写法：非空、不含 `*`、不以点结尾的前缀 + 恰好
+/// `.*` 结尾——投递侧 `kind_matches` 只认这一种（前缀之后必须是点），别的
+/// 写法（`memories*`、`*.created`、`a.**`、`a.*.b`、`*`、`.*`）收下了也永远
+/// 匹配不上，是死订阅。
+fn is_wellformed_wildcard(k: &str) -> bool {
+    match k.strip_suffix(".*") {
+        Some(prefix) => !prefix.is_empty() && !prefix.contains('*') && !prefix.ends_with('.'),
+        None => false,
+    }
+}
+
+/// kinds 校验：每条 trim 非空、至多 128 字符（`prefix.*` 通配条目同限）；
+/// trim 之后不含空白与控制字符（与采集面共用
+/// [`crate::api::kind_catalog::event_kind_problem`]）；含 `*` 的只接受
+/// 「前缀.*」（见 [`is_wellformed_wildcard`]）；不含 `*` 的不查目录（容未知 kind）。
 fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(kinds.len());
     for k in kinds {
@@ -124,6 +138,16 @@ fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, String> {
         if k.chars().count() > 128 {
             let head: String = k.chars().take(32).collect();
             return Err(format!("kinds 条目超长（>128 字符）: {head:?}…"));
+        }
+        if crate::api::kind_catalog::event_kind_problem(k).is_some() {
+            let head: String = k.chars().take(32).collect();
+            return Err(format!("kinds 条目含空白或控制字符: {head:?}…"));
+        }
+        if k.contains('*') && !is_wellformed_wildcard(k) {
+            let head: String = k.chars().take(32).collect();
+            return Err(format!(
+                "kinds 条目形态不合法（通配只能写作 前缀.*）: {head:?}…"
+            ));
         }
         out.push(k.to_string());
     }
@@ -416,4 +440,77 @@ async fn replay(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 含 `*` 的条目只认「前缀.*」：前缀非空、不含 `*`、不以点结尾、恰好
+    /// `.*` 收尾（点后缀可以还有多层）；不含 `*` 的条目不走这条判定。
+    #[test]
+    fn only_prefix_dot_star_counts_as_a_wildcard() {
+        for fine in [
+            "memories.*",
+            "handoff.redirected.*",
+            "memory.feed_back.*",
+            "a1.*",
+        ] {
+            assert!(is_wellformed_wildcard(fine), "{fine}");
+        }
+        for bad in [
+            "memories*",
+            "*.created",
+            "a.**",
+            "a.*.b",
+            "*",
+            ".*",
+            "memories..*",
+            "memories.*.*",
+            "a.b*",
+        ] {
+            assert!(!is_wellformed_wildcard(bad), "{bad}");
+        }
+    }
+
+    /// `validate_kinds` 的纯函数面：trim 入库；空白 / 控制字符与坏通配各点名
+    /// 原因，回显截到 32 个字符；合法通配与目录外的精确 kind 照旧放行。
+    #[test]
+    fn validate_kinds_trims_and_rejects_whitespace_and_bad_wildcards() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            validate_kinds(&s(&[" memory.created ", " memories.* ", "x.y"])).unwrap(),
+            s(&["memory.created", "memories.*", "x.y"])
+        );
+        assert_eq!(
+            validate_kinds(&s(&["hook call"])).unwrap_err(),
+            "kinds 条目含空白或控制字符: \"hook call\"…"
+        );
+        assert!(
+            validate_kinds(&s(&["hook\tcall"]))
+                .unwrap_err()
+                .starts_with("kinds 条目含空白或控制字符: ")
+        );
+        assert_eq!(
+            validate_kinds(&s(&["memories*"])).unwrap_err(),
+            "kinds 条目形态不合法（通配只能写作 前缀.*）: \"memories*\"…"
+        );
+        let long_bad = format!("{}**", "a.b.".repeat(20));
+        let head: String = long_bad.chars().take(32).collect();
+        assert_eq!(
+            validate_kinds(&s(&[&long_bad])).unwrap_err(),
+            format!("kinds 条目形态不合法（通配只能写作 前缀.*）: {head:?}…")
+        );
+        // 既有的三条报错文案逐字不变
+        assert_eq!(
+            validate_kinds(&s(&[""])).unwrap_err(),
+            "kinds 含空条目（每条须为事件 kind 或 prefix.* 通配）"
+        );
+        let long = "a.".to_string() + &"x".repeat(127);
+        let head: String = long.chars().take(32).collect();
+        assert_eq!(
+            validate_kinds(&s(&[&long])).unwrap_err(),
+            format!("kinds 条目超长（>128 字符）: {head:?}…")
+        );
+    }
 }

@@ -21,6 +21,7 @@ use super::users::{
     USER_EVENT_PROFILE_UPDATED, USER_EVENT_ROLE_CHANGED, USER_EVENT_TOKEN_RESET,
     USER_EVENT_TOKEN_REVOKED,
 };
+use lingtai_ingest::{INGEST_EVENT_IMAGES, INGEST_EVENT_SCAN, INGEST_EVENT_SUMMARY};
 
 /// 一个事件 kind 的目录项：kind 线值 + 中英标题（标题进 UI，不进
 /// 事件）。所属域不单存——**域 = kind 线值首段**（`team.created` →
@@ -124,11 +125,8 @@ pub(crate) const DOMAINS: &[EventDomainInfo] = &[
     },
 ];
 
-/// 采集域三事件（ingest_sched / CLI session ingest 落库；不在审计浏览
-/// 白名单内，但 Webhooks 可订阅——故进目录）。
-pub(crate) const INGEST_EVENT_SCAN: &str = "ingest.scan";
-pub(crate) const INGEST_EVENT_IMAGES: &str = "ingest.images";
-pub(crate) const INGEST_EVENT_SUMMARY: &str = "ingest.summary";
+// 采集域三事件的常量在 `lingtai_ingest`（落库点与目录同引一处；不在审计
+// 浏览白名单内，但 Webhooks 可订阅——故进目录）。
 
 /// 事件 kind 目录（按域分组，组内保持落库常量声明序）。
 pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
@@ -523,6 +521,32 @@ pub(crate) fn reserved_capture_kind_msg(kind: &str, domain: &str) -> String {
     format!("kind uses a reserved event domain ({domain}): {shown}")
 }
 
+/// 事件 kind 的形态约束（采集面的 `kind` 与订阅面的条目共用）：非空、至多 128 个字符、
+/// 不含空白与控制字符——带空白的 kind 两边都写不出来，等于采集了也没人能订。
+/// 通配条目里的星号不是空白，不管。返回的是给应答文案用的原因。
+pub(crate) fn event_kind_problem(kind: &str) -> Option<&'static str> {
+    if kind.is_empty() {
+        return Some("must not be empty");
+    }
+    if kind.chars().count() > 128 {
+        return Some("longer than 128 characters");
+    }
+    if kind.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("contains whitespace or control characters");
+    }
+    None
+}
+
+/// 采集入口拒绝不合形态 kind 的应答文案（协议层英文）；回显截到 64 个字符，
+/// 同保留域那条。
+pub(crate) fn invalid_capture_kind_msg(kind: &str, problem: &str) -> String {
+    let mut shown: String = kind.chars().take(64).collect();
+    if shown.chars().count() < kind.chars().count() {
+        shown.push('…');
+    }
+    format!("invalid kind ({problem}): {shown}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,6 +773,327 @@ mod tests {
         assert_eq!(
             reserved_capture_kind_msg(&one_over, "memories"),
             format!("kind uses a reserved event domain (memories): {exact}…")
+        );
+    }
+
+    /// kind 形态约束：空串 / 前后空白 / 中间空白 / 控制字符 / 129 字符各点名
+    /// 原因；恰 128 字符、无点的 `transcript`、带点的 writer 自有 kind、通配
+    /// 条目（星号不是空白）都放行。
+    #[test]
+    fn event_kind_problem_names_the_shape_violation() {
+        assert_eq!(event_kind_problem(""), Some("must not be empty"));
+        assert_eq!(
+            event_kind_problem("   "),
+            Some("contains whitespace or control characters"),
+            "全空白非空串：按空白拒（采集面不 trim）"
+        );
+        assert_eq!(
+            event_kind_problem(" hook.call"),
+            Some("contains whitespace or control characters")
+        );
+        assert_eq!(
+            event_kind_problem("hook.call "),
+            Some("contains whitespace or control characters")
+        );
+        assert_eq!(
+            event_kind_problem("hook call"),
+            Some("contains whitespace or control characters")
+        );
+        assert_eq!(
+            event_kind_problem("hook\tcall"),
+            Some("contains whitespace or control characters")
+        );
+        assert_eq!(
+            event_kind_problem("hook\u{0}call"),
+            Some("contains whitespace or control characters")
+        );
+        assert_eq!(
+            event_kind_problem("hook\u{7f}call"),
+            Some("contains whitespace or control characters")
+        );
+        let exactly_128 = format!("a.{}", "x".repeat(126));
+        assert_eq!(exactly_128.chars().count(), 128, "夹具自检");
+        assert_eq!(event_kind_problem(&exactly_128), None);
+        let too_long = format!("{exactly_128}y");
+        assert_eq!(
+            event_kind_problem(&too_long),
+            Some("longer than 128 characters")
+        );
+        for fine in [
+            "transcript",
+            "hook.call",
+            "a.**",
+            "a.b_c.d3",
+            "Memories.rolled_back",
+        ] {
+            assert_eq!(event_kind_problem(fine), None, "{fine:?}");
+        }
+    }
+
+    /// 守卫的扫描面：`crates/*/src/**/*.rs`，排除测试文件（`tests/` 目录、
+    /// `tests.rs`、`*_tests.rs`）与本文件（目录自己的字面量就是目录项）。
+    /// 返回相对 `crates/` 的路径，按路径排序；读不出来即 panic。
+    fn production_sources() -> Vec<std::path::PathBuf> {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&crates).expect("read_dir") {
+            let src = entry.expect("entry").path().join("src");
+            if src.is_dir() {
+                rs_files(&src, &mut files);
+            }
+        }
+        let mut rel: Vec<std::path::PathBuf> = files
+            .iter()
+            .map(|f| f.strip_prefix(&crates).expect("前缀").to_path_buf())
+            .filter(|r| {
+                let name = r.file_name().map(|n| n.to_string_lossy().into_owned());
+                let is_test_file = matches!(name.as_deref(), Some("tests.rs"))
+                    || name.as_deref().is_some_and(|n| n.ends_with("_tests.rs"))
+                    || r.components().any(|c| c.as_os_str() == "tests");
+                !is_test_file && r != std::path::Path::new("lingtai-server/src/api/kind_catalog.rs")
+            })
+            .collect();
+        rel.sort();
+        rel
+    }
+
+    fn crates_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates")
+    }
+
+    /// `const NAME: &str = "VALUE";` 单行声明（pub / pub(crate) / pub(super)
+    /// 可有可无）→ (NAME, VALUE)；别的行 None。多行声明与引用别名的声明不在
+    /// 扫描面里（别名本身不是线值的来源）。
+    fn const_str_literal(line: &str) -> Option<(&str, &str)> {
+        let mut t = line.trim();
+        if let Some(rest) = t.strip_prefix("pub(") {
+            t = rest.split_once(')')?.1.trim_start();
+        } else if let Some(rest) = t.strip_prefix("pub") {
+            t = rest.trim_start();
+        }
+        let t = t.strip_prefix("const ")?;
+        let (name, rest) = t.split_once(':')?;
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
+        {
+            return None;
+        }
+        let rest = rest.trim_start().strip_prefix("&str")?.trim_start();
+        let rest = rest.strip_prefix('=')?.trim_start();
+        let rest = rest.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        if !rest[end + 1..].trim_start().starts_with(';') {
+            return None;
+        }
+        Some((name, &rest[..end]))
+    }
+
+    /// 一行里的字符串字面量（`//` 注释里的不算；转义的引号跳过；原始串
+    /// `r#"…"#` 的内容照常按引号切）。
+    fn string_literals(line: &str) -> Vec<&str> {
+        let b = line.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'/' if i + 1 < b.len() && b[i + 1] == b'/' => break,
+                b'"' => {
+                    let start = i + 1;
+                    let mut j = start;
+                    while j < b.len() && b[j] != b'"' {
+                        if b[j] == b'\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                    if j >= b.len() {
+                        break;
+                    }
+                    out.push(&line[start..j]);
+                    i = j + 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    }
+
+    /// 测试区：从 `#[cfg(test)]` 那一行起，到下一个零缩进的 `}` 止；后面跟
+    /// 的不是块（单独一条 use 之类）就只算那一行。
+    fn test_region(lines: &[&str]) -> Vec<bool> {
+        let mut flags = vec![false; lines.len()];
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].trim() != "#[cfg(test)]" {
+                i += 1;
+                continue;
+            }
+            let mut next = i + 1;
+            while next < lines.len() && lines[next].trim().is_empty() {
+                next += 1;
+            }
+            let is_block = next < lines.len() && lines[next].trim_end().ends_with('{');
+            flags[i] = true;
+            if is_block {
+                let mut k = next;
+                while k < lines.len() && lines[k] != "}" {
+                    flags[k] = true;
+                    k += 1;
+                }
+                if k < lines.len() {
+                    flags[k] = true;
+                }
+                i = k + 1;
+            } else {
+                i += 1;
+            }
+        }
+        flags
+    }
+
+    /// kind 形态：小写字母 / 数字 / 下划线、点分、至少两段。
+    fn kind_shaped(v: &str) -> bool {
+        let parts: Vec<&str> = v.split('.').collect();
+        parts.len() >= 2
+            && parts.iter().all(|p| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+    }
+
+    /// 守卫一（常量 → 目录）：扫描面里每一行 `const NAME: &str = "VALUE";`，
+    /// 名字含 EVENT 的、或值是 kind 形态且首段在域表里的，值必须在目录里——
+    /// 新增事件 kind 常量而忘了进目录即红。
+    #[test]
+    fn event_kind_constants_are_all_in_the_catalog() {
+        let catalog: Vec<&str> = KIND_CATALOG.iter().map(|k| k.kind).collect();
+        let mut missing = Vec::new();
+        let mut seen = 0usize;
+        for rel in production_sources() {
+            let src = std::fs::read_to_string(crates_root().join(&rel)).expect("read_to_string");
+            for (i, line) in src.lines().enumerate() {
+                let Some((name, value)) = const_str_literal(line) else {
+                    continue;
+                };
+                if !(name.contains("EVENT")
+                    || kind_shaped(value) && reserved_capture_domain(value).is_some())
+                {
+                    continue;
+                }
+                seen += 1;
+                if !catalog.contains(&value) {
+                    missing.push(format!("{}:{} {name} = {value:?}", rel.display(), i + 1));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "事件 kind 常量不在目录（加进 KIND_CATALOG 或改名）：\n{}",
+            missing.join("\n")
+        );
+        // 扫描面自检：现行的树里至少有这么多事件常量（扫描写坏了不会静默变空）
+        assert!(seen >= 60, "只扫到 {seen} 个事件常量——扫描面坏了？");
+    }
+
+    /// CLI 文案表的顶层键（`crates/lingtai-cli/locales/cli.yml` 里顶格的
+    /// `key:`）：与事件 kind 同形不同源，守卫二按它机械放行、不设允许表。
+    fn cli_message_keys() -> std::collections::BTreeSet<String> {
+        let path = crates_root().join("lingtai-cli/locales/cli.yml");
+        let src = std::fs::read_to_string(&path).expect("read cli.yml");
+        src.lines()
+            .filter_map(|l| l.strip_suffix(':'))
+            .filter(|k| !k.is_empty() && !k.starts_with([' ', '#', '-']))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// 守卫二（生产段里的字面量 → 目录）：扫描面里不在测试区的行上，字符串
+    /// 字面量是 kind 形态、首段在域表里、又不是目录项的 → 红（落库点绕过常量
+    /// 写了一个目录里没有的 kind）。同形而不是事件的字面量——CLI 的文案键
+    /// （[`cli_message_keys`]）——机械放行。
+    #[test]
+    fn kind_shaped_literals_in_production_code_are_in_the_catalog() {
+        let catalog: Vec<&str> = KIND_CATALOG.iter().map(|k| k.kind).collect();
+        let mut hits: Vec<(String, String, usize, String)> = Vec::new();
+        let mut scanned = 0usize;
+        let cli_keys = cli_message_keys();
+        assert!(
+            cli_keys.len() >= 80,
+            "CLI 文案表只读到 {} 个顶层键——读错文件了？",
+            cli_keys.len()
+        );
+        for rel in production_sources() {
+            let src = std::fs::read_to_string(crates_root().join(&rel)).expect("read_to_string");
+            let lines: Vec<&str> = src.lines().collect();
+            let in_test = test_region(&lines);
+            let rel = rel.display().to_string();
+            for (i, line) in lines.iter().enumerate() {
+                if in_test[i] {
+                    continue;
+                }
+                scanned += 1;
+                for lit in string_literals(line) {
+                    if cli_keys.contains(lit) {
+                        continue;
+                    }
+                    if kind_shaped(lit)
+                        && reserved_capture_domain(lit).is_some()
+                        && !catalog.contains(&lit)
+                    {
+                        hits.push((rel.clone(), lit.to_string(), i + 1, line.trim().to_string()));
+                    }
+                }
+            }
+        }
+        let unlisted: Vec<String> = hits
+            .iter()
+            .map(|(f, v, n, line)| format!("{f}:{n} {v:?}  | {line}"))
+            .collect();
+        assert!(
+            unlisted.is_empty(),
+            "生产段里的事件 kind 字面量不在目录（改引常量 / 加进目录）：\n{}",
+            unlisted.join("\n")
+        );
+        assert!(scanned >= 10_000, "只扫到 {scanned} 行生产段——扫描面坏了？");
+    }
+
+    /// 采集面拒绝文案点名原因；回显的 kind 截到 64 个字符、截了补省略号。
+    #[test]
+    fn invalid_capture_kind_msg_names_problem_and_truncates_kind() {
+        assert_eq!(
+            invalid_capture_kind_msg(" hook.call", "contains whitespace or control characters"),
+            "invalid kind (contains whitespace or control characters):  hook.call"
+        );
+        assert_eq!(
+            invalid_capture_kind_msg("", "must not be empty"),
+            "invalid kind (must not be empty): "
+        );
+        let long = "a.".to_string() + &"x".repeat(127);
+        let msg = invalid_capture_kind_msg(&long, "longer than 128 characters");
+        let head: String = long.chars().take(64).collect();
+        assert_eq!(
+            msg,
+            format!("invalid kind (longer than 128 characters): {head}…")
+        );
+        let exact = "a.".to_string() + &"x".repeat(62);
+        assert_eq!(exact.chars().count(), 64, "夹具自检");
+        assert_eq!(
+            invalid_capture_kind_msg(&exact, "must not be empty"),
+            format!("invalid kind (must not be empty): {exact}")
         );
     }
 }

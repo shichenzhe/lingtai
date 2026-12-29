@@ -16,3 +16,23 @@ pub mod adapter;
 pub mod adapters;
 pub mod extract;
 pub mod vision;
+
+/// 采集域的三个事件 kind（线值）：serve 的 `[ingest]` 调度器落 `ingest.scan`；
+/// 三者都登记在 serve 的事件种类目录里、Webhooks 可订阅——改名即破坏订阅
+/// 与审计筛选。定义在这个两端都依赖的 crate 里，落库点与目录同引一处。
+pub const INGEST_EVENT_SCAN: &str = "ingest.scan";
+pub const INGEST_EVENT_IMAGES: &str = "ingest.images";
+pub const INGEST_EVENT_SUMMARY: &str = "ingest.summary";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 三个线值钉死：订阅方与审计筛选按字面量匹配，目录也按它登记。
+    #[test]
+    fn ingest_event_kinds_keep_their_wire_values() {
+        assert_eq!(INGEST_EVENT_SCAN, "ingest.scan");
+        assert_eq!(INGEST_EVENT_IMAGES, "ingest.images");
+        assert_eq!(INGEST_EVENT_SUMMARY, "ingest.summary");
+    }
+}

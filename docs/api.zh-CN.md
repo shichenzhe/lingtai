@@ -46,7 +46,7 @@
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | 回滚到第 N 号快照（可选请求体 `{expected_latest_version}`：读过之后行被改过则 `409`、请求体解不出或值为负 `400`、超过 2 MiB 上限 `413`；会让已应用的提案行离开归档态的回滚 `422`；落 `memories.rolled_back` 审计事件；成功后重嵌向量） |
 | `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 编辑提案——个人库且自动审开启、编辑后内容判定达阈值时同调用内应用，否则门禁（批准前目标不动） |
 | `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer | 弃用提案——个人库且自动审开启时同调用内应用，否则门禁 |
-| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽，留给单次大体量的导入；2026-12-22 起 kind 首个点分段落在服务端自有的事件域里的非 transcript 事件被拒——`400`、零写入；其余 JSON 端点沿框架缺省 2 MiB。session-end hook 自 2026-12-13 起经适配器路径逐段上送，不再整文件上送） |
+| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽，留给单次大体量的导入；2026-12-22 起 kind 首个点分段落在服务端自有的事件域里的非 transcript 事件被拒——`400`、零写入；kind 另受形态约束——非空、至多 128 个字符、不含空白与控制字符（与订阅面的条目共用一个校验器；原样判、不 trim），不合的同样 `400` 零写入；其余 JSON 端点沿框架缺省 2 MiB。session-end hook 自 2026-12-13 起经适配器路径逐段上送，不再整文件上送） |
 | `/api/index` | GET | reader | scope 索引视图（MEMORY.md 式列表） |
 | `/api/due` | GET | 带 `scope=` 逐段 reader + 行级视图 | 到期目录——已触发未 ack 行（缺省不限时间窗——已触发行 ack 前一直在列），hooks 会话启动注入的数据面 |
 | `/api/scope-facets` | GET | 已认证（可见性同列表面） | 去重 scope 清单 `{scopes, meta}`——`meta` 给每个 scope 带显示名（用户姓名 / 团队 / 项目名称），Web UI 各处据此显示友好的范围标签（零手输） |
@@ -426,7 +426,7 @@ HTTP/1.1 409 Conflict
 
 **webhooks**：
 
-- `POST /api/webhooks {url, kinds?, secret?}` 建订阅（url 须为 http/https、≤2048 字符；`kinds` 条目是事件 kind 或 `prefix.*` 通配（通配按点分界：`prefix.*` 只匹配以 `prefix.` 开头的 kind，`memories.*` 不吃 `memories2.x`；点后缀可以还有多层——2026-12-22 起），每条 ≤128 字符——缺省或为空 = 订阅全部 kind；显式 secret 须 ≥16 字符，不传则服务端生成 32 字节 hex，且仅在 201 响应中出现**一次**）；
+- `POST /api/webhooks {url, kinds?, secret?}` 建订阅（url 须为 http/https、≤2048 字符；`kinds` 条目是事件 kind 或 `prefix.*` 通配（通配按点分界：`prefix.*` 只匹配以 `prefix.` 开头的 kind，`memories.*` 不吃 `memories2.x`；点后缀可以还有多层——2026-12-22 起），每条 ≤128 字符、trim 之后不含空白或控制字符，含 `*` 的只能写作 `前缀.*`（前缀非空、不含 `*`、不以点结尾——投递侧只认这一种通配，`memories*` / `*.created` / `a.**` / `*` 之类写法一律 400，否则收下了也永远匹配不上）——缺省或为空 = 订阅全部 kind；显式 secret 须 ≥16 字符，不传则服务端生成 32 字节 hex，且仅在 201 响应中出现**一次**）；
 - `GET` 列全部订阅 `{id, url, kinds, enabled, last_delivered_id, created_at, secret_tail}`，secret 脱敏为 `secret_tail`（尾 4 位）；
 - `PATCH {url?, kinds?, enabled?}` 部分更新（未传不动）并答 200 + 行；`DELETE` 删除——204；两者未知 id 都答 404；
 - 审计 `webhook.created/updated/deleted`；payload 永不含 secret；
@@ -673,7 +673,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属，PG 逃生舱是 pg_dump；`--out` 缺省 `./export`、`--data-dir` 缺省 `./data`、`--transcript-max-chars` 缺省 24000、0 = 不截断，`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `session` | 底账域名词组——`ingest` 与 `flush` 两叶，见下两行 |
 | `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §5.1）。`--follow` 持续采集：每轮完成把本轮开始时刻作为下一轮增量水位线（mtime 全精度比较），`--follow-interval` 轮询间隔缺省 30 秒，Ctrl-C 退出。更名史且不保留别名：`import` → `ingest` → `session ingest`——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
-| `session flush [--enqueue [--compact] \| --spawn \| --drain \| --status]` | 会话结束 hook 的待发队列（`~/.lingtai/spool/`）。`--enqueue`（hook 路径）：读 stdin 的 hook JSON，把 `transcript_path` 登记进 `pending/`、起一个脱离的后台投递进程后毫秒级返回；`--drain`：前台投递（先转送旧版 outbox，再按最旧优先投待发记录；瞬时失败按 2→60 秒退避八轮后留给下次触发、之后每次触发只试一次，与「别的记录送达」对照之下放弃满五次挪进 `failed/`；鉴权失败整轮收手留队，永久失败挪进 `failed/`）并打一行摘要；`--status`（不带开关时的缺省）：待发数、失败数、最旧登记时刻；`--spawn`：只唤起后台投递（session-start hook 用）。`--config` 指客户端配置文件（`--drain` 用，`--spawn` 原样传给后台投递；与 `--enqueue` / `--status` 互斥）。`--compact` 只与 `--enqueue` 连用：登记来自 PreCompact hook（压缩边界），投递的每一段带 `compact` 标记。见 [docs/integrations.md](integrations.zh-CN.md) §3.1 |
+| `session flush [--enqueue [--compact] \| --spawn \| --drain \| --status]` | 会话结束 hook 的待发队列（`~/.lingtai/spool/`）。`--enqueue`（hook 路径）：读 stdin 的 hook JSON，把 `transcript_path` 登记进 `pending/`、起一个脱离的后台投递进程后毫秒级返回；`--drain`：前台投递（先转送旧版 outbox，再按最旧优先投待发记录；瞬时失败按 2→60 秒退避八轮后留给下次触发、之后每次触发只试一次——放弃放回时写下下次可试时刻（60 秒起按被证实的放弃次数翻倍、封顶 30 分钟），到点之前不认领，与「别的记录送达」对照之下放弃满五次挪进 `failed/`；配了 `[llm.vision]` 时图片描述超时的记录推迟、满三次才带占位上送；鉴权失败整轮收手留队，永久失败挪进 `failed/`）并打一行摘要——有挪进 `failed/` 的或仍有待发时退出码 1，后台投递进程的日志追加在 `~/.lingtai/spool/drain.txt`；`--status`（不带开关时的缺省）：待发数、失败数、最旧登记时刻与它已等了多久；`--spawn`：只唤起后台投递（session-start hook 用）。`--config` 指客户端配置文件（`--drain` 用，`--spawn` 原样传给后台投递；与 `--enqueue` / `--status` 互斥）。`--compact` 只与 `--enqueue` 连用：登记来自 PreCompact hook（压缩边界），投递的每一段带 `compact` 标记。见 [docs/integrations.md](integrations.zh-CN.md) §3.1 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32；补缺行，2026-12-23 起也重算停在旧内容上的掉队向量）；`--force` 按游标分步强制重嵌全库——换嵌入模型后用（否则已有向量的行仍是旧模型算的）；每步结束把下一游标打到 stderr，某步失败时带续跑游标退出，`--cursor <游标>`（随 `--force`）从那里接着跑——失败那一步会重算一遍，幂等；服务端是不支持强制重嵌的旧版（响应里没有 `cursor` 键）时 `--force` 报错退出，不报成功 |
 | `skills` | skill 目录面（自己退役 `index` 拆出独立命令）：每条 active procedural 记忆一行 `<id>：<description>`——行首即 `memory_get` 能用的裸记忆 id（`--scope` / `--max-lines` 缺省 200、钳 1..200；会话启动 hook 的注入源，hook 里截 30 行——见 [docs/integrations.md](integrations.zh-CN.md) §3.4） |
 | `due` | 到期目录面（自己退役 `index` 拆出独立命令）：每条已触发未 ack 提醒一行 `<id>：<body 首行>（due <trigger_at>）`（`--scope` / `--due-window-secs` 缺省不限——已触发行 ack 前一直在列；`--max-lines` 缺省 200、会话启动 hook 传 30——服务端上限是与 `GET /api/due` 共用的 `DUE_CATALOG_LIMIT`；原文直出、空结果零输出——hook 零噪音契约；`--max-lines` 截断时段尾一行报未列出的条数） |

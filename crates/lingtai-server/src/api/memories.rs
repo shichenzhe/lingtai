@@ -1085,7 +1085,9 @@ pub(super) async fn list_memories(
 /// 落库后留 dream 唤醒标记，提炼不等下一个定时轮。
 /// 非 transcript 事件的 kind 不得落在服务端自有的事件域里（种类目录的
 /// 域表，见 [`super::kind_catalog::reserved_capture_domain`]）——400 零
-/// 写入，超管与无鉴权信任态同拒。
+/// 写入，超管与无鉴权信任态同拒。kind 另受形态约束（非空、至多 128 个字符、
+/// 不含空白与控制字符，见 [`super::kind_catalog::event_kind_problem`]；与
+/// 订阅面的条目共用一个校验器），不合的同样 400 零写入。
 pub(super) async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -1097,6 +1099,12 @@ pub(super) async fn capture(
     };
     if let Some(d) = system_write_denied(&guard) {
         return d.rest();
+    }
+    // kind 的形态约束（与订阅面的条目共用一个校验器）：带空白 / 控制字符、
+    // 空串、超长的 kind 订阅面写不出来，采集了也没人能订——原样判、不 trim
+    if let Some(problem) = super::kind_catalog::event_kind_problem(&ev.kind) {
+        let msg = super::kind_catalog::invalid_capture_kind_msg(&ev.kind, problem);
+        return error_response(anyhow::Error::new(CoreError::Invalid(msg)));
     }
     // 服务端自有的事件域不对采集面开放（writer 冒写的行会进审计、订阅
     // 与投递面）；`transcript` 无点，不在域表里

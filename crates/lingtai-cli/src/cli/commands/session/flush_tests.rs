@@ -10,9 +10,11 @@ fn rec(path: &Path, at: &str) -> PendingRecord {
         enqueued_at: at.into(),
         given_up: false,
         confirmed_giveups: 0,
+        retry_after: None,
         failed_reason: None,
         failed_at: None,
         compact: false,
+        vision_deferrals: 0,
     }
 }
 
@@ -48,6 +50,20 @@ fn stored(spool: &Spool, t: &Path) -> Option<PendingRecord> {
         .into_iter()
         .filter_map(|dir| std::fs::read(dir.join(&name)).ok())
         .find_map(|b| serde_json::from_slice(&b).ok())
+}
+
+/// 可拨的时钟：返回（拨盘，取值闭包）——放弃过的记录按「下次可试时刻」
+/// 轮转，多回投递累计计次的用例靠推它过冷却。
+fn fixed_clock(
+    at: &'static str,
+) -> (
+    std::rc::Rc<std::cell::Cell<&'static str>>,
+    impl Fn() -> String,
+) {
+    let cell = std::rc::Rc::new(std::cell::Cell::new(at));
+    let probe = std::rc::Rc::clone(&cell);
+    let clock = move || probe.get().to_string();
+    (cell, clock)
 }
 
 #[test]
@@ -451,18 +467,130 @@ fn lock_is_exclusive_and_released_with_the_handle() {
 /// 后台投递进程的命令行带上 `--config`——否则 `--spawn --config` 静默无效。
 #[test]
 fn drainer_command_carries_the_config_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = drain_log(tmp.path());
     let args = |cmd: &std::process::Command| {
         cmd.get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
     };
-    let plain = drainer_command(Path::new("/bin/lingtai"), None);
+    let plain = drainer_command(Path::new("/bin/lingtai"), None, &log);
     assert_eq!(args(&plain), ["session", "flush", "--drain"]);
-    let with = drainer_command(Path::new("/bin/lingtai"), Some(Path::new("/x/lt.toml")));
+    let with = drainer_command(
+        Path::new("/bin/lingtai"),
+        Some(Path::new("/x/lt.toml")),
+        &log,
+    );
     assert_eq!(
         args(&with),
         ["session", "flush", "--drain", "--config", "/x/lt.toml"]
     );
+}
+
+/// 后台投递进程的 stderr 追加到 spool 根下的 drain.txt（unix 下仅本人可读写）：
+/// 起两次各追加一段、stdin / stdout 仍接空；起进程之前文件已超过上限就先截断
+/// 再追加；文件打不开（这里是目录挡着）时 stderr 退回接空、进程照常起。
+#[cfg(unix)]
+#[test]
+fn drainer_command_appends_stderr_to_the_spool_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let log = drain_log(tmp.path());
+    assert_eq!(log, tmp.path().join("drain.txt"));
+    // 假的可执行文件：/bin/sh 把 `session` 当脚本名——报错走 stderr
+    let run = || {
+        drainer_command(Path::new("/bin/sh"), None, &log)
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(!first.status.success(), "sh 找不到脚本");
+    assert!(
+        first.stdout.is_empty() && first.stderr.is_empty(),
+        "stdin / stdout 接空、stderr 进文件：{:?}",
+        first
+    );
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("session"), "{text}");
+    assert_eq!(
+        std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "仅本人可读写"
+    );
+    run();
+    let more = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        more.len() > text.len() && more.starts_with(&text),
+        "追加而不是覆盖：{more:?}"
+    );
+    // 超过上限：先截断再追加
+    std::fs::write(&log, "x".repeat(DRAIN_LOG_MAX as usize + 1)).unwrap();
+    run();
+    let cut = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        cut.len() < DRAIN_LOG_MAX as usize && cut.contains("session") && !cut.contains("xxxx"),
+        "起进程之前先截断：{} 字节",
+        cut.len()
+    );
+    // 打不开：目录挡着 → stderr 接空、进程照常起
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let fallback = run();
+    assert!(
+        fallback.stdout.is_empty() && fallback.stderr.is_empty(),
+        "stderr 退回接空：{:?}",
+        fallback
+    );
+}
+
+/// `--drain` 的退出码：全送完 0；有挪进 failed/ 的或仍有待发 1。
+#[test]
+fn drain_exit_code_is_nonzero_when_anything_is_left() {
+    let mut rep = DrainReport::default();
+    assert_eq!(drain_exit_code(&rep), 0, "空队列");
+    rep.delivered = 3;
+    rep.segments = 7;
+    rep.legacy = 1;
+    assert_eq!(drain_exit_code(&rep), 0, "全送完");
+    rep.failed = 1;
+    assert_eq!(drain_exit_code(&rep), 1, "有失败");
+    rep.failed = 0;
+    rep.pending = 1;
+    assert_eq!(
+        drain_exit_code(&rep),
+        1,
+        "有残留（含推迟与冷却中的放弃记录）"
+    );
+}
+
+/// 积压年龄的人读形态：秒 / 分 / 时分 / 天各在边界上换档；没有待发、
+/// 解析不出都是 `-`；登记时刻在未来（时钟回拨）按 0 秒算。
+#[test]
+fn waited_text_reads_like_a_clock() {
+    let now = "2026-12-13T02:00:00Z";
+    assert_eq!(waited_text(now, None), "-");
+    assert_eq!(waited_text(now, Some("garbage")), "-");
+    assert_eq!(waited_text("garbage", Some(now)), "-");
+    let ago = |secs: i64| {
+        (chrono::DateTime::parse_from_rfc3339(now).unwrap() - chrono::Duration::seconds(secs))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    for (secs, want) in [
+        (0, "0s"),
+        (45, "45s"),
+        (59, "59s"),
+        (60, "1m"),
+        (3 * 60, "3m"),
+        (3599, "59m"),
+        (3600, "1h00m"),
+        (7500, "2h05m"),
+        (86399, "23h59m"),
+        (86400, "1d"),
+        (4 * 86400, "4d"),
+    ] {
+        assert_eq!(waited_text(now, Some(&ago(secs))), want, "{secs} 秒前");
+    }
+    assert_eq!(waited_text(now, Some(&ago(-5))), "0s", "登记在未来");
 }
 
 /// 队列里没有待发记录、旧版待发目录也空：不用起投递进程（会话开始与
@@ -499,6 +627,26 @@ fn spool_note_reports_backlog_and_failures() {
         note.contains("1 条待发") && note.contains("0 条投递失败"),
         "{note}"
     );
+    // 有待发时另起一行：最旧一条等了多久（登记在 2026-12-13，等了按天计）
+    let mut lines = note.lines();
+    let head = lines.next().unwrap();
+    let age = lines.next().unwrap_or_default();
+    assert!(head.contains("1 条待发"), "{note}");
+    // 登记在 2026-12-13：按天计
+    let waited = age
+        .split("已等了 ")
+        .nth(1)
+        .and_then(|rest| rest.split("——").next())
+        .unwrap_or_default();
+    assert!(
+        waited.len() >= 2 && waited.ends_with('d'),
+        "积压年龄按天计：{waited:?}（{age:?}）"
+    );
+    assert!(
+        age.contains("lingtai session flush --drain"),
+        "指路前台投递：{age:?}"
+    );
+    assert_eq!(lines.next(), None, "只两行：{note}");
     let (path, snap) = spool.pending().unwrap().remove(0);
     let claimed = spool.claim(&path).unwrap().unwrap();
     spool
@@ -509,6 +657,7 @@ fn spool_note_reports_backlog_and_failures() {
         note.contains("0 条待发") && note.contains("1 条投递失败"),
         "{note}"
     );
+    assert_eq!(note.lines().count(), 1, "没有待发就不出积压年龄行：{note}");
 }
 
 #[test]
@@ -606,6 +755,80 @@ fn backoff_doubles_from_two_seconds_caps_at_sixty_then_gives_up() {
     assert_eq!(waits, want);
     b.reset();
     assert_eq!(b.next_wait(), Some(Duration::from_secs(2)));
+}
+
+/// 放弃放回后的冷却：60 秒起按被证实的放弃次数翻倍，封顶 30 分钟；很大
+/// 的计次不溢出、仍封顶。
+#[test]
+fn giveup_cooldown_doubles_per_confirmed_giveup_and_caps_at_thirty_minutes() {
+    let secs = |n: u64| Duration::from_secs(n);
+    assert_eq!(giveup_cooldown(0), secs(60));
+    assert_eq!(giveup_cooldown(1), secs(120));
+    assert_eq!(giveup_cooldown(2), secs(240));
+    assert_eq!(giveup_cooldown(4), secs(960));
+    assert_eq!(giveup_cooldown(5), secs(1800), "60 × 32 封顶到 30 分钟");
+    assert_eq!(giveup_cooldown(u32::MAX), secs(1800));
+}
+
+/// 到点与否：没放弃过的恒到点；放弃过的看 `retry_after`——没写过、解析
+/// 不出、不晚于现在都算到点，晚于现在才算没到。
+#[test]
+fn a_record_is_due_unless_its_retry_time_is_still_ahead() {
+    let now = "2026-12-13T02:00:00Z";
+    let t = Path::new("/nope/x.jsonl");
+    let mut r = rec(t, "2026-12-13T01:00:00Z");
+    assert!(r.is_due(now), "没放弃过的恒到点");
+    r.given_up = true;
+    assert!(r.is_due(now), "放弃过但没写过下次可试时刻：到点");
+    r.retry_after = Some("not a time".into());
+    assert!(r.is_due(now), "解析不出不扣住记录");
+    for at in ["2026-12-13T01:59:59Z", "2026-12-13T02:00:00Z"] {
+        r.retry_after = Some(at.into());
+        assert!(r.is_due(now), "{at} 不晚于现在：到点");
+    }
+    r.retry_after = Some("2026-12-13T02:00:01Z".into());
+    assert!(!r.is_due(now), "晚于现在：冷却中");
+    assert!(r.is_due("garbage"), "现在解析不出：按到点");
+    // 排序：没推迟过的最前，之后按下次可试时刻从早到晚
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let given = |name: &str, at: &'static str, retry: Option<&'static str>| {
+        let t = tmp.path().join(name);
+        std::fs::write(&t, "x").unwrap();
+        let mut r = rec(&t, at);
+        r.given_up = true;
+        r.retry_after = retry.map(str::to_string);
+        spool.enqueue(&r).unwrap();
+    };
+    given(
+        "late.jsonl",
+        "2026-12-13T01:00:00Z",
+        Some("2026-12-13T02:30:00Z"),
+    );
+    given("never.jsonl", "2026-12-13T01:05:00Z", None);
+    given(
+        "soon.jsonl",
+        "2026-12-13T01:10:00Z",
+        Some("2026-12-13T02:01:00Z"),
+    );
+    given("bad.jsonl", "2026-12-13T01:01:00Z", Some("garbage"));
+    let order: Vec<String> = spool
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let name = |n: &str| record_name(&tmp.path().join(n));
+    assert_eq!(
+        order,
+        [
+            name("bad.jsonl"),
+            name("never.jsonl"),
+            name("soon.jsonl"),
+            name("late.jsonl")
+        ],
+        "没推迟过（含解析不出的）最前，再按下次可试时刻、登记时刻"
+    );
 }
 
 #[test]
@@ -1241,7 +1464,8 @@ async fn a_second_transient_failure_in_the_same_round_stops_it() {
 
 /// 跨触发计次：瞬时失败的记录放弃后标上「放弃过」，之后每次触发只试
 /// 一次——不再每回都退避八轮。放弃的同一回投递里有别的记录送达（服务端
-/// 是好的、就它送不出去）才记一次；记满五次挪进 failed/。
+/// 是好的、就它送不出去）才记一次；记满五次挪进 failed/。放弃放回后有
+/// 冷却（60 秒起逐次翻倍、封顶 30 分钟），每回把时钟推过冷却它才再到点。
 #[tokio::test]
 async fn a_record_that_keeps_failing_while_others_succeed_is_quarantined_after_five() {
     use wiremock::matchers::{body_partial_json, method, path};
@@ -1269,7 +1493,17 @@ async fn a_record_that_keeps_failing_while_others_succeed_is_quarantined_after_f
     spool
         .enqueue(&rec(&poison, "2026-12-13T01:05:00Z"))
         .unwrap();
+    // 每回推 31 分钟：冷却最长 30 分钟，推过它毒丸才再到点
+    const TIMES: [&str; 5] = [
+        "2026-12-13T03:00:00Z",
+        "2026-12-13T03:31:00Z",
+        "2026-12-13T04:02:00Z",
+        "2026-12-13T04:33:00Z",
+        "2026-12-13T05:04:00Z",
+    ];
+    let (now, clock) = fixed_clock(TIMES[0]);
     for round in 1..=5u32 {
+        now.set(TIMES[(round - 1) as usize]);
         // 同一个路径每回重新登记：上一回的记录送达后已删；文件名里的会话 id
         // 保持 fresh-w001，好让桩认出来
         let fresh = transcript(tmp.path(), "fresh.jsonl", msg);
@@ -1277,10 +1511,12 @@ async fn a_record_that_keeps_failing_while_others_succeed_is_quarantined_after_f
             .enqueue(&rec(&fresh, &format!("2026-12-13T02:0{round}:00Z")))
             .unwrap();
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
-            .await
-            .unwrap()
-            .unwrap();
+        let rep = drain_with(&spool, &base, None, None, VISION_BUDGET, &clock, &mut |d| {
+            waits.push(d)
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             waits.len(),
             if round == 1 { 8 } else { 0 },
@@ -1348,13 +1584,17 @@ async fn an_outage_leaves_every_record_pending_until_the_server_is_back() {
             .enqueue(&rec(&t, &format!("2026-12-13T01:0{}:00Z", 5 + i)))
             .unwrap();
     }
+    // 同一时钟下十回：放弃放回后有冷却，第二回起三条都在冷却里、一条都不试
+    let (now, clock) = fixed_clock("2026-12-13T01:10:00Z");
     let mut waits_total = 0;
     for _ in 0..10 {
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
-            .await
-            .unwrap()
-            .unwrap();
+        let rep = drain_with(&spool, &base, None, None, VISION_BUDGET, &clock, &mut |d| {
+            waits.push(d)
+        })
+        .await
+        .unwrap()
+        .unwrap();
         waits_total += waits.len();
         assert_eq!((rep.delivered, rep.failed), (0, 0));
     }
@@ -1365,11 +1605,15 @@ async fn an_outage_leaves_every_record_pending_until_the_server_is_back() {
     );
     assert_eq!(waits_total, 16, "每条记录的退避只烧一回");
     up.store(true, Ordering::SeqCst);
+    // 时钟推过冷却（60 秒），服务端回来就三条都送
+    now.set("2026-12-13T01:11:00Z");
     let mut waits = Vec::new();
-    let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
-        .await
-        .unwrap()
-        .unwrap();
+    let rep = drain_with(&spool, &base, None, None, VISION_BUDGET, &clock, &mut |d| {
+        waits.push(d)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!((rep.delivered, rep.failed, rep.pending), (3, 0, 0));
     assert!(waits.is_empty(), "服务端回来了不用退避");
 }
@@ -1405,7 +1649,8 @@ fn a_record_that_gave_up_waits_behind_records_never_tried() {
 }
 
 /// 两条毒丸占着队首：第一回后面的记录没轮到（第二条也瞬时失败就收手）；
-/// 第二回没试过的记录排在它们前面先送——不被毒丸一直挡着。
+/// 第二回没试过的记录排在它们前面先送——不被毒丸一直挡着。两条毒丸这一回
+/// 都在冷却中（放弃放回时写下下次可试时刻），一次都不被打、不计次。
 #[tokio::test]
 async fn two_poison_records_do_not_starve_the_records_behind_them() {
     use wiremock::matchers::{body_partial_json, method, path};
@@ -1456,10 +1701,14 @@ async fn two_poison_records_do_not_starve_the_records_behind_them() {
         "第二回：没试过的 h 先送达"
     );
     assert!(waits.is_empty(), "放弃过的记录每回只试一次");
-    // p1 的放弃有 h 的送达对照，计一次；p2 是紧接着被截断的，只标放弃过
-    for (t, confirmed) in [(files[0].clone(), 1), (files[1].clone(), 0)] {
-        let s = stored(&spool, &t).unwrap();
-        assert!(s.given_up && s.confirmed_giveups == confirmed, "{s:?}");
+    // 两条毒丸都在冷却中（整回没送达：放弃放回时写下 60 秒冷却），这一回
+    // 一次都没被打——p1 没有新的失败，计次仍是 0；两条都标着放弃过
+    for t in &files[..2] {
+        let s = stored(&spool, t).unwrap();
+        assert!(
+            s.given_up && s.confirmed_giveups == 0 && s.retry_after.is_some(),
+            "{s:?}"
+        );
     }
     let reqs = srv.received_requests().await.unwrap();
     let hits = |id: &str| {
@@ -1469,7 +1718,123 @@ async fn two_poison_records_do_not_starve_the_records_behind_them() {
     };
     assert_eq!(
         (hits("p1-w001"), hits("p2-w001"), hits("h-w001")),
-        (10, 2, 1)
+        (9, 1, 1),
+        "第一回 p1 退避 1 + 8 次、p2 截断 1 次；第二回只送 h"
+    );
+}
+
+/// 三条都是放弃过的记录：p1、p2 持续瞬时失败（毒丸）登记在前，h 登记最晚。
+/// 毒丸放弃放回时写下「下次可试时刻」，冷却中投递不认领它们——h 排到最前
+/// （从没推迟过）并送达，不再被两个毒丸回回截断在前；冷却过了毒丸才再各试
+/// 一次，没有送达就不计次。
+#[tokio::test]
+async fn a_record_that_gave_up_is_not_starved_by_two_poison_records_ahead_of_it() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    let hit = |id: &'static str, code: u16| {
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": id}
+            })))
+            .respond_with(ResponseTemplate::new(code))
+            .mount(srv)
+    };
+    hit("p1-w001", 503).await;
+    hit("p2-w001", 503).await;
+    hit("h-w001", 200).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    let mut files = Vec::new();
+    for (i, name) in ["p1", "p2", "h"].iter().enumerate() {
+        let t = transcript(tmp.path(), &format!("{name}.jsonl"), msg);
+        spool
+            .enqueue(&rec(&t, &format!("2026-12-13T01:0{}:00Z", 5 + i)))
+            .unwrap();
+        // 放弃过：认领 → 标 given_up → 放回
+        let (path, mut snap) = spool.pending().unwrap().remove(0);
+        let claimed = spool.claim(&path).unwrap().unwrap();
+        snap.given_up = true;
+        spool.unclaim(&claimed, &snap).unwrap();
+        files.push(t);
+    }
+    let (now, clock) = fixed_clock("2026-12-13T02:00:00Z");
+    async fn hits(
+        srv: &'static wiremock::MockServer,
+        ids: [&'static str; 3],
+    ) -> (usize, usize, usize) {
+        let reqs = srv.received_requests().await.unwrap();
+        let n = |id: &str| {
+            reqs.iter()
+                .filter(|r| String::from_utf8_lossy(&r.body).contains(id))
+                .count()
+        };
+        (n(ids[0]), n(ids[1]), n(ids[2]))
+    }
+    // 第一回：p1 试一次放弃，p2 紧接着失败被截断——都放回并写下冷却
+    let mut pause = |_d: Duration| {};
+    let rep = drain_with(&spool, &base, None, None, VISION_BUDGET, &clock, &mut pause)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending),
+        (0, 0, 3),
+        "第一回"
+    );
+    assert_eq!(hits(srv, ["p1-w001", "p2-w001", "h-w001"]).await, (1, 1, 0));
+    // 第二回（时钟不推）：h 排到最前并送达；p1 / p2 冷却中，一次都没被打
+    let mut pause = |_d: Duration| {};
+    let rep = drain_with(&spool, &base, None, None, VISION_BUDGET, &clock, &mut pause)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending),
+        (1, 0, 2),
+        "第二回：h 排到最前并送达，毒丸冷却中"
+    );
+    for t in &files[..2] {
+        let s = stored(&spool, t).unwrap();
+        assert!(
+            s.given_up
+                && s.confirmed_giveups == 0
+                && s.retry_after.as_deref() == Some("2026-12-13T02:01:00Z"),
+            "毒丸放弃放回时写下下次可试时刻（现在 + 60 秒）：{s:?}"
+        );
+    }
+    assert!(
+        !spool.claim_dir().join(record_name(&files[2])).exists(),
+        "h 送达后认领件已删"
+    );
+    assert_eq!(
+        hits(srv, ["p1-w001", "p2-w001", "h-w001"]).await,
+        (1, 1, 1),
+        "第二回 p1 / p2 一次都没被打"
+    );
+    // 第三回：时钟推过冷却——p1 被试一次、p2 截断；这回没有送达，p1 不计次
+    now.set("2026-12-13T02:05:00Z");
+    let mut pause = |_d: Duration| {};
+    let rep = drain_with(&spool, &base, None, None, VISION_BUDGET, &clock, &mut pause)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending),
+        (0, 0, 2),
+        "第三回"
+    );
+    assert_eq!(
+        hits(srv, ["p1-w001", "p2-w001", "h-w001"]).await,
+        (2, 2, 1),
+        "第三回 p1 试一次、p2 截断"
+    );
+    let p1 = stored(&spool, &files[0]).unwrap();
+    assert!(
+        p1.confirmed_giveups == 0 && p1.retry_after.as_deref() == Some("2026-12-13T02:06:00Z"),
+        "没有送达就不计次，冷却从这一回起重新算：{p1:?}"
     );
 }
 
@@ -1682,17 +2047,52 @@ fn restricting_permissions_is_best_effort() {
     assert!(private_dir(&tmp.path().join("spool/pending")).is_ok());
 }
 
-/// 配了 vision 时图片描述有总时限：图片模型卡住（每张都要等到请求超时）
-/// 不能让攥着排他锁的投递进程无限期等下去——到点带着还没描述的占位行
-/// 照常上送。
-#[tokio::test]
-async fn image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_drain() {
+/// 1×1 的两张测试图（红 / 蓝），指纹不同、缓存键不同。
+const PNG_RED: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const PNG_BLUE: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+
+/// 一条用户消息带 N 张图（base64 PNG）的会话文件。
+fn image_session(dir: &Path, name: &str, images: &[&str]) -> PathBuf {
+    let mut parts = vec![r#"{"type":"text","text":"看这张图"}"#.to_string()];
+    for data in images {
+        parts.push(format!(
+            r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{data}"}}}}"#
+        ));
+    }
+    let line = format!(
+        r#"{{"type":"user","timestamp":"2026-12-16T01:00:00.000Z","message":{{"content":[{}]}}}}"#,
+        parts.join(",")
+    );
+    let t = dir.join(name);
+    std::fs::write(&t, line).unwrap();
+    t
+}
+
+/// 描述栈：图片端点是桩 `vision`，缓存与原料目录都在 tmp 下（不碰真实家目录）。
+fn vision_stack(tmp: &Path, vision: &'static wiremock::MockServer) -> VisionStack {
     use crate::cli::commands::session::ingest::VisionCtx;
+    let vcfg = lingtai_llm::ChatCfg {
+        base_url: vision.uri(),
+        model: "test-vlm".to_string(),
+        ..Default::default()
+    };
+    let (cache, raw) = (tmp.join("imgcache"), tmp.join("imgraw"));
+    VisionStack::new(&VisionCtx {
+        cfg: &vcfg,
+        cache_dir: Some(&cache),
+        raw_dir: Some(&raw),
+    })
+    .unwrap()
+}
+
+/// 图片端点挂住的桩：每个请求 4 秒后才回（比测试里的总时限长、比 LLM 客户端
+/// 自己的 60 秒超时短——没有总时限的话要等它回）。
+async fn stuck_vision_mock() -> &'static wiremock::MockServer {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
-    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    let (vision, _) = mock().await;
-    // 比时限长、比 LLM 客户端自己的 60 秒超时短：没有总时限的话要等它回
+    let vision = Box::leak(Box::new(wiremock::MockServer::start().await));
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
@@ -1704,6 +2104,33 @@ async fn image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_
         )
         .mount(vision)
         .await;
+    vision
+}
+
+/// 采集端点收到的 (session_id, content) 列表。
+async fn captured(srv: &'static wiremock::MockServer) -> Vec<(String, String)> {
+    srv.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let v = serde_json::from_slice::<serde_json::Value>(&r.body).unwrap();
+            (
+                v["payload"]["session_id"].as_str().unwrap().to_string(),
+                v["payload"]["content"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// 配了 vision 时图片描述有总时限：图片模型卡住（每张都要等到请求超时）
+/// 不能让攥着排他锁的投递进程无限期等下去——到点这条记录推迟放回待发
+/// （推迟满三次才带占位上送），没有等它回来。
+#[tokio::test]
+async fn image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_drain() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let vision = stuck_vision_mock().await;
     let (srv, base) = mock().await;
     Mock::given(method("POST"))
         .and(path("/api/capture"))
@@ -1712,24 +2139,9 @@ async fn image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_
         .await;
     let tmp = tempfile::tempdir().unwrap();
     let spool = Spool::new(tmp.path().join("spool"));
-    let t = tmp.path().join("img.jsonl");
-    let line = r#"{"type":"user","timestamp":"2026-12-13T01:00:00.000Z","message":{"content":[{"type":"text","text":"看这张图"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}]}}"#
-        .replace("{PNG_B64}", PNG_B64);
-    std::fs::write(&t, line).unwrap();
+    let t = image_session(tmp.path(), "img.jsonl", &[PNG_RED]);
     spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
-    let cache = tmp.path().join("imgcache");
-    let raw = tmp.path().join("imgraw");
-    let vcfg = lingtai_llm::ChatCfg {
-        base_url: vision.uri(),
-        model: "test-vlm".to_string(),
-        ..Default::default()
-    };
-    let stack = VisionStack::new(&VisionCtx {
-        cfg: &vcfg,
-        cache_dir: Some(&cache),
-        raw_dir: Some(&raw),
-    })
-    .unwrap();
+    let stack = vision_stack(tmp.path(), vision);
     let started = std::time::Instant::now();
     let rep = drain_with(
         &spool,
@@ -1737,32 +2149,293 @@ async fn image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_
         None,
         Some(&stack),
         Duration::from_millis(300),
+        &now_rfc3339,
         &mut |_| {},
     )
     .await
     .unwrap()
     .unwrap();
-    assert_eq!((rep.delivered, rep.failed), (1, 0), "到点照常上送");
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending, rep.deferred),
+        (0, 0, 1, 1),
+        "到点推迟而不是带占位上送"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "没有等图片模型回来（桩要 4 秒才回）：{:?}",
         started.elapsed()
     );
-    let reqs = srv.received_requests().await.unwrap();
-    let content = |i: usize| {
-        serde_json::from_slice::<serde_json::Value>(&reqs[i].body).unwrap()["payload"]["content"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-    assert!(
-        content(0).contains("[图片 sha256=") && !content(0).contains("一个红色方块"),
-        "没描述完的留着占位：{}",
-        content(0)
-    );
     // 时限到点时在途的那一个请求被取消；机器很慢时限内连请求都没发出去
     // 也算对——要紧的是没有等它回来
     assert!(vision.received_requests().await.unwrap().len() <= 1);
+}
+
+/// 图片描述超时的记录推迟而不是带占位上送：采集端点一个请求都没收到、
+/// 不计送达也不计失败、不算瞬时失败（不标放弃），`vision_deferrals` 记一次；
+/// 描述缓存留着，下次触发接着描述。
+#[tokio::test]
+async fn a_vision_timeout_defers_the_record_instead_of_delivering_placeholders() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let vision = stuck_vision_mock().await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = image_session(tmp.path(), "img.jsonl", &[PNG_RED]);
+    spool.enqueue(&rec(&t, "2026-12-16T01:05:00Z")).unwrap();
+    let stack = vision_stack(tmp.path(), vision);
+    let mut waits = Vec::new();
+    let rep = drain_with(
+        &spool,
+        &base,
+        None,
+        Some(&stack),
+        Duration::from_millis(300),
+        &now_rfc3339,
+        &mut |d| waits.push(d),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (
+            rep.delivered,
+            rep.segments,
+            rep.failed,
+            rep.pending,
+            rep.deferred
+        ),
+        (0, 0, 0, 1, 1),
+        "超时：推迟放回待发，什么都不计"
+    );
+    assert!(
+        srv.received_requests().await.unwrap().is_empty(),
+        "采集端点一个请求都没收到"
+    );
+    assert!(waits.is_empty(), "推迟不是瞬时失败，不退避");
+    let s = stored(&spool, &t).unwrap();
+    assert_eq!(s.vision_deferrals, 1, "{s:?}");
+    assert!(
+        !s.given_up && s.confirmed_giveups == 0,
+        "推迟不是放弃：{s:?}"
+    );
+    // 推迟的记录在待发里、不在认领目录里
+    assert!(spool.pending_dir().join(record_name(&t)).is_file());
+    assert!(!spool.claim_dir().join(record_name(&t)).exists());
+}
+
+/// 本回熔断：一条记录的图片描述超时之后，同一回里其余带图记录只给短时限
+/// 再试一次——挂住的端点多半还是超时（都推迟），纯文本记录照常送达；
+/// 总耗时远小于每条各等一个时限（三条记录各等一次稳定读 + 两个时限之内）。
+#[tokio::test]
+async fn after_a_vision_timeout_the_rest_of_the_round_stops_waiting_for_vision() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let vision = stuck_vision_mock().await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let img1 = image_session(tmp.path(), "img1.jsonl", &[PNG_RED]);
+    let img2 = image_session(tmp.path(), "img2.jsonl", &[PNG_BLUE]);
+    let plain = transcript(
+        tmp.path(),
+        "plain.jsonl",
+        &[("2026-12-16T01:00:00.000Z", "hi")],
+    );
+    for (i, t) in [&img1, &img2, &plain].iter().enumerate() {
+        spool
+            .enqueue(&rec(t, &format!("2026-12-16T01:0{}:00Z", 5 + i)))
+            .unwrap();
+    }
+    let stack = vision_stack(tmp.path(), vision);
+    let budget = Duration::from_millis(1500);
+    let started = std::time::Instant::now();
+    let rep = drain_with(
+        &spool,
+        &base,
+        None,
+        Some(&stack),
+        budget,
+        &now_rfc3339,
+        &mut |_| {},
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending, rep.deferred),
+        (1, 0, 2, 2),
+        "纯文本送达，两条带图的都推迟"
+    );
+    assert!(
+        started.elapsed() < SETTLE_WAIT * 3 + budget * 2,
+        "第二条带图记录没有再等一个时限（三条稳定读 + 两个时限之内）：{:?}",
+        started.elapsed()
+    );
+    let got = captured(srv).await;
+    assert_eq!(got.len(), 1, "只有纯文本那条送达");
+    assert!(got[0].0.contains("plain"), "{}", got[0].0);
+    for t in [&img1, &img2] {
+        assert_eq!(
+            stored(&spool, t).unwrap().vision_deferrals,
+            1,
+            "{}",
+            t.display()
+        );
+    }
+}
+
+/// 熔断打开后的短时限再试：缓存里已经有的描述立刻命中，这样的记录完整
+/// 上送；要打端点的还是超时、推迟。r1 有两张图（桩第一个请求立刻回、之后
+/// 挂住）：第一张进缓存、第二张超时，r1 推迟；r2 只有第一张——命中缓存、
+/// 带描述送达；r3 只有第二张——短时限也超时、推迟。
+#[tokio::test]
+async fn after_a_vision_timeout_a_record_whose_images_are_cached_is_delivered_complete() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (vision, _) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "一个红色方块"}}]
+        })))
+        .up_to_n_times(1)
+        .mount(vision)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+        .mount(vision)
+        .await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let r1 = image_session(tmp.path(), "r1.jsonl", &[PNG_RED, PNG_BLUE]);
+    let r2 = image_session(tmp.path(), "r2.jsonl", &[PNG_RED]);
+    let r3 = image_session(tmp.path(), "r3.jsonl", &[PNG_BLUE]);
+    for (i, t) in [&r1, &r2, &r3].iter().enumerate() {
+        spool
+            .enqueue(&rec(t, &format!("2026-12-16T01:0{}:00Z", 5 + i)))
+            .unwrap();
+    }
+    let stack = vision_stack(tmp.path(), vision);
+    let rep = drain_with(
+        &spool,
+        &base,
+        None,
+        Some(&stack),
+        Duration::from_millis(300),
+        &now_rfc3339,
+        &mut |_| {},
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending, rep.deferred),
+        (1, 0, 2, 2),
+        "r2 命中缓存完整送达；r1、r3 推迟"
+    );
+    let got = captured(srv).await;
+    assert_eq!(got.len(), 1, "只有 r2 送达");
+    assert!(got[0].0.contains("r2"), "{}", got[0].0);
+    assert!(
+        got[0].1.contains("一个红色方块"),
+        "缓存里的描述接在占位行后面：{}",
+        got[0].1
+    );
+    for t in [&r1, &r3] {
+        assert_eq!(
+            stored(&spool, t).unwrap().vision_deferrals,
+            1,
+            "{}",
+            t.display()
+        );
+    }
+    assert!(stored(&spool, &r2).is_none(), "r2 送达后已移出待发");
+}
+
+/// 同一时钟下连跑四回：前三回都推迟（每回 `vision_deferrals` 加一），第四回
+/// 推迟满了、带着占位上送。
+#[tokio::test]
+async fn a_record_deferred_three_times_is_delivered_with_placeholders() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let vision = stuck_vision_mock().await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = image_session(tmp.path(), "img.jsonl", &[PNG_RED]);
+    spool.enqueue(&rec(&t, "2026-12-16T01:05:00Z")).unwrap();
+    let stack = vision_stack(tmp.path(), vision);
+    for round in 1..=3u32 {
+        let rep = drain_with(
+            &spool,
+            &base,
+            None,
+            Some(&stack),
+            Duration::from_millis(300),
+            &now_rfc3339,
+            &mut |_| {},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending, rep.deferred),
+            (0, 0, 1, 1),
+            "第 {round} 回：推迟"
+        );
+        assert_eq!(
+            stored(&spool, &t).unwrap().vision_deferrals,
+            round,
+            "第 {round} 回之后"
+        );
+    }
+    let rep = drain_with(
+        &spool,
+        &base,
+        None,
+        Some(&stack),
+        Duration::from_millis(300),
+        &now_rfc3339,
+        &mut |_| {},
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending, rep.deferred),
+        (1, 0, 0, 0),
+        "第四回：推迟满了带占位上送"
+    );
+    let got = captured(srv).await;
+    assert_eq!(got.len(), 1);
+    assert!(
+        got[0].1.contains("[图片 sha256=") && !got[0].1.contains("一个红色方块"),
+        "没描述完的留着占位：{}",
+        got[0].1
+    );
 }
 
 /// 退避重试的是上送，不是解析：同一条记录这一回只解析一次（含图片描述
@@ -3229,11 +3902,7 @@ fn one_image_session(
     dir: &Path,
     vision: &wiremock::MockServer,
 ) -> (PathBuf, lingtai_llm::ChatCfg, PathBuf, PathBuf) {
-    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    let t = dir.join("img.jsonl");
-    let line = r#"{"type":"user","timestamp":"2026-12-16T01:00:00.000Z","message":{"content":[{"type":"text","text":"看这张图"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}]}}"#
-        .replace("{PNG_B64}", PNG_B64);
-    std::fs::write(&t, line).unwrap();
+    let t = image_session(dir, "img.jsonl", &[PNG_RED]);
     let cache = dir.join("imgcache");
     let raw = dir.join("imgraw");
     let vcfg = lingtai_llm::ChatCfg {
@@ -3292,6 +3961,7 @@ async fn compact_record_with_a_failed_image_description_is_not_delivered() {
         None,
         Some(&stack),
         Duration::from_secs(10),
+        &now_rfc3339,
         &mut |_| {},
     )
     .await
@@ -3356,6 +4026,7 @@ async fn plain_registration_after_a_pending_compact_one_is_delivered_with_placeh
         None,
         Some(&stack),
         Duration::from_secs(10),
+        &now_rfc3339,
         &mut |_| {},
     )
     .await
@@ -3418,6 +4089,7 @@ async fn compact_record_whose_image_description_times_out_is_not_delivered() {
         None,
         Some(&stack),
         Duration::from_millis(300),
+        &now_rfc3339,
         &mut |_| {},
     )
     .await

@@ -489,7 +489,7 @@ async fn tick(
     });
     lt.store
         .append_event(&NewEvent {
-            kind: "ingest.scan".into(),
+            kind: lingtai_ingest::INGEST_EVENT_SCAN.into(),
             actor: "ingest".into(),
             payload,
         })

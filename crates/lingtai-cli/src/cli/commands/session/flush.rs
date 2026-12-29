@@ -38,6 +38,10 @@ pub(crate) struct PendingRecord {
     /// 的那些回不计。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub confirmed_giveups: u32,
+    /// 放弃过之后的下次可试时刻（RFC3339）；到点之前投递不认领它——
+    /// 毒丸占不住每回「第二个瞬时失败就收手」的那两个位置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
     /// 挪进 failed/ 时附上的原因与时刻（从 failed/ 挪回待发的记录读出来时
     /// 连账一起清掉，见 [`Self::revived`]——处理中的记录上恒 None）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +52,9 @@ pub(crate) struct PendingRecord {
     /// 唤醒 dream。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact: bool,
+    /// 图片描述超时推迟过的次数，推迟满上限才带占位上送。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vision_deferrals: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -62,9 +69,36 @@ impl PendingRecord {
             self.failed_at = None;
             self.given_up = false;
             self.confirmed_giveups = 0;
+            self.retry_after = None;
+            self.vision_deferrals = 0;
         }
         self
     }
+
+    /// 现在能不能认领：没放弃过的恒到点；放弃过的看 [`Self::retry_after`]——
+    /// None、解析不出、或不晚于 `now` 都算到点（解析不出不扣住记录）。
+    pub(crate) fn is_due(&self, now: &str) -> bool {
+        if !self.given_up {
+            return true;
+        }
+        match &self.retry_after {
+            None => true,
+            Some(at) => match (parse_time(at), parse_time(now)) {
+                (Some(t), Some(n)) => t <= n,
+                _ => true,
+            },
+        }
+    }
+}
+
+fn parse_time(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(s).ok()
+}
+
+/// 排序键里的「下次可试时刻」：没推迟过的排最前；写坏了的与没推迟过同位
+/// （投递循环里它们也到点）。
+fn retry_key(at: Option<&str>) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    at.and_then(parse_time)
 }
 
 /// 记录文件名 = 路径的 SHA-256 前 32 位：同一路径重复登记覆盖同一条。
@@ -205,8 +239,10 @@ impl Spool {
     }
 
     /// 待发记录：没试过的在前、放弃过的在后（从 failed/ 挪回来的算没试过
-    /// 的），各组内按（登记时刻, 文件名）从旧到新；读不出或不合法的挪进
-    /// failed/，不堵队首。
+    /// 的），没试过的按（登记时刻, 文件名）、放弃过的按（下次可试时刻〔没
+    /// 推迟过的最前〕, 登记时刻, 文件名）从早到晚；读不出或不合法的挪进
+    /// failed/，不堵队首。不过滤冷却中的——封顶与计数要看到它们，到点
+    /// 与否只在投递循环里判。
     pub(crate) fn pending(&self) -> Result<Vec<(PathBuf, PendingRecord)>> {
         Ok(self.list_pending()?.0)
     }
@@ -215,12 +251,15 @@ impl Spool {
     /// 算进失败数）。
     pub(crate) fn list_pending(&self) -> Result<(Vec<(PathBuf, PendingRecord)>, usize)> {
         let dir = self.pending_dir();
-        let mut out: Vec<(bool, String, String, PathBuf, PendingRecord)> = Vec::new();
+        let mut out: Vec<(bool, Option<_>, String, String, PathBuf, PendingRecord)> = Vec::new();
         let mut quarantined = 0usize;
         let entries = match fs::read_dir(&dir) {
             Ok(it) => it,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok((out.into_iter().map(|(_, _, _, p, r)| (p, r)).collect(), 0));
+                return Ok((
+                    out.into_iter().map(|(_, _, _, _, p, r)| (p, r)).collect(),
+                    0,
+                ));
             }
             Err(e) => return Err(e).with_context(|| format!("读目录 {} 失败", dir.display())),
         };
@@ -238,7 +277,15 @@ impl Spool {
             {
                 Some(rec) => {
                     let rec = rec.revived();
-                    out.push((rec.given_up, rec.enqueued_at.clone(), name, path, rec));
+                    let retry = retry_key(rec.retry_after.as_deref());
+                    out.push((
+                        rec.given_up,
+                        retry,
+                        rec.enqueued_at.clone(),
+                        name,
+                        path,
+                        rec,
+                    ));
                 }
                 // 列举与读之间被删了（另一进程刚处理完）
                 None if !path.exists() => continue,
@@ -249,10 +296,10 @@ impl Spool {
                 }
             }
         }
-        out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        out.sort_by(|a, b| (&a.0, &a.1, &a.2, &a.3).cmp(&(&b.0, &b.1, &b.2, &b.3)));
         Ok((
             out.into_iter()
-                .map(|(_, _, _, path, rec)| (path, rec))
+                .map(|(_, _, _, _, path, rec)| (path, rec))
                 .collect(),
             quarantined,
         ))
@@ -483,9 +530,11 @@ pub(crate) fn record_from_hook_input(
         enqueued_at: now.to_string(),
         given_up: false,
         confirmed_giveups: 0,
+        retry_after: None,
         failed_reason: None,
         failed_at: None,
         compact: false,
+        vision_deferrals: 0,
     })
 }
 
@@ -593,6 +642,8 @@ pub(crate) struct DrainReport {
     pub failed: usize,
     /// 转送成功的旧版待发文件数。
     pub legacy: usize,
+    /// 本回因图片描述超时推迟、仍留在待发的条数（算在 `pending` 里）。
+    pub deferred: usize,
     /// 本轮结束时仍在待发的记录数。
     pub pending: usize,
 }
@@ -633,18 +684,44 @@ struct Ctx<'a> {
     vision: Option<&'a VisionStack>,
     /// 图片描述这一步的总时限。
     vision_budget: Duration,
+    /// 本回熔断打开之后带图记录用的短时限（见 [`VISION_TRIPPED_BUDGET`]）。
+    vision_tripped_budget: Duration,
+    /// 本回图片描述熔断：某条记录超时过就打开，到本回投递结束为止。
+    vision_tripped: std::cell::Cell<bool>,
 }
 
-/// 一条待发记录 → （段, 是否有图片没描述成）：读会话文件、解析、图片描述。
+/// 图片描述这一步的结果，决定这条记录怎么着落。
+#[derive(Debug, PartialEq, Eq)]
+enum Images {
+    /// 没有图片，或全描述了。
+    Complete,
+    /// 有单张描述失败（图片模型报错）：带占位上送。
+    Partial,
+    /// 总时限到点（含熔断打开后按短时限也没描述完）。
+    TimedOut,
+}
+
+/// 图片描述超时的记录最多推迟这么多次，之后带着占位上送（端点一直挂住
+/// 时会话不能永远采不进来）。
+const MAX_VISION_DEFERRALS: u32 = 3;
+
+/// 本回熔断打开之后带图记录的图片描述只给这么长：缓存命中的立刻回（能
+/// 完整上送），要打端点的多半还是超时——队列里每个带图的会话不再各等一个
+/// [`VISION_BUDGET`]；总时限本身很短时取它的四分之一，仍短于正常时限。
+const VISION_TRIPPED_BUDGET: Duration = Duration::from_secs(2);
+
+/// 一条待发记录 → （段, 图片描述结果）：读会话文件、解析、图片描述。
 /// 会话键取文件名去扩展名，与 `session ingest` 同键（两条路径写同一批行）；
 /// 出错只会是永久的（源文件不在、读不出来），Err 是原因。
 async fn prepare(
     ctx: &Ctx<'_>,
     rec: &PendingRecord,
-) -> std::result::Result<(Vec<IngestSegment>, bool), String> {
+) -> std::result::Result<(Vec<IngestSegment>, Images), String> {
     let Ctx {
         vision,
         vision_budget,
+        vision_tripped_budget,
+        vision_tripped,
         ..
     } = ctx;
     if !rec.transcript_path.is_file() {
@@ -659,26 +736,38 @@ async fn prepare(
     let ad = ClaudeCodeAdapter;
     let mut raw = ad.parse_text(&text, &session_key, &rec.project);
     let images = raw.images.len();
-    let mut undescribed = false;
+    let mut status = Images::Complete;
     // 图片描述与 session ingest 同一步（配了 [llm.vision] 才做）：三个采集面
     // 写同一批行，内容不一致会被判成改写、连带软失效派生出来的记忆
     if let Some(v) = vision {
-        // 投递进程攥着排他锁：图片模型卡住不能让它无限期等下去。到点就
-        // 带着还没描述的占位行照常上送（描述过的保留，缓存也留着）
+        // 投递进程攥着排他锁：图片模型卡住不能让它无限期等下去。到点这条
+        // 记录推迟（已描述的留着、缓存也留着），熔断打开后本回其余带图
+        // 记录只给短时限
+        let tripped = vision_tripped.get();
+        let budget = if tripped {
+            *vision_tripped_budget
+        } else {
+            *vision_budget
+        };
         let (ok, fail) = match tokio::time::timeout(
-            *vision_budget,
+            budget,
             v.describe_session_images(std::slice::from_mut(&mut raw)),
         )
         .await
         {
             Ok(r) => r,
             Err(_) => {
-                tracing::warn!(session = %session_key, "session flush：图片描述超过时限，没描述的图片留着占位");
+                vision_tripped.set(true);
+                tracing::warn!(session = %session_key, tripped, "session flush：图片描述超过时限，这一条推迟（已描述的留在缓存里）");
+                status = Images::TimedOut;
                 (0, 0)
             }
         };
         // 超时时内层的结果拿不回来（按 0 计）：没处理的张数自然对不上
-        undescribed = fail > 0 || ok + fail < images;
+        let undescribed = fail > 0 || ok + fail < images;
+        if undescribed && status == Images::Complete {
+            status = Images::Partial;
+        }
         tracing::debug!(ok, fail, "session flush：图片描述");
     }
     let (segs, st) = segments_of(&ad, vec![raw]);
@@ -688,7 +777,7 @@ async fn prepare(
         redacted = %st.redacted.len(),
         "session flush：解析完成"
     );
-    Ok((segs, undescribed))
+    Ok((segs, status))
 }
 
 /// 旧版待发目录这一回转送到哪一步。
@@ -864,13 +953,17 @@ enum Disposition {
         reason: String,
         cut: bool,
     },
+    /// 图片描述超时：记录计一次推迟后已放回待发（不计送达、失败、放弃）。
+    Deferred,
     /// 鉴权失败：记录已放回待发，整轮收手。
     AuthStop,
 }
 
 /// 处理一条已认领的记录（`claimed` = claim/ 里的路径，结束时只动它）：
 /// 送达或永久失败之前在同一条上按退避重试；`round_cut` = 这一轮前面已有
-/// 记录放弃，这条不再退避。放弃过的记录每回只试一次。
+/// 记录放弃，这条不再退避。放弃过的记录每回只试一次。图片描述超时的
+/// 记录推迟（至多 [`MAX_VISION_DEFERRALS`] 次）后放回，推迟满了才带占位
+/// 上送。
 async fn handle(
     ctx: &Ctx<'_>,
     claimed: &Path,
@@ -881,7 +974,7 @@ async fn handle(
 ) -> Result<Disposition> {
     // 解析这一回只做一次：退避重试的是上送，不是解析（图片描述有总时限，
     // 每次重试都重做的话一条记录最长等九个时限）。解析出错只会是永久的
-    let (segs, undescribed) = match prepare(ctx, rec).await {
+    let (segs, images) = match prepare(ctx, rec).await {
         Ok(x) => x,
         Err(reason) => {
             tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：永久失败，挪进 failed");
@@ -895,11 +988,24 @@ async fn handle(
     // 内容，会话结束那次会被判成改写、连带软失效。宁可这次不采（会话结束
     // 照常）。着落与空会话相同——没发过请求，不计送达；failed/ 里的旧失败
     // 提示也原样留着（这次什么都没送出，它还得由 doctor 报）。
-    if rec.compact && undescribed {
+    if rec.compact && images != Images::Complete {
         tracing::warn!(session = %rec.session_id, "session flush：压缩边界的登记有图片没描述成，这次不投递（会话结束时照常采集）");
         fs::remove_file(claimed).with_context(|| format!("删 {} 失败", claimed.display()))?;
         backoff.reset();
         return Ok(Disposition::Delivered(0));
+    }
+    // 图片描述超时：推迟放回待发，下次触发接着描述（缓存留着）；推迟满
+    // 了才带占位上送——占位入库之后别的采集面补全描述会判成改写
+    if images == Images::TimedOut {
+        if rec.vision_deferrals < MAX_VISION_DEFERRALS {
+            let mut deferred = rec.clone();
+            deferred.vision_deferrals += 1;
+            tracing::warn!(session = %rec.session_id, deferrals = deferred.vision_deferrals, "session flush：图片描述超时，推迟到下次触发（描述缓存留着）");
+            ctx.spool.unclaim(claimed, &deferred)?;
+            backoff.reset();
+            return Ok(Disposition::Deferred);
+        }
+        tracing::warn!(session = %rec.session_id, deferrals = rec.vision_deferrals, "session flush：图片描述超时且已推迟满，带着占位上送");
     }
     loop {
         match post_segments(ctx.http, ctx.base, &segs, rec.compact).await {
@@ -959,9 +1065,48 @@ const MAX_ROUNDS: usize = 64;
 /// 被证实的放弃记满这么多次挪进 failed/。
 const MAX_GIVEUPS: u32 = 5;
 
+/// 放弃放回后的冷却起点：60 秒按被证实的放弃次数逐次翻倍，封顶 30 分钟。
+const GIVEUP_COOLDOWN_BASE: Duration = Duration::from_secs(60);
+const GIVEUP_COOLDOWN_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// 放弃过的记录再次可试要等多久：持续送不出去的记录越退越稀，好记录与
+/// 偶发失败的记录不会被它挤到后面；很大的计次也不溢出。
+fn giveup_cooldown(confirmed: u32) -> Duration {
+    GIVEUP_COOLDOWN_BASE
+        .saturating_mul(1u32 << confirmed.min(16))
+        .min(GIVEUP_COOLDOWN_MAX)
+}
+
+/// `now` 加上时长后的 RFC3339（与 [`now_rfc3339`] 同款）；`now` 解析不出
+/// 时原样写回——它到点与否判不出来，投递循环按到点处理，不扣住记录。
+fn after(now: &str, d: Duration) -> String {
+    match parse_time(now) {
+        Some(t) => t
+            .checked_add_signed(chrono::Duration::from_std(d).unwrap_or_default())
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_else(|| now.to_string()),
+        None => now.to_string(),
+    }
+}
+
+/// 放弃的记录放回待发：标上「放弃过」、写下下次可试时刻（`now` + 按计次
+/// 算的冷却），再 unclaim。三处放回（计次的、整回没送达的、被截断的）都
+/// 走这里——漏一处那条记录就回回被认领。
+fn put_back_given_up(
+    spool: &Spool,
+    claimed: &Path,
+    mut rec: PendingRecord,
+    now: &str,
+) -> Result<()> {
+    rec.given_up = true;
+    rec.retry_after = Some(after(now, giveup_cooldown(rec.confirmed_giveups)));
+    spool.unclaim(claimed, &rec)
+}
+
 /// 被证实的放弃（同一回投递里有别的记录送达）记一次；记满 MAX_GIVEUPS
-/// 挪进 failed/（原因带上最后一次失败的原因——后台进程的日志不进任何
-/// 地方），否则标上「放弃过」放回待发。返回是否挪进了 failed/。
+/// 挪进 failed/（原因带上最后一次失败的原因——后台进程的日志要翻
+/// drain.txt，事后大多只看它），否则放回待发等冷却。返回是否挪进了
+/// failed/。
 fn confirm_given_up(
     ctx: &Ctx<'_>,
     claimed: PathBuf,
@@ -969,7 +1114,6 @@ fn confirm_given_up(
     last: &str,
     now: &str,
 ) -> Result<bool> {
-    rec.given_up = true;
     rec.confirmed_giveups += 1;
     if rec.confirmed_giveups >= MAX_GIVEUPS {
         let reason = format!("transient_exhausted: {last}");
@@ -977,7 +1121,7 @@ fn confirm_given_up(
         ctx.spool.quarantine(&claimed, &rec, &reason, now)?;
         return Ok(true);
     }
-    ctx.spool.unclaim(&claimed, &rec)?;
+    put_back_given_up(ctx.spool, &claimed, rec, now)?;
     Ok(false)
 }
 
@@ -1014,20 +1158,31 @@ pub(crate) async fn drain(
     vision: Option<&VisionStack>,
     pause: &mut dyn FnMut(Duration),
 ) -> Result<Option<DrainReport>> {
-    drain_with(spool, base, auth, vision, VISION_BUDGET, pause).await
+    drain_with(
+        spool,
+        base,
+        auth,
+        vision,
+        VISION_BUDGET,
+        &now_rfc3339,
+        pause,
+    )
+    .await
 }
 
 /// 投递里图片描述这一步的总时限（每张图另受 LLM 客户端 60 秒超时约束）。
 const VISION_BUDGET: Duration = Duration::from_secs(120);
 
 /// [`drain`] 的本体，`vision_budget` 是图片描述那一步的总时限（生产取
-/// [`VISION_BUDGET`]，测试取短的）。
+/// [`VISION_BUDGET`]，测试取短的）；`clock` 是「现在」的来源（生产传
+/// [`now_rfc3339`]，测试传可拨的）。
 async fn drain_with(
     spool: &Spool,
     base: &reqwest::Url,
     auth: Option<&str>,
     vision: Option<&VisionStack>,
     vision_budget: Duration,
+    clock: &dyn Fn() -> String,
     pause: &mut dyn FnMut(Duration),
 ) -> Result<Option<DrainReport>> {
     let Some(_guard) = lock_with_retry(spool)? else {
@@ -1042,6 +1197,8 @@ async fn drain_with(
         base,
         vision,
         vision_budget,
+        vision_tripped_budget: VISION_TRIPPED_BUDGET.min(vision_budget / 4),
+        vision_tripped: std::cell::Cell::new(false),
     };
     // 旧版待发目录先转送（同旧脚本次序：旧快照先落库）；令牌不对时待发
     // 队列也不必试。它是过渡路径：转送本身出任何错（目录读不出来之类）
@@ -1069,13 +1226,28 @@ async fn drain_with(
     // 被截断的那一条（前一条已放弃、它紧接着也失败 = 服务端整体不可用）：
     // 只标「放弃过」，不计次——它失败说明不了它自己有问题
     let mut cut_off: Option<(PathBuf, PendingRecord)> = None;
+    // 本回推迟过的记录（按文件名）：它们已放回待发，外层一轮跑完重列时还在
+    // 里面——不再认领，不然同一回里一轮一轮把推迟额度烧光
+    let mut deferred: Vec<String> = Vec::new();
     'run: for _ in 0..MAX_ROUNDS {
         // 每轮按开轮时的快照逐条（放弃过的记录这一回不再排队）；跑完一轮
-        // 队列里还有（投递期间新登记的）且没被截断，就再来一轮
+        // 队列里还有到点的（投递期间新登记的）且没被截断，就再来一轮
+        let now = clock();
         let (queue, quarantined) = spool.list_pending()?;
         rep.failed += quarantined;
         let mut round_cut = false;
-        for (path, _) in queue {
+        for (path, listed) in queue {
+            if deferred
+                .iter()
+                .any(|d| path.file_name().is_some_and(|n| n == d.as_str()))
+            {
+                continue;
+            }
+            // 冷却中的放弃记录不认领：毒丸占不住「第一个试一次、第二个截断」
+            // 的那两个位置，这回轮不到就留给下次触发
+            if !listed.is_due(&now) {
+                continue;
+            }
             let Some(claimed) = spool.claim(&path)? else {
                 continue;
             };
@@ -1101,6 +1273,14 @@ async fn drain_with(
                     rep.segments += n;
                 }
                 Disposition::Failed => rep.failed += 1,
+                Disposition::Deferred => {
+                    rep.deferred += 1;
+                    deferred.push(
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    );
+                }
                 Disposition::GivenUp {
                     claimed,
                     cut,
@@ -1121,26 +1301,55 @@ async fn drain_with(
         }
         let (left, quarantined) = spool.list_pending()?;
         rep.failed += quarantined;
-        if left.is_empty() {
+        // 都在冷却里、或本回已推迟的不算「还有」——这一回对它们无事可做
+        let left_due = left.iter().any(|(p, r)| {
+            r.is_due(&now)
+                && !p
+                    .file_name()
+                    .is_some_and(|n| deferred.iter().any(|d| n == d.as_str()))
+        });
+        if !left_due {
             break 'run;
         }
     }
     // 有记录送达（待发记录或旧版 outbox 的文件）= 服务端是好的，放弃的各
     // 记一次；一条都没送达（服务端没起来）就不计，只标上「放弃过」放回——
     // 服务端没起来不该把会话记成死信
-    for (claimed, mut rec, last) in given_up {
+    let now = clock();
+    for (claimed, rec, last) in given_up {
         if rep.delivered > 0 || rep.legacy > 0 {
-            rep.failed += confirm_given_up(&ctx, claimed, rec, &last, &now_rfc3339())? as usize;
+            rep.failed += confirm_given_up(&ctx, claimed, rec, &last, &now)? as usize;
         } else {
-            rec.given_up = true;
-            ctx.spool.unclaim(&claimed, &rec)?;
+            put_back_given_up(ctx.spool, &claimed, rec, &now)?;
         }
     }
-    if let Some((claimed, mut rec)) = cut_off {
-        rec.given_up = true;
-        ctx.spool.unclaim(&claimed, &rec)?;
+    if let Some((claimed, rec)) = cut_off {
+        put_back_given_up(ctx.spool, &claimed, rec, &now)?;
     }
     rep.pending = spool.pending_len();
+    // 每回投递结束一行读数：有失败、残留或推迟时告警级（缺省日志级别可见），
+    // 全送完了信息级
+    if rep.failed > 0 || rep.pending > 0 || rep.deferred > 0 {
+        tracing::warn!(
+            delivered = rep.delivered,
+            segments = rep.segments,
+            failed = rep.failed,
+            legacy = rep.legacy,
+            deferred = rep.deferred,
+            pending = rep.pending,
+            "session flush：投递结束"
+        );
+    } else {
+        tracing::info!(
+            delivered = rep.delivered,
+            segments = rep.segments,
+            failed = rep.failed,
+            legacy = rep.legacy,
+            deferred = rep.deferred,
+            pending = rep.pending,
+            "session flush：投递结束"
+        );
+    }
     Ok(Some(rep))
 }
 
@@ -1198,7 +1407,7 @@ pub fn execute(a: FlushArgs) -> Result<()> {
         // 唤起失败不影响登记：记录已在盘上，下次会话开始或结束再来。没登记
         // 到记录、队列也空（会话结束的大多数时候）就不起进程。
         if (registered || !looks_idle(&spool))
-            && let Err(e) = exe().and_then(|exe| spawn_drainer(&exe, None))
+            && let Err(e) = exe().and_then(|exe| spawn_drainer(&exe, None, &drain_log(&spool.root)))
         {
             tracing::warn!(error = %e, "session flush：唤起后台投递失败");
         }
@@ -1208,7 +1417,7 @@ pub fn execute(a: FlushArgs) -> Result<()> {
         if looks_idle(&spool) {
             return Ok(());
         }
-        return spawn_drainer(&exe()?, a.config.as_deref());
+        return spawn_drainer(&exe()?, a.config.as_deref(), &drain_log(&spool.root));
     }
     if a.status {
         return print_status(&spool);
@@ -1251,12 +1460,55 @@ pub fn execute(a: FlushArgs) -> Result<()> {
                 ],
             )
         );
+        // 摘要打完再退出：有失败或残留时退出码 1，脚本 / cron 据此知道要看
+        let code = drain_exit_code(&rep);
+        if code != 0 {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(code);
+        }
         return Ok(());
     }
     print_status(&spool)
 }
 
-/// 看状态：待发数、失败数、最旧一条的登记时刻（不带开关时也是它）。
+/// `--drain` 的退出码：全送完 0；有挪进 failed/ 的、或仍有待发（含推迟与
+/// 冷却中的放弃记录）1——投递没把队列清空，调用方该知道。
+fn drain_exit_code(rep: &DrainReport) -> i32 {
+    if rep.failed > 0 || rep.pending > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// 最旧一条待发等了多久（人读：`45s` / `3m` / `2h05m` / `4d`）；没有待发
+/// 或解析不出 → `-`。登记时刻在未来（时钟回拨）按 0 秒算。
+fn waited_text(now: &str, oldest: Option<&str>) -> String {
+    let Some(secs) = oldest
+        .and_then(parse_time)
+        .zip(parse_time(now))
+        .map(|(o, n)| (n - o).num_seconds())
+    else {
+        return "-".to_string();
+    };
+    let secs = secs.max(0);
+    let (d, h, m, s) = (
+        secs / 86400,
+        secs % 86400 / 3600,
+        secs % 3600 / 60,
+        secs % 60,
+    );
+    match (d, h, m) {
+        (d @ 1.., _, _) => format!("{d}d"),
+        (_, h @ 1.., m) => format!("{h}h{m:02}m"),
+        (_, _, m @ 1..) => format!("{m}m"),
+        _ => format!("{s}s"),
+    }
+}
+
+/// 看状态：待发数、失败数、最旧一条的登记时刻与它等了多久（不带开关时
+/// 也是它）。
 fn print_status(spool: &Spool) -> Result<()> {
     let (pending, failed, oldest) = spool.counts()?;
     println!(
@@ -1267,19 +1519,20 @@ fn print_status(spool: &Spool) -> Result<()> {
                 ("pending", &pending.to_string()),
                 ("failed", &failed.to_string()),
                 ("oldest", oldest.as_deref().unwrap_or("-")),
+                ("waited", &waited_text(&now_rfc3339(), oldest.as_deref())),
             ],
         )
     );
     Ok(())
 }
 
-/// 把命令设成「脱离」形态：自成进程组、stdio 全接空、不等待——hook 进程
-/// 退出、被取消或被按进程组杀都碰不到它，它也不持有 hook 的管道（不重定向
-/// stdio 的话 hook 要等后台程序结束）。
+/// 把命令设成「脱离」形态：自成进程组、stdin / stdout 接空、不等待——hook
+/// 进程退出、被取消或被按进程组杀都碰不到它，它也不持有 hook 的管道（不
+/// 重定向 stdio 的话 hook 要等后台程序结束）。stderr 由调用方另给（后台
+/// 投递进程写 [`drain_log`]）。
 pub(crate) fn detach(cmd: &mut std::process::Command) {
     cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(std::process::Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1287,21 +1540,64 @@ pub(crate) fn detach(cmd: &mut std::process::Command) {
     }
 }
 
+/// 后台投递进程的日志文件：`<spool 根>/drain.txt`。它自成进程、输出没人
+/// 接，告警与每回的读数都追加在这里（tracing 写 stderr，stderr 接到它）。
+pub(crate) fn drain_log(spool_root: &Path) -> PathBuf {
+    spool_root.join("drain.txt")
+}
+
+/// 投递日志起进程之前已超过这个大小就先截断再追加——只排障用，不该无限长。
+const DRAIN_LOG_MAX: u64 = 256 * 1024;
+
+/// 打开投递日志（追加；unix 下仅本人可读写——队列里的会话路径与告警原因
+/// 不给同机其他账号看）。
+fn open_drain_log(path: &Path) -> io::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        let _ = private_dir(dir);
+    }
+    if fs::metadata(path).is_ok_and(|m| m.len() > DRAIN_LOG_MAX) {
+        fs::File::create(path)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 /// 后台投递进程的命令行（同一个可执行文件的 `session flush --drain`，脱离
 /// 形态）；`config` 原样带给它，不带的话 `--spawn --config` 就是静默无效。
-pub(crate) fn drainer_command(exe: &Path, config: Option<&Path>) -> std::process::Command {
+/// stderr 追加到 `log`（见 [`open_drain_log`]）；打不开时退回接空并告警——
+/// 投递不能因为记不了日志而不跑。
+pub(crate) fn drainer_command(
+    exe: &Path,
+    config: Option<&Path>,
+    log: &Path,
+) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["session", "flush", "--drain"]);
     if let Some(c) = config {
         cmd.arg("--config").arg(c);
     }
     detach(&mut cmd);
+    match open_drain_log(log) {
+        Ok(f) => {
+            cmd.stderr(f);
+        }
+        Err(e) => {
+            tracing::warn!(path = %log.display(), error = %e, "session flush：打开后台投递日志失败，stderr 接空");
+            cmd.stderr(std::process::Stdio::null());
+        }
+    }
     cmd
 }
 
 /// 唤起后台投递进程；它拿不到锁（已有实例）就立即退出。
-pub(crate) fn spawn_drainer(exe: &Path, config: Option<&Path>) -> Result<()> {
-    drainer_command(exe, config)
+pub(crate) fn spawn_drainer(exe: &Path, config: Option<&Path>, log: &Path) -> Result<()> {
+    drainer_command(exe, config, log)
         .spawn()
         .context("起后台投递进程失败")?;
     Ok(())
@@ -1319,19 +1615,30 @@ fn looks_idle(spool: &Spool) -> bool {
     }
 }
 
-/// 会话待发队列有积压、失败记录或读不出来时给 doctor 的一行提示（没有
-/// 则 None）——后台投递进程的输出不进任何日志，失败记录只在这里露面。
+/// 会话待发队列有积压、失败记录或读不出来时给 doctor 的提示（没有则
+/// None）：第一行积压与失败条数；有待发时另起一行最旧一条等了多久——
+/// 投递只靠会话开始与结束触发，没有新会话时积压不会自己动。
 pub(crate) fn spool_note(home: &Path) -> Option<String> {
     let spool = Spool::new(spool_dir(home));
     match spool.counts() {
         Ok((0, 0, _)) => None,
-        Ok((pending, failed, _)) => Some(ctf(
-            "doctor.spool",
-            &[
-                ("pending", &pending.to_string()),
-                ("failed", &failed.to_string()),
-            ],
-        )),
+        Ok((pending, failed, oldest)) => {
+            let mut note = ctf(
+                "doctor.spool",
+                &[
+                    ("pending", &pending.to_string()),
+                    ("failed", &failed.to_string()),
+                ],
+            );
+            if pending > 0 {
+                note.push('\n');
+                note.push_str(&ctf(
+                    "doctor.spool_age",
+                    &[("waited", &waited_text(&now_rfc3339(), oldest.as_deref()))],
+                ));
+            }
+            Some(note)
+        }
         // 队列在、却读不出来（多半是权限）：也得说一声，不能装作没有积压
         Err(e) => Some(ctf("doctor.spool_unreadable", &[("error", &e.to_string())])),
     }
