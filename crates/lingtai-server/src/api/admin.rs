@@ -27,8 +27,9 @@ const BACKFILL_BUSY: &str = "embed backfill already running";
 
 /// POST /api/admin/embed-backfill[?batch=N]：补齐缺失向量并重算掉队的向量行
 /// （记忆与会话段，幂等），响应 `{"embedded": n, "errors": m, "stale": s,
-/// "skipped": k, "segments_embedded": a, "segment_errors": b, "backoff": c}`。
-/// 未配置 `[llm.embedding]` 时全 0。
+/// "skipped": k, "segments_embedded": a, "segment_errors": b, "backoff": c,
+/// "aborted": bool}`（`aborted`：本轮没跑完——系统性失败短路或连续失败刹车，余下的行
+/// 没试）。未配置 `[llm.embedding]` 时全 0。
 /// `force=true` 为强制重嵌一步（换嵌入模型后重算已有向量）：每步至多
 /// `batch` 条，响应另带 `cursor`——原样回传即从本步之后续跑，`null` = 全库
 /// 完成；`cursor` 只与 `force` 搭配（单独出现 400）。
@@ -70,6 +71,7 @@ pub(super) async fn embed_backfill(
                     "segments_embedded": step.report.segments_embedded,
                     "segment_errors": step.report.segment_errors,
                     "backoff": step.report.backoff,
+                    "aborted": step.report.aborted,
                     "cursor": step.cursor,
                 });
                 // 另一次回填在飞：200 + `busy`（游标已原样回传），客户端等一拍续跑
@@ -98,6 +100,7 @@ pub(super) async fn embed_backfill(
                 "segments_embedded": rep.segments_embedded,
                 "segment_errors": rep.segment_errors,
                 "backoff": rep.backoff,
+                "aborted": rep.aborted,
             }),
             Err(e) => return error_response(e),
         }

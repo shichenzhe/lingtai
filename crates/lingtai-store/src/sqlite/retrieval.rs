@@ -75,19 +75,22 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// 向量落库前的两道维度守卫 + vec0 原生编码（f32 小端 BLOB）；两个写入口共用。
+    /// 向量落库前的两道维度守卫 + vec0 原生编码（f32 小端 BLOB）；两个写入口共用。与库内
+    /// 固定维度不符答类型化的 [`VectorDimMismatch`]（调用方按「系统性失败」短路；是哪一行由
+    /// 调用点的日志字段带出）。
     fn encode_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(
             dim == vec.len(),
             "vector dim {dim} != vec len {} for memory {memory_id}",
             vec.len()
         );
-        anyhow::ensure!(
-            dim == self.inner.dims,
-            "vector dim {dim} != store dims {} (dims fixed at open) \
-             for memory {memory_id}",
-            self.inner.dims
-        );
+        if dim != self.inner.dims {
+            return Err(VectorDimMismatch {
+                dim,
+                store_dims: self.inner.dims,
+            }
+            .into());
+        }
         let mut blob = Vec::with_capacity(dim * 4);
         for f in vec {
             blob.extend_from_slice(&f.to_le_bytes());
@@ -95,9 +98,9 @@ impl SqliteStore {
         Ok(blob)
     }
 
-    /// 带内容哈希的条件写（契约语义见 `StoreBackend::upsert_vector_if_content`）：
-    /// 连接锁内一个事务「读该行 → 逐字比对 → 写 `mem_vec` → 写 `mem_vec_hash`」；
-    /// 行已不在或内容已变 → `false`，事务回滚、一个字节不写。
+    /// 带内容哈希（嵌入模型指纹 + 内容）的条件写（契约语义见
+    /// `StoreBackend::upsert_vector_if_content`）：连接锁内一个事务「读该行 → 逐字比对 →
+    /// 写 `mem_vec` → 写 `mem_vec_hash`」；行已不在或内容已变 → `false`，事务回滚、一个字节不写。
     pub(crate) fn upsert_vector_if_content(
         &self,
         memory_id: &str,
@@ -105,6 +108,7 @@ impl SqliteStore {
         vec: &[f32],
         title: Option<&str>,
         body: &str,
+        model_fp: &str,
     ) -> anyhow::Result<bool> {
         let blob = self.encode_vector(memory_id, dim, vec)?;
         let mut conn = self.inner.conn.lock().unwrap();
@@ -129,7 +133,10 @@ impl SqliteStore {
         tx.execute(
             "INSERT INTO mem_vec_hash (memory_id, content_hash) VALUES (?1, ?2)
              ON CONFLICT (memory_id) DO UPDATE SET content_hash = excluded.content_hash",
-            params![memory_id, crate::backend::content_hash(title, body)],
+            params![
+                memory_id,
+                crate::backend::content_hash_for(model_fp, title, body)
+            ],
         )
         .context("record vector content hash")?;
         tx.commit().context("commit vector conditional write")?;
@@ -137,9 +144,14 @@ impl SqliteStore {
     }
 
     /// 掉队的向量行（契约语义见 `StoreBackend::stale_vector_ids`）：按 id 游标分块取哈希表，
-    /// 在 Rust 里逐行重算哈希比对（正文不出库），取满 `limit` 即停。游标从空串起、谓词恒为
-    /// `>` 以保住索引 seek（`?1 IS NULL OR …` 每一块都从头扫索引）；id 是服务端生成的 ULID，不会为空。
-    pub(crate) fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+    /// 在 Rust 里逐行重算两个候选哈希比对（正文不出库）——存的哈希两个都不是才掉队，取满
+    /// `limit` 即停。游标从空串起、谓词恒为 `>` 以保住索引 seek（`?1 IS NULL OR …` 每一块都
+    /// 从头扫索引）；id 是服务端生成的 ULID，不会为空。
+    pub(crate) fn stale_vector_ids(
+        &self,
+        limit: usize,
+        model_fp: &str,
+    ) -> anyhow::Result<Vec<String>> {
         let mut out = Vec::new();
         let mut after = String::new();
         while out.len() < limit {
@@ -166,7 +178,10 @@ impl SqliteStore {
                 if out.len() >= limit {
                     break;
                 }
-                if crate::backend::content_hash(title.as_deref(), &body) != hash {
+                let title = title.as_deref();
+                let stale = hash != crate::backend::content_hash_for(model_fp, title, &body)
+                    && hash != crate::backend::content_hash(title, &body);
+                if stale {
                     out.push(id.clone());
                 }
                 after = id;

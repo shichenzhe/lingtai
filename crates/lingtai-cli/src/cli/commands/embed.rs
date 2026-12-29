@@ -43,8 +43,8 @@ impl std::fmt::Display for BusyResponse {
 impl std::error::Error for BusyResponse {}
 
 /// 端点响应形状：`{embedded, errors, stale, skipped, segments_embedded,
-/// segment_errors, backoff, cursor}`；除前两键外旧版服务端可能不带（`serde(default)`
-/// 按 0 / None 补齐；只解码，摘要行不透出后几个计数）。
+/// segment_errors, backoff, aborted, cursor}`；除前两键外旧版服务端可能不带（`serde(default)`
+/// 按 0 / false / None 补齐；只解码，摘要行不透出后几个计数）。
 #[derive(Debug, Deserialize, PartialEq, Eq, Default, Clone)]
 pub struct BackfillReportDto {
     pub embedded: usize,
@@ -60,6 +60,10 @@ pub struct BackfillReportDto {
     /// 本轮因毒行退避没试的行数（只解码，摘要行不透出）。
     #[serde(default)]
     pub backoff: usize,
+    /// 本轮没跑完就返回了（服务端的系统性失败短路 / 连续失败刹车）：计数不完整，
+    /// 余下的行没试。只解码，摘要行不透出。
+    #[serde(default)]
+    pub aborted: bool,
     /// 另一次回填在服务端在飞、这一步没跑（`force` 一步才会出现）：游标已
     /// 原样回传，等一拍再带同一游标重试。
     #[serde(default)]

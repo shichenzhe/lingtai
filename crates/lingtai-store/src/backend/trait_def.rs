@@ -2,6 +2,38 @@
 
 use super::*;
 
+/// 回滚的产物：回滚之后的那一行 + 事务内读到的回滚前那一行（前像）+ 这一行有没有向量行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolledBack {
+    pub memory: Memory,
+    pub previous: Memory,
+    /// 回滚事务内一条主键查询：这一行有没有向量行。服务层据此判「纯状态回退不重嵌」——
+    /// 跳过的前提是向量仍对得上内容，没有向量行的回退没有向量可「对得上」，得照旧重嵌
+    /// （否则这一行在向量检索里不可见、`backfill_secs = 0` 的部署永远不会补）。向量不随
+    /// 回滚变，读在事务里哪一步都一样。
+    pub has_vector: bool,
+}
+
+/// 向量写入的维度与库内固定维度不符（dims 在开库 / 连接时定死）。做成类型是为了让回填
+/// 在 anyhow 链上 `downcast_ref` 认出它——不挑内容的系统性失败，本轮试到它就不再往下试。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorDimMismatch {
+    pub dim: usize,
+    pub store_dims: usize,
+}
+
+impl std::fmt::Display for VectorDimMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "vector dim {} != store dims {} (dims fixed at open)",
+            self.dim, self.store_dims
+        )
+    }
+}
+
+impl std::error::Error for VectorDimMismatch {}
+
 /// 存储后端（SQLite 内置缺省 / PG 团队部署约定）。
 ///
 /// 语义约定随方法逐字保留自 SQLite 版：ID 小写 ULID；时间戳 RFC3339 UTC
@@ -243,14 +275,17 @@ pub trait StoreBackend: Send + Sync {
 
     /// 回滚到指定版本：同一事务内快照旧行、整体覆盖并落 `memories.rolled_back`（事件写
     /// 不进去则回滚失败）。期望值过期 → Stale、已应用的提案行要离开归档态 →
-    /// IllegalTransition，都在行锁之后判；版本不存在 → NotFound。深语义见 docs/architecture.md。
+    /// IllegalTransition，都在行锁之后判；版本不存在 → NotFound。返回 [`RolledBack`]：
+    /// `memory` 是回滚之后的那一行，`previous` 是事务内读到的回滚前那一行（就是快照进
+    /// 版本链的那一份），`has_vector` 是这一行有没有向量行（事务内一条主键查询）。深语义见
+    /// docs/architecture.md。
     async fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
         expected_latest_version: Option<i64>,
-    ) -> anyhow::Result<Memory>;
+    ) -> anyhow::Result<RolledBack>;
 
     /// edit 提案：对 active 目标行单事务校验链——读
     /// 目标（缺失 → NotFound）→ 非 active 拒（IllegalTransition）/ 提案行
@@ -560,7 +595,8 @@ pub trait StoreBackend: Send + Sync {
 
     /// 带内容哈希的条件写（重嵌落库口）：该行**此刻**的 title / body 与 `title` / `body`
     /// （这份向量据以计算的内容）逐字相同（= 字节相同；PG 依赖库缺省的确定性 collation）
-    /// 才写向量、记下内容哈希、返回 `true`；行已不在或内容已变 → 不写、返回 `false`。维度守卫照旧。
+    /// 才写向量、记下带 `model_fp`（嵌入模型指纹）的内容哈希、返回 `true`；行已不在或内容
+    /// 已变 → 不写、返回 `false`。维度守卫照旧：dim 与库内固定维度不符答 [`VectorDimMismatch`]。
     async fn upsert_vector_if_content(
         &self,
         memory_id: &str,
@@ -568,12 +604,15 @@ pub trait StoreBackend: Send + Sync {
         vec: &[f32],
         title: Option<&str>,
         body: &str,
+        model_fp: &str,
     ) -> anyhow::Result<bool>;
 
-    /// 掉队的向量行：带哈希的向量行里，哈希与该行当前内容不符的 memory_id（id 升序，
-    /// 至多 `limit` 条——超过 `i64::MAX` 的按 `i64::MAX` 计）。没有哈希的向量行（存量行、
-    /// [`Self::upsert_vector`] 写出的行）不在结果里——回填不动它们。
-    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>>;
+    /// 掉队的向量行：带哈希的向量行里，存的哈希既 ≠ 当前内容按 `model_fp`（现行嵌入模型
+    /// 指纹）算的哈希、又 ≠ 存量算法（只认内容）的哈希的 memory_id（id 升序，至多 `limit`
+    /// 条——超过 `i64::MAX` 的按 `i64::MAX` 计）。带指纹的行换了模型即掉队；存量行（旧算法）
+    /// 内容没变就不因指纹掉队。没有哈希的向量行（[`Self::upsert_vector`] 写出的行）不在
+    /// 结果里——回填不动它们。
+    async fn stale_vector_ids(&self, limit: usize, model_fp: &str) -> anyhow::Result<Vec<String>>;
 
     /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序；坏行跳过。
     /// 生产检索走 [`Self::knn`] 引擎下推、backfill 扫描走

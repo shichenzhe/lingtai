@@ -32,6 +32,11 @@ fn embedder_for(base: &str) -> Embedder {
     .unwrap()
 }
 
+/// [`embedder_for`] 那份配置的嵌入模型指纹（确定：同配置同指纹）——直调掉队扫描时传它。
+fn fingerprint_of(base: &str) -> String {
+    embedder_for(base).0.fingerprint()
+}
+
 /// 文本 → 二维向量（两端点夹具与断言共用同一函数——期望值字面可算，不依赖
 /// 被测代码）：字节和与字符数各取模后落在 0.25–0.75 之间。
 fn text_vector(text: &str) -> [f32; 2] {
@@ -299,11 +304,12 @@ async fn rollback_reembeds_content_reverts() {
     }
 }
 
-/// 纯状态回退（归档 → 回滚到归档前的快照）也重嵌恰一次——一律重嵌是规格
-/// §二-1 的裁定（事务前的读当不了「内容变没变」的前像）；内容没变，向量逐位
-/// 不变；回滚与重嵌都不触访问时刻（矩阵）。
+/// 纯状态回退（归档 → 回滚到归档前的快照）不打嵌入端点：store 把回滚前那一行带出来，title / body
+/// 与回滚后逐字相同——向量仍对得上内容，这一次嵌入调用省掉（此前一律重嵌恰一次：事务前的读当不了
+/// 前像）；前提是这一行有向量行（没有向量行的纯状态回退照旧重嵌，见下一条）；内容没变，向量逐位
+/// 不变；回滚不触访问时刻（矩阵）。
 #[tokio::test]
-async fn rollback_reembeds_status_only_reverts_without_changing_the_vector() {
+async fn rollback_of_a_status_only_revert_skips_the_embedder_and_keeps_the_vector() {
     let h = harness().await;
     let (server, emb) = mount().await;
     for (name, b) in &h.cases {
@@ -316,15 +322,16 @@ async fn rollback_reembeds_status_only_reverts_without_changing_the_vector() {
         emb.clear();
         let out = lt.rollback(&id, target, "human:bob").await.unwrap();
         assert_eq!(out.status, MemoryStatus::Active, "[{name}] 归档行已恢复");
-        assert_eq!(
-            emb.texts(),
-            [embed_text(T1)],
-            "[{name}] 纯状态回退也重嵌恰一次"
+        assert!(
+            emb.texts().is_empty(),
+            "[{name}] 纯状态回退：嵌入端点零调用（实得 {:?}）",
+            emb.texts()
         );
+        assert!(!emb.hit(), "[{name}] 纯状态回退：端点一次都没被打到");
         assert_eq!(
             vector_of(&lt, &id).await,
             text_vector(&embed_text(T1)),
-            "[{name}] 纯状态回退：向量不变"
+            "[{name}] 纯状态回退：向量行不动"
         );
         assert_eq!(
             lt.store
@@ -335,6 +342,43 @@ async fn rollback_reembeds_status_only_reverts_without_changing_the_vector() {
                 .last_accessed_at,
             None,
             "[{name}] 回滚与重嵌不触 last_accessed_at"
+        );
+    }
+}
+
+/// 没有向量行的纯状态回退不能跳过重嵌：写入时没配 embedder 的行没有向量行，归档再恢复
+/// （title / body 逐字没变）——只比内容会说「向量仍对得上」，可这一行根本没有向量，跳过就是
+/// 这一行在向量检索里不可见、`backfill_secs = 0` 的部署永远不会补。跳过要多一个前提
+/// 「这一行有向量行」（`RolledBack::has_vector`，回滚事务内一条主键查询）：没有向量 →
+/// 回滚顺带补上、嵌入恰一次、向量行落定（矩阵）。
+#[tokio::test]
+async fn rollback_of_a_status_only_revert_backfills_a_missing_vector() {
+    let h = harness().await;
+    let (server, emb) = mount().await;
+    for (name, b) in &h.cases {
+        let (_dir, lt) = open(b, None).await;
+        let id = lt.add(mem(T1)).await.unwrap().id;
+        lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档")
+            .await
+            .unwrap();
+        assert!(
+            lt.store.get_all_vectors().await.unwrap().is_empty(),
+            "[{name}] 夹具前提：没配 embedder 时写入不留向量"
+        );
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let target = last_snapshot(&lt, &id).await;
+        emb.clear();
+        let out = lt.rollback(&id, target, "human:bob").await.unwrap();
+        assert_eq!(out.status, MemoryStatus::Active, "[{name}] 归档行已恢复");
+        assert_eq!(
+            emb.texts(),
+            [embed_text(T1)],
+            "[{name}] 没有向量行的回退：嵌入恰一次"
+        );
+        assert_eq!(
+            vector_of(&lt, &id).await,
+            text_vector(&embed_text(T1)),
+            "[{name}] 没有向量行的回退：向量行补上"
         );
     }
 }
@@ -409,8 +453,8 @@ async fn rollback_without_embedder_is_a_no_op() {
     }
 }
 
-/// 写入时没配 embedder、之后配上了：回滚顺带把向量补上（一律重嵌的副产品；
-/// 规格 §三）（矩阵）。
+/// 写入时没配 embedder、之后配上了：内容回退顺带把向量补上（重嵌只属于 title / body 变了
+/// 的回退；纯状态回退只在有向量行时才不打端点——见上面两条）（矩阵）。
 #[tokio::test]
 async fn rollback_backfills_the_vector_when_the_embedder_arrives_later() {
     let h = harness().await;
@@ -719,6 +763,7 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
     const HOLD: Duration = Duration::from_secs(2);
     let h = harness().await;
     let (server, emb) = mount().await;
+    let fp = fingerprint_of(&server.uri());
     let (v1, v2, v3) = (
         text_vector(&embed_text(T1)),
         text_vector(&embed_text(T2)),
@@ -741,7 +786,7 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
         // 第一次内容写（T2）：落库，向量停在第一版内容上——这一行自此掉队
         lt.update(&id, &t2, "human:hjx", "edit").await.unwrap();
         assert_eq!(
-            lt.store.stale_vector_ids(10).await.unwrap(),
+            lt.store.stale_vector_ids(10, &fp).await.unwrap(),
             vec![id.clone()],
             "[{name}] 夹具前提：内容已是第二版、向量还是第一版的——掉队"
         );
@@ -902,7 +947,11 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
             "[{name}] 行内容是第三次写的那一版"
         );
         assert!(
-            lt.store.stale_vector_ids(100).await.unwrap().is_empty(),
+            lt.store
+                .stale_vector_ids(100, &fp)
+                .await
+                .unwrap()
+                .is_empty(),
             "[{name}] 向量对得上当前内容：不算掉队"
         );
     }
@@ -915,6 +964,7 @@ async fn a_late_reembed_does_not_overwrite_the_newer_contents_vector() {
 async fn backfill_refreshes_stale_vectors_and_leaves_unhashed_ones() {
     let h = harness().await;
     let (server, emb) = mount().await;
+    let fp = fingerprint_of(&server.uri());
     let (v1, v2, v3) = (
         text_vector(&embed_text(T1)),
         text_vector(&embed_text(T2)),
@@ -974,7 +1024,11 @@ async fn backfill_refreshes_stale_vectors_and_leaves_unhashed_ones() {
             "[{name}] 没有哈希的行：回填不碰"
         );
         assert!(
-            lt.store.stale_vector_ids(100).await.unwrap().is_empty(),
+            lt.store
+                .stale_vector_ids(100, &fp)
+                .await
+                .unwrap()
+                .is_empty(),
             "[{name}] 不再有掉队行"
         );
 

@@ -61,6 +61,9 @@ fn vectors_roundtrip_upsert_and_missing_scan() {
     let _ = m3;
 }
 
+/// 测试用的嵌入模型指纹（向量哈希契约面要它；本文件的用例不验指纹语义）。
+const VECTOR_FP: &str = "http://127.0.0.1:11434/v1|bge-m3";
+
 /// 向量表自愈：README「换模型重建向量表」路径是 `user_version=5` 已记账但 `mem_vec` 被 DROP → 重开须
 /// info 日志 + 按当前 open dims 补建**空表**（而非把 no such table 留给 embed 的回填写入）；原记忆回到
 /// 缺向量扫描，`lingtai embed` 直接可回填；带哈希的向量随表没了，哈希行一并清掉（全库回到「来历不明」，与 PG 同态）。
@@ -75,8 +78,15 @@ fn open_self_heals_dropped_mem_vec() {
         let m = s.add_memory(&m0).unwrap();
         // 带哈希的向量：向量表整体重建之后，哈希行也该一并清掉
         assert!(
-            s.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
-                .unwrap()
+            s.upsert_vector_if_content(
+                &m.id,
+                2,
+                &[0.6, 0.8],
+                m.title.as_deref(),
+                &m.body,
+                VECTOR_FP
+            )
+            .unwrap()
         );
         drop(s);
         m.id
@@ -115,7 +125,7 @@ fn open_self_heals_dropped_mem_vec() {
         assert_eq!(n, 0, "向量表整体重建 = 全库向量都没了：哈希行一并清掉");
     }
     assert!(
-        s2.stale_vector_ids(10).unwrap().is_empty(),
+        s2.stale_vector_ids(10, VECTOR_FP).unwrap().is_empty(),
         "没有向量也没有哈希：不算掉队"
     );
     // embed 回填写入路径直接走通，且表按新 dims 建
@@ -1099,8 +1109,15 @@ fn open_self_heals_dropped_mem_vec_hash() {
         m0.status = MemoryStatus::Active;
         let m = s.add_memory(&m0).unwrap();
         assert!(
-            s.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
-                .unwrap()
+            s.upsert_vector_if_content(
+                &m.id,
+                2,
+                &[0.6, 0.8],
+                m.title.as_deref(),
+                &m.body,
+                VECTOR_FP
+            )
+            .unwrap()
         );
         drop(s);
     }
@@ -1111,7 +1128,7 @@ fn open_self_heals_dropped_mem_vec_hash() {
     let s2 = SqliteStore::open_with_dims(&db, 2).unwrap();
     assert_eq!(s2.get_all_vectors().unwrap().len(), 1, "向量表不动");
     assert!(
-        s2.stale_vector_ids(10).unwrap().is_empty(),
+        s2.stale_vector_ids(10, VECTOR_FP).unwrap().is_empty(),
         "补建的是空哈希表：既有向量按无哈希处理"
     );
 }
@@ -1124,8 +1141,15 @@ fn purge_cascades_vector_hash_rows() {
     m0.status = MemoryStatus::Active;
     let m = s.add_memory(&m0).unwrap();
     assert!(
-        s.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
-            .unwrap()
+        s.upsert_vector_if_content(
+            &m.id,
+            2,
+            &[0.6, 0.8],
+            m.title.as_deref(),
+            &m.body,
+            VECTOR_FP
+        )
+        .unwrap()
     );
     {
         let conn = s.inner.conn.lock().unwrap();
@@ -1194,7 +1218,7 @@ fn hand_recipe_books_a_v30_library_to_v31() {
     assert_eq!(version, SQLITE_SCHEMA_VERSION, "配方记的版本与常量一致");
     assert_eq!(s2.get_all_vectors().unwrap().len(), 1, "升级前的向量行还在");
     assert!(
-        s2.stale_vector_ids(10).unwrap().is_empty(),
+        s2.stale_vector_ids(10, VECTOR_FP).unwrap().is_empty(),
         "升级前的向量没有哈希：按来历不明处理"
     );
 }
@@ -1239,12 +1263,12 @@ fn stale_scan_pages_across_chunk_boundaries() {
     }
     let want: Vec<String> = stale.iter().map(|&i| ids[i].clone()).collect();
     assert_eq!(
-        s.stale_vector_ids(usize::MAX).unwrap(),
+        s.stale_vector_ids(usize::MAX, VECTOR_FP).unwrap(),
         want,
         "块边界上的掉队行不丢不重，按 id 升序"
     );
     assert_eq!(
-        s.stale_vector_ids(3).unwrap(),
+        s.stale_vector_ids(3, VECTOR_FP).unwrap(),
         want[..3].to_vec(),
         "limit 截断照旧"
     );

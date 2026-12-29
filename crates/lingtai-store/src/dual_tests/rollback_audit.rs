@@ -66,7 +66,7 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
             .rollback_memory(&m.id, 1, "human:bob", None)
             .await
             .unwrap();
-        assert_eq!(out.status, MemoryStatus::Active, "[{name}]");
+        assert_eq!(out.memory.status, MemoryStatus::Active, "[{name}]");
         let evs = rolled_back_events(b.as_ref()).await.unwrap();
         assert_eq!(evs.len(), 1, "[{name}] 回滚恰落一条（实得 {}）", evs.len());
         assert_eq!(evs[0].actor, "human:bob", "[{name}] actor 取入参原值");
@@ -156,6 +156,123 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
             }),
             "[{name}] to_status 取回滚后的状态，不是写死的 active"
         );
+    }
+}
+
+/// `rollback_memory` 把事务内读到的回滚前那一行带出来：`previous` 与调用前静读的那一行逐字段
+/// 相同（PG 在 `SELECT … FOR UPDATE` 之后读）、就是同一事务快照进版本链的那一份；`memory`
+/// 是回滚之后的那一行——内容与状态都回到目标版本（矩阵）。
+#[tokio::test]
+async fn rollback_carries_the_previous_row_out_of_the_transaction_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut seed = nm("前像夹具：第一版正文");
+        seed.status = MemoryStatus::Active;
+        let m = b.add_memory(&seed).await.unwrap();
+        // 改内容再归档：链上 v1 = 第一版、v2 = 归档前的第二版
+        let mut second = nm("前像夹具：第二版正文");
+        second.title = Some("前像夹具：改过的标题".into());
+        second.status = MemoryStatus::Active;
+        b.update_memory(&m.id, &second, "human:alice", "edit")
+            .await
+            .unwrap();
+        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
+            .await
+            .unwrap();
+        let before = b.get_memory_quiet(&m.id).await.unwrap().expect("行在场");
+
+        let out = b
+            .rollback_memory(&m.id, 1, "human:bob", None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out.previous, before,
+            "[{name}] previous = 调用前那一行的逐字段原样"
+        );
+        let after = b
+            .get_memory_quiet(&m.id)
+            .await
+            .unwrap()
+            .expect("回滚后行在场");
+        assert_eq!(out.memory, after, "[{name}] memory = 回滚之后的那一行");
+        assert_eq!(
+            out.memory.status,
+            MemoryStatus::Active,
+            "[{name}] 回到第一版的状态"
+        );
+        assert_eq!(out.memory.title, m.title, "[{name}] 回到第一版的标题");
+        assert_eq!(out.memory.body, m.body, "[{name}] 回到第一版的正文");
+        assert_eq!(
+            out.previous.status,
+            MemoryStatus::Archived,
+            "[{name}] 前像是归档态"
+        );
+        assert_eq!(
+            out.previous.body, second.body,
+            "[{name}] 前像的正文是第二版"
+        );
+        // 前像 = 同一事务快照进版本链的那一份（这条断言锁的是两者一致；读了几次观测不到）
+        let (_, _, reason, _, snapshot) = b
+            .list_versions(&m.id)
+            .await
+            .unwrap()
+            .pop()
+            .expect("版本链非空");
+        assert_eq!(
+            reason.as_deref(),
+            Some("rollback to version 1"),
+            "[{name}] 链末是回滚写的那一条"
+        );
+        let snap: serde_json::Value = serde_json::from_str(&snapshot).expect("快照是 JSON");
+        assert_eq!(snap["status"], "archived", "[{name}] 快照里的状态 = 前像的");
+        assert_eq!(
+            snap["body"],
+            second.body.as_str(),
+            "[{name}] 快照里的正文 = 前像的"
+        );
+        assert_eq!(
+            snap["title"], "前像夹具：改过的标题",
+            "[{name}] 快照里的标题 = 前像的"
+        );
+    }
+}
+
+/// `RolledBack::has_vector` 如实（事务内一条主键查询）：没有向量行的行回滚后是 `false`；
+/// 写了向量行（无条件写即可——向量不随回滚变）再回滚是 `true`；回滚不动向量行（矩阵）。
+#[tokio::test]
+async fn rollback_reports_whether_the_row_has_a_vector_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let m = archived_row(b.as_ref()).await.expect("夹具：建行并归档");
+        assert!(
+            b.get_all_vectors().await.unwrap().is_empty(),
+            "[{name}] 夹具前提：没有向量行"
+        );
+        let out = b
+            .rollback_memory(&m.id, 1, "human:bob", None)
+            .await
+            .unwrap();
+        assert!(!out.has_vector, "[{name}] 没有向量行：has_vector = false");
+
+        b.upsert_vector(&m.id, 2, &[0.25, 0.75]).await.unwrap();
+        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档")
+            .await
+            .unwrap();
+        let target = b.list_versions(&m.id).await.unwrap().len() as i64;
+        let out = b
+            .rollback_memory(&m.id, target, "human:bob", None)
+            .await
+            .unwrap();
+        assert!(out.has_vector, "[{name}] 有向量行：has_vector = true");
+        assert_eq!(
+            out.memory.status,
+            MemoryStatus::Active,
+            "[{name}] 夹具：回到再归档前的 active"
+        );
+        let vectors = b.get_all_vectors().await.unwrap();
+        let ids: Vec<&str> = vectors.iter().map(|(v_id, _, _)| v_id.as_str()).collect();
+        assert_eq!(ids, [m.id.as_str()], "[{name}] 回滚不动向量行");
     }
 }
 
@@ -297,7 +414,7 @@ async fn denied_body(b: &dyn StoreBackend, raw: &Raw) -> R<()> {
         Ok(m) => {
             return Err(format!(
                 "事件被拒时回滚必须失败，实得 Ok（状态 {}）",
-                m.status.as_str()
+                m.memory.status.as_str()
             ));
         }
         Err(e) => e,
@@ -320,9 +437,9 @@ async fn denied_body(b: &dyn StoreBackend, raw: &Raw) -> R<()> {
     other?;
     let again = again?;
     ensure!(
-        again.status == MemoryStatus::Active,
+        again.memory.status == MemoryStatus::Active,
         "撤掉触发器后同一次回滚成功（实得 {}）",
-        again.status.as_str()
+        again.memory.status.as_str()
     );
     let again_events = again_events?;
     ensure!(
@@ -381,9 +498,9 @@ async fn commit_fail_body(b: &dyn StoreBackend, raw: &Raw) -> R<()> {
     );
     let again = again?;
     ensure!(
-        again.status == MemoryStatus::Active,
+        again.memory.status == MemoryStatus::Active,
         "撤掉之后同一次回滚成功（实得 {}）",
-        again.status.as_str()
+        again.memory.status.as_str()
     );
     let again_events = again_events?;
     ensure!(
@@ -528,7 +645,16 @@ async fn from_status_is_the_row_state_read_under_the_lock_on_pg() {
 
     assert!(blocked, "回滚应在行锁上被挡住——交错没有成立");
     let out = out.unwrap();
-    assert_eq!(out.status, MemoryStatus::Active, "回滚在持锁方提交后完成");
+    assert_eq!(
+        out.memory.status,
+        MemoryStatus::Active,
+        "回滚在持锁方提交后完成"
+    );
+    assert_eq!(
+        out.previous.status,
+        MemoryStatus::Conflict,
+        "带回的前像是行锁之下读到的那一行：持锁方改过的 conflict，不是回滚开始前的 archived"
+    );
     let evs = rolled_back_events(&case.store).await.unwrap();
     let (reason, snap_status) = last_snapshot(&case.store, &m.id).await;
     assert_eq!(evs.len(), 1, "回滚恰落一条（实得 {}）", evs.len());
@@ -590,7 +716,7 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
     let err = match out {
         Ok(m) => panic!(
             "行锁被扣住时回滚不应成功（实得 Ok，状态 {}）",
-            m.status.as_str()
+            m.memory.status.as_str()
         ),
         Err(e) => e,
     };
@@ -633,7 +759,7 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
         .rollback_memory(&m.id, 1, "human:bob", None)
         .await
         .unwrap();
-    assert_eq!(again.status, MemoryStatus::Active);
+    assert_eq!(again.memory.status, MemoryStatus::Active);
     assert_eq!(
         rolled_back_events(&case.store).await.unwrap().len(),
         1,

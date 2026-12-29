@@ -11,8 +11,8 @@ use lingtai_types::model::{
 
 use crate::backend::{
     AclRow, AliasRow, Entity, Event, ExportBundle, KnnFilter, MemFilter, MemoryOrder,
-    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow, ScopeView, SearchHit,
-    StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
+    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, RolledBack, ScopeMetaRow, ScopeView,
+    SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
     TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility, WebhookRecord,
 };
 
@@ -158,7 +158,7 @@ impl MemoriesRef<'_> {
         version_no: i64,
         actor: &str,
         _expected_latest_version: Option<i64>,
-    ) -> anyhow::Result<Memory> {
+    ) -> anyhow::Result<RolledBack> {
         self.inner
             .rollback_memory(id, version_no, actor, _expected_latest_version)
             .await
@@ -1071,15 +1071,20 @@ impl VectorsRef<'_> {
         vec: &[f32],
         title: Option<&str>,
         body: &str,
+        model_fp: &str,
     ) -> anyhow::Result<bool> {
         self.inner
-            .upsert_vector_if_content(memory_id, dim, vec, title, body)
+            .upsert_vector_if_content(memory_id, dim, vec, title, body, model_fp)
             .await
     }
 
     /// 掉队的向量行（契约语义见 [`StoreBackend::stale_vector_ids`]）。
-    pub async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
-        self.inner.stale_vector_ids(limit).await
+    pub async fn stale_vector_ids(
+        &self,
+        limit: usize,
+        model_fp: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.inner.stale_vector_ids(limit, model_fp).await
     }
 
     pub async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {

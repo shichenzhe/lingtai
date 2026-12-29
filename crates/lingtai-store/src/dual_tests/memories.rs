@@ -1097,9 +1097,9 @@ async fn versions_and_rollback_restores() {
             .rollback_memory(&m.id, 1, "human:hjx", None)
             .await
             .unwrap();
-        assert_eq!(restored.body, "第一版正文：使用 pnpm", "[{name}]");
+        assert_eq!(restored.memory.body, "第一版正文：使用 pnpm", "[{name}]");
         assert_eq!(
-            restored.status,
+            restored.memory.status,
             MemoryStatus::Pending,
             "[{name}] 快照含原状态"
         );
@@ -1264,7 +1264,7 @@ async fn get_memory_as_of_equivalent_across_backends() {
             .rollback_memory(&m.id, 1, "human:hjx", None)
             .await
             .unwrap();
-        assert_eq!(restored.body, "body-v1", "[{name}]");
+        assert_eq!(restored.memory.body, "body-v1", "[{name}]");
         assert_eq!(
             b.list_versions(&m.id).await.unwrap().len(),
             4,

@@ -250,8 +250,11 @@ async fn occurred_at_snapshot_rollback_and_as_of() {
             .rollback_memory(&m.id, 1, "human:hjx", None)
             .await
             .unwrap();
-        assert_eq!(restored.occurred_at, EARLY, "[{name}] 回滚还原发生时间");
-        assert_eq!(restored.body, m.body);
+        assert_eq!(
+            restored.memory.occurred_at, EARLY,
+            "[{name}] 回滚还原发生时间"
+        );
+        assert_eq!(restored.memory.body, m.body);
 
         // 旧 12 键快照（列落地前写入的版本链行）：as-of 回落快照 created_at
         let mut legacy = obj.clone();
@@ -282,9 +285,12 @@ async fn occurred_at_snapshot_rollback_and_as_of() {
             .rollback_memory(&m.id, 1, "human:hjx", None)
             .await
             .unwrap();
-        assert_eq!(restored.body, m.body, "[{name}] 内容字段仍按快照还原");
         assert_eq!(
-            restored.occurred_at, m3.occurred_at,
+            restored.memory.body, m.body,
+            "[{name}] 内容字段仍按快照还原"
+        );
+        assert_eq!(
+            restored.memory.occurred_at, m3.occurred_at,
             "[{name}] 缺键快照回滚保留现值"
         );
     }

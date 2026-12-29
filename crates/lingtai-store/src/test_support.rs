@@ -5,6 +5,8 @@
 //! tests/pg_facade 等）两形态共用；可见性经 `test-util` feature 门控
 //! （release 构建恒关），与 pg::truncate_for_test/PG_GUARD 同门。
 
+use rusqlite::OptionalExtension as _;
+
 use crate::backend::StoreBackend;
 use crate::pg::{Bm25Backend, PG_GUARD, PgStore};
 use crate::sqlite::SqliteStore;
@@ -172,6 +174,75 @@ pub fn nm_scope(body: &str, scope: &str) -> NewMemory {
     NewMemory {
         scope: scope.into(),
         ..nm(body)
+    }
+}
+
+/// 测试夹具：绕过写入口直改向量行的哈希列——造「存量行」：升级前写入的行记的是只认内容的
+/// 旧算法哈希（[`crate::backend::content_hash`]），带指纹的自愈不该碰它。`dir` 是 harness 的
+/// 临时目录（sqlite 库文件所在）；PG 臂经 `LINGTAI_TEST_PG_DSN` 另开一条连接。
+pub async fn set_vector_hash_raw(
+    b: &Arc<dyn StoreBackend>,
+    dir: &std::path::Path,
+    id: &str,
+    hash: &str,
+) {
+    match b.as_ref().backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.execute(
+                "UPDATE mem_vec_hash SET content_hash = ?1 WHERE memory_id = ?2",
+                rusqlite::params![hash, id],
+            )
+            .unwrap();
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query("UPDATE memory_vectors SET content_hash = $1 WHERE memory_id = $2")
+                .bind(hash)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        other => panic!("unknown backend {other}"),
+    }
+}
+
+/// 读回向量行的哈希列（绕过契约面直读）：没有哈希 / 没有向量行时 `None`。
+pub async fn vector_hash_raw(
+    b: &Arc<dyn StoreBackend>,
+    dir: &std::path::Path,
+    id: &str,
+) -> Option<String> {
+    match b.as_ref().backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.query_row(
+                "SELECT content_hash FROM mem_vec_hash WHERE memory_id = ?1",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .unwrap()
+            .flatten()
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            let out = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT content_hash FROM memory_vectors WHERE memory_id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .flatten();
+            pool.close().await;
+            out
+        }
+        other => panic!("unknown backend {other}"),
     }
 }
 

@@ -2586,8 +2586,8 @@ async fn segment_backfill_pages_past_failed_rows_without_looping() {
     assert_eq!(transcript_vec_rows(dir.path(), &ids[0]), 1);
 }
 
-/// 强制重嵌：换嵌入模型后库里已有向量仍是旧模型算的——缺行回填只补无向量
-/// 的行与掉队的行，管不到它们。`reembed_step` 一步至多 `batch` 条、先记忆后会话段、
+/// 强制重嵌：换嵌入模型后带指纹的记忆向量由缺行回填按指纹掉队重算，会话段向量
+/// （没有哈希）管不到——那是 `reembed_step` 的事。它一步至多 `batch` 条、先记忆后会话段、
 /// 各按 id 升序，拿返回的游标续跑到 `None` 恰好全库不重不漏（每个可入索引
 /// 的行恰好嵌一次），向量被现行 embedder 的结果覆盖；坏游标报错；无
 /// embedder 空转且游标为 `None`。
@@ -2686,10 +2686,22 @@ async fn reembed_step_walks_all_rows_with_cursor_and_overwrites() {
         .await;
     lt.set_embedder(Some(embedder_for(&server.uri())));
 
-    // 前提：缺行回填对已有向量的行无能为力
+    // 换模型：带指纹的三条记忆向量按指纹掉队、缺行回填重算；会话段没有哈希，不在其中。
+    // 同一模型再跑：零条目
     let rep = lt.backfill_embeddings(32).await.unwrap();
-    assert_eq!((rep.embedded, rep.segments_embedded), (0, 0));
-    assert_eq!(calls.0.load(Ordering::SeqCst), 0, "缺行回填不重嵌已有向量");
+    assert_eq!(
+        (rep.embedded, rep.stale, rep.segments_embedded),
+        (3, 3, 0),
+        "换模型：带指纹的记忆向量全部重算（实得 {:?}）",
+        rep
+    );
+    assert_eq!(calls.0.load(Ordering::SeqCst), 3, "三条记忆各恰一次");
+    assert_eq!(
+        lt.backfill_embeddings(32).await.unwrap(),
+        BackfillReport::default(),
+        "同一模型再跑：零条目"
+    );
+    assert_eq!(calls.0.load(Ordering::SeqCst), 3, "没再打端点");
 
     // 游标续跑（batch=2）：记忆两页（2 + 1），会话段三页（2 + 2 + 1）
     let mut cursor: Option<String> = None;
@@ -2722,8 +2734,8 @@ async fn reembed_step_walks_all_rows_with_cursor_and_overwrites() {
     assert_eq!(steps, expect, "每页的计数与游标");
     assert_eq!(
         calls.0.load(Ordering::SeqCst),
-        6,
-        "3 条记忆 + 3 个可入索引的段各嵌一次，不重不漏"
+        9,
+        "强制重嵌：3 条记忆 + 3 个可入索引的段各嵌一次，不重不漏（前三次是上面那次自愈）"
     );
 
     // 覆盖：记忆向量与新模型一致
@@ -5411,7 +5423,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         version_no: i64,
         actor: &str,
         expected_latest_version: Option<i64>,
-    ) -> anyhow::Result<Memory> {
+    ) -> anyhow::Result<lingtai_store::backend::RolledBack> {
         lingtai_store::backend::StoreBackend::rollback_memory(
             self.inner.as_ref(),
             id,
@@ -6091,6 +6103,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         vec: &[f32],
         title: Option<&str>,
         body: &str,
+        model_fp: &str,
     ) -> anyhow::Result<bool> {
         lingtai_store::backend::StoreBackend::upsert_vector_if_content(
             self.inner.as_ref(),
@@ -6099,11 +6112,13 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             vec,
             title,
             body,
+            model_fp,
         )
         .await
     }
-    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
-        lingtai_store::backend::StoreBackend::stale_vector_ids(self.inner.as_ref(), limit).await
+    async fn stale_vector_ids(&self, limit: usize, model_fp: &str) -> anyhow::Result<Vec<String>> {
+        lingtai_store::backend::StoreBackend::stale_vector_ids(self.inner.as_ref(), limit, model_fp)
+            .await
     }
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         lingtai_store::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await

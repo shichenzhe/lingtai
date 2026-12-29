@@ -1,10 +1,15 @@
 //! OpenAI 兼容 embedding 客户端（文档面 + 查询面前缀面）。
 
 use anyhow::{Context, Result, bail};
+use sha2::Digest as _;
 
 use crate::HttpStatusError;
 use crate::config::EmbedCfg;
 use crate::{endpoint, err_detail, http_with_timeout, resolve_timeout_secs};
+
+/// 嵌入模型指纹的可读部分至多这么多个字符：存进向量内容哈希里的东西要有界，
+/// 超出的截掉、以整串 sha256 的前 8 位保住可区分。
+const FINGERPRINT_MAX_CHARS: usize = 200;
 
 /// OpenAI 兼容 embedding 客户端（`Clone` 供门面快照：RwLock 读锁内克隆后
 /// 立即放锁，避免跨 await 持锁；reqwest::Client 内部是 Arc，克隆廉价）。
@@ -30,6 +35,26 @@ impl EmbedClient {
             http: http_with_timeout(secs)?,
             cfg: self.cfg,
         })
+    }
+
+    /// 嵌入模型指纹 = `{base_url 去尾 /}|{model}`，确定、可读、长度有界（超过
+    /// [`FINGERPRINT_MAX_CHARS`] 个字符时截到该长度并接 `#` + 整串 sha256 的前 8 位 hex）。
+    /// `dims` 不进指纹：库内向量维度在开库时定死，同一地址同一模型的输出只可能是一种维度
+    /// （不一样就被维度守卫拒），而配置文件没配 `dims` 与设置页保存后强制成的 `Some(库维度)`
+    /// 不该被当成换了模型；`query_prefix` 只在查询侧、`api_key` / `timeout_secs` 不改变向量。
+    pub fn fingerprint(&self) -> String {
+        let raw = format!(
+            "{}|{}",
+            self.cfg.base_url.trim_end_matches('/'),
+            self.cfg.model
+        );
+        let head = crate::truncate_chars(&raw, FINGERPRINT_MAX_CHARS);
+        if head.len() == raw.len() {
+            return raw;
+        }
+        let digest = sha2::Sha256::digest(raw.as_bytes());
+        let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        format!("{head}#{suffix}")
     }
 
     /// POST `{base_url}/embeddings`：body `{model, input: texts[]}`，
@@ -418,5 +443,88 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.timeout_secs, Some(300), "数字应解出 Some");
+    }
+
+    /// 指纹由 base_url（去尾 `/`）与 model 决定：同配置同指纹；改模型 / 地址即不同；尾斜杠
+    /// 不影响；`dims`（未配 / 1024 / 768）、`query_prefix`（只作用于查询侧）、`api_key`、
+    /// `timeout_secs` 都不进指纹——设置页保存前后 `dims` 的形态翻转不该被当成换了模型。
+    /// 形态 `{base_url}|{model}`。
+    #[test]
+    fn fingerprint_follows_url_and_model_only() {
+        let base = embed_cfg("http://127.0.0.1:11434/v1");
+        let fp = EmbedClient::new(&base).unwrap().fingerprint();
+        assert_eq!(fp, "http://127.0.0.1:11434/v1|test-embed-model");
+        assert_eq!(
+            EmbedClient::new(&base).unwrap().fingerprint(),
+            fp,
+            "同配置同指纹"
+        );
+        fn with(f: impl FnOnce(&mut EmbedCfg)) -> String {
+            let mut cfg = embed_cfg("http://127.0.0.1:11434/v1");
+            f(&mut cfg);
+            EmbedClient::new(&cfg).unwrap().fingerprint()
+        }
+        assert_eq!(with(|c| c.base_url.push('/')), fp, "尾斜杠不影响");
+        assert_eq!(
+            with(|c| c.base_url.push_str("//")),
+            fp,
+            "多个尾斜杠也不影响"
+        );
+        for dims in [None, Some(1024), Some(768)] {
+            assert_eq!(with(|c| c.dims = dims), fp, "dims = {dims:?} 不进指纹");
+        }
+        assert_eq!(
+            with(|c| c.query_prefix = Some("Instruct: x\nQuery: ".into())),
+            fp,
+            "query_prefix 只在查询侧"
+        );
+        assert_eq!(
+            with(|c| c.api_key = Some("sk-xxx".into())),
+            fp,
+            "api_key 不进指纹"
+        );
+        assert_eq!(with(|c| c.timeout_secs = Some(5)), fp, "timeout 不进指纹");
+        assert_ne!(with(|c| c.model.push_str("-v2")), fp, "改模型即不同");
+        assert_ne!(
+            with(|c| c.base_url = "http://127.0.0.1:11435/v1".into()),
+            fp,
+            "改地址即不同"
+        );
+    }
+
+    /// 指纹长度有界：超过 200 个字符时截到 200 个字符（按字符边界）并接 `#` + 整串 sha256
+    /// 的前 8 位 hex（定值由 python hashlib 独立算出）；前 200 个字符相同、之后不同的两串
+    /// 仍可区分；多字节字符按字符边界截（按字节切会在边界上 panic）；不超长时就是原文、没有 `#`。
+    #[test]
+    fn fingerprint_is_bounded_and_keeps_long_ones_apart() {
+        let long_base = format!("http://127.0.0.1:11434/{}", "a".repeat(300));
+        let fp = EmbedClient::new(&embed_cfg(&long_base))
+            .unwrap()
+            .fingerprint();
+        let (head, tail) = fp.split_once('#').expect("超长指纹带 # 后缀");
+        assert_eq!(head.chars().count(), FINGERPRINT_MAX_CHARS);
+        assert!(head.starts_with("http://127.0.0.1:11434/aaaa"));
+        assert_eq!(tail, "edc43bdb", "整串 sha256 的前 8 位 hex");
+        assert!(fp.chars().count() <= FINGERPRINT_MAX_CHARS + 9, "{fp}");
+
+        // 前 200 个字符相同、之后不同 → 后缀不同
+        let mut other = long_base.clone();
+        other.push('b');
+        let fp2 = EmbedClient::new(&embed_cfg(&other)).unwrap().fingerprint();
+        let (head2, tail2) = fp2.split_once('#').unwrap();
+        assert_eq!(head2, head, "前 200 个字符相同");
+        assert_ne!(tail2, tail, "整串的 sha256 保住可区分");
+
+        // 多字节：截在字符边界上
+        let wide = format!("http://x/{}", "é".repeat(200));
+        let fp3 = EmbedClient::new(&embed_cfg(&wide)).unwrap().fingerprint();
+        let (head3, _) = fp3.split_once('#').unwrap();
+        assert_eq!(head3.chars().count(), FINGERPRINT_MAX_CHARS);
+
+        // 不超长：原文、没有 #
+        let plain = embed_cfg("http://127.0.0.1:11434/v1");
+        let fp4 = EmbedClient::new(&plain).unwrap().fingerprint();
+        assert!(!fp4.contains('#'), "{fp4}");
+        assert!(fp4.chars().count() <= FINGERPRINT_MAX_CHARS);
     }
 }

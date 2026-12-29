@@ -3,6 +3,9 @@
 //! （[`SearchEngine::reembed_step`]）；共享引擎模块私有面。编排面的两条进程内
 //! 状态在此：毒行按轮退避（[`RowBackoff`] / [`backoff_rounds`] / [`is_content_rejection`]，
 //! 账在 `SearchEngine::backoff`）与回填的单飞（`SearchEngine::backfill_guard`）。
+//! 掉队扫描按现行 embedder 的指纹判——换模型后带指纹的向量行全部掉队、由这里重算；
+//! 不挑内容的系统性失败（[`is_systemic_failure`]）本轮只试一行就短路，是这场全库重算的刹车；
+//! 其余非「内容被拒」的失败整轮共用一个连续失败计数（[`ConsecutiveFailures`]），到阈值也刹。
 
 use super::*;
 use lingtai_types::model::CoreError;
@@ -20,6 +23,31 @@ const BACKOFF_CAP_ROUNDS: u32 = 63;
 /// 同一行连续失败不超过这么多次时照旧 `warn`，之后降到 `debug`（每轮一条
 /// warn 正是退避要消的噪音；行有没有救回看报告里的 `embedded` / `errors`）。
 const POISON_WARN_FAILS: u32 = 3;
+
+/// 一轮回填里整轮共用的「连续失败」计数到了这个数就刹车：打一条 warn（带原因）、置
+/// `aborted`、带着报告返回，余下的缺行 / 掉队扫描 / 会话段都不试、不记账（下一轮照常）。
+/// 换模型会让掉队扫描列出全库——新端点回 5xx / 连接拒绝 / 挂住时，没有它每行各试一次、
+/// 各一条 warn（挂住时每行等满超时，一轮 = 行数 × 超时，单飞锁期间不放、缺行与会话段的
+/// 收敛全饿死）。内容被拒（[`is_content_rejection`]，按行退避的那些）不计入；一次成功清零。
+const CONSECUTIVE_FAILURE_LIMIT: u32 = 5;
+
+/// 整轮共用的连续失败计数（[`CONSECUTIVE_FAILURE_LIMIT`]）：不是内容被拒的失败加一、到
+/// 阈值即刹车；一次成功清零。退避跳过的行不经它。
+#[derive(Default)]
+struct ConsecutiveFailures(u32);
+
+impl ConsecutiveFailures {
+    /// 记一次失败；`true` = 到阈值，该刹车了。
+    fn failed(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 >= CONSECUTIVE_FAILURE_LIMIT
+    }
+
+    /// 一次成功（写了 / 行变了没写 / embedder 被摘掉）：清零。
+    fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
 
 /// 毒行失败的日志：同一行连续失败 [`POISON_WARN_FAILS`] 次以内 `warn`，之后
 /// 降到 `debug`。tracing 调用点的级别须是常量，只能两段各自选宏；`fails`
@@ -55,6 +83,22 @@ fn backoff_rounds(fails: u32) -> u32 {
 fn is_content_rejection(e: &anyhow::Error) -> bool {
     match e.downcast_ref::<lingtai_llm::HttpStatusError>() {
         Some(h) => matches!(h.status.as_u16(), 400 | 413 | 422),
+        None => false,
+    }
+}
+
+/// 嵌入失败是不是「系统性」的——与这一行的内容无关、对每一行都会同样失败：向量维度与
+/// 库内不符（换了个维度不同的模型）、鉴权不对 401 / 403、路径或模型不对 404、限流 429。
+/// 回填试到这样一种失败就不再往下试：换模型会让掉队扫描列出全库，没有这道刹车时每轮
+/// 对全库各调一次嵌入、再各失败一次。5xx / 408 / 链路错误 / 其它失败可能挑内容，照旧逐行。
+fn is_systemic_failure(e: &anyhow::Error) -> bool {
+    if e.downcast_ref::<lingtai_store::backend::VectorDimMismatch>()
+        .is_some()
+    {
+        return true;
+    }
+    match e.downcast_ref::<lingtai_llm::HttpStatusError>() {
+        Some(h) => matches!(h.status.as_u16(), 401 | 403 | 404 | 429),
         None => false,
     }
 }
@@ -156,12 +200,17 @@ impl SearchEngine {
     }
 
     /// 补齐缺失向量、重算掉队向量：记忆缺行一次扫全（id 升序），掉队行按内容哈希扫出（没有哈希的
-    /// 存量向量行来历不明，不在其中），逐条经 [`Self::embed_memory_written`]——写了才计数；会话段
+    /// 存量向量行来历不明，不在其中；哈希带现行 embedder 的指纹——换了模型，带指纹的行全部
+    /// 掉队、这一轮重算完），逐条经 [`Self::embed_memory_written`]——写了才计数；会话段
     /// 按 `batch` 行一页顺着游标取全。幂等；单条失败计数后继续，失败行留给下次调用；embedder 为 `None` 时空转。
     /// 内容被端点拒的毒行（[`is_content_rejection`]）按轮退避（[`RowBackoff`]）：失败一次跳
     /// 1 轮、两次 3 轮……成功即清账，轮末把本轮没再见到的行从账上删掉；端点 / 链路 / 守卫类
-    /// 失败不挑内容，不记账、每轮照旧重试。`reembed_step` 不走这份账。进程内单飞：另一条
-    /// 回填 / 强制重嵌在飞时立即返回 `busy`（计数全 0），不排队。
+    /// 失败不挑内容，不记账、每轮照旧重试——其中的系统性失败（[`is_systemic_failure`]）本轮
+    /// 只试一行：计一次 `errors`、打一条 warn 就带着报告返回；其余的整轮共用一个连续失败
+    /// 计数（[`CONSECUTIVE_FAILURE_LIMIT`]），到了也带着报告返回（一条 warn）——两条早退都置
+    /// `aborted`，余下的缺行 / 掉队扫描 / 会话段都不试也不记账（中途返回不剪账），下一轮照常。
+    /// `reembed_step` 不走这份账也不短路。进程内单飞：另一条回填 / 强制重嵌在飞时立即返回
+    /// `busy`（计数全 0），不排队。
     pub async fn backfill_embeddings(&self, batch: usize) -> Result<BackfillReport> {
         // 单飞：拿不到锁就是「另一次回填在跑」——攥着它直到函数体结束
         let Ok(_single_flight) = self.backfill_guard.try_lock() else {
@@ -171,10 +220,19 @@ impl SearchEngine {
             });
         };
         let mut report = BackfillReport::default();
-        if self.embedder.read().unwrap().is_none() {
-            tracing::warn!("embed backfill: embedder not configured; nothing to do");
-            return Ok(report);
-        }
+        // 整轮共用的连续失败计数（三个循环共用：一次成功清零）
+        let mut consecutive = ConsecutiveFailures::default();
+        // 指纹只取一次：整轮按同一份判掉队
+        let model_fp = {
+            let guard = self.embedder.read().unwrap();
+            match guard.as_ref() {
+                Some(e) => e.0.fingerprint(),
+                None => {
+                    tracing::warn!("embed backfill: embedder not configured; nothing to do");
+                    return Ok(report);
+                }
+            }
+        };
         let mut backoff = RoundBackoff {
             map: &self.backoff,
             touched: HashSet::new(),
@@ -197,25 +255,44 @@ impl SearchEngine {
                     Ok(Some(true)) => {
                         report.embedded += 1;
                         backoff.clear(id);
+                        consecutive.reset();
                     }
                     // 嵌入期间行被改写：条件写跳过——行仍缺向量，留给下一轮
                     Ok(Some(false)) => {
                         report.skipped += 1;
                         backoff.clear(id);
+                        consecutive.reset();
                         tracing::debug!(memory_id = %id,
                             "embed backfill: memory row gone or changed while embedding; left for the next round");
                     }
                     // embedder 中途被摘掉：能力没了，不是「这一行被跳过」
-                    Ok(None) => tracing::debug!(memory_id = %id,
-                        "embed backfill: embedder removed while embedding; not counted"),
+                    Ok(None) => {
+                        consecutive.reset();
+                        tracing::debug!(memory_id = %id, "embed backfill: embedder removed while embedding; not counted")
+                    }
                     Err(e) => {
                         report.errors += 1;
+                        // 系统性失败：本轮到此为止，余下的行不试、不记账（下一轮照常）
+                        if is_systemic_failure(&e) {
+                            tracing::warn!(memory_id = %id, error = %e,
+                                "embed backfill: systemic failure; the rest of this round is not \
+                                 tried (dims mismatch / auth / wrong path / rate limited)");
+                            report.aborted = true;
+                            return Ok(report);
+                        }
                         if is_content_rejection(&e) {
                             let fails = backoff.record_failure(id);
                             poison_failure_log!(fails, memory_id = %id, error = %e,
                                 "embed backfill: memory failed; stays missing until next backfill");
+                        } else if consecutive.failed() {
+                            // 连续失败刹车：本轮到此为止，余下的行不试、不记账（下一轮照常）
+                            tracing::warn!(memory_id = %id, error = %e,
+                                "embed backfill: {CONSECUTIVE_FAILURE_LIMIT} consecutive failures this \
+                                 round; the rest of this round is not tried (the endpoint is failing \
+                                 on every row)");
+                            report.aborted = true;
+                            return Ok(report);
                         } else {
-                            // 端点 / 链路 / 守卫类失败不挑内容：不记账、每轮照旧重试、每轮 warn
                             tracing::warn!(memory_id = %id, error = %e,
                                 "embed backfill: memory failed; stays missing until next backfill");
                         }
@@ -229,7 +306,7 @@ impl SearchEngine {
         let stale = self
             .store
             .vectors()
-            .stale_vector_ids(i64::MAX as usize)
+            .stale_vector_ids(i64::MAX as usize, &model_fp)
             .await?;
         report.stale = stale.len();
         for id in &stale {
@@ -241,24 +318,45 @@ impl SearchEngine {
                 Ok(Some(true)) => {
                     report.embedded += 1;
                     backoff.clear(id);
+                    consecutive.reset();
                 }
                 // 重算期间行又被改写：条件写跳过——留给后写者自己的重嵌或下一轮
                 Ok(Some(false)) => {
                     report.skipped += 1;
                     backoff.clear(id);
+                    consecutive.reset();
                     tracing::debug!(memory_id = %id,
                         "embed backfill: stale memory row gone or changed while embedding; stays stale until next backfill");
                 }
                 // embedder 中途被摘掉：能力没了，不是「这一行被跳过」
-                Ok(None) => tracing::debug!(memory_id = %id,
-                    "embed backfill: embedder removed while embedding; not counted"),
+                Ok(None) => {
+                    consecutive.reset();
+                    tracing::debug!(memory_id = %id, "embed backfill: embedder removed while embedding; not counted")
+                }
                 Err(e) => {
                     report.errors += 1;
+                    // 系统性失败：本轮到此为止（掉队行已按指纹列出，`stale` 如实计数）
+                    if is_systemic_failure(&e) {
+                        tracing::warn!(memory_id = %id, error = %e,
+                            "embed backfill: systemic failure; the rest of this round is not \
+                             tried (dims mismatch / auth / wrong path / rate limited)");
+                        report.aborted = true;
+                        return Ok(report);
+                    }
                     if is_content_rejection(&e) {
                         let fails = backoff.record_failure(id);
                         poison_failure_log!(fails, memory_id = %id, error = %e,
                             "embed backfill: stale memory failed; stays stale until next backfill");
+                    } else if consecutive.failed() {
+                        // 连续失败刹车（掉队行已按指纹列出，`stale` 如实计数）
+                        tracing::warn!(memory_id = %id, error = %e,
+                            "embed backfill: {CONSECUTIVE_FAILURE_LIMIT} consecutive failures this \
+                             round; the rest of this round is not tried (the endpoint is failing \
+                             on every row)");
+                        report.aborted = true;
+                        return Ok(report);
                     } else {
+                        // 端点 / 链路 / 守卫类失败不挑内容：不记账、每轮照旧重试、每轮 warn
                         tracing::warn!(memory_id = %id, error = %e,
                             "embed backfill: stale memory failed; stays stale until next backfill");
                     }
@@ -292,19 +390,38 @@ impl SearchEngine {
                     Ok(true) => {
                         report.segments_embedded += 1;
                         backoff.clear(&t.id);
+                        consecutive.reset();
                     }
                     // 段行在嵌入期间被重采或清理：条件写跳过——不写，计入 skipped
                     Ok(false) => {
                         report.skipped += 1;
                         backoff.clear(&t.id);
+                        consecutive.reset();
                     }
                     Err(e) => {
                         report.segment_errors += 1;
+                        // 系统性失败：本轮到此为止，余下的段不试、不记账
+                        if is_systemic_failure(&e) {
+                            tracing::warn!(transcript_id = %t.id, error = %e,
+                                "embed backfill: systemic failure; the rest of this round is not \
+                                 tried (dims mismatch / auth / wrong path / rate limited)");
+                            report.aborted = true;
+                            return Ok(report);
+                        }
                         if is_content_rejection(&e) {
                             let fails = backoff.record_failure(&t.id);
                             poison_failure_log!(fails, transcript_id = %t.id, error = %e,
                                 "embed backfill: segment failed; stays missing until next backfill");
+                        } else if consecutive.failed() {
+                            // 连续失败刹车：本轮到此为止，余下的段不试、不记账
+                            tracing::warn!(transcript_id = %t.id, error = %e,
+                                "embed backfill: {CONSECUTIVE_FAILURE_LIMIT} consecutive failures this \
+                                 round; the rest of this round is not tried (the endpoint is failing \
+                                 on every row)");
+                            report.aborted = true;
+                            return Ok(report);
                         } else {
+                            // 端点 / 链路 / 守卫类失败不挑内容：不记账、每轮照旧重试、每轮 warn
                             tracing::warn!(transcript_id = %t.id, error = %e,
                                 "embed backfill: segment failed; stays missing until next backfill");
                         }
@@ -322,8 +439,9 @@ impl SearchEngine {
     }
 
     /// 强制重嵌一步：自 `cursor` 起用现行 embedder 重算（落库比对内容，写了才计数）并覆盖
-    /// 至多 `batch` 条向量（先记忆后会话段，各按 id 升序）——换嵌入模型后库里已有向量
-    /// 仍是旧模型算的，缺行回填管不到它们。一步有界，调用方拿返回的游标
+    /// 至多 `batch` 条向量（先记忆后会话段，各按 id 升序）——换嵌入模型后，带指纹的记忆向量
+    /// 由缺行回填按指纹掉队自动重算，管不到的是升级前的存量记忆向量（旧算法的哈希）与会话段
+    /// （没有哈希）：它们靠这里。一步有界，调用方拿返回的游标
     /// 续跑到 `None`：连接中断后从上次游标接着跑，不必从头。游标形态
     /// `m:<id>` / `t:<id>`（在该 id 之后继续），`None` 从头；畸形游标报
     /// Invalid（静默从头会把已处理的前缀再嵌一遍）。embedder 为 `None`
@@ -478,6 +596,27 @@ mod tests {
         }
     }
 
+    /// 连续失败计数：前 [`CONSECUTIVE_FAILURE_LIMIT`] − 1 次不到阈值、第 [`CONSECUTIVE_FAILURE_LIMIT`]
+    /// 次到；一次成功清零后重新数；不会溢出（饱和加）。
+    #[test]
+    fn consecutive_failures_table() {
+        let mut c = ConsecutiveFailures::default();
+        for i in 1..CONSECUTIVE_FAILURE_LIMIT {
+            assert!(!c.failed(), "第 {i} 次失败不到阈值");
+        }
+        assert!(c.failed(), "第 {CONSECUTIVE_FAILURE_LIMIT} 次失败到阈值");
+        assert!(
+            c.failed(),
+            "到阈值之后仍到（没有清零就不再往下试，这里只锁语义）"
+        );
+        c.reset();
+        for i in 1..CONSECUTIVE_FAILURE_LIMIT {
+            assert!(!c.failed(), "清零后第 {i} 次失败不到阈值");
+        }
+        let mut big = ConsecutiveFailures(u32::MAX);
+        assert!(big.failed(), "饱和加不溢出");
+    }
+
     /// 只有「内容被端点拒」才记账：恰是 400 / 413 / 422 三类；别的 4xx（鉴权 401 / 403、
     /// 404、405、408、415、429）、一切 5xx、非 HTTP 状态类的失败都不是。
     #[test]
@@ -507,6 +646,59 @@ mod tests {
         // 经 `.context` 包一层仍认得（anyhow 的 downcast 穿过 context 层）
         let wrapped = http(400).context("embed memory");
         assert!(is_content_rejection(&wrapped));
+    }
+
+    /// 系统性失败 = 维度与库内不符（类型化的 `VectorDimMismatch`）、鉴权 401 / 403、路径或模型
+    /// 不对 404、限流 429；内容被拒的 400 / 413 / 422、405 / 408 / 415、一切 5xx、空响应、
+    /// 链路错误、「dim 与 vec 长度不符」的字符串错都不是（可能挑内容，照旧逐行）。
+    #[test]
+    fn is_systemic_failure_table() {
+        let http = |code: u16| {
+            anyhow::Error::new(lingtai_llm::HttpStatusError {
+                what: "embeddings failed",
+                status: reqwest::StatusCode::from_u16(code).unwrap(),
+                body: String::new(),
+            })
+        };
+        let dims = || {
+            anyhow::Error::new(lingtai_store::backend::VectorDimMismatch {
+                dim: 3,
+                store_dims: 2,
+            })
+        };
+        for code in [401, 403, 404, 429] {
+            assert!(is_systemic_failure(&http(code)), "{code} 应是系统性失败");
+        }
+        for code in [400, 413, 422, 405, 408, 415, 500, 502, 503, 504] {
+            assert!(
+                !is_systemic_failure(&http(code)),
+                "{code} 不短路：可能挑内容"
+            );
+        }
+        assert!(is_systemic_failure(&dims()));
+        assert!(
+            is_systemic_failure(&dims().context("upsert vector if content")),
+            "经 .context 包一层仍认得"
+        );
+        assert_eq!(
+            dims().to_string(),
+            "vector dim 3 != store dims 2 (dims fixed at open)",
+            "Display 带两个维度"
+        );
+        for e in [
+            anyhow::anyhow!("embeddings response empty for memory x"),
+            anyhow::anyhow!("POST http://x/embeddings: connection refused"),
+            anyhow::anyhow!("vector dim 3 != vec len 2 for memory x"),
+        ] {
+            assert!(!is_systemic_failure(&e), "{e} 不是系统性失败");
+        }
+        // 两个判定互斥：内容被拒的三类不是系统性失败，系统性的四类不是内容被拒
+        for code in [400, 413, 422] {
+            assert!(!is_systemic_failure(&http(code)));
+        }
+        for code in [401, 403, 404, 429] {
+            assert!(!is_content_rejection(&http(code)));
+        }
     }
 
     /// 退避跳轮数：第 1 次失败跳 1 轮、第 2 次 3 轮、第 3 次 7 轮……（`2^fails − 1`），

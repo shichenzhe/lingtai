@@ -169,12 +169,12 @@ async fn pinned_snapshot_rollback_and_as_of() {
             .rollback_memory(&m.id, 1, "human:hjx", None)
             .await
             .unwrap();
-        assert!(!restored.pinned, "[{name}] 回滚到第 1 版：未置顶");
+        assert!(!restored.memory.pinned, "[{name}] 回滚到第 1 版：未置顶");
         let restored = b
             .rollback_memory(&m.id, 2, "human:hjx", None)
             .await
             .unwrap();
-        assert!(restored.pinned, "[{name}] 回滚到第 2 版：置顶还原");
+        assert!(restored.memory.pinned, "[{name}] 回滚到第 2 版：置顶还原");
     }
 }
 

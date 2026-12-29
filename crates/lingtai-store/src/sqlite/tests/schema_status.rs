@@ -434,7 +434,8 @@ fn get_memory_as_of_intervals_and_boundaries() {
     // 回滚前实读行为对照，不以 m4 对照）
     let pre_rollback = s.get_memory_quiet(&m.id).unwrap().unwrap();
     let restored = s.rollback_memory(&m.id, 1, "human:hjx", None).unwrap();
-    assert_eq!(restored.body, "body-v1");
+    assert_eq!(restored.memory.body, "body-v1");
+    assert_eq!(restored.previous, pre_rollback, "前像 = 回滚前实读的那一行");
     let (got, vn) = s
         .get_memory_as_of(&m.id, "2026-03-01T00:00:00.000000005Z")
         .unwrap()

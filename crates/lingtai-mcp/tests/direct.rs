@@ -1393,7 +1393,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         version_no: i64,
         actor: &str,
         expected_latest_version: Option<i64>,
-    ) -> anyhow::Result<lingtai_types::model::Memory> {
+    ) -> anyhow::Result<lingtai_store::backend::RolledBack> {
         lingtai_store::backend::StoreBackend::rollback_memory(
             self.inner.as_ref(),
             id,
@@ -1578,6 +1578,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         vec: &[f32],
         title: Option<&str>,
         body: &str,
+        model_fp: &str,
     ) -> anyhow::Result<bool> {
         lingtai_store::backend::StoreBackend::upsert_vector_if_content(
             self.inner.as_ref(),
@@ -1586,11 +1587,13 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
             vec,
             title,
             body,
+            model_fp,
         )
         .await
     }
-    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
-        lingtai_store::backend::StoreBackend::stale_vector_ids(self.inner.as_ref(), limit).await
+    async fn stale_vector_ids(&self, limit: usize, model_fp: &str) -> anyhow::Result<Vec<String>> {
+        lingtai_store::backend::StoreBackend::stale_vector_ids(self.inner.as_ref(), limit, model_fp)
+            .await
     }
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         lingtai_store::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await

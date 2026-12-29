@@ -263,7 +263,7 @@ impl StoreBackend for SqliteStore {
         version_no: i64,
         actor: &str,
         _expected_latest_version: Option<i64>,
-    ) -> anyhow::Result<Memory> {
+    ) -> anyhow::Result<RolledBack> {
         let store = self.clone();
         let id = id.to_string();
         let actor = actor.to_string();
@@ -785,21 +785,31 @@ impl StoreBackend for SqliteStore {
         vec: &[f32],
         title: Option<&str>,
         body: &str,
+        model_fp: &str,
     ) -> anyhow::Result<bool> {
         let store = self.clone();
         let memory_id = memory_id.to_string();
         let vec = vec.to_vec();
         let title = title.map(str::to_string);
         let body = body.to_string();
+        let model_fp = model_fp.to_string();
         on_blocking_pool(move || {
-            store.upsert_vector_if_content(&memory_id, dim, &vec, title.as_deref(), &body)
+            store.upsert_vector_if_content(
+                &memory_id,
+                dim,
+                &vec,
+                title.as_deref(),
+                &body,
+                &model_fp,
+            )
         })
         .await
     }
 
-    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+    async fn stale_vector_ids(&self, limit: usize, model_fp: &str) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
-        on_blocking_pool(move || store.stale_vector_ids(limit)).await
+        let model_fp = model_fp.to_string();
+        on_blocking_pool(move || store.stale_vector_ids(limit, &model_fp)).await
     }
 
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {

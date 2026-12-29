@@ -333,8 +333,10 @@ impl<'a> MemoryService<'a> {
     }
 
     /// 回滚到指定版本：store 在同一事务里快照旧行、整体覆盖并落 `memories.rolled_back`，
-    /// 成功后同步索引、最后重嵌向量（一律重嵌，失败仅 warn）。期望值 = 调用方声明的链上
-    /// 最新快照号，回滚事务内在行锁之后比对——不符 `Stale`（REST 409）；负数 `Invalid`。
+    /// 成功后同步索引；title / body 变了的回退再重嵌向量（失败仅 warn），没变且这一行有
+    /// 向量行的（纯状态回退）向量仍对得上内容、不打嵌入端点；没有向量行的回退照旧重嵌
+    /// （补上向量）。期望值 = 调用方声明的链上最新快照号，回滚事务内在行锁之后比对——
+    /// 不符 `Stale`（REST 409）；负数 `Invalid`。
     pub async fn rollback_with_expectation(
         &self,
         id: &str,
@@ -352,18 +354,28 @@ impl<'a> MemoryService<'a> {
             ))
             .into());
         }
-        let mem = self
+        let rolled = self
             .store
             .memories()
             .rollback_memory(id, version_no, actor, expected_latest_version)
             .await?;
+        let mem = rolled.memory;
+        // 索引同步不变：状态位可能变了（检索按 status 过滤）
         self.hooks.sync_index(&mem);
-        // 回滚是一次内容写，写后重嵌向量（对称落点：PATCH / edit 提案应用）。
-        // 一律重嵌、不比前后内容——要比就得让 store 把回滚写下的旧快照带出来
-        // （契约扩形），换来的只是 title / body 没变的回退省一次嵌入调用。排在索引
-        // 同步之后：重嵌是这里唯一的外部 I/O（审计事件已在回滚事务里落定；嵌入
-        // 客户端缺省总超时 60 秒），端点挂着时索引一致不受它拖累（见 docs/architecture.md）
-        if let Err(e) = self.hooks.embed_memory(&mem.id).await {
+        // 回滚是一次内容写，写后重嵌向量（对称落点：PATCH / edit 提案应用）。前像是 store
+        // 在事务里读到并快照的那一行：这一行有向量行、title / body 又与回滚后逐字相同 =
+        // 向量仍对得上内容，这一次嵌入调用省掉（纯状态回退——归档行的恢复就是这种）；
+        // 没有向量行的回退（写入时没配 embedder / 当时嵌入失败）照旧重嵌——否则这一行在
+        // 向量检索里不可见，`backfill_secs = 0` 的部署永远不会补。排在索引同步之后：
+        // 重嵌是这里唯一的外部 I/O（审计事件已在回滚事务里落定；嵌入客户端缺省总超时
+        // 60 秒），端点挂着时索引一致不受它拖累（见 docs/architecture.md）
+        if rolled.has_vector
+            && rolled.previous.title == mem.title
+            && rolled.previous.body == mem.body
+        {
+            tracing::debug!(memory_id = %mem.id,
+                "rollback left title/body unchanged and the row has its vector; embedder not called");
+        } else if let Err(e) = self.hooks.embed_memory(&mem.id).await {
             tracing::warn!(memory_id = %mem.id, error = %e,
                 "re-embed after rollback failed; vector stays at the pre-rollback content \
                  until re-embedded (lingtai embed)");

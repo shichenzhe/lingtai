@@ -49,25 +49,28 @@ impl PgStore {
         Ok(())
     }
 
-    /// 向量落库前的两道维度守卫；两个写入口共用。
+    /// 向量落库前的两道维度守卫；两个写入口共用。与 connect 固定维度不符答类型化的
+    /// [`VectorDimMismatch`]（调用方按「系统性失败」短路；是哪一行由调用点的日志字段带出）。
     fn ensure_vector_dim(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
         anyhow::ensure!(
             dim == vec.len(),
             "vector dim {dim} != vec len {} for memory {memory_id}",
             vec.len()
         );
-        anyhow::ensure!(
-            dim == self.dims,
-            "vector dim {dim} != configured dims {} (dims fixed at connect) \
-             for memory {memory_id}",
-            self.dims
-        );
+        if dim != self.dims {
+            return Err(VectorDimMismatch {
+                dim,
+                store_dims: self.dims,
+            }
+            .into());
+        }
         Ok(())
     }
 
-    /// 带内容哈希的条件写（契约语义见 `StoreBackend::upsert_vector_if_content`）：
-    /// 单句 `INSERT … SELECT … WHERE EXISTS (该行此刻的 title / body 逐字相同——比较走
-    /// 库缺省的确定性 collation，即字节相同) ON CONFLICT`，影响行数 > 0 即写入；否则零行、`false`。
+    /// 带内容哈希（嵌入模型指纹 + 内容）的条件写（契约语义见
+    /// `StoreBackend::upsert_vector_if_content`）：单句 `INSERT … SELECT … WHERE EXISTS
+    /// (该行此刻的 title / body 逐字相同——比较走库缺省的确定性 collation，即字节相同)
+    /// ON CONFLICT`，影响行数 > 0 即写入；否则零行、`false`。
     pub(crate) async fn upsert_vector_if_content(
         &self,
         memory_id: &str,
@@ -75,6 +78,7 @@ impl PgStore {
         vec: &[f32],
         title: Option<&str>,
         body: &str,
+        model_fp: &str,
     ) -> anyhow::Result<bool> {
         self.ensure_vector_dim(memory_id, dim, vec)?;
         let res = sqlx::query(
@@ -91,7 +95,7 @@ impl PgStore {
         .bind(memory_id)
         .bind(dim as i64)
         .bind(vec_to_pg_text(vec))
-        .bind(crate::backend::content_hash(title, body))
+        .bind(crate::backend::content_hash_for(model_fp, title, body))
         .bind(title)
         .bind(body)
         .execute(&self.pool)
@@ -101,9 +105,14 @@ impl PgStore {
     }
 
     /// 掉队的向量行（契约语义见 `StoreBackend::stale_vector_ids`）：哈希在库内算
-    /// ——SQL 镜像 `content_hash` 的算式（标题 + 两个换行 + 正文 的 sha256 hex），
-    /// 正文不出库；两侧逐字节一致由矩阵用例锁（`dual_tests/vector_hash.rs`）。
-    pub(crate) async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+    /// ——SQL 镜像两个候选：`content_hash_for`（指纹 + 换行 + 标题 + 两个换行 + 正文）与存量
+    /// 形态 `content_hash`（标题 + 两个换行 + 正文），各取 sha256 hex，正文不出库；存的哈希
+    /// 两个都不是才掉队。两侧逐字节一致由矩阵用例锁（`dual_tests/vector_hash.rs`）。
+    pub(crate) async fn stale_vector_ids(
+        &self,
+        limit: usize,
+        model_fp: &str,
+    ) -> anyhow::Result<Vec<String>> {
         // `usize::MAX` 是「不设上限」的惯用写法：钳到 i64 才能当 LIMIT 绑定
         let limit = limit.min(i64::MAX as usize);
         sqlx::query_scalar(
@@ -114,10 +123,16 @@ impl PgStore {
                    sha256(convert_to(
                        coalesce(m.title, '') || chr(10) || chr(10) || m.body, 'UTF8')),
                    'hex')
+               AND mv.content_hash <> encode(
+                   sha256(convert_to(
+                       $2 || chr(10) || coalesce(m.title, '') || chr(10) || chr(10) || m.body,
+                       'UTF8')),
+                   'hex')
              ORDER BY mv.memory_id ASC
              LIMIT $1",
         )
         .bind(limit as i64)
+        .bind(model_fp)
         .fetch_all(&self.pool)
         .await
         .context("scan stale vectors")

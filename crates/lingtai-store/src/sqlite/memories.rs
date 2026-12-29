@@ -469,14 +469,15 @@ impl SqliteStore {
 
     /// 回滚到指定版本：读目标快照（缺失 → NotFound）→ 快照当前行 → 整体覆盖（含 status）→
     /// 落 `memories.rolled_back`。期望值过期 → Stale、已应用的提案行要离开归档态 →
-    /// IllegalTransition：都在写回之前判，事务随早退回滚；语义见 trait 文档。
+    /// IllegalTransition：都在写回之前判，事务随早退回滚；语义见 trait 文档。返回回滚后的
+    /// 行、事务内被快照的旧行（同一份）与这一行有没有向量行。
     pub(crate) fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
         expected_latest_version: Option<i64>,
-    ) -> anyhow::Result<Memory> {
+    ) -> anyhow::Result<RolledBack> {
         let now = now_rfc3339();
         let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -558,8 +559,23 @@ impl SqliteStore {
             ],
         )
         .context("insert memories.rolled_back")?;
+        // 向量不随回滚变，读在事务里哪一步都一样：vec0 虚表按 memory_id 等值取（与写形态
+        // `UPDATE mem_vec … WHERE memory_id = ?1` 同一条访问路径）
+        let has_vector = tx
+            .query_row(
+                "SELECT memory_id FROM mem_vec WHERE memory_id = ?1",
+                params![id],
+                |_r| Ok(()),
+            )
+            .optional()
+            .context("check vector row for rollback")?
+            .is_some();
         tx.commit()?;
-        Ok(updated)
+        Ok(RolledBack {
+            memory: updated,
+            previous: snapshotted.memory,
+            has_vector,
+        })
     }
 
     /// edit 提案：单事务——读目标 → 校验（active /
@@ -1125,11 +1141,13 @@ pub(crate) fn chain_has_applied_snapshot(
 }
 
 /// [`snapshot_old_version`] 的返回：被快照旧行的状态、这次写入的快照号、旧行是否带提案指针
-/// ——回滚事务的前置条件与终局守卫据以判定，其余调用点不取值。
+/// ——回滚事务的前置条件与终局守卫据以判定，其余调用点不取值；`memory` 是被快照的旧行本体
+/// （回滚把它带出事务当 `previous`）。
 pub(crate) struct Snapshoted {
     pub(crate) status: MemoryStatus,
     pub(crate) version_no: i64,
     pub(crate) is_proposal: bool,
+    pub(crate) memory: Memory,
 }
 
 /// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。
@@ -1158,10 +1176,14 @@ pub(super) fn snapshot_old_version(
             now
         ],
     )?;
+    // 状态与提案位先从旧行取出来（MemoryStatus 不是 Copy），旧行本体整份带出
+    let status = old.status.clone();
+    let is_proposal = lingtai_types::model::proposal_kind_of(&old.sources).is_some();
     Ok(Snapshoted {
-        status: old.status,
+        status,
         version_no,
-        is_proposal: lingtai_types::model::proposal_kind_of(&old.sources).is_some(),
+        is_proposal,
+        memory: old,
     })
 }
 

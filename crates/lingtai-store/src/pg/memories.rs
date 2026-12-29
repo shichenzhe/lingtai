@@ -443,14 +443,15 @@ impl PgStore {
 
     /// 回滚到指定版本：读目标快照（缺失 → NotFound）→ 快照当前行 → 整体覆盖（含 status）→
     /// 落 `memories.rolled_back`。期望值过期 → Stale、已应用的提案行要离开归档态 →
-    /// IllegalTransition：都在行锁之后判，事务随早退回滚；语义见 trait 文档。
+    /// IllegalTransition：都在行锁之后判，事务随早退回滚；语义见 trait 文档。返回回滚后的
+    /// 行、事务内被快照的旧行（同一份）与这一行有没有向量行。
     pub(crate) async fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
         expected_latest_version: Option<i64>,
-    ) -> anyhow::Result<Memory> {
+    ) -> anyhow::Result<RolledBack> {
         // 事件写序锁罩「ULID 生成 → 事务提交」整窗（同 fire / ack：事务内 INSERT events
         // 的路径漏投窗口同形）；锁取在 begin 前、commit 后随 guard 释放
         let _wl = self.event_write_lock.lock().await;
@@ -555,8 +556,20 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .context("insert memories.rolled_back")?;
+        // 向量不随回滚变，读在事务里哪一步都一样：一条存在性查询
+        let has_vector = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM memory_vectors WHERE memory_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("check vector row for rollback")?;
         tx.commit().await.context("commit rollback")?;
-        Ok(updated)
+        Ok(RolledBack {
+            memory: updated,
+            previous: snapshotted.memory,
+            has_vector,
+        })
     }
 
     /// edit 提案——SQLite 版逐步等价：单事务校验链（读目标
@@ -1271,10 +1284,14 @@ pub(super) async fn snapshot_old_version(
     .execute(&mut **tx)
     .await
     .context("insert version snapshot")?;
+    // 状态与提案位先从旧行取出来（MemoryStatus 不是 Copy），旧行本体整份带出
+    let status = old.status.clone();
+    let is_proposal = lingtai_types::model::proposal_kind_of(&old.sources).is_some();
     Ok(Snapshoted {
-        status: old.status,
+        status,
         version_no,
-        is_proposal: lingtai_types::model::proposal_kind_of(&old.sources).is_some(),
+        is_proposal,
+        memory: old,
     })
 }
 

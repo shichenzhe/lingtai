@@ -141,7 +141,7 @@ impl StoreBackend for PgStore {
         version_no: i64,
         actor: &str,
         _expected_latest_version: Option<i64>,
-    ) -> anyhow::Result<Memory> {
+    ) -> anyhow::Result<RolledBack> {
         self.rollback_memory(id, version_no, actor, _expected_latest_version)
             .await
     }
@@ -537,13 +537,14 @@ impl StoreBackend for PgStore {
         vec: &[f32],
         title: Option<&str>,
         body: &str,
+        model_fp: &str,
     ) -> anyhow::Result<bool> {
-        self.upsert_vector_if_content(memory_id, dim, vec, title, body)
+        self.upsert_vector_if_content(memory_id, dim, vec, title, body, model_fp)
             .await
     }
 
-    async fn stale_vector_ids(&self, limit: usize) -> anyhow::Result<Vec<String>> {
-        self.stale_vector_ids(limit).await
+    async fn stale_vector_ids(&self, limit: usize, model_fp: &str) -> anyhow::Result<Vec<String>> {
+        self.stale_vector_ids(limit, model_fp).await
     }
 
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {

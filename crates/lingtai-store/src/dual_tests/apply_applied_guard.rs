@@ -308,7 +308,7 @@ async fn a_restored_rejected_proposal_still_applies() {
             .await
             .unwrap_or_else(|e| panic!("[{name}] 未应用过的提案行可以恢复：{e:#}"));
         assert_eq!(
-            restored.status,
+            restored.memory.status,
             MemoryStatus::Pending,
             "[{name}] 夹具：提案行回到在途"
         );

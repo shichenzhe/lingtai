@@ -94,6 +94,10 @@ pub struct BackfillReport {
     /// 另一次回填 / 强制重嵌在本进程内在飞，本次没跑：计数全 0，
     /// 强制重嵌的游标原样回传。
     pub busy: bool,
+    /// 本轮没跑完就返回了：系统性失败短路（不挑内容的失败试到第一行就停）或连续
+    /// 失败刹车（整轮连续 5 次非「内容被拒」的失败）——余下的缺行 / 掉队扫描 /
+    /// 会话段都没试、不记账，下一轮照常。跑完整轮是 false；强制重嵌不短路，恒 false。
+    pub aborted: bool,
 }
 
 /// 强制重嵌一步的产物（[`SearchEngine::reembed_step`]）：本步的报告 +
@@ -715,8 +719,9 @@ impl SearchEngine {
     }
 
     /// 取 title+\n\n+body 嵌入并 [`StoreBackend::upsert_vector_if_content`]（取行走静默读
-    /// ——重嵌是维护性读，不触 `last_accessed_at`）。embedder 为 `None` 时 `Ok(None)` 空转；
-    /// LLM 失败返回 `Err`（调用方 warn 降级——save 永不因嵌入失败而失败）。
+    /// ——重嵌是维护性读，不触 `last_accessed_at`；记下的内容哈希带 embedder 的指纹）。
+    /// embedder 为 `None` 时 `Ok(None)` 空转；LLM 失败返回 `Err`（调用方 warn 降级——save
+    /// 永不因嵌入失败而失败）。
     pub async fn embed_memory_written(&self, id: &str) -> anyhow::Result<Option<bool>> {
         let embedder = self.embedder.read().unwrap().clone();
         let Some(embedder) = embedder else {
@@ -741,7 +746,14 @@ impl SearchEngine {
         // 重嵌才是正解；它也失败的话，回填按内容哈希把这一行找回来）
         self.store
             .vectors()
-            .upsert_vector_if_content(id, vec.len(), &vec, m.title.as_deref(), &m.body)
+            .upsert_vector_if_content(
+                id,
+                vec.len(),
+                &vec,
+                m.title.as_deref(),
+                &m.body,
+                &embedder.0.fingerprint(),
+            )
             .await
             .map(Some)
     }

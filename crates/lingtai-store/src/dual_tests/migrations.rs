@@ -1612,6 +1612,9 @@ fn schema_versions_pinned() {
     );
 }
 
+/// 测试用的嵌入模型指纹（向量哈希契约面要它；这两条用例不验指纹语义）。
+const VECTOR_FP: &str = "http://127.0.0.1:11434/v1|bge-m3";
+
 /// v32 结构自愈（PG 臂）：版本账已记 32 但 `memory_vectors.content_hash` 被 DROP
 /// → 重连探针重放补列（全 NULL——存量向量按无哈希处理）；版本账不动、不重复记账。
 #[tokio::test]
@@ -1630,9 +1633,16 @@ async fn pg_self_heals_dropped_content_hash() {
         v.status = MemoryStatus::Active;
         let m = s.add_memory(&v).await.unwrap();
         assert!(
-            s.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
-                .await
-                .unwrap()
+            s.upsert_vector_if_content(
+                &m.id,
+                2,
+                &[0.6, 0.8],
+                m.title.as_deref(),
+                &m.body,
+                VECTOR_FP
+            )
+            .await
+            .unwrap()
         );
         sqlx::query("ALTER TABLE memory_vectors DROP COLUMN content_hash")
             .execute(&s.pool)
@@ -1651,7 +1661,7 @@ async fn pg_self_heals_dropped_content_hash() {
     assert_eq!(hashes.len(), 1, "存量向量行还在");
     assert_eq!(hashes[0], None, "补列全 NULL：存量向量按无哈希处理");
     assert!(
-        s2.stale_vector_ids(10).await.unwrap().is_empty(),
+        s2.stale_vector_ids(10, VECTOR_FP).await.unwrap().is_empty(),
         "无哈希的行不进掉队扫描"
     );
     let ver_row = sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
@@ -1671,9 +1681,16 @@ async fn pg_self_heals_dropped_content_hash() {
         .unwrap()
         .expect("记忆行还在");
     assert!(
-        s2.upsert_vector_if_content(&m.id, 2, &[0.6, 0.8], m.title.as_deref(), &m.body)
-            .await
-            .unwrap()
+        s2.upsert_vector_if_content(
+            &m.id,
+            2,
+            &[0.6, 0.8],
+            m.title.as_deref(),
+            &m.body,
+            VECTOR_FP
+        )
+        .await
+        .unwrap()
     );
 }
 
@@ -1761,7 +1778,7 @@ async fn pg_v31_recipe_body(dsn: &str) -> Result<(), String> {
         return Err(format!("升级前的向量行应还在且不带哈希（实得 {hashes:?}）"));
     }
     let stale = s2
-        .stale_vector_ids(10)
+        .stale_vector_ids(10, VECTOR_FP)
         .await
         .map_err(|e| format!("掉队扫描：{e:#}"))?;
     if !stale.is_empty() {

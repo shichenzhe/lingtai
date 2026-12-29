@@ -2651,6 +2651,7 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
     assert_eq!(v["errors"], 0);
     assert_eq!(v["stale"], 0, "无掉队行：stale 为 0");
     assert_eq!(v["skipped"], 0, "无跳过：skipped 为 0");
+    assert_eq!(v["aborted"], false, "跑完整轮：aborted 为 false（键在场）");
     assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 3);
 
     // 幂等：再跑 → embedded=0；?batch=2 参数可用；坏 batch → 4xx
@@ -2972,9 +2973,10 @@ async fn embed_backfill_rest_round_clears_the_backoff_account() {
         (
             v["embedded"].as_u64(),
             v["errors"].as_u64(),
-            v["backoff"].as_u64()
+            v["backoff"].as_u64(),
+            v["aborted"].as_bool()
         ),
-        (Some(1), Some(1), Some(0)),
+        (Some(1), Some(1), Some(0), Some(false)),
         "{v}"
     );
 
@@ -3439,9 +3441,10 @@ async fn upsert_by_source_reembed_does_not_touch_recency() {
     server.verify().await;
 }
 
-/// 回滚后一律重嵌（规格 2026-12-22-rollback-reembed §四）：save → PATCH 之后回滚到
+/// 回滚后重嵌（规格 2026-12-22-rollback-reembed §四）：save → PATCH 之后回滚到
 /// 改动前的快照——嵌入端点的末次入参是回退后的正文、库内向量换成它的；纯状态回退
-/// 也调恰一次、向量不变；端点 500 时回滚仍 200（失败只告警），向量留在回退前的。
+/// 不打嵌入端点、向量不变（store 带回前像，title / body 没变就省掉这一次调用）；端点
+/// 500 时回滚仍 200（失败只告警），向量留在回退前的。
 #[tokio::test]
 async fn rollback_reembeds_over_rest() {
     /// 「按正文算向量」并按调用顺序记下每次入参的嵌入端点（失败臂也记）；
@@ -3574,7 +3577,7 @@ async fn rollback_reembeds_over_rest() {
     );
     assert_eq!(vector_of(&lt, &id).await, first, "库内向量换回第一版的");
 
-    // 纯状态回退（归档 → 回滚到归档前的快照）：一律重嵌——也调恰一次，向量不变
+    // 纯状态回退（归档 → 回滚到归档前的快照）：title / body 没变——嵌入端点零调用，向量不变
     req_json(
         &app,
         "POST",
@@ -3587,7 +3590,11 @@ async fn rollback_reembeds_over_rest() {
     let resp = rollback_to_latest(&app, &id, None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(json_body(resp).await["status"], "active", "归档行已恢复");
-    assert_eq!(emb.inputs(), ["第一版正文内容"], "纯状态回退也重嵌恰一次");
+    assert!(
+        emb.inputs().is_empty(),
+        "纯状态回退不打嵌入端点（实得 {:?}）",
+        emb.inputs()
+    );
     assert_eq!(vector_of(&lt, &id).await, first, "纯状态回退：向量不变");
 
     // 端点 500：PATCH 与回滚都不因嵌入失败而失败，向量留在库里现有的那一条

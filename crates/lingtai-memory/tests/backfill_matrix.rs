@@ -4,33 +4,48 @@
 //! lingtai-store 的 dual_tests 逐条双后端验过）；这里验的是整条链在两后端
 //! 上读数一致。逐行断言都带后端名，红了直接看得出是哪一臂。
 //! 另有编排面的两条进程内状态：毒行按轮退避（嵌入恒失败的行按失败次数跳轮）
-//! 与回填的单飞（同一时刻只跑一次）。
+//! 与回填的单飞（同一时刻只跑一次）；换模型的自愈（向量哈希带嵌入模型指纹）与
+//! 系统性失败的短路（不挑内容的失败本轮只试一行）。
 
 use lingtai_llm::EmbedCfg;
 use lingtai_memory::Lingtai;
 use lingtai_search::engine::BackfillReport;
 use lingtai_search::vector::Embedder;
-use lingtai_store::test_support::harness;
+use lingtai_store::backend::content_hash;
+use lingtai_store::test_support::{harness, set_vector_hash_raw};
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
 
 fn embedder_for(base: &str) -> Embedder {
-    Embedder::new(&EmbedCfg {
+    embedder_with_model(base, "test-embed-model")
+}
+
+/// 同一个端点、另一个模型名的一份配置——指纹随之不同（带指纹的向量在它之下全部掉队）。
+fn cfg_with_model(base: &str, model: &str) -> EmbedCfg {
+    EmbedCfg {
         base_url: base.to_string(),
-        model: "test-embed-model".to_string(),
+        model: model.to_string(),
         api_key: None,
         dims: None,
         query_prefix: None,
         timeout_secs: None,
-    })
-    .unwrap()
+    }
+}
+
+fn embedder_with_model(base: &str, model: &str) -> Embedder {
+    Embedder::new(&cfg_with_model(base, model)).unwrap()
+}
+
+/// [`embedder_for`] 那份配置的嵌入模型指纹（确定：同配置同指纹）——直调向量哈希契约面时传它。
+fn fingerprint_of(base: &str) -> String {
+    embedder_for(base).0.fingerprint()
 }
 
 /// 「任意文本恒回 `[0.9, 0.1]`」的旧模型。
@@ -85,15 +100,20 @@ fn matrix_embed_text(i: usize) -> String {
 
 /// 「按输入文本分流」的嵌入端点：`poison` 集合命中的输入恒回 400（毒行——内容被
 /// 端点拒的那种：只有 4xx 里与内容有关的那几类才记账退避），`outage` 打开时对
-/// 所有输入回 500（端点宕机 / 5xx——每轮照旧重试、不进退避），其余回 `[0.9, 0.1]`；
-/// `hold_ms` 大于零时扣住应答（单飞那一支）；`texts` 按序记下每次请求的输入文本
-/// （失败臂也记）。
+/// 所有输入回 500（端点宕机 / 5xx——每轮照旧重试、不进退避），其余回 `[0.9, 0.1]`
+/// （`wide` 打开时回三维——维度与库不符的那一支）；`hold_ms` 大于零时扣住应答（单飞
+/// 那一支）；`texts` 按序记下每次请求的输入文本（失败臂也记）。`exempt` 是宕机期间的
+/// 例外（命中的输入照常 200——连续失败刹车「中途成功清零」那一条）；`forced_status` 非零
+/// 时对一切输入恒回那个状态码（401 那一支：鉴权不对是系统性失败）。
 #[derive(Clone, Debug, Default)]
 struct RoutedEmbeddings {
     texts: Arc<Mutex<Vec<String>>>,
     poison: Arc<Mutex<HashSet<String>>>,
     outage: Arc<AtomicBool>,
+    wide: Arc<AtomicBool>,
     hold_ms: Arc<AtomicU64>,
+    exempt: Arc<Mutex<HashSet<String>>>,
+    forced_status: Arc<AtomicU16>,
 }
 
 impl RoutedEmbeddings {
@@ -106,11 +126,33 @@ impl RoutedEmbeddings {
         self.texts.lock().unwrap().clear();
         self.poison.lock().unwrap().clear();
         self.outage.store(false, Ordering::SeqCst);
+        self.wide.store(false, Ordering::SeqCst);
         self.hold_ms.store(0, Ordering::SeqCst);
+        self.exempt.lock().unwrap().clear();
+        self.forced_status.store(0, Ordering::SeqCst);
+    }
+
+    /// 宕机期间的例外：`text` 这一份输入照常 200。
+    fn set_exempt(&self, text: &str, on: bool) {
+        let mut exempt = self.exempt.lock().unwrap();
+        if on {
+            exempt.insert(text.to_string());
+        } else {
+            exempt.remove(text);
+        }
+    }
+
+    /// 对一切输入恒回这个状态码（0 = 关）。
+    fn force_status(&self, status: u16) {
+        self.forced_status.store(status, Ordering::SeqCst);
     }
 
     fn set_outage(&self, on: bool) {
         self.outage.store(on, Ordering::SeqCst);
+    }
+
+    fn set_wide(&self, on: bool) {
+        self.wide.store(on, Ordering::SeqCst);
     }
 
     fn set_poison(&self, text: &str, on: bool) {
@@ -138,18 +180,60 @@ impl Respond for RoutedEmbeddings {
         // 先读扣住时长再记请求：测试线程见到记录之后再改扣住时长，不影响这一条
         let hold_ms = self.hold_ms.load(Ordering::SeqCst);
         self.texts.lock().unwrap().push(text.clone());
-        if self.outage.load(Ordering::SeqCst) {
+        let forced = self.forced_status.load(Ordering::SeqCst);
+        if forced != 0 {
+            return ResponseTemplate::new(forced);
+        }
+        if self.outage.load(Ordering::SeqCst) && !self.exempt.lock().unwrap().contains(&text) {
             return ResponseTemplate::new(500);
         }
         if self.poison.lock().unwrap().contains(&text) {
             return ResponseTemplate::new(400);
         }
+        let vector = if self.wide.load(Ordering::SeqCst) {
+            vec![0.9, 0.1, 0.5]
+        } else {
+            vec![0.9, 0.1]
+        };
         ResponseTemplate::new(200)
             .set_body_json(json!({
-                "data": [{"index": 0, "embedding": [0.9, 0.1]}]
+                "data": [{"index": 0, "embedding": vector}]
             }))
             .set_delay(Duration::from_millis(hold_ms))
     }
+}
+
+/// 告警捕获缓冲（proposals.rs / mcp / serve 测试同款 fmt writer）。
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 该行库内的向量；没有向量行时返回空向量。
+async fn vector_of(lt: &Lingtai, id: &str) -> Vec<f32> {
+    lt.store
+        .get_all_vectors()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(v_id, _, _)| v_id == id)
+        .map(|(_, _, v)| v)
+        .unwrap_or_default()
 }
 
 async fn mount_routed(emb: &RoutedEmbeddings) -> MockServer {
@@ -187,8 +271,9 @@ async fn wait_until_held<F: std::future::Future>(
     }
 }
 /// 缺行回填补齐记忆与活段（不可信段、PDF 分块键段不补）、幂等；缺行回填
-/// 不动没掉队的已有向量；强制重嵌按 batch 分步、游标续跑到尾恰好全库不重不漏，
-/// 向量被新模型覆盖；全程不留占位行。
+/// 不动没掉队的已有向量，换了模型则把带指纹的记忆向量按指纹掉队重算（段向量不在
+/// 其中）；强制重嵌按 batch 分步、游标续跑到尾恰好全库不重不漏，向量被新模型覆盖；
+/// 全程不留占位行。
 #[tokio::test]
 async fn backfill_and_reembed_matrix_across_backends() {
     let h = harness().await;
@@ -298,7 +383,8 @@ async fn backfill_and_reembed_matrix_across_backends() {
             "[{name}] 再跑回填零嵌入"
         );
 
-        // 新模型：缺行回填对已有向量的行无能为力（零调用）
+        // 新模型（另一个端点 = 另一个指纹）：带指纹的三条记忆向量按指纹掉队、缺行回填重算
+        // 它们；会话段没有哈希，不在这个自愈里。同一模型再扫：零掉队、零调用
         let server = MockServer::start().await;
         let calls = CountingEmbeddings(Arc::new(AtomicUsize::new(0)));
         Mock::given(method("POST"))
@@ -309,11 +395,37 @@ async fn backfill_and_reembed_matrix_across_backends() {
         lt.set_embedder(Some(embedder_for(&server.uri())));
         let rep = lt.backfill_embeddings(1).await.unwrap();
         assert_eq!(
-            (rep.embedded, rep.segments_embedded),
-            (0, 0),
-            "[{name}] 缺行回填不重嵌已有向量"
+            (rep.embedded, rep.stale, rep.errors, rep.segments_embedded),
+            (3, 3, 0, 0),
+            "[{name}] 换模型：带指纹的记忆向量全部掉队并重算；段向量不在这个自愈里（实得 {:?}）",
+            rep
         );
-        assert_eq!(calls.0.load(Ordering::SeqCst), 0, "[{name}]");
+        assert_eq!(
+            calls.0.load(Ordering::SeqCst),
+            3,
+            "[{name}] 三条记忆各恰一次"
+        );
+        let mut vals: Vec<Vec<f32>> = lt
+            .store
+            .get_all_vectors()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, v)| v)
+            .collect();
+        vals.sort_by(|a, c| a.partial_cmp(c).unwrap());
+        assert_eq!(
+            vals,
+            vec![vec![0.01, 0.5], vec![0.02, 0.5], vec![0.03, 0.5]],
+            "[{name}] 记忆向量已是新模型的（前三次调用）"
+        );
+        let again = lt.backfill_embeddings(1).await.unwrap();
+        assert_eq!(
+            again,
+            BackfillReport::default(),
+            "[{name}] 同一模型再跑：零条目"
+        );
+        assert_eq!(calls.0.load(Ordering::SeqCst), 3, "[{name}] 没再打端点");
 
         // 强制重嵌（batch=2）游标续跑到尾
         let mut cursor: Option<String> = None;
@@ -342,8 +454,8 @@ async fn backfill_and_reembed_matrix_across_backends() {
         assert_eq!((mem_total, seg_total), (3, 3), "[{name}] 全库不重不漏");
         assert_eq!(
             calls.0.load(Ordering::SeqCst),
-            6,
-            "[{name}] 每个可入索引的行恰好嵌一次"
+            9,
+            "[{name}] 记忆三行再过一遍 + 每个可入索引的段恰一次（前三条是上面那次自愈）"
         );
         let mut vals: Vec<Vec<f32>> = lt
             .store
@@ -356,11 +468,11 @@ async fn backfill_and_reembed_matrix_across_backends() {
         vals.sort_by(|a, c| a.partial_cmp(c).unwrap());
         assert_eq!(
             vals,
-            vec![vec![0.01, 0.5], vec![0.02, 0.5], vec![0.03, 0.5]],
-            "[{name}] 记忆向量被新模型覆盖（前三次调用）"
+            vec![vec![0.04, 0.5], vec![0.05, 0.5], vec![0.06, 0.5]],
+            "[{name}] 记忆向量被强制重嵌再覆盖一遍（第 4–6 次调用）"
         );
         for (i, id) in live.iter().enumerate() {
-            let n = (4 + i) as f32 / 100.0;
+            let n = (7 + i) as f32 / 100.0;
             let top = lt
                 .store
                 .transcript_knn(&[n, 0.5], 1, "o1", None)
@@ -370,7 +482,7 @@ async fn backfill_and_reembed_matrix_across_backends() {
                 top[0].0,
                 *id,
                 "[{name}] 段向量被新模型覆盖（第 {} 次调用）",
-                4 + i
+                7 + i
             );
         }
 
@@ -504,6 +616,7 @@ async fn poison_rows_back_off_per_round_across_backends() {
                     &[0.9, 0.1],
                     Some("矩阵记忆7"),
                     "矩阵正文编号 7，各不相同",
+                    &fingerprint_of(&server.uri()),
                 )
                 .await
                 .unwrap(),
@@ -515,7 +628,10 @@ async fn poison_rows_back_off_per_round_across_backends() {
             .unwrap();
         let stale_poison = matrix_embed_text(8);
         assert_eq!(
-            lt.store.stale_vector_ids(10).await.unwrap(),
+            lt.store
+                .stale_vector_ids(10, &fingerprint_of(&server.uri()))
+                .await
+                .unwrap(),
             vec![stale.clone()],
             "[{name}] 夹具前提：该行掉队"
         );
@@ -578,7 +694,11 @@ async fn poison_rows_back_off_per_round_across_backends() {
         );
         assert_eq!(emb.texts().len(), hits + 4, "[{name}] 两行各重试一次即成功");
         assert!(
-            lt.store.stale_vector_ids(10).await.unwrap().is_empty(),
+            lt.store
+                .stale_vector_ids(10, &fingerprint_of(&server.uri()))
+                .await
+                .unwrap()
+                .is_empty(),
             "[{name}] 掉队行已重算"
         );
 
@@ -960,5 +1080,655 @@ async fn swapping_the_embedder_clears_the_backoff_account_across_backends() {
             "[{name}] 新端点恰收到这一行"
         );
         assert_eq!(emb.texts().len(), 2, "[{name}] 旧端点只收到失败的那两次");
+    }
+}
+
+/// 两行夹具：`(id, 嵌入文本)` 按 id 升序——回填按 id 升序试行，掉队扫描也按 id 升序列出。
+async fn two_rows(lt: &Lingtai) -> Vec<(String, String)> {
+    n_rows(lt, 2).await
+}
+
+/// `n` 行夹具（[`two_rows`] 的一般形）：`(id, 嵌入文本)` 按 id 升序。
+async fn n_rows(lt: &Lingtai, n: usize) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for i in 0..n {
+        let id = lt.add(matrix_memory(i)).await.unwrap().id;
+        rows.push((id, matrix_embed_text(i)));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+/// 直调一回回填并捕获这一回的日志（线程局部默认 subscriber：直调在本线程 poll，warn
+/// 必经捕获面；不装全局，免全套件并行串扰）。
+async fn backfill_capturing_log(lt: &Lingtai, batch: usize) -> (BackfillReport, String) {
+    let buf = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let r = {
+        let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(sub));
+        lt.backfill_embeddings(batch).await.unwrap()
+    };
+    (r, String::from_utf8(buf.0.lock().unwrap().clone()).unwrap())
+}
+
+/// 日志里刹车那一条 warn（按消息里的固定短语认）；`(条数, 第一条)`。
+fn brake_warns(log: &str) -> (usize, Option<String>) {
+    let lines: Vec<String> = log
+        .lines()
+        .filter(|l| l.contains("consecutive failures this round"))
+        .map(str::to_string)
+        .collect();
+    let first = lines.first().cloned();
+    (lines.len(), first)
+}
+
+/// 日志里 `WARN` 级别的行数（per-row 的 warn 加刹车那一条）。
+fn warn_lines(log: &str) -> usize {
+    log.lines().filter(|l| l.contains(" WARN ")).count()
+}
+
+/// `n` 条没有向量的活段（没有 embedder 时采集）：`id` 按 id 升序，`content` 是
+/// 段的嵌入文本（文档侧口径：`content` 原样）。
+async fn n_segments(lt: &Lingtai, n: usize) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        let sid = format!("s-{i:02}");
+        let nt = NewTranscript {
+            owner: "o1".into(),
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: sid.clone(),
+            agent: "claude-code".into(),
+            content: format!("刹车段正文 {sid}"),
+            untrusted: false,
+        };
+        let t = lt.capture_transcript(&nt).await.unwrap().record;
+        out.push((t.id, t.content));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 换模型自愈：同一批行用指纹 A 的桩回填后，换成指纹 B 的桩再回填 → 带指纹的行全部重算
+/// 一遍（`stale` 与 `embedded` 的读数，向量换成 B 的），第三回用 B 再扫 → 零掉队、零调用；
+/// 存量行（升级前的旧算法哈希，直改哈希列造出）不被这个自愈重算——它只认内容（矩阵）。
+#[tokio::test]
+async fn a_model_change_recomputes_fingerprinted_vectors_but_not_legacy_ones_across_backends() {
+    let h = harness().await;
+    let server_a = old_model().await;
+    let server_b = MockServer::start().await;
+    let counter_b = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(CountingEmbeddings(counter_b.clone()))
+        .mount(&server_b)
+        .await;
+    let (fp_a, fp_b) = (
+        fingerprint_of(&server_a.uri()),
+        fingerprint_of(&server_b.uri()),
+    );
+    assert_ne!(fp_a, fp_b, "夹具自检：两个端点的指纹不同");
+    for (name, b) in &h.cases {
+        counter_b.store(0, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        let rows = two_rows(&lt).await;
+        let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
+
+        // 用 A 回填：两行带上 A 指纹的向量
+        lt.set_embedder(Some(embedder_for(&server_a.uri())));
+        let r1 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (r1.embedded, r1.stale, r1.errors),
+            (2, 0, 0),
+            "[{name}] 夹具前提：两行用 A 回填（实得 {:?}）",
+            r1
+        );
+        // 存量行（回填之后才建，不经它）：先带指纹写种出向量行，再把哈希列直改成旧算法的值
+        // = 升级前写入的行
+        let legacy = lt.add(matrix_memory(5)).await.unwrap().id;
+        let legacy_vec = [0.1, 0.9];
+        assert!(
+            lt.store
+                .upsert_vector_if_content(
+                    &legacy,
+                    2,
+                    &legacy_vec,
+                    Some("矩阵记忆5"),
+                    "矩阵正文编号 5，各不相同",
+                    &fp_a,
+                )
+                .await
+                .unwrap(),
+            "[{name}] 夹具前提：存量行先有向量"
+        );
+        set_vector_hash_raw(
+            b,
+            h._dir.path(),
+            &legacy,
+            &content_hash(Some("矩阵记忆5"), "矩阵正文编号 5，各不相同"),
+        )
+        .await;
+        assert!(
+            lt.store
+                .stale_vector_ids(10, &fp_a)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] 夹具前提：换模型之前没有掉队行"
+        );
+        assert_eq!(
+            lt.store.stale_vector_ids(10, &fp_b).await.unwrap(),
+            ids,
+            "[{name}] 用 B 扫：恰是带 A 指纹的两行掉队，存量行不在其中"
+        );
+
+        // 换成 B：两行全部重算，存量行不碰
+        lt.set_embedder(Some(embedder_for(&server_b.uri())));
+        let r2 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (r2.stale, r2.embedded, r2.errors, r2.skipped, r2.backoff),
+            (2, 2, 0, 0, 0),
+            "[{name}] 换模型：带指纹的两行全部重算（实得 {:?}）",
+            r2
+        );
+        assert_eq!(
+            counter_b.load(Ordering::SeqCst),
+            2,
+            "[{name}] 新端点恰收到这两行"
+        );
+        let mut recomputed = Vec::new();
+        for id in &ids {
+            recomputed.push(vector_of(&lt, id).await);
+        }
+        recomputed.sort_by(|a, c| a.partial_cmp(c).unwrap());
+        assert_eq!(
+            recomputed,
+            vec![vec![0.01, 0.5], vec![0.02, 0.5]],
+            "[{name}] 两行的向量换成 B 的"
+        );
+        assert_eq!(
+            vector_of(&lt, &legacy).await,
+            legacy_vec,
+            "[{name}] 存量行不被这个自愈重算：向量不动"
+        );
+        assert!(
+            lt.store
+                .stale_vector_ids(10, &fp_b)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] 用 B 再扫：零掉队"
+        );
+
+        // 第三回用 B 再扫：零掉队、零调用
+        let r3 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(r3, BackfillReport::default(), "[{name}] 第三回零条目");
+        assert_eq!(counter_b.load(Ordering::SeqCst), 2, "[{name}] 没再打端点");
+    }
+}
+
+/// 系统性失败短路：两行已有带指纹的向量，换一个「维度不同」的桩（同一个端点、模型名不同
+/// → 指纹也随之不同；回三维）→ 掉队扫描把两行都列出来，回填试第一行就被维度守卫拒——这一回
+/// `errors == 1`、`backoff == 0`、端点只被调 1 次（没有短路时是 2 次）、`stale == 2`（列出的
+/// 行数，如实）、恰一条 warn（带原因）；余下的行不试、不记账、向量不动。换回维度对的桩 →
+/// 下一回两行都重算（矩阵）。
+#[tokio::test]
+async fn a_systemic_failure_stops_the_round_after_one_row_across_backends() {
+    let h = harness().await;
+    let emb = RoutedEmbeddings::default();
+    let server = mount_routed(&emb).await;
+    let fp_a = fingerprint_of(&server.uri());
+    // 「维度不同」的模型：同一端点、模型名不同（指纹随之不同），桩回三维
+    let wide_cfg = EmbedCfg {
+        base_url: server.uri(),
+        model: "test-embed-model-wide".into(),
+        api_key: None,
+        dims: None,
+        query_prefix: None,
+        timeout_secs: None,
+    };
+    let fp_wide = Embedder::new(&wide_cfg).unwrap().0.fingerprint();
+    assert_ne!(fp_a, fp_wide, "夹具自检：两个模型的指纹不同");
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        emb.reset();
+        let rows = two_rows(&lt).await;
+        let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
+        // 用指纹 A 的桩回填两行
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let r1 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (r1.embedded, r1.stale, r1.errors),
+            (2, 0, 0),
+            "[{name}] 夹具前提：两行都带上指纹的向量（实得 {:?}）",
+            r1
+        );
+        assert_eq!(emb.texts().len(), 2, "[{name}] 夹具前提：端点恰被调 2 次");
+        assert_eq!(
+            lt.store.stale_vector_ids(10, &fp_wide).await.unwrap(),
+            ids,
+            "[{name}] 夹具前提：换模型后两行都掉队"
+        );
+
+        // 换成「维度不同」的桩：一回。告警捕获：线程局部默认 subscriber（直调在本线程 poll，
+        // warn 必经捕获面；不装全局，免全套件并行串扰）
+        emb.reset();
+        emb.set_wide(true);
+        lt.set_embedder(Some(Embedder::new(&wide_cfg).unwrap()));
+        let buf = LogBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        let r2 = {
+            let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(sub));
+            lt.backfill_embeddings(10).await.unwrap()
+        };
+        assert_eq!(
+            emb.texts(),
+            vec![rows[0].1.clone()],
+            "[{name}] 端点只被调 1 次——试的是 id 升序的第一行，余下的行不试"
+        );
+        assert_eq!(
+            (r2.errors, r2.backoff, r2.stale, r2.embedded, r2.skipped),
+            (1, 0, 2, 0, 0),
+            "[{name}] 系统性失败：计一次 errors、不记账、stale 如实列出两行（实得 {:?}）",
+            r2
+        );
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let warns: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("systemic failure"))
+            .collect();
+        assert_eq!(
+            warns.len(),
+            1,
+            "[{name}] 恰一条 warn（实得 {} 条）：\n{log}",
+            warns.len()
+        );
+        assert!(
+            warns[0].contains("vector dim 3 != store dims 2") && warns[0].contains(&rows[0].0),
+            "[{name}] warn 带原因（维度不符）与那一行的 id：{}",
+            warns[0]
+        );
+        for id in &ids {
+            assert_eq!(
+                vector_of(&lt, id).await,
+                vec![0.9, 0.1],
+                "[{name}] 短路之后两行的向量都没动"
+            );
+        }
+        // 没记账：换回维度对的桩，下一回两行都重算（退避账上若有记录，这里会被跳过）
+        emb.reset();
+        emb.set_wide(false);
+        let r3 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (r3.embedded, r3.stale, r3.errors, r3.backoff),
+            (2, 2, 0, 0),
+            "[{name}] 换回维度对的桩：下一回两行都重算（实得 {:?}）",
+            r3
+        );
+        assert_eq!(emb.texts().len(), 2, "[{name}] 两行各恰一次");
+        let r4 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(r4, BackfillReport::default(), "[{name}] 再一回零条目");
+        assert_eq!(emb.texts().len(), 2, "[{name}] 没再打端点");
+    }
+}
+
+/// 连续失败刹车：七行掉队（换模型）+ 恒回 500 的桩 → 整轮共用的连续失败计数到 5 就停——
+/// 端点恰 5 次（试的是 id 升序的前五行）、`errors == 5`、`embedded == 0`、`stale == 7`
+/// （列出的行数，如实）、`aborted == true`、恰一条刹车 warn（带原因与第五行的 id）、
+/// 全部 WARN 行恰 5 条（四条逐行 + 一条刹车；没有刹车时是 7 次、7 条）；这 5 行不记账
+/// ——端点恢复后下一回七行全部重算（矩阵）。
+#[tokio::test]
+async fn five_consecutive_failures_brake_the_round_across_backends() {
+    let h = harness().await;
+    let emb = RoutedEmbeddings::default();
+    let server = mount_routed(&emb).await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        emb.reset();
+        let rows = n_rows(&lt, 7).await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let r1 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (r1.embedded, r1.stale, r1.errors),
+            (7, 0, 0),
+            "[{name}] 夹具前提：七行都带上指纹的向量（实得 {:?}）",
+            r1
+        );
+
+        // 换模型（指纹不同 → 七行全掉队）+ 端点恒回 500：一回
+        emb.reset();
+        emb.set_outage(true);
+        lt.set_embedder(Some(embedder_with_model(
+            &server.uri(),
+            "test-embed-model-other",
+        )));
+        let (r2, log) = backfill_capturing_log(&lt, 10).await;
+        assert_eq!(
+            emb.texts().len(),
+            5,
+            "[{name}] 连续 5 次失败后刹车：端点恰 5 次（实得 {} 次）",
+            emb.texts().len()
+        );
+        let tried: Vec<String> = rows[..5].iter().map(|(_, t)| t.clone()).collect();
+        assert_eq!(
+            emb.texts(),
+            tried,
+            "[{name}] 试的是 id 升序的前五行，余下的两行不试"
+        );
+        assert_eq!(
+            (r2.errors, r2.embedded, r2.stale, r2.backoff, r2.aborted),
+            (5, 0, 7, 0, true),
+            "[{name}] 刹车的读数（实得 {:?}）",
+            r2
+        );
+        let (n_brake, first) = brake_warns(&log);
+        assert_eq!(
+            n_brake, 1,
+            "[{name}] 恰一条刹车 warn（实得 {n_brake} 条）：\n{log}"
+        );
+        let first = first.expect("刹车 warn 在场");
+        assert!(
+            first.contains(&rows[4].0) && first.contains("500"),
+            "[{name}] 刹车 warn 带原因（500）与第五行的 id：{first}"
+        );
+        assert_eq!(
+            warn_lines(&log),
+            5,
+            "[{name}] 全部 WARN 行 = 四条逐行 + 一条刹车（实得 {} 条）：\n{log}",
+            warn_lines(&log)
+        );
+        // 不记账：端点恢复后下一回七行全部重算（账上若有记录，这里会被跳过）
+        emb.reset();
+        emb.set_outage(false);
+        let r3 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (r3.embedded, r3.stale, r3.errors, r3.backoff, r3.aborted),
+            (7, 7, 0, 0, false),
+            "[{name}] 端点恢复：下一回七行全部重算（实得 {:?}）",
+            r3
+        );
+        assert_eq!(emb.texts().len(), 7, "[{name}] 七行各恰一次");
+    }
+}
+
+/// 内容被拒不计入刹车：五行内容被端点拒（400——按行退避的那种）排在前面、第六行正常 →
+/// 同一轮里第六行也写了（`embedded == 1`、`aborted == false`、端点 6 次——没有被刹车误停）；
+/// 下一回五行毒行在退避（`backoff == 5`、端点没再被打到）、第六行不在掉队列表
+/// （`stale == 5`）（矩阵）。
+#[tokio::test]
+async fn content_rejections_do_not_count_towards_the_brake_across_backends() {
+    let h = harness().await;
+    let emb = RoutedEmbeddings::default();
+    let server = mount_routed(&emb).await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        emb.reset();
+        let rows = n_rows(&lt, 6).await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let r1 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (r1.embedded, r1.errors),
+            (6, 0),
+            "[{name}] 夹具前提：六行都带上指纹的向量（实得 {:?}）",
+            r1
+        );
+
+        emb.reset();
+        for (_, text) in &rows[..5] {
+            emb.set_poison(text, true);
+        }
+        lt.set_embedder(Some(embedder_with_model(
+            &server.uri(),
+            "test-embed-model-other",
+        )));
+        let r2 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            emb.texts().len(),
+            6,
+            "[{name}] 六行各试一次：毒行不计入、第六行没被刹车停掉"
+        );
+        assert_eq!(
+            (r2.errors, r2.embedded, r2.stale, r2.backoff, r2.aborted),
+            (5, 1, 6, 0, false),
+            "[{name}] 毒行计 errors 并记账、第六行写了（实得 {:?}）",
+            r2
+        );
+        let r3 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(emb.texts().len(), 6, "[{name}] 下一回端点没再被打到");
+        assert_eq!(
+            (r3.errors, r3.embedded, r3.stale, r3.backoff, r3.aborted),
+            (0, 0, 5, 5, false),
+            "[{name}] 五行毒行在退避、第六行不在掉队列表（实得 {:?}）",
+            r3
+        );
+    }
+}
+
+/// 中途成功清零：九行掉队 + 恒回 500 的桩、第五行例外（照常 200）→ 失败 4 次 → 成功
+/// 1 次 → 再失败 4 次，计数没到阈值、不触发刹车：端点 9 次、`errors == 8`、
+/// `embedded == 1`、`aborted == false`、日志里没有刹车 warn（矩阵）。
+#[tokio::test]
+async fn a_success_resets_the_consecutive_failure_count_across_backends() {
+    let h = harness().await;
+    let emb = RoutedEmbeddings::default();
+    let server = mount_routed(&emb).await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        emb.reset();
+        let rows = n_rows(&lt, 9).await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let r1 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (r1.embedded, r1.errors),
+            (9, 0),
+            "[{name}] 夹具前提：九行都带上指纹的向量（实得 {:?}）",
+            r1
+        );
+
+        emb.reset();
+        emb.set_outage(true);
+        emb.set_exempt(&rows[4].1, true);
+        lt.set_embedder(Some(embedder_with_model(
+            &server.uri(),
+            "test-embed-model-other",
+        )));
+        let (r2, log) = backfill_capturing_log(&lt, 10).await;
+        assert_eq!(
+            emb.texts().len(),
+            9,
+            "[{name}] 没触发刹车：九行各试一次（实得 {} 次）",
+            emb.texts().len()
+        );
+        assert_eq!(
+            (r2.errors, r2.embedded, r2.stale, r2.aborted),
+            (8, 1, 9, false),
+            "[{name}] 成功清零之后的四次失败不到阈值（实得 {:?}）",
+            r2
+        );
+        assert_eq!(brake_warns(&log).0, 0, "[{name}] 没有刹车 warn：\n{log}");
+    }
+}
+
+/// 会话段同样刹：七条缺段 + 恒回 500 的桩 → 段端点恰 5 次、`segment_errors == 5`、
+/// `segments_embedded == 0`、`aborted == true`、恰一条刹车 warn（带第五段的 id）；不记账
+/// ——端点恢复后下一回七段全部补上（矩阵）。
+#[tokio::test]
+async fn five_consecutive_segment_failures_brake_the_round_across_backends() {
+    let h = harness().await;
+    let emb = RoutedEmbeddings::default();
+    let server = mount_routed(&emb).await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        emb.reset();
+        let segs = n_segments(&lt, 7).await;
+        assert!(
+            lt.store.get_all_vectors().await.unwrap().is_empty(),
+            "[{name}] 夹具前提：没配 embedder 时采集的段没有向量"
+        );
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        emb.set_outage(true);
+        let (r1, log) = backfill_capturing_log(&lt, 10).await;
+        assert_eq!(
+            emb.texts().len(),
+            5,
+            "[{name}] 连续 5 次失败后刹车：段端点恰 5 次（实得 {} 次）",
+            emb.texts().len()
+        );
+        assert_eq!(
+            (
+                r1.segment_errors,
+                r1.segments_embedded,
+                r1.errors,
+                r1.backoff,
+                r1.aborted
+            ),
+            (5, 0, 0, 0, true),
+            "[{name}] 刹车的读数（实得 {:?}）",
+            r1
+        );
+        let (n_brake, first) = brake_warns(&log);
+        assert_eq!(
+            n_brake, 1,
+            "[{name}] 恰一条刹车 warn（实得 {n_brake} 条）：\n{log}"
+        );
+        let first = first.expect("刹车 warn 在场");
+        assert!(
+            first.contains(&segs[4].0),
+            "[{name}] 刹车 warn 带第五段的 id：{first}"
+        );
+        // 不记账：端点恢复后下一回七段全部补上
+        emb.reset();
+        emb.set_outage(false);
+        let r2 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (
+                r2.segments_embedded,
+                r2.segment_errors,
+                r2.backoff,
+                r2.aborted
+            ),
+            (7, 0, 0, false),
+            "[{name}] 端点恢复：下一回七段全部补上（实得 {:?}）",
+            r2
+        );
+        assert_eq!(emb.texts().len(), 7, "[{name}] 七段各恰一次");
+    }
+}
+
+/// 缺行循环的短路：有缺行 + 维度不符的桩 → 试第一行就被维度守卫拒——端点恰 1 次、
+/// `errors == 1`、`stale == 0`（掉队扫描没跑）、`aborted == true`、没写任何向量（矩阵）。
+#[tokio::test]
+async fn a_systemic_failure_on_missing_rows_stops_before_the_stale_scan_across_backends() {
+    let h = harness().await;
+    let emb = RoutedEmbeddings::default();
+    let server = mount_routed(&emb).await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        emb.reset();
+        let rows = n_rows(&lt, 3).await;
+        emb.set_wide(true);
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let (r, log) = backfill_capturing_log(&lt, 10).await;
+        assert_eq!(
+            emb.texts(),
+            vec![rows[0].1.clone()],
+            "[{name}] 端点恰 1 次——试的是 id 升序的第一行"
+        );
+        assert_eq!(
+            (r.errors, r.embedded, r.stale, r.backoff, r.aborted),
+            (1, 0, 0, 0, true),
+            "[{name}] 系统性失败短路：stale 扫描没跑（实得 {:?}）",
+            r
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|l| l.contains("systemic failure"))
+                .count(),
+            1,
+            "[{name}] 恰一条短路 warn：\n{log}"
+        );
+        assert!(
+            lt.store.get_all_vectors().await.unwrap().is_empty(),
+            "[{name}] 没写任何向量"
+        );
+    }
+}
+
+/// 会话段循环的短路：两条缺段 + 恒回 401 的桩 → 段端点恰 1 次、`segment_errors == 1`、
+/// `aborted == true`；不记账——端点恢复后下一回两段都补上（矩阵）。
+#[tokio::test]
+async fn a_systemic_failure_on_missing_segments_stops_the_round_across_backends() {
+    let h = harness().await;
+    let emb = RoutedEmbeddings::default();
+    let server = mount_routed(&emb).await;
+    for (name, b) in &h.cases {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+            .await
+            .unwrap();
+        emb.reset();
+        let segs = n_segments(&lt, 2).await;
+        emb.force_status(401);
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        let (r, log) = backfill_capturing_log(&lt, 10).await;
+        assert_eq!(
+            emb.texts(),
+            vec![segs[0].1.clone()],
+            "[{name}] 段端点恰 1 次——试的是 id 升序的第一段"
+        );
+        assert_eq!(
+            (r.segment_errors, r.segments_embedded, r.aborted),
+            (1, 0, true),
+            "[{name}] 会话段的系统性失败短路（实得 {:?}）",
+            r
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|l| l.contains("systemic failure"))
+                .count(),
+            1,
+            "[{name}] 恰一条短路 warn：\n{log}"
+        );
+        // 不记账：端点恢复后下一回两段都补上
+        emb.reset();
+        let r2 = lt.backfill_embeddings(10).await.unwrap();
+        assert_eq!(
+            (
+                r2.segments_embedded,
+                r2.segment_errors,
+                r2.backoff,
+                r2.aborted
+            ),
+            (2, 0, 0, false),
+            "[{name}] 端点恢复：下一回两段全部补上（实得 {:?}）",
+            r2
+        );
     }
 }

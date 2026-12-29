@@ -10,6 +10,8 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
+# 嵌入模型指纹过长时截断并接 sha256 前 8 位（workspace 既有依赖，零新增外部代码）
+sha2.workspace = true
 metrics = "0.25.1"
 
 [dev-dependencies]
