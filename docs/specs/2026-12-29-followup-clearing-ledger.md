@@ -17,15 +17,15 @@
 |---|---|---|---|---|---|---|
 | N42 | 批 N 四十二级已关（规格 2026-12-29-llm-client-timeout-and-backfill-counters） | 5 | 5 | 0 | 0 | `524b2202`（规格 `d095fdd9`） |
 | 核实 | 清账前核实已由别的批次做掉 | 1 | 1 | 0 | 0 | — |
-| ① | hook 投递与采集面 | 6 | 0 | 0 | 6 | — |
+| ① | hook 投递与采集面 | 6 | 6 | 0 | 0 | `b35d2430` |
 | ② | 向量回填 | 5 | 0 | 0 | 5 | — |
 | ③ | 回滚 / 提案 / 审核面后端 | 12 | 0 | 0 | 12 | — |
 | ④ | 审核页 / 详情页 / 列表页前端 | 21 | 1 | 0 | 20 | — |
-| ⑤ | 鉴权 / 网关 / serve | 4 | 0 | 0 | 4 | — |
+| ⑤ | 鉴权 / 网关 / serve | 4 | 1 | 0 | 3 | — |
 | ⑥ | 超限文件拆分与文档过时说法 | 8 | 1 | 0 | 7 | — |
 | ⑦ | 测试与验收脚本自身 | 19 | 4 | 6 | 9 | — |
 | ⑧ | 需要真模型评测或实机 | 3 | 0 | 0 | 3 | — |
-| 合计 | — | 84 | 12 | 6 | 66 | — |
+| 合计 | — | 84 | 19 | 6 | 59 | — |
 
 组一行里的「提交」只是该组的头一笔；逐条的提交号在下面各行。
 
@@ -34,10 +34,10 @@
 | # | 来源 | 内容 | 组 | 改了什么 | 怎么验的 | 状态 |
 |---|---|---|---|---|---|---|
 | 6 | 2026-12-11-webui-management-console §四-1 | 置信度判定提示词未经真模型验证（多采样矩阵） | ⑧ | — | — | 待做 |
-| 31 | 2026-12-12-code-audit-fixes §十二-饿死 | 放弃过的记录没有「下次可试时刻」会饿死 | ① | — | — | 待做 |
-| 32 | 2026-12-12-code-audit-fixes §十二-图片 | 三采集面图片描述分叉；图片端点挂住无熔断 | ① | — | — | 待做 |
-| 33 | 2026-12-12-code-audit-fixes §十二-观测 | 投递可观测性与入口（/dev/null、--drain rc0、积压年龄、认领租约） | ① | — | — | 待做 |
-| 34 | 2026-12-12-code-audit-fixes §十二-端口 | eval free_port 先占后释竞态致全量门偶发假红 | ① | — | — | 待做 |
+| 31 | 2026-12-12-code-audit-fixes §十二-饿死 | 放弃过的记录没有「下次可试时刻」会饿死 | ① | 放弃过的记录带 `retry_after` 冷却轮转（60 秒起按被证实的放弃次数翻倍、封顶 30 分钟），投递循环不认领冷却中的记录；三条放回路径统一经 `put_back_given_up` | 先红后绿（`a_record_that_gave_up_is_not_starved_by_two_poison_records_ahead_of_it` 修前 `(0,0,3)` 对 `(1,0,2)`）；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑）；变异两条红（去掉到点过滤、放回不写 `retry_after`），一条（排序键去掉 `retry_after`）在现行断言下不可观察、如实留档 | 已做 |
+| 32 | 2026-12-12-code-audit-fixes §十二-图片 | 三采集面图片描述分叉；图片端点挂住无熔断 | ① | 图片描述超时的记录推迟（已描述的留在缓存；至多三次，之后带占位上送）并在本回熔断——之后带图的记录只给 2 秒短时限 | 先红后绿（图片用例五条修前红、修后 flush 模块 91 / 0）；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
+| 33 | 2026-12-12-code-audit-fixes §十二-观测 | 投递可观测性与入口（/dev/null、--drain rc0、积压年龄、认领租约） | ① | 后台投递进程的 stderr 落 `spool/drain.txt`（0600、超 256 KiB 先截断、打不开退回接空）；每回结束一行读数（有失败 / 残留 / 推迟告警级）；`--drain` 有失败或残留退出码 1；`--status` 与 doctor 显示最旧一条已等多久。认领租约那一点经对码不另做——排他锁本身就是租额，残留认领由下一回开头的 `sweep_claims` 回收 | fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑）；单测钉日志文件的权限 / 追加 / 截断 / 退回、退出码、时长写法 | 已做 |
+| 34 | 2026-12-12-code-audit-fixes §十二-端口 | eval free_port 先占后释竞态致全量门偶发假红 | ① | 换号重试早已有（2026-12-14），这一轮把骨架提成 `retry_on_port_taken`（各次日志尾进最终报错；没走到拉起的失败不按被占重试）并补用例 | `eval/tests/serve_spawn.rs` 新增四条（被占换号、非被占不重试、重试用尽、拉起前失败不重试）；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
 | 61 | 2026-12-19-authz-before-side-effects §七-4 | memory_add 的 sources 参数描述（prompt 面） | ⑤ | — | — | 待做 |
 | 65 | 2026-12-19-authz-before-side-effects §七-8 | 直连提案路径角色门窄窗（gated_target 复判只盖 owner） | ⑤ | — | — | 待做 |
 | 69 | 2026-12-20-recency-creation-anchor §七-4 | 缺省 recency 权重未在真实时间结构上量过 | ⑧ | — | — | 待做 |
@@ -62,10 +62,10 @@
 | 119 | 2026-12-21-archive-restore-proposal-audit §七-12 | 角色呈现：非 admin 见「恢复/禁用/批准」点了 403 | ④ | — | — | 待做 |
 | 120 | 2026-12-21-archive-restore-proposal-audit §七-13 | 预弹框 GET 无超时/busy（api.js AbortController） | ④ | — | — | 待做 |
 | 121 | 2026-12-21-archive-restore-proposal-audit §七-14 | i18n.js 拆表（存量超 2000 行） | ⑥ | — | — | 待做 |
-| 129 | 2026-12-22-capture-kind-namespace §七-1 | kind 卫生：采集面无空白/长度/字符集校验 | ① | — | — | 待做 |
-| 130 | 2026-12-22-capture-kind-namespace §七-2 | 落库点 → 目录没有机械绑定（守卫缺口） | ① | — | — | 待做 |
+| 129 | 2026-12-22-capture-kind-namespace §七-1 | kind 卫生：采集面无空白/长度/字符集校验 | ① | 采集面的 kind 与订阅条目共用形态校验 `event_kind_problem`（非空、至多 128 字符、不含空白 / 控制字符）；采集面不合的 400 零写入 | 先红后绿（`" hook.call"` 采集 204 → 400）；集成 `capture_rejects_malformed_kinds`；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
+| 130 | 2026-12-22-capture-kind-namespace §七-2 | 落库点 → 目录没有机械绑定（守卫缺口） | ① | ingest 三个事件常量下沉到 `lingtai-ingest`，落库点与目录同引一处；加两枚守卫——事件常量与生产段里的 kind 字面量必须在目录里（CLI 文案键按文案表顶层键机械放行） | 守卫现行树绿（13 / 0）、验牙两条（临时加常量与字面量各红一次）；对码 CLI 侧没有 `ingest.*` 的落库点；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
 | 145 | 2026-12-22-rollback-reembed §七-i | 嵌入调用超时不可配（缺省 60s） | N42 | `lingtai-llm`：`ChatCfg` / `EmbedCfg` / `RerankerCfg` 各加可选键 `timeout_secs`（缺省 60，`0` 不合法——判在 `resolve_timeout_secs` 一点），`ChatClient` 记住现行超时、`with_no_proxy` 沿用；serve 启动校验 `validate_llm_timeouts`；设置面 PUT 对这个键三态（键不在 = 沿用、`null` = 清除、数字 = 覆盖、`0` → 400）；配置参考、API、架构、部署两语与示例配置随动；连带订正架构文档里回滚重嵌「最长等 60 秒」与判别端「候选 × 60 秒」两处说法 | 新断言：`lingtai-llm` 11 条、`lingtai-server` 5 条（T1 的修前红是真断言失败：集成 `4 passed; 1 failed`）；提交前检查全绿：fmt、clippy（workspace）与受影响 crate 的 `--all-targets` 测试——llm 36 / search 55 / memory 197 / dream 282 / mcp 192 / server 789 / cli 526，失败 0（PG 臂真跑；读数件在控制目录 `cargo-n42-*.out`、`tier-n42-*.out`） | 已做 |
-| 146 | 2026-12-22-webhook-wildcard-dot §七-1 | 订阅式形态校验：不合形态条目拒还是归一 | ⑤ | — | — | 待做 |
+| 146 | 2026-12-22-webhook-wildcard-dot §七-1 | 订阅式形态校验：不合形态条目拒还是归一 | ⑤ | 裁「拒、不归一」：订阅条目含 `*` 只接受「前缀.*」（前缀非空、不含 `*`、不以点结尾），其余 400；存量订阅不迁、不重写 | 先红后绿（`["hook call"]` 201 → 400；十组坏通配逐条）；POST 与 PATCH 两面；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
 | 152 | 2026-12-23-proposal-apply-reembed-order §七-b | 嵌入调用超时不可配 | N42 | 同 #145（同一欠账在两份规格各记一次） | 同 #145 | 已做 |
 | 157 | 2026-12-23-vector-content-hash §七-2 | 可观测性：掉队行数与跳过次数无读数 | N42 | `BackfillReport` 加 `stale` / `skipped` 两键，贯通两个回填 REST 端点、调度器日志（判断抽成 `backfill_round_is_loggable`）与 CLI 解码；`/metrics` 计数与 CLI 摘要行那一半没做，记在批 N 四十二级规格 §七-1 | 矩阵用例（`crates/lingtai-memory/tests/rollback_reembed.rs`，sqlite + PG）与 `serve` 两条用例加断言、调度器纯函数单测；修前红两处是真断言失败（`serve` 两条、会话段的 `[sqlite]` 臂）；变异 MA 5 / MB 7 / MC 9 逐条符合预登记；提交前检查全绿：fmt、clippy（workspace）与受影响 crate 的 `--all-targets` 测试——llm 36 / search 55 / memory 197 / dream 282 / mcp 192 / server 789 / cli 526，失败 0（PG 臂真跑；读数件在控制目录 `cargo-n42-*.out`、`tier-n42-*.out`） | 已做 |
 | 160 | 2026-12-23-vector-content-hash §七-5 | 哈希不记嵌入模型（换模型不能自愈） | ② | — | — | 待做 |
@@ -124,3 +124,4 @@
 |---|---|---|
 | N42 | `524b2202`（规格 `d095fdd9`） | 规格 `d095fdd9` → T0 + T1 + T2 + T3 一笔；按 12-29 清账口径收（不做独立审查与修复回合，变异批在飞的 MC 九条跑完即止，不跑这一批的全量门与浏览器级全套） |
 | 核实 | — | 批 N 十二级（`38e31a70`）早已做掉；清账时对码核实，本笔只回标 |
+| ① | `b35d2430` | 六条一笔；#146（⑤ 组的条目，与 #129 共用校验器）并入同一笔；不派审查者（不动事务 / 并发 / 鉴权 / 检索可见性），批会话看差异 |
