@@ -200,6 +200,53 @@ module.exports = async (ctx) => {
       "确认框：上一次点过「确定」后，重开按 Esc 仍是取消（不误删）",
       (await api("/api/users")).json.some((u) => u.username === "erin"),
     );
+
+    // 删除用户的 DELETE 在途期间「删除用户」按钮进 busy：disabled、文案含「执行中」；程序再点（按钮原样点）
+    // 不开第二份确认框、只发一次 DELETE；放行后跳回用户清单、用户已删
+    {
+      const delUser = "ivan";
+      const seeded = await api("/api/users", {
+        method: "POST", body: JSON.stringify({ username: delUser, is_admin: false, display_name: "姓名ivan" }),
+      });
+      if (seeded.status >= 300) throw new Error("seed user failed " + seeded.status + " " + seeded.text);
+      const delPath = `/api/users/${delUser}`;
+      let delGate;
+      const delHold = new Promise((r) => { delGate = r; });
+      const delHeld = [];
+      const delHandler = async (route) => {
+        if (route.request().method() !== "DELETE") return route.continue();
+        delHeld.push(route);
+        await delHold; await route.continue();
+      };
+      let delDeletes = 0;
+      const countDel = (r) => { if (r.method() === "DELETE" && new URL(r.url()).pathname === delPath) delDeletes += 1; };
+      page.on("request", countDel);
+      await page.route(`**${delPath}`, delHandler);
+      await page.goto(base + `/app/users/detail?username=${delUser}`);
+      await page.waitForSelector("#btn-delete");
+      await page.click("#btn-delete");
+      await page.waitForSelector("#lt-confirm[open]");
+      await page.click("#lt-confirm [data-ok]");
+      const delHeldOk = await until(() => delHeld.length >= 1);
+      const delDuring = await page.$eval("#btn-delete", (b) => ({ disabled: b.disabled, text: b.textContent.trim() }));
+      await page.evaluate(() => document.querySelector("#btn-delete")?.click()); // 按钮原样点（禁用的按钮点不动）
+      await sleep(300);
+      const delAfterClick = { deletes: delDeletes, held: delHeld.length, dialogs: await page.$$eval("dialog[open]", (d) => d.length) };
+      if (delAfterClick.dialogs > 0) { // 红 / 变异阶段多出来的确认框：取消，不挡后面的流程
+        await page.evaluate(() => { document.querySelectorAll("#lt-confirm [data-cancel]").forEach((b) => b.click()); });
+        await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+      }
+      delGate();
+      const delLeft = await page.waitForFunction(() => location.pathname === "/app/users", null, { timeout: 10000 }).then(() => true, () => false);
+      page.off("request", countDel);
+      await page.unroute(`**${delPath}`, delHandler);
+      await api(delPath, { method: "DELETE" }); // 夹具收尾：红阶段没删成也不留给后面的场景
+      check("删除用户：DELETE 在途期间「删除用户」按钮进 busy——disabled、文案含「执行中」；程序再点不开第二份确认框、只发一次 DELETE；放行后跳回用户清单、用户已删",
+        delHeldOk && delDuring.disabled === true && delDuring.text.includes("执行中")
+          && delAfterClick.deletes === 1 && delAfterClick.held === 1 && delAfterClick.dialogs === 0
+          && delLeft && !(await api("/api/users")).json.some((u) => u.username === delUser),
+        JSON.stringify({ delHeldOk, delDuring, delAfterClick, delLeft }));
+    }
     await page.context().close();
   });
   // ---- B. 范围友好显示：线值 personal:x / team:x / project:x 一律显示
@@ -1194,6 +1241,52 @@ module.exports = async (ctx) => {
       /宽备注项目/.test(refusedTeam) && !/HTTP/.test(refusedTeam) && bannerGone,
       JSON.stringify([refusedTeam, bannerGone]),
     );
+
+    // 删除团队的 DELETE 在途期间「删除团队」按钮进 busy：disabled、文案含「执行中」；程序再点（按钮原样点）
+    // 不开第二份确认框、只发一次 DELETE；放行后清单移除
+    {
+      must(await api("/api/teams", { method: "POST", body: JSON.stringify({ code: "held", name: "在途删除团队" }) }), "team held");
+      const delPath = "/api/teams/team%3Aheld";
+      let delGate;
+      const delHold = new Promise((r) => { delGate = r; });
+      const delHeld = [];
+      const delHandler = async (route) => {
+        if (route.request().method() !== "DELETE") return route.continue();
+        delHeld.push(route);
+        await delHold; await route.continue();
+      };
+      let delDeletes = 0;
+      const countDel = (r) => { if (r.method() === "DELETE" && new URL(r.url()).pathname === delPath) delDeletes += 1; };
+      page.on("request", countDel);
+      await page.route(`**${delPath}`, delHandler);
+      await page.reload(); // 团队是经接口建的：清单要重读才有它
+      await page.waitForSelector(teamSel("held"));
+      await settled();
+      await goTeam("held");
+      await page.click("#btn-delete-team");
+      await page.waitForSelector("#lt-confirm[open]");
+      await page.click("#lt-confirm [data-ok]");
+      const delHeldOk = await until(() => delHeld.length >= 1);
+      const delDuring = await page.$eval("#btn-delete-team", (b) => ({ disabled: b.disabled, text: b.textContent.trim() }));
+      await page.evaluate(() => document.querySelector("#btn-delete-team")?.click()); // 按钮原样点（禁用的按钮点不动）
+      await sleep(300);
+      const delAfterClick = { deletes: delDeletes, held: delHeld.length, dialogs: await page.$$eval("dialog[open]", (d) => d.length) };
+      if (delAfterClick.dialogs > 0) { // 红 / 变异阶段多出来的确认框：取消，不挡后面的流程
+        await page.evaluate(() => { document.querySelectorAll("#lt-confirm [data-cancel]").forEach((b) => b.click()); });
+        await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+      }
+      delGate();
+      const delGone = await page.waitForFunction(() => !document.querySelector('.lt-teamlist [data-team="team:held"]'), null, { timeout: 10000 })
+        .then(() => true, () => false);
+      page.off("request", countDel);
+      await page.unroute(`**${delPath}`, delHandler);
+      await api("/api/teams/team%3Aheld", { method: "DELETE" }); // 夹具收尾：红阶段没删成也不留给后面的流程
+      check("删除团队：DELETE 在途期间「删除团队」按钮进 busy——disabled、文案含「执行中」；程序再点不开第二份确认框、只发一次 DELETE；放行后清单移除",
+        delHeldOk && delDuring.disabled === true && delDuring.text.includes("执行中")
+          && delAfterClick.deletes === 1 && delAfterClick.held === 1 && delAfterClick.dialogs === 0
+          && delGone && !(await api("/api/teams")).json.some((x) => x.team === "team:held"),
+        JSON.stringify({ delHeldOk, delDuring, delAfterClick, delGone }));
+    }
     await goTeam("layout", "projects");
     await page.waitForFunction(
       () => [...document.querySelectorAll('tr[data-project="wide"] td')].some((td) => td.textContent.trim() === "1"),

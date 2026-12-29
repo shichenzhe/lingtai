@@ -3820,27 +3820,79 @@ module.exports = async (ctx) => {
     check("置顶：列表开关列两态（甲 primary / 乙非 primary）",
       pinState.a === true && pinState.b === false, JSON.stringify(pinState));
 
-    // 2) 点击乙的开关 → PATCH 200 → primary 态翻转（reload 后行序会挪，按标题找）
-    const [pinResp] = await Promise.all([
-      page.waitForResponse(
-        (r) => r.url().includes("/api/memories/") && r.request().method() === "PATCH",
-        { timeout: 15000 },
-      ),
-      page.evaluate(() => {
-        for (const btn of document.querySelectorAll("button[data-pin]")) {
-          const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
-          if (title.includes("置顶 · 验证乙")) btn.click();
-        }
-      }),
-    ]);
-    check("置顶：点击开关 → PATCH 200", pinResp.status() === 200, String(pinResp.status()));
-    await page.waitForFunction(() => {
+    // 2) 点击乙的开关：PATCH 在途期间开关 disabled（图标键不换文案——列宽固定，换成「执行中」会把列撑宽
+    //    一瞬）、程序再点（按钮原样点、强置可用后点）不发第二个 PATCH；放行后 PATCH 200、行重画、primary 态
+    //    翻转（reload 后行序会挪，按标题找）。在途读数与再点都在同一段页面内求值里取
+    let pinGate;
+    const pinHold = new Promise((r) => { pinGate = r; });
+    const pinRoute = `**/api/memories/${pinB}`;
+    const pinHeld = [];
+    const holdPinPatch = async (route) => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      pinHeld.push(route);
+      await pinHold; await route.continue();
+    };
+    let pinPatches = 0;
+    let pinPatchResps = 0;
+    const isPinPatch = (r) => r.method() === "PATCH" && r.url().endsWith(`/api/memories/${pinB}`);
+    const countPinPatch = (req) => { if (isPinPatch(req)) pinPatches += 1; };
+    const countPinPatchResp = (resp) => { if (isPinPatch(resp.request())) pinPatchResps += 1; };
+    page.on("request", countPinPatch);
+    page.on("response", countPinPatchResp);
+    await page.route(pinRoute, holdPinPatch);
+    const pinRespP = page.waitForResponse(
+      (r) => r.url().endsWith(`/api/memories/${pinB}`) && r.request().method() === "PATCH", { timeout: 15000 });
+    await page.evaluate(() => {
       for (const btn of document.querySelectorAll("button[data-pin]")) {
         const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
-        if (title.includes("置顶 · 验证乙")) return btn.classList.contains("primary");
+        if (title.includes("置顶 · 验证乙")) { btn.__pinMark = 1; btn.click(); } // 打上标记再点：放行后行重画 = 标记不在了
+      }
+    });
+    const pinHeldOk = await until(() => pinHeld.length >= 1);
+    const pinDuring = await page.evaluate(() => {
+      for (const btn of document.querySelectorAll("button[data-pin]")) {
+        const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
+        if (title.includes("置顶 · 验证乙")) return { disabled: btn.disabled, text: btn.textContent.trim() };
+      }
+      return null;
+    });
+    await page.evaluate(() => { // 按钮原样点（禁用的按钮点不动）
+      for (const btn of document.querySelectorAll("button[data-pin]")) {
+        const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
+        if (title.includes("置顶 · 验证乙")) btn.click();
+      }
+    });
+    await page.waitForTimeout(300);
+    await page.evaluate(() => { // 强置可用再点
+      for (const btn of document.querySelectorAll("button[data-pin]")) {
+        const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
+        if (title.includes("置顶 · 验证乙")) { btn.disabled = false; btn.click(); }
+      }
+    });
+    await page.waitForTimeout(300);
+    const pinAfterClick = { patches: pinPatches, held: pinHeld.length };
+    pinGate();
+    const pinResp = await pinRespP;
+    // 扣住的 PATCH 全部应答（红 / 变异阶段多出来的那几个各起一次重读）、它们起的重读全部落定之后才进下一段
+    const pinAllAnswered = await until(() => pinPatchResps >= pinPatches);
+    // 放行后行重画（打过的标记不在了）且 primary 态翻转
+    const pinFlipped = await page.waitForFunction(() => {
+      for (const btn of document.querySelectorAll("button[data-pin]")) {
+        const title = btn.closest("tr")?.querySelector("td.strong")?.textContent ?? "";
+        if (title.includes("置顶 · 验证乙")) return btn.classList.contains("primary") && btn.__pinMark !== 1;
       }
       return false;
-    }, null, { timeout: 15000 });
+    }, null, { timeout: 15000 }).then(() => true, () => false);
+    await drain(page);
+    page.off("request", countPinPatch);
+    page.off("response", countPinPatchResp);
+    await page.unroute(pinRoute, holdPinPatch);
+    check("置顶：点击开关 → PATCH 200", pinResp.status() === 200, String(pinResp.status()));
+    check("置顶：列表页 PATCH 在途期间开关 disabled（图标键不换文案）、程序再点（按钮原样点、强置可用后点）不发第二个 PATCH；放行后行重画、primary 态翻转",
+      pinHeldOk && !!pinDuring && pinDuring.disabled === true && pinDuring.text === "📌"
+        && pinAfterClick.patches === 1 && pinAfterClick.held === 1 && pinAllAnswered && pinFlipped
+        && (await api(`/api/memories/${pinB}`)).json.pinned === true,
+      JSON.stringify({ pinHeldOk, pinDuring, pinAfterClick, pinAllAnswered, pinFlipped }));
 
     // 3) 只看置顶：筛选提交 → 行全为置顶态且 URL pinned=1
     //（URL 在 reload 的 fetch 前就 replaceState 同步——只等 URL 会在骨架期
@@ -3865,26 +3917,131 @@ module.exports = async (ctx) => {
     check("置顶：只看置顶 → 行全为置顶态且 URL pinned=1",
       filtered.n >= 2 && filtered.allPin, JSON.stringify(filtered));
 
-    // 4) 详情页：开关文案随态 + 头部置顶 tag；点取消置顶后两者退场
+    // 4) 详情页：开关文案随态 + 头部置顶 tag；点取消置顶后两者退场。PATCH 在途期间按钮进 busy（disabled、
+    //    文案含「执行中」）、程序再点（按钮原样点、强置可用后点）不发第二个 PATCH；放行后 PATCH 200、页面重画
     await page.goto(base + `/app/memories/detail?id=${pinA}`);
     await page.waitForSelector("#btn-pin");
     check("置顶：详情页开关文案=取消置顶 且 头部带置顶 tag",
       (await page.textContent("#btn-pin")).includes("取消置顶")
         && (await page.evaluate(() => [...document.querySelectorAll("#page-body .lt-tag")].some((s) => s.textContent.includes("置顶")))),
       await page.textContent("#btn-pin"));
-    const [unpinResp] = await Promise.all([
-      page.waitForResponse((r) => r.request().method() === "PATCH", { timeout: 15000 }),
-      page.click("#btn-pin"),
-    ]);
-    check("置顶：详情页点击取消置顶 → PATCH 200", unpinResp.status() === 200, String(unpinResp.status()));
-    await page.waitForFunction(
+    let pinGateD;
+    const pinHoldD = new Promise((r) => { pinGateD = r; });
+    const pinRouteD = `**/api/memories/${pinA}`;
+    const pinHeldD = [];
+    const holdPinPatchD = async (route) => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      pinHeldD.push(route);
+      await pinHoldD; await route.continue();
+    };
+    let pinPatchesD = 0;
+    let pinPatchRespsD = 0;
+    const isPinPatchD = (r) => r.method() === "PATCH" && r.url().endsWith(`/api/memories/${pinA}`);
+    const countPinPatchD = (req) => { if (isPinPatchD(req)) pinPatchesD += 1; };
+    const countPinPatchRespD = (resp) => { if (isPinPatchD(resp.request())) pinPatchRespsD += 1; };
+    page.on("request", countPinPatchD);
+    page.on("response", countPinPatchRespD);
+    await page.route(pinRouteD, holdPinPatchD);
+    const pinRespPD = page.waitForResponse((r) => r.request().method() === "PATCH", { timeout: 15000 });
+    await page.evaluate(() => { document.querySelector("#btn-pin").__pinMark = 1; document.querySelector("#btn-pin").click(); }); // 打上标记再点：放行后页面重画 = 标记不在了
+    const pinHeldDok = await until(() => pinHeldD.length >= 1);
+    const pinDuringD = await page.$eval("#btn-pin", (b) => ({ disabled: b.disabled, text: b.textContent.trim() }));
+    await page.evaluate(() => document.querySelector("#btn-pin")?.click()); // 按钮原样点（禁用的按钮点不动）
+    await page.waitForTimeout(300);
+    await page.evaluate(() => { const b = document.querySelector("#btn-pin"); b.disabled = false; b.click(); }); // 强置可用再点
+    await page.waitForTimeout(300);
+    const pinAfterClickD = { patches: pinPatchesD, held: pinHeldD.length };
+    pinGateD();
+    const unpinResp = await pinRespPD;
+    // 扣住的 PATCH 全部应答、它们起的重读全部落定之后才进下一段（红 / 变异阶段多出来的那几个各起一次重读）
+    const pinAllAnsweredD = await until(() => pinPatchRespsD >= pinPatchesD);
+    const pinSettledD = await page.waitForFunction(
       () => {
         const t = document.querySelector("#btn-pin")?.textContent ?? "";
-        return t.includes("置顶") && !t.includes("取消")
+        return t.includes("置顶") && !t.includes("取消") && !t.includes("执行中")
+          && document.querySelector("#btn-pin").__pinMark !== 1
           && ![...document.querySelectorAll("#page-body .lt-tag")].some((s) => s.textContent.includes("置顶"));
       },
       null, { timeout: 15000 },
-    );
+    ).then(() => true, () => false);
+    await drain(page);
+    page.off("request", countPinPatchD);
+    page.off("response", countPinPatchRespD);
+    await page.unroute(pinRouteD, holdPinPatchD);
+    check("置顶：详情页点击取消置顶 → PATCH 200", unpinResp.status() === 200, String(unpinResp.status()));
+    check("置顶：详情页 PATCH 在途期间开关进 busy——disabled、文案含「执行中」；程序再点（按钮原样点、强置可用后点）不发第二个 PATCH；放行后页面重画、开关文案回到「置顶」、头部置顶 tag 退场",
+      pinHeldDok && pinDuringD.disabled === true && pinDuringD.text.includes("执行中")
+        && pinAfterClickD.patches === 1 && pinAfterClickD.held === 1 && pinAllAnsweredD && pinSettledD
+        && (await api(`/api/memories/${pinA}`)).json.pinned === false,
+      JSON.stringify({ pinHeldDok, pinDuringD, pinAfterClickD, pinAllAnsweredD, pinSettledD }));
+
+    // 4b) PATCH 答 5xx：原因上横幅，按钮恢复可用、文案回到「置顶」——在途态不留在失败路径上（桩一次失败）
+    allow4xx.add(`/api/memories/${pinA}`);
+    let pinFailArm = true;
+    const failPinPatch = async (route) => {
+      if (!pinFailArm || route.request().method() !== "PATCH") return route.continue();
+      pinFailArm = false;
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "pin patch probe" }) });
+    };
+    await page.route(pinRouteD, failPinPatch);
+    await page.click("#btn-pin");
+    const pinFailSeen = await waitBanner(page, "pin patch probe");
+    const pinAfterFail = await page.$eval("#btn-pin", (b) => ({ disabled: b.disabled, text: b.textContent.trim() }));
+    await page.unroute(pinRouteD, failPinPatch);
+    allow4xx.delete(`/api/memories/${pinA}`);
+    check("置顶：详情页置顶 PATCH 答 500 → 原因上横幅、按钮恢复可用（文案回到「置顶」，不留「执行中」）",
+      pinFailSeen && pinAfterFail.disabled === false && pinAfterFail.text.includes("置顶")
+        && !pinAfterFail.text.includes("执行中") && !pinAfterFail.text.includes("取消"),
+      JSON.stringify({ pinFailSeen, pinAfterFail }));
+
+    // 4c) 详情页归档的 POST 在途同款：确认之后 POST 被扣住期间「禁用」按钮 disabled、文案含「执行中」，程序再点
+    //    （按钮原样点）不开第二份确认框、不发第二个 POST；放行后行重读——头部状态 tag 变「禁用」、「禁用」按钮退场、
+    //    「恢复」入口出现
+    const stHold = await mk("置顶 · 归档请求在途的行");
+    await approve(stHold);
+    const stPath = `/api/memories/${stHold}/status`;
+    let stGate;
+    const stHoldP = new Promise((r) => { stGate = r; });
+    const stHeld = [];
+    const holdStatus = async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      stHeld.push(route);
+      await stHoldP; await route.continue();
+    };
+    let stPosts = 0;
+    const countStPost = (req) => { if (req.method() === "POST" && req.url().endsWith(stPath)) stPosts += 1; };
+    page.on("request", countStPost);
+    await page.route(`**${stPath}`, holdStatus);
+    await page.goto(base + `/app/memories/detail?id=${stHold}`);
+    await page.waitForSelector("#btn-archive");
+    await page.click("#btn-archive");
+    await page.waitForSelector("#lt-confirm[open]");
+    await page.click("#lt-confirm [data-ok]");
+    const stHeldOk = await until(() => stHeld.length >= 1);
+    const stDuring = await page.$eval("#btn-archive", (b) => ({ disabled: b.disabled, text: b.textContent.trim() }));
+    await page.evaluate(() => document.querySelector("#btn-archive")?.click()); // 按钮原样点（禁用的按钮点不动）
+    await page.waitForTimeout(300);
+    const stAfterClick = { posts: stPosts, held: stHeld.length, dialogs: await page.$$eval("dialog[open]", (d) => d.length) };
+    if (stAfterClick.dialogs > 0) { // 红 / 变异阶段多出来的确认框：取消，不挡后面的流程
+      await page.evaluate(() => { document.querySelectorAll("#lt-confirm [data-cancel]").forEach((b) => b.click()); });
+      await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    }
+    stGate();
+    const stSettled = await page.waitForFunction(() =>
+      [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")].some((s) => s.textContent.trim() === "禁用"),
+      null, { timeout: 15000 }).then(() => true, () => false);
+    page.off("request", countStPost);
+    await page.unroute(`**${stPath}`, holdStatus);
+    const stAfter = await page.evaluate(() => ({
+      archive: !!document.querySelector("#btn-archive"),
+      restore: !!document.querySelector("#btn-restore"),
+    }));
+    check("置顶：详情页归档的 POST 在途期间「禁用」按钮进 busy——disabled、文案含「执行中」；程序再点不开第二份确认框、不发第二个 POST；放行后行重读（状态 tag「禁用」、「禁用」按钮退场、「恢复」入口出现）",
+      stHeldOk && stDuring.disabled === true && stDuring.text.includes("执行中")
+        && stAfterClick.posts === 1 && stAfterClick.held === 1 && stAfterClick.dialogs === 0
+        && stSettled && !stAfter.archive && stAfter.restore
+        && (await api(`/api/memories/${stHold}`)).json.status === "archived",
+      JSON.stringify({ stHeldOk, stDuring, stAfterClick, stSettled, ...stAfter }));
 
     // 5+6) 审核面：待审置顶行带「置顶行」tag；提案行带「目标已置顶」tag
     await page.goto(base + "/app/review");
@@ -3957,6 +4114,63 @@ module.exports = async (ctx) => {
         && onPlain.text.includes(`批准将改写目标 #${tTarget2}`) && !onPlain.text.includes("已置顶")
         && onPlain.danger === false,
       JSON.stringify(onPlain));
+
+    // 批准在途提案的读期间按钮进 busy：弹框前重取本行的读被扣住时「批准启用」disabled、文案含「执行中」；程序再点
+    //（按钮原样点）不发起第二轮读、不开框；放行后确认框出现（正文照常点明目标、目标此时未置顶不转 danger）；取消
+    // 之后按钮恢复可用、再点照常开框。行留在待审（两次都取消）
+    {
+      const bSel = "#btn-approve";
+      const bRowPath = `/api/memories/${pr2.json.id}`;
+      let bGate;
+      const bHold = new Promise((r) => { bGate = r; });
+      const bHeld = [];
+      const bRoute = `**${bRowPath}`;
+      const bHandler = async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        bHeld.push(route);
+        await bHold; await route.continue();
+      };
+      let bReads = 0;
+      const countBRead = (req) => { if (req.method() === "GET" && req.url().endsWith(bRowPath)) bReads += 1; };
+      page.on("request", countBRead);
+      await page.route(bRoute, bHandler);
+      await page.click(bSel);
+      const bHeldOk = await until(() => bHeld.length >= 1);
+      const bDuring = await page.$eval(bSel, (b) => ({ disabled: b.disabled, text: b.textContent.trim() }));
+      const bReads1 = bReads;
+      await page.evaluate((s) => document.querySelector(s)?.click(), bSel); // 按钮原样点（禁用的按钮点不动）
+      await page.waitForTimeout(300);
+      const bMid = { reads: bReads, dialogs: await page.$$eval("dialog[open]", (d) => d.length) };
+      bGate();
+      const bDialog = await page.waitForSelector("#lt-confirm[open]", { timeout: 8000 }).then(() => true, () => false);
+      const bText = bDialog ? await page.textContent("#lt-confirm .lt-confirm-text") : "";
+      if (bDialog) {
+        await page.click("#lt-confirm [data-cancel]");
+        await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+      }
+      // 关框只摘掉 open 属性，恢复落在 close 事件之后的同一个任务里：等到按钮可用再读
+      const bRestored = await page.waitForFunction((s) => { const b = document.querySelector(s); return !!b && !b.disabled; }, bSel, { timeout: 8000 })
+        .then(() => true, () => false);
+      const bAfter = await page.$eval(bSel, (b) => ({ disabled: b.disabled, text: b.textContent.trim(), focus: document.activeElement === b }));
+      page.off("request", countBRead);
+      await page.unroute(bRoute, bHandler);
+      // 再点照常开框（读不再扣住）：读一遍正文、取消
+      let bAgain = null;
+      if (bDialog) {
+        await page.click(bSel);
+        const again = await page.waitForSelector("#lt-confirm[open]", { timeout: 8000 }).then(() => true, () => false);
+        if (again) {
+          bAgain = { text: await page.textContent("#lt-confirm .lt-confirm-text") };
+          await page.click("#lt-confirm [data-cancel]");
+          await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+        }
+      }
+      check("置顶：详情页批准在途提案的读期间「批准启用」进 busy——重取被扣住时 disabled、文案含「执行中」；程序再点不发起第二轮读、不开框；放行后确认框出现；取消后按钮恢复可用（焦点回到按钮上）、再点照常开框",
+        bHeldOk && bDuring.disabled === true && bDuring.text.includes("执行中") && bReads1 === 1 && bMid.reads === 1 && bMid.dialogs === 0
+          && bDialog && bText.includes(`批准将改写目标 #${tTarget2}`) && !bText.includes("已置顶")
+          && bRestored && bAfter.disabled === false && bAfter.text === "批准启用" && bAfter.focus === true && !!bAgain && bAgain.text === bText,
+        JSON.stringify({ bHeldOk, bDuring, bReads1, bMid, bDialog, bText, bRestored, bAfter, bAgain }));
+    }
 
     // 8b) 弹框前重取目标位：页面加载后目标才被置顶——确认文案与 danger 跟上
     //（页面不重载，头部 tag 仍是加载时的快照）
@@ -4058,9 +4272,10 @@ module.exports = async (ctx) => {
     await patchPin(tTarget2, false);
 
     // 8c) 批准落地后的提案行（已应用 → 归档）：头部是终态标注「已应用」。
-    // 批准这一下顺带验重入保护：把弹框前重取本行的 GET 扣住，期间连点两次
-    // 「批准启用」——弹框是同一个实例，两份流程都在的话一次确认会双双
-    // 落地；先点的那份让位
+    // 批准这一下顺带验重入保护：把弹框前重取本行的 GET 扣住，期间再点一次
+    // 「批准启用」——读期间按钮进了 busy（禁用），把按钮强置可用后再点（禁用失效时的
+    // 第二份流程）。确认框是同一个实例，两份流程都在的话一次确认会双双落地；
+    // 先点的那份让位
     let statusPosts = 0;
     const countStatus = (req) => { if (req.method() === "POST" && /\/status$/.test(req.url())) statusPosts += 1; };
     page.on("request", countStatus);
@@ -4076,7 +4291,7 @@ module.exports = async (ctx) => {
       await gate; await route.continue();
     });
     await page.click("#btn-approve");
-    await page.click("#btn-approve");
+    await page.evaluate(() => { const b = document.querySelector("#btn-approve"); b.disabled = false; b.click(); }); // 强置可用再点
     release();
     await page.waitForSelector("#lt-confirm[open]");
     await page.click("#lt-confirm [data-ok]");
@@ -4086,7 +4301,7 @@ module.exports = async (ctx) => {
       [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")].some((s) => s.textContent.trim() === "禁用"),
       null, { timeout: 15000 }).then(() => true, () => false);
     page.off("request", countStatus);
-    check("置顶：重取期间连点「批准启用」→ 只出一份弹框、只发一次状态请求",
+    check("置顶：重取期间再点「批准启用」（按钮强置可用后的第二份流程）→ 先点的让位：只出一份弹框、只发一次状态请求",
       statusPosts === 1, `status POST × ${statusPosts}`);
     const applied = await page.$eval("#page-body .lt-card .lt-card-head", (h) =>
       [...h.querySelectorAll(".lt-tag")].map((s) => s.textContent.trim()));
@@ -4889,7 +5104,8 @@ module.exports = async (ctx) => {
 
       // 弹框期间页面重读：置顶请求在途时仍能点开恢复（置顶的应答被扣到确认框打开之后才放行，
       // 页面在弹框期间重读）——点确认时发的是弹框前看到的令牌：服务端答 409、行没被恢复。
-      // 令牌若在发请求时才取（终审前的实现），带的是重读之后的新号——按没看到过的那一行确认、照常通过
+      // 令牌若在发请求时才取（终审前的实现），带的是重读之后的新号——按没看到过的那一行确认、照常通过。
+      // 置顶开关在途期间进了 busy（禁用）——点开恢复的是另一个按钮，不受影响
       const dlgRace = await mk("归档面 · 弹框期间页面重读的行");
       await approve(dlgRace);
       await setRow(dlgRace, "archived");
@@ -4914,6 +5130,7 @@ module.exports = async (ctx) => {
       allow4xx.add(dlgPath);
       let dlgOld = null;
       let dlgReloaded = false;
+      let dlgNow = null; // 重读完成之后、点确认之前再读一次的确认框
       const dlgTips = new Set();
       const dlgEntry = await eventually(() => !!document.querySelector("#page-body .actions-row #btn-restore"), null, 8000);
       if (dlgEntry && patchFetched) {
@@ -4925,6 +5142,8 @@ module.exports = async (ctx) => {
           dlgReloaded = await eventually(() =>
             document.querySelector("#page-body .actions-row #btn-pin")?.textContent?.includes("取消置顶")
               && !!document.querySelector("#lt-confirm[open]"), null, 8000);
+          // 重读完成、点确认之前再读一次确认框：正文与弹框时读到的相同——弹框期间的页面重读改不了已弹出的确认框
+          dlgNow = await readDialog();
           const first = readTip();
           await dpage.click("#lt-confirm [data-ok]");
           await waitClosed();
@@ -4943,9 +5162,9 @@ module.exports = async (ctx) => {
       const dlgChain = (await api(`/api/memories/${dlgRace}/versions`)).json.length;
       await dpage.unroute(`**/api/memories/${dlgRace}`, holdPatch);
       allow4xx.delete(dlgPath);
-      check("归档面：弹框期间页面重读——确认框按弹框时的行算（不列之后的置顶），重读完成时确认框还开着",
-        patchFetched && dlgEntry && !!dlgOld && !/置顶位回到归档前/.test(dlgOld.text) && dlgReloaded,
-        JSON.stringify({ patchFetched, entry: dlgEntry, dialog: dlgOld?.text, reloaded: dlgReloaded }));
+      check("归档面：弹框期间页面重读——重读改不了已弹出的确认框（重读完成之后、点确认之前读到的正文与弹框时相同），重读完成时确认框还开着",
+        patchFetched && dlgEntry && !!dlgOld && dlgReloaded && !!dlgNow && dlgNow.text === dlgOld.text && dlgNow.danger === dlgOld.danger,
+        JSON.stringify({ patchFetched, entry: dlgEntry, dialog: dlgOld?.text, afterReload: dlgNow?.text, reloaded: dlgReloaded }));
       check("归档面：弹框期间页面重读——点确认发的是弹框前看到的令牌、服务端答 409、页面提示并重读（这条流程里不出「已恢复」、不出「没有回滚」）",
         restoreStatus === 409 && posts.length === 1 && posts[0] === dlgPath
           && JSON.parse(restoreBodies.at(-1) ?? "null")?.expected_latest_version === dlgSeen
@@ -5279,6 +5498,56 @@ module.exports = async (ctx) => {
     await approveRow(plain2);
     check("审核页：普通待审行的批准请求体不带前置条件键（wire 逐位不变）",
       JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active" }), JSON.stringify(posts.at(-1)));
+
+    // 批准在途提案的读期间按钮进 busy：弹框前读版本链、重取本行——重取被扣住时被点的「批准」disabled、
+    // 文案含「执行中」；程序再点（按钮原样点）不发起第二轮读、不开框；放行后确认框出现（正文照常点明目标、
+    // 目标未置顶不转 danger）；取消之后按钮恢复可用、再点照常开框。行留在待审（两次都取消）
+    {
+      const rvBusy = await mkProposal("审核页 · 读期间按钮进 busy 的目标", false);
+      await openReview([rvBusy.p]);
+      let rvBusyGate;
+      const rvBusyHold = new Promise((r) => { rvBusyGate = r; });
+      const rvBusyRoute = `**/api/memories/${rvBusy.p}`;
+      const rvBusyHeld = [];
+      const rvBusyHandler = async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        rvBusyHeld.push(route);
+        await rvBusyHold; await route.continue();
+      };
+      const rvBusySel = `button[data-status="active"][data-id="${rvBusy.p}"]`;
+      // 这条流程里的读：版本链 + 本行各算一次（第二轮读会让计数翻倍）
+      const rvBusyReads = () => gets.filter((u) => u === `/api/memories/${rvBusy.p}` || u === `/api/memories/${rvBusy.p}/versions`).length;
+      await rpage.route(rvBusyRoute, rvBusyHandler);
+      gets.length = 0;
+      await rpage.click(rvBusySel);
+      const rvBusyHeldOk = await until(() => rvBusyHeld.length >= 1);
+      const rvBusyDuring = await rpage.$eval(rvBusySel, (b) => ({ disabled: b.disabled, text: b.textContent.trim() }));
+      const rvBusyReads1 = rvBusyReads();
+      await rpage.evaluate((sel) => document.querySelector(sel)?.click(), rvBusySel); // 按钮原样点（禁用的按钮点不动）
+      await rpage.waitForTimeout(300);
+      const rvBusyMid = { reads: rvBusyReads(), dialogs: await rpage.$$eval("dialog[open]", (d) => d.length) };
+      rvBusyGate();
+      const rvBusyDialog = await rpage.waitForSelector("#lt-confirm[open]", { timeout: 8000 }).then(() => true, () => false);
+      const rvBusyText = rvBusyDialog ? await rpage.textContent("#lt-confirm .lt-confirm-text") : "";
+      if (rvBusyDialog) {
+        await rpage.click("#lt-confirm [data-cancel]");
+        await rpage.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+      }
+      // 关框只摘掉 open 属性，恢复落在 close 事件之后的同一个任务里：等到按钮可用再读
+      const rvBusyRestored = await rpage.waitForFunction((sel) => { const b = document.querySelector(sel); return !!b && !b.disabled; }, rvBusySel, { timeout: 8000 })
+        .then(() => true, () => false);
+      const rvBusyAfter = await rpage.$eval(rvBusySel, (b) => ({ disabled: b.disabled, text: b.textContent.trim(), focus: document.activeElement === b }));
+      await rpage.unroute(rvBusyRoute, rvBusyHandler);
+      // 再点照常开框（读不再扣住）：读一遍正文、取消
+      const rvBusyAgain = rvBusyDialog ? await peekConfirm(rvBusy.p) : null;
+      check("审核页：批准在途提案的读期间「批准」进 busy——重取被扣住时 disabled、文案含「执行中」；程序再点不发起第二轮读、不开框；放行后确认框出现；取消后按钮恢复可用（焦点回到按钮上）、再点照常开框",
+        rvBusyHeldOk && rvBusyDuring.disabled === true && rvBusyDuring.text.includes("执行中")
+          && rvBusyReads1 === 2 && rvBusyMid.reads === 2 && rvBusyMid.dialogs === 0
+          && rvBusyDialog && rvBusyText.includes(`批准将改写目标 #${rvBusy.t}`) && !rvBusyText.includes("已置顶")
+          && rvBusyRestored && rvBusyAfter.disabled === false && rvBusyAfter.text === "批准" && rvBusyAfter.focus === true
+          && !!rvBusyAgain && rvBusyAgain.text === rvBusyText,
+        JSON.stringify({ rvBusyHeldOk, rvBusyDuring, rvBusyReads1, rvBusyMid, rvBusyDialog, rvBusyText, rvBusyRestored, rvBusyAfter, rvBusyAgain }));
+    }
 
     // 409：弹框前重取说「未置顶」，重取到确认之间目标被置顶——带确认时看到的
     // 置顶态发出去，服务端答 409，页面提示并重读本页
@@ -5643,20 +5912,30 @@ module.exports = async (ctx) => {
         JSON.stringify({ rvDepTip, rvEditTip }));
 
 
-    // 重入保护：把弹框前重取扣住，期间连点两次「批准」。确认框是同一个实例，
-    // 两份流程都在的话一次确认会双双落地——先点的那份让位，所以只发一次
-    // 状态请求（详情页同款断言）。改动前：第一份弹框立刻罩住页面，第二次点不下去
+    // 重入保护：把弹框前重取扣住，期间再点一次「批准」。读期间按钮进了 busy（禁用）——
+    // 把按钮强置可用后再点（禁用失效时的第二份流程，让位守卫是最后一道）。确认框是同一个
+    // 实例，两份流程都在的话一次确认会双双落地——先点的那份让位，所以只发一次状态请求
+    // （详情页同款断言）。busy 之前第二下是真点得下去的；现在点不下去由上面的读期间断言验
     let depGate;
     const depHold = new Promise((r) => { depGate = r; });
+    const depHeld = [];
     await rpage.route(`**/api/memories/${prDep.json.id}`, async (route) => {
       if (route.request().method() !== "GET") { await route.continue(); return; }
+      depHeld.push(route);
       await depHold; await route.continue();
     });
     const postsBefore = posts.length;
     const depSel = `button[data-status="active"][data-id="${prDep.json.id}"]`;
     await rpage.click(depSel);
-    const second = await rpage.click(depSel, { timeout: 5000 })
-      .then(() => "clicked", (e) => `blocked: ${String(e.message).split("\n")[0]}`);
+    const depHeldOk = await until(() => depHeld.length >= 1); // 重取已扣住 = 读已在途、按钮已进 busy
+    // 强制可用再点（同一段页面内求值里读在途态）：第二份流程起得来，先点的让位
+    const depDuring = await rpage.evaluate((sel) => {
+      const b = document.querySelector(sel);
+      const during = { disabled: b.disabled, text: b.textContent.trim() };
+      b.disabled = false;
+      b.click();
+      return during;
+    }, depSel);
     depGate();
     await rpage.waitForSelector("#lt-confirm[open]");
     await rpage.click("#lt-confirm [data-ok]");
@@ -5666,9 +5945,10 @@ module.exports = async (ctx) => {
     const reopened = await rpage.$$eval("dialog[open]", (d) => d.length);
     // 路由不在放行后撤：处理函数还在途时 unroute 会让路由被自动处理
     await rpage.unroute(`**/api/memories/${prDep.json.id}`);
-    check("审核页：重取期间连点「批准」→ 第二次点得下去、只出一份弹框、一次确认只发一次状态请求、之后不复开",
-      second === "clicked" && posts.length === postsBefore + 1 && reopened === 0,
-      JSON.stringify({ second, posts: posts.length - postsBefore, reopened }));
+    check("审核页：重取期间再点「批准」（按钮强置可用后的第二份流程）→ 读期间按钮在 busy（disabled、「执行中」）；先点的让位：只出一份弹框、一次确认只发一次状态请求、之后不复开",
+      depHeldOk && depDuring.disabled === true && depDuring.text.includes("执行中")
+        && posts.length === postsBefore + 1 && reopened === 0,
+      JSON.stringify({ depHeldOk, depDuring, posts: posts.length - postsBefore, reopened }));
 
     // 跨页选中：选择集跨页保留——不在当前页的选中条目批量批准前并行重取（核对期间
     // 两个批量按钮禁用）、以重取完成后的选择集为准再判；批量驳回不重取

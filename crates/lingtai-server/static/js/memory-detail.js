@@ -248,19 +248,31 @@ function render() {
 
   $("btn-edit").onclick = openEdit;
   const bp = $("btn-pin");
-  if (bp) bp.onclick = async () => {
-    const on = state.m.pinned;
-    await guard(async () => {
-      await api(`/api/memories/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ pinned: !on }),
-      });
-      message(on ? t("mem.pin.done.off") : t("mem.pin.done.on"));
-      await reload();
-    });
-  };
-  const ap = $("btn-approve"); if (ap) ap.onclick = () => setStatus("active");
-  const ar = $("btn-archive"); if (ar) ar.onclick = () => setStatus("archived");
+  if (bp) {
+    // 在途期间入口不接（禁用之外的一道守卫）：禁用失效——被强置可用——时的程序点击也不发第二个 PATCH
+    let inflight = false;
+    bp.onclick = async () => {
+      if (inflight) return;
+      inflight = true;
+      const on = state.m.pinned;
+      const restore = busy(bp);
+      try {
+        await guard(async () => {
+          await api(`/api/memories/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ pinned: !on }),
+          });
+          message(on ? t("mem.pin.done.off") : t("mem.pin.done.on"));
+          await reload();
+        });
+      } finally {
+        restore();
+        inflight = false;
+      }
+    };
+  }
+  const ap = $("btn-approve"); if (ap) ap.onclick = () => setStatus("active", ap);
+  const ar = $("btn-archive"); if (ar) ar.onclick = () => setStatus("archived", ar);
   const rs = $("btn-restore"); if (rs) rs.onclick = () => restore(rs);
   $("btn-back").onclick = () => { location.href = "/app/memories"; };
   for (const b of document.querySelectorAll("[data-diff]")) {
@@ -479,7 +491,7 @@ async function restore(btn) {
   done();
 }
 
-async function setStatus(status) {
+async function setStatus(status, btn) {
   const conf = {
     active: {
       title: status === "archived" ? t("mem.st.disable.title") : t("mem.st.approve.title"),
@@ -488,52 +500,62 @@ async function setStatus(status) {
     },
     archived: { title: t("mem.st.disable.title"), body: t("mem.st.archived.body"), danger: true, okText: t("mem.ok.disable") },
   }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: esc(statusName(status)) }), okText: t("common.ok") };
-  // 在途提案行批准 = 改写 / 下线目标行：走共享的知情确认（审核页同一份）——
-  // 正文点明目标与置顶态、目标置顶转 danger（置顶行上的提案不自动应用——
-  // 人工裁决）、前置条件键带上确认框据以渲染的置顶态（键缺席按未置顶——
-  // 目标实为置顶则 409，重读后下一次确认必带 danger）；弹框前重取与让位
-  // 守卫都在 proposalApproval 里。提案内容版本的令牌取自页面上的版本链——
-  // 点击时看到的那一份（重取只回填置顶位、不刷新版本链）：页面加载之后提案
-  // 正文被改过则令牌过期，服务端 409、页面重读
-  let expected = {};
-  if (status === "active" && isLiveProposal(state.m)) {
-    // 版本链读不到：令牌无从取——不开框、不发请求，提示刷新（审核页同一句）；重读成功后照常
-    if (state.versFailed) {
-      message(t("rev.st.token.fail"), false);
-      return;
-    }
-    const seq = ++approveSeq;
-    const proposalVersion = latestVersion(sortedVersions());
-    const a = await proposalApproval({
-      id, m: state.m, version: proposalVersion,
-      // 重取期间让位：期间已有弹框开着（另点了回滚 / 编辑等入口），或本次点击
-      // 已被更新的一次点击取代（响应错峰时取消后会复开）
-      stale: () => seq !== approveSeq || !!document.querySelector("dialog[open]"),
-    });
-    if (!a) return;
-    state.m.proposal_target_pinned = a.pinned;
-    conf.body = a.body;
-    conf.danger = a.danger;
-    conf.okText = a.okText;
-    expected = a.expected;
-  }
-  if (!(await confirmAction(conf))) return;
-  await guard(async () => {
-    try {
-      await api(`/api/memories/${encodeURIComponent(id)}/status`, {
-        method: "POST", body: JSON.stringify({ status, ...expected }),
+  // 被点的按钮在弹框前的读期间（批准在途提案的重取）与确认后的 POST 期间进 busy——不让第二次点击
+  // 发生；让位判定仍在 proposalApproval 里。让位 / 读不到 / 过期 / 用户取消 / POST 落定各条路径都在 finally 恢复
+  const restore = btn ? busy(btn) : null;
+  try {
+    // 在途提案行批准 = 改写 / 下线目标行：走共享的知情确认（审核页同一份）——
+    // 正文点明目标与置顶态、目标置顶转 danger（置顶行上的提案不自动应用——
+    // 人工裁决）、前置条件键带上确认框据以渲染的置顶态（键缺席按未置顶——
+    // 目标实为置顶则 409，重读后下一次确认必带 danger）；弹框前重取与让位
+    // 守卫都在 proposalApproval 里。提案内容版本的令牌取自页面上的版本链——
+    // 点击时看到的那一份（重取只回填置顶位、不刷新版本链）：页面加载之后提案
+    // 正文被改过则令牌过期，服务端 409、页面重读
+    let expected = {};
+    if (status === "active" && isLiveProposal(state.m)) {
+      // 版本链读不到：令牌无从取——不开框、不发请求，提示刷新（审核页同一句）；重读成功后照常
+      if (state.versFailed) {
+        message(t("rev.st.token.fail"), false);
+        return;
+      }
+      const seq = ++approveSeq;
+      const proposalVersion = latestVersion(sortedVersions());
+      const a = await proposalApproval({
+        id, m: state.m, version: proposalVersion,
+        // 重取期间让位：期间已有弹框开着（另点了回滚 / 编辑等入口），或本次点击
+        // 已被更新的一次点击取代（响应错峰时取消后会复开）
+        stale: () => seq !== approveSeq || !!document.querySelector("dialog[open]"),
       });
-    } catch (e) {
-      // 409 = 目标置顶态或提案内容与确认时看到的不符：提示并重读本行（tag、
-      // 正文与下一次确认文案跟上），由用户重新裁决；其余错误照常上错误横幅
-      if (e.status !== 409) throw e;
-      message(t("mem.st.stale"), false);
-      await reload();
-      return;
+      if (!a) return;
+      state.m.proposal_target_pinned = a.pinned;
+      conf.body = a.body;
+      conf.danger = a.danger;
+      conf.okText = a.okText;
+      expected = a.expected;
     }
-    message(status === "active" ? t("mem.st.done.active") : t("mem.st.done.archived"));
-    await reload();
-  });
+    if (!(await confirmAction(conf))) return;
+    await guard(async () => {
+      try {
+        await api(`/api/memories/${encodeURIComponent(id)}/status`, {
+          method: "POST", body: JSON.stringify({ status, ...expected }),
+        });
+      } catch (e) {
+        // 409 = 目标置顶态或提案内容与确认时看到的不符：提示并重读本行（tag、
+        // 正文与下一次确认文案跟上），由用户重新裁决；其余错误照常上错误横幅
+        if (e.status !== 409) throw e;
+        message(t("mem.st.stale"), false);
+        await reload();
+        return;
+      }
+      message(status === "active" ? t("mem.st.done.active") : t("mem.st.done.archived"));
+      await reload();
+    });
+  } finally {
+    restore?.();
+    // 关框时按钮还在 busy（不可聚焦）——浏览器把焦点落到了 body 上：按钮还在页面上、
+    // 没有别的框开着就把焦点还给它
+    if (btn?.isConnected && !document.querySelector("dialog[open]")) btn.focus();
+  }
 }
 
 reload();

@@ -744,26 +744,32 @@ function openTeamForm(row) {
   });
 }
 
-async function deleteTeam(row) {
+async function deleteTeam(row, btn) {
   if (!(await confirmAction({
     title: t("team.del.title"),
     body: t("team.del.body", { team: esc(teamName(row.team)) }),
     danger: true, okText: t("team.btn.delete"),
   }))) return;
-  await guard(async () => {
-    try {
-      await api(`/api/teams/${enc(row.team)}`, { method: "DELETE" });
-    } catch (e) {
-      // 仍被项目引用：服务端 409 带项目清单——点名项目名称
-      if (Array.isArray(e.body?.projects)) {
-        throw new Error(t("team.del.refused", { projects: e.body.projects.map((s) => esc(projectName(s))).join(listSep()) }));
+  // 确认之后 DELETE 在途期间按钮进 busy——不再可点；出错路径（409 带项目清单等经 guard 出横幅）同样恢复
+  const restore = busy(btn);
+  try {
+    await guard(async () => {
+      try {
+        await api(`/api/teams/${enc(row.team)}`, { method: "DELETE" });
+      } catch (e) {
+        // 仍被项目引用：服务端 409 带项目清单——点名项目名称
+        if (Array.isArray(e.body?.projects)) {
+          throw new Error(t("team.del.refused", { projects: e.body.projects.map((s) => esc(projectName(s))).join(listSep()) }));
+        }
+        throw e;
       }
-      throw e;
-    }
-    message(t("team.del.done"));
-    state.team = null;
-    await refresh();
-  });
+      message(t("team.del.done"));
+      state.team = null;
+      await refresh();
+    });
+  } finally {
+    restore();
+  }
 }
 
 /* ---------- 事件（委托在页面上，重画后不用重新绑定） ---------- */
@@ -771,7 +777,7 @@ async function deleteTeam(row) {
 async function run(b) {
   if (b.id === "btn-new-team" || b.dataset.act === "new-team") return openTeamForm(null);
   if (b.dataset.act === "edit-team") return openTeamForm(curTeam());
-  if (b.dataset.act === "delete-team") return deleteTeam(curTeam());
+  if (b.dataset.act === "delete-team") return deleteTeam(curTeam(), b);
   if (b.id === "btn-add-members") return openAddMembers();
   if (b.id === "btn-remove-members") return removeMembers([...state.selected]);
   if (b.id === "btn-m-reset" || b.id === "btn-p-reset") {

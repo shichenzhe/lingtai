@@ -316,18 +316,29 @@ ${pager}`;
     tr.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(tr.dataset.x)}`; };
   }
   for (const b of document.querySelectorAll("button[data-pin]")) {
+    // 在途禁用：图标键不换「执行中」文案（列宽固定，换了会把列撑宽一瞬）；禁用之外留一道入口守卫——
+    // 禁用失效（被强置可用）时的程序点击也不发第二个 PATCH。出错路径（guard 出横幅）同样恢复
+    let inflight = false;
     b.onclick = async (ev) => {
       ev.stopPropagation(); // 行点击进详情——按钮先吃掉事件
+      if (inflight) return;
+      inflight = true;
+      b.disabled = true;
       const id = b.dataset.pin;
       const on = b.classList.contains("primary");
-      await guard(async () => {
-        await api(`/api/memories/${encodeURIComponent(id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ pinned: !on }),
+      try {
+        await guard(async () => {
+          await api(`/api/memories/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ pinned: !on }),
+          });
+          message(on ? t("mem.pin.done.off") : t("mem.pin.done.on"));
+          reload();
         });
-        message(on ? t("mem.pin.done.off") : t("mem.pin.done.on"));
-        reload();
-      });
+      } finally {
+        inflight = false;
+        b.disabled = false;
+      }
     };
   }
 }

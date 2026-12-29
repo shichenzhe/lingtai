@@ -305,7 +305,7 @@ ${queueCard(state.queue)}
 
 /* ---------- 操作 ---------- */
 
-async function setStatus(id, status) {
+async function setStatus(id, status, btn) {
   // conflict 段的批准 = 人工否决 dream 自动失效（恢复 active）——
   // reason 落 `veto:` 前缀（M101 A5-3/T3 联动：事件 reason + 版本链
   // 快照 + stats vetoed 扫描三处同源）；pending 段照旧不带 reason
@@ -315,48 +315,59 @@ async function setStatus(id, status) {
     active: { title: t("rev.st.approve.title"), body: t("rev.st.approve.body", { id: esc(id.slice(0, 12)) }), okText: t("rev.st.approve.ok") },
     archived: { title: t("rev.st.archive.title"), body: t("rev.st.archive.body", { id: esc(id.slice(0, 12)) }), danger: true, okText: t("rev.st.archive.ok") },
   }[status];
-  // 在途提案行的批准走共享的知情确认（详情页同一份）：正文点明目标与置顶态、
-  // 目标置顶转 danger、请求带前置条件键（置顶态 + 提案内容版本——令牌由
-  // proposalApproval 在弹框前读版本链取，再重取本行与列表行比对——列表加载到
-  // 点击之间提案被改过的不批准）；普通待审行照旧
-  let expected = {};
-  const row = fromConflict ? null : state.pending.rows.find((m) => m.id === id);
-  if (status === "active" && isLiveProposal(row)) {
-    const seq = ++approveSeq;
-    const a = await proposalApproval({
-      id, m: row, fromList: true,
-      stale: () => seq !== approveSeq || !!document.querySelector("dialog[open]"),
-    });
-    if (!a) return;
-    // 版本链或本行读不到：不批准（不带令牌发出去等于静默丢掉保护）
-    if (a.failed) { message(t("rev.st.token.fail"), false); return; }
-    // 列表加载之后提案被改过：审核人看到的已过期——不开框、不发请求，提示并重读本页
-    if (a.changed) { message(t("rev.st.seen.stale"), false); await reload(); return; }
-    conf.body = a.body;
-    conf.danger = a.danger;
-    conf.okText = a.okText;
-    expected = a.expected;
-  }
-  if (!(await confirmAction(conf))) return;
-  await guard(async () => {
-    const body = { status };
-    if (fromConflict && status === "active") body.reason = "veto:review";
-    try {
-      await api(`/api/memories/${encodeURIComponent(id)}/status`, {
-        method: "POST", body: JSON.stringify({ ...body, ...expected }),
+  // 被点的按钮在弹框前的读期间（批准在途提案读版本链 + 重取本行）与确认后的 POST 期间进 busy——
+  // 不让第二次点击发生；让位判定仍在 proposalApproval 里。让位 / 读不到 / 过期 / 用户取消 / POST 落定
+  // 各条路径都在 finally 恢复
+  const restore = btn ? busy(btn) : null;
+  try {
+    // 在途提案行的批准走共享的知情确认（详情页同一份）：正文点明目标与置顶态、
+    // 目标置顶转 danger、请求带前置条件键（置顶态 + 提案内容版本——令牌由
+    // proposalApproval 在弹框前读版本链取，再重取本行与列表行比对——列表加载到
+    // 点击之间提案被改过的不批准）；普通待审行照旧
+    let expected = {};
+    const row = fromConflict ? null : state.pending.rows.find((m) => m.id === id);
+    if (status === "active" && isLiveProposal(row)) {
+      const seq = ++approveSeq;
+      const a = await proposalApproval({
+        id, m: row, fromList: true,
+        stale: () => seq !== approveSeq || !!document.querySelector("dialog[open]"),
       });
-    } catch (e) {
-      // 409 = 目标置顶态或提案内容与确认时看到的不符：提示并重读本页（行上的
-      // 「目标已置顶」tag、正文与下一次确认文案跟上），由用户重新裁决；其余
-      // 错误照常上横幅
-      if (e.status !== 409) throw e;
-      message(t("mem.st.stale"), false);
-      await reload();
-      return;
+      if (!a) return;
+      // 版本链或本行读不到：不批准（不带令牌发出去等于静默丢掉保护）
+      if (a.failed) { message(t("rev.st.token.fail"), false); return; }
+      // 列表加载之后提案被改过：审核人看到的已过期——不开框、不发请求，提示并重读本页
+      if (a.changed) { message(t("rev.st.seen.stale"), false); await reload(); return; }
+      conf.body = a.body;
+      conf.danger = a.danger;
+      conf.okText = a.okText;
+      expected = a.expected;
     }
-    message(status === "active" ? t("rev.st.done.active") : t("rev.st.done.archived"));
-    await reload();
-  });
+    if (!(await confirmAction(conf))) return;
+    await guard(async () => {
+      const body = { status };
+      if (fromConflict && status === "active") body.reason = "veto:review";
+      try {
+        await api(`/api/memories/${encodeURIComponent(id)}/status`, {
+          method: "POST", body: JSON.stringify({ ...body, ...expected }),
+        });
+      } catch (e) {
+        // 409 = 目标置顶态或提案内容与确认时看到的不符：提示并重读本页（行上的
+        // 「目标已置顶」tag、正文与下一次确认文案跟上），由用户重新裁决；其余
+        // 错误照常上横幅
+        if (e.status !== 409) throw e;
+        message(t("mem.st.stale"), false);
+        await reload();
+        return;
+      }
+      message(status === "active" ? t("rev.st.done.active") : t("rev.st.done.archived"));
+      await reload();
+    });
+  } finally {
+    restore?.();
+    // 关框时按钮还在 busy（不可聚焦）——浏览器把焦点落到了 body 上：按钮还在页面上、
+    // 没有别的框开着就把焦点还给它
+    if (btn?.isConnected && !document.querySelector("dialog[open]")) btn.focus();
+  }
 }
 
 // 不在当前页行里、也还没重取到的选中条目（选择集跨页保留）
@@ -640,7 +651,7 @@ $("page-body").addEventListener("click", (ev) => {
     return;
   }
   const sb = ev.target.closest("[data-status]");
-  if (sb) { ev.stopPropagation(); setStatus(sb.dataset.id, sb.dataset.status); return; }
+  if (sb) { ev.stopPropagation(); setStatus(sb.dataset.id, sb.dataset.status, sb); return; }
   const bb = ev.target.closest("[data-batch]");
   if (bb && !bb.disabled) { ev.stopPropagation(); batchSetStatus(bb.dataset.batch); return; }
   // 展开/收起（R7-A）：▾ 按钮与 open 行点击同一动作——单点分发防双 toggle

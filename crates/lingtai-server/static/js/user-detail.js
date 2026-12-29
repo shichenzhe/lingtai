@@ -140,8 +140,8 @@ function render() {
     });
     restore();
   };
-  $("btn-delete").onclick = () => runDanger("delete");
-  $("btn-purge").onclick = () => runDanger("purge");
+  const del = $("btn-delete"); del.onclick = () => runDanger("delete", del);
+  const purge = $("btn-purge"); purge.onclick = () => runDanger("purge", purge);
   for (const b of document.querySelectorAll("[data-tk]")) {
     b.onclick = async () => {
       const restore = busy(b);
@@ -155,17 +155,23 @@ function render() {
   }
 }
 
-async function runDanger(kind) {
+async function runDanger(kind, btn) {
   const conf = kind === "delete"
     ? { title: t("usr.del.title"), body: t("usr.del.body", { user: esc(username) }), danger: true, okText: t("usr.del.ok") }
     : { title: t("usr.purge.title"), body: t("usr.purge.body", { user: esc(username) }), danger: true, okText: t("usr.purge.ok") };
   if (!(await confirmAction(conf))) return;
-  await guard(async () => {
-    if (kind === "delete") await api(`/api/users/${encodeURIComponent(username)}`, { method: "DELETE" });
-    else await api(`/api/users/${encodeURIComponent(username)}/purge`, { method: "POST" });
-    message(kind === "delete" ? t("usr.del.done") : t("usr.purge.done"));
-    location.href = "/app/users";
-  });
+  // 确认之后请求在途期间按钮进 busy——不再可点；出错路径（guard 出横幅）同样恢复
+  const restore = busy(btn);
+  try {
+    await guard(async () => {
+      if (kind === "delete") await api(`/api/users/${encodeURIComponent(username)}`, { method: "DELETE" });
+      else await api(`/api/users/${encodeURIComponent(username)}/purge`, { method: "POST" });
+      message(kind === "delete" ? t("usr.del.done") : t("usr.purge.done"));
+      location.href = "/app/users";
+    });
+  } finally {
+    restore();
+  }
 }
 
 reload();
