@@ -3,7 +3,8 @@
 // 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
 // 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；
 //        POST /api/memories/{id}/status（批准/归档快操作；批准在途提案带确认时看到的置顶态
-//        与提案内容版本——弹框前读一次版本链取令牌）；POST /api/memories/status-batch（批量）
+//        与提案内容版本——弹框前读一次版本链取令牌）；POST /api/memories/status-batch（批量——
+//        按服务端的单批上限在前端分块、顺序提交）
 import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeHtml, isLiveProposal, latestVersionOf, mapLimited, proposalApproval, proposalTag, pinnedTag, sameRowSeen, targetPinnedTag, statusName, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
@@ -12,6 +13,8 @@ import { t } from "./i18n.js";
 // 过滤后行集上取，前端只消费 hasMore）
 const PAGE = 100;
 const QPAGE = 50;
+// 批量提交的分块宽度：与服务端 status-batch 的单批上限同值——选中的条目再多也按它切块、顺序提交
+const BATCH = 100;
 // 行标题（列表格与批量确认的点名共用）：缺标题取正文头，再没有出「无题」
 const headOf = (m) => m.title?.trim() || (m.body ?? "").slice(0, 46) || t("rev.untitled");
 const seg = () => ({ rows: [], offset: 0, page: 1, hasMore: false });
@@ -20,9 +23,13 @@ const state = {
   pending: seg(), conflicts: seg(), queue: seg(),
   // pending 段批量选择集（M101 C2——checkbox 批量批准/驳回）
   selected: new Set(),
-  // 批量流程核对选中条目的期间（重取不在当前页的选中条目）：两个批量按钮
-  // 禁用，批量入口单飞
+  // 批量流程核对选中条目的期间（重取不在当前页的选中条目 / 读随批提案的令牌）：两个
+  // 批量按钮禁用，批量入口单飞
   batchBusy: false,
+  // 批量提交期间（确认框关闭之后、各块全部落定之前）：两个批量按钮禁用、批量入口单飞、
+  // 批量条出进行态；batchProgress = 正在提交第几块 { k, n }
+  batchSending: false,
+  batchProgress: null,
   // M107/R7-A 键盘流：qexp = 展开对比的 conflict id；kbd = 键盘选中
   // open 行 id；pre = 预选动作 {cid, action, keep}（1/2/d 预选、Enter 执行）
   qexp: null,
@@ -31,6 +38,25 @@ const state = {
 };
 // 批准流程的点击序号：弹框前有一次重取的 await，只认最后一次点击
 let approveSeq = 0;
+
+/* ---------- 读屏播报（live region） ---------- */
+// 批量流程的核对 / 提交进度播报给读屏：常驻的 polite live region，挂在 body 下、不在批量条里
+//——批量条每次 render() 整段重建，带正文新建的 status 区域读屏不播；批量条自身标 aria-busy，
+// 里面的改动读屏要等它复位才读。第一次有选中项时就把空区域建好（见勾选框的 onchange）：
+// 读屏器对「新建即带文」的区域不一定播报，批量的第一次播报之前它已在文档里。announce 以空串清空。
+let liveEl = null;
+const liveRegion = () => {
+  if (!liveEl) {
+    liveEl = document.createElement("div");
+    liveEl.className = "lt-live";
+    liveEl.dataset.batchLive = "";
+    liveEl.setAttribute("role", "status");
+    liveEl.setAttribute("aria-live", "polite");
+    document.body.appendChild(liveEl);
+  }
+  return liveEl;
+};
+const announce = (text) => { liveRegion().textContent = text; };
 
 const app = init({
   active: "/app/review", area: t("common.area.default"), crumb: t("rev.crumb"),
@@ -124,11 +150,12 @@ function memCard(title, sg, key, page, extraNote, selectable) {
     : `<div class="lt-empty">${extraNote ?? t("rev.empty.short")}</div>`}${rows.length || sg.page > 1 ? pager : ""}
   </div>
   ${selectable ? `
-  <div data-batch-bar${state.batchBusy ? ' aria-busy="true"' : ""} style="display:flex; justify-content:flex-end; align-items:center; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
+  <div data-batch-bar${state.batchBusy || state.batchSending ? ' aria-busy="true"' : ""} style="display:flex; justify-content:flex-end; align-items:center; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
     <span class="text-body-3">${t("rev.batch.selected", { n: state.selected.size })}</span>
-    ${state.batchBusy ? `<span class="text-body-3" data-batch-checking role="status"><span class="spin"></span> ${t("rev.batch.checking")}</span>` : ""}
-    <button class="lt-btn sm primary" data-batch="active" ${state.selected.size && !state.batchBusy ? "" : "disabled"}>${t("rev.batch.approve")}</button>
-    <button class="lt-btn sm danger" data-batch="archived" ${state.selected.size && !state.batchBusy ? "" : "disabled"}>${t("rev.batch.archive")}</button>
+    ${state.batchBusy ? `<span class="text-body-3" data-batch-checking><span class="spin"></span> ${t("rev.batch.checking")}</span>` : ""}
+    ${state.batchSending ? `<span class="text-body-3" data-batch-sending><span class="spin"></span> ${t("rev.batch.sending", state.batchProgress ?? {})}</span>` : ""}
+    <button class="lt-btn sm primary" data-batch="active" ${state.selected.size && !state.batchBusy && !state.batchSending ? "" : "disabled"}>${t("rev.batch.approve")}</button>
+    <button class="lt-btn sm danger" data-batch="archived" ${state.selected.size && !state.batchBusy && !state.batchSending ? "" : "disabled"}>${t("rev.batch.archive")}</button>
   </div>` : ""}
 </div>`;
 }
@@ -255,19 +282,21 @@ ${queueCard(state.queue)}
     td.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(td.dataset.x)}`; };
   }
   // pending 段 checkbox（M101 C2）：单选 + 表头全选——选择态进
-  // state.selected，整页重渲染保 checkbox 状态
+  // state.selected，整页重渲染保 checkbox 状态；选择集首次非空时把读屏播报的
+  // 空区域建好（见 liveRegion）
+  const selectChanged = () => { if (state.selected.size) liveRegion(); render(); };
   for (const cb of document.querySelectorAll("input[data-sel]")) {
     cb.onchange = () => {
       if (cb.checked) state.selected.add(cb.dataset.sel);
       else state.selected.delete(cb.dataset.sel);
-      render();
+      selectChanged();
     };
   }
   const selAll = document.querySelector("input[data-sel-all]");
   if (selAll) selAll.onchange = () => {
     if (selAll.checked) state.pending.rows.forEach((m) => state.selected.add(m.id));
     else state.pending.rows.forEach((m) => state.selected.delete(m.id));
-    render();
+    selectChanged();
   };
   // M107/R7-A：queue open 行展开/收起改走 page-body click 委托（行 onclick
   // + 按钮委托双绑定会双 toggle 抵消——事件先过 tr 再冒泡 page-body 两处
@@ -336,18 +365,19 @@ function offPageSelected(rows) {
   return [...state.selected].filter((id) => !onPage.has(id) && !rows.has(id));
 }
 
-// 批量前重取不在当前页的选中条目：并行读，读到的行按 id 回表。404 = 行已不在
-//（读接口「不存在 404；403 只对在场条目出」）——从选择集里清掉、计入 gone 后跳过：
-// 别页的行已不在待审面就渲染不出它的勾选框，留着会让每次批量都读失败，直到整页
-// 刷新。其它失败抛出，由调用方整批不发（状态未知的行不进批量）。读完按当时的
-// 选择集再算一遍没读过的别页选中条目，直到没有——核对期间新勾选的别页行补读；
-// 每一轮要么读到一个行、要么移出一个行、要么抛出，必然收敛。
+// 批量前重取不在当前页的选中条目：有上限的并行读（同时最多 6 条在途——上百条一起打出去
+// 会占满浏览器与服务的连接池），读到的行按 id 回表。404 = 行已不在（读接口「不存在 404；
+// 403 只对在场条目出」）——从选择集里清掉、计入 gone 后跳过：别页的行已不在待审面就渲染不出
+// 它的勾选框，留着会让每次批量都读失败，直到整页刷新。其它失败抛出，由调用方整批不发（状态
+// 未知的行不进批量）。读完按当时的选择集再算一遍没读过的别页选中条目，直到没有——核对期间
+// 新勾选的别页行补读；每一轮要么读到一个行、要么移出一个行、要么抛出，必然收敛。
+// 每条不抛（结果与错误都以 [id, x] 收集），mapLimited 自身就不会抛
 async function rereadOffPage() {
   const rows = new Map();
   let gone = 0;
   for (let todo = offPageSelected(rows); todo.length; todo = offPageSelected(rows)) {
-    const got = await Promise.all(todo.map((id) =>
-      api(`/api/memories/${encodeURIComponent(id)}`).then((m) => [id, m], (e) => [id, e])));
+    const got = await mapLimited(todo, 6, (id) =>
+      api(`/api/memories/${encodeURIComponent(id)}`).then((m) => [id, m], (e) => [id, e]));
     for (const [id, r] of got) {
       if (!(r instanceof Error)) rows.set(id, r);
       else if (r.status === 404) {
@@ -372,11 +402,24 @@ function namesOf(items) {
     : names.join(t("rev.batch.pinned.sep"));
 }
 
-// pending 段批量批准/驳回（M101 C2）：status-batch 恒 200 语义——
-// 部分失败逐条上报（fail 计数 + 前若干条 error 文案）；单批上限 100 数的是
-// 实际发出的条数（批准时在剔除之后判）。
+// 分块后每块请求体要带的前置条件键：「期望未置顶」每块照带，提案内容版本的表只留本块 id 的
+// 表项（服务端按 id 查表，表外的条目本来就不带前置条件——整表照发会把别块的令牌也带上）
+const expectedOf = (expected, part) => {
+  if (!expected) return {};
+  const keep = new Set(part);
+  return {
+    expected_target_pinned: expected.expected_target_pinned,
+    expected_proposal_versions: Object.fromEntries(
+      Object.entries(expected.expected_proposal_versions).filter(([id]) => keep.has(id))),
+  };
+};
+
+// pending 段批量批准/驳回（M101 C2）：status-batch 恒 200 语义——部分失败逐条上报（fail
+// 计数 + 前若干条 error 文案）；单批上限 100 由前端分块消化（选中的条目按 BATCH 切块、顺序
+// 提交，逐条结果累加后按同一口径出提示）。核对 / 提交期间两个批量按钮禁用、批量入口单飞，
+// 进度经 live region 播报给读屏。
 async function batchSetStatus(status) {
-  if (!state.selected.size || state.batchBusy) return; // 核对期间单飞
+  if (!state.selected.size || state.batchBusy || state.batchSending) return; // 核对 / 提交期间单飞
   const conf = status === "active"
     ? { title: t("rev.batch.approve.title"), body: "", okText: t("rev.batch.approve.ok") }
     : { title: t("rev.batch.archive.title"), body: t("rev.batch.archive.body", { n: state.selected.size }), danger: true, okText: t("rev.batch.archive.ok") };
@@ -390,10 +433,11 @@ async function batchSetStatus(status) {
     // 不在当前页的选中条目批量前重取后再判（当前页的行用加载时的置顶位）；
     // 核对期间两个批量按钮禁用
     state.batchBusy = true;
+    render();
+    announce(t("rev.batch.checking"));
     let rows;
     let gone;
     try {
-      render();
       ({ rows, gone } = await rereadOffPage());
     } catch {
       message(t("rev.batch.reread.fail"), false);
@@ -401,6 +445,7 @@ async function batchSetStatus(status) {
     } finally {
       state.batchBusy = false;
       render();
+      announce("");
     }
     // 已有弹框开着（重取期间别的流程到了确认）：这份让位
     if (document.querySelector("dialog[open]")) return;
@@ -429,11 +474,6 @@ async function batchSetStatus(status) {
         return;
       }
     }
-    if (ids.length > 100) {
-      goneTip();
-      message(t("rev.batch.toomany", { n: ids.length }));
-      return;
-    }
     conf.body = t("rev.batch.approve.body", { n: ids.length }); // 第一行报实际发出的条数（被排除的不计）
     if (gone) conf.body += `\n${t("rev.batch.gone", { n: gone })}`; // 跳过的行紧跟第一行
     // 随批的在途提案按类分报——改写与下线轻重不同，各报一行，没有的那类不出
@@ -447,6 +487,7 @@ async function batchSetStatus(status) {
     if (batchProps.length) {
       state.batchBusy = true;
       render();
+      announce(t("rev.batch.checking"));
       let read = null;
       try {
         read = await mapLimited(batchProps, 6, async (m) => ({
@@ -459,6 +500,7 @@ async function batchSetStatus(status) {
       } finally {
         state.batchBusy = false;
         render();
+        announce("");
       }
       if (document.querySelector("dialog[open]")) return;
       if (!read) {
@@ -489,34 +531,74 @@ async function batchSetStatus(status) {
     }
   } else {
     ids = [...state.selected];
-    if (ids.length > 100) {
-      message(t("rev.batch.toomany", { n: ids.length }));
-      return;
-    }
   }
   if (!(await confirmAction(conf))) return;
+  // 自动分块：按 BATCH 切块、顺序提交（上一个落定才发下一个），每块只带本块的条目与本块提案
+  // 的令牌表项，逐条结果累加后按同一口径出提示。提交期间两个批量按钮禁用、批量入口单飞，进度
+  //（「正在提交第 k/n 批」）上批量条并经 live region 播报。某一块的请求本身失败（网络错、
+  // 4xx / 5xx——拿不到逐条结果）就停下：已提交的块照常落账，未提交的条目保持选中、提示写明
+  // 提交到哪一块
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += BATCH) chunks.push(ids.slice(i, i + BATCH));
+  const progress = (k) => {
+    state.batchProgress = { k, n: chunks.length };
+    render();
+    announce(t("rev.batch.sending", state.batchProgress));
+  };
+  state.batchSending = true;
+  progress(1);
   await guard(async () => {
-    const r = await api("/api/memories/status-batch", {
-      method: "POST",
-      body: JSON.stringify({ ids, status, reason: "review batch", ...expected }),
-    });
+    const results = [];
+    let failedAt = 0; // 请求本身失败的那一块（1 起；0 = 全部落定）
+    let failure = null;
+    try {
+      for (const [i, part] of chunks.entries()) {
+        if (i) progress(i + 1);
+        try {
+          const r = await api("/api/memories/status-batch", {
+            method: "POST",
+            body: JSON.stringify({ ids: part, status, reason: "review batch", ...expectedOf(expected, part) }),
+          });
+          results.push(...(r.results ?? []));
+        } catch (e) {
+          failedAt = i + 1;
+          failure = e;
+          break;
+        }
+      }
+    } finally {
+      state.batchSending = false;
+      state.batchProgress = null;
+      render();
+      announce("");
+    }
+    // 已提交的块里的条目：停下时 = 失败那一块之前的块，全部落定时 = 全部
+    const submitted = chunks.slice(0, failedAt ? failedAt - 1 : chunks.length).flat();
     // stale 单独报（目标置顶态或提案内容与确认时看到的不符、未批准——重读后逐条
     // 裁决），不计进通用失败；其余失败照旧逐条上报
-    const fails = (r.results ?? []).filter((x) => !x.ok);
+    const fails = results.filter((x) => !x.ok);
     const stale = fails.filter((x) => x.code === "stale");
     const rest = fails.filter((x) => x.code !== "stale");
     if (stale.length) message(t("rev.batch.stale", { n: stale.length }), false);
     if (rest.length) {
       message(t("rev.batch.fail", {
-        ok: ids.length - fails.length,
+        ok: submitted.length - fails.length,
         fail: rest.length,
         first: rest[0]?.error ?? "",
       }), false); // 失败提示用错误样式（此前落在成功样式上）
-    } else if (ids.length > fails.length) {
+    } else if (submitted.length > fails.length) {
       // 有条目 stale 时成功条目照样报数（stale 已单独提示、不计进失败）
-      message(t("rev.batch.done", { n: ids.length - fails.length }));
+      message(t("rev.batch.done", { n: submitted.length - fails.length }));
     }
-    state.selected.clear();
+    if (failedAt) {
+      // 已提交的条目从选择集清掉，未提交的保持选中（重试不必重选）
+      for (const id of submitted) state.selected.delete(id);
+      message(t("rev.batch.stopped", {
+        k: failedAt, n: chunks.length, done: failedAt - 1, why: failure?.message ?? "",
+      }), false);
+    } else {
+      state.selected.clear();
+    }
     await reload();
   });
 }

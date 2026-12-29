@@ -229,14 +229,19 @@ table.lt-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .lt-btn.sm { height: 26px; padding: 0 10px; font-size: 13px; }
 .lt-btn[disabled] { color: var(--ant-text-4); background: var(--ant-bg-spotlight);
   border-color: var(--ant-split); cursor: not-allowed; box-shadow: none; }
-/* 行内转圈：边框与动画共用一套（按钮里、审核页批量条的核对指示里），尺寸与排布各自给 */
+/* 行内转圈：边框与动画共用一套（按钮里、审核页批量条的核对 / 提交指示里），尺寸与排布各自给 */
 .spin {
   border-radius: 50%;
   border: 2px solid currentColor; border-top-color: transparent;
   animation: antspin .8s linear infinite;
 }
 .lt-btn .spin { width: 13px; height: 13px; }
-[data-batch-checking] .spin { display: inline-block; vertical-align: -2px; width: 11px; height: 11px; }
+[data-batch-checking] .spin, [data-batch-sending] .spin { display: inline-block; vertical-align: -2px; width: 11px; height: 11px; }
+/* 读屏播报的常驻 live region（审核页批量的核对 / 提交进度）：视觉隐藏——1px 方块、裁切、无滚动 */
+.lt-live {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+}
 /* link 形态（AntD type=link）：无边框无底，表格行内操作 */
 .lt-btn.link { border: none; background: none; height: auto; padding: 0 4px; }
 .lt-btn.link:hover { background: transparent; }
