@@ -452,18 +452,11 @@ impl PgStore {
         actor: &str,
         expected_latest_version: Option<i64>,
     ) -> anyhow::Result<RolledBack> {
-        // 事件写序锁罩「ULID 生成 → 事务提交」整窗（同 fire / ack：事务内 INSERT events
-        // 的路径漏投窗口同形）；锁取在 begin 前、commit 后随 guard 释放
-        let _wl = self.event_write_lock.lock().await;
+        // 事件写序锁域的事务入口：锁罩「ULID 生成 → 事务提交」整窗（同 fire / ack / purge：
+        // 事务内 INSERT events 的路径漏投窗口同形），等行锁有上限——行锁被别的会话扣住
+        // 不放时到点答错、写序锁随事务释放，同实例的事件写入不跟着停
+        let (_wl, mut tx) = self.event_write_tx("rollback").await?;
         let now = Utc::now();
-        let mut tx = self.pool.begin().await.context("begin tx for rollback")?;
-        // 等行锁有上限（事务级，只罩本事务）：行锁被别的会话扣住不放时到点答错，
-        // 写序锁随事务释放——同进程的事件写入不跟着停（fire / ack 见 architecture §10）
-        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-            .bind(format!("{ROLLBACK_LOCK_TIMEOUT_MS}ms"))
-            .execute(&mut *tx)
-            .await
-            .context("set lock_timeout for rollback")?;
         let snap = sqlx::query(
             "SELECT snapshot FROM memory_versions WHERE memory_id = $1 AND version_no = $2",
         )

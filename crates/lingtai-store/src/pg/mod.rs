@@ -177,7 +177,9 @@ pub struct PgStore {
     /// events 写序锁——单调 ULID 的 Mutex 只保**生成序**，
     /// 池上并发 INSERT 下「大 id 已提交、小 id 在飞」窗口会让游标读面
     /// 越过后漏投。本锁把「生成 + INSERT」封进同一 async 临界域（事件
-    /// 写频率低，争用可忽略）。Arc 共享（Clone 同锁）。
+    /// 写频率低，争用可忽略）。**每个 PgStore 实例一把**（`connect` 各建、
+    /// Clone 共享同一把；serve 进程只建一个实例，等价于进程级——api 副本是
+    /// 另一个进程，不在锁域内）；事务内插事件的路径经 [`PgStore::event_write_tx`] 进锁域。
     pub(crate) event_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// 原始 DSN（pg_dump 快照用）。
     pub(crate) dsn: String,
@@ -270,10 +272,10 @@ fn boot_lock_wait() -> u64 {
         .unwrap_or(120_000)
 }
 
-/// 回滚事务里等行锁的上限（毫秒）：回滚持着事件写序锁去 `SELECT … FOR UPDATE`，
-/// 行锁被别的会话扣住不放时同进程的事件写入会跟着停——到点答错、锁随事务释放。
-/// 只罩回滚这一处（fire / ack 的同形暴露是存量的后续账，见 docs/architecture.md §10）。
-pub(crate) const ROLLBACK_LOCK_TIMEOUT_MS: u64 = 5_000;
+/// 事件写序锁域里的事务等行锁的上限（毫秒）：rollback / fire / ack / purge 持着事件写序锁
+/// 改 `memories` 行，行锁被别的会话扣住不放时同实例的事件写入会跟着停——到点答错、
+/// 写序锁随事务释放。经 [`PgStore::event_write_tx`] 以事务级 `lock_timeout` 下发。
+pub(crate) const EVENT_LOCK_ROW_WAIT_MS: u64 = 5_000;
 
 /// 稳态库判定（只读）：版本账记到当前版本，且本通道依赖的扩展都在场。
 /// 版本账缺席 / 版本不等 / 扩展缺席 → false（按待引导处理）。读失败的

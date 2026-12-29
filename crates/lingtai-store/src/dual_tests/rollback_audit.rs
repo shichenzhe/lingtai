@@ -1,10 +1,15 @@
 //! 回滚审计事件的双后端等价用例：`memories.rolled_back` 与回滚同一事务——
 //! `from_status` 取事务内被快照的旧行状态、事件写不进去则回滚不发生、回滚没
 //! 提交则事件不落。设计见 docs/specs/2026-12-23-rollback-audit-in-transaction.md §二。
+//! 另住 PG 事件写序锁域的并发用例（事务路径等行锁有上限、写序锁随事务释放、
+//! purge 持锁到提交）。
 
 use super::harness::*;
-use crate::backend::{EVENT_MEMORIES_ROLLED_BACK, StoreBackend};
-use crate::pg::{Bm25Backend, PgStore, ROLLBACK_LOCK_TIMEOUT_MS};
+use crate::backend::{
+    EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_ACK, EVENT_MEMORY_DUE, EVENT_USER_PURGED, PurgeScope,
+    StoreBackend,
+};
+use crate::pg::{Bm25Backend, EVENT_LOCK_ROW_WAIT_MS, PgStore};
 use crate::sqlite::SqliteStore;
 use lingtai_types::model::{Memory, MemoryStatus, NewEvent};
 
@@ -617,8 +622,8 @@ async fn from_status_is_the_row_state_read_under_the_lock_on_pg() {
     let rb = tokio::spawn(async move { store.rollback_memory(&id, 1, "human:bob", None).await });
     // 等回滚真的被挡在行锁上（别的会话在等锁、正在跑的就是那句 FOR UPDATE）。
     // 预算按墙钟计，比回滚事务自己的等锁上限短——持锁方一定在回滚撞上上限之前放行
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_millis(ROLLBACK_LOCK_TIMEOUT_MS - 500);
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(EVENT_LOCK_ROW_WAIT_MS - 500);
     let mut blocked = false;
     while std::time::Instant::now() < deadline {
         let waiting: i64 = sqlx::query_scalar(
@@ -675,7 +680,7 @@ async fn from_status_is_the_row_state_read_under_the_lock_on_pg() {
     );
 }
 
-/// 回滚等行锁有上限：被别的会话扣住的行锁挡住时，回滚在 `ROLLBACK_LOCK_TIMEOUT_MS`
+/// 回滚等行锁有上限：被别的会话扣住的行锁挡住时，回滚在 `EVENT_LOCK_ROW_WAIT_MS`
 /// 之后答错（行 / 版本链 / 事件都不动）并放开事件写序锁——同进程别的事件写入不再
 /// 跟着挂；行锁放开后同一次回滚成功。只有 PG 有行锁等待（SQLite 的写入整体串行）。
 #[tokio::test]
@@ -696,7 +701,7 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
 
     let before = case.store.get_memory_quiet(&m.id).await.unwrap();
     // 预算远宽于等锁上限：回滚必须在上限之内自己答错，而不是在这里被掐掉
-    let budget = std::time::Duration::from_millis(ROLLBACK_LOCK_TIMEOUT_MS * 4);
+    let budget = std::time::Duration::from_millis(EVENT_LOCK_ROW_WAIT_MS * 4);
     let started = std::time::Instant::now();
     let out = tokio::time::timeout(
         budget,
@@ -709,7 +714,7 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
     let out = match out {
         Ok(out) => out.map_err(why),
         Err(_) => panic!(
-            "回滚应在等锁上限（{ROLLBACK_LOCK_TIMEOUT_MS} 毫秒）之内答错—— \
+            "回滚应在等锁上限（{EVENT_LOCK_ROW_WAIT_MS} 毫秒）之内答错—— \
              它在行锁上没有上限，事件写序锁跟着一直被持有"
         ),
     };
@@ -721,7 +726,7 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
         Err(e) => e,
     };
     assert!(
-        waited.as_millis() as u64 + 250 >= ROLLBACK_LOCK_TIMEOUT_MS,
+        waited.as_millis() as u64 + 250 >= EVENT_LOCK_ROW_WAIT_MS,
         "答错不该早于等锁上限（实得 {} 毫秒）——实得的错误：{err}",
         waited.as_millis()
     );
@@ -764,5 +769,374 @@ async fn a_rollback_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_p
         rolled_back_events(&case.store).await.unwrap().len(),
         1,
         "回滚恰落一条"
+    );
+}
+
+// ---- 事件写序锁域：fire / ack 等行锁有上限 ----
+
+/// 写序锁域里除回滚外的两条事务路径——用例体共用，只换被测调用。
+#[derive(Clone, Copy)]
+enum DuePath {
+    Fire,
+    Ack,
+}
+
+impl DuePath {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fire => "fire",
+            Self::Ack => "ack",
+        }
+    }
+
+    /// 被测调用（fire 的 now 取到期时刻之后）。
+    async fn run(self, store: &PgStore, id: &str) -> anyhow::Result<u64> {
+        match self {
+            Self::Fire => {
+                let one = [id.to_owned()];
+                store.fire_due_triggers(&one, DUE_NOW).await
+            }
+            Self::Ack => store.ack_trigger(id, "human:acker").await,
+        }
+    }
+
+    /// 成功时落的事件种类。
+    fn event_kind(self) -> &'static str {
+        match self {
+            Self::Fire => EVENT_MEMORY_DUE,
+            Self::Ack => EVENT_MEMORY_ACK,
+        }
+    }
+}
+
+const DUE_NOW: &str = "2026-12-01T00:00:00Z";
+
+/// fire / ack 等行锁有上限（与回滚那条同形）：被别的会话扣住的行锁挡住时，在
+/// `EVENT_LOCK_ROW_WAIT_MS` 之后答错（行 / 事件都不动）并放开事件写序锁——同实例别的
+/// 事件写入不再跟着挂；行锁放开后同一次调用成功。
+async fn waiting_on_a_row_lock_gives_up_and_frees_the_event_lock(path: DuePath) {
+    let Some(case) = pg_only().await else {
+        eprintln!(
+            "skip-warn: LINGTAI_TEST_PG_DSN 未设置，{} 的等锁上限用例跳过",
+            path.name()
+        );
+        return;
+    };
+    let name = path.name();
+    let store = &case.store;
+    let mut seed = nm("写序锁域：被行锁挡住的那一行");
+    seed.status = MemoryStatus::Active;
+    seed.trigger_at = Some("2026-11-01T00:00:00Z".into());
+    let m = store.add_memory(&seed).await.unwrap();
+    let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+    let raw = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let mut hold = raw.begin().await.unwrap();
+    sqlx::query("SELECT id FROM memories WHERE id = $1 FOR UPDATE")
+        .bind(&m.id)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+
+    let before = store.get_memory_quiet(&m.id).await.unwrap();
+    // 预算远宽于等锁上限：被测调用必须在上限之内自己答错，而不是在这里被掐掉
+    let budget = std::time::Duration::from_millis(EVENT_LOCK_ROW_WAIT_MS * 4);
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(budget, path.run(store, &m.id)).await;
+    let waited = started.elapsed();
+    // 先放行再断言：不留扣着行锁的事务
+    hold.rollback().await.unwrap();
+    let out = match out {
+        Ok(out) => out.map_err(why),
+        Err(_) => panic!(
+            "{name} 应在等锁上限（{EVENT_LOCK_ROW_WAIT_MS} 毫秒）之内答错—— \
+             它在行锁上没有上限，事件写序锁跟着一直被持有"
+        ),
+    };
+    let err = match out {
+        Ok(n) => panic!("行锁被扣住时 {name} 不应成功（实得 Ok，命中 {n} 行）"),
+        Err(e) => e,
+    };
+    assert!(
+        waited.as_millis() as u64 + 250 >= EVENT_LOCK_ROW_WAIT_MS,
+        "{name} 答错不该早于等锁上限（实得 {} 毫秒）——实得的错误：{err}",
+        waited.as_millis()
+    );
+    assert!(
+        err.contains(LOCK_TIMEOUT_MARK),
+        "{name} 失败应出自等锁上限：{err}"
+    );
+    let after = store.get_memory_quiet(&m.id).await.unwrap();
+    assert_eq!(after, before, "{name} 行不动");
+    assert!(
+        store
+            .list_events_by_kind(path.event_kind(), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "{name} 不落事件"
+    );
+
+    // 事件写序锁已放开：同实例别的事件写入不再等它
+    let probe = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        store.append_event(&NewEvent {
+            kind: "probe.trigger-lock-timeout".into(),
+            actor: "probe".into(),
+            payload: serde_json::json!({ "path": name }),
+        }),
+    )
+    .await;
+    assert!(
+        probe.is_ok(),
+        "{name} 答错之后事件写序锁应已放开（别的事件写入 2 秒内返回）"
+    );
+
+    // 行锁放开后同一次调用成功：恰落一条事件、这一行被改
+    assert_eq!(
+        path.run(store, &m.id).await.unwrap(),
+        1,
+        "{name} 行锁放开后命中一行"
+    );
+    assert_eq!(
+        store
+            .list_events_by_kind(path.event_kind(), 10)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "{name} 恰落一条事件"
+    );
+    let done = store.get_memory_quiet(&m.id).await.unwrap();
+    assert!(done.is_some(), "{name} 行锁放开后行仍在场");
+    assert_ne!(done, before, "{name} 行锁放开后这一行被改写");
+}
+
+/// fire 等行锁有上限并放开事件写序锁。
+#[tokio::test]
+async fn fire_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_pg() {
+    waiting_on_a_row_lock_gives_up_and_frees_the_event_lock(DuePath::Fire).await;
+}
+
+/// ack 等行锁有上限并放开事件写序锁。
+#[tokio::test]
+async fn ack_waiting_on_a_row_lock_gives_up_and_frees_the_event_lock_on_pg() {
+    waiting_on_a_row_lock_gives_up_and_frees_the_event_lock(DuePath::Ack).await;
+}
+
+// ---- 事件写序锁域：事务级 lock_timeout 不残留到归池的连接 ----
+
+async fn show_lock_timeout(conn: &mut sqlx::PgConnection) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(conn)
+        .await
+}
+
+/// 写序锁域的事务提交之后，归池的连接不残留 `lock_timeout`：`event_write_tx` 的 `set_config`
+/// 是事务级的——改成会话级，之后借到这条连接的非锁域事务（apply / update_memory，原本没有
+/// 上限）会被截成 5 秒。fire 与 purge 各成功提交一次，把池里的连接全部借出来各读一次
+/// `SHOW lock_timeout`（池上限 2、无守卫连接——借到的就是刚跑过事务的那个池）。
+#[tokio::test]
+async fn a_committed_event_write_tx_leaves_no_lock_timeout_on_the_pooled_connections_on_pg() {
+    let Some(case) = pg_only().await else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，事务级 lock_timeout 用例跳过");
+        return;
+    };
+    let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+    let small = PgStore {
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&dsn)
+            .await
+            .unwrap(),
+        ..case.store.clone()
+    };
+    let mut seed = nm("写序锁域：fire 过的那一行");
+    seed.status = MemoryStatus::Active;
+    seed.trigger_at = Some("2026-11-01T00:00:00Z".into());
+    let m = small.add_memory(&seed).await.unwrap();
+    let mut seed = nm("写序锁域：purge 掉的那一行");
+    seed.status = MemoryStatus::Active;
+    seed.scope = "personal:lockleft".into();
+    small.add_memory(&seed).await.unwrap();
+
+    let fired = small
+        .fire_due_triggers(std::slice::from_ref(&m.id), DUE_NOW)
+        .await;
+    let purged = small
+        .purge_user_data("lockleft", PurgeScope::Memories, "human:admin")
+        .await;
+    // 两条连接全借出来（join——两条同时在外），各读一次
+    let (a, b) = tokio::join!(small.pool.acquire(), small.pool.acquire());
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    let (ta, tb) = tokio::join!(show_lock_timeout(&mut a), show_lock_timeout(&mut b));
+    let read = |r: Result<String, sqlx::Error>| r.unwrap_or_else(|e| format!("读失败：{e}"));
+    let (ta, tb) = (read(ta), read(tb));
+
+    assert_eq!(fired.unwrap(), 1, "fire 命中一行（事务成功提交）");
+    assert_eq!(
+        purged.unwrap().memories,
+        1,
+        "purge 删掉一行（事务成功提交）"
+    );
+    assert_eq!(ta, "0", "归池的第一条连接上 lock_timeout 应已复位");
+    assert_eq!(tb, "0", "归池的第二条连接上 lock_timeout 应已复位");
+}
+
+// ---- 事件写序锁域：purge 持锁到提交 ----
+
+/// 轮询到有一条别的会话在本库里正等锁、且正在跑的语句带 `needle`；到 `deadline`
+/// 还没等到回 `false`。不靠 sleep 猜时序——被测事务真的挂在行锁上之后才走下一步。
+async fn some_session_waits_on_lock(
+    raw: &sqlx::PgPool,
+    needle: &str,
+    deadline: std::time::Instant,
+) -> bool {
+    while std::time::Instant::now() < deadline {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+               AND strpos(query, $1) > 0",
+        )
+        .bind(needle)
+        .fetch_one(raw)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// purge 持事件写序锁到提交：另一会话扣住个人子树里一行，purge 排在 DELETE 的行锁上期间，
+/// 同实例的 `append_event` 不得完成——它排在写序锁上；放锁后两者都成、tombstone 在、
+/// 且 tombstone 的 id 先于后来那条（锁罩住「ULID 生成 → 提交」整窗：生成序 = 提交序，
+/// 游标读面不会越过后漏投）。只有 PG 有这段交错（行锁 + 写序锁）：SQLite 的写入整体串行。
+#[tokio::test]
+async fn purge_holds_the_event_write_lock_until_it_commits_on_pg() {
+    let Some(case) = pg_only().await else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，purge 写序锁用例跳过");
+        return;
+    };
+    let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+    // purge 的事务与 append_event 各占一条业务连接——`pg_only` 的池上限 2 只够一条，
+    // 换成上限 4 的池；守卫句柄与写序锁沿用同一个（写序锁每个 PgStore 实例一把，
+    // struct 更新沿用的是同一个 Arc，与池无关）
+    let wide = PgStore {
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&dsn)
+            .await
+            .unwrap(),
+        ..case.store.clone()
+    };
+    let mut seed = nm("写序锁域：purge 要删的那一行");
+    seed.status = MemoryStatus::Active;
+    seed.scope = "personal:purgelock".into();
+    let m = wide.add_memory(&seed).await.unwrap();
+    let raw = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let mut hold = raw.begin().await.unwrap();
+    sqlx::query("SELECT id FROM memories WHERE id = $1 FOR UPDATE")
+        .bind(&m.id)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+
+    let store = wide.clone();
+    let purge = tokio::spawn(async move {
+        store
+            .purge_user_data("purgelock", PurgeScope::Memories, "human:admin")
+            .await
+    });
+    // 等 purge 真的排在 DELETE 的行锁上（它已过取锁、事务已开）
+    let blocked = some_session_waits_on_lock(
+        &raw,
+        "DELETE FROM memories",
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    )
+    .await;
+    let store = wide.clone();
+    let mut appender = tokio::spawn(async move {
+        store
+            .append_event(&NewEvent {
+                kind: "probe.purge-holds-event-lock".into(),
+                actor: "probe".into(),
+                payload: serde_json::json!({ "n": 1 }),
+            })
+            .await
+    });
+    // 带超时地等它落定：purge 没提交之前它应一直排在写序锁上（`Some` = 落定了）。
+    // 观察窗取等锁上限的一半——purge 若在放锁之前自己先到上限（宿主负载过高），下面点名
+    let early = tokio::time::timeout(
+        std::time::Duration::from_millis(EVENT_LOCK_ROW_WAIT_MS / 2),
+        &mut appender,
+    )
+    .await
+    .ok();
+    let early_note = match &early {
+        Some(Ok(Ok(_))) => "已成功落库".to_string(),
+        Some(Ok(Err(e))) => format!("落定为错误：{e:#}"),
+        Some(Err(e)) => format!("任务异常结束：{e}"),
+        None => String::new(),
+    };
+    // 放锁：purge 提交、写序锁随之放开
+    hold.commit().await.unwrap();
+    let purge = tokio::time::timeout(std::time::Duration::from_secs(10), purge).await;
+    // 已落定的用那一次的读数（已完成的 JoinHandle 不能再 poll）；没落定的接着等
+    let appended = match early {
+        Some(done) => done,
+        None => match tokio::time::timeout(std::time::Duration::from_secs(10), appender).await {
+            Ok(done) => done,
+            Err(_) => panic!("放锁之后 append_event 10 秒内没有返回"),
+        },
+    };
+
+    assert!(blocked, "purge 应在 DELETE 的行锁上被挡住——交错没有成立");
+    // purge 以 lock timeout 收场的形态先点名：宿主负载过高导致它在放锁之前先到等锁上限——
+    // 不是被测性质的失败（写序锁随事务放开，上面的观察窗因此可能读到 append 已落定）
+    let counts = match purge {
+        Ok(Ok(out)) => match out {
+            Ok(counts) => counts,
+            Err(e) if format!("{e:#}").contains(LOCK_TIMEOUT_MARK) => panic!(
+                "宿主负载过高导致 purge 先到等锁上限（{EVENT_LOCK_ROW_WAIT_MS} 毫秒）——\
+                 按 testing.md 的口径重跑；这不是被测性质的失败：{e:#}"
+            ),
+            Err(e) => panic!("放锁之后 purge 应成功：{e:#}"),
+        },
+        Ok(Err(e)) => panic!("purge 任务异常结束：{e}"),
+        Err(_) => panic!("放锁之后 purge 10 秒内没有返回"),
+    };
+    assert!(
+        early_note.is_empty(),
+        "purge 没提交时 append_event 不得完成——它应排在事件写序锁上（实得：{early_note}）"
+    );
+    let appended = match appended {
+        Ok(id) => id.expect("放锁之后 append_event 应成功"),
+        Err(e) => panic!("append_event 任务异常结束：{e}"),
+    };
+    assert_eq!(counts.memories, 1, "purge 删掉扣过锁的那一行");
+    assert!(
+        wide.get_memory_quiet(&m.id).await.unwrap().is_none(),
+        "行已删"
+    );
+    let tombstones = wide
+        .list_events_by_kind(EVENT_USER_PURGED, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "tombstone 恰一条（实得 {} 条）",
+        tombstones.len()
+    );
+    assert_eq!(
+        tombstones[0].payload["counts"]["memories"], 1,
+        "tombstone counts 与实删一致"
+    );
+    assert!(
+        tombstones[0].id < appended,
+        "tombstone 先生成先提交：它的 id 应小于之后 append 的那条（tombstone {}，append {appended}）",
+        tombstones[0].id
     );
 }

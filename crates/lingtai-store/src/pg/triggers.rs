@@ -40,23 +40,19 @@ impl PgStore {
     /// 只保进程内**生成序**，不保跨连接的**提交序**——事务形态锁须
     /// 延伸到 commit 才闭合）。锁在 begin 前取、commit 后随作用域
     /// 释放；fire 持锁期间 append_event 只等本锁，无反向依赖，无死
-    /// 序面。sqlite 侧单连接 Mutex 天然免疫（生成/INSERT/commit 同
-    /// 串行域，见 sqlite 侧同名注记）。〔`purge_user_data` 的
-    /// tombstone INSERT 仍是锁外同形窗口（管理面低频
-    /// 操作本期未收口，跟进池记档。〕
+    /// 序面；等行锁有上限（经 [`Self::event_write_tx`]，到点答错、下轮重试）。
+    /// sqlite 侧单连接 Mutex 天然免疫（生成/INSERT/commit 同
+    /// 串行域，见 sqlite 侧同名注记）。purge 的 tombstone 同走该入口；
+    /// 锁只到实例级（serve 一个进程只建一个 PgStore，等价于进程级）——api 副本是
+    /// 另一个进程、各生成各提交，跨进程的漏投窗口不在锁域内。
     pub(crate) async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
         if ids.is_empty() {
             return Ok(0);
         }
         let now = crate::backend::parse_due_now(now)?;
-        // 锁域须罩「生成 → 提交」整窗（事务中途生成 ULID，
-        // 提交在循环后——锁取在 begin 前、commit 后随 guard 释放）
-        let _wl = self.event_write_lock.lock().await;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("begin tx for fire due triggers")?;
+        // 锁域须罩「生成 → 提交」整窗（事务中途生成 ULID，提交在循环后——
+        // guard 持到函数返回）
+        let (_wl, mut tx) = self.event_write_tx("fire due triggers").await?;
         let mut fired = 0u64;
         for id in ids {
             let row = sqlx::query(
@@ -107,13 +103,8 @@ impl PgStore {
     /// [`Self::event_write_lock`] 域——ack 也是事务内 INSERT events
     /// 的路径，漏投窗口同形）。
     pub(crate) async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
-        // 锁取在 begin 前、commit 后随 guard 释放（同 fire）
-        let _wl = self.event_write_lock.lock().await;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("begin tx for ack trigger")?;
+        // 写序锁域的事务入口（同 fire）：guard 持到函数返回、等行锁有上限
+        let (_wl, mut tx) = self.event_write_tx("ack trigger").await?;
         let n = sqlx::query(
             "UPDATE memories SET trigger_at = NULL, fired_at = NULL, modified_at = $2
              WHERE id = $1 AND trigger_at IS NOT NULL",

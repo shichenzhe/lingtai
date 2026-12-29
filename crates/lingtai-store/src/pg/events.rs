@@ -22,6 +22,30 @@ impl PgStore {
         Ok(id)
     }
 
+    /// 事件写序锁域里的事务入口：取 [`Self::event_write_lock`] → `begin` → 事务级
+    /// `lock_timeout`（等行锁上限 [`EVENT_LOCK_ROW_WAIT_MS`]：到点答错、写序锁随事务释放）。
+    /// 事务内插 events 的四条路径（rollback / fire / ack / purge）统一走这里；guard 持到事务结束。
+    pub(crate) async fn event_write_tx(
+        &self,
+        what: &str,
+    ) -> anyhow::Result<(
+        tokio::sync::OwnedMutexGuard<()>,
+        sqlx::Transaction<'static, sqlx::Postgres>,
+    )> {
+        let lock = self.event_write_lock.clone().lock_owned().await;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .with_context(|| format!("begin tx for {what}"))?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(format!("{EVENT_LOCK_ROW_WAIT_MS}ms"))
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("set lock_timeout for {what}"))?;
+        Ok((lock, tx))
+    }
+
     /// 最近事件 (id, kind, actor, at)，按 at 降序（id 升序作确定性次序）。
     pub(crate) async fn list_recent_events(
         &self,

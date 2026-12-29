@@ -3,6 +3,9 @@ use super::memories::{MEMORY_COLS, row_to_memory};
 use super::transcripts::row_to_transcript;
 use super::*;
 
+/// purge 持事件写序锁超过这个时长（毫秒）升 warn——期间同实例的事件写入都在排队、没有超时。
+const PURGE_LOCK_HOLD_WARN_MS: u64 = 5_000;
+
 impl PgStore {
     /// trait
     /// [`StoreBackend::purge_expired_transcripts_ids`] 的 PG 实现：单语句
@@ -187,7 +190,8 @@ impl PgStore {
     ///   NULL 不命中，实测无错路径）；改写用 `jsonb_set`（username 键
     ///   改写、ip 键删除，其余键原样）。
     /// - tombstone 同事务末落（[`EVENT_USER_PURGED`]），payload 十一键
-    ///   counts 与返回值同源。
+    ///   counts 与返回值同源；事务经 [`Self::event_write_tx`] 取事件写序锁
+    ///   （罩「ULID 生成 → 提交」整窗，等行锁有上限）。
     /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
     ///   计入 counts——tombstone 十一键保持 spec 冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
@@ -200,15 +204,40 @@ impl PgStore {
         scope: PurgeScope,
         operator: &str,
     ) -> anyhow::Result<PurgeCounts> {
+        // 事件写序锁域的事务入口：tombstone 在事务末尾生成 ULID，锁罩「生成 → 提交」整窗
+        // （期间同实例的事件写入排队，读面不受影响）；被行锁挡过上限答错——管理员重试，
+        // tombstone 与删除同成同败
+        let (_wl, tx) = self.event_write_tx("purge user data").await?;
+        // 持锁时长从入口返回起算（不含取锁等待与 begin / set_config 的毫秒级）：purge 攥着
+        // 写序锁期间同实例的事件写入都在排队、没有超时——结束（成功或失败）留一行观测点
+        let held_for = std::time::Instant::now();
+        let out = self.purge_user_data_tx(tx, username, scope, operator).await;
+        let held_ms = u64::try_from(held_for.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if held_ms > PURGE_LOCK_HOLD_WARN_MS {
+            tracing::warn!(
+                held_ms,
+                scope = scope.as_str(),
+                "purge 持事件写序锁超过 {PURGE_LOCK_HOLD_WARN_MS} 毫秒——期间同实例的事件写入都在排队"
+            );
+        } else {
+            tracing::debug!(held_ms, scope = scope.as_str(), "purge 持事件写序锁结束");
+        }
+        out
+    }
+
+    /// [`Self::purge_user_data`] 的事务体：事务由调用方经写序锁域入口开好、guard 在调用方，
+    /// 提交在本函数末尾；出错时事务随返回 drop 回滚（与 tombstone 同成同败）。
+    async fn purge_user_data_tx(
+        &self,
+        mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+        username: &str,
+        scope: PurgeScope,
+        operator: &str,
+    ) -> anyhow::Result<PurgeCounts> {
         let human_actor = format!("human:{username}");
         let purged = purged_actor(username);
         let personal = format!("personal:{username}");
         let kinds: Vec<String> = PURGE_PAYLOAD_KINDS.iter().map(|s| s.to_string()).collect();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("begin tx for purge user data")?;
         // 记忆子树段（两档恒删、行数计入 counts）——显式 DELETE 表序/语句
         // 文本单源 purge_ir，依 [`PURGE_TABLES_ORDER`] 循环生成
         let mut versions = 0u64;

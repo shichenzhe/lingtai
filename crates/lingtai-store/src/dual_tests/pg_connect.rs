@@ -933,10 +933,90 @@ async fn pg_dims_mismatch_warns_on_connect() {
 
 // ---- 首启引导锁：全新库上的并发首连 ----
 
-/// 新建一个空库（template0——不带任何预装对象），返回指向它的 DSN。
+/// `lingtai_test_boot_` 前缀的库名归龄：带创建时刻的取时刻（unix 秒），旧式名字
+/// （只有进程号）没有时刻；不是这个前缀的回 `None`。
+enum BootDbAge {
+    Stamped(u64),
+    Unstamped,
+}
+
+/// 残库判旧：时刻早于 1 小时——时刻不到 1 小时的不动（别的测试进程刚建、还没连上）。
+const BOOT_DB_STALE_SECS: u64 = 3600;
+
+/// 独立新库的名字：`lingtai_test_boot_<tag>_<pid>_<unix 秒>`——带进程号与创建时刻，
+/// 用例体 panic 或进程在建库之后被杀留下的残库能按时刻判旧。
+fn boot_db_name(tag: &str, pid: u32, created_at: u64) -> String {
+    format!("lingtai_test_boot_{tag}_{pid}_{created_at}")
+}
+
+/// [`boot_db_name`] 的逆向：尾段是时刻、再往前一段是进程号 → 带时刻；只有一段数字
+/// 是旧式名字（`lingtai_test_boot_<tag>_<pid>`）。
+fn boot_db_age(datname: &str) -> Option<BootDbAge> {
+    let rest = datname.strip_prefix("lingtai_test_boot_")?;
+    let (head, last) = rest.rsplit_once('_')?;
+    let Some((_, pid)) = head.rsplit_once('_') else {
+        return Some(BootDbAge::Unstamped);
+    };
+    match (pid.parse::<u32>(), last.parse::<u64>()) {
+        (Ok(_), Ok(secs)) => Some(BootDbAge::Stamped(secs)),
+        _ => Some(BootDbAge::Unstamped),
+    }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 残库的判旧：带时刻的按时刻判，旧式名字一律算旧；不是这个前缀的 `false`。
+fn boot_db_is_stale(datname: &str, now: u64) -> bool {
+    match boot_db_age(datname) {
+        Some(BootDbAge::Unstamped) => true,
+        Some(BootDbAge::Stamped(secs)) => now.saturating_sub(secs) > BOOT_DB_STALE_SECS,
+        None => false,
+    }
+}
+
+/// 顺手清残库（跨进程——残库是别的测试进程留下的）：`lingtai_test_boot_` 前缀里
+/// [`boot_db_is_stale`] 的库逐个 `DROP DATABASE IF EXISTS`——**不带强制**：残库与在用库
+/// 的区别是有没有连接，被活动连接挡住的那条落进 `skip-warn`、不碰（同一实例上另一条
+/// 开发线用改动前的二进制跑测试，建的正是旧式名字、正连着跑用例）。LIKE 模式里的 `_`
+/// 要转义（否则成单字符通配）。失败只告警、不挡本用例。
+async fn sweep_stale_boot_databases(admin: &sqlx::PgPool) {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT datname FROM pg_database WHERE datname LIKE 'lingtai\\_test\\_boot\\_%'",
+    )
+    .fetch_all(admin)
+    .await
+    .unwrap();
+    let now = unix_secs();
+    for name in names.iter().filter(|n| boot_db_is_stale(n, now)) {
+        let dropped = sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
+            .execute(admin)
+            .await;
+        if let Err(e) = dropped {
+            eprintln!("skip-warn: 清残库 {name} 失败（不影响本用例）：{e}");
+        }
+    }
+}
+
+/// 把 DSN 的库名段换成 `db`（取最后一个 `/` 之前为前缀）。
+fn dsn_for(base_dsn: &str, db: &str) -> String {
+    base_dsn
+        .rsplit_once('/')
+        .map(|(prefix, _)| format!("{prefix}/{db}"))
+        .expect("DSN 非 URL 形")
+}
+
+/// 新建一个空库（template0——不带任何预装对象），返回指向它的 DSN。库名带进程号与
+/// 创建时刻（[`boot_db_name`]）；开头先顺手清残库（[`sweep_stale_boot_databases`]，
+/// 不带强制）。对自己同名库的那一句带强制——名字带本进程号与时刻，不会撞别人。
 /// 调用方负责收尾 DROP。
 pub(super) async fn fresh_db(admin: &sqlx::PgPool, base_dsn: &str, tag: &str) -> (String, String) {
-    let db = format!("lingtai_test_boot_{tag}_{}", std::process::id());
+    sweep_stale_boot_databases(admin).await;
+    let db = boot_db_name(tag, std::process::id(), unix_secs());
     sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
         .execute(admin)
         .await
@@ -945,11 +1025,7 @@ pub(super) async fn fresh_db(admin: &sqlx::PgPool, base_dsn: &str, tag: &str) ->
         .execute(admin)
         .await
         .unwrap();
-    let dsn = base_dsn
-        .rsplit_once('/')
-        .map(|(prefix, _)| format!("{prefix}/{db}"))
-        .expect("DSN 非 URL 形");
-    (db, dsn)
+    (db.clone(), dsn_for(base_dsn, &db))
 }
 
 /// 集群首启形态：多个实例同时对一个全新库首连。引导 DDL（建扩展 /
@@ -1018,6 +1094,148 @@ async fn pg_concurrent_first_connects_on_fresh_database_all_succeed() {
             .await
             .unwrap();
     }
+}
+
+/// `pg_database` 里有没有 `db`。
+async fn db_exists(admin: &sqlx::PgPool, db: &str) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_database WHERE datname = $1")
+        .bind(db)
+        .fetch_one(admin)
+        .await
+        .unwrap()
+        > 0
+}
+
+/// 轮询到没有会话连着 `db`（断开经端口转发到服务端有毫秒级滞后）；到 `deadline` 还没
+/// 等到回 `false`。
+async fn no_session_on(admin: &sqlx::PgPool, db: &str, deadline: std::time::Instant) -> bool {
+    while std::time::Instant::now() < deadline {
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = $1")
+            .bind(db)
+            .fetch_one(admin)
+            .await
+            .unwrap();
+        if n == 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// `fresh_db` 顺手清残库：名字带 2 小时前时刻的库与旧式名字（只有进程号）的库被清掉，
+/// 带当前时刻的库留着（别的测试进程刚建的）、新库建好且指向它的 DSN 能连。清理不带
+/// 强制——持着连接的旧式名库不碰（另一条开发线用改动前的二进制正在用的形态），断开之后
+/// 再调一次才清；形近但不是这个前缀的库（`lingtaixtestyboot_z`）不碰（钉 LIKE 里下划线
+/// 的转义）。自己造的库收尾 DROP——读数先取走、再收尾、最后断言。
+#[tokio::test]
+async fn fresh_db_sweeps_stale_boot_databases_and_spares_fresh_ones() {
+    use sqlx::Connection as _;
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，fresh_db 残库清理用例跳过");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let pid = std::process::id();
+    let now = unix_secs();
+    let stale = boot_db_name("sweepstale", pid, now - 2 * BOOT_DB_STALE_SECS);
+    let fresh = boot_db_name("sweepfresh", pid, now);
+    let legacy = format!("lingtai_test_boot_sweplegacy_{pid}");
+    let held = format!("lingtai_test_boot_swepheld_{pid}");
+    let lookalike = "lingtaixtestyboot_z".to_string();
+    let seeded = [&stale, &fresh, &legacy, &held, &lookalike];
+    for db in &seeded {
+        sqlx::query(&format!("CREATE DATABASE {db} TEMPLATE template0"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+    // 持着一条连到旧式名库的连接
+    let holder = sqlx::PgConnection::connect(&dsn_for(&dsn, &held))
+        .await
+        .unwrap();
+
+    // 第一次：无连接的残库被清、持着连接的不碰、形近库不碰
+    let (db, new_dsn) = fresh_db(&admin, &dsn, "sweep").await;
+    let connected = async {
+        let pool = sqlx::PgPool::connect(&new_dsn).await?;
+        let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&pool).await?;
+        pool.close().await;
+        Ok::<_, sqlx::Error>(one)
+    }
+    .await;
+    let after_first = [
+        db_exists(&admin, &stale).await,
+        db_exists(&admin, &fresh).await,
+        db_exists(&admin, &legacy).await,
+        db_exists(&admin, &held).await,
+        db_exists(&admin, &lookalike).await,
+        db_exists(&admin, &db).await,
+    ];
+
+    // 断开；等服务端看到会话没了再清第二次
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), holder.close()).await;
+    let gone = no_session_on(
+        &admin,
+        &held,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    )
+    .await;
+    let (db2, _) = fresh_db(&admin, &dsn, "sweep2").await;
+    let held_after = db_exists(&admin, &held).await;
+    let db2_here = db_exists(&admin, &db2).await;
+
+    // 收尾：自己造的库都 DROP（带强制——holder 若还连着也要收掉）
+    for db in seeded.iter().copied().chain([&db, &db2]) {
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+            .execute(&admin)
+            .await;
+    }
+    admin.close().await;
+
+    let [
+        stale_left,
+        fresh_left,
+        legacy_left,
+        held_left,
+        lookalike_left,
+        new_left,
+    ] = after_first;
+    assert!(!stale_left, "带 2 小时前时刻的残库应被顺手清掉");
+    assert!(
+        !legacy_left,
+        "旧式名字（只有进程号、无连接）的残库应被顺手清掉"
+    );
+    assert!(
+        held_left,
+        "持着连接的旧式名库不被清——清理不带强制（实得：被清掉了）"
+    );
+    assert!(
+        lookalike_left,
+        "形近但不是这个前缀的库（{lookalike}）不被清——LIKE 里的下划线要转义"
+    );
+    assert!(fresh_left, "带当前时刻的库不该被清（别的测试进程刚建的）");
+    assert!(new_left, "新库建好");
+    assert!(
+        matches!(boot_db_age(&db), Some(BootDbAge::Stamped(_))),
+        "新库名带创建时刻：{db}"
+    );
+    assert!(
+        db.starts_with("lingtai_test_boot_sweep_"),
+        "新库名带 tag：{db}"
+    );
+    assert_eq!(
+        new_dsn.rsplit_once('/').map(|(_, d)| d),
+        Some(db.as_str()),
+        "DSN 的库名段应是新库（实得 {:?}）",
+        new_dsn.rsplit_once('/').map(|(_, d)| d)
+    );
+    assert_eq!(connected.unwrap(), 1, "指向新库的 DSN 能连");
+    assert!(
+        !held_after,
+        "断开之后再调一次 fresh_db，持过连接的旧式名库应被清（服务端会话清空的等待成立：{gone}）"
+    );
+    assert!(db2_here, "第二次调用也建好新库");
 }
 
 /// 引导锁被占时的行为：等锁窗口耗尽 → 明确报错并点名持锁会话的 pid
