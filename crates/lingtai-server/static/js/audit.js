@@ -1,7 +1,8 @@
 // 审计事件浏览（超管门）：分类 + 类型两级下拉（类型按分类分组，全是中文
 // 名称，线值在悬停提示）+ 操作者补全 + 时间窗 + 分页；行点击展开载荷。
 // 两个提案应用类型的摘要把治理位（目标置顶位、知情位）前置；回滚类型
-// 显示回滚到的版本号与状态变化。
+// 显示回滚到的版本号与状态变化；归档行恢复转移类型显示「从归档恢复」
+// 与状态变化。
 // 数据面：GET /api/audit?kind&actor&since&until&payload&limit&offset（payload 可重复：审计位
 // 按值筛选，工具栏「目标置顶位」「知情确认」两个下拉各出一条）——包络
 // {events,total,kinds}（kinds = 审计白名单回显：类型下拉只列其中条目）；
@@ -37,10 +38,12 @@ const brief = (p) => {
 };
 // 行摘要：两个应用类型前置治理位——目标置顶位、知情位（带键的批准 → 知情确认；
 // 没带键 → 无知情确认；载荷里没有这个键的存量事件不出），再是提案与目标的短
-// id；回滚类型是记忆的短 id 加回滚到的版本与状态变化；其余类型照旧走通用
-// 截断。返回 HTML（载荷里的值都经 esc）
+// id；回滚类型是记忆的短 id 加回滚到的版本与状态变化；归档行恢复转移类型是记忆
+// 的短 id 加「从归档恢复」与状态变化；其余类型照旧走通用截断。返回 HTML（载荷里
+// 的值都经 esc）
 const APPLIED_KINDS = new Set(["memory.edit_applied", "memory.deprecate_applied"]);
 const ROLLBACK_KIND = "memories.rolled_back";
+const RESTORE_KIND = "memories.restored";
 const short = (v) => `<code>${esc(String(v ?? "").slice(0, 12))}</code>`;
 const briefOf = (e) => {
   const p = e.payload && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload : {};
@@ -49,6 +52,12 @@ const briefOf = (e) => {
   if (e.kind === ROLLBACK_KIND) {
     return `${short(p.memory_id)} ${esc(t("audit.brief.rollback", {
       version: p.version_no ?? "?", from: statusName(p.from_status), to: statusName(p.to_status),
+    }))}`;
+  }
+  // 归档行恢复转移（只翻状态位，不是回滚）：「01abcdefghij 从归档恢复：禁用 → 启用」
+  if (e.kind === RESTORE_KIND) {
+    return `${short(p.memory_id)} ${esc(t("audit.brief.restore", {
+      from: statusName(p.from_status), to: statusName(p.to_status),
     }))}`;
   }
   if (!APPLIED_KINDS.has(e.kind)) return esc(brief(p));

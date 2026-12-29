@@ -152,11 +152,13 @@ English | [简体中文](frozen-contracts.zh-CN.md)
   (68 kinds) and the kind catalog (zh "归档记忆已恢复" / en "Archived memory
   restored"), and is supply-relevant for the MCP listen loop (six kinds).
   Subscriptions to `memories.*` receive the new kind without changes; an older
-  server answers the new route with the route-layer 404. The Web UI is
-  unchanged in this batch: the detail page's "Restore" still sends the
-  rollback endpoint (which keeps undoing post-archive edits) and switches to
-  the restore transition in a follow-up batch. The generic status path still
-  refuses `archived → *` (422). No config key, no migration.
+  server answers the new route with the route-layer 404. The Web UI detail
+  page's "Restore" on an archived row sends this restore transition since
+  2026-12-30 (the same day's follow-up batch; before that it sent the
+  rollback endpoint, which undid post-archive edits) and the audit page
+  summarises `memories.restored` as
+  `<memory short id> Restored from archive: {from} → {to}`. The generic status
+  path still refuses `archived → *` (422). No config key, no migration.
 
 ## Design rulings that survive on merit (do not undo casually)
 

@@ -1,13 +1,14 @@
-//! 页面行为的源码侧守卫：加载助手、重取与陈旧度、回滚与审计简报的
+//! 页面行为的源码侧守卫：加载助手、重取与陈旧度、回滚 / 归档行恢复与审计简报的
 //! 字面钉。
 
 use super::support::{blank_js_comments, i18n_src};
 
 /// 归档面的「已应用」按结构化键判、死路退役：详情页读 versions DTO 的 `proposal_applied` 键
 ///（服务端按 types 的保留 reason 常量算），前端不再导出、也不再比对那个字面；归档行的
-///「启用」（必答 422）不再出现在详情页与文案表里，入口是「恢复」（发既有的回滚端点）。
+///「启用」（必答 422）不再出现在详情页与文案表里，入口是「恢复」——发恢复转移端点（只翻状态位、
+/// 不撤回归档后的编辑），请求体恰带确认时看到的链上最新快照号、不经回滚。
 #[test]
-fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
+fn archived_rows_restore_via_the_restore_endpoint_and_share_the_applied_reason() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     assert!(
         !common.contains("PROPOSAL_APPLIED_REASON"),
@@ -21,7 +22,6 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
         1,
         "详情页应有恰一个「恢复」按钮"
     );
-    assert!(detail.contains("/rollback/"), "「恢复」发既有的回滚端点");
     assert!(
         !detail.contains("btn-enable"),
         "归档行的「启用」是必答 422 的死路——不得复活"
@@ -50,6 +50,55 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
         assert!(!detail.contains(needle), "{what}：残留 {needle:?}");
     }
 
+    // 「恢复」发恢复端点、不经回滚：确认入口调 restoreArchived（令牌与确认正文取自同一刻的页面
+    // 数据——取值到弹框之间没有 await，由 rollback_requests_carry_the_latest_version_and_handle_409 一并钉）
+    let at = detail
+        .find("async function restore(btn)")
+        .expect("详情页应有归档行「恢复」的确认入口 restore(btn)");
+    let entry = &detail[at..];
+    let entry = &entry[..entry.find("\n}\n").expect("函数应有结尾")];
+    assert!(
+        entry.contains("await restoreArchived(expected)") && !entry.contains("rollbackTo("),
+        "归档行的「恢复」须经 restoreArchived 发恢复端点、不再经 rollbackTo（字面标记：入口改写时同步这里）：{entry}"
+    );
+    assert!(
+        !entry.contains("diffSummary(")
+            && !entry.contains("FIELD_LABEL()")
+            && !entry.contains("mem.restore.undo"),
+        "恢复只翻状态位——确认框不再列将撤回的归档后修改：{entry}"
+    );
+    let at = detail
+        .find("async function restoreArchived(expected)")
+        .expect("详情页应有发恢复请求的 restoreArchived(expected)");
+    let send = &detail[at..];
+    let send = &send[..send.find("\n}\n").expect("函数应有结尾")];
+    for (needle, what) in [
+        ("/restore`", "恢复请求发恢复端点"),
+        (
+            "JSON.stringify({ expected_latest_version: expected })",
+            "恢复请求体恰带确认时看到的链上最新快照号、不带任何内容字段",
+        ),
+        (
+            "if (!Number.isInteger(expected) || expected < 0) {",
+            "令牌不是非负整数就不发（缺省是缺键、非数是 null——服务端都按不带前置条件放行）",
+        ),
+        (
+            "if (e.status !== 409) throw e;\n    message(t(\"mem.restore.stale\"), false);\n    await reload();\n    return false;",
+            "409 须提示并重读本行并回 false（入口据此不出「已恢复」）、其它错误照常上抛",
+        ),
+    ] {
+        assert!(send.contains(needle), "{what}：{send}");
+    }
+    assert!(
+        !send.contains("/rollback/"),
+        "恢复请求不得发回滚端点：{send}"
+    );
+    assert_eq!(
+        detail.matches("restoreArchived(").count(),
+        2,
+        "restoreArchived 只有定义与「恢复」入口那一处调用（字面标记：入口改写时同步这里）"
+    );
+
     let i18n = i18n_src();
     assert!(
         !i18n.contains("\"mem.btn.enable\""),
@@ -64,6 +113,36 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
             !i18n.contains(retired),
             "禁用确认文案残留「可再启用」：{retired:?}"
         );
+    }
+    assert!(
+        !i18n.contains("\"mem.restore.undo"),
+        "「将撤回归档后的修改」整段随恢复切到恢复端点退役（undo / undo.pin / undo.type / undo.scope / undo.confidence 两表同删）"
+    );
+    for key in [
+        "mem.restore.body",
+        "mem.restore.dream.note",
+        "mem.restore.stale",
+        "mem.restore.token.missing",
+    ] {
+        assert_eq!(
+            i18n.matches(&format!("\"{key}\":")).count(),
+            2,
+            "i18n 缺双语键 {key}"
+        );
+    }
+    for (needle, what) in [
+        (
+            "（第 {v} 版）",
+            "zh：恢复确认不再点名版本号（恢复不回到某一版）",
+        ),
+        ("(v{v})", "en：恢复确认不再点名版本号"),
+        (
+            "恢复之后再置顶",
+            "zh：dream 警示不再说「恢复之后再置顶」（恢复不撤置顶）",
+        ),
+        ("pin it after restoring", "en：dream 警示同上"),
+    ] {
+        assert!(!i18n.contains(needle), "{what}：残留 {needle:?}");
     }
 }
 
@@ -137,9 +216,11 @@ fn a_revived_applied_proposal_offers_no_approval_on_the_detail_page() {
     );
 }
 
-/// 详情页两个回滚入口的前置条件（规格 2026-12-23-rollback-precondition §二-6）：两个入口都经同一个
-/// `rollbackTo` 发请求，请求体带确认时看到的链上最新快照号（令牌与确认正文取自同一刻的页面数据），
-/// 409 有处理并回 false；加载先取版本链再取行——令牌不得晚于它所对照的那次行读。行为由浏览器套件 8e 段验。
+/// 详情页两个带前置条件入口的令牌（规格 2026-12-23-rollback-precondition §二-6）：版本链的「回滚到此版」经
+/// `rollbackTo` 发回滚、归档行的「恢复」经 `restoreArchived` 发恢复端点（后者由
+/// `archived_rows_restore_via_the_restore_endpoint_and_share_the_applied_reason` 钉），两个入口都在弹确认框之前取
+/// 确认时看到的链上最新快照号（令牌与确认正文取自同一刻的页面数据），409 有处理并回 false；加载先取版本链再取行
+/// ——令牌不得晚于它所对照的那次行读。行为由浏览器套件 8e 段验。
 #[test]
 fn rollback_requests_carry_the_latest_version_and_handle_409() {
     let detail =
@@ -185,10 +266,10 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
     }
     assert_eq!(
         takers, 2,
-        "两个回滚入口（「恢复」与版本链的「回滚到此版」）都应在弹确认框之前取期望值"
+        "两个带前置条件的入口（归档行的「恢复」与版本链的「回滚到此版」）都应在弹确认框之前取期望值"
     );
-    // 两处调用都把令牌交给 rollbackTo、没有第三处调用（字面标记）：漏传时请求体里是缺键或
-    // null，服务端按不带前置条件放行
+    // 版本链那一处调用把令牌交给 rollbackTo、没有第二处调用（字面标记）：漏传时请求体里是缺键或
+    // null，服务端按不带前置条件放行；归档行的「恢复」走 restoreArchived（不在这里数）
     assert_eq!(
         (
             detail.matches("rollbackTo(").count(),
@@ -199,8 +280,8 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
                 .matches("await rollbackTo(v.version_no, expected)")
                 .count(),
         ),
-        (3, 1, 1),
-        "rollbackTo 只有定义与两处调用，两处调用都把期望值传进去（字面标记：入口改写时同步这里）"
+        (2, 1, 0),
+        "rollbackTo 只有定义与版本链「回滚到此版」那一处调用、调用把期望值传进去（字面标记：入口改写时同步这里）"
     );
     assert!(
         body.contains("if (!Number.isInteger(expected) || expected < 0) {"),
@@ -1168,6 +1249,60 @@ fn audit_rollback_brief_follows_the_rolled_back_kind() {
         assert!(
             !s.contains("const STATUS_NAME"),
             "{f} 不再各留一份状态名映射（用 common.js 的 statusName）"
+        );
+    }
+}
+
+/// 审计页恢复摘要的前后端线值同源（回滚那一支的同款）：前端判恢复事件的 kind 线值须与
+/// `lingtai_memory::events::EVENT_MEMORIES_RESTORED` 逐字一致；摘要走共享的状态名映射、
+/// 文案键两表都在——落库的事件 kind 改了而前端没跟，摘要就落回通用截断。
+#[test]
+fn audit_restore_brief_follows_the_restored_kind() {
+    let audit = std::fs::read_to_string("static/js/audit.js").expect("audit.js readable");
+    let marker = "const RESTORE_KIND = ";
+    let at = audit
+        .find(marker)
+        .unwrap_or_else(|| panic!("audit.js 缺 {marker:?}"));
+    let rest = &audit[at..];
+    let start = rest.find('"').expect("标记后应有双引号串") + 1;
+    let front = &rest[start..start + rest[start..].find('"').expect("串未闭合")];
+    assert_eq!(
+        front,
+        lingtai_memory::events::EVENT_MEMORIES_RESTORED,
+        "前端判恢复事件的 kind 线值须与事件常量逐字一致"
+    );
+    assert_eq!(
+        front, "memories.restored",
+        "落库的事件线值——改值即审计页摘要落回通用截断、订阅方按旧值收不到"
+    );
+    // 只看恢复那一支的函数体（回滚那支也调 statusName——整文件查会恒真）
+    let at = audit
+        .find("if (e.kind === RESTORE_KIND) {")
+        .expect("audit.js 应有按 RESTORE_KIND 分流的摘要分支");
+    let branch = &audit[at..];
+    let branch = &branch[..branch.find("\n  }\n").expect("分支应有结尾")];
+    assert!(
+        branch.contains("t(\"audit.brief.restore\", {")
+            && branch.contains("statusName(p.from_status)")
+            && branch.contains("statusName(p.to_status)"),
+        "恢复摘要应取文案键 audit.brief.restore，状态名走共享映射：{branch}"
+    );
+    let i18n = i18n_src();
+    assert_eq!(
+        i18n.matches("\"audit.brief.restore\":").count(),
+        2,
+        "文案键 audit.brief.restore 两表各一条"
+    );
+    for (needle, what) in [
+        ("从归档恢复", "zh：点名「从归档恢复」"),
+        (
+            "Restored from archive",
+            "en：点名 \"Restored from archive\"",
+        ),
+    ] {
+        assert!(
+            i18n.contains(needle),
+            "audit.brief.restore 缺「{what}」：{needle:?}"
         );
     }
 }

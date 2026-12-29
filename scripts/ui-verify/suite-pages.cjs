@@ -4214,8 +4214,8 @@ module.exports = async (ctx) => {
         && (await api(`/api/memories/${vfTarget}`)).json.body === "详情页 · 读恢复之后链上有了 v1 的提案内容，长度足够通过校验",
       JSON.stringify({ vfPosts, vfApplied }));
     await page.context().close();
-    // 8e) 归档面与提案行终态：归档行的主操作是「恢复」（回滚到
-    // 归档前最后一版），「启用」退役；已应用的提案行是终局——不提供恢复；
+    // 8e) 归档面与提案行终态：归档行的主操作是「恢复」（恢复转移——只翻状态位、
+    // 不撤回归档后的编辑），「启用」退役；已应用的提案行是终局——不提供恢复；
     // 被驳回的提案行可恢复、恢复后重新待审；版本链判不出就不出标注与入口；
     // 矛盾态的提案行 tooltip 如实（不会被应用）。段内的等待都是软等待——条件
     // 不成立落在断言上（清晰的红），不让套件异常中止
@@ -4223,17 +4223,47 @@ module.exports = async (ctx) => {
       const dpage = await newPage(browser, "archive-restore");
       await dpage.goto(base + `/?token=${rootTok}`);
       await dpage.waitForSelector(".lt-sider nav");
-      // 详情页写请求与回滚应答的读数（恢复发的是回滚，不是状态翻转）
+      // 详情页写请求与恢复 / 回滚应答的读数：归档行的「恢复」发的是恢复端点（只翻状态位——既不是
+      // 回滚也不是状态翻转）；版本链的「回滚到此版」照旧发回滚
       const posts = [];
       let rollbackStatus = null;
       // 回滚请求体另记一份：前置条件键（expected_latest_version = 页面看到的链上最新快照号）的读数
       const rbBodies = [];
+      // 恢复请求的读数：应答状态、请求体、应答行（恢复后的那一行——恢复不撤回归档后的编辑，
+      // 应答行里那些编辑原样在）
+      let restoreStatus = null;
+      const restoreBodies = [];
+      let restoreRow = null;
+      // 每条流程起头清一次读数（回滚那几项一并清——「这条流程里没有回滚请求」也要是干净的读数）
+      const resetWrites = () => {
+        posts.length = 0;
+        rollbackStatus = null;
+        rbBodies.length = 0;
+        restoreStatus = null;
+        restoreBodies.length = 0;
+        restoreRow = null;
+      };
       dpage.on("request", (req) => {
         if (req.method() !== "POST") return;
         posts.push(req.url().replace(base, ""));
         if (/\/rollback\/\d+$/.test(req.url())) rbBodies.push(req.postData());
+        if (/\/restore$/.test(req.url())) restoreBodies.push(req.postData());
       });
-      dpage.on("response", (res) => { if (/\/rollback\/\d+$/.test(res.url())) rollbackStatus = res.status(); });
+      dpage.on("response", (res) => {
+        if (/\/rollback\/\d+$/.test(res.url())) rollbackStatus = res.status();
+        if (/\/restore$/.test(res.url())) {
+          restoreStatus = res.status();
+          restoreRow = res.json().catch(() => null);
+        }
+      });
+      // 页面上这一行的读数：标题、置顶按钮文案、置信度（恢复后「归档后的编辑原样在」要核重读后的页面）
+      const rowView = () => dpage.evaluate(() => ({
+        title: document.querySelector("#page-body .lt-card .lt-card-head span")?.textContent?.trim() ?? "",
+        pin: document.querySelector("#page-body .actions-row #btn-pin")?.textContent?.trim() ?? "",
+        conf: [...document.querySelectorAll("#page-body .kv")]
+          .find((kv) => kv.querySelector(".k")?.textContent?.trim() === "置信度")?.querySelector(".v")?.textContent?.trim() ?? "",
+      }));
+      const pick = (r) => r && ({ status: r.status, title: r.title, type: r.type, scope: r.scope, confidence: r.confidence, pinned: r.pinned });
       const head = () => dpage.evaluate(() => ({
         tags: [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")]
           .map((s) => [s.textContent.trim(), s.getAttribute("title") ?? ""]),
@@ -4317,13 +4347,13 @@ module.exports = async (ctx) => {
         JSON.stringify({ openSnaps, archivedSnaps, rbOffered }));
 
       // 被驳回的提案行（未应用）：头部「未应用」；有「恢复」无「启用」；确认
-      // 点明恢复为待审、带版本号、恢复后重新待审；确认后发回滚、行回到待审
+      // 点明恢复为待审、恢复后重新待审（不带版本号——恢复不回到某一版）；确认后发
+      // 恢复端点、行回到待审
       const tTarget3 = await mk("归档面 · 被驳回提案的目标");
       await approve(tTarget3);
       const prU = await editProposal(tTarget3, "被驳回的提案内容，长度足够通过校验");
       await setRow(prU, "archived");
-      posts.length = 0;
-      rollbackStatus = null;
+      resetWrites();
       await openDetail(prU);
       const rejected = await head();
       check("归档面：被驳回的提案行头部带「未应用」、不出「提案」；有「恢复」无「启用」",
@@ -4336,9 +4366,10 @@ module.exports = async (ctx) => {
       }
       // 链上最大快照号（不是链长——夹具的链从 1 连续时两者相等，改出非连续链时只有前者还对）
       const lastVersion = (await api(`/api/memories/${prU}/versions`)).json.at(-1)?.version_no;
-      check("归档面：恢复未应用的提案——确认正文写明恢复为待审、带链上最新版本号、恢复后重新待审；不转 danger",
-        !!rejectedConf && rejectedConf.text.includes("恢复为待审") && rejectedConf.text.includes(`第 ${lastVersion} 版`)
-          && rejectedConf.text.includes("重新进入待审面") && rejectedConf.danger === false,
+      check("归档面：恢复未应用的提案——确认正文写明恢复为待审、恢复后重新待审；不带版本号、不提撤回；不转 danger",
+        !!rejectedConf && rejectedConf.text.includes("恢复为待审") && !/第 \d+ 版/.test(rejectedConf.text)
+          && !rejectedConf.text.includes("撤回") && rejectedConf.text.includes("重新进入待审面")
+          && rejectedConf.danger === false,
         JSON.stringify({ ...(rejectedConf ?? { text: "确认框没有出现" }), lastVersion }));
       let tipPromise = Promise.resolve("");
       if (rejectedConf) {
@@ -4349,13 +4380,13 @@ module.exports = async (ctx) => {
       // 回到待审的页面信号：详情页出「批准启用」按钮
       const backToPending = rejectedConf
         ? await eventually(() => !!document.querySelector("#page-body .actions-row #btn-approve")) : false;
-      check("归档面：确认恢复 → 发的是回滚请求（恰一次、不是状态翻转）且 200",
-        backToPending && posts.length === 1 && posts[0] === `/api/memories/${prU}/rollback/${lastVersion}`
-          && rollbackStatus === 200,
-        JSON.stringify({ posts, rollbackStatus, backToPending }));
-      check("归档面：恢复未应用的提案——回滚请求体带页面看到的链上最新快照号（前置条件）",
-        rbBodies.length === 1 && JSON.parse(rbBodies[0] ?? "null")?.expected_latest_version === lastVersion,
-        JSON.stringify(rbBodies));
+      check("归档面：确认恢复 → 发的是恢复请求（恰一次、既不是回滚也不是状态翻转）且 200",
+        backToPending && posts.length === 1 && posts[0] === `/api/memories/${prU}/restore`
+          && restoreStatus === 200 && rbBodies.length === 0,
+        JSON.stringify({ posts, restoreStatus, rollbacks: rbBodies.length, backToPending }));
+      check("归档面：恢复未应用的提案——恢复请求体带页面看到的链上最新快照号（前置条件）",
+        restoreBodies.length === 1 && JSON.parse(restoreBodies[0] ?? "null")?.expected_latest_version === lastVersion,
+        JSON.stringify(restoreBodies));
       const restored = backToPending ? await head() : rejected;
       check("归档面：恢复后提案行回到待审、头部重新带「提案」tag、不出终态标注、不再有「恢复」",
         backToPending && restored.tags.some(([tx]) => tx.includes("提案")) && !restored.tags.some(([tx]) => tx.includes("应用"))
@@ -4366,6 +4397,15 @@ module.exports = async (ctx) => {
         backToPending && back.json.status === "pending" && back.json.proposal_kind === "edit"
           && back.json.proposal_target === tTarget3,
         JSON.stringify({ status: back.json.status, kind: back.json.proposal_kind, target: back.json.proposal_target }));
+      // 恢复自己进链、留痕的是 memories.restored：归档时仍在途的提案行回到待审——事件里的 to_status 也是待审
+      const prUChain = (await api(`/api/memories/${prU}/versions`)).json;
+      const prURestoredEv = (await api("/api/audit?kind=memories.restored&limit=200")).json.events
+        ?.find((e) => e.payload?.memory_id === prU);
+      check("归档面：恢复未应用的提案后——版本链多一条 `restore from archive`、审计事件 memories.restored 的 to_status 是待审",
+        prUChain.length === lastVersion + 1 && prUChain.at(-1)?.reason === "restore from archive"
+          && prUChain.at(-1)?.snapshot?.status === "archived"
+          && prURestoredEv?.payload?.from_status === "archived" && prURestoredEv?.payload?.to_status === "pending",
+        JSON.stringify({ tail: prUChain.slice(-1).map((x) => [x.reason, x.snapshot?.status]), ev: prURestoredEv?.payload ?? null }));
       await dpage.goto(base + "/app/review");
       check("归档面：恢复后的提案行回到审核页待审面",
         backToPending && await eventually((x) =>
@@ -4431,9 +4471,10 @@ module.exports = async (ctx) => {
       check("已应用守卫：回到非归档状态的版本不出「回滚到此版」，归档态快照照常出",
         !rvOffered.includes(1) && rvOffered.includes(2) && rvOffered.length === 1, JSON.stringify(rvOffered));
 
-      // 普通归档行：有「恢复」无「启用」；确认写明恢复为启用与版本号——版本是
-      // 归档前那一版（归档行还能被编辑，编辑落下的归档态快照是链上最新一条，
-      // 恢复目标要跳过它）；确认后回滚 200、行回到启用；全程没有状态翻转请求
+      // 普通归档行：有「恢复」无「启用」；确认写明恢复为启用——目标状态取归档前那一版的状态
+      //（归档行还能被编辑，编辑落下的归档态快照是链上最新一条，目标状态要跳过它）；确认后发
+      // 恢复端点 200、行回到启用；归档后的编辑（标题 / 置信度 / 置顶位）原样保留；全程没有
+      // 回滚与状态翻转请求
       const plain = await mk("归档面 · 普通归档行");
       await approve(plain);
       // 归档原因带尖括号 / & / 引号：确认框正文整体转义一次——原因值要原字传进去
@@ -4448,8 +4489,7 @@ module.exports = async (ctx) => {
       const plainLatest = plainChain.at(-1)?.version_no;
       const plainLatestState = plainChain.at(-1)?.snapshot?.status;
       const plainVersion = plainChain.filter((x) => x.snapshot?.status && x.snapshot.status !== "archived").at(-1)?.version_no;
-      posts.length = 0;
-      rollbackStatus = null;
+      resetWrites();
       await openDetail(plain);
       const archived = await head();
       check("归档面：普通归档行有「恢复」无「启用」，头部不出提案类标注",
@@ -4460,17 +4500,18 @@ module.exports = async (ctx) => {
         await dpage.click("#btn-restore");
         if (await dialogOpen()) plainConf = await readDialog();
       }
-      check("归档面：普通归档行的恢复确认写明恢复为启用、版本是归档前那一版（跳过归档后编辑落下的最新一条）；不转 danger、不提提案",
+      check("归档面：普通归档行的恢复确认写明恢复为启用（目标状态跳过归档后编辑落下的最新一条、取归档前那一版的状态）；不带版本号、不转 danger、不提提案",
         editAfterArchive.status === 200 && plainLatestState === "archived" && plainVersion < plainLatest
-          && !!plainConf && plainConf.text.includes("恢复为启用") && plainConf.text.includes(`第 ${plainVersion} 版`)
-          && !plainConf.text.includes(`第 ${plainLatest} 版`) && !plainConf.text.includes("提案") && plainConf.danger === false,
+          && !!plainConf && plainConf.text.includes("恢复为启用") && !plainConf.text.includes("恢复为禁用")
+          && !/第 \d+ 版/.test(plainConf.text) && !plainConf.text.includes("提案") && plainConf.danger === false,
         JSON.stringify({ edit: editAfterArchive.status, plainVersion, plainLatest, plainLatestState,
           ...(plainConf ?? { text: "确认框没有出现" }) }));
-      check("归档面：恢复确认点明将撤回归档后的修改（标题、置信度与置顶位）与归档原因（人工归档的行不出自动提炼的警示）",
-        pinAfterArchive.status === 200 && !!plainConf && plainConf.text.includes("将撤回归档后的修改：标题")
-          && plainConf.text.includes("置信度回到归档前") && plainConf.text.includes("置顶位回到归档前")
-          && !plainConf.text.includes("类型回到归档前") && !plainConf.text.includes("所属范围回到归档前")
-          && plainConf.text.includes(`归档原因：${archiveReason}`) && !plainConf.text.includes("自动提炼"),
+      check("归档面：恢复确认不提撤回（正文里没有标题 / 置信度 / 置顶位 / 类型 / 所属范围那几项），点明恢复后状态与归档原因（人工归档的行不出自动提炼的警示）",
+        pinAfterArchive.status === 200 && !!plainConf && !plainConf.text.includes("撤回")
+          && !plainConf.text.includes("标题") && !plainConf.text.includes("置信度") && !plainConf.text.includes("置顶位")
+          && !plainConf.text.includes("类型") && !plainConf.text.includes("所属范围")
+          && plainConf.text.includes("恢复为启用") && plainConf.text.includes(`归档原因：${archiveReason}`)
+          && !plainConf.text.includes("自动提炼"),
         JSON.stringify({ pin: pinAfterArchive.status, ...(plainConf ?? { text: "确认框没有出现" }) }));
       // 读的是 textContent：转义一次 → 原字；转义两次 → 显示成实体原文
       check("归档面：恢复确认里的归档原因按原字显示（带尖括号 / & / 引号的原因不被转义两次）",
@@ -4485,23 +4526,52 @@ module.exports = async (ctx) => {
       const backToActive = plainConf
         ? await eventually(() => !!document.querySelector("#page-body .actions-row #btn-archive")) : false;
       const revived = backToActive ? await head() : archived;
-      check("归档面：普通归档行确认恢复 → 回滚 200、行回到启用、不再有「恢复」；全程没有状态翻转请求",
-        backToActive && rollbackStatus === 200 && posts.length === 1
-          && posts[0] === `/api/memories/${plain}/rollback/${plainVersion}`
+      const plainBody = restoreBodies.at(-1) ? JSON.parse(restoreBodies.at(-1)) : null;
+      check("归档面：普通归档行确认恢复 → 恢复 200、行回到启用、不再有「恢复」；全程没有回滚与状态翻转请求；请求体只有 expected_latest_version 一个键",
+        backToActive && restoreStatus === 200 && posts.length === 1 && posts[0] === `/api/memories/${plain}/restore`
+          && rbBodies.length === 0 && !!plainBody && JSON.stringify(Object.keys(plainBody)) === JSON.stringify(["expected_latest_version"])
           && revived.buttons.includes("btn-archive") && !revived.buttons.includes("btn-restore"),
-        JSON.stringify({ posts, rollbackStatus, buttons: revived.buttons }));
-      check("归档面：普通归档行的恢复——回滚请求体带页面看到的链上最新快照号（是链上最后一条，不是恢复目标那一版）",
-        JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === plainLatest && plainLatest > plainVersion,
-        JSON.stringify({ body: rbBodies.at(-1), plainLatest, plainVersion }));
+        JSON.stringify({ posts, restoreStatus, body: plainBody, buttons: revived.buttons }));
+      check("归档面：普通归档行的恢复——恢复请求体带页面看到的链上最新快照号（是链上最后一条）",
+        plainBody?.expected_latest_version === plainLatest && plainLatest > plainVersion,
+        JSON.stringify({ body: plainBody, plainLatest, plainVersion }));
 
+      // 恢复不撤回归档后的编辑：应答行、重读的行、重读后的页面三处都核（置顶位 / 标题 / 置信度
+      // 都是归档后改的——回滚会把它们撤掉，恢复原样保留）
       const plainAfter = backToActive ? (await api(`/api/memories/${plain}`)).json : null;
-      check("归档面：归档后置顶过的行恢复后置顶位回到归档前",
-        !!plainAfter && plainAfter.pinned === false, JSON.stringify({ pinned: plainAfter?.pinned ?? "（行没回到启用）" }));
+      const plainRespRow = restoreStatus === 200 ? await restoreRow : null;
+      const plainPage = backToActive ? await rowView() : null;
+      check("归档面：归档后置顶过、改过标题与置信度的行——恢复后这三项保持原样（应答行、重读的行与页面三处都核）",
+        !!plainAfter && !!plainRespRow && plainAfter.status === "active" && plainRespRow.status === "active"
+          && plainRespRow.pinned === true && plainAfter.pinned === true
+          && plainRespRow.title === "归档面 · 归档后改的标题" && plainAfter.title === "归档面 · 归档后改的标题"
+          && plainRespRow.confidence === 0.9 && plainAfter.confidence === 0.9
+          && plainPage.title === "归档面 · 归档后改的标题" && plainPage.pin.includes("取消置顶") && plainPage.conf === "0.90",
+        JSON.stringify({ resp: pick(plainRespRow), row: pick(plainAfter), page: plainPage }));
+
+      // 恢复自己进链：多一条 `restore from archive`、它的快照是归档态；审计事件是 memories.restored、
+      // payload 恰三键（恢复不是回滚——不落 memories.rolled_back）
+      const plainChainAfter = (await api(`/api/memories/${plain}/versions`)).json;
+      const plainRestoredEv = (await api("/api/audit?kind=memories.restored&limit=200")).json.events
+        ?.find((e) => e.payload?.memory_id === plain);
+      const plainRolledEv = (await api("/api/audit?kind=memories.rolled_back&limit=200")).json.events
+        ?.find((e) => e.payload?.memory_id === plain);
+      check("归档面：恢复后版本链多一条 `restore from archive`、它的快照是归档态（恢复自己进链）",
+        plainChainAfter.length === plainLatest + 1 && plainChainAfter.at(-1)?.version_no === plainLatest + 1
+          && plainChainAfter.at(-1)?.reason === "restore from archive"
+          && plainChainAfter.at(-1)?.snapshot?.status === "archived" && plainChainAfter.at(-1)?.proposal_applied === false,
+        JSON.stringify({ tail: plainChainAfter.slice(-1).map((x) => [x.version_no, x.reason, x.snapshot?.status, x.proposal_applied]), plainLatest }));
+      check("归档面：恢复落的是 `memories.restored` 审计事件、payload 恰 memory_id / from_status / to_status 三键（禁用 → 启用），不落 memories.rolled_back",
+        !!plainRestoredEv && plainRestoredEv.kind === "memories.restored"
+          && JSON.stringify(Object.keys(plainRestoredEv.payload).sort()) === JSON.stringify(["from_status", "memory_id", "to_status"])
+          && plainRestoredEv.payload.from_status === "archived" && plainRestoredEv.payload.to_status === "active"
+          && !plainRolledEv,
+        JSON.stringify({ ev: plainRestoredEv ? { kind: plainRestoredEv.kind, payload: plainRestoredEv.payload } : null, rolled: !!plainRolledEv }));
 
       // 归档后类型与所属范围都变了的行：所属范围经同步 / 导入通道（按来源落库的
       // 更新分支——详情页没有改所属范围的入口，PATCH 也不经 scope；它按请求值
-      // 写类型，所以先改范围），类型经详情页的编辑（PATCH）——撤回摘要要点名
-      // 这两项，确认恢复后确实回到归档前
+      // 写类型，所以先改范围），类型经详情页的编辑（PATCH）——恢复只翻状态位：
+      // 确认框不提这两项、不提撤回，恢复后它们保持归档后的值
       const movedSrc = `probe://archive-face-${Date.now()}`;
       const upsert = (body, scope, mtime) => api("/api/memories/upsert-by-source", {
         method: "POST",
@@ -4520,8 +4590,12 @@ module.exports = async (ctx) => {
         JSON.stringify({ created: movedCreated.status, type: typeAfterArchive.status, scope: scopeAfterArchive.status,
           skippedStale: scopeAfterArchive.json?.skipped_stale,
           row: movedRow && { type: movedRow.type, scope: movedRow.scope, status: movedRow.status } }));
-      posts.length = 0;
-      rollbackStatus = null;
+      // 恢复的目标状态 = 链上最新一条非归档快照里的状态（归档动作自己那条快照）
+      const movedTarget = moved
+        ? (await api(`/api/memories/${moved}/versions`)).json.filter((x) => x.snapshot?.status && x.snapshot.status !== "archived").at(-1)?.snapshot?.status
+        : null;
+      const movedTargetName = { active: "启用", pending: "待审", conflict: "矛盾" }[movedTarget] ?? movedTarget;
+      resetWrites();
       let movedConf = null;
       if (moved) {
         await openDetail(moved);
@@ -4530,9 +4604,10 @@ module.exports = async (ctx) => {
           if (await dialogOpen()) movedConf = await readDialog();
         }
       }
-      check("归档面：归档后类型与所属范围都变过的行——恢复确认点名这两项回到归档前",
-        !!movedConf && movedConf.text.includes("类型回到归档前") && movedConf.text.includes("所属范围回到归档前"),
-        movedConf?.text ?? "确认框没有出现");
+      check("归档面：归档后类型与所属范围都变过的行——恢复确认写明恢复为归档前那一版的状态、不提这两项、不提撤回（恢复不动内容）",
+        !!movedConf && movedConf.text.includes(`恢复为${movedTargetName}`)
+          && !movedConf.text.includes("类型") && !movedConf.text.includes("所属范围") && !movedConf.text.includes("撤回"),
+        JSON.stringify({ movedTarget, ...(movedConf ?? { text: "确认框没有出现" }) }));
       let movedAfter = null;
       if (movedConf) {
         await dpage.click("#lt-confirm [data-ok]");
@@ -4540,9 +4615,12 @@ module.exports = async (ctx) => {
         await eventually(() => !document.querySelector("#page-body .actions-row #btn-restore"), null, 15000);
         movedAfter = (await api(`/api/memories/${moved}`)).json;
       }
-      check("归档面：确认恢复后类型与所属范围回到归档前（确认框点名的撤回确实发生）",
-        !!movedAfter && movedAfter.type === "semantic" && movedAfter.scope === "team:demo",
-        JSON.stringify(movedAfter && { type: movedAfter.type, scope: movedAfter.scope, status: movedAfter.status }));
+      const movedRespRow = restoreStatus === 200 ? await restoreRow : null;
+      check("归档面：确认恢复后类型与所属范围保持归档后的值、行离开归档态回到目标状态（应答行与重读的行都核）",
+        !!movedAfter && !!movedRespRow && movedAfter.type === "episodic" && movedAfter.scope === "team:other"
+          && movedTarget !== "archived" && !!movedTarget && movedAfter.status === movedTarget
+          && movedRespRow.type === "episodic" && movedRespRow.scope === "team:other" && movedRespRow.status === movedTarget,
+        JSON.stringify({ row: pick(movedAfter), resp: pick(movedRespRow), movedTarget }));
 
       // 禁用确认文案：说可在详情页恢复，不再说「再启用」
       let disableConf = { text: "（行没有回到启用，禁用按钮不在）" };
@@ -4585,7 +4663,8 @@ module.exports = async (ctx) => {
         (await head()).buttons.includes("btn-restore"), "");
 
       // 自动提炼归档的行：dream 归档没有翻案记忆（置顶是唯一豁免）——恢复确认
-      // 带警示。浏览器级造不出 dream 的归档留痕（REST 的 actor 是账号），把版本链
+      // 带警示（恢复不撤置顶——警示直接说「请置顶」，不再说「恢复之后再置顶」）。
+      // 浏览器级造不出 dream 的归档留痕（REST 的 actor 是账号），把版本链
       // 应答里归档那条快照改写成 actor=dream；放行真实应答后警示消失（对照）
       await dpage.route(versionUrl, async (route) => {
         const resp = await route.fetch();
@@ -4605,11 +4684,11 @@ module.exports = async (ctx) => {
           await waitClosed();
         }
       }
-      check("归档面：自动提炼归档的行——恢复确认带归档原因与「可能再次归档、恢复之后再置顶」的警示（不说「同时置顶」——先置顶会被恢复撤掉）",
+      check("归档面：自动提炼归档的行——恢复确认带归档原因与「可能再次归档、要长期保留请置顶」的警示；不出「恢复会撤回归档后的置顶」",
         !!dreamConf && dreamConf.text.includes("归档原因：upgraded to 01mdreamsemantic")
           && dreamConf.text.includes("自动提炼") && dreamConf.text.includes("可能再次归档")
-          && dreamConf.text.includes("恢复之后再置顶") && !dreamConf.text.includes("同时置顶")
-          && dreamConf.danger === false,
+          && dreamConf.text.includes("请置顶") && !dreamConf.text.includes("恢复之后再置顶")
+          && !dreamConf.text.includes("撤回") && dreamConf.danger === false,
         dreamConf?.text ?? "确认框没有出现");
       await dpage.unroute(versionUrl);
       await openDetail(plain);
@@ -4678,8 +4757,7 @@ module.exports = async (ctx) => {
       const rbEdit1 = await api(`/api/memories/${rbRow}`, { method: "PATCH", body: JSON.stringify({ title: "版本链回滚 · 第一次改的标题" }) });
       const rbEdit2 = await api(`/api/memories/${rbRow}`, { method: "PATCH", body: JSON.stringify({ title: "版本链回滚 · 第二次改的标题" }) });
       const rbLatest = (await api(`/api/memories/${rbRow}/versions`)).json.at(-1)?.version_no;
-      posts.length = 0;
-      rollbackStatus = null;
+      resetWrites();
       await openDetail(rbRow);
       const rbOfferedRow = await dpage.$$eval("[data-rb]", (els) => els.map((b) => Number(b.dataset.rb)));
       if (rbOfferedRow.includes(rbLatest)) {
@@ -4699,7 +4777,7 @@ module.exports = async (ctx) => {
           && rbAfter.title === "版本链回滚 · 第一次改的标题",
         JSON.stringify({ posts, rollbackStatus, body: rbBodies.at(-1), title: rbAfter.title, rbLatest }));
 
-      // 回滚的前置条件：页面打开之后、点确认之前，这条归档行被别处改过（置顶一次，
+      // 恢复的前置条件：页面打开之后、点确认之前，这条归档行被别处改过（置顶一次，
       // 版本链多一条）。恢复请求带页面看到的旧快照号，服务端答 409、什么都不写；页面
       // 提示并重读本行，行仍是归档态、不出「已恢复」
       const racedRow = await mk("归档面 · 确认期间被改过的归档行");
@@ -4710,15 +4788,14 @@ module.exports = async (ctx) => {
       const racedSeenLatest = (await api(`/api/memories/${racedRow}/versions`)).json.at(-1)?.version_no;
       const racedPin = await api(`/api/memories/${racedRow}`, { method: "PATCH", body: JSON.stringify({ pinned: true }) });
       const racedChainLen = (await api(`/api/memories/${racedRow}/versions`)).json.length;
-      posts.length = 0;
-      rollbackStatus = null;
+      resetWrites();
       let racedGets = 0;
       const onRacedGet = (req) => {
         if (req.method() === "GET" && req.url().endsWith(`/api/memories/${racedRow}`)) racedGets += 1;
       };
       dpage.on("request", onRacedGet);
       // 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤（8d 同款）
-      const racedPath = `/api/memories/${racedRow}/rollback/${racedSeenLatest}`;
+      const racedPath = `/api/memories/${racedRow}/restore`;
       allow4xx.add(racedPath);
       let racedTipPromise = Promise.resolve("");
       if (racedSeen) {
@@ -4732,7 +4809,7 @@ module.exports = async (ctx) => {
       }
       const racedTip = await racedTipPromise;
       // 提示条逐条叠放、各自 2.8 秒即散：「不出『已恢复』」要看过这条流程里出现过的每一条——
-      // 首条出现后再轮询约 2 秒取并集（成功提示要等 rollbackTo 回 true 之后才发，晚于首条）
+      // 首条出现后再轮询约 2 秒取并集（成功提示要等 restoreArchived 回 true 之后才发，晚于首条）
       const racedTips = new Set([racedTip]);
       for (let i = 0; i < 20; i += 1) {
         for (const tx of await dpage.evaluate(() =>
@@ -4747,12 +4824,13 @@ module.exports = async (ctx) => {
       allow4xx.delete(racedPath);
       const racedAfter = (await api(`/api/memories/${racedRow}`)).json;
       check("归档面：确认之前行被别处改过——恢复请求带页面看到的旧快照号、服务端答 409",
-        racedSeen && racedPin.status === 200 && racedChainLen === racedSeenLatest + 1 && rollbackStatus === 409
-          && posts.length === 1 && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === racedSeenLatest,
-        JSON.stringify({ racedSeenLatest, racedChainLen, posts, rollbackStatus, body: rbBodies.at(-1) }));
-      check("归档面：409 → 页面提示「确认期间被改过、没有回滚」并重读本行（这条流程里不出「已恢复」）",
-        /被改过，没有回滚/.test(racedTip) && ![...racedTips].some((x) => /已恢复/.test(x))
-          && racedReloaded && racedGets >= 1,
+        racedSeen && racedPin.status === 200 && racedChainLen === racedSeenLatest + 1 && restoreStatus === 409
+          && posts.length === 1 && posts[0] === racedPath
+          && JSON.parse(restoreBodies.at(-1) ?? "null")?.expected_latest_version === racedSeenLatest,
+        JSON.stringify({ racedSeenLatest, racedChainLen, posts, restoreStatus, body: restoreBodies.at(-1) }));
+      check("归档面：409 → 页面提示「确认期间被改过、没有恢复」并重读本行（这条流程里不出「已恢复」、不出「没有回滚」）",
+        /被改过，没有恢复/.test(racedTip) && ![...racedTips].some((x) => /已恢复/.test(x))
+          && ![...racedTips].some((x) => /没有回滚/.test(x)) && racedReloaded && racedGets >= 1,
         JSON.stringify({ tip: racedTip, tips: [...racedTips], gets: racedGets, reloaded: racedReloaded }));
       check("归档面：409 之后行仍是归档态、版本链没有多出回滚那一条",
         racedAfter.status === "archived" && racedAfter.pinned === true
@@ -4762,8 +4840,9 @@ module.exports = async (ctx) => {
 
       // 加载时两次读之间落进一次写：版本链请求到达时先扣住、经接口置顶这条行（落一条快照）再放行。
       // 详情页先取版本链、再取行——取回的是置顶之后的行；令牌（链上最新号）不晚于它所对照的那次
-      // 行读：页面看得到那次置顶，确认按它算，请求带相符的期望值照常 200。两样并行取（终审前的
-      // 实现）会是「旧行 + 新令牌」——页面看不到置顶、确认框不列它、回滚把它悄悄撤掉
+      // 行读：页面看得到那次置顶，确认按它算，请求带相符的期望值照常 200、置顶留在行上（恢复不撤回
+      // 归档后的编辑）。两样并行取（终审前的实现）会是「旧行 + 新令牌」——页面看不到置顶、
+      // 确认框照常发出；那时若恢复还撤回置顶，就是悄悄撤掉
       const loadRace = await mk("归档面 · 加载时两次读之间落进一次写的行");
       await approve(loadRace);
       await setRow(loadRace, "archived");
@@ -4781,8 +4860,7 @@ module.exports = async (ctx) => {
       // 页面信号：那次置顶跟到了页面上（置顶按钮是「取消置顶」）
       const loadRacePinned = await eventually(() =>
         document.querySelector("#page-body .actions-row #btn-pin")?.textContent?.includes("取消置顶"), null, 8000);
-      posts.length = 0;
-      rollbackStatus = null;
+      resetWrites();
       let loadRaceDialog = null;
       // 软等待：恢复入口在场才点（缺席落在下面的断言上——不让套件等满点击超时后异常中止、丢掉其后的断言）
       const loadRaceEntry = await eventually(() => !!document.querySelector("#page-body .actions-row #btn-restore"), null, 8000);
@@ -4794,21 +4872,24 @@ module.exports = async (ctx) => {
           await waitClosed();
         }
       }
-      // 回滚在确认框关掉之后才发出：等到它的应答（最多 10 秒；等不到落在下面的断言上）
-      for (let i = 0; i < 100 && rollbackStatus === null; i += 1) await dpage.waitForTimeout(100);
+      // 恢复请求在确认框关掉之后才发出：等到它的应答（最多 10 秒；等不到落在下面的断言上）
+      for (let i = 0; i < 100 && restoreStatus === null; i += 1) await dpage.waitForTimeout(100);
       const loadRaceChain = (await api(`/api/memories/${loadRace}/versions`)).json.length;
+      const loadRaceRow = (await api(`/api/memories/${loadRace}`)).json;
       check("归档面：加载时两次读之间落进一次写——页面取回的是那次写之后的行（置顶跟到页面上）",
         loadRaceSeen === 2 && loadRacePin?.status === 200 && loadRacePinned,
         JSON.stringify({ loadRaceSeen, pin: loadRacePin?.status, pinned: loadRacePinned }));
-      check("归档面：按页面上看到的那一行确认——确认框列上置顶位的撤回、请求带相符的期望值、回滚 200",
-        loadRaceEntry && !!loadRaceDialog && /置顶位回到归档前/.test(loadRaceDialog.text) && rollbackStatus === 200 && posts.length === 1
-          && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === loadRaceSeen + 1
-          && loadRaceChain === loadRaceSeen + 2,
-        JSON.stringify({ entry: loadRaceEntry, dialog: loadRaceDialog?.text, posts, rollbackStatus, body: rbBodies.at(-1), chain: loadRaceChain }));
+      check("归档面：按页面上看到的那一行确认——请求带相符的期望值、恢复 200、归档后的置顶留在行上",
+        loadRaceEntry && !!loadRaceDialog && !/撤回/.test(loadRaceDialog.text) && restoreStatus === 200 && posts.length === 1
+          && posts[0] === `/api/memories/${loadRace}/restore`
+          && JSON.parse(restoreBodies.at(-1) ?? "null")?.expected_latest_version === loadRaceSeen + 1
+          && loadRaceChain === loadRaceSeen + 2 && loadRaceRow.status === "active" && loadRaceRow.pinned === true,
+        JSON.stringify({ entry: loadRaceEntry, dialog: loadRaceDialog?.text, posts, restoreStatus, body: restoreBodies.at(-1), chain: loadRaceChain,
+          row: pick(loadRaceRow) }));
 
       // 弹框期间页面重读：置顶请求在途时仍能点开恢复（置顶的应答被扣到确认框打开之后才放行，
-      // 页面在弹框期间重读）——点确认时发的是弹框前看到的令牌：服务端答 409、行没被回滚。
-      // 令牌若在发请求时才取（终审前的实现），带的是重读之后的新号——确认框没列出的置顶被悄悄撤掉
+      // 页面在弹框期间重读）——点确认时发的是弹框前看到的令牌：服务端答 409、行没被恢复。
+      // 令牌若在发请求时才取（终审前的实现），带的是重读之后的新号——按没看到过的那一行确认、照常通过
       const dlgRace = await mk("归档面 · 弹框期间页面重读的行");
       await approve(dlgRace);
       await setRow(dlgRace, "archived");
@@ -4826,11 +4907,10 @@ module.exports = async (ctx) => {
       await openDetail(dlgRace);
       await dpage.click("#page-body .actions-row #btn-pin");
       for (let i = 0; i < 100 && !patchFetched; i += 1) await dpage.waitForTimeout(100);
-      posts.length = 0;
-      rollbackStatus = null;
-      // 恢复目标 = 归档那条快照（新在前第一条非归档态——快照是被改之前的状态）；有意制造的 409
-      // 在「无 4xx-5xx」守卫上放行本路径，用完即撤
-      const dlgPath = `/api/memories/${dlgRace}/rollback/${dlgSeen}`;
+      resetWrites();
+      // 弹框前页面上的链上最新号就是弹框前看到的那条链的长度；有意制造的 409 在「无 4xx-5xx」
+      // 守卫上放行本路径，用完即撤
+      const dlgPath = `/api/memories/${dlgRace}/restore`;
       allow4xx.add(dlgPath);
       let dlgOld = null;
       let dlgReloaded = false;
@@ -4857,8 +4937,8 @@ module.exports = async (ctx) => {
           }
         }
       }
-      // 回滚在确认框关掉之后才发出：等到它的应答（最多 10 秒；等不到落在下面的断言上）
-      for (let i = 0; i < 100 && rollbackStatus === null; i += 1) await dpage.waitForTimeout(100);
+      // 恢复请求在确认框关掉之后才发出：等到它的应答（最多 10 秒；等不到落在下面的断言上）
+      for (let i = 0; i < 100 && restoreStatus === null; i += 1) await dpage.waitForTimeout(100);
       const dlgAfter = (await api(`/api/memories/${dlgRace}`)).json;
       const dlgChain = (await api(`/api/memories/${dlgRace}/versions`)).json.length;
       await dpage.unroute(`**/api/memories/${dlgRace}`, holdPatch);
@@ -4866,19 +4946,20 @@ module.exports = async (ctx) => {
       check("归档面：弹框期间页面重读——确认框按弹框时的行算（不列之后的置顶），重读完成时确认框还开着",
         patchFetched && dlgEntry && !!dlgOld && !/置顶位回到归档前/.test(dlgOld.text) && dlgReloaded,
         JSON.stringify({ patchFetched, entry: dlgEntry, dialog: dlgOld?.text, reloaded: dlgReloaded }));
-      check("归档面：弹框期间页面重读——点确认发的是弹框前看到的令牌、服务端答 409、页面提示并重读（这条流程里不出「已恢复」）",
-        rollbackStatus === 409 && posts.length === 1 && posts[0] === dlgPath
-          && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === dlgSeen
-          && [...dlgTips].some((x) => /被改过，没有回滚/.test(x)) && ![...dlgTips].some((x) => /已恢复/.test(x)),
-        JSON.stringify({ status: rollbackStatus, posts, body: rbBodies.at(-1), tips: [...dlgTips] }));
+      check("归档面：弹框期间页面重读——点确认发的是弹框前看到的令牌、服务端答 409、页面提示并重读（这条流程里不出「已恢复」、不出「没有回滚」）",
+        restoreStatus === 409 && posts.length === 1 && posts[0] === dlgPath
+          && JSON.parse(restoreBodies.at(-1) ?? "null")?.expected_latest_version === dlgSeen
+          && [...dlgTips].some((x) => /被改过，没有恢复/.test(x)) && ![...dlgTips].some((x) => /已恢复/.test(x))
+          && ![...dlgTips].some((x) => /没有回滚/.test(x)),
+        JSON.stringify({ status: restoreStatus, posts, body: restoreBodies.at(-1), tips: [...dlgTips] }));
       check("归档面：409 之后行仍是归档态（置顶留在行上）、版本链没有多出回滚那一条",
         dlgAfter.status === "archived" && dlgAfter.pinned === true && dlgChain === dlgSeen + 1,
         JSON.stringify({ status: dlgAfter.status, pinned: dlgAfter.pinned, chain: dlgChain, seen: dlgSeen }));
 
       // 加载时写落在版本链读之后、行读之前：行读请求到达时先扣住、经接口置顶这条行（落一条快照）再
       // 放行。令牌取自放行之前的版本链（旧号），行读取回的却是置顶之后的行——页面看得到那次置顶、
-      // 确认框列上它，请求带的还是旧号：服务端答 409（假过期）、什么都不写，页面提示并重读本行。
-      // 这是「令牌不晚于行读」的代价面：多一次重读，换不到「旧行 + 新令牌」的悄悄撤回
+      // 请求带的还是旧号：服务端答 409（假过期）、什么都不写，页面提示并重读本行。
+      // 这是「令牌不晚于行读」的代价面：多一次重读，换的是不按没看到过的那一行确认
       const rowRace = await mk("归档面 · 加载时写落在链读之后的行");
       await approve(rowRace);
       await setRow(rowRace, "archived");
@@ -4896,9 +4977,8 @@ module.exports = async (ctx) => {
       // 页面信号：那次置顶跟到了页面上（置顶按钮是「取消置顶」）
       const rowRacePinned = await eventually(() =>
         document.querySelector("#page-body .actions-row #btn-pin")?.textContent?.includes("取消置顶"), null, 8000);
-      posts.length = 0;
-      rollbackStatus = null;
-      const rowRacePath = `/api/memories/${rowRace}/rollback/${rowRaceSeen}`; // 恢复目标 = 归档那条快照
+      resetWrites();
+      const rowRacePath = `/api/memories/${rowRace}/restore`;
       allow4xx.add(rowRacePath); // 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤
       let rowRaceDialog = null;
       let rowRaceTipPromise = Promise.resolve("");
@@ -4930,13 +5010,14 @@ module.exports = async (ctx) => {
       check("归档面：加载时写落在链读之后——页面取回的是那次写之后的行（置顶跟到页面上）",
         rowRaceSeen === 2 && rowRacePin?.status === 200 && rowRacePinned,
         JSON.stringify({ rowRaceSeen, pin: rowRacePin?.status, pinned: rowRacePinned }));
-      check("归档面：令牌旧、行新——确认框列上置顶位的撤回、请求带旧快照号、服务端答 409、页面提示并重读本行（这条流程里不出「已恢复」）",
-        rowRaceEntry && !!rowRaceDialog && /置顶位回到归档前/.test(rowRaceDialog.text) && rollbackStatus === 409
+      check("归档面：令牌旧、行新——请求带旧快照号、服务端答 409、页面提示并重读本行（这条流程里不出「已恢复」、不出「没有回滚」）",
+        rowRaceEntry && !!rowRaceDialog && restoreStatus === 409
           && posts.length === 1 && posts[0] === rowRacePath
-          && JSON.parse(rbBodies.at(-1) ?? "null")?.expected_latest_version === rowRaceSeen
-          && [...rowRaceTips].some((x) => /被改过，没有回滚/.test(x)) && ![...rowRaceTips].some((x) => /已恢复/.test(x))
+          && JSON.parse(restoreBodies.at(-1) ?? "null")?.expected_latest_version === rowRaceSeen
+          && [...rowRaceTips].some((x) => /被改过，没有恢复/.test(x)) && ![...rowRaceTips].some((x) => /已恢复/.test(x))
+          && ![...rowRaceTips].some((x) => /没有回滚/.test(x))
           && rowRaceReloaded,
-        JSON.stringify({ entry: rowRaceEntry, dialog: rowRaceDialog?.text, posts, status: rollbackStatus, body: rbBodies.at(-1), tips: [...rowRaceTips], reloaded: rowRaceReloaded }));
+        JSON.stringify({ entry: rowRaceEntry, dialog: rowRaceDialog?.text, posts, status: restoreStatus, body: restoreBodies.at(-1), tips: [...rowRaceTips], reloaded: rowRaceReloaded }));
       check("归档面：假过期重读之后行仍是归档态、置顶留在行上、版本链没有多出回滚那一条",
         rowRaceAfter.status === "archived" && rowRaceAfter.pinned === true && rowRaceChain === rowRaceSeen + 1,
         JSON.stringify({ status: rowRaceAfter.status, pinned: rowRaceAfter.pinned, chain: rowRaceChain, seen: rowRaceSeen }));
@@ -5074,6 +5155,20 @@ module.exports = async (ctx) => {
       check("归档面：英文下归档行的主操作是「Restore」",
         !!restoreBtn && (await dpage.$eval("#btn-restore", (b) => b.textContent.trim())) === "Restore",
         restoreBtn ? "" : "没有「恢复」按钮");
+      // 英文：恢复确认的正文——恢复为 Active、归档后的修改保留、不带版本号（取消，不发请求）
+      let enConf = null;
+      if (restoreBtn) {
+        await dpage.click("#btn-restore");
+        if (await dialogOpen()) {
+          enConf = await readDialog();
+          await dpage.click("#lt-confirm [data-cancel]");
+          await waitClosed();
+        }
+      }
+      check("归档面：英文下恢复确认写明「Restore to Active?」与归档后的修改保留、不带版本号",
+        !!enConf && enConf.text.includes("Restore to Active?") && enConf.text.includes("Edits made after archiving are kept")
+          && !/v\d+/.test(enConf.text) && enConf.danger === false,
+        enConf?.text ?? "确认框没有出现");
       await dpage.screenshot({ path: path.join(shots, "archive-restore-en.png"), fullPage: true });
       await dpage.context().close();
     }

@@ -1,9 +1,9 @@
 // 记忆详情页（独立路由 /app/memories/detail?id=）：全文 + 版本链 + 编辑 + 状态操作
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at/pinned）；
-//        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
-//        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚；
-//        请求带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）；
+//        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}（版本链的「回滚到此版」）；
+//        POST /api/memories/{id}/restore（归档行的「恢复」——恢复转移：只翻状态位、不撤回归档后的编辑；
+//        两个写请求都带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）；
 //        POST /api/memories/{id}/status（批准在途提案带确认时看到的置顶态与提案内容版本——
 //        同样 409、什么都不写）
 import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, proposalEndTag, emptyState, refetchOnReturn } from "./common.js";
@@ -155,7 +155,7 @@ async function reload({ background } = {}) {
   }
   if (!background) state.openDiff = null; // 版本链刷新后旧行可能已变，展开态收起；后台重验等落地之后按变没变再定
   const landed = await load(state, render, async () => {
-    // 先取版本链、再取行（范围名并行、失败静默）：回滚请求的前置条件令牌取自版本链，不得晚于
+    // 先取版本链、再取行（范围名并行、失败静默）：回滚 / 恢复请求的前置条件令牌取自版本链，不得晚于
     // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
     // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
     const scopeNames = loadScopeNames();
@@ -193,8 +193,9 @@ function render() {
   // 归档的已应用行不给恢复；状态列回到待审的存量行（旧版本经回滚复活的）不给批准。
   // 版本链为空（含取数失败降级）判不出 → null，按未应用走，服务端守卫兜底
   const applied = m.proposal_kind ? proposalApplied(vers) : false;
-  // 归档行的恢复目标：归档前最后一版
-  const restoreTo = m.status === "archived" && !applied ? restoreVersion(vers) : null;
+  // 归档行的恢复入口：归档态且未应用，链上找得到归档前那一版的状态（目标状态——服务端按同一条
+  // 规则从版本链取，这里只用来出入口与写确认框）；找不到不出
+  const restorable = m.status === "archived" && !applied ? restoreVersion(vers) : null;
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(m.title?.trim()) || t("mem.untitled")}</span>
@@ -215,7 +216,7 @@ function render() {
         <button class="lt-btn sm" id="btn-pin">📌 ${m.pinned ? t("mem.btn.unpin") : t("mem.btn.pin")}</button>
         ${m.status === "pending" && !applied ? `<button class="lt-btn primary sm" id="btn-approve">${t("mem.btn.approve")}</button>` : ""}
         ${m.status === "active" ? `<button class="lt-btn danger sm" id="btn-archive">${t("mem.btn.archive")}</button>` : ""}
-        ${restoreTo ? `<button class="lt-btn primary sm" id="btn-restore">${t("mem.btn.restore")}</button>` : ""}
+        ${restorable ? `<button class="lt-btn primary sm" id="btn-restore">${t("mem.btn.restore")}</button>` : ""}
       </div>
     </div>
   </div>
@@ -362,8 +363,9 @@ function proposalApplied(vers) {
   return vers.some((x) => x.proposal_applied === true);
 }
 
-// 归档行的恢复目标：新在前第一条快照状态在场且不是归档态的版本——回滚到它
-// 就是回到归档前；没有这样的版本 → null（不出恢复入口）
+// 归档行恢复的目标状态：新在前第一条快照状态在场且不是归档态的版本——它的状态就是归档前
+// 一刻的状态，恢复后回到它（与服务端恢复转移的目标状态同一条快照）；没有这样的版本 → null
+//（不出恢复入口；目标状态本身由服务端从版本链取，请求不带它）
 function restoreVersion(vers) {
   return vers.find((x) => {
     const s = snapOf(x)?.status;
@@ -388,16 +390,16 @@ const rollbackOffered = (v, applied) => {
   return !(applied && s && s !== "archived");
 };
 
-// 链上最新快照号（页面已有的版本链上的最大 version_no）——回滚请求的前置条件：服务端
+// 链上最新快照号（页面已有的版本链上的最大 version_no）——回滚 / 恢复请求的前置条件：服务端
 // 在行锁之后比对，确认期间这条行被改过则答 409、什么都不写。令牌不得晚于它所对照的那次
 // 行读——reload 的取数次序（先版本链、后行）保证这一点
 const latestVersion = (vers) => vers.reduce((mx, x) => Math.max(mx, x.version_no), 0);
 
-// 发回滚：「恢复」与版本链的「回滚到此版」共用，请求体带确认时看到的链上最新快照号
-// （expected 由调用方在算确认正文的地方取——令牌与确认框对照的是同一份页面数据）。
+// 发回滚：版本链的「回滚到此版」用它（归档行的「恢复」另走 restoreArchived），请求体带确认时
+// 看到的链上最新快照号（expected 由调用方在算确认正文的地方取——令牌与确认框对照的是同一份
+// 页面数据）。
 // 409 = 这条记忆在确认期间被改过：提示并重读本行（入口与确认文案跟上），由用户重新
-// 裁决；其它错误照常上错误横幅。回没滚成由返回值告诉调用方（409 之后不出「已恢复」
-// 「已回滚」）
+// 裁决；其它错误照常上错误横幅。回没滚成由返回值告诉调用方（409 之后不出「已回滚」）
 async function rollbackTo(versionNo, expected) {
   // 令牌必须是调用方看到的那个非负整数：缺省进请求体是缺键、非数是 null——服务端都按
   // 「不带前置条件」放行，那是静默丢掉保护；宁可不发
@@ -419,10 +421,36 @@ async function rollbackTo(versionNo, expected) {
   }
 }
 
-// 归档行「恢复」：确认框写明恢复成哪种状态与版本号、将撤回的归档后修改
-//（标题 / 正文 / 标签的变化量与类型 / 所属范围 / 置信度 / 置顶位）、归档原因
-//（未应用的提案行另点明恢复后重新待审；dream 归档的行警示会被重判），确认后
-// 发既有的回滚端点
+// 发恢复：归档行离开归档态的恢复转移——只翻状态位、不撤回归档后的编辑（版本链的
+//「回滚到此版」另走 rollbackTo）；请求体恰 { expected_latest_version }（确认时看到的链上
+// 最新快照号，不带任何内容字段——目标状态由服务端按同一条规则从版本链取）。
+// 409 = 这条记忆在确认期间被改过：提示并重读本行，回 false（入口据此不出「已恢复」）；
+// 其它错误照常上错误横幅
+async function restoreArchived(expected) {
+  // 令牌必须是调用方看到的那个非负整数：缺省进请求体是缺键、非数是 null——服务端都按
+  //「不带前置条件」放行，那是静默丢掉保护；宁可不发
+  if (!Number.isInteger(expected) || expected < 0) {
+    message(t("mem.restore.token.missing"), false);
+    return false;
+  }
+  try {
+    await api(`/api/memories/${encodeURIComponent(id)}/restore`, {
+      method: "POST",
+      body: JSON.stringify({ expected_latest_version: expected }),
+    });
+    return true;
+  } catch (e) {
+    if (e.status !== 409) throw e;
+    message(t("mem.restore.stale"), false);
+    await reload();
+    return false;
+  }
+}
+
+// 归档行「恢复」：确认框写明恢复成哪种状态（归档前那一版的状态——与服务端的目标状态同一条
+// 快照）、归档后的修改保持原样、归档原因（未应用的提案行另点明恢复后重新待审；dream 归档的
+// 行警示会被重判——恢复不撤置顶，直接提示置顶），确认后发恢复转移端点（restoreArchived）；
+// 不回到某一版、不列撤回
 async function restore(btn) {
   const m = state.m;
   const v = restoreVersion(sortedVersions());
@@ -430,20 +458,7 @@ async function restore(btn) {
   // 前置条件令牌与确认正文取自同一刻的页面数据
   const expected = latestVersion(sortedVersions());
   const snap = snapOf(v);
-  const status = snap?.status;
-  const lines = [];
-  // 归档后这条行被改过（详情页的编辑 / 置顶按钮对归档行也在）——恢复会把
-  // 这些修改连同置顶位一起撤回，先说清楚。回滚的覆盖集里还有类型 / 所属
-  // 范围 / 置信度——逐个比，变了就点名
-  const undone = diffSummary(snap ?? {}, m).map((c) => `${FIELD_LABEL()[c.k]} ${c.n}`);
-  if (snap?.type && snap.type !== m.type) undone.push(t("mem.restore.undo.type"));
-  if (snap?.scope && snap.scope !== m.scope) undone.push(t("mem.restore.undo.scope"));
-  if (typeof snap?.confidence === "number" && snap.confidence !== m.confidence) {
-    undone.push(t("mem.restore.undo.confidence", { v: snap.confidence.toFixed(2) }));
-  }
-  if (typeof snap?.pinned === "boolean" && snap.pinned !== m.pinned) undone.push(t("mem.restore.undo.pin"));
-  if (undone.length) lines.push(t("mem.restore.undo", { changes: undone.join("; ") }));
-  lines.push(t("mem.restore.body", statusVars(status, null, v.version_no)));
+  const lines = [t("mem.restore.body", statusVars(snap?.status))];
   // 归档操作的留痕就是目标快照自己的 reason / actor：dream 归档的行没有翻案
   // 记忆（置顶是唯一豁免）——恢复后下一轮提炼可能再次归档
   if (v.reason) lines.push(t("mem.restore.archived.by", { reason: v.reason }));
@@ -457,7 +472,7 @@ async function restore(btn) {
   if (!(await confirmAction(conf))) return;
   const done = busy(btn);
   await guard(async () => {
-    if (!(await rollbackTo(v.version_no, expected))) return;
+    if (!(await restoreArchived(expected))) return;
     message(t("mem.restore.done"));
     await reload();
   });
