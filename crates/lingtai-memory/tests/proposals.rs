@@ -828,6 +828,7 @@ async fn applied_events_carry_informed_consent_and_reason() {
         "human:rev",
         "review batch",
         Some(true),
+        None,
     )
     .await
     .unwrap();
@@ -1044,6 +1045,7 @@ async fn set_status_with_expectation_guards_target_pinned() {
             "human:rev",
             "ui: 批准",
             Some(true),
+            None,
         )
         .await
         .expect_err("期望不符应拒");
@@ -1061,6 +1063,7 @@ async fn set_status_with_expectation_guards_target_pinned() {
             "human:rev",
             "ui: 批准",
             Some(false),
+            None,
         )
         .await
         .unwrap();
@@ -1083,12 +1086,131 @@ async fn set_status_with_expectation_guards_target_pinned() {
             "human:r",
             "ui: 批准",
             Some(false),
+            None,
         )
         .await
         .expect_err("普通行带期望应拒");
     assert!(
         matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
         "普通行带期望 → Invalid：{err}"
+    );
+    assert_eq!(
+        lt.get(&plain.id).await.unwrap().unwrap().status,
+        MemoryStatus::Pending,
+        "普通行不动"
+    );
+}
+
+/// 提案内容版本前置条件（门面形态）：期望值 ≠ 提案行链上最新快照号 → `Stale`，提案留
+/// pending、目标与事件零副作用；相符即应用；负数 → `Invalid`（服务层判，不到 store）；期望
+/// 只对批准在途提案有对象——普通行带期望 → `Invalid`，行不动。
+#[tokio::test]
+async fn set_status_with_expectation_guards_the_proposal_version() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+    let t = active(&lt, "personal:u1").await;
+    let p = lt
+        .propose_edit(
+            &t.id,
+            &patch("知情确认之后生效的提案十个字"),
+            "agent",
+            "via REST",
+        )
+        .await
+        .unwrap();
+    // 审核之后提案正文被改（旧行快照入链 → 链上最新快照号 1）
+    let edited = lt
+        .update(
+            &p.id,
+            &NewMemory {
+                body: "审核之后被改过的提案正文十个字".into(),
+                pinned: None,
+                ..pinned_new(&p)
+            },
+            "human:carol",
+            "edited after review",
+        )
+        .await
+        .unwrap();
+
+    // 审核时看到的 0 ≠ 现在的 1 → Stale，留 pending
+    let err = lt
+        .set_status_with_expectation(
+            &p.id,
+            MemoryStatus::Active,
+            "human:rev",
+            "ui: 批准",
+            None,
+            Some(0),
+        )
+        .await
+        .expect_err("版本不符应拒");
+    assert!(
+        matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Stale(s))
+            if s.contains("changed since review: latest version is 1, expected 0")),
+        "版本不符 → Stale 且文案点名两个号：{err}"
+    );
+    assert_pending(&lt, &p, &t, "lt:edit:").await;
+    let fresh = lt.get(&p.id).await.unwrap().unwrap();
+    assert_eq!(fresh.body, edited.body, "提案行不动");
+
+    // 负数 → Invalid（服务层判）：请求写错了，不是视图过期
+    let err = lt
+        .set_status_with_expectation(
+            &p.id,
+            MemoryStatus::Active,
+            "human:rev",
+            "ui: 批准",
+            None,
+            Some(-1),
+        )
+        .await
+        .expect_err("负数应拒");
+    assert!(
+        matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
+            if s == "expected_proposal_version must be a version number (>= 0), got -1"),
+        "负数 → Invalid 且文案点名：{err}"
+    );
+    assert_pending(&lt, &p, &t, "lt:edit:").await;
+
+    // 重读之后看到的 1 → 应用（返回目标行，正文是改过的那份），applied 事件恰一条
+    let out = lt
+        .set_status_with_expectation(
+            &p.id,
+            MemoryStatus::Active,
+            "human:rev",
+            "ui: 批准",
+            None,
+            Some(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.id, t.id, "相符即应用，返回目标行");
+    assert_eq!(out.body, "审核之后被改过的提案正文十个字");
+    assert_eq!(events(&lt, "memory.edit_applied").await.len(), 1);
+
+    // 期望只对批准在途提案有对象：普通行带期望 → Invalid、行不动
+    let plain = lt
+        .add(NewMemory {
+            status: MemoryStatus::Pending,
+            ..default_episodic("personal:u1")
+        })
+        .await
+        .unwrap();
+    let err = lt
+        .set_status_with_expectation(
+            &plain.id,
+            MemoryStatus::Active,
+            "human:r",
+            "ui: 批准",
+            None,
+            Some(0),
+        )
+        .await
+        .expect_err("普通行带版本期望应拒");
+    assert!(
+        matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+        "普通行带版本期望 → Invalid：{err}"
     );
     assert_eq!(
         lt.get(&plain.id).await.unwrap().unwrap().status,

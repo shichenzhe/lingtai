@@ -2,8 +2,9 @@
 // 记忆行点击进独立详情页（/app/memories/detail——版本链/编辑/回滚在彼处）；
 // 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
 // 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；
-//        POST /api/memories/{id}/status（批准/归档快操作）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeHtml, isLiveProposal, proposalApproval, proposalTag, pinnedTag, targetPinnedTag, statusName, refetchOnReturn } from "./common.js";
+//        POST /api/memories/{id}/status（批准/归档快操作；批准在途提案带确认时看到的置顶态
+//        与提案内容版本——弹框前读一次版本链取令牌）；POST /api/memories/status-batch（批量）
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeHtml, isLiveProposal, latestVersionOf, mapLimited, proposalApproval, proposalTag, pinnedTag, sameRowSeen, targetPinnedTag, statusName, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 // 三段分页（批 15b A4b）：每页条数 + limit+1 探测下一页存在性
@@ -286,16 +287,22 @@ async function setStatus(id, status) {
     archived: { title: t("rev.st.archive.title"), body: t("rev.st.archive.body", { id: esc(id.slice(0, 12)) }), danger: true, okText: t("rev.st.archive.ok") },
   }[status];
   // 在途提案行的批准走共享的知情确认（详情页同一份）：正文点明目标与置顶态、
-  // 目标置顶转 danger、请求带前置条件键；普通待审行照旧
+  // 目标置顶转 danger、请求带前置条件键（置顶态 + 提案内容版本——令牌由
+  // proposalApproval 在弹框前读版本链取，再重取本行与列表行比对——列表加载到
+  // 点击之间提案被改过的不批准）；普通待审行照旧
   let expected = {};
   const row = fromConflict ? null : state.pending.rows.find((m) => m.id === id);
   if (status === "active" && isLiveProposal(row)) {
     const seq = ++approveSeq;
     const a = await proposalApproval({
-      id, m: row,
+      id, m: row, fromList: true,
       stale: () => seq !== approveSeq || !!document.querySelector("dialog[open]"),
     });
     if (!a) return;
+    // 版本链或本行读不到：不批准（不带令牌发出去等于静默丢掉保护）
+    if (a.failed) { message(t("rev.st.token.fail"), false); return; }
+    // 列表加载之后提案被改过：审核人看到的已过期——不开框、不发请求，提示并重读本页
+    if (a.changed) { message(t("rev.st.seen.stale"), false); await reload(); return; }
     conf.body = a.body;
     conf.danger = a.danger;
     conf.okText = a.okText;
@@ -310,8 +317,9 @@ async function setStatus(id, status) {
         method: "POST", body: JSON.stringify({ ...body, ...expected }),
       });
     } catch (e) {
-      // 409 = 目标置顶态与确认时看到的不符：提示并重读本页（行上的「目标已
-      // 置顶」tag 与下一次确认文案跟上），由用户重新裁决；其余错误照常上横幅
+      // 409 = 目标置顶态或提案内容与确认时看到的不符：提示并重读本页（行上的
+      // 「目标已置顶」tag、正文与下一次确认文案跟上），由用户重新裁决；其余
+      // 错误照常上横幅
       if (e.status !== 409) throw e;
       message(t("mem.st.stale"), false);
       await reload();
@@ -377,7 +385,8 @@ async function batchSetStatus(status) {
   if (status === "active") {
     // 批准时的在途提案（详情页同口径的知情确认，批量的形态）：目标置顶的不随
     // 批量——置顶行上的提案恒留人审，逐条点行内「批准」或打开详情页裁决；其余
-    // 随批量并声明「确认时目标未置顶」，确认期间目标被置顶的由服务端逐条答 stale。
+    // 随批量并声明「确认时目标未置顶」与「确认时的提案内容版本」，确认期间目标被
+    // 置顶或提案正文被改的由服务端逐条答 stale。
     // 不在当前页的选中条目批量前重取后再判（当前页的行用加载时的置顶位）；
     // 核对期间两个批量按钮禁用
     state.batchBusy = true;
@@ -430,6 +439,41 @@ async function batchSetStatus(status) {
     // 随批的在途提案按类分报——改写与下线轻重不同，各报一行，没有的那类不出
     const sent = new Set(ids);
     const batchProps = props.filter((m) => sent.has(m.id));
+    // 随批的提案逐条读版本链取内容版本的令牌，读完链再重取本行、与加载时的行比对内容
+    // （静默读、并行有上限；弹框之前——请求体在确认期间不变）：任一条读不到 → 整批不发
+    // （不带令牌发出去等于静默丢掉保护）；任一条与加载时的行不同 → 审核人看到的已过期，
+    // 整批不发、提示并重读本页。读的期间两个批量按钮禁用（单飞），读完已有弹框开着的让位
+    let proposalVersions = null;
+    if (batchProps.length) {
+      state.batchBusy = true;
+      render();
+      let read = null;
+      try {
+        read = await mapLimited(batchProps, 6, async (m) => ({
+          m,
+          vers: await api(`/api/memories/${encodeURIComponent(m.id)}/versions`),
+          now: await api(`/api/memories/${encodeURIComponent(m.id)}`),
+        }));
+      } catch {
+        read = null; // 任一条读失败：下面的「读不到」分支整批不发
+      } finally {
+        state.batchBusy = false;
+        render();
+      }
+      if (document.querySelector("dialog[open]")) return;
+      if (!read) {
+        goneTip();
+        message(t("rev.batch.token.fail"), false);
+        return;
+      }
+      if (read.some((r) => !sameRowSeen(r.now, r.m))) {
+        goneTip();
+        message(t("rev.batch.seen.stale"), false);
+        await reload();
+        return;
+      }
+      proposalVersions = Object.fromEntries(read.map((r) => [r.m.id, latestVersionOf(r.vers)]));
+    }
     const edits = batchProps.filter((m) => m.proposal_kind !== "deprecate").length;
     const retires = batchProps.length - edits;
     if (edits) conf.body += `\n${t("rev.batch.proposal.edit", { n: edits })}`;
@@ -440,7 +484,9 @@ async function batchSetStatus(status) {
       conf.body += `\n${t("rev.batch.pinned.names", { titles: namesOf(pinnedProps) })}`;
       conf.danger = true;
     }
-    if (batchProps.length) expected = { expected_target_pinned: false };
+    if (batchProps.length) {
+      expected = { expected_target_pinned: false, expected_proposal_versions: proposalVersions };
+    }
   } else {
     ids = [...state.selected];
     if (ids.length > 100) {
@@ -454,8 +500,8 @@ async function batchSetStatus(status) {
       method: "POST",
       body: JSON.stringify({ ids, status, reason: "review batch", ...expected }),
     });
-    // stale 单独报（目标置顶态与加载时不符、未批准——重读后逐条裁决），不计进
-    // 通用失败；其余失败照旧逐条上报
+    // stale 单独报（目标置顶态或提案内容与确认时看到的不符、未批准——重读后逐条
+    // 裁决），不计进通用失败；其余失败照旧逐条上报
     const fails = (r.results ?? []).filter((x) => !x.ok);
     const stale = fails.filter((x) => x.code === "stale");
     const rest = fails.filter((x) => x.code !== "stale");

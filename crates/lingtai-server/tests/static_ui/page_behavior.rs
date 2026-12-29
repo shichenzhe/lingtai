@@ -224,13 +224,13 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
         matches!((row, vers), (Some(r), Some(v)) if v < r) && !code.contains("Promise.all("),
         "reload 须先取版本链、再取行（不并行）——令牌晚于行读时「旧行 + 新令牌」的确认照常通过（字面标记：取数的两行改写时同步这里）：{load}"
     );
-    // 行与版本链不再由页面直接赋值：reload 的取数把两样一起返回给加载助手、由它成对并入（页面直接写 state 的
-    // 取数得不到过期保护，单独改写其一会重新凑出「旧行 + 新令牌」）
+    // 行与版本链不再由页面直接赋值：reload 的取数把两样（连同「版本链读失败」位）一起返回给加载助手、
+    // 由它成对并入（页面直接写 state 的取数得不到过期保护，单独改写其一会重新凑出「旧行 + 新令牌」）
     assert_eq!(
         (
             detail.matches("state.m = ").count(),
             detail.matches("state.vers = ").count(),
-            detail.matches("return { m, vers };").count(),
+            detail.matches("return { m, vers, versFailed };").count(),
         ),
         (0, 0, 1),
         "页面的行与版本链只在 reload 的取数里成对返回给加载助手，页面不给它们直接赋值——别处单独改写其一会重新凑出「旧行 + 新令牌」（字面标记：改写时同步这里）"
@@ -731,7 +731,7 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
     );
     // 四个详情页：取数结果返回给助手，不直接写行字段（直接写 state 的 fn 得不到过期保护）
     for (file, ret) in [
-        ("memory-detail.js", "return { m, vers };"),
+        ("memory-detail.js", "return { m, vers, versFailed };"),
         ("transcript-detail.js", "return { d };"),
         ("handoff-detail.js", "return { d };"),
         (

@@ -55,13 +55,14 @@ use crate::sqlite::{
     SnapshotRow, Snapshoted, applied_proposal_final_msg, applied_proposal_reapply_msg,
     cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid,
     new_ulid, parse_snapshot_full, seed_monotonic_event_ulid_db, stale_pinned_msg,
-    stale_rollback_msg,
+    stale_proposal_msg, stale_rollback_msg,
 };
 use lingtai_types::model::{
     ConflictKind, ConflictRecord, ConflictResolution, ConflictStatus, CoreError,
     DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord, HandoffStatus,
     Memory, MemoryStatus, MemoryType, NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript,
-    ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory, proposal_kind_of,
+    ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory,
+    negative_proposal_version_msg, proposal_kind_of,
 };
 mod acl_team;
 mod backend_bridge;

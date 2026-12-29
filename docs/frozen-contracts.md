@@ -74,6 +74,53 @@ English | [简体中文](frozen-contracts.zh-CN.md)
   version chain and relies on this answer.
   Record: `docs/specs/2026-12-23-apply-applied-guard.md`.
 
+26. **Announced additive key on the status face and its per-row form on the
+  batch face — compared inside the apply transaction under the proposal row's
+  lock** (2026-12-29, the proposal-version-precondition batch):
+  `POST /api/memories/{id}/status` takes an optional `expected_proposal_version`
+  (integer) — the caller states the newest version number on the proposal row's
+  own version chain as seen when confirming (0 for a proposal nobody edited
+  since it was proposed); the apply transaction compares it after taking the
+  proposal row's lock and before the pin check (after the target row is read),
+  and answers `409` with
+  `{"error": "proposal <id> changed since review: latest version is <actual>, expected <expected>"}` on a mismatch,
+  writing nothing. A request without the key behaves exactly as before (no
+  comparison); a negative value answers `400`
+  (`expected_proposal_version must be a version number (>= 0), got <n>`); the
+  key carried on any path other than approving a pending proposal answers `400`
+  (as the pinned key of item 14); a non-integer value is rejected by the body
+  parser with `422`. On `POST /api/memories/status-batch` the per-row form is
+  `expected_proposal_versions` — an object `{id: version}` (a content version is
+  per proposal row, so the pinned key's single scalar cannot carry it) that
+  applies only to the items it names that approve a pending proposal; a mismatch
+  is a per-row `{"ok": false, "code": "stale"}` result (the batch still answers
+  200); entries for ids outside the batch or for other items have no effect on
+  the per-row comparison; a negative value anywhere in the object rejects the
+  whole batch with `400` before any item is processed. Lock order on PG: the
+  apply's first lock point is still the target row (unchanged from before) — the
+  transaction reads the proposal row once without a lock to get the target id,
+  locks the target row, then locks the proposal row and re-reads it; the pending
+  check, the pointer re-check, the applied guard and the version comparison all
+  use that locked copy, so two concurrent approvals of one proposal serialise on
+  the target row and the loser is refused at the pending check — same `422` text
+  as before (`proposal <id> is not pending (got archived)`), a different point
+  in the transaction; the order target row → proposal row matches per-user
+  purge's multi-row `DELETE` (heap order) and shares no cycle with the
+  single-row locks of PATCH / propose / rollback (residual on the purge side:
+  when heap order and id order disagree a cycle is still possible in theory —
+  PG's deadlock detector aborts one side with `500` and both sides can be
+  retried; pre-existing). The compared number is read after the proposal row's
+  lock: a snapshot committed by a transaction that held the proposal row is
+  seen. The auto-review's apply carries no version (`None`). Web UI: the detail
+  page sends the newest version off the version chain it shows (as of page load)
+  and does not open the approve dialog when that chain could not be read; the
+  review page's per-row and batch approvals read
+  `GET /api/memories/{id}/versions` before the dialog (a quiet read), then
+  re-read the row and refuse when it no longer matches the loaded list row
+  (`changed after you saw it`) or cannot be read — so the token covers from the
+  list load to the confirm, not only from the chain read. No config key, no
+  migration.
+
 ## Design rulings that survive on merit (do not undo casually)
 
 1. **No third retrieval road** (real-corpus A/B, frozen v4 devlog library:

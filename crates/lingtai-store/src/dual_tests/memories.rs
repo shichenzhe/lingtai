@@ -732,7 +732,7 @@ async fn archived_target_rejected_on_propose_and_apply() {
             .unwrap();
         assert!(
             matches!(
-                b.apply_memory_proposal(&p.id, "human:t", "批准", None).await,
+                b.apply_memory_proposal(&p.id, "human:t", "批准", None, None).await,
                 Err(e) if matches!(e.downcast_ref::<CoreError>(),
                     Some(CoreError::IllegalTransition(_)))
             ),
@@ -868,6 +868,7 @@ async fn apply_edit_updates_target_and_archives_proposal() {
                 "human:rev",
                 lingtai_types::reasons::EDIT_PROPOSAL_APPLY,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -927,6 +928,7 @@ async fn apply_deprecate_sets_conflict() {
                 "human:rev",
                 lingtai_types::reasons::DEPRECATE_PROPOSAL_APPLY,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -951,7 +953,7 @@ async fn apply_rejects_non_pending_pointerless_and_missing() {
         let t = active_memory(b.as_ref(), "personal:u1").await;
         assert!(
             matches!(
-                b.apply_memory_proposal(&t.id, "h", "r", None).await,
+                b.apply_memory_proposal(&t.id, "h", "r", None, None).await,
                 Err(e) if matches!(e.downcast_ref::<CoreError>(),
                     Some(CoreError::IllegalTransition(_)))
             ),
@@ -959,7 +961,7 @@ async fn apply_rejects_non_pending_pointerless_and_missing() {
         );
         assert!(
             matches!(
-                b.apply_memory_proposal("01NOPE", "h", "r", None).await,
+                b.apply_memory_proposal("01NOPE", "h", "r", None, None).await,
                 Err(e) if matches!(e.downcast_ref::<CoreError>(),
                     Some(CoreError::NotFound(s)) if s == "memory 01NOPE")
             ),
@@ -969,12 +971,12 @@ async fn apply_rejects_non_pending_pointerless_and_missing() {
             .propose_memory_edit(&t.id, &patch_of("提案正文十个汉字以上哦"))
             .await
             .unwrap();
-        b.apply_memory_proposal(&p.id, "h", "r", None)
+        b.apply_memory_proposal(&p.id, "h", "r", None, None)
             .await
             .unwrap();
         assert!(
             matches!(
-                b.apply_memory_proposal(&p.id, "h", "r", None).await,
+                b.apply_memory_proposal(&p.id, "h", "r", None, None).await,
                 Err(e) if matches!(e.downcast_ref::<CoreError>(),
                     Some(CoreError::IllegalTransition(_)))
             ),
@@ -1025,7 +1027,7 @@ async fn apply_rejects_cross_scope_proposal() {
             )
             .await;
             let err = b
-                .apply_memory_proposal(&forged.id, "attacker", "approve", expected)
+                .apply_memory_proposal(&forged.id, "attacker", "approve", expected, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -1055,7 +1057,7 @@ async fn apply_rejects_cross_scope_proposal() {
             format!("{EDIT_PROPOSAL_POINTER_PREFIX}{}", victim.id),
         )
         .await;
-        b.apply_memory_proposal(&same.id, "victim", "approve", None)
+        b.apply_memory_proposal(&same.id, "victim", "approve", None, None)
             .await
             .unwrap();
         let fresh = b.get_memory(&victim.id).await.unwrap().unwrap();

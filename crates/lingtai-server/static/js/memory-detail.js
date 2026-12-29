@@ -3,12 +3,14 @@
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at/pinned）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
 //        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚；
-//        请求带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）
+//        请求带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）；
+//        POST /api/memories/{id}/status（批准在途提案带确认时看到的置顶态与提案内容版本——
+//        同样 409、什么都不写）
 import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, proposalEndTag, emptyState, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
-const state = { m: null, vers: [], loading: true, openDiff: null, loadError: null };
+const state = { m: null, vers: [], versFailed: false, loading: true, openDiff: null, loadError: null };
 
 const app = init({
   active: "/app/memories", area: t("common.area.default"), crumb: t("mem.detail"),
@@ -157,10 +159,17 @@ async function reload({ background } = {}) {
     // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
     // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
     const scopeNames = loadScopeNames();
-    const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []);
+    // 版本链读失败：页面照常出（链表空），但记一位 versFailed——批准在途提案的内容版本令牌
+    // 取自这条链，读不到就不批准（否则令牌是 0，改过的提案会陷进「409 → 重读仍失败 → 再点
+    // 又一样」的循环，提示失实）；读恢复后的重读把它清掉
+    let versFailed = false;
+    const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => {
+      versFailed = true;
+      return [];
+    });
     const m = await api(`/api/memories/${encodeURIComponent(id)}`);
     await scopeNames;
-    return { m, vers }; // 结果交给助手并入：过期的重读写不进 state
+    return { m, vers, versFailed }; // 结果交给助手并入：过期的重读写不进 state
   });
   if (background && landed === true) { state.openDiff = null; render(); } // 后台重验且数据变了：版本对比收起（同一个任务里再画一次，不出帧）
 }
@@ -468,12 +477,20 @@ async function setStatus(status) {
   // 正文点明目标与置顶态、目标置顶转 danger（置顶行上的提案不自动应用——
   // 人工裁决）、前置条件键带上确认框据以渲染的置顶态（键缺席按未置顶——
   // 目标实为置顶则 409，重读后下一次确认必带 danger）；弹框前重取与让位
-  // 守卫都在 proposalApproval 里
+  // 守卫都在 proposalApproval 里。提案内容版本的令牌取自页面上的版本链——
+  // 点击时看到的那一份（重取只回填置顶位、不刷新版本链）：页面加载之后提案
+  // 正文被改过则令牌过期，服务端 409、页面重读
   let expected = {};
   if (status === "active" && isLiveProposal(state.m)) {
+    // 版本链读不到：令牌无从取——不开框、不发请求，提示刷新（审核页同一句）；重读成功后照常
+    if (state.versFailed) {
+      message(t("rev.st.token.fail"), false);
+      return;
+    }
     const seq = ++approveSeq;
+    const proposalVersion = latestVersion(sortedVersions());
     const a = await proposalApproval({
-      id, m: state.m,
+      id, m: state.m, version: proposalVersion,
       // 重取期间让位：期间已有弹框开着（另点了回滚 / 编辑等入口），或本次点击
       // 已被更新的一次点击取代（响应错峰时取消后会复开）
       stale: () => seq !== approveSeq || !!document.querySelector("dialog[open]"),
@@ -492,8 +509,8 @@ async function setStatus(status) {
         method: "POST", body: JSON.stringify({ status, ...expected }),
       });
     } catch (e) {
-      // 409 = 目标置顶态与确认时看到的不符：提示并重读本行（tag 与下一次
-      // 确认文案跟上），由用户重新裁决；其余错误照常上错误横幅
+      // 409 = 目标置顶态或提案内容与确认时看到的不符：提示并重读本行（tag、
+      // 正文与下一次确认文案跟上），由用户重新裁决；其余错误照常上错误横幅
       if (e.status !== 409) throw e;
       message(t("mem.st.stale"), false);
       await reload();

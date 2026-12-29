@@ -1403,6 +1403,221 @@ async fn status_expected_target_pinned_answers_409_on_mismatch() {
     assert_eq!(v["pinned"], true, "置顶位保留");
 }
 
+/// status 请求体带 `expected_proposal_version`（批准在途提案的内容版本前置条件）：调用方声明
+/// 确认时看到的提案行链上最新快照号，apply 事务内比对。确认期间提案正文被 PATCH 过 → 409、
+/// `error` 点名 "changed since review" 与两个号、提案 / 目标 / 事件零副作用；带新值 → 200 应用、
+/// 目标拿到的是改过的正文；不带键照旧 200；负数 → 400；非整数 → 提取器 422（与
+/// `expected_target_pinned` 同码、零副作用）；普通待审行带键 → 400（期望只对批准在途提案有对象）。
+#[tokio::test]
+async fn status_expected_proposal_version_answers_409_on_mismatch() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let t = make_target(&app, "提案版本前置条件的原始正文内容，长度足够通过校验").await;
+    let resp = propose_edit(&app, &t, "提案版本前置条件的初始提案内容，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK, "提案落库 → 200");
+    let p = json_body(resp).await["id"].as_str().unwrap().to_string();
+    // 审核之后提案正文被 PATCH：旧行快照入链，链上最新快照号 1
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{p}"),
+        r#"{"body":"提案版本前置条件的确认期间被改过的提案内容，长度足够通过校验"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "改提案正文 → 200");
+    assert_eq!(
+        versions(&app, &p).await.len(),
+        1,
+        "夹具：改过一次的提案行链上一条快照"
+    );
+
+    // 带审核时看到的旧值 0 → 409，文案点名提案与两个号
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{p}/status"),
+        r#"{"status":"active","expected_proposal_version":0}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "版本不符 → 409");
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["error"],
+        format!("proposal {p} changed since review: latest version is 1, expected 0"),
+        "409 文案点名提案与两个号：{v}"
+    );
+
+    // 零副作用：提案仍 pending 且是改过的正文、目标正文未改写、无 applied 事件
+    let row = lt
+        .store
+        .get_memory_quiet(&p)
+        .await
+        .unwrap()
+        .expect("提案行在场");
+    assert_eq!(
+        row.status,
+        lingtai_types::model::MemoryStatus::Pending,
+        "提案留 pending"
+    );
+    assert_eq!(
+        row.body, "提案版本前置条件的确认期间被改过的提案内容，长度足够通过校验",
+        "提案行不动"
+    );
+    let row = lt
+        .store
+        .get_memory_quiet(&t)
+        .await
+        .unwrap()
+        .expect("目标行在场");
+    assert_eq!(
+        row.body, "提案版本前置条件的原始正文内容，长度足够通过校验",
+        "目标未被改写"
+    );
+    assert!(
+        lt.store
+            .list_events_by_kind("memory.edit_applied", 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "无 applied 事件"
+    );
+
+    // 带重读之后看到的 1 → 200 应用，目标拿到的是改过的正文
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{p}/status"),
+        r#"{"status":"active","expected_proposal_version":1}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "版本相符 → 200");
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], t.as_str(), "返回目标行");
+    assert_eq!(
+        v["body"], "提案版本前置条件的确认期间被改过的提案内容，长度足够通过校验",
+        "已改写"
+    );
+
+    // 不带键照旧 200（没改过的提案；改过的也一样——不带键不比对）
+    let t2 = make_target(&app, "不带键批准的原始正文内容，长度足够通过校验").await;
+    let resp = propose_edit(&app, &t2, "不带键批准的提案修改内容，长度足够通过校验").await;
+    let p2 = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{p2}"),
+        r#"{"body":"不带键批准时改过的提案内容，长度足够通过校验"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{p2}/status"),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "不带键照常应用 → 200");
+    assert_eq!(
+        json_body(resp).await["body"],
+        "不带键批准时改过的提案内容，长度足够通过校验",
+        "不带键不比对：目标拿到改过的正文"
+    );
+
+    // 负数 → 400（请求写错了，不是视图过期）；JSON 语法错 → 400；非整数 → 提取器 422
+    //（与 expected_target_pinned 同码）——三者都零副作用
+    let t3 = make_target(&app, "畸形令牌验证的原始正文内容，长度足够通过校验").await;
+    let resp = propose_edit(&app, &t3, "畸形令牌验证的提案修改内容，长度足够通过校验").await;
+    let p3 = json_body(resp).await["id"].as_str().unwrap().to_string();
+    for (body, status, mark) in [
+        (
+            r#"{"status":"active","expected_proposal_version":-1}"#,
+            StatusCode::BAD_REQUEST,
+            "must be a version number (>= 0), got -1",
+        ),
+        (
+            r#"{"status":"active","expected_proposal_version":"abc"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "",
+        ),
+        (
+            r#"{"status":"active","expected_proposal_version":"#,
+            StatusCode::BAD_REQUEST,
+            "",
+        ),
+    ] {
+        let resp = bearer(
+            &app,
+            BOOTSTRAP,
+            "POST",
+            &format!("/api/memories/{p3}/status"),
+            body,
+        )
+        .await;
+        assert_eq!(resp.status(), status, "{body}：{}", body_string(resp).await);
+        if !mark.is_empty() {
+            let v = json_body(resp).await;
+            assert!(
+                v["error"].as_str().unwrap().contains(mark),
+                "{body} 的 400 文案应含 {mark:?}：{v}"
+            );
+        }
+    }
+    let row = lt
+        .store
+        .get_memory_quiet(&p3)
+        .await
+        .unwrap()
+        .expect("提案行在场");
+    assert_eq!(
+        row.status,
+        lingtai_types::model::MemoryStatus::Pending,
+        "被拒的请求零副作用：提案留 pending"
+    );
+
+    // 普通待审行带键 → 400（期望只对批准在途提案有对象）、行不动
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/memories",
+        r#"{"type":"semantic","body":"普通待审行带版本期望的原始正文内容，长度足够通过校验"}"#,
+    )
+    .await;
+    let plain = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{plain}/status"),
+        r#"{"status":"active","expected_proposal_version":0}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "普通行带键 → 400");
+    assert!(
+        json_body(resp).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected_proposal_version applies only to approving a pending proposal"),
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&plain)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        lingtai_types::model::MemoryStatus::Pending,
+        "普通行不动"
+    );
+}
+
 // ---- 写面拒绝保留的提案指针 ----
 
 /// 某 scope 内的全部行（不分 status）。

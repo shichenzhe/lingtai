@@ -709,8 +709,8 @@ impl SqliteStore {
         Ok(row)
     }
 
-    /// 批准 apply：单事务——pending 校验 → 指针解析 → 已应用守卫 → 同 scope 守卫 →
-    /// archived 守卫 → 置顶前置条件 → 改写目标 → 提案行归档；各道的语义
+    /// 批准 apply：单事务——pending 校验 → 指针解析 → 已应用守卫 → 提案内容版本前置条件 →
+    /// 同 scope 守卫 → archived 守卫 → 置顶前置条件 → 改写目标 → 提案行归档；各道的语义
     /// 与双后端等价口径见 docs/architecture.md §8.2。
     pub(crate) fn apply_memory_proposal(
         &self,
@@ -718,6 +718,7 @@ impl SqliteStore {
         actor: &str,
         reason: &str,
         expected_target_pinned: Option<bool>,
+        expected_proposal_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
         let now = now_rfc3339();
         let mut conn = self.inner.conn.lock().unwrap();
@@ -743,6 +744,8 @@ impl SqliteStore {
                 CoreError::IllegalTransition(applied_proposal_reapply_msg(proposal_id)).into(),
             );
         }
+        // 提案内容版本前置条件：连接互斥内读链上最新快照号比对（比对与后面的写在同一临界域）
+        check_proposal_version(&tx, proposal_id, expected_proposal_version)?;
         let target = fetch_memory(&tx, &target_id)?
             .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
         // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
@@ -1083,6 +1086,39 @@ pub(crate) fn stale_pinned_msg(id: &str, expected: bool) -> String {
 /// 两个号都给，调用方不必再读一次链。pub(crate)：pg 复用同一文案。
 pub(crate) fn stale_rollback_msg(id: &str, expected: i64, actual: i64) -> String {
     format!("memory {id} moved on: latest version is {actual}, expected {expected}")
+}
+
+/// 批准面的提案内容版本前置条件判负文案（REST 409 body）：调用方声明的提案行链上最新
+/// 快照号（审核时看到的内容版本）与实得值不符——两个号都给。pub(crate)：pg 复用同一文案。
+pub(crate) fn stale_proposal_msg(proposal_id: &str, expected: i64, actual: i64) -> String {
+    format!(
+        "proposal {proposal_id} changed since review: latest version is {actual}, expected {expected}"
+    )
+}
+
+/// 批准面的提案内容版本前置条件（apply 事务内、已应用守卫之后、目标读之前）：期望值 ≠
+/// 提案行链上最新快照号 → `Stale`；负数 → `Invalid`；`None` 不比对。调用方已在提案行的
+/// 锁内（SQLite 连接互斥 / PG 行锁），比对与写入同一临界域。
+pub(super) fn check_proposal_version(
+    tx: &rusqlite::Transaction<'_>,
+    proposal_id: &str,
+    expected: Option<i64>,
+) -> anyhow::Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if expected < 0 {
+        return Err(CoreError::Invalid(negative_proposal_version_msg(expected)).into());
+    }
+    let latest: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(version_no), 0) FROM memory_versions WHERE memory_id = ?1",
+        params![proposal_id],
+        |r| r.get(0),
+    )?;
+    if expected != latest {
+        return Err(CoreError::Stale(stale_proposal_msg(proposal_id, expected, latest)).into());
+    }
+    Ok(())
 }
 
 /// 已应用的提案行要回到非归档态的拒绝文案（REST 422 body）：点明撤销去处与「要再改就

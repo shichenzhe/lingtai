@@ -10,7 +10,7 @@ use lingtai_memory::Lingtai;
 use lingtai_store::backend::{MemoryOrder, Role, ScopeSel, TimeRange, normalize_bound};
 use lingtai_types::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch, is_reserved_pointer,
-    proposal_approval_of, reserved_pointer_msg,
+    negative_proposal_version_msg, proposal_approval_of, reserved_pointer_msg,
 };
 use serde::Deserialize;
 
@@ -450,8 +450,10 @@ pub(super) async fn deprecate_proposal(
 }
 
 /// `POST /api/memories/{id}/status` 的请求体：`status`、可选 `reason`（缺省或
-/// 空串落实义默认）与可选的 `expected_target_pinned`（批准在途提案的知情确认
-/// 前置条件）；状态机、状态码与前置条件语义见 docs/api.md §1.1。
+/// 空串落实义默认）、可选的 `expected_target_pinned` 与可选的
+/// `expected_proposal_version`（批准在途提案的两个知情确认前置条件：目标的置顶态、
+/// 提案行链上最新快照号——审核时看到的提案内容版本）；状态机、状态码与前置条件
+/// 语义见 docs/api.md §1.1。
 #[derive(Deserialize)]
 pub(super) struct SetStatusRequest {
     status: String,
@@ -459,11 +461,15 @@ pub(super) struct SetStatusRequest {
     reason: Option<String>,
     #[serde(default)]
     expected_target_pinned: Option<bool>,
+    #[serde(default)]
+    expected_proposal_version: Option<i64>,
 }
 
 /// 批量状态翻转请求体（status-batch）：ids 上限 100（批 15 A4a）。可选的
 /// `expected_target_pinned` 与单条面同义，但只作用于「批准在途提案」的条目——
-/// 批里的行异构（普通待审行与提案行混选），其余条目忽略该键。
+/// 批里的行异构（普通待审行与提案行混选），其余条目忽略该键。提案内容版本
+/// 是逐行的，批量面按 id 给：`expected_proposal_versions` = {id: 版本号}，
+/// 同样只对「批准在途提案」的条目生效，表外的条目不带前置条件。
 #[derive(Deserialize)]
 pub(super) struct StatusBatchRequest {
     ids: Vec<String>,
@@ -472,6 +478,8 @@ pub(super) struct StatusBatchRequest {
     reason: Option<String>,
     #[serde(default)]
     expected_target_pinned: Option<bool>,
+    #[serde(default)]
+    expected_proposal_versions: Option<std::collections::HashMap<String, i64>>,
 }
 
 /// 批量结果的失败项：`error` 原文照旧，另挂结构化 `code`（按 `CoreError`
@@ -519,6 +527,18 @@ pub(super) async fn status_batch(
         .reason
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "status change via REST (batch)".to_string());
+    // 负数不是任何调用方「看到过」的版本号：整批在解析之后、任何条目之前答 400
+    // （逐条答 invalid 会让前面的条目已经落地——请求写错了就不该有副作用）
+    if let Some(expected) = req
+        .expected_proposal_versions
+        .iter()
+        .flat_map(|m| m.values())
+        .find(|v| **v < 0)
+    {
+        return error_response(anyhow::Error::new(CoreError::Invalid(
+            negative_proposal_version_msg(*expected),
+        )));
+    }
     let lt = Arc::clone(&st.lt);
     let mut results = Vec::with_capacity(req.ids.len());
     for id in &req.ids {
@@ -540,6 +560,10 @@ pub(super) async fn status_batch(
                         &actor,
                         &reason,
                         req.expected_target_pinned,
+                        // 提案内容版本逐行给：表里没有这一条 = 不带前置条件
+                        req.expected_proposal_versions
+                            .as_ref()
+                            .and_then(|m| m.get(id).copied()),
                     )
                     .await
                 } else {
@@ -594,7 +618,14 @@ pub(super) async fn set_status(
         Err(e) => return error_response(e),
     }
     let res = lt
-        .set_status_with_expectation(&id, target, &actor, &reason, req.expected_target_pinned)
+        .set_status_with_expectation(
+            &id,
+            target,
+            &actor,
+            &reason,
+            req.expected_target_pinned,
+            req.expected_proposal_version,
+        )
         .await;
     match res {
         Ok(m) => (StatusCode::OK, Json(to_dto(&m))).into_response(),

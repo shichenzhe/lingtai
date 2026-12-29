@@ -4039,12 +4039,13 @@ module.exports = async (ctx) => {
     page.off("request", onSelf);
     await page.unroute(`**/api/memories/${pr2.json.id}`);
     allow4xx.delete(statusPath8d);
-    check("置顶：重取到确认之间目标被置顶 → 确认框未点明置顶，批准请求带确认时看到的置顶态、服务端答 409",
+    check("置顶：重取到确认之间目标被置顶 → 确认框未点明置顶，批准请求带确认时看到的置顶态与提案内容版本、服务端答 409",
       !raced.text.includes("已置顶") && raced.danger === false
-        && staleStatus === 409 && JSON.parse(stalePost ?? "{}").expected_target_pinned === false,
+        && staleStatus === 409 && JSON.parse(stalePost ?? "{}").expected_target_pinned === false
+        && JSON.parse(stalePost ?? "{}").expected_proposal_version === 0,
       JSON.stringify({ staleStatus, stalePost, raced }));
-    check("置顶：409 → 页面提示置顶状态已变（提案未应用）",
-      /置顶状态已变化/.test(staleTip ?? ""), String(staleTip));
+    check("置顶：409 → 页面提示确认期间被改过（提案未应用）",
+      /确认期间被改过/.test(staleTip ?? ""), String(staleTip));
     check("置顶：409 → 重读本行（弹框前重取 + 重读两次）",
       selfGets8d.length === 2, JSON.stringify(selfGets8d));
     const afterRow = await api(`/api/memories/${pr2.json.id}`);
@@ -4092,6 +4093,126 @@ module.exports = async (ctx) => {
     check("置顶：批准后的提案行头部带「已应用」标注，不带「提案」与置顶标注（已应用 → 归档）",
       rereadDone && applied.some((x) => x.includes("已应用")) && !applied.some((x) => x.includes("提案"))
         && !applied.some((x) => x.includes("置顶")), JSON.stringify(applied));
+
+    // 8c') 详情页的提案内容版本令牌取自页面上的版本链（审核时看到的那一份）：页面加载之后
+    // 提案正文被 PATCH 过——点击时看到的仍是旧正文、令牌是加载时的 0，服务端答 409、页面
+    // 提示并重读本行（版本链跟上 v1）；重读之后再确认带 1、提案应用、目标拿到改过的正文。
+    // 令牌若取自弹框前的重取（或弹框前另读一次版本链）就是 1——请求照常通过、提案被应用
+    //（软等待：红阶段没有 err 轻提示，让断言清晰地红而不是以超时中止套件）
+    const pvTarget = await mk("详情页 · 提案内容版本的目标");
+    await approve(pvTarget);
+    const pvPropR = await api(`/api/memories/${pvTarget}/edit-proposal`, {
+      method: "POST", body: JSON.stringify({ body: "详情页 · 提案内容版本的初始提案内容，长度足够通过校验" }),
+    });
+    if (pvPropR.status >= 300) throw new Error("proposal seed failed " + pvPropR.status + " " + pvPropR.text);
+    const pvProp = pvPropR.json.id;
+    await page.goto(base + `/app/memories/detail?id=${pvProp}`);
+    await page.waitForSelector("#btn-approve");
+    const pvEdits = [];
+    const onPvPost = async (resp) => {
+      if (resp.request().method() === "POST" && resp.url().endsWith(`/api/memories/${pvProp}/status`)) {
+        pvEdits.push({ status: resp.status(), body: resp.request().postData() });
+      }
+    };
+    page.on("response", onPvPost);
+    const pvStatusPath = `/api/memories/${pvProp}/status`;
+    allow4xx.add(pvStatusPath); // 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+    const pvPatched = await api(`/api/memories/${pvProp}`, {
+      method: "PATCH", body: JSON.stringify({ body: "详情页 · 页面加载之后被改过的提案内容，长度足够通过校验" }),
+    });
+    if (pvPatched.status >= 300) throw new Error("proposal patch failed " + pvPatched.status + " " + pvPatched.text);
+    await page.click("#btn-approve");
+    await page.waitForSelector("#lt-confirm[open]");
+    await page.click("#lt-confirm [data-ok]");
+    const pvTip = await page.waitForFunction(() =>
+      document.querySelector("#lt-message .item.err")?.textContent ?? null, null, { timeout: 15000 })
+      .then((h) => h.jsonValue()).catch(() => "");
+    // 重读本行：版本链卡片出现 v1（以改写快照的「对比」按钮为准）
+    const pvReread = await page.waitForFunction(() => !!document.querySelector('[data-diff="1"]'), null, { timeout: 15000 })
+      .then(() => true, () => false);
+    check("详情页：页面加载后提案正文被改 → 批准请求带页面看到的令牌 0、服务端答 409、提示并重读本行",
+      pvEdits.length === 1 && pvEdits[0].status === 409 && JSON.parse(pvEdits[0].body).expected_proposal_version === 0
+        && /确认期间被改过/.test(pvTip ?? "") && pvReread, JSON.stringify({ pvEdits, pvTip, pvReread }));
+    // 红阶段（请求不带键 → 200 照常应用）行已归档、没有「批准启用」按钮——按钮不在就不再点，
+    // 让第二条断言清晰地红
+    let pvApplied = false;
+    const pvBtnAgain = await page.$("#btn-approve");
+    if (pvBtnAgain) {
+      await pvBtnAgain.click();
+      await page.waitForSelector("#lt-confirm[open]");
+      await page.click("#lt-confirm [data-ok]");
+      // 应用落地后页面重读本行：以头部「已应用」标注为准（软等待）
+      pvApplied = await page.waitForFunction(() =>
+        [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")].some((s) => s.textContent.includes("已应用")),
+        null, { timeout: 15000 }).then(() => true, () => false);
+    }
+    allow4xx.delete(pvStatusPath);
+    page.off("response", onPvPost);
+    check("详情页：重读后再确认 → 请求带链上最新快照号 1、提案应用、目标拿到改过的正文",
+      pvEdits.length === 2 && pvEdits[1].status === 200 && JSON.parse(pvEdits[1].body).expected_proposal_version === 1
+        && pvApplied
+        && (await api(`/api/memories/${pvTarget}`)).json.body === "详情页 · 页面加载之后被改过的提案内容，长度足够通过校验",
+      JSON.stringify({ pvEdits, pvApplied }));
+    // 8d) 详情页的版本链读不到（桩 /versions 答 500）：令牌无从取——点「批准」不开框、不发状态
+    // 请求、提示（审核页同一句）；读恢复后重读照常出确认框、请求带链上最新号。降级成空链的话
+    // 令牌是 0——没改过的提案照常通过（软等待：红阶段确认框已开、没有 err 轻提示）
+    const vfTarget = await mk("详情页 · 版本链读不到的目标");
+    await approve(vfTarget);
+    const vfPropR = await api(`/api/memories/${vfTarget}/edit-proposal`, {
+      method: "POST", body: JSON.stringify({ body: "详情页 · 版本链读不到的提案内容，长度足够通过校验" }),
+    });
+    if (vfPropR.status >= 300) throw new Error("proposal seed failed " + vfPropR.status + " " + vfPropR.text);
+    const vfProp = vfPropR.json.id;
+    const vfVersionsPath = `/api/memories/${vfProp}/versions`;
+    allow4xx.add(vfVersionsPath); // 有意制造的 500：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+    const vfUndo = await failNext(page, vfVersionsPath, 500, "probe");
+    await page.goto(base + `/app/memories/detail?id=${vfProp}`);
+    await page.waitForSelector("#btn-approve");
+    vfUndo();
+    const vfPosts = [];
+    const onVfPost = async (resp) => {
+      if (resp.request().method() === "POST" && resp.url().endsWith(`/api/memories/${vfProp}/status`)) {
+        vfPosts.push({ status: resp.status(), body: resp.request().postData() });
+      }
+    };
+    page.on("response", onVfPost);
+    await page.click("#btn-approve");
+    const vfTip = await page.waitForFunction(() =>
+      document.querySelector("#lt-message .item.err")?.textContent ?? null, null, { timeout: 15000 })
+      .then((h) => h.jsonValue()).catch(() => "");
+    await page.waitForTimeout(300);
+    const vfDialogs = await page.$$eval("dialog[open]", (d) => d.length);
+    check("详情页：版本链读不到 → 点「批准」不开框、不发状态请求、提示（审核页同一句）",
+      /版本链读取失败/.test(vfTip ?? "") && vfDialogs === 0 && vfPosts.length === 0,
+      JSON.stringify({ vfTip, vfDialogs, posts: vfPosts.length }));
+    if (vfDialogs > 0) { // 红阶段的确认框：取消，不挡后面的流程
+      await page.click("#lt-confirm [data-cancel]");
+      await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    }
+    allow4xx.delete(vfVersionsPath);
+    // 读恢复后：先把提案改一次（链上 v1），重开页面 → 确认框照常、请求带链上最新号 1、提案应用
+    const vfPatched = await api(`/api/memories/${vfProp}`, {
+      method: "PATCH", body: JSON.stringify({ body: "详情页 · 读恢复之后链上有了 v1 的提案内容，长度足够通过校验" }),
+    });
+    if (vfPatched.status >= 300) throw new Error("proposal patch failed " + vfPatched.status + " " + vfPatched.text);
+    await page.goto(base + `/app/memories/detail?id=${vfProp}`);
+    await page.waitForSelector("#btn-approve");
+    let vfApplied = false;
+    const vfBtn = await page.$("#btn-approve");
+    if (vfBtn) {
+      await vfBtn.click();
+      await page.waitForSelector("#lt-confirm[open]");
+      await page.click("#lt-confirm [data-ok]");
+      vfApplied = await page.waitForFunction(() =>
+        [...document.querySelectorAll("#page-body .lt-card .lt-card-head .lt-tag")].some((s) => s.textContent.includes("已应用")),
+        null, { timeout: 15000 }).then(() => true, () => false);
+    }
+    page.off("response", onVfPost);
+    check("详情页：版本链读恢复后重读 → 批准照常出确认框、请求带链上最新快照号 1、提案应用",
+      vfPosts.length === 1 && vfPosts[0].status === 200 && JSON.parse(vfPosts[0].body).expected_proposal_version === 1
+        && vfApplied
+        && (await api(`/api/memories/${vfTarget}`)).json.body === "详情页 · 读恢复之后链上有了 v1 的提案内容，长度足够通过校验",
+      JSON.stringify({ vfPosts, vfApplied }));
     await page.context().close();
     // 8e) 归档面与提案行终态：归档行的主操作是「恢复」（回滚到
     // 归档前最后一版），「启用」退役；已应用的提案行是终局——不提供恢复；
@@ -5034,16 +5155,27 @@ module.exports = async (ctx) => {
         && !gets.includes(`/api/memories/${tPlain}`),
       JSON.stringify({ rvPlain, gets }));
     await approveRow(prPlain.json.id);
-    check("审核页：单条批准在途提案的请求体带确认时看到的置顶态（未置顶）",
+    // 同一次点击内的相邻两项：approveRow 那次点击的版本链读（最后一个 V）之后紧跟着本行读
+    // （整体 indexOf/lastIndexOf 比较对 [V, R, V, R] 与 [R, V, R, V] 都为真——次序反了照样绿）
+    {
+      const vPath = `/api/memories/${prPlain.json.id}/versions`;
+      const rPath = `/api/memories/${prPlain.json.id}`;
+      const vi = gets.lastIndexOf(vPath);
+      const ri = vi < 0 ? -1 : gets.indexOf(rPath, vi);
+      check("审核页：单条批准在途提案在弹框前先读版本链、再重取本行（同一次点击内两次读相邻、链在前——静默读）",
+        vi >= 0 && ri === vi + 1,
+        JSON.stringify({ gets, vi, ri }));
+    }
+    check("审核页：单条批准在途提案的请求体带确认时看到的置顶态（未置顶）与提案内容版本（新鲜提案是 0）",
       JSON.stringify(posts.at(-1)) === JSON.stringify({ url: `/api/memories/${prPlain.json.id}/status`,
-        body: { status: "active", expected_target_pinned: false } }), JSON.stringify(posts.at(-1)));
+        body: { status: "active", expected_target_pinned: false, expected_proposal_version: 0 } }), JSON.stringify(posts.at(-1)));
     const rvPinned = await peekConfirm(pr.json.id);
     check("审核页：单条批准目标置顶的提案 → 确认正文点明目标与置顶态、转 danger",
       rvPinned.text.includes(`批准将改写目标 #${tTarget}`) && rvPinned.text.includes("已置顶")
         && rvPinned.danger === true && rvPinned.ok === "批准", JSON.stringify(rvPinned));
     await approveRow(pr.json.id);
-    check("审核页：知情批准置顶行上的提案 → 请求体带 expected_target_pinned: true、提案应用",
-      JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active", expected_target_pinned: true })
+    check("审核页：知情批准置顶行上的提案 → 请求体带 expected_target_pinned: true 与提案内容版本、提案应用",
+      JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active", expected_target_pinned: true, expected_proposal_version: 0 })
         && (await api(`/api/memories/${tTarget}`)).json.body === "提案修改后的全新内容，长度足够通过校验",
       JSON.stringify(posts.at(-1)));
     const rvRow = await peekConfirm(plain2);
@@ -5083,12 +5215,105 @@ module.exports = async (ctx) => {
     rpage.off("response", rvOnRace);
     await rpage.unroute(`**/api/memories/${rvRace.p}`);
     allow4xx.delete(rvRacePath);
-    check("审核页：重取到确认之间目标被置顶 → 批准请求带确认时看到的置顶态、服务端答 409",
+    check("审核页：重取到确认之间目标被置顶 → 批准请求带确认时看到的置顶态与提案内容版本、服务端答 409",
       !rvRaced.includes("已置顶") && rvRaceStatus === 409
-        && JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active", expected_target_pinned: false }),
+        && JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active", expected_target_pinned: false, expected_proposal_version: 0 }),
       JSON.stringify({ rvRaceStatus, rvRaced, post: posts.at(-1) }));
-    check("审核页：409 → 页面提示置顶状态已变并重读本页（行上带「目标已置顶」tag）",
-      /置顶状态已变化/.test(rvRaceTip ?? "") && rvRaceTag, JSON.stringify({ rvRaceTip, rvRaceTag }));
+    check("审核页：409 → 页面提示确认期间被改过并重读本页（行上带「目标已置顶」tag）",
+      /确认期间被改过/.test(rvRaceTip ?? "") && rvRaceTag, JSON.stringify({ rvRaceTip, rvRaceTag }));
+
+    // 重取到确认之间提案正文被改：弹框前先读版本链（令牌 0）、再重取本行——扣住这次重取，
+    // 按真实数据取回之后、响应抵达页面之前把提案正文 PATCH 掉。确认发出的仍是令牌 0，
+    // 服务端答 409，页面提示并重读本页（提案仍在途、链上 v1、目标未改写）。令牌若取自
+    // 弹框之后、或根本不带键——请求照常通过、提案被应用（软等待：红阶段没有 err 轻提示）
+    const vrRace = await mkProposal("审核页 · 提案内容版本竞态目标", false);
+    await openReview([vrRace.p]);
+    let vrArmed = true;
+    await rpage.route(`**/api/memories/${vrRace.p}`, async (route) => {
+      if (!vrArmed || route.request().method() !== "GET") { await route.continue(); return; }
+      vrArmed = false;
+      const resp = await route.fetch();
+      await api(`/api/memories/${vrRace.p}`, { method: "PATCH", body: JSON.stringify({ body: "审核页 · 确认之间被改过的提案内容，长度足够通过校验" }) });
+      await route.fulfill({ response: resp });
+    });
+    let vrStatus = 0;
+    const vrOn = async (resp) => {
+      if (resp.request().method() === "POST" && resp.url().endsWith(`/api/memories/${vrRace.p}/status`)) vrStatus = resp.status();
+    };
+    rpage.on("response", vrOn);
+    const vrPath = `/api/memories/${vrRace.p}/status`;
+    allow4xx.add(vrPath); // 有意制造的 409：在「无 4xx-5xx」守卫上放行本路径，用完即撤
+    const vrListBefore = gets.filter((u) => u.startsWith("/api/memories?status=pending")).length;
+    await rpage.click(`button[data-status="active"][data-id="${vrRace.p}"]`);
+    await rpage.waitForSelector("#lt-confirm[open]");
+    await rpage.click("#lt-confirm [data-ok]");
+    const vrTip = await errTip();
+    // 重读本页：待审面重新拉取（之后行仍在场——提案没被应用）
+    const vrReread = await until(() => gets.filter((u) => u.startsWith("/api/memories?status=pending")).length > vrListBefore, 15000);
+    rpage.off("response", vrOn);
+    await rpage.unroute(`**/api/memories/${vrRace.p}`);
+    allow4xx.delete(vrPath);
+    check("审核页：重取到确认之间提案正文被改 → 批准请求带确认时看到的令牌 0、服务端答 409、提示并重读本页（提案仍在途、链上 v1、目标未改写）",
+      vrStatus === 409 && posts.at(-1)?.body?.expected_proposal_version === 0
+        && /确认期间被改过/.test(vrTip ?? "") && vrReread
+        && (await api(`/api/memories/${vrRace.p}`)).json.status === "pending"
+        && (await api(`/api/memories/${vrRace.p}/versions`)).json.length === 1
+        && (await api(`/api/memories/${vrRace.t}`)).json.body !== "审核页 · 确认之间被改过的提案内容，长度足够通过校验",
+      JSON.stringify({ vrStatus, post: posts.at(-1), vrTip, vrReread }));
+
+    // 版本链读不到 → 不批准：不出确认框、不发状态请求、提示；读恢复后照常出确认框
+    const tfCase = await mkProposal("审核页 · 版本链读不到的目标", false);
+    await openReview([tfCase.p]);
+    const tfVersionsPath = `/api/memories/${tfCase.p}/versions`;
+    allow4xx.add(tfVersionsPath); // 有意制造的 500：同上
+    const tfUndo = await failNext(rpage, tfVersionsPath, 500, "probe");
+    const tfPosts = posts.length;
+    await rpage.click(`button[data-status="active"][data-id="${tfCase.p}"]`);
+    const tfTip = await errTip();
+    await rpage.waitForTimeout(300);
+    const tfDialogs = await rpage.$$eval("dialog[open]", (d) => d.length);
+    tfUndo();
+    allow4xx.delete(tfVersionsPath);
+    check("审核页：提案的版本链读不到 → 不批准（不出确认框、不发状态请求）并提示",
+      /版本链读取失败/.test(tfTip ?? "") && tfDialogs === 0 && posts.length === tfPosts,
+      JSON.stringify({ tfTip, tfDialogs, posts: posts.length - tfPosts }));
+    // 红阶段（不读版本链）确认框已开着：先取消，下面的「读恢复后」才有框可开
+    if (tfDialogs > 0) {
+      await rpage.click("#lt-confirm [data-cancel]");
+      await rpage.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    }
+    const tfOk = await peekConfirm(tfCase.p);
+    check("审核页：版本链读恢复后 → 批准照常出确认框",
+      /批准将改写目标/.test(tfOk.text), JSON.stringify(tfOk));
+
+    // 页面加载之后提案正文被改（点击之前）：弹框前重取到的行与列表行内容不同——审核人看到的
+    // 已过期：不开框、不发状态请求、提示并重读本页；提案仍在途。不比对的话令牌是点击时读的
+    // 1、列表行是旧的，确认照常通过——批准的是没看到过的内容（软等待：红阶段没有 err 轻提示）
+    const svCase = await mkProposal("审核页 · 加载后被改的提案的目标", false);
+    await openReview([svCase.p]);
+    const svPatched = await api(`/api/memories/${svCase.p}`, {
+      method: "PATCH", body: JSON.stringify({ body: "审核页 · 页面加载之后被改过的提案内容，长度足够通过校验" }),
+    });
+    if (svPatched.status >= 300) throw new Error("proposal patch failed " + svPatched.status + " " + svPatched.text);
+    const svPosts = posts.length;
+    const svListBefore = gets.filter((u) => u.startsWith("/api/memories?status=pending")).length;
+    await rpage.click(`button[data-status="active"][data-id="${svCase.p}"]`);
+    const svTip = await errTip();
+    await rpage.waitForTimeout(300);
+    const svDialogs = await rpage.$$eval("dialog[open]", (d) => d.length);
+    const svReread = await until(() => gets.filter((u) => u.startsWith("/api/memories?status=pending")).length > svListBefore, 15000);
+    check("审核页：页面加载后提案正文被改 → 点击批准不开框、不发状态请求、提示在你看到之后被改过并重读本页（提案仍在途）",
+      /在你看到之后被改过/.test(svTip ?? "") && svDialogs === 0 && posts.length === svPosts && svReread
+        && (await api(`/api/memories/${svCase.p}`)).json.status === "pending",
+      JSON.stringify({ svTip, svDialogs, posts: posts.length - svPosts, svReread }));
+    if (svDialogs > 0) { // 红阶段的确认框：取消，不挡后面的流程
+      await rpage.click("#lt-confirm [data-cancel]");
+      await rpage.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    }
+    // 重读之后再点：列表行已是改过的那份——照常出确认框
+    const svAgain = await peekConfirm(svCase.p);
+    check("审核页：重读之后再点批准 → 照常出确认框（列表行已是改过的那份）",
+      /批准将改写目标/.test(svAgain.text), JSON.stringify(svAgain));
 
     // 加载后目标才被置顶：弹框前重取拿到置顶态——确认带置顶提示、转 danger、请求带 true（软等待：没应用成就是断言红）
     const rvLateCase = await mkProposal("审核页 · 加载后置顶的目标", false);
@@ -5100,9 +5325,9 @@ module.exports = async (ctx) => {
     await rpage.click("#lt-confirm [data-ok]");
     await rpage.waitForFunction((x) => !document.querySelector(`button[data-status="active"][data-id="${x}"]`), rvLateCase.p, { timeout: 15000 })
       .catch(() => null);
-    check("审核页：加载后目标才被置顶 → 弹框前重取拿到置顶态（确认带置顶提示、转 danger、请求带 true、提案应用）",
+    check("审核页：加载后目标才被置顶 → 弹框前重取拿到置顶态（确认带置顶提示、转 danger、请求带 true 与提案内容版本、提案应用）",
       rvLate.text.includes("已置顶") && rvLate.danger === true
-        && JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active", expected_target_pinned: true })
+        && JSON.stringify(posts.at(-1)?.body) === JSON.stringify({ status: "active", expected_target_pinned: true, expected_proposal_version: 0 })
         && (await api(`/api/memories/${rvLateCase.t}`)).json.body === PROPOSAL_BODY,
       JSON.stringify({ rvLate, post: posts.at(-1) }));
 
@@ -5131,19 +5356,26 @@ module.exports = async (ctx) => {
     check("审核页：批量批准的确认正文第一行报实际发出的条数、第二行只报实际随批的在途提案、报置顶行提案条数、转 danger",
     batchConf.text.includes("将把选中的 2 条记忆置为启用") && batchConf.text.includes("其中 1 条是在途提案")
         && batchConf.text.includes("1 条的目标是置顶行，不随批量批准") && batchConf.danger === true, JSON.stringify(batchConf));
-    // 当前页的行用加载时的置顶位、不回查（回查会让「加载后才置顶」的行在确认前就被排除，
-    // 走不到 stale 那条路）——别页选中的才重取，见跨页那几条
-    check("审核页：批量前不重取当前页的选中条目（当前页的行用加载时的置顶位）",
-      ![plain3, bPlain.p, bPinned.p].some((id) => gets.includes(`/api/memories/${id}`)), JSON.stringify(gets));
+    // 当前页的行用加载时的置顶位（回查置顶位会让「加载后才置顶」的行在确认前就被排除，走不到
+    // stale 那条路）：普通行与被剔除的置顶行提案不回查；随批的提案读链之后重取本行一次——
+    // 只为与加载时的行比对内容，置顶位不从它取；别页选中的另见跨页那几条
+    check("审核页：批量前不重取当前页的普通行与被剔除的置顶行提案（当前页的行用加载时的置顶位）；随批的提案读链之后重取本行一次",
+      ![plain3, bPinned.p].some((id) => gets.includes(`/api/memories/${id}`))
+        && gets.filter((u) => u === `/api/memories/${bPlain.p}`).length === 1
+        && gets.indexOf(`/api/memories/${bPlain.p}/versions`) < gets.indexOf(`/api/memories/${bPlain.p}`),
+      JSON.stringify(gets));
     // 取消后选中态保留（选择集在页面状态里）——再点一次并确认
     await rpage.click('button[data-batch="active"]');
     await rpage.waitForSelector("#lt-confirm[open]");
     await rpage.click("#lt-confirm [data-ok]");
     await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`), bPlain.p, { timeout: 15000 });
     const batchPost = posts.filter((p) => p.url === "/api/memories/status-batch").at(-1);
-    check("审核页：批量批准的请求体不含置顶行上的提案、其余提案带「期望未置顶」",
+    check("审核页：批量批准的请求体不含置顶行上的提案、其余提案带「期望未置顶」与逐行的提案内容版本（只列随批的提案）",
       !!batchPost && [...batchPost.body.ids].sort().join() === [plain3, bPlain.p].sort().join()
-        && batchPost.body.expected_target_pinned === false && batchPost.body.status === "active",
+        && batchPost.body.expected_target_pinned === false && batchPost.body.status === "active"
+        && batchPost.body.expected_proposal_versions?.[bPlain.p] === 0
+        && JSON.stringify(Object.keys(batchPost.body.expected_proposal_versions ?? {})) === JSON.stringify([bPlain.p])
+        && gets.includes(`/api/memories/${bPlain.p}/versions`),
       JSON.stringify(batchPost));
     // 重读后置顶行上的提案回到待审面（软等待：被应用了就是断言红，不截断后面的断言）
     const stayed = await rpage.waitForFunction((id) => !!document.querySelector(`button[data-status="active"][data-id="${id}"]`),
@@ -5181,7 +5413,7 @@ module.exports = async (ctx) => {
       rvStaleConf.text.includes("其中 1 条是在途提案") && !rvStaleConf.text.includes("不随批量批准") && rvStaleConf.danger === false,
       JSON.stringify(rvStaleConf));
     check("审核页：批量里确认期间目标被置顶 → 该条 stale、页面单独提示（恰一条）并重读（提案仍在途）",
-      rvStaleTips.length === 1 && /1 条的目标置顶状态已变化/.test(rvStaleTips[0] ?? "") && rvStaleTag
+      rvStaleTips.length === 1 && /1 条与确认时看到的不一致/.test(rvStaleTips[0] ?? "") && rvStaleTag
         && (await api(`/api/memories/${sCase.p}`)).json.status === "pending", JSON.stringify({ rvStaleTips, rvStaleTag }));
 
       // stale 与成功混合：一条 stale、一条成功 → stale 单独提示，成功的条数照样
@@ -5201,12 +5433,85 @@ module.exports = async (ctx) => {
       await rpage.waitForTimeout(400); // 两条提示若不同步连发，稳定后再取
       const mxTips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
       check("审核页：批量里一条 stale、一条成功 → stale 单独提示，成功的条数照样报数",
-        mxTips.length === 2 && mxTips.some((x) => /1 条的目标置顶状态已变化/.test(x))
+        mxTips.length === 2 && mxTips.some((x) => /1 条与确认时看到的不一致/.test(x))
           && mxTips.some((x) => /批量完成：1 条已处理/.test(x))
           && (await api(`/api/memories/${mxMate}`)).json.status === "active"
           && (await api(`/api/memories/${mxCase.p}`)).json.status === "pending",
         JSON.stringify({ mxConf, mxTips }));
 
+      // 提案内容版本的竞态：令牌在弹框之前读（令牌 0）、确认之前提案正文被 PATCH——
+      // 请求体仍带 0，服务端对该条答 stale，页面单独提示并重读（提案仍在途、目标未改写）
+      const pvB = await mkProposal("审核页 · 批量提案内容版本竞态目标", false);
+      await openReview([pvB.p]);
+      await select([pvB.p]);
+      const pvBPosts = posts.filter((x) => x.url === "/api/memories/status-batch").length;
+      // 令牌在这次点击里、弹框之前读；弹框开着时（不取消——取消再点会重读令牌）改提案正文，再确认
+      await rpage.click('button[data-batch="active"]');
+      await rpage.waitForSelector("#lt-confirm[open]");
+      const pvBConf = { text: await rpage.textContent("#lt-confirm .lt-confirm-text") };
+      await api(`/api/memories/${pvB.p}`, { method: "PATCH", body: JSON.stringify({ body: "审核页 · 批量确认之间被改过的提案内容，长度足够通过校验" }) });
+      await rpage.click("#lt-confirm [data-ok]");
+      await tipsNow();
+      await rpage.waitForTimeout(300);
+      const pvBTips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
+      const pvBPost = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
+      check("审核页：批量确认之间提案正文被改 → 请求体带弹框前读到的令牌 0、该条 stale、单独提示并重读（提案仍在途、目标未改写）",
+        pvBConf.text.includes("其中 1 条是在途提案")
+          && posts.filter((x) => x.url === "/api/memories/status-batch").length === pvBPosts + 1
+          && pvBPost?.body.expected_proposal_versions?.[pvB.p] === 0
+          && pvBTips.length === 1 && /1 条与确认时看到的不一致/.test(pvBTips[0] ?? "")
+          && (await api(`/api/memories/${pvB.p}`)).json.status === "pending"
+          && (await api(`/api/memories/${pvB.t}`)).json.body !== "审核页 · 批量确认之间被改过的提案内容，长度足够通过校验",
+        JSON.stringify({ pvBPost, pvBTips }));
+
+      // 随批提案的版本链读不到 → 整批不发、提示；两个批量按钮恢复可用；读恢复后照常
+      const tfB = await mkProposal("审核页 · 批量版本链读不到的目标", false);
+      await openReview([tfB.p]);
+      await select([tfB.p]);
+      const tfBVersions = `/api/memories/${tfB.p}/versions`;
+      allow4xx.add(tfBVersions); // 有意制造的 500：同上
+      const tfBUndo = await failNext(rpage, tfBVersions, 500, "probe");
+      const tfBPosts = posts.length;
+      await rpage.click('button[data-batch="active"]');
+      const tfBTip = await errTip();
+      await rpage.waitForTimeout(300);
+      const tfBDialogs = await rpage.$$eval("dialog[open]", (d) => d.length);
+      const tfBBtns = await rpage.$$eval('button[data-batch="active"]', (b) => !b[0].disabled);
+      tfBUndo();
+      allow4xx.delete(tfBVersions);
+      check("审核页：批量里提案的版本链读不到 → 整批不发（不出确认框、不发请求）、提示、按钮恢复",
+        /版本链读取失败/.test(tfBTip ?? "") && tfBDialogs === 0 && posts.length === tfBPosts && tfBBtns,
+        JSON.stringify({ tfBTip, tfBDialogs, posts: posts.length - tfBPosts, tfBBtns }));
+      if (tfBDialogs > 0) { // 红阶段的确认框：取消，不挡后面的流程
+        await rpage.click("#lt-confirm [data-cancel]");
+        await rpage.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+      }
+
+    // 页面加载之后随批的提案正文被改（点批量之前）：读链之后重取本行与加载时的行内容不同
+    // → 整批不发（不出确认框、不发请求）、提示、重读本页、两个批量按钮恢复；提案仍在途
+    const svB = await mkProposal("审核页 · 批量加载后被改的提案的目标", false);
+    await openReview([svB.p]);
+    await select([svB.p]);
+    const svBPatched = await api(`/api/memories/${svB.p}`, {
+      method: "PATCH", body: JSON.stringify({ body: "审核页 · 批量：页面加载之后被改过的提案内容，长度足够通过校验" }),
+    });
+    if (svBPatched.status >= 300) throw new Error("proposal patch failed " + svBPatched.status + " " + svBPatched.text);
+    const svBPosts = posts.length;
+    const svBListBefore = gets.filter((u) => u.startsWith("/api/memories?status=pending")).length;
+    await rpage.click('button[data-batch="active"]');
+    const svBTip = await errTip();
+    await rpage.waitForTimeout(300);
+    const svBDialogs = await rpage.$$eval("dialog[open]", (d) => d.length);
+    const svBBtns = await rpage.$$eval('button[data-batch="active"]', (b) => !b[0].disabled);
+    const svBReread = await until(() => gets.filter((u) => u.startsWith("/api/memories?status=pending")).length > svBListBefore, 15000);
+    check("审核页：批量里页面加载后被改的提案 → 整批不发（不出确认框、不发请求）、提示在你看到之后被改过、重读本页、按钮恢复",
+      /在你看到之后被改过/.test(svBTip ?? "") && svBDialogs === 0 && posts.length === svBPosts && svBReread && svBBtns
+        && (await api(`/api/memories/${svB.p}`)).json.status === "pending",
+      JSON.stringify({ svBTip, svBDialogs, posts: posts.length - svBPosts, svBReread, svBBtns }));
+    if (svBDialogs > 0) { // 红阶段的确认框：取消，不挡后面的流程
+      await rpage.click("#lt-confirm [data-cancel]");
+      await rpage.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    }
 
     // 选中的只有目标置顶的提案：不出确认框、直接提示、不发批量请求
     const onlyPinned = await mkProposal("审核页 · 仅置顶行提案的批量", true);
@@ -5317,9 +5622,12 @@ module.exports = async (ctx) => {
     check("审核页：跨页选中的置顶行提案也进知情确认——第一行报实际发出的条数、第二行只报实际随批的在途提案、第三行点明置顶行提案条数、转 danger",
     xConf.text.includes("将把选中的 2 条记忆置为启用") && xConf.text.includes("其中 1 条是在途提案")
         && xConf.text.includes("1 条的目标是置顶行，不随批量批准") && xConf.danger === true, JSON.stringify(xConf));
-    check("审核页：跨页批量只重取不在当前页的选中条目（当前页的行不回查）",
+    // 别页那条（置顶行提案，被剔除）只在批量前重取一次；当前页随批的提案读链之后重取本行一次
+    // （比对内容）；当前页的普通行不回查
+    check("审核页：跨页批量只重取不在当前页的选中条目与随批的提案（当前页的普通行不回查）",
       gets.filter((u) => u === `/api/memories/${xOld.p}`).length === 1
-        && !gets.includes(`/api/memories/${xNew.p}`) && !gets.includes(`/api/memories/${xPlain}`), JSON.stringify(gets));
+        && gets.filter((u) => u === `/api/memories/${xNew.p}`).length === 1
+        && !gets.includes(`/api/memories/${xPlain}`), JSON.stringify(gets));
     // 取消后选择态保留——再点一次并确认
     await rpage.click('button[data-batch="active"]');
     await rpage.waitForSelector("#lt-confirm[open]");
@@ -5327,9 +5635,11 @@ module.exports = async (ctx) => {
     await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
       xNew.p, { timeout: 15000 });
     const xPost = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
-    check("审核页：跨页批量的请求体不含别页的置顶行提案、其余提案带「期望未置顶」；别页那条仍在途、目标未被改写",
+    check("审核页：跨页批量的请求体不含别页的置顶行提案、其余提案带「期望未置顶」与提案内容版本；别页那条仍在途、目标未被改写",
       !!xPost && JSON.stringify([...xPost.body.ids].sort()) === JSON.stringify([xNew.p, xPlain].sort())
         && xPost.body.expected_target_pinned === false
+        && xPost.body.expected_proposal_versions?.[xNew.p] === 0
+        && JSON.stringify(Object.keys(xPost.body.expected_proposal_versions ?? {})) === JSON.stringify([xNew.p])
         && (await api(`/api/memories/${xOld.p}`)).json.status === "pending"
         && (await api(`/api/memories/${xOld.t}`)).json.body !== PROPOSAL_BODY
         && (await api(`/api/memories/${xNew.t}`)).json.body === PROPOSAL_BODY, JSON.stringify(xPost));
@@ -5362,6 +5672,7 @@ module.exports = async (ctx) => {
     && xConf2.text.includes("1 条的目标是置顶行，不随批量批准") && xConf2.danger === true
         && !!xPost2 && JSON.stringify(xPost2.body.ids) === JSON.stringify([xPlain2])
         && xPost2.body.expected_target_pinned === undefined
+        && xPost2.body.expected_proposal_versions === undefined
         && (await api(`/api/memories/${xOld.p}`)).json.status === "pending"
         && (await api(`/api/memories/${xOld.t}`)).json.body !== PROPOSAL_BODY,
       JSON.stringify({ xStill2, xConf2, xPost2 }));
@@ -5696,7 +6007,7 @@ module.exports = async (ctx) => {
         xStill5 && xYield.first !== null && /批准将改写目标/.test(xYield.first) && !/将把选中的/.test(xYield.first)
           && xYield.dialogs === 1 && xYield.after === xYield.first
           && JSON.stringify(xYield.status) === JSON.stringify([{ url: `/api/memories/${xYield.solo}/status`,
-            body: { status: "active", expected_target_pinned: false } }])
+            body: { status: "active", expected_target_pinned: false, expected_proposal_version: 0 } }])
           && xYield.batch === 0 && xYield.reopened === 0
           && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
         JSON.stringify(xYield));

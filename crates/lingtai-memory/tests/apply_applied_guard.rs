@@ -111,6 +111,7 @@ async fn a_revived_applied_proposal_is_not_approved_through_the_facade() {
             "human:bob",
             "ui: 批准",
             Some(false),
+            None,
         )
         .await
         .expect_err("带置顶期望键的批准同样被拒");

@@ -566,3 +566,160 @@ async fn non_pending_proposal_rows_take_the_generic_path() {
         "不算批准——目标未被改写"
     );
 }
+
+/// 批量面的提案内容版本前置条件：`expected_proposal_versions` 按 id 给（{id: 版本号}）——
+/// 审核之后被改过的提案带旧令牌逐条 `stale`（提案留 pending、目标不动）；同批没改过的提案带
+/// 0 照常应用；普通待审行在表里也不受影响；表里没有的提案条目不带前置条件（不带键的批准与
+/// 此前逐位相同）；负数 → 整批 400、零副作用（排在负数条目前的普通待审行也不落地）。
+#[tokio::test]
+async fn batch_carries_the_proposal_version_precondition_per_row() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let t_stale = make_target(
+        &app,
+        "批量版本前置条件·改过的提案目标的原始正文，长度足够通过校验",
+    )
+    .await;
+    let p_stale = make_proposal(&app, &t_stale, false).await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{p_stale}"),
+        r#"{"body":"批量版本前置条件·审核之后被改过的提案内容，长度足够通过校验"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "改提案正文 → 200");
+    let t_fresh = make_target(
+        &app,
+        "批量版本前置条件·没改过的提案目标的原始正文，长度足够通过校验",
+    )
+    .await;
+    let p_fresh = make_proposal(&app, &t_fresh, false).await;
+    let plain = add_pending(&lt, 1, "personal:default").await.remove(0);
+
+    // 改过的带旧令牌 → stale；没改过的带 0 → 应用；普通行在表里也照常 active
+    let v = batch_json(
+        &app,
+        &serde_json::json!({
+            "ids": [p_stale, plain, p_fresh],
+            "status": "active",
+            "expected_target_pinned": false,
+            "expected_proposal_versions": { &p_stale: 0, &p_fresh: 0, &plain: 0 },
+        }),
+    )
+    .await;
+    let r = result_of(&v, &p_stale);
+    assert_eq!(r["ok"], false, "改过的提案带旧令牌：{r}");
+    assert_eq!(
+        r["code"], "stale",
+        "版本前置条件判负的结构化码是 stale：{r}"
+    );
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since review: latest version is 1, expected 0"),
+        "文案点名提案与两个号：{r}"
+    );
+    assert_eq!(
+        result_of(&v, &plain)["ok"],
+        true,
+        "表里的普通行条目不生效：{}",
+        result_of(&v, &plain)
+    );
+    assert_eq!(
+        result_of(&v, &p_fresh)["ok"],
+        true,
+        "没改过的提案带 0 照常应用：{}",
+        result_of(&v, &p_fresh)
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p_stale)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Pending,
+        "改过的提案留 pending"
+    );
+    let target = lt.store.get_memory_quiet(&t_stale).await.unwrap().unwrap();
+    assert_eq!(
+        target.body, "批量版本前置条件·改过的提案目标的原始正文，长度足够通过校验",
+        "stale 的目标未被改写"
+    );
+    let target = lt.store.get_memory_quiet(&t_fresh).await.unwrap().unwrap();
+    assert_eq!(
+        target.body, "批量前置条件验证的提案修改内容，长度足够通过校验",
+        "没改过的提案已应用"
+    );
+
+    // 表里没有的提案条目不带前置条件：改过的提案不带令牌照常应用（目标拿到改过的正文）
+    let v = batch_json(
+        &app,
+        &serde_json::json!({
+            "ids": [p_stale],
+            "status": "active",
+            "expected_target_pinned": false,
+        }),
+    )
+    .await;
+    assert_eq!(
+        result_of(&v, &p_stale)["ok"],
+        true,
+        "不带令牌照常应用：{}",
+        result_of(&v, &p_stale)
+    );
+    let target = lt.store.get_memory_quiet(&t_stale).await.unwrap().unwrap();
+    assert_eq!(
+        target.body, "批量版本前置条件·审核之后被改过的提案内容，长度足够通过校验",
+        "目标拿到改过的正文"
+    );
+
+    // 负数 → 整批 400、零副作用（逐条答 invalid 会让前面的条目已经落地）。批里先放一条不在
+    // 表里的普通待审行——负数检查若被挪到逐条循环之后，它会先落地成 active
+    let t_neg = make_target(
+        &app,
+        "批量版本前置条件·负数令牌的原始正文，长度足够通过校验",
+    )
+    .await;
+    let p_neg = make_proposal(&app, &t_neg, false).await;
+    let plain_neg = add_pending(&lt, 1, "personal:default").await.remove(0);
+    let body = serde_json::json!({
+        "ids": [plain_neg, p_neg],
+        "status": "active",
+        "expected_proposal_versions": { &p_neg: -1 },
+    })
+    .to_string();
+    let resp = bearer(&app, BOOTSTRAP, "POST", "/api/memories/status-batch", &body).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "负数 → 整批 400");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        text.contains("must be a version number (>= 0), got -1"),
+        "{text}"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p_neg)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Pending,
+        "负数的批零副作用：提案留 pending"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&plain_neg)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Pending,
+        "负数的批零副作用：排在负数条目前的普通待审行也留 pending——检查在任何条目落地之前"
+    );
+}

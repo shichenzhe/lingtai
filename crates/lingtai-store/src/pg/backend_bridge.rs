@@ -168,9 +168,16 @@ impl StoreBackend for PgStore {
         actor: &str,
         reason: &str,
         expected_target_pinned: Option<bool>,
+        _expected_proposal_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
-        self.apply_memory_proposal(proposal_id, actor, reason, expected_target_pinned)
-            .await
+        self.apply_memory_proposal(
+            proposal_id,
+            actor,
+            reason,
+            expected_target_pinned,
+            _expected_proposal_version,
+        )
+        .await
     }
 
     async fn upsert_transcript_tristate_timed(

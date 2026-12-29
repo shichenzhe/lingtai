@@ -311,13 +311,16 @@ pub trait StoreBackend: Send + Sync {
 
     /// 批准提案：单事务改写目标并归档提案行，返回**更新后的目标行**；拒绝
     /// 形态（IllegalTransition / NotFound / Stale）与事务序见
-    /// docs/architecture.md §8.2。
+    /// docs/architecture.md §8.2。`expected_proposal_version` = 调用方声明的
+    /// 提案行链上最新快照号（审核时看到的内容版本）：PG 在提案行的行锁之内
+    /// 比对，不符 → Stale、什么都不写；负数 → Invalid；`None` 不比对。
     async fn apply_memory_proposal(
         &self,
         proposal_id: &str,
         actor: &str,
         reason: &str,
         expected_target_pinned: Option<bool>,
+        expected_proposal_version: Option<i64>,
     ) -> anyhow::Result<Memory>;
 
     /// transcript upsert 三态唯一形

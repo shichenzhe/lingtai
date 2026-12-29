@@ -719,13 +719,14 @@ impl PgStore {
     }
 
     /// 批准 apply：与 SQLite 版同一事务序、逐语义等价（双后端等价铁则；
-    /// 差异只在方言与锁形态）。
+    /// 差异只在方言与锁形态——锁序目标行 → 提案行，与 per-user purge 的多行 DELETE 同序）。
     pub(crate) async fn apply_memory_proposal(
         &self,
         proposal_id: &str,
         actor: &str,
         reason: &str,
         expected_target_pinned: Option<bool>,
+        expected_proposal_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
         let now = Utc::now();
         let mut tx = self
@@ -733,7 +734,22 @@ impl PgStore {
             .begin()
             .await
             .context("begin tx for apply_memory_proposal")?;
-        let proposal = fetch_memory_tx(&mut tx, proposal_id)
+        // 无锁读提案行一次，只为取它指向的目标 id；针对提案行的判定都在下面的带锁重读上做
+        let pointer = fetch_memory_tx(&mut tx, proposal_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {proposal_id}")))?;
+        let (_, target_id) = proposal_kind_of(&pointer.sources).ok_or_else(|| {
+            anyhow::Error::new(CoreError::IllegalTransition(format!(
+                "memory {proposal_id} carries no proposal pointer"
+            )))
+        })?;
+        // 事务的第一个取锁点是目标行（与改动前相同：快照步先锁目标行、归档步后锁提案行）；
+        // 目标行先于提案行入库，与 purge 按堆序逐行加锁同序。目标行缺失的 NotFound 延到
+        // 提案行侧的判定之后（缺失的行不占锁；拒绝次序与 SQLite 版一致）
+        let target = fetch_memory_tx_for_update(&mut tx, &target_id).await?;
+        // 带锁重读提案行：pending 检查、指针复核、已应用守卫、版本前置条件都用这一份——
+        // 并发批准在目标行上串行化，败者取到锁时读到的是胜者归档后的行，在 pending 检查处判负
+        let proposal = fetch_memory_tx_for_update(&mut tx, proposal_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("memory {proposal_id}")))?;
         if proposal.status != MemoryStatus::Pending {
@@ -743,21 +759,28 @@ impl PgStore {
             ))
             .into());
         }
-        let (kind, target_id) = proposal_kind_of(&proposal.sources).ok_or_else(|| {
+        let (kind, locked_target_id) = proposal_kind_of(&proposal.sources).ok_or_else(|| {
             anyhow::Error::new(CoreError::IllegalTransition(format!(
                 "memory {proposal_id} carries no proposal pointer"
             )))
         })?;
+        if locked_target_id != target_id {
+            return Err(CoreError::IllegalTransition(format!(
+                "memory {proposal_id} no longer points at target {target_id}"
+            ))
+            .into());
+        }
         // 已应用守卫：提案行的版本链上已有 apply 事务归档它时落的保留 reason 快照，就不再
-        // 批准——判在任何写入之前、不取锁（依据与并发双发的落点见 docs/architecture.md §8.2）
+        // 批准——判在任何写入之前（提案行的锁已取；依据见 docs/architecture.md §8.2）
         if chain_has_applied_snapshot(&mut tx, proposal_id).await? {
             return Err(
                 CoreError::IllegalTransition(applied_proposal_reapply_msg(proposal_id)).into(),
             );
         }
-        let target = fetch_memory_tx(&mut tx, &target_id)
-            .await?
-            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        // 提案内容版本前置条件：提案行的行锁之内读链上最新快照号比对（READ COMMITTED 下这句
+        // MAX 在取锁之后起算，看得到并发写者刚提交的快照）
+        check_proposal_version(&mut tx, proposal_id, expected_proposal_version).await?;
+        let target = target.ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
         // 同 scope 守卫：提案行只能作用于本 scope 的目标（合法提案行由
         // propose_* 恒落在目标同 scope；跨 scope 的是写面拒绝保留指针之前
         // 的存量伪造行，或目标 / 提案行事后被迁了 scope——批准权查的是
@@ -779,9 +802,9 @@ impl PgStore {
             ))
             .into());
         }
-        // 置顶前置条件（知情确认）：期望态与目标现值不符即拒——本读之后、
-        // UPDATE 之前目标被并发改了置顶位的窗口，由 UPDATE WHERE 的同款
-        // 条件关掉（0 行臂重读归因）
+        // 置顶前置条件（知情确认）：期望态与目标现值不符即拒——目标行已在行锁里（SQLite 版
+        // 在连接互斥内），本读到 UPDATE 之间不会被并发改置顶位；UPDATE WHERE 的同款
+        // 条件留作纵深防御（0 行臂重读归因）
         if let Some(expected) = expected_target_pinned
             && target.pinned != expected
         {
@@ -850,10 +873,10 @@ impl PgStore {
                 }
             }
         }
-        // 提案行归档：先快照后改（版本链账目完整）。归档守卫判负 = 提案
-        // 行已被并发事务应用归档（池化连接下 pending 前置校验与本次写之间
-        // 的 TOCTOU）→ 与重放同口径拒绝。保留 reason 的唯一写入点——走不受检
-        // 内核（受检入口对它拒写）。
+        // 提案行归档：先快照后改（版本链账目完整）。提案行自带锁重读起就在本事务的
+        // 行锁里，并发应用在 pending 检查处已判负——归档守卫是纵深防御（判负
+        // 与重放同口径拒绝）。保留 reason 的唯一写入点——走不受检内核（受检
+        // 入口对它拒写）。
         snapshot_old_version_unchecked(
             &mut tx,
             proposal_id,
@@ -1139,12 +1162,13 @@ pub(super) async fn fetch_memory_tx(
 }
 
 /// [`fetch_memory_tx`] 的带锁变体（`FOR UPDATE`，镜像
-/// [`snapshot_old_version`] 的锁形态）：propose 族对目标行的首读走
-/// 此形态——PG READ COMMITTED 下若无锁，两并发 propose 可同过 EXISTS
-/// 单开检查后各自 INSERT → 同目标双提案；行锁在 memory 行上串行化两
-/// 写方，败者阻塞至胜者提交后 EXISTS 必判中，恰一胜一败且与交错顺序
-/// 无关（store 单事务校验原子拒后者；SQLite 版由单连接
-/// 互斥天然保证）。
+/// [`snapshot_old_version`] 的锁形态）：propose 族对目标行的首读、apply 对
+/// 目标行与提案行的读走此形态——PG READ COMMITTED 下若无锁，两并发 propose 可
+/// 同过 EXISTS 单开检查后各自 INSERT → 同目标双提案；行锁在 memory 行上
+/// 串行化两写方，败者阻塞至胜者提交后 EXISTS 必判中，恰一胜一败且与交错
+/// 顺序无关（store 单事务校验原子拒后者；SQLite 版由单连接互斥天然保证）。
+/// apply 先锁目标行再锁提案行：并发批准在目标行上串行化，后到的带锁重读提案
+/// 行读到归档态、在 pending 检查处判负；随后的版本前置条件在提案行的行锁内比对。
 async fn fetch_memory_tx_for_update(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: &str,
@@ -1233,6 +1257,33 @@ async fn chain_has_applied_snapshot(
     .fetch_one(&mut **tx)
     .await
     .context("check applied snapshot in version chain")
+}
+
+/// 批准面的提案内容版本前置条件（apply 事务内、已应用守卫之后、目标读之前）：期望值 ≠
+/// 提案行链上最新快照号 → `Stale`；负数 → `Invalid`；`None` 不比对。调用方已持提案行的
+/// 行锁——比对与写入同一临界域（SQLite 版在连接互斥内读同一个数）。
+async fn check_proposal_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    proposal_id: &str,
+    expected: Option<i64>,
+) -> anyhow::Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if expected < 0 {
+        return Err(CoreError::Invalid(negative_proposal_version_msg(expected)).into());
+    }
+    let latest: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(version_no), 0) FROM memory_versions WHERE memory_id = $1",
+    )
+    .bind(proposal_id)
+    .fetch_one(&mut **tx)
+    .await
+    .context("latest proposal version")?;
+    if expected != latest {
+        return Err(CoreError::Stale(stale_proposal_msg(proposal_id, expected, latest)).into());
+    }
+    Ok(())
 }
 
 /// 受检的快照入口：保留 reason 是提案行「已应用」的事实源，只有 apply 事务写得到

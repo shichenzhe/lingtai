@@ -90,7 +90,7 @@ async fn pinned_survives_proposal_apply() {
             .await
             .unwrap();
         let applied = b
-            .apply_memory_proposal(&edit.id, "human:hjx", "approved", None)
+            .apply_memory_proposal(&edit.id, "human:hjx", "approved", None, None)
             .await
             .unwrap();
         assert_eq!(applied.body, "人审通过后改写的正文", "[{name}] edit 已应用");
@@ -106,7 +106,7 @@ async fn pinned_survives_proposal_apply() {
             .await
             .unwrap();
         let applied = b
-            .apply_memory_proposal(&deprecate.id, "human:hjx", "approved", None)
+            .apply_memory_proposal(&deprecate.id, "human:hjx", "approved", None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -345,7 +345,7 @@ async fn apply_precondition_checks_target_pinned() {
             .await
             .unwrap();
         let err = b
-            .apply_memory_proposal(&edit.id, "human:hjx", "approved", Some(true))
+            .apply_memory_proposal(&edit.id, "human:hjx", "approved", Some(true), None)
             .await
             .expect_err("期望不符应拒");
         assert!(
@@ -368,7 +368,7 @@ async fn apply_precondition_checks_target_pinned() {
 
         // 相符（期望未置顶 × 目标未置顶）→ 应用
         let applied = b
-            .apply_memory_proposal(&edit.id, "human:hjx", "approved", Some(false))
+            .apply_memory_proposal(&edit.id, "human:hjx", "approved", Some(false), None)
             .await
             .unwrap();
         assert_eq!(
@@ -387,7 +387,7 @@ async fn apply_precondition_checks_target_pinned() {
             .await
             .unwrap();
         let applied = b
-            .apply_memory_proposal(&edit2.id, "human:hjx", "approved", None)
+            .apply_memory_proposal(&edit2.id, "human:hjx", "approved", None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -402,7 +402,7 @@ async fn apply_precondition_checks_target_pinned() {
             .await
             .unwrap();
         let err = b
-            .apply_memory_proposal(&dep.id, "auto", "auto approved", Some(false))
+            .apply_memory_proposal(&dep.id, "auto", "auto approved", Some(false), None)
             .await
             .expect_err("置顶目标 × 期望未置顶应拒");
         assert!(
@@ -416,7 +416,7 @@ async fn apply_precondition_checks_target_pinned() {
             "[{name}] deprecate 提案仍 pending"
         );
         let applied = b
-            .apply_memory_proposal(&dep.id, "auto", "auto approved", Some(true))
+            .apply_memory_proposal(&dep.id, "auto", "auto approved", Some(true), None)
             .await
             .unwrap();
         assert_eq!(

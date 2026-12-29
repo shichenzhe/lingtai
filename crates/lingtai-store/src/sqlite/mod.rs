@@ -26,7 +26,8 @@ use lingtai_types::model::{
     ConflictKind, ConflictRecord, ConflictResolution, ConflictStatus, CoreError,
     DEPRECATE_PROPOSAL_POINTER_PREFIX, EDIT_PROPOSAL_POINTER_PREFIX, HandoffRecord, HandoffStatus,
     Memory, MemoryStatus, MemoryType, NewConflict, NewEvent, NewHandoff, NewMemory, NewTranscript,
-    ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory, proposal_kind_of,
+    ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory,
+    negative_proposal_version_msg, proposal_kind_of,
 };
 
 /// 当前 schema 版本（`PRAGMA user_version`）。两后端**独立计数**
@@ -290,5 +291,5 @@ mod webhooks;
 pub(crate) use memories::{
     SnapshotRow, Snapshoted, applied_proposal_final_msg, applied_proposal_reapply_msg,
     cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json, parse_snapshot_full,
-    stale_pinned_msg, stale_rollback_msg,
+    stale_pinned_msg, stale_proposal_msg, stale_rollback_msg,
 };

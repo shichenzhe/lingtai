@@ -110,21 +110,70 @@ export const targetPinnedTag = (m) => m.proposal_kind && m.proposal_target_pinne
    键。stale() 为真（重取期间已有弹框开着，或本次点击已被更新的一次取代）
    → 回 null，调用方直接作废：确认框是单实例，叠着开会让一次确认推动多份动作。
    这份快照与文案在重取之后的同一段同步代码里定下来——确认期间的任何重读
-   都改不了请求体，用户看到的与声明的一致。 */
-export async function proposalApproval({ id, m, stale }) {
+   都改不了请求体，用户看到的与声明的一致。
+   提案内容版本的令牌（expected_proposal_version）：批准的就是审核时看到的那份内容——
+   详情页有版本链，调用方经 version 传页面上的链上最新快照号（取自审核时看到的页面
+   数据）；审核页的行 DTO 没有版本号，不传 version 时这里读一次版本链（静默读、不触
+   recency），先读链、后重取本行：两次读之间落进的一次写只会让令牌过期（409 → 重读），
+   凑不出「旧行 + 新令牌」。链读不到 → 回 { failed: true }：调用方不批准——不带令牌发
+   出去等于静默丢掉保护。
+   fromList（审核页形态）：m 是列表加载时的行、令牌是点击时读的——列表加载到点击之间
+   提案被改过只有重取本行能发现：重取不到 → { failed: true }，重取到的行与 m 的内容
+   字段不同 → { changed: true }（审核人看到的已过期），调用方都不批准。详情页不传：
+   它的令牌锚在页面加载上，服务端对页面加载之后的改动答 409。 */
+export async function proposalApproval({ id, m, stale, version, fromList = false }) {
+  let latest = version;
+  if (latest === undefined) {
+    const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => null);
+    if (stale()) return null;
+    if (!Array.isArray(vers)) return { failed: true };
+    latest = latestVersionOf(vers);
+  }
   const now = await api(`/api/memories/${encodeURIComponent(id)}`).catch(() => null);
   if (stale()) return null;
+  if (fromList) {
+    if (!now) return { failed: true };
+    if (!sameRowSeen(now, m)) return { changed: true };
+  }
   const target = m.proposal_target;
   const pinned = now?.proposal_target_pinned !== undefined
     ? now.proposal_target_pinned === true : m.proposal_target_pinned === true;
   const body = proposalTip(m, target);
   return {
-    expected: { expected_target_pinned: pinned },
+    expected: { expected_target_pinned: pinned, expected_proposal_version: latest },
     pinned,
     body: pinned ? `${body}\n${t("rev.pinned.target.tip", { id: target })}` : body,
     danger: pinned,
     okText: t("rev.st.approve.ok"),
   };
+}
+
+/* 一条版本链（versions DTO 数组）上的最新快照号：空链是 0。批准的令牌与详情页回滚的
+   令牌同口径。 */
+export const latestVersionOf = (vers) => vers.reduce((mx, x) => Math.max(mx, x.version_no), 0);
+
+/* 两份行 DTO 是不是「审核时看到的同一份」：内容字段 + modified_at（每一次写都刷新它）
+   逐键相等才算；任一缺失不算。批准面的比对用（列表行 vs 弹框前重取的本行）。 */
+const SEEN_KEYS = ["type", "scope", "title", "body", "confidence", "status", "modified_at", "pinned"];
+export const sameRowSeen = (a, b) => !!a && !!b
+  && SEEN_KEYS.every((k) => a[k] === b[k]) && JSON.stringify(a.tags ?? []) === JSON.stringify(b.tags ?? []);
+
+/* 有上限的并行映射：同时最多 limit 个 fn 在跑，结果按 items 的次序回；fn 抛出的第一个
+   错在全部落地后照抛（已起的照跑完）。批量前的逐条读取用——上百条同时打出去会把浏览器
+   的连接池与服务的池都占满。 */
+export async function mapLimited(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  let firstErr;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      try { out[i] = await fn(items[i], i); } catch (e) { firstErr ??= e; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (firstErr) throw firstErr;
+  return out;
 }
 
 /* 加载失败的空态：没有错误对象（URL 没带定位参数、或读成功却没有行）与读答 404 →「未找到」，那一句由页面用静态键引用

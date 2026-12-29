@@ -367,6 +367,12 @@ pub fn proposal_approval_of(row: &Memory, target: &MemoryStatus) -> Option<Propo
     proposal_kind_of(&row.sources).map(|(kind, _)| kind)
 }
 
+/// 批准在途提案的版本前置条件里负数的拒写文案（协议层英文）：服务层与 store
+/// 同一句——负数不是任何调用方「看到过」的版本号，答 `Invalid` 而不是 `Stale`。
+pub fn negative_proposal_version_msg(expected: i64) -> String {
+    format!("expected_proposal_version must be a version number (>= 0), got {expected}")
+}
+
 /// 是否提案行（目标行嵌套提案检查与门面批准分支共用）。
 pub fn is_proposal_memory(sources: &[String]) -> bool {
     proposal_kind_of(sources).is_some()

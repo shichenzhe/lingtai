@@ -249,8 +249,9 @@ impl Lingtai {
         self.mem_svc().set_status(id, status, actor, reason).await
     }
 
-    /// [`Self::set_status`] 的知情确认形态：带期望目标置顶态批准在途提案
-    /// （apply 事务内不符 → `CoreError::Stale`，REST 409）。
+    /// [`Self::set_status`] 的知情确认形态：批准在途提案时带期望目标置顶态与期望
+    /// 提案内容版本（提案行链上最新快照号）——apply 事务内任一不符 →
+    /// `CoreError::Stale`（REST 409）；版本负数 `Invalid`。
     pub async fn set_status_with_expectation(
         &self,
         id: &str,
@@ -258,9 +259,17 @@ impl Lingtai {
         actor: &str,
         reason: &str,
         expected_target_pinned: Option<bool>,
+        expected_proposal_version: Option<i64>,
     ) -> Result<Memory> {
         self.mem_svc()
-            .set_status_with_expectation(id, status, actor, reason, expected_target_pinned)
+            .set_status_with_expectation(
+                id,
+                status,
+                actor,
+                reason,
+                expected_target_pinned,
+                expected_proposal_version,
+            )
             .await
     }
 
@@ -395,6 +404,9 @@ impl Lingtai {
         };
         // 应用带「期望目标未置顶」：域门槛在判定前判过，判定器调用期间
         // 目标被人工置顶 → Stale → 落下方 Err 臂留 pending
+        // 自动审不带提案内容版本（`None` = 不比对，行为不变）：人工批准的令牌取自
+        // 审核时看到的版本链，自动审没有这份「看到的链」——判定器读到提案行与应用
+        // 之间的窗口不由这个键盖
         match self
             .set_status_with_expectation(
                 &proposal.id,
@@ -402,6 +414,7 @@ impl Lingtai {
                 "auto",
                 &reason,
                 Some(false),
+                None,
             )
             .await
         {

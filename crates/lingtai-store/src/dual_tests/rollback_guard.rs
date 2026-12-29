@@ -42,7 +42,7 @@ async fn applied_proposal(b: &dyn StoreBackend) -> (Memory, Memory) {
         .await
         .unwrap();
     let target = b
-        .apply_memory_proposal(&p.id, "human:rev", EDIT_PROPOSAL_APPLY, None)
+        .apply_memory_proposal(&p.id, "human:rev", EDIT_PROPOSAL_APPLY, None, None)
         .await
         .unwrap();
     (p, target)
@@ -212,7 +212,7 @@ async fn an_applied_deprecation_proposal_is_final_too() {
             .await
             .unwrap();
         let target = b
-            .apply_memory_proposal(&p.id, "human:rev", DEPRECATE_PROPOSAL_APPLY, None)
+            .apply_memory_proposal(&p.id, "human:rev", DEPRECATE_PROPOSAL_APPLY, None, None)
             .await
             .unwrap();
         assert_eq!(

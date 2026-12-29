@@ -301,13 +301,20 @@ impl StoreBackend for SqliteStore {
         actor: &str,
         reason: &str,
         expected_target_pinned: Option<bool>,
+        _expected_proposal_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
         let store = self.clone();
         let proposal_id = proposal_id.to_string();
         let actor = actor.to_string();
         let reason = reason.to_string();
         on_blocking_pool(move || {
-            store.apply_memory_proposal(&proposal_id, &actor, &reason, expected_target_pinned)
+            store.apply_memory_proposal(
+                &proposal_id,
+                &actor,
+                &reason,
+                expected_target_pinned,
+                _expected_proposal_version,
+            )
         })
         .await
     }

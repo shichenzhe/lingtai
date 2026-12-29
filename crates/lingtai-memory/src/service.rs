@@ -11,7 +11,8 @@ use lingtai_store::backend::VersionRow;
 use lingtai_types::model::{
     ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
     NewEvent, NewMemory, ProposalKind, ProposalPatch, is_reserved_proposal_pointer,
-    proposal_approval_of, reserved_proposal_pointer, reserved_proposal_pointer_msg,
+    negative_proposal_version_msg, proposal_approval_of, reserved_proposal_pointer,
+    reserved_proposal_pointer_msg,
 };
 use lingtai_types::reasons;
 
@@ -233,13 +234,15 @@ impl<'a> MemoryService<'a> {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
-        self.set_status_with_expectation(id, status, actor, reason, None)
+        self.set_status_with_expectation(id, status, actor, reason, None, None)
             .await
     }
 
     /// [`Self::set_status`] 的知情确认形态：批准在途提案时带「期望目标
-    /// 置顶态」——apply 事务内不符答 `Stale`（REST 409），提案与目标都
-    /// 不动。期望只对批准在途提案有对象：其余路径带期望 → `Invalid`。
+    /// 置顶态」与「期望提案内容版本」（调用方声明的提案行链上最新快照号）
+    /// ——apply 事务内不符答 `Stale`（REST 409），提案与目标都不动；版本
+    /// 负数 → `Invalid`。两个期望只对批准在途提案有对象：其余路径带任一
+    /// → `Invalid`。
     pub async fn set_status_with_expectation(
         &self,
         id: &str,
@@ -247,7 +250,15 @@ impl<'a> MemoryService<'a> {
         actor: &str,
         reason: &str,
         expected_target_pinned: Option<bool>,
+        expected_proposal_version: Option<i64>,
     ) -> Result<Memory> {
+        // 负数不是任何调用方「看到过」的版本号：请求写错了，不是视图过期——答 Invalid，
+        // 不让它落进比对里变成 Stale
+        if let Some(expected) = expected_proposal_version
+            && expected < 0
+        {
+            return Err(CoreError::Invalid(negative_proposal_version_msg(expected)).into());
+        }
         // 提案批准流单点：pending 提案行 × target=Active → 单事务 apply
         // （返回目标行）；其余转换走既有路径。判定单源 proposal_approval_of
         // （REST 批量面据同一函数决定期望键对哪一条生效）；目标非 Active 时
@@ -263,7 +274,13 @@ impl<'a> MemoryService<'a> {
             let mem = self
                 .store
                 .memories()
-                .apply_memory_proposal(id, actor, apply_reason, expected_target_pinned)
+                .apply_memory_proposal(
+                    id,
+                    actor,
+                    apply_reason,
+                    expected_target_pinned,
+                    expected_proposal_version,
+                )
                 .await?;
             // `target_pinned`：应用时目标已置顶——true 只出自带键的知情批准
             // （自动审恒带「期望未置顶」，进不到置顶目标上的应用），不以 actor 为准。
@@ -298,6 +315,12 @@ impl<'a> MemoryService<'a> {
         if expected_target_pinned.is_some() {
             return Err(CoreError::Invalid(
                 "expected_target_pinned applies only to approving a pending proposal".into(),
+            )
+            .into());
+        }
+        if expected_proposal_version.is_some() {
+            return Err(CoreError::Invalid(
+                "expected_proposal_version applies only to approving a pending proposal".into(),
             )
             .into());
         }

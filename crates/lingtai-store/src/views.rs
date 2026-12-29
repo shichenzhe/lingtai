@@ -336,9 +336,16 @@ impl MemoriesRef<'_> {
         actor: &str,
         reason: &str,
         expected_target_pinned: Option<bool>,
+        _expected_proposal_version: Option<i64>,
     ) -> anyhow::Result<Memory> {
         self.inner
-            .apply_memory_proposal(proposal_id, actor, reason, expected_target_pinned)
+            .apply_memory_proposal(
+                proposal_id,
+                actor,
+                reason,
+                expected_target_pinned,
+                _expected_proposal_version,
+            )
             .await
     }
 
