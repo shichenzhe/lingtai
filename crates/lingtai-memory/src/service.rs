@@ -22,6 +22,19 @@ use crate::events::{
 };
 use crate::hooks::WriteHooks;
 
+/// store 单开互斥判负的文案标记：两后端 `propose_memory_*` 答 `an open proposal
+/// already exists for memory <id>`，REST 的 409 判定认同一句。
+const OPEN_PROPOSAL_CONFLICT_MARK: &str = "an open proposal already exists";
+
+/// 在席提案行已应用时的互斥文案：前半句与 store 的互斥文案逐字相同，冒号后点名
+/// 提案行、说明它已应用、给出路（去审核队列归档后再提）。
+fn applied_open_proposal_msg(target_id: &str, proposal_id: &str) -> String {
+    format!(
+        "{OPEN_PROPOSAL_CONFLICT_MARK} for memory {target_id}: proposal {proposal_id} was already \
+         applied — archive it in the review queue before proposing again"
+    )
+}
+
 /// 用户写入面自动审策略（governance auto_approve，缺省关 = opt-in）。
 /// serve 从 `[governance]` 配置构建注入 [`MemoryService::add_reviewed`]；
 /// dream/promote/capture 各有自身路由语义，不消费本策略。
@@ -392,11 +405,15 @@ impl<'a> MemoryService<'a> {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
-        let proposal = self
+        let proposal = match self
             .store
             .memories()
             .propose_memory_edit(target_id, patch)
-            .await?;
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return Err(self.open_conflict(target_id, e).await),
+        };
         self.audit_event(
             EVENT_MEMORY_EDIT_PROPOSED,
             actor,
@@ -415,11 +432,15 @@ impl<'a> MemoryService<'a> {
         reason: &str,
         actor: &str,
     ) -> Result<Memory> {
-        let proposal = self
+        let proposal = match self
             .store
             .memories()
             .propose_memory_deprecation(target_id, reason)
-            .await?;
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return Err(self.open_conflict(target_id, e).await),
+        };
         self.audit_event(
             EVENT_MEMORY_DEPRECATE_PROPOSED,
             actor,
@@ -429,6 +450,30 @@ impl<'a> MemoryService<'a> {
         )
         .await;
         Ok(proposal)
+    }
+
+    /// 单开互斥判负时的出路文案：在席提案行已应用过（复活的行仍占着互斥位）就把 store 的
+    /// 互斥文案换成带出路的句子——前半句逐字不变（REST 据它认互斥），后半句点名提案行、给出路
+    /// （MCP 没有驳回工具，agent 只能从这句读到出路）；不在席或没应用过上抛原错误，查在席行失败只 warn。
+    async fn open_conflict(&self, target_id: &str, e: anyhow::Error) -> anyhow::Error {
+        let is_mutex = matches!(
+            e.downcast_ref::<CoreError>(),
+            Some(CoreError::Invalid(m)) if m.contains(OPEN_PROPOSAL_CONFLICT_MARK)
+        );
+        if !is_mutex {
+            return e;
+        }
+        match crate::proposal_state::open_proposal_on(&self.store, target_id).await {
+            Ok(Some(crate::OpenProposal { id, applied: true })) => {
+                CoreError::Invalid(applied_open_proposal_msg(target_id, &id)).into()
+            }
+            Ok(_) => e,
+            Err(lookup) => {
+                tracing::warn!(target_id, error = %lookup,
+                    "open proposal lookup failed; answering the plain mutex conflict");
+                e
+            }
+        }
     }
 
     /// 设置 dream run 上下文（scheduler 轮首）：此后经 [`Self::append_event`]

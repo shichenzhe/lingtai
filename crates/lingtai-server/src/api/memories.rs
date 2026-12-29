@@ -388,10 +388,9 @@ pub(super) async fn edit_proposal(
     }
 }
 
-/// 提案互斥冲突响应（批 15b A4b）：store 单开检查判负的 Invalid 升
-/// **409**（资源状态冲突——目标已有在席提案，非调用方输入错误），
-/// body 加 `existing_proposal_id`（前端可跳转该提案行）；其余错误走
-/// 通用 [`error_response`]（400/404/500 语义不变）。
+/// 提案互斥冲突响应：store 单开检查判负的 Invalid 升 **409**（资源状态冲突——目标已有在席
+/// 提案，非输入错误），body 加 `existing_proposal_id`；在席行已应用过（复活的行占位，文案已
+/// 给出路）再加 additive 键 `existing_proposal_applied: true`，判定走 [`Lingtai::open_proposal_on`]；其余走 [`error_response`]。
 async fn proposal_conflict_response(
     st: &Arc<AppState>,
     target_id: &str,
@@ -401,16 +400,13 @@ async fn proposal_conflict_response(
     if !is_mutex {
         return error_response(e);
     }
-    let existing = st
-        .lt
-        .store
-        .open_proposal_for(target_id)
-        .await
-        .ok()
-        .flatten();
+    let existing = st.lt.open_proposal_on(target_id).await.ok().flatten();
     let mut body = serde_json::json!({ "error": e.to_string() });
-    if let Some(pid) = existing {
-        body["existing_proposal_id"] = serde_json::json!(pid);
+    if let Some(p) = existing {
+        body["existing_proposal_id"] = serde_json::json!(p.id);
+        if p.applied {
+            body["existing_proposal_applied"] = serde_json::json!(true);
+        }
     }
     (StatusCode::CONFLICT, Json(body)).into_response()
 }
@@ -659,9 +655,11 @@ pub(super) async fn ack_memory(
 }
 
 /// GET /api/memories/{id}/versions：[{version_no, actor, reason, at,
-/// snapshot}] 升序。snapshot（M111/R7-G additive）= 该版本旧态全文的
+/// snapshot, proposal_applied}] 升序。snapshot（M111/R7-G additive）= 该版本旧态全文的
 /// 结构化投影（title/body/type/scope/confidence/status/tags 解析自
-/// 版本表 snapshot JSON；解析失败 → null 显式降级，不炸整个列表）。
+/// 版本表 snapshot JSON；解析失败 → null 显式降级，不炸整个列表）；
+/// `proposal_applied` = 这条快照是不是 apply 事务归档提案行时落的保留 reason
+/// 快照（提案行「已应用」的事实源——前端据这个结构化键判，`reason` 留作展示）。
 /// reader 按条目 scope 精确判；未知 id → 200 []（现状保持——
 /// 角色检查只在条目在场时发生）。
 #[derive(serde::Serialize)]
@@ -671,6 +669,7 @@ struct VersionDto {
     reason: Option<String>,
     at: String,
     snapshot: serde_json::Value,
+    proposal_applied: bool,
 }
 
 pub(super) async fn versions(
@@ -696,6 +695,8 @@ pub(super) async fn versions(
             .await?
             .into_iter()
             .map(|(version_no, actor, reason, at, snapshot)| VersionDto {
+                // 结构化键按 types 的保留 reason 常量算（服务层单点）——前端不再比对字面
+                proposal_applied: lingtai_memory::is_applied_snapshot(reason.as_deref()),
                 version_no,
                 actor,
                 reason,

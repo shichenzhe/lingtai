@@ -4,7 +4,7 @@
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
 //        （归档行的「恢复」——归档行转启用是必答 422 的死路，复活正门是版本链回滚；
 //        请求带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, PROPOSAL_APPLIED_REASON, proposalEndTag, emptyState, refetchOnReturn } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, proposalEndTag, emptyState, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -345,11 +345,12 @@ function proposalHeadTags(m, vers) {
 
 // 归档的提案行是否已应用：版本链里有一条应用归档快照就是——看的是链上
 // 有没有，不是最新一条（之后的置顶 / 编辑各落一条新快照，按最新一条判会
-// 翻回「未应用」并重新给出恢复入口）；版本链为空（含取数失败降级）判不出
-// → null
+// 翻回「未应用」并重新给出恢复入口）；读的是 versions DTO 的结构化键
+// proposal_applied（服务端按保留 reason 算，这里不认字面）；版本链为空
+// （含取数失败降级）判不出 → null
 function proposalApplied(vers) {
   if (!vers.length) return null;
-  return vers.some((x) => x.reason === PROPOSAL_APPLIED_REASON);
+  return vers.some((x) => x.proposal_applied === true);
 }
 
 // 归档行的恢复目标：新在前第一条快照状态在场且不是归档态的版本——回滚到它

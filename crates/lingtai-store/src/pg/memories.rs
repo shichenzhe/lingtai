@@ -859,8 +859,9 @@ impl PgStore {
         }
         // 提案行归档：先快照后改（版本链账目完整）。归档守卫判负 = 提案
         // 行已被并发事务应用归档（池化连接下 pending 前置校验与本次写之间
-        // 的 TOCTOU）→ 与重放同口径拒绝。
-        snapshot_old_version(
+        // 的 TOCTOU）→ 与重放同口径拒绝。保留 reason 的唯一写入点——走不受检
+        // 内核（受检入口对它拒写）。
+        snapshot_old_version_unchecked(
             &mut tx,
             proposal_id,
             actor,
@@ -1241,10 +1242,26 @@ async fn chain_has_applied_snapshot(
     .context("check applied snapshot in version chain")
 }
 
-/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。
+/// 受检的快照入口：保留 reason 是提案行「已应用」的事实源，只有 apply 事务写得到
+/// ——通用写面（更新 / 状态翻转 / 回滚 / 矛盾裁决）带上它即拒（`Invalid`，与服务层
+/// 守卫同文案），行与版本链不动；apply 尾段走不受检内核 [`snapshot_old_version_unchecked`]。
+pub(super) async fn snapshot_old_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: &str,
+    actor: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Snapshoted> {
+    if reason == lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED {
+        return Err(CoreError::Invalid(lingtai_types::reasons::reserved_reason_msg(reason)).into());
+    }
+    snapshot_old_version_unchecked(tx, id, actor, reason, now).await
+}
+
+/// 不受检的快照内核：调用方只有本文件的受检入口与 apply 事务尾段。
 /// 行读取带 `FOR UPDATE`：写方在 memory 行上串行化，杜绝池化连接下 version_no 的
 /// 并发双发（SQLite 版由单连接互斥天然保证）；返回值见 [`Snapshoted`]。
-pub(super) async fn snapshot_old_version(
+async fn snapshot_old_version_unchecked(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: &str,
     actor: &str,

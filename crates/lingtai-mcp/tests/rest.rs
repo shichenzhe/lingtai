@@ -2892,3 +2892,90 @@ async fn rest_memory_add_rejects_reserved_pointer_in_tool_layer() -> anyhow::Res
     server.verify().await;
     Ok(())
 }
+
+/// 网关形态的提案互斥出路：上游（serve）对占着互斥位的已应用提案行答 409、正文带
+/// `existing_proposal_applied: true` 与出路句时，网关对非 2xx「带出上游状态与整个正文」把整句
+/// 原样送到 agent 手里（agent 走的就是这条路、没有 REST 入口——出路句在服务层拼，网关不解释
+/// 正文，这里钉的是透传）；`memory_edit` / `memory_deprecate` 两段同款。
+#[tokio::test]
+async fn rest_proposals_carry_the_upstream_way_out_in_the_tool_error() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    let (target, pid) = ("01AAAAAAAAAAAAAAAAAAAAAAAA", "01BBBBBBBBBBBBBBBBBBBBBBBB");
+    let way_out = format!(
+        "an open proposal already exists for memory {target}: proposal {pid} was already applied — \
+         archive it in the review queue before proposing again"
+    );
+    let conflict = serde_json::json!({
+        "error": format!("invalid: {way_out}"),
+        "existing_proposal_id": pid,
+        "existing_proposal_applied": true,
+    });
+    // memory_edit → POST /api/memories/{target}/edit-proposal（上游 409）
+    Mock::given(method("POST"))
+        .and(path(format!("/api/memories/{target}/edit-proposal")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(conflict.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_deprecate → POST /api/memories/{target}/deprecate-proposal（上游 409 同款）
+    Mock::given(method("POST"))
+        .and(path(format!("/api/memories/{target}/deprecate-proposal")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(conflict))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let backend = Arc::new(RestBackend {
+        base: reqwest::Url::parse(&server.uri())?,
+        auth_token: None,
+        timeout: None,
+    });
+    let ms = MemServer::new(backend, "personal:default");
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        ms.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+    for (tool, args) in [
+        (
+            "memory_edit",
+            serde_json::json!({ "id": target, "body": "网关形态的提案修改正文。" }),
+        ),
+        (
+            "memory_deprecate",
+            serde_json::json!({ "id": target, "reason": "网关形态的下线理由。" }),
+        ),
+    ] {
+        let err = match client
+            .call_tool(
+                CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+        {
+            Err(rmcp::ServiceError::McpError(e)) => e,
+            Err(other) => panic!("{tool} 须是工具错，实际：{other}"),
+            Ok(_) => panic!("{tool} 上游 409 须报工具错"),
+        };
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INTERNAL_ERROR,
+            "{tool} 网关形态把上游非 2xx 包成 internal_error：{err}"
+        );
+        let msg = &err.message;
+        assert!(
+            msg.contains("409") && msg.contains(&format!("proposal {pid} was already applied")),
+            "{tool} 消息带上游状态与出路句：{msg}"
+        );
+        assert!(
+            msg.contains("archive it in the review queue before proposing again")
+                && msg.contains("existing_proposal_applied"),
+            "{tool} 整个 409 正文都在消息里（additive 键在内）：{msg}"
+        );
+    }
+
+    client.cancel().await?;
+    server_handle.await??;
+    server.verify().await;
+    Ok(())
+}

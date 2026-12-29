@@ -234,6 +234,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 - (d) title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）。
 - (e) 换 `--path` 根即换 `rel`，等于铸造新键新条目——幂等以同根重跑为前提。
 - (f) mirror 格式的四个可选时间键经 `expires_at` / `trigger_at` / `fired_at` / `occurred_at` 上送：给了即设（服务端归一），没给则 update 时保旧值；置顶位同款往返——`pinned: true` → 置顶、`pinned: false` → 取消、没给则 update 时保旧值（新行取 false）。组内一处不对称：空的 `trigger_at` / `fired_at` 视同没给，而空的或畸形的 `occurred_at` 答 400（调用方明说了的值不会被静默丢弃）。与 (b) 同理，它们只随 body 有变的请求发出——只改这几个键同样走「先下线再重导」。
+- (g) 导入不读 `status`：导出件里的非启用行（待审 / 冲突 / 已归档，含已归档的提案行）经导入一律成为不带提案指针的普通记忆，不保留导出件里的状态（新建时按导入通道自己的口径落状态：缺省启用态，目标 scope 命中 `[governance] require_approval` 时落待审）；版本链与「已应用」标记不随导出走（导出是内容镜像，`memory_versions` 整表不导出，不只这一位）。
 - **安全网**：版本链回滚 + source 前缀批量下线；配置了 governance `require_approval` 的写入仍按需拦。
 
 ## 7. 双向闭环

@@ -4209,9 +4209,10 @@ module.exports = async (ctx) => {
       const rvHead = await head();
       check("已应用守卫：夹具——提案行的状态列回到待审、指针还在，链上留着应用快照与一条归档态的回滚快照",
         rvRow.status === "pending" && rvRow.proposal_kind === "edit" && rvChain.length === 2
-          && rvChain[0].reason === "proposal applied" && rvChain[0].snapshot?.status === "pending"
+          && rvChain[0].proposal_applied === true && rvChain[1].proposal_applied === false
+          && rvChain[0].snapshot?.status === "pending"
           && rvChain[1].snapshot?.status === "archived",
-        JSON.stringify({ status: rvRow.status, chain: rvChain.map((x) => [x.reason, x.snapshot?.status]) }));
+        JSON.stringify({ status: rvRow.status, chain: rvChain.map((x) => [x.reason, x.proposal_applied, x.snapshot?.status]) }));
       // 「恢复」入口只在归档态出，对 pending 行恒真——不在这条里断言；它不出由上面「归档面：恢复后
       // 提案行回到待审……不再有「恢复」」那条覆盖
       check("已应用守卫：状态列回到待审的已应用提案行不出「批准启用」",

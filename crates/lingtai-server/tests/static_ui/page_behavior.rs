@@ -3,32 +3,15 @@
 
 use super::support::{blank_js_comments, i18n_src};
 
-/// 归档面的前后端常量同源、死路退役：「已应用」的前端常量须与
-/// `lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED` 逐字一致；归档行的「启用」
-///（必答 422）不再出现在详情页与文案表里，入口是「恢复」（发既有的回滚端点）。
+/// 归档面的「已应用」按结构化键判、死路退役：详情页读 versions DTO 的 `proposal_applied` 键
+///（服务端按 types 的保留 reason 常量算），前端不再导出、也不再比对那个字面；归档行的
+///「启用」（必答 422）不再出现在详情页与文案表里，入口是「恢复」（发既有的回滚端点）。
 #[test]
 fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
-    let reasons =
-        std::fs::read_to_string("../lingtai-types/src/reasons.rs").expect("reasons.rs readable");
-    // marker 之后第一个双引号串
-    let quoted_after = |src: &str, marker: &str| -> String {
-        let at = src
-            .find(marker)
-            .unwrap_or_else(|| panic!("缺标记 {marker:?}"));
-        let rest = &src[at..];
-        let start = rest.find('"').expect("标记后应有双引号串") + 1;
-        rest[start..start + rest[start..].find('"').expect("串未闭合")].to_string()
-    };
-    let front = quoted_after(&common, "export const PROPOSAL_APPLIED_REASON = ");
-    let back = quoted_after(&reasons, "pub const PROPOSAL_ROW_ARCHIVED: &str = ");
-    assert_eq!(
-        front, back,
-        "前端判「已应用」的 reason 须与 types 常量逐字一致"
-    );
-    assert_eq!(
-        back, "proposal applied",
-        "存量版本链里的字面量——改值即读不出已应用的提案行"
+    assert!(
+        !common.contains("PROPOSAL_APPLIED_REASON"),
+        "common.js 不再导出保留 reason 的字面常量——判「已应用」读 DTO 的结构化键"
     );
 
     let detail =
@@ -45,16 +28,27 @@ fn archived_rows_restore_via_rollback_and_share_the_applied_reason() {
     );
     // 「已应用」看的是链上有没有应用快照，不是最新一条：已应用的提案行是归档行，
     // 详情页的置顶与编辑按钮对归档行也在、每次都落一条新快照——按最新一条判会
-    // 把它翻回「未应用」并重新给出恢复入口
+    // 把它翻回「未应用」并重新给出恢复入口。读的是 DTO 的结构化键：前端不认
+    // 保留 reason 的字面（reason 留在 DTO 里只作展示）
     let applied_fn = &detail[detail
         .find("function proposalApplied")
         .expect("详情页应有 proposalApplied")..];
     let applied_fn = &applied_fn[..applied_fn.find("\n}").expect("函数应有结尾") + 2];
     assert!(
-        applied_fn.contains(".some((x) => x.reason === PROPOSAL_APPLIED_REASON)")
+        applied_fn.contains(".some((x) => x.proposal_applied === true)")
             && !applied_fn.contains("vers[0]"),
-        "「已应用」应按链上是否存在应用快照判：{applied_fn}"
+        "「已应用」应按链上是否存在应用快照判、读 DTO 的结构化键：{applied_fn}"
     );
+    for (needle, what) in [
+        (
+            "PROPOSAL_APPLIED_REASON",
+            "详情页不再导入保留 reason 的字面常量",
+        ),
+        ("\"proposal applied\"", "详情页不再出现保留 reason 的字面"),
+        ("x.reason ===", "详情页不再按 reason 字面比对判「已应用」"),
+    ] {
+        assert!(!detail.contains(needle), "{what}：残留 {needle:?}");
+    }
 
     let i18n = i18n_src();
     assert!(

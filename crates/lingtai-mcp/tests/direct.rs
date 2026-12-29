@@ -3068,6 +3068,105 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
     assert_eq!(target.status, "conflict", "批准后目标软失效置 conflict");
 }
 
+/// 复活到在途的已应用提案行占着目标的互斥位：`memory_edit` / `memory_deprecate` 的工具错文本
+/// 给出路（MCP 没有驳回工具，agent 只能从这句读到出路）——前半句仍是互斥文案，后半句点名
+/// 已应用的提案行、指去审核队列归档；对照：普通在途提案撞车的工具错照旧只有互斥那一句。
+#[tokio::test]
+async fn direct_proposing_against_a_revived_applied_proposal_names_the_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b: Arc<dyn MemoryBackend> =
+        Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op", None));
+    let active = |body: &str| NewMemory {
+        scope: "personal:op".to_string(),
+        body: body.to_string(),
+        status: MemoryStatus::Active,
+        ..Default::default()
+    };
+    let patch = |body: &str| ProposalPatch {
+        body: Some(body.to_string()),
+        ..Default::default()
+    };
+    // 已应用的 edit 提案，再直改库翻回 pending（写面上没有这条路）
+    let target = lt
+        .add(active("复活行夹具：目标行的原始正文，长度足够。"))
+        .await
+        .unwrap();
+    let p = lt
+        .propose_edit(
+            &target.id,
+            &patch("复活行夹具：提案要写进目标的正文。"),
+            "agent",
+            "fixture",
+        )
+        .await
+        .unwrap();
+    lt.set_status(&p.id, MemoryStatus::Active, "operator", "批准修正")
+        .await
+        .unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE memories SET status = 'pending' WHERE id = ?1",
+            rusqlite::params![p.id],
+        )
+        .unwrap();
+    assert_eq!(n, 1, "夹具：恰翻回一行");
+    drop(conn);
+    // 对照：一条普通在途提案
+    let plain = lt
+        .add(active("普通互斥对照的目标行，长度足够。"))
+        .await
+        .unwrap();
+    lt.propose_edit(
+        &plain.id,
+        &patch("普通互斥对照的在途提案。"),
+        "agent",
+        "fixture",
+    )
+    .await
+    .unwrap();
+
+    let ms = MemServer::new(b.clone(), "personal:op");
+    let (srv_tx, cli_tx) = tokio::io::duplex(4096);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await.unwrap().waiting().await.unwrap();
+    });
+    let client = ().serve(cli_tx).await.unwrap();
+    for (tool, args) in [
+        (
+            "memory_edit",
+            serde_json::json!({ "id": target.id, "body": "对已应用提案的目标再提一份修改。" }),
+        ),
+        (
+            "memory_deprecate",
+            serde_json::json!({ "id": target.id, "reason": "对已应用提案的目标再提一份下线。" }),
+        ),
+    ] {
+        let (is_err, text) = wire_text(&client, tool, args).await;
+        assert!(is_err, "{tool} 复活行占位应报工具错：{text}");
+        assert!(
+            text.contains("an open proposal already exists")
+                && text.contains(&format!("proposal {} was already applied", p.id))
+                && text.contains("archive it in the review queue before proposing again"),
+            "{tool} 文案前半句是互斥、后半句点名已应用的提案行并给出路：{text}"
+        );
+    }
+    let (is_err, text) = wire_text(
+        &client,
+        "memory_edit",
+        serde_json::json!({ "id": plain.id, "body": "撞上在途提案的第二份修改。" }),
+    )
+    .await;
+    assert!(is_err, "普通互斥应报工具错：{text}");
+    assert!(
+        text.contains("an open proposal already exists") && !text.contains("already applied"),
+        "普通在途提案撞车的文案照旧只有互斥那一句：{text}"
+    );
+    client.cancel().await.unwrap();
+    srv.await.unwrap();
+}
+
 // ---- M92：skill 投影——list_skills（active procedural 专属目录面）----
 
 /// M92 契约：目录面 = active procedural 记忆专属；semantic / pending /

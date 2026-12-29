@@ -467,6 +467,16 @@ impl Lingtai {
         self.mem_svc().versions_of(id).await
     }
 
+    /// 目标的在席提案行与它是否已应用过（单开互斥判负时的出路判定——REST 409 正文的
+    /// `existing_proposal_id` / `existing_proposal_applied` 数据源；无在席行 → None）。
+    pub async fn open_proposal_on(&self, target_id: &str) -> Result<Option<crate::OpenProposal>> {
+        crate::proposal_state::open_proposal_on(
+            &lingtai_store::Store::from_arc(self.store.clone()),
+            target_id,
+        )
+        .await
+    }
+
     /// 会话回退的软失效联动（spec §12.10-2）——
     /// Rewrite 重捕获后把旧 source 记忆批量置 conflict（Zep Fact
     /// Invalidation 式软失效：不删除，版本链留完整快照可回滚）。

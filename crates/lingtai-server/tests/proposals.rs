@@ -115,6 +115,69 @@ async fn propose_edit(app: &axum::Router, target: &str, body: &str) -> axum::htt
 
 // （ui_form_headers 随 /ui form 路由退役移除——见下方断言 8 移除注记）
 
+/// 直改库把一条归档的提案行翻回 pending（夹具）：写面上现在没有这条路——回滚守卫拒、通用
+/// 状态路径拒 `archived → X`；翻回的行带着指针、状态在途、链上留着应用快照。
+fn revive(dir: &DataDir, id: &str) {
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE memories SET status = 'pending' WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    assert_eq!(n, 1, "夹具：恰翻回一行");
+}
+
+/// 夹具：active 目标 → edit 提案 → 批准（提案行归档、链上恰一条保留 reason 快照）→ 直改库
+/// 翻回 pending；返回（提案 id，目标 id）。复活行仍占着目标的单开互斥位。
+async fn revived_edit_proposal(dir: &DataDir, app: &axum::Router) -> (String, String) {
+    let t = make_target(app, "复活行夹具：目标行的原始正文，长度足够通过校验").await;
+    let resp = propose_edit(
+        app,
+        &t,
+        "复活行夹具：提案要写进目标的正文，长度足够通过校验",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具：提案应 200");
+    let pid = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{pid}/status"),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具：批准应 200（已应用）");
+    let chain = versions(app, &pid).await;
+    assert_eq!(
+        (chain.len(), chain[0]["reason"].as_str()),
+        (1, Some(PROPOSAL_ROW_ARCHIVED)),
+        "夹具：提案行链上恰一条应用快照"
+    );
+    revive(dir, &pid);
+    let resp = bearer(app, BOOTSTRAP, "GET", &format!("/api/memories/{pid}"), "").await;
+    assert_eq!(
+        json_body(resp).await["status"],
+        "pending",
+        "夹具：提案行回到在途"
+    );
+    (pid, t)
+}
+
+async fn versions(app: &axum::Router, id: &str) -> Vec<serde_json::Value> {
+    let resp = bearer(
+        app,
+        BOOTSTRAP,
+        "GET",
+        &format!("/api/memories/{id}/versions"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "versions 应 200");
+    json_body(resp).await.as_array().unwrap().clone()
+}
+
 // ---- 断言 1/2/3：edit 提案 happy path + 校验矩阵 + 单开互斥 ----
 
 #[tokio::test]
@@ -510,6 +573,105 @@ async fn reserved_applied_reason_is_rejected_on_both_status_faces() {
     assert!(
         !vers.iter().any(|x| x["reason"] == PROPOSAL_ROW_ARCHIVED),
         "版本链里没有应用快照：{vers:?}"
+    );
+}
+
+/// 「已应用」事实源的结构化键：`versions` DTO 每条快照带 `proposal_applied`——只有 apply 事务归档
+/// 提案行时落的那条保留 reason 快照是 true；目标行的链与别的行都是 false。前端据这个键判
+///「已应用」（`reason` 留在 DTO 里只作展示）；状态列回到待审的已应用行（复活的存量）同样是 true。
+#[tokio::test]
+async fn versions_dto_marks_the_applied_snapshot_with_a_structured_key() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let (pid, t) = revived_edit_proposal(&dir, &app).await;
+    let other = make_target(&app, "与提案无关的一行，长度足够通过校验").await;
+
+    // 已应用的提案行：链上恰一条快照，结构化键为 true；reason 留作展示
+    let chain = versions(&app, &pid).await;
+    assert_eq!(chain.len(), 1, "夹具：提案行链上恰一条应用快照：{chain:?}");
+    assert_eq!(
+        chain[0]["proposal_applied"], true,
+        "应用归档快照的结构化键为 true：{}",
+        chain[0]
+    );
+    assert_eq!(
+        chain[0]["reason"], PROPOSAL_ROW_ARCHIVED,
+        "reason 留在 DTO 里只作展示"
+    );
+
+    // 目标行：夹具的批准快照 + apply 快照，两条都不是
+    let chain = versions(&app, &t).await;
+    assert_eq!(chain.len(), 2, "夹具：目标链两条快照：{chain:?}");
+    for v in &chain {
+        assert_eq!(
+            v["proposal_applied"], false,
+            "目标行的快照不是应用归档快照：{v}"
+        );
+    }
+
+    // 别的行：夹具的批准快照，同样不是（键在场、值为 false）
+    let chain = versions(&app, &other).await;
+    assert_eq!(chain.len(), 1, "夹具：别的行一条快照：{chain:?}");
+    assert_eq!(chain[0]["proposal_applied"], false, "{}", chain[0]);
+}
+
+/// 复活到在途的已应用提案行仍占着目标的单开互斥位：对同一目标再提 edit / deprecate 提案 →
+/// 409，正文带在席行 id、additive 键 `existing_proposal_applied: true`，文案点明它已应用、出路是
+/// 去审核队列归档（前半句仍是互斥文案）；对照：普通在途提案撞车的 409 照旧，不带这个键。
+#[tokio::test]
+async fn proposing_against_a_revived_applied_proposal_answers_409_with_the_way_out() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let (pid, t) = revived_edit_proposal(&dir, &app).await;
+    let way_out = format!(
+        "an open proposal already exists for memory {t}: proposal {pid} was already applied — \
+         archive it in the review queue before proposing again"
+    );
+    let mut asserted = 0;
+    for resp in [
+        propose_edit(&app, &t, "对已应用提案的目标再提一份修改，长度足够通过校验").await,
+        bearer(
+            &app,
+            BOOTSTRAP,
+            "POST",
+            &format!("/api/memories/{t}/deprecate-proposal"),
+            r#"{"reason":"对已应用提案的目标再提一份下线"}"#,
+        )
+        .await,
+    ] {
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "复活行占位：409");
+        let v = json_body(resp).await;
+        assert_eq!(v["existing_proposal_id"], pid.as_str(), "{v}");
+        assert_eq!(v["existing_proposal_applied"], true, "{v}");
+        // 409 正文的 error 取错误的 Display（带 CoreError 的 `invalid: ` 前缀）——只钉句子本体
+        let err = v["error"].as_str().unwrap_or_default();
+        assert!(err.ends_with(way_out.as_str()), "{v}");
+        assert!(
+            err.contains("already applied") && err.contains("archive it in the review queue"),
+            "文案点明已应用与出路：{err}"
+        );
+        asserted += 1;
+    }
+    assert_eq!(asserted, 2, "edit 与 deprecate 两个入口都答出路");
+
+    // 对照：普通在途提案撞车——409 照旧、带在席行 id、不带 `existing_proposal_applied`
+    let t2 = make_target(&app, "普通互斥对照的目标行，长度足够通过校验").await;
+    let resp = propose_edit(&app, &t2, "普通互斥对照的在途提案，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let pid2 = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = propose_edit(&app, &t2, "撞上在途提案的第二份修改，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "普通互斥：409 照旧");
+    let v = json_body(resp).await;
+    assert_eq!(v["existing_proposal_id"], pid2.as_str(), "{v}");
+    assert!(
+        v.get("existing_proposal_applied").is_none(),
+        "普通在途提案不带 applied 键：{v}"
+    );
+    let err = v["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains(&format!("an open proposal already exists for memory {t2}"))
+            && !err.contains("already applied"),
+        "文案照旧只有互斥那一句、不带出路：{v}"
     );
 }
 

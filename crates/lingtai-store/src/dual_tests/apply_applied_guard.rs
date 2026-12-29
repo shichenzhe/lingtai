@@ -6,7 +6,7 @@ use super::harness::*;
 use crate::backend::StoreBackend;
 use lingtai_types::model::{CoreError, Memory, MemoryStatus};
 use lingtai_types::reasons::{
-    DEPRECATE_PROPOSAL_APPLY, EDIT_PROPOSAL_APPLY, PROPOSAL_ROW_ARCHIVED,
+    DEPRECATE_PROPOSAL_APPLY, EDIT_PROPOSAL_APPLY, PROPOSAL_ROW_ARCHIVED, reserved_reason_msg,
 };
 use std::sync::Arc;
 
@@ -502,6 +502,66 @@ async fn a_revived_proposal_can_still_be_archived() {
         assert!(
             err.to_string().contains("is not pending (got archived)"),
             "[{name}] {err:#}"
+        );
+    }
+}
+
+/// 保留 reason 的 store 侧纵深：`PROPOSAL_ROW_ARCHIVED` 是提案行「已应用」的事实源，store 的通用
+/// 写面（`set_status` / `update_memory`）带上它即拒——`Invalid`、文案同服务层那一道，行与版本链
+/// 不动；写得到它的只有 apply 事务（正向对照：批准后提案行链上恰一条保留 reason 快照）。
+#[tokio::test]
+async fn generic_store_writes_cannot_forge_the_applied_reason() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let t = active_target(b.as_ref()).await;
+        let before = b.get_memory_quiet(&t.id).await.unwrap();
+        let chain_before = b.list_versions(&t.id).await.unwrap().len();
+        let reserved = |e: anyhow::Error, what: &str| {
+            assert!(
+                matches!(e.downcast_ref::<CoreError>(), Some(CoreError::Invalid(s))
+                    if s == &reserved_reason_msg(PROPOSAL_ROW_ARCHIVED)),
+                "[{name}] {what} 带保留 reason 应答 Invalid 且文案点名 reason：{e:#}"
+            );
+        };
+        reserved(
+            b.set_status(
+                &t.id,
+                MemoryStatus::Archived,
+                "human:bob",
+                PROPOSAL_ROW_ARCHIVED,
+            )
+            .await
+            .expect_err(&format!("[{name}] set_status 带保留 reason 应拒")),
+            "set_status",
+        );
+        reserved(
+            b.update_memory(
+                &t.id,
+                &nm("伪造应用快照的改写正文，长度足够"),
+                "human:bob",
+                PROPOSAL_ROW_ARCHIVED,
+            )
+            .await
+            .expect_err(&format!("[{name}] update_memory 带保留 reason 应拒")),
+            "update_memory",
+        );
+        assert_eq!(
+            b.get_memory_quiet(&t.id).await.unwrap(),
+            before,
+            "[{name}] 行不动"
+        );
+        assert_eq!(
+            b.list_versions(&t.id).await.unwrap().len(),
+            chain_before,
+            "[{name}] 版本链不增"
+        );
+
+        let (p, _) = applied_edit(b.as_ref()).await;
+        let chain = b.list_versions(&p.id).await.unwrap();
+        assert_eq!(
+            (chain.len(), chain[0].2.as_deref()),
+            (1, Some(PROPOSAL_ROW_ARCHIVED)),
+            "[{name}] 正向对照：apply 事务照旧写出保留 reason"
         );
     }
 }
