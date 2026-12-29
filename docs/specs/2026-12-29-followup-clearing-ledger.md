@@ -19,13 +19,13 @@
 | 核实 | 清账前核实已由别的批次做掉 | 1 | 1 | 0 | 0 | — |
 | ① | hook 投递与采集面 | 6 | 6 | 0 | 0 | `b35d2430` |
 | ② | 向量回填 | 5 | 5 | 0 | 0 | ②a `9998b656`（#161 #162 #164）；②b `d1d4cf7f`（#180 #160） |
-| ③ | 回滚 / 提案 / 审核面后端 | 12 | 5 | 1 | 6 | ③a `2ca63454`（#200 #197 #113 #185 #196） |
+| ③ | 回滚 / 提案 / 审核面后端 | 12 | 7 | 1 | 4 | ③a `2ca63454`（#200 #197 #113 #185 #196）；③b `d0cdbc47`（#115 #199） |
 | ④ | 审核页 / 详情页 / 列表页前端 | 21 | 1 | 0 | 20 | — |
 | ⑤ | 鉴权 / 网关 / serve | 4 | 1 | 1 | 2 | — |
 | ⑥ | 超限文件拆分与文档过时说法 | 8 | 8 | 0 | 0 | `a883862d` |
 | ⑦ | 测试与验收脚本自身 | 19 | 4 | 6 | 9 | — |
 | ⑧ | 需要真模型评测或实机 | 3 | 0 | 0 | 3 | — |
-| 合计 | — | 84 | 36 | 8 | 40 | — |
+| 合计 | — | 84 | 38 | 8 | 38 | — |
 
 组一行里的「提交」只是该组的头一笔；逐条的提交号在下面各行。
 
@@ -57,7 +57,7 @@
 | 107 | 2026-12-21-review-batch-edges §七-13 | 100 条上限要手动分批；无自动分块/进度 | ④ | — | — | 待做 |
 | 109 | 2026-12-21-archive-restore-proposal-audit §七-2 | 显式 Archived → Active 恢复转移（一次收四条） | ③ | — | — | 待做 |
 | 113 | 2026-12-21-archive-restore-proposal-audit §七-6 | 「已应用」事实源结构化（快照加结构化标记） | ③ | REST `GET /api/memories/{id}/versions` 的 DTO 加结构化键 `proposal_applied`（按 types 的保留 reason 常量算，`reason` 留在 DTO 里只作展示）；前端详情页改读 `x.proposal_applied === true`，`static/js/common.js` 的字面常量退役；判定单点放 `lingtai-memory` 的新模块 `proposal_state`（逐行 / 整链判定 + 在席行判定）。没有在归档快照 JSON 上另加标记：写入口已收成专用入口（#197），再加一个同样由 apply 事务写的键不增稳，存量快照还得回落到 reason | server `versions_dto_marks_the_applied_snapshot_with_a_structured_key`（复活到待审的已应用提案行链上恰一条 `true`，目标行与无关行都是 `false`；修前红 `cargo-g3a-server-prered.out` 0 / 2）；源码守卫 `page_behavior.rs` 改成钉「读结构化键、不再出现保留 reason 的字符串比较、`common.js` 不再导出那个常量」；浏览器级夹具改读新键，页面套件整跑 909 / 909、筛选 267 / 267 | 已做 |
-| 115 | 2026-12-21-archive-restore-proposal-audit §七-8 | 审计位按值筛选（/api/audit payload 过滤） | ③ | — | — | 待做 |
+| 115 | 2026-12-21-archive-restore-proposal-audit §七-8 | 审计位按值筛选（/api/audit payload 过滤） | ③ | `GET /api/audit?payload=<key>=<value>`（可重复，多条 AND）：store 的事件过滤栈 `EventQuery` 加 `payload`、方言加四个方法、解析器 `parse_payload_filters`（只认结构）。键过字节级白名单 `^[A-Za-z_][A-Za-z0-9_]*$`、键与文本值在两后端都只经绑定参数进语句；值四形态 `true` / `false` / `null`（JSON null、键缺席、payload 不是对象三者同读数）/ `!null`，其余文本精确等值；布尔与文本是类型敏感的 JSON 等值（字符串 `"true"`、数字 1 不等于布尔 true）；缺 `=` / 坏键 / 以 `!` 起头又不是 `!null` / 值含控制字符 / 重复键 / 超 64 条答 400。server 从原始查询串取重复参数（`RawQuery`）；审计页工具栏加「目标置顶位」「知情确认」两个下拉。行查询与 COUNT 同栈 | store 单测（解析器四形态与拒收面、带 / 不带 `at` 区间的 SQL 快照——SQL 文本里不出现键名与文本值）；双后端 `events_filtered_payload_predicates_equivalent`（12 行语料：真 / 假 / JSON null / 键缺席 / 数组 / 字符串标量 / 字符串 "true" / 数字 1 / 文本 / 空文本 / 异 kind / payload 列 SQL NULL，四类值逐臂同读数、AND、与 kinds / actor / at 区间同栈、分页窗口与 COUNT 同数）；SQLite 坏 JSON 守卫；server 用例（四类值、`%21null` 同义、两条 AND、与分页同栈、七种 400 + 控制字符三种，门 401 / 403 不变）。修前红 `cargo-g3b-store-prered3.out` 3 / 5、`cargo-g3b-audit-prered4.out` 2 / 1；浏览器级新场景 `audit-payload-filter` 六条修前红 `ui-g3b-pages-prered.out` 911 / 923，修后整跑 923 / 923、筛选 21 / 21。crate 全量 store 374 / memory 214 / server 804 / cli 555，失败 0（PG 臂真跑）；fmt、clippy；审查者核过安全面、没有发现问题。批会话简报里两处事实断言落笔前没核、实现者改判：axum 0.8 的 `Query` 不把重复键收进 `Vec`；简报给的布尔 / 文本等值写法两后端不等价 | 已做 |
 | 118 | 2026-12-21-archive-restore-proposal-audit §七-11 | 列表页的提案行终态标注（列表 DTO 回填或逐行取链） | ④ | — | — | 待做 |
 | 119 | 2026-12-21-archive-restore-proposal-audit §七-12 | 角色呈现：非 admin 见「恢复/禁用/批准」点了 403 | ④ | — | — | 待做 |
 | 120 | 2026-12-21-archive-restore-proposal-audit §七-13 | 预弹框 GET 无超时/busy（api.js AbortController） | ④ | — | — | 待做 |
@@ -86,7 +86,7 @@
 | 193 | 2026-12-23-rollback-precondition §七-10 | 浏览器套件第三条流程（假过期重读） | ⑦ | 清账前核实：已由批 N 二十三级 `245666f7` 做掉（场景 `pins-archive-review` 的「令牌旧、行新——答 409、页面提示并重读本行」与「假过期重读之后行仍是归档态」两条断言） | 对码 `scripts/ui-verify/suite-pages.cjs` 的两条断言名与 `git log` | 已做（核实回标） |
 | 196 | 2026-12-23-apply-applied-guard §七-2 | 复活行占互斥位：409 / 详情页指路（MCP 无解） | ③ | 被复活的已应用提案行占着单开互斥位时，服务层两个提案入口（`propose_edit` / `propose_deprecate`，门面的 reviewed 变体同路）在 store 答互斥冲突后查在席行、判它的版本链，已应用就把文案换成带出路的句子 `an open proposal already exists for memory <id>: proposal <pid> was already applied — archive it in the review queue before proposing again`（前半句逐字不变；仍是 `CoreError::Invalid`，REST 映射与 MCP 的 `invalid_params` 不变）；REST 409 正文加 additive 键 `existing_proposal_applied: true`（不为真不带）；判定单点 `proposal_state::open_proposal_on`，服务层与 REST 共用；store 的互斥查询一字未动 | server `proposing_against_a_revived_applied_proposal_answers_409_with_the_way_out`（edit 与 deprecate 各一次：409、`existing_proposal_id` 是复活行、`existing_proposal_applied == true`、`error` 以出路整句结尾；对照普通在途提案不带键；修前红同上）；MCP 直连 `direct_proposing_against_a_revived_applied_proposal_names_the_way_out`（修前红 `cargo-g3a-mcp-prered2.out` 0 / 1）；审查后补 MCP 网关形态 `rest_proposals_carry_the_upstream_way_out_in_the_tool_error`（上游 409 的整个正文进工具错文本，变异——去掉网关 `bail!` 里的正文——红 `cargo-g3a-fix1-mut-rest-nobody.out`）。文档两语的 409 说明补键与出路，并把 `error` 带 `invalid: ` 前缀、网关形态是 `internal_error` 写准。审查者没有发现问题；三条拿不准记档不改（前端不回落到 reason 字面——开发态的旧二进制 + 新 static 错配会 fail-closed；`open_proposal_for` 的 `LIMIT 1` 无 `ORDER BY` 是既有形态；服务层与 REST 两次独立读在席行的窄竞态只影响那一次应答的文案） | 已做 |
 | 197 | 2026-12-23-apply-applied-guard §七-3 | 保留 reason 结构化标记（store 侧纵深） | ③ | 保留 reason 的 store 侧纵深：两后端 `snapshot_old_version` 拆成「受检入口 + 模块私有内核」——受检入口开头 `reason == PROPOSAL_ROW_ARCHIVED` 即答 `CoreError::Invalid`（文案复用 `reasons::reserved_reason_msg`），apply 事务尾段给提案行归档写快照的那一处改调私有内核。效果：保留 reason 只有 apply 事务写得到，`update_memory` / `set_status` / 回滚 / 矛盾裁决都经入口拒写；契约签名、apply 事务的步骤与锁序都没动 | store 矩阵（两臂）`generic_store_writes_cannot_forge_the_applied_reason`：`set_status` 与 `update_memory` 带保留 reason 都答 `Invalid`、文案等于保留 reason 那一句、行不动、链不增；正向对照提案行链上恰一条保留 reason 快照。修前红 `cargo-g3a-197-prered.out` 0 / 1（sqlite 臂；PG 臂的红由变异补证）；变异四次全红（去掉 sqlite 臂入口的拒写、去掉 pg 臂的、apply 尾段误接回受检入口——两臂各一次，正向对照红）；crate 全量 store 369 / memory 214 / mcp 194 / server 801，失败 0（PG 臂真跑）；fmt、clippy；审查者逐个调用点核过、没有发现问题 | 已做 |
-| 199 | 2026-12-23-apply-applied-guard §七-5 | 存量检测 SQL 并进 lingtai doctor | ③ | — | — | 待做 |
+| 199 | 2026-12-23-apply-applied-guard §七-5 | 存量检测 SQL 并进 lingtai doctor | ③ | 存量检测进 `lingtai doctor`：服务端新路由 `GET /api/admin/integrity`（门同 `/api/audit`，超管；非超管 403、未鉴权 401）——回到待审的已应用提案行（pending、带提案指针、链上有保留 reason 快照）的 id 列表，经窄视图逐页枚举待审行、带指针的读版本链（复用 `proposal_state` 的判定），不扩 store 契约；id 去重，满 10000 行再探一行、没扫完带 `truncated: true`；注释写明是非快照读（扫描期间有待审行离开集合可能漏报，以重跑为准）。CLI 加一个显示行（不是检查项、不参与 FAIL）：REST 可达即发这一请求——有 token 带上，信任态部署无 token 也发；这一请求 15 秒超时（比两项检查的 5 秒长）；200 → 「存量自检：回到待审的已应用提案 N 条」，N > 0 追加怎么办、截断时标注 N 是下界；401 / 403 / 404（旧服务端）/ 超时 / 连接失败 / 响应不合形 / REST 不可达 → 静默 | server（复活行升序、在途提案行与已归档的已应用行不出现；复活行落在第 2 页仍被找到；恰 10000 行不带 truncated、10001 行带、被挤出上限时列表为空 + truncated；403 / 401；ACL 矩阵补一格）；CLI（wiremock 桩：带 / 不带 token 的 200、零条、截断、401 / 403 / 404 / 500 / 不合形、无 token + 401 静默、REST 不可达不发、超时与连接被拒静默；真实 serve 信任态无 token 零条）。新功能，没有修前红读数。审查者没有发现安全问题，修复回合处理了：存量扫描 id 去重、doctor 无 token 也发（信任态部署是主场）、独立 15 秒超时、截断标注、四条测试补强 | 已做 |
 | 200 | 2026-12-23-apply-applied-guard §七-6 | 已应用事实源不随导出走（import 未核） | ③ | 关账（纯文档）：对码结论是原「推断」不成立——mirror 导入的解析不读 `status`、`sources` 不上送、请求体走 `POST /api/memories/upsert-by-source`，导不出「无链的待审提案行」。`docs/integrations.md` / `.zh-CN.md` 的边界清单各补一条：导入不保留导出件里的状态（新建时按导入通道自己的口径落状态——缺省启用态，命中 `require_approval` 时落待审），不带提案指针；版本链与「已应用」标记不随导出走（导出是内容镜像，`memory_versions` 整表不导出） | 纯文档；成文前对着 `api/memories.rs` 的 `upsert_by_source` 新建臂与 `docs/api.md` 核过落状态的口径（简报原句「一律成为启用态」不准，文档以代码为准） | 已做 |
 | 212 | 2026-12-24-detail-first-load §七-9 | 记忆页真实 403 流程（造 personal:<他人> 行） | ④ | — | — | 待做 |
 | 219 | 2026-12-24-detail-pages-first-load §七-5 | 页面套件五条失败流程与 openApp 改用 drain(page) | ⑦ | — | — | 待做 |
@@ -126,5 +126,5 @@
 | 核实 | — | 批 N 十二级（`38e31a70`）早已做掉；清账时对码核实，本笔只回标 |
 | ① | `b35d2430` | 六条一笔；#146（⑤ 组的条目，与 #129 共用校验器）并入同一笔；不派审查者（不动事务 / 并发 / 鉴权 / 检索可见性），批会话看差异 |
 | ② | ②a `9998b656`（#161 #162 #164）；②b `d1d4cf7f`（#180 #160） | 向量回填分两笔：②a 退避 / 单飞 / 游标（审查者指出退避不区分失败种类，修复回合按失败种类记账）；②b 回滚带回旧行 + 哈希带嵌入模型指纹（批会话在派单前补了系统性失败短路的刹车；审查者指出指纹带维度会在设置页保存后翻转，修复回合去掉维度、加连续失败刹车、没有向量行的回退不跳过重嵌） |
-| ③ | ③a `2ca63454`（#200 #197 #113 #185 #196） | 「已应用」事实源一组：③a 导出关账 / store 侧拒写 / 结构化键 / 409 出路（审查者没有发现问题，补了两处文档精度与一条网关形态用例）；后面的批见各行 |
+| ③ | ③a `2ca63454`（#200 #197 #113 #185 #196）；③b `d0cdbc47`（#115 #199） | 「已应用」事实源一组：③a 导出关账 / store 侧拒写 / 结构化键 / 409 出路（审查者没有发现问题，补了两处文档精度与一条网关形态用例）；后面的批见各行；③b 审计位按值筛选 + doctor 存量自检（审查者核过安全面；实现者改判了简报里两处没核的事实断言） |
 | ⑥ | `a883862d` | 七条一笔（三处纯搬移 + 四条文档）；提前到 ② 之前做——后面每批都要改这三个文件；不派审查者 |
