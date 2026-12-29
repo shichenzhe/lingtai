@@ -7,7 +7,9 @@
 //! 3. POST `{url}/mcp` initialize（JSON-RPC 报文与 accept-m1.sh 一致，双
 //!    Accept 头；响应体 grep "lingtai" 判 serverInfo）→ OK/FAIL；
 //! 4. `format_table` 三列输出（检查项/结果/详情）+ 后端显示一行 + 鉴权
-//!    探测一行（见 [`auth_line`]）；任一 FAIL → Err（退出码 1）。
+//!    探测一行（见 [`auth_line`]）+ 存量自检一行（见 [`integrity_line`]：REST 可达
+//!    时向服务端问一次——有 token 带 token、没有也发，拿不到就静默）；任一 FAIL →
+//!    Err（退出码 1）。
 
 use std::time::{Duration, Instant};
 
@@ -21,12 +23,21 @@ use crate::output::formatter::format_table;
 /// （挂死的 serve / 经慢代理的黑洞端口）必须在此时限内判 FAIL，不得挂起。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 存量自检那一请求的整体超时：比 [`HTTP_TIMEOUT`] 长——服务端对每条带指针的待审行读一次
+/// 版本链，待审行多时要跑好几秒，恰在存量最大、最需要这一行的时候 5 秒会把它静默掉。
+const INTEGRITY_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// doctor 专用 HTTP 客户端（两项检测共用）：恒 no_proxy（自有面直连，
 /// 防系统代理把连通性自检劫持成慢代理停顿/黑洞）+ 整体超时（连接→响应
 /// 体读完）+ 鉴权头注入（token 配置时两项检测都带凭证）。
 fn http_client(auth: Option<&str>) -> Result<reqwest::Client> {
+    http_client_with_timeout(auth, HTTP_TIMEOUT)
+}
+
+/// [`http_client`] 的超时可指定形态（存量自检用 [`INTEGRITY_TIMEOUT`]；测试用短超时）。
+fn http_client_with_timeout(auth: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
     Ok(lingtai_llm::http::lingtai_client()
-        .timeout(HTTP_TIMEOUT)
+        .timeout(timeout)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()?)
 }
@@ -64,8 +75,9 @@ pub fn execute(server_url: &str, auth_token: Option<&str>) -> Result<()> {
 
 /// 执行两项检测并渲染表格；返回 (表格文本, 是否有失败)。execute 与测试共用。
 /// 表格后附一行后端显示（探测 `x-lingtai-storage` 头，见
-/// [`storage_line`]）；再附一行鉴权探测（见 [`auth_line`]）——
-/// 两个显示项都不是检查项，不参与 FAIL 判定。
+/// [`storage_line`]）；再附一行鉴权探测（见 [`auth_line`]）；REST 可达时再附
+/// 一行存量自检（见 [`integrity_line`]，拿不到不附）——三个显示项都不是检查项，
+/// 不参与 FAIL 判定。
 pub(crate) fn run(
     server_url: &str,
     auth: Option<&str>,
@@ -87,7 +99,7 @@ pub(crate) fn run(
         .collect();
     let failed = checks.iter().any(|c| !c.ok);
     let out = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}{}",
         format_table(
             &[
                 &ct("doctor.h.item"),
@@ -97,9 +109,72 @@ pub(crate) fn run(
             &rows
         ),
         storage_line(storage.as_deref()),
-        auth_line(rest_status, auth)
+        auth_line(rest_status, auth),
+        integrity_tail(server_url, auth, rest_status, rt)
     );
     (out, failed)
+}
+
+/// 存量自检行的拼接形态：有行 = `\n<行>`、静默 = 空串（表格尾不多空行）。
+fn integrity_tail(
+    base: &str,
+    auth: Option<&str>,
+    rest_status: Option<StatusCode>,
+    rt: &tokio::runtime::Runtime,
+) -> String {
+    match integrity_line(base, auth, rest_status, rt) {
+        Some(line) => format!("\n{line}"),
+        None => String::new(),
+    }
+}
+
+/// 存量自检行：REST 可达时向服务端问一次存量（`GET /api/admin/integrity`，有 token 带上、
+/// 没有也发——信任态部署端点本就开放；200 → 「回到待审的已应用提案 N 条」，N > 0 追加怎么办、
+/// `truncated` 追加「N 只是下界」；其余状态 / 超时 / 不合形 / REST 不可达 → None，静默不参与 FAIL）。
+fn integrity_line(
+    base: &str,
+    auth: Option<&str>,
+    rest_status: Option<StatusCode>,
+    rt: &tokio::runtime::Runtime,
+) -> Option<String> {
+    integrity_line_with_timeout(base, auth, rest_status, rt, INTEGRITY_TIMEOUT)
+}
+
+/// [`integrity_line`] 的超时可指定形态（测试用短超时钉「超时 → 静默」那一支）。
+fn integrity_line_with_timeout(
+    base: &str,
+    auth: Option<&str>,
+    rest_status: Option<StatusCode>,
+    rt: &tokio::runtime::Runtime,
+    timeout: Duration,
+) -> Option<String> {
+    if !rest_status.is_some_and(|s| s.is_success()) {
+        return None;
+    }
+    let token = auth.map(str::trim).filter(|t| !t.is_empty());
+    let client = http_client_with_timeout(token, timeout).ok()?;
+    let counted = rt.block_on(async {
+        let resp = client
+            .get(format!("{base}/api/admin/integrity"))
+            .send()
+            .await
+            .ok()?;
+        if resp.status() != StatusCode::OK {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        let count = body["revived_applied_proposals"].as_array().map(Vec::len)?;
+        Some((count, body["truncated"] == serde_json::Value::Bool(true)))
+    })?;
+    let (count, truncated) = counted;
+    let mut line = ctf("doctor.integrity", &[("n", &count.to_string())]);
+    if count > 0 {
+        line.push_str(&ct("doctor.integrity_fix"));
+    }
+    if truncated {
+        line.push_str(&ct("doctor.integrity_truncated"));
+    }
+    Some(line)
 }
 
 /// 后端显示行：REST 探测到的 `x-lingtai-storage` 头 →
@@ -604,5 +679,406 @@ mod tests {
         // 真正的无响应（连接失败/超时）保持原措辞
         let none = auth_line(None, None);
         assert!(none.contains("未获得响应"), "无响应态保持原措辞：{none}");
+    }
+    // ---- 存量自检显示行（wiremock 桩）----
+
+    use wiremock::matchers::{header, header_exists, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// doctor 两项检测都能过的最小桩：`/api/index` 200、`/mcp` initialize 应答含 lingtai。
+    async fn two_checks_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/index"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("index"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: {\"serverInfo\":{\"name\":\"lingtai\"}}\n\n"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// `/api/admin/integrity` 的桩：GET 应答给定状态与正文，期望被调 `times` 次；
+    /// `bearer = Some(..)` 另要求 `Authorization: Bearer <token>` 头（钉凭证随请求带上），
+    /// `None` 不限请求头。
+    fn integrity_mock(
+        bearer: Option<&str>,
+        status: StatusCode,
+        body: serde_json::Value,
+        times: u64,
+    ) -> Mock {
+        let given = Mock::given(method("GET")).and(path("/api/admin/integrity"));
+        let given = match bearer {
+            Some(tok) => given.and(header("Authorization", format!("Bearer {tok}"))),
+            None => given,
+        };
+        given
+            .respond_with(ResponseTemplate::new(status.as_u16()).set_body_json(body))
+            .expect(times)
+    }
+
+    /// `/api/admin/integrity` 的 200 正文：`n` 条复活行。
+    fn revived_body(n: usize) -> serde_json::Value {
+        let ids: Vec<String> = (0..n).map(|i| format!("01ID{i:012}")).collect();
+        serde_json::json!({
+            "revived_applied_proposals": ids,
+            "checked_at": "2026-12-29T00:00:00Z",
+        })
+    }
+
+    /// 200 两条 + `truncated: true` 的正文。
+    fn truncated_body() -> serde_json::Value {
+        let mut body = revived_body(2);
+        body["truncated"] = serde_json::Value::Bool(true);
+        body
+    }
+
+    const INTEGRITY_LINE_MARK: &str = "存量自检：";
+    /// `doctor.integrity_truncated` 的措辞标记（截断时 N 只是下界）。
+    const TRUNCATED_MARK: &str = "下界";
+
+    /// 200 一条 → 行在、数字对、带「怎么办」那句；凭证随请求带上；显示行不是检查项；
+    /// 不带 `truncated` 就没有「下界」那句。
+    #[test]
+    fn integrity_line_reports_the_count_and_the_way_out() {
+        let rt = rt();
+        let server = rt.block_on(async {
+            let server = two_checks_server().await;
+            integrity_mock(Some("tok"), StatusCode::OK, revived_body(2), 1)
+                .mount(&server)
+                .await;
+            server
+        });
+        let (out, failed) = run(&server.uri(), Some("tok"), &rt);
+        assert!(!failed, "{out}");
+        assert!(
+            out.contains("存量自检：回到待审的已应用提案 2 条"),
+            "行在、数字对：{out}"
+        );
+        assert!(
+            out.contains("在审核队列把它们归档"),
+            "多于零条带怎么办：{out}"
+        );
+        assert!(
+            !out.contains(TRUNCATED_MARK),
+            "不截断不带「下界」那句：{out}"
+        );
+        assert_eq!(out.matches("OK").count(), 2, "显示行不是检查项：{out}");
+        rt.block_on(server.verify());
+    }
+
+    /// 200 两条 + `truncated: true` → 行在、数字对、带怎么办、再带「N 只是下界」那句；
+    /// `truncated: false` 与不带该键都不带这句。
+    #[test]
+    fn integrity_line_marks_truncation_as_a_lower_bound() {
+        let rt = rt();
+        let server = rt.block_on(async {
+            let server = two_checks_server().await;
+            integrity_mock(Some("tok"), StatusCode::OK, truncated_body(), 1)
+                .mount(&server)
+                .await;
+            server
+        });
+        let (out, failed) = run(&server.uri(), Some("tok"), &rt);
+        assert!(!failed, "{out}");
+        assert!(
+            out.contains("存量自检：回到待审的已应用提案 2 条"),
+            "行在、数字对：{out}"
+        );
+        assert!(out.contains("在审核队列把它们归档"), "带怎么办：{out}");
+        assert!(
+            out.contains("只扫了前 10000 条待审行") && out.contains(TRUNCATED_MARK),
+            "截断时带「N 只是下界」那句：{out}"
+        );
+        assert_eq!(out.matches("OK").count(), 2, "显示行不是检查项：{out}");
+        rt.block_on(server.verify());
+
+        let mut not_truncated = revived_body(2);
+        not_truncated["truncated"] = serde_json::Value::Bool(false);
+        for (why, body) in [
+            ("truncated: false", not_truncated),
+            ("不带 truncated", revived_body(2)),
+        ] {
+            let server = rt.block_on(async {
+                let server = two_checks_server().await;
+                integrity_mock(Some("tok"), StatusCode::OK, body, 1)
+                    .mount(&server)
+                    .await;
+                server
+            });
+            let (out, failed) = run(&server.uri(), Some("tok"), &rt);
+            assert!(!failed, "{why}：{out}");
+            assert!(
+                out.contains(INTEGRITY_LINE_MARK) && !out.contains(TRUNCATED_MARK),
+                "{why} 行在、不带「下界」那句：{out}"
+            );
+            rt.block_on(server.verify());
+        }
+    }
+
+    /// 200 零条 → 行在、没有「怎么办」那句。
+    #[test]
+    fn integrity_line_has_no_hint_when_nothing_is_revived() {
+        let rt = rt();
+        let server = rt.block_on(async {
+            let server = two_checks_server().await;
+            integrity_mock(Some("tok"), StatusCode::OK, revived_body(0), 1)
+                .mount(&server)
+                .await;
+            server
+        });
+        let (out, failed) = run(&server.uri(), Some("tok"), &rt);
+        assert!(!failed, "{out}");
+        assert!(
+            out.contains("存量自检：回到待审的已应用提案 0 条"),
+            "零条行在：{out}"
+        );
+        assert!(!out.contains("归档"), "零条不带怎么办：{out}");
+        rt.block_on(server.verify());
+    }
+
+    /// 404（旧服务端没有这个面）/ 403 / 401 / 500、200 却不合形 → 静默：没有这一行，
+    /// 两项连通性检测照常 OK。
+    #[test]
+    fn integrity_line_is_silent_when_the_endpoint_does_not_answer() {
+        let rt = rt();
+        let cases: Vec<(StatusCode, serde_json::Value)> = vec![
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"error": "not found"}),
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"error": "forbidden"}),
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error": "unauthorized"}),
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": "internal error"}),
+            ),
+            (
+                StatusCode::OK,
+                serde_json::json!({"checked_at": "2026-12-29T00:00:00Z"}),
+            ),
+        ];
+        for (code, body) in cases {
+            let server = rt.block_on(async {
+                let server = two_checks_server().await;
+                integrity_mock(Some("tok"), code, body, 1)
+                    .mount(&server)
+                    .await;
+                server
+            });
+            let (out, failed) = run(&server.uri(), Some("tok"), &rt);
+            assert!(!failed, "{code}：{out}");
+            assert!(
+                !out.contains(INTEGRITY_LINE_MARK),
+                "{code} 静默、没有这一行：{out}"
+            );
+            assert_eq!(out.matches("OK").count(), 2, "{code}：两项照常 OK：{out}");
+            rt.block_on(server.verify());
+        }
+    }
+
+    /// 无 token 也发这一请求（端点在信任态部署本就开放，那恰是这一行最可能的主场）：
+    /// 200 两条 → 行在、数字对、带怎么办；请求不带 Authorization 头（带头的那条桩期望零次）；
+    /// 空白 token 同无 token；显示行不是检查项。
+    #[test]
+    fn integrity_line_is_sent_without_a_token() {
+        let rt = rt();
+        let server = rt.block_on(async {
+            let server = two_checks_server().await;
+            Mock::given(method("GET"))
+                .and(path("/api/admin/integrity"))
+                .and(header_exists("Authorization"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+            integrity_mock(None, StatusCode::OK, revived_body(2), 2)
+                .mount(&server)
+                .await;
+            server
+        });
+        for (why, auth) in [("无 token", None), ("空白 token", Some("   "))] {
+            let (out, failed) = run(&server.uri(), auth, &rt);
+            assert!(!failed, "{why}：{out}");
+            assert!(
+                out.contains("存量自检：回到待审的已应用提案 2 条"),
+                "{why} 行在、数字对：{out}"
+            );
+            assert!(
+                out.contains("在审核队列把它们归档"),
+                "{why} 带怎么办：{out}"
+            );
+            assert_eq!(
+                out.matches("OK").count(),
+                2,
+                "{why}：显示行不是检查项：{out}"
+            );
+        }
+        rt.block_on(server.verify());
+    }
+
+    /// 无 token + 401（有鉴权的部署）→ 静默：没有这一行，两项连通性检测照常 OK；
+    /// 请求照发（桩期望一次）。
+    #[test]
+    fn integrity_line_without_a_token_is_silent_when_auth_is_on() {
+        let rt = rt();
+        let server = rt.block_on(async {
+            let server = two_checks_server().await;
+            integrity_mock(
+                None,
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error": "unauthorized"}),
+                1,
+            )
+            .mount(&server)
+            .await;
+            server
+        });
+        let (out, failed) = run(&server.uri(), None, &rt);
+        assert!(!failed, "{out}");
+        assert!(
+            !out.contains(INTEGRITY_LINE_MARK),
+            "401 静默、没有这一行：{out}"
+        );
+        assert_eq!(out.matches("OK").count(), 2, "两项照常 OK：{out}");
+        rt.block_on(server.verify());
+    }
+
+    /// REST 不可达（/api/index 500）→ 两项 FAIL、这一请求不发（带不带 token 都不发）。
+    #[test]
+    fn integrity_line_is_not_requested_when_rest_is_down() {
+        let rt = rt();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/index"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/mcp"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string("data: {\"serverInfo\":{\"name\":\"lingtai\"}}\n\n"),
+                )
+                .mount(&server)
+                .await;
+            integrity_mock(None, StatusCode::OK, revived_body(1), 0)
+                .mount(&server)
+                .await;
+            server
+        });
+        for auth in [Some("tok"), None] {
+            let (out, failed) = run(&server.uri(), auth, &rt);
+            assert!(failed, "REST 500 → FAIL：{out}");
+            assert!(
+                !out.contains(INTEGRITY_LINE_MARK),
+                "REST 不可达没有这一行：{out}"
+            );
+        }
+        rt.block_on(server.verify());
+    }
+
+    /// 超时 / 发送失败 → 静默：服务端延迟远大于该请求的超时 → 到点放弃、不等延迟放行；
+    /// 连接被拒 → 同样静默。两条都远快于 [`INTEGRITY_TIMEOUT`]（真实超时 15 秒，这里用短超时
+    /// 钉同一支）。
+    #[test]
+    fn integrity_line_is_silent_on_timeout_or_send_failure() {
+        let rt = rt();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/admin/integrity"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(revived_body(2))
+                        .set_delay(Duration::from_secs(30)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+        let timeout = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let line = integrity_line_with_timeout(
+            &server.uri(),
+            Some("tok"),
+            Some(StatusCode::OK),
+            &rt,
+            timeout,
+        );
+        assert!(line.is_none(), "超时 → 静默：{line:?}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= timeout && elapsed < Duration::from_secs(10),
+            "到点就放弃、不等 30 秒的延迟：{elapsed:?}"
+        );
+        rt.block_on(server.verify());
+
+        // 发送失败：先占一个随机端口再释放，连接必被拒
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let started = std::time::Instant::now();
+        let line = integrity_line_with_timeout(
+            &format!("http://127.0.0.1:{port}"),
+            Some("tok"),
+            Some(StatusCode::OK),
+            &rt,
+            INTEGRITY_TIMEOUT,
+        );
+        assert!(line.is_none(), "连接被拒 → 静默：{line:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "连接被拒不等到超时：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 真实 serve：带超管 token 时端点答 200、零条（新库）——行在、不带怎么办；
+    /// 鉴权关 + 带 token 的既有用例同一形态。
+    #[test]
+    fn integrity_line_against_real_serve_reports_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let base = rt.block_on(spawn_serve_auth(dir.path()));
+        let (out, failed) = run(&base, Some(TOK), &rt);
+        assert!(!failed, "{out}");
+        assert!(
+            out.contains("存量自检：回到待审的已应用提案 0 条"),
+            "真实 serve 的存量自检行：{out}"
+        );
+        assert!(!out.contains("归档"), "零条不带怎么办：{out}");
+    }
+
+    /// 真实 serve 的信任态（鉴权关）+ 无 token：端点开放、答 200 零条——行在。
+    #[test]
+    fn integrity_line_without_a_token_against_real_serve_reports_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let base = rt.block_on(spawn_serve(dir.path()));
+        let (out, failed) = run(&base, None, &rt);
+        assert!(!failed, "{out}");
+        assert!(
+            out.contains("存量自检：回到待审的已应用提案 0 条"),
+            "信任态无 token 的存量自检行：{out}"
+        );
+        assert!(!out.contains("归档"), "零条不带怎么办：{out}");
     }
 }

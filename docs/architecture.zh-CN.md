@@ -12,7 +12,7 @@
 
 - 首次接触、要建立系统心智模型的读者：按序读 §1–§3，再跳到关心的问题——§4 身份与访问、§5 写入路径、§6 检索、§7 dream 提炼、§8 治理。
 - 要改动行为的贡献者：把 §2（总体形态）、§3（数据模型）、§5（写入面）当作承重地图；断言「缺东西」之前先查 §10——很多缺口是刻意划定的边界而非遗漏。
-- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（79 REST 路由项 / 10 MCP 工具 / 15 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
+- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（80 REST 路由项 / 10 MCP 工具 / 15 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
 
 ---
 
@@ -33,7 +33,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 |---|---|
 | Crate | 12 个（`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`）+ 1 个集成目录 |
 | 核心表 | 19 张（migrations v1..v31、PG 链 v1..v32——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
-| REST | 79 个 route 项（99 个 method handler） |
+| REST | 80 个 route 项（100 个 method handler） |
 | Web UI | `/app` 静态工作台（21 页；JS 模块走 REST，无构建链） |
 | MCP | 10 个工具（wire 冻结）+ 可选的原生 skills 面（缺省关） |
 | CLI | 15 个顶层子命令（`memory`/`session`/`handoff` 名词组；`config` 另含 3 个子命令） |
@@ -1368,6 +1368,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - 用户面十二类 `user.*`（枚举与 payload 键见 §4.3；token 本身任何 payload 不出现）。**失败登录审计姿态**：对确实携带 token 的请求答 401 落 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`；指纹为 sha256 前缀，绝不含 token 本体；重复计入 `count` 字段，活窗总数经 stats `auth.invalid_token_5m` 读出）——暴力破解**可见性**而不产生事件洪水。自失败登录限流起，同一 kind 另承载**真做了校验的错口令登录**各一条（`reason:"invalid_credentials"`，payload `{username, ip, face, blocked_by}`——§4.2），任何登录面的错凭据应答都不再是无事件的；被限流拒绝的尝试（429）不落行。深度稽查仍归 LDAP 服务器（§4.2）。
 - 两处记档的例外：purge 匿名化改写（§8.3——一条 UPDATE；幂等、其余 kind 的 payload 不动）与分级保留白名单 DELETE（§7.8——只删 `[events_retention] retire_days` 列入的 kind，逐有清理的 kind 落 `events.pruned` 自审计）；其余 kind 与其余路径的 append-only 契约逐字保持。
 - 第十类 kind `user.purged` 即 purge 的 tombstone（§8.3）；第十一/十二类为 `user.profile_updated` / `user.login_failed`（§4.3）。
+- **审计浏览的按值筛选**（`GET /api/audit?payload=<key>=<value>`；线值契约见 docs/api.zh-CN.md §1.8）建在方言 IR 里（`query_ir::build_events_where`——行查询与 COUNT 同一 WHERE 栈）：键作为参数绑定（SQLite 绑 JSON 路径串 `$.<key>`、PG 绑 `->` / `->>` 的键文本），绝不拼进 SQL；布尔与文本是**类型敏感的 JSON 等值**——SQLite `json_type(…) = 'true' | 'false' | 'text'`（字符串本体再 `json_extract`，一律外裹 `json_valid` CASE：SQLite 的 JSON 函数对坏载荷报错）、PG `(payload -> key) = 'true'::jsonb` / `= to_jsonb(text)`——字符串 `"true"` 与数字 `1` 都不命中 `true`，文本也不命中数字或布尔的拼写；`null` 是文本取值读作 NULL，JSON null、键缺席与 payload 不是对象三者在两后端同读数（`!null` 取反面）。
 - **状态事件**：`memories.approved` / `memories.invalidated` 由 `Lingtai::set_status` 落——无论调用方（REST status 面、UI 按钮、dream 的矛盾/仲裁翻转），审计行都经该咽喉落定，payload `{memory_id, reason, confidence}`——但并非仅此一处：dream 各 pass 的产物直接 active 时自行追加 `memories.approved`（encode / upgrade / profile / promote L1 与 L2 / cross_check；encode 的写入时校验留 pending 的候选改落 `memories.added`——§7.4；正文被写入时校验换成更正的候选，其 `memories.approved` 行带判词与被换掉的草稿——§7.4），`ledger.rs` 的 capture Rewrite 联动另追加一条 `memories.invalidated`（`{machine, session, memory_ids, overflow}`，§5.1）。stats invalidation 分列按 `actor`（"dream" vs 人工）与 reason 落款前缀推导，不靠另立事件 kind。回滚（归档行的恢复之路）另落自己的 kind——`memories.rolled_back`（`{memory_id, version_no, from_status, to_status}`，2026-12-23 起由 store 的 `rollback_memory` 在回滚事务内写——此前由 `Lingtai::rollback` 在事务提交后旁路写）；`approved` / `invalidated` 都不落，stats 计数不把一次恢复读成新批准。
 
 **已退役的检索反馈线。** 检索反馈线（信号采集、曝光日志、dream 反馈隔离级）已于 2026-12-13 退役，三个事件种类（`memory.feedback` / `memory.exposed` / `dream.feedback`）留作历史只读（常量、种类目录项与审计白名单项保留），见 `docs/archive/specs/2026-12-13-occam-b-feedback-retire.md`。

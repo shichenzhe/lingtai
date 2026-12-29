@@ -191,7 +191,7 @@ Self-hosted memory peers (open-source mem0/Zep) do not ship application-layer co
 
 ### 5.6 doctor
 
-`lingtai doctor` probes serve health — connectivity/index/auth as three-state rows; black-hole addresses hit a 5s timeout and report FAIL instead of hanging; failures exit non-zero.
+`lingtai doctor` probes serve health — two checks as rows, REST `/api/index` and the MCP `/mcp` initialize handshake; black-hole addresses hit a 5s timeout and report FAIL instead of hanging; failures exit non-zero. Display lines after the table never fail the run: storage backend, auth probe (three states), and (since 2026-12-29) the stock self-check — with REST reachable it calls `GET /api/admin/integrity` once, with the token when one is configured and without one in trusted (no-auth) deployments too (the endpoint is open there), and prints how many applied proposal rows are back in `pending` (with the way out "archive them from the review queue" when > 0; `truncated: true` from the server → it adds that N is a lower bound); 401 / 403 / 404 (older server) / timeout (15 s for this request) → the line is silently omitted; REST unreachable → not requested.
 
 ### 5.7 Host validation (rmcp 3.x DNS rebinding guard — disabled at serve by default)
 

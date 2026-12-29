@@ -89,9 +89,9 @@ use crate::AppState;
 use crate::auth::{AuthContext, ScopeGuard};
 
 use admin::{
-    acl_delete, acl_list, acl_put, embed_backfill, project_team_delete, project_team_list,
-    project_team_put, scope_meta_delete, scope_meta_list, scope_meta_put, team_member_delete,
-    team_member_put, team_members_list, teams_list,
+    acl_delete, acl_list, acl_put, embed_backfill, integrity, project_team_delete,
+    project_team_list, project_team_put, scope_meta_delete, scope_meta_list, scope_meta_put,
+    team_member_delete, team_member_put, team_members_list, teams_list,
 };
 use audit::audit_list;
 use conflicts::{conflict_resolve, conflicts_list};
@@ -166,6 +166,8 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // 无 scope 行级视图），渲染在 mcp render_due_catalog 客户端单源。
         .route("/api/due", get(due_list))
         .route("/api/admin/embed-backfill", post(embed_backfill))
+        // 存量自检（超管只读；CLI doctor 的显示行消费）：回到待审的已应用提案行
+        .route("/api/admin/integrity", get(integrity))
         // 实体图谱邻域查询面（REST-only——MCP wire 冻结不变；
         // seed=实体名 + degree 装配，spec 2026-11-28-lingtai-m89-entity-graph）
         .route("/api/graph/entities", get(entity_graph_view))

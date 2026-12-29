@@ -191,7 +191,7 @@ TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cook
 
 ### 5.6 doctor
 
-`lingtai doctor` 探测 serve 健康——连通/索引/鉴权三态行；黑洞地址 5s 超时判 FAIL 不挂起；失败退出码非零。
+`lingtai doctor` 探测 serve 健康——两项检查打成表行：REST `/api/index` 与 MCP `/mcp` initialize 握手；黑洞地址 5s 超时判 FAIL 不挂起；失败退出码非零。表格后的显示行不参与 FAIL：存储后端、鉴权探测（三态），以及（2026-12-29 起）存量自检——REST 可达时调一次 `GET /api/admin/integrity`（配了 token 就带上；信任态 / 无鉴权部署没有 token 也发，端点在那里本就开放），打「存量自检：回到待审的已应用提案 N 条」（N > 0 追加「在审核队列把它们归档」；服务端答 `truncated: true` 时再追加「这个数是下界」）；401 / 403 / 404（旧服务端）/ 超时（这一请求 15 秒）→ 这一行静默不打；REST 不可达 → 不发。
 
 ### 5.7 Host 校验（rmcp 3.x DNS rebinding 防护——serve 缺省关闭）
 

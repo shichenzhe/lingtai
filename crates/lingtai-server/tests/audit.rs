@@ -283,3 +283,226 @@ async fn audit_limit_clamp() {
         "limit=999 钳 200 不炸"
     );
 }
+
+/// 审计位按值筛选（`payload=<key>=<value>`，可重复、多条 AND）：真 / 假 / 空（JSON null
+/// 与键缺席同读数）/ `!null` / 文本精确等值各回该回的行，`total` 与窗口同栈，与 kind /
+/// 分页叠加；坏键 / 坏值（含控制字符）/ 缺 `=` / 重复键 / 超条数上限各 400；门不变
+/// （非超管带 payload 照样 403）。播种：4 行 edit_applied + 1 行异 kind 带同样的键
+/// （at 交错 sleep 2ms）。
+#[tokio::test]
+async fn audit_payload_filter_matches_values_and_rejects_malformed() {
+    // ---- 门不变：非超管带 payload 照样 403（建号副作用不进下面的播种实例）----
+    {
+        let dir = DataDir::new();
+        let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+        let probe = bearer(&app, BOOTSTRAP, "/api/audit?payload=target_pinned=true").await;
+        assert_eq!(
+            probe.status(),
+            StatusCode::OK,
+            "超管带 payload 应 200：{}",
+            String::from_utf8(
+                axum::body::to_bytes(probe.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec()
+            )
+            .unwrap()
+        );
+        let user_tok = create_user_via_api(&app, BOOTSTRAP, "norman", false).await;
+        assert_eq!(
+            bearer(&app, &user_tok, "/api/audit?payload=target_pinned=true")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+            "非超管带 payload 应 403"
+        );
+        assert_eq!(
+            req(&app, "GET", "/api/audit?payload=target_pinned=true", &[])
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "未鉴权带 payload 应 401"
+        );
+    }
+
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let corpus: [(&str, serde_json::Value); 5] = [
+        (
+            "memory.edit_applied",
+            serde_json::json!({"i": 0, "target_pinned": true, "expected_target_pinned": false, "reason": "manual"}),
+        ),
+        (
+            "memory.edit_applied",
+            serde_json::json!({"i": 1, "target_pinned": false, "expected_target_pinned": true, "reason": "auto"}),
+        ),
+        (
+            "memory.edit_applied",
+            serde_json::json!({"i": 2, "target_pinned": false, "expected_target_pinned": null}),
+        ),
+        ("memory.edit_applied", serde_json::json!({"i": 3})),
+        (
+            "memories.added",
+            serde_json::json!({"i": 4, "target_pinned": true}),
+        ),
+    ];
+    for (kind, payload) in &corpus {
+        lt.store
+            .append_event(&NewEvent {
+                kind: kind.to_string(),
+                actor: "human:root".to_string(),
+                payload: payload.clone(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let seq = |v: &serde_json::Value| -> Vec<i64> {
+        v["events"]
+            .as_array()
+            .expect("events 数组")
+            .iter()
+            .map(|e| e["payload"]["i"].as_i64().unwrap())
+            .collect()
+    };
+    // 带 /api/audit 前缀的超管 GET（查询串含 payload 线值）
+    async fn get(app: &axum::Router, q: &str) -> axum::http::Response<Body> {
+        bearer(app, BOOTSTRAP, &format!("/api/audit{q}")).await
+    }
+
+    // ---- 真：只回键为真的 edit_applied 行（异 kind 的 i4 不进；字符串 / 数字形态由 store 面钉）----
+    let v =
+        json_body(get(&app, "?kind=memory.edit_applied&payload=target_pinned=true").await).await;
+    assert_eq!(
+        (seq(&v), v["total"].as_u64()),
+        (vec![0], Some(1)),
+        "真：{v}"
+    );
+    // ---- 假 ----
+    let v = json_body(
+        get(
+            &app,
+            "?kind=memory.edit_applied&payload=target_pinned=false",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (seq(&v), v["total"].as_u64()),
+        (vec![2, 1], Some(2)),
+        "假（at DESC）：{v}"
+    );
+    // ---- 不带 kind：异 kind 同键为真的行也回 ----
+    let v = json_body(get(&app, "?payload=target_pinned=true").await).await;
+    assert_eq!(
+        (seq(&v), v["total"].as_u64()),
+        (vec![4, 0], Some(2)),
+        "无 kind：{v}"
+    );
+    // ---- 空：JSON null 与键缺席的行都回 ----
+    let v = json_body(
+        get(
+            &app,
+            "?kind=memory.edit_applied&payload=expected_target_pinned=null",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (seq(&v), v["total"].as_u64()),
+        (vec![3, 2], Some(2)),
+        "空（JSON null + 键缺席）：{v}"
+    );
+    // ---- !null：其余（`!` 原样与 %21 编码两种写法同义）----
+    for q in [
+        "?kind=memory.edit_applied&payload=expected_target_pinned=!null",
+        "?kind=memory.edit_applied&payload=expected_target_pinned=%21null",
+    ] {
+        let v = json_body(get(&app, q).await).await;
+        assert_eq!(
+            (seq(&v), v["total"].as_u64()),
+            (vec![1, 0], Some(2)),
+            "!null（{q}）：{v}"
+        );
+    }
+    // ---- 文本精确等值（带空格的文本）；没有的文本 → 空 ----
+    let v = json_body(get(&app, "?payload=reason=manual").await).await;
+    assert_eq!(
+        (seq(&v), v["total"].as_u64()),
+        (vec![0], Some(1)),
+        "文本等值：{v}"
+    );
+    let v = json_body(get(&app, "?payload=reason=MANUAL").await).await;
+    assert_eq!(
+        (seq(&v), v["total"].as_u64()),
+        (vec![], Some(0)),
+        "文本大小写精确：{v}"
+    );
+    // ---- 多条 AND ----
+    let v = json_body(
+        get(
+            &app,
+            "?payload=expected_target_pinned=!null&payload=target_pinned=false",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (seq(&v), v["total"].as_u64()),
+        (vec![1], Some(1)),
+        "两条 payload AND：{v}"
+    );
+    // ---- 与分页叠加：窗口 1 行、total 仍是过滤后的 2 ----
+    let v = json_body(
+        get(
+            &app,
+            "?kind=memory.edit_applied&payload=expected_target_pinned=!null&limit=1&offset=1",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (seq(&v), v["total"].as_u64()),
+        (vec![0], Some(2)),
+        "payload 与分页同栈：{v}"
+    );
+    // ---- 400 面 ----
+    let mut over = String::from("?");
+    for i in 0..65 {
+        over.push_str(&format!("payload=k{i}=true&"));
+    }
+    for (q, why) in [
+        ("?payload=target_pinned", "缺 ="),
+        ("?payload=a.b=true", "坏键（点）"),
+        ("?payload=1abc=true", "坏键（数字起头）"),
+        ("?payload=target_pinned=!true", "坏值（! 起头不是 !null）"),
+        (
+            "?payload=target_pinned=%00",
+            "坏值（NUL——PG 的 text 参数不可含）",
+        ),
+        ("?payload=reason=a%09b", "坏值（制表符）"),
+        ("?payload=reason=a%0Ab", "坏值（换行）"),
+        (
+            "?payload=target_pinned=true&payload=target_pinned=false",
+            "重复键",
+        ),
+        ("?kind=bogus&payload=target_pinned=true", "kind 白名单照旧"),
+        (over.as_str(), "超条数上限"),
+    ] {
+        let resp = get(&app, q).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{why} 应 400：{q}");
+        let v = json_body(resp).await;
+        assert!(
+            v["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{why} 的 400 带文案：{v}"
+        );
+    }
+    // 控制字符那几条是解析器拒的（不是库报错 500、也不是别的 400）：文案点名原因
+    let v = json_body(get(&app, "?payload=target_pinned=%00").await).await;
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("control characters")),
+        "NUL 值的 400 文案点名控制字符：{v}"
+    );
+}

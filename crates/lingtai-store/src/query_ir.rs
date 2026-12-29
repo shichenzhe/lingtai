@@ -3,14 +3,14 @@
 //! 行映射/执行/分页仍在各后端。
 
 use crate::backend::{ScopeSel, ScopeView, TimeRange};
-use lingtai_types::model::{MemoryStatus, MemoryType};
+use lingtai_types::model::{CoreError, MemoryStatus, MemoryType};
 
 /// 绑定参数 IR：由方言按后端形态产出，后端各按驱动类型绑定（绑定序 =
 /// 占位编号序）。时间绑定形态方言决定（SQLite 直绑规范 TEXT / PG 绑
 /// `DateTime<Utc>`）；布尔差异走 [`Dialect::bool_lit`] 内联字面量，无变体。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundArg {
-    /// 文本（type/status/scope 段/可见性两参数/TTL-TEXT）。
+    /// 文本（type/status/scope 段/可见性两参数/TTL-TEXT/payload 键路径与文本值）。
     Text(String),
     /// 整型（scope 前缀字符窗宽）。
     Int(i64),
@@ -58,6 +58,19 @@ pub trait Dialect {
     /// tags 遍历元素在 IN 侧的引用（sqlite `json_each.value` /
     /// PG `t.tag`）。
     fn tags_elem(&self) -> &'static str;
+    /// events.payload 取键文本值的表达式（`key_ph` = 已消解类型的占位符，绑定值
+    /// 见 [`Self::payload_key_arg`]）：键缺席 / JSON null / 非对象 payload 两后端
+    /// 同回 NULL；SQLite 以 json_valid CASE 守坏 JSON（json_extract 对坏 JSON 报错）。
+    fn payload_text(&self, col: &str, key_ph: &str) -> String;
+    /// payload 键的绑定值（SQLite 绑 JSON 路径串 `$.<key>`、PG 绑键名）——键只经
+    /// 参数进语句、不拼进 SQL 文本。
+    fn payload_key_arg(&self, key: &str) -> BoundArg;
+    /// payload 键上的 JSON 布尔等值（类型敏感：字符串 "true" 与数字 1 都不等于
+    /// 布尔 true——两后端同读数）。
+    fn payload_bool_eq(&self, col: &str, key_ph: &str, b: bool) -> String;
+    /// payload 键上的 JSON 字符串等值（`val_ph` = 文本占位符；数字 / 布尔的文本
+    /// 形态不算——两后端同读数）。
+    fn payload_text_eq(&self, col: &str, key_ph: &str, val_ph: &str) -> String;
 }
 
 /// SQLite 方言：`?n` 占位符、无类型消解（动态类型）、时间走库内规范 TEXT
@@ -101,6 +114,28 @@ impl Dialect for SqliteDialect {
     fn tags_elem(&self) -> &'static str {
         "json_each.value"
     }
+    fn payload_text(&self, col: &str, key_ph: &str) -> String {
+        format!("json_extract({}, {key_ph})", json_guarded(col))
+    }
+    fn payload_key_arg(&self, key: &str) -> BoundArg {
+        BoundArg::Text(format!("$.{key}"))
+    }
+    fn payload_bool_eq(&self, col: &str, key_ph: &str, b: bool) -> String {
+        format!(
+            "json_type({}, {key_ph}) = '{}'",
+            json_guarded(col),
+            if b { "true" } else { "false" }
+        )
+    }
+    fn payload_text_eq(&self, col: &str, key_ph: &str, val_ph: &str) -> String {
+        let g = json_guarded(col);
+        format!("json_type({g}, {key_ph}) = 'text' AND json_extract({g}, {key_ph}) = {val_ph}")
+    }
+}
+
+/// SQLite 的 payload 守卫形态：坏 JSON 归 NULL（json 函数族对坏 JSON 报错）。
+fn json_guarded(col: &str) -> String {
+    format!("CASE WHEN json_valid({col}) THEN {col} END")
 }
 
 /// PG 方言：`$n` 占位符 + 显式类型消解、时间走 `DateTime<Utc>` 原生
@@ -143,6 +178,21 @@ impl Dialect for PgDialect {
     }
     fn tags_elem(&self) -> &'static str {
         "t.tag"
+    }
+    fn payload_text(&self, col: &str, key_ph: &str) -> String {
+        format!("({col} ->> {key_ph})")
+    }
+    fn payload_key_arg(&self, key: &str) -> BoundArg {
+        BoundArg::Text(key.to_string())
+    }
+    fn payload_bool_eq(&self, col: &str, key_ph: &str, b: bool) -> String {
+        format!(
+            "({col} -> {key_ph}) = '{}'::jsonb",
+            if b { "true" } else { "false" }
+        )
+    }
+    fn payload_text_eq(&self, col: &str, key_ph: &str, val_ph: &str) -> String {
+        format!("({col} -> {key_ph}) = to_jsonb({val_ph})")
     }
 }
 
@@ -331,15 +381,93 @@ pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<Bound
 
 /// 审计浏览过滤面（R8-C/M115）：kinds 空切片 = 全 kind（省子句，与
 /// MemQuery.types 的 Option 语义区分——无「正面空集恒假」态）；actor
-/// 精确等值；range 绑 at 列（TimeRange [since, until) 语义随源）。
+/// 精确等值；range 绑 at 列（TimeRange [since, until) 语义随源）；payload
+/// 逐条 AND（键值形态见 [`PayloadVal`]，空切片 = 不过滤）。
 pub struct EventQuery<'a> {
     pub kinds: &'a [String],
     pub actor: Option<&'a str>,
     pub range: Option<&'a TimeRange>,
+    pub payload: &'a [(String, PayloadVal)],
 }
 
-/// WHERE 片段构造：kind IN → actor 等值 → at 区间。返回 where 子句与
-/// 绑定参数（绑定序 = 占位编号序；不含 limit/offset——与行查询/COUNT
+/// 审计位按值过滤的值形态（REST `payload=<key>=<value>` 的 `<value>`）：真 / 假 /
+/// 空（JSON null、键缺席、payload 不是对象三者同读数）/ 非空 / 文本精确等值。
+/// 布尔与文本都是类型敏感的 JSON 等值——字符串 "true" 与数字 1 都不等于布尔 true。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayloadVal {
+    True,
+    False,
+    Null,
+    NotNull,
+    Text(String),
+}
+
+/// `payload=` 线值条数上限（每条至多两个绑定参数；防畸形超长参数把占位符推爆，
+/// kind 多值 64 段同口径）。
+pub const PAYLOAD_FILTER_MAX: usize = 64;
+
+/// REST `payload=` 线值解析（`<key>=<value>` 可重复，只认结构不触库）：键过白名单
+/// （它经绑定参数进 JSON 路径）、值四形态 `true` / `false` / `null` / `!null`、其余文本
+/// 精确等值；缺 `=`、`!` 起头不是 `!null`、值含控制字符、重复键、超条数上限 → `Invalid`。
+pub fn parse_payload_filters(raw: &[String]) -> Result<Vec<(String, PayloadVal)>, CoreError> {
+    if raw.len() > PAYLOAD_FILTER_MAX {
+        return Err(CoreError::Invalid(format!(
+            "parameter `payload` must not exceed {PAYLOAD_FILTER_MAX} entries; got {}",
+            raw.len()
+        )));
+    }
+    let mut out: Vec<(String, PayloadVal)> = Vec::with_capacity(raw.len());
+    for s in raw {
+        let Some((key, value)) = s.split_once('=') else {
+            return Err(CoreError::Invalid(format!(
+                "invalid payload filter {s:?}: expected <key>=<value>"
+            )));
+        };
+        if !valid_payload_key(key) {
+            return Err(CoreError::Invalid(format!(
+                "invalid payload filter key {key:?}: must match ^[A-Za-z_][A-Za-z0-9_]*$"
+            )));
+        }
+        if out.iter().any(|(k, _)| k == key) {
+            return Err(CoreError::Invalid(format!(
+                "duplicate payload filter key {key:?}"
+            )));
+        }
+        // PG 的 text 参数不可含 NUL：原样绑定会库报错 500、与 SQLite 的空集不等价——解析期拒掉
+        if value.chars().any(char::is_control) {
+            return Err(CoreError::Invalid(format!(
+                "invalid payload filter value {value:?}: must not contain control characters"
+            )));
+        }
+        let v = match value {
+            "true" => PayloadVal::True,
+            "false" => PayloadVal::False,
+            "null" => PayloadVal::Null,
+            "!null" => PayloadVal::NotNull,
+            _ if value.starts_with('!') => {
+                return Err(CoreError::Invalid(format!(
+                    "invalid payload filter value {value:?}: a leading ! is only valid as !null"
+                )));
+            }
+            _ => PayloadVal::Text(value.to_string()),
+        };
+        out.push((key.to_string(), v));
+    }
+    Ok(out)
+}
+
+/// payload 键白名单 `^[A-Za-z_][A-Za-z0-9_]*$`（字节判定，不引 regex）：键经绑定
+/// 参数进 JSON 路径，白名单是硬要求——点 / 引号 / 空白等路径语法字符一律拒。
+fn valid_payload_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// WHERE 片段构造：kind IN → actor 等值 → at 区间 → payload 谓词逐条 AND。返回
+/// where 子句与绑定参数（绑定序 = 占位编号序；不含 limit/offset——与行查询/COUNT
 /// 两消费面同栈单源）。
 pub fn build_events_where(q: &EventQuery, d: &dyn Dialect) -> (String, Vec<BoundArg>) {
     let mut n = 0usize;
@@ -374,6 +502,26 @@ pub fn build_events_where(q: &EventQuery, d: &dyn Dialect) -> (String, Vec<Bound
             let p = ph!();
             parts.push(format!("at < {}", d.ts_cast(&p)));
             binds.push(b);
+        }
+    }
+    // payload 谓词：键占位一个绑定（同一条内复用），文本值再占一个；键名不进 SQL 文本
+    let col = "payload";
+    for (key, val) in q.payload {
+        let key_ph = d.text_cast(&ph!());
+        binds.push(d.payload_key_arg(key));
+        match val {
+            PayloadVal::Null => parts.push(format!("{} IS NULL", d.payload_text(col, &key_ph))),
+            PayloadVal::NotNull => {
+                parts.push(format!("{} IS NOT NULL", d.payload_text(col, &key_ph)))
+            }
+            PayloadVal::True | PayloadVal::False => {
+                parts.push(d.payload_bool_eq(col, &key_ph, matches!(val, PayloadVal::True)))
+            }
+            PayloadVal::Text(t) => {
+                let v_ph = d.text_cast(&ph!());
+                binds.push(BoundArg::Text(t.clone()));
+                parts.push(d.payload_text_eq(col, &key_ph, &v_ph));
+            }
         }
     }
     let clause = if parts.is_empty() {
@@ -737,5 +885,233 @@ WHERE v.owner = {u} OR v.owner IS NULL)";
             assert_eq!(frag, format!(" WHERE status = $1::text AND pinned = {p}"));
             assert_eq!(kinds(&binds), ["text"]);
         }
+    }
+
+    /// 线值解析：四形态 + 文本（带 `=` 的文本、空文本、大小写精确——`TRUE` 是文本不是布尔）。
+    #[test]
+    fn parse_payload_filters_accepts_the_four_value_forms_and_text() {
+        let raw = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(
+            parse_payload_filters(&[]).unwrap().is_empty(),
+            "缺席 = 空栈"
+        );
+        let got = parse_payload_filters(&raw(&[
+            "target_pinned=true",
+            "expected_target_pinned=false",
+            "run_id=null",
+            "actor_id=!null",
+            "reason=proposal applied",
+            "a=b=c",
+            "empty=",
+            "_x1=TRUE",
+        ]))
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("target_pinned".into(), PayloadVal::True),
+                ("expected_target_pinned".into(), PayloadVal::False),
+                ("run_id".into(), PayloadVal::Null),
+                ("actor_id".into(), PayloadVal::NotNull),
+                ("reason".into(), PayloadVal::Text("proposal applied".into())),
+                ("a".into(), PayloadVal::Text("b=c".into())),
+                ("empty".into(), PayloadVal::Text(String::new())),
+                ("_x1".into(), PayloadVal::Text("TRUE".into())),
+            ]
+        );
+    }
+
+    /// 线值解析的拒收面：坏键（空 / 数字起头 / 点 / 引号 / 空白——JSON 路径注入面）、
+    /// 以 `!` 起头又不是 `!null`、值含控制字符（NUL / 制表 / 换行 / DEL / C1——PG 的
+    /// text 参数不可含 NUL，两后端不等价）、缺 `=`、同一键重复（同值也算）、超条数上限。
+    #[test]
+    fn parse_payload_filters_rejects_malformed_input() {
+        for (raw, mark) in [
+            (vec!["target_pinned"], "expected <key>=<value>"),
+            (vec![""], "expected <key>=<value>"),
+            (vec!["=true"], "payload filter key"),
+            (vec!["1abc=true"], "payload filter key"),
+            (vec!["a.b=true"], "payload filter key"),
+            (vec!["a['x']=true"], "payload filter key"),
+            (vec!["a b=true"], "payload filter key"),
+            (vec!["target_pinned=!true"], "payload filter value"),
+            (vec!["target_pinned=!"], "payload filter value"),
+            (vec!["target_pinned=\u{0}"], "payload filter value"),
+            (vec!["target_pinned=a\tb"], "payload filter value"),
+            (vec!["target_pinned=a\nb"], "payload filter value"),
+            (vec!["target_pinned=\u{7f}"], "payload filter value"),
+            (vec!["target_pinned=\u{85}"], "payload filter value"),
+            (
+                vec!["target_pinned=true", "target_pinned=false"],
+                "duplicate",
+            ),
+            (
+                vec!["target_pinned=true", "target_pinned=true"],
+                "duplicate",
+            ),
+        ] {
+            let raw: Vec<String> = raw.iter().map(|s| s.to_string()).collect();
+            let err = parse_payload_filters(&raw).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Invalid(_)),
+                "{raw:?} 应 Invalid：{err:?}"
+            );
+            assert!(
+                err.to_string().contains(mark),
+                "{raw:?} 的文案应含 {mark:?}：{err}"
+            );
+        }
+        let many: Vec<String> = (0..PAYLOAD_FILTER_MAX)
+            .map(|i| format!("k{i}=true"))
+            .collect();
+        assert_eq!(
+            parse_payload_filters(&many).unwrap().len(),
+            PAYLOAD_FILTER_MAX,
+            "恰在上限放行"
+        );
+        let mut over = many.clone();
+        over.push("kx=true".into());
+        assert!(
+            matches!(parse_payload_filters(&over), Err(CoreError::Invalid(_))),
+            "超上限 Invalid"
+        );
+    }
+
+    /// payload 谓词快照：子句序 kind → actor → at → payload，占位编号顺延；键与文本值
+    /// 都走绑定参数（键名不进 SQL 文本——注入面钉）；四类值的双方言形态。
+    #[test]
+    fn events_where_snapshot_payload_predicates() {
+        let payload = vec![
+            ("target_pinned".to_string(), PayloadVal::True),
+            ("expected_target_pinned".to_string(), PayloadVal::Null),
+            ("run_id".to_string(), PayloadVal::Text("abc".to_string())),
+            ("actor".to_string(), PayloadVal::NotNull),
+            ("k".to_string(), PayloadVal::False),
+        ];
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: None,
+            payload: &payload,
+        };
+        let g = "CASE WHEN json_valid(payload) THEN payload END";
+        let (frag, binds) = build_events_where(&q, &SqliteDialect);
+        assert_eq!(
+            frag,
+            format!(
+                " WHERE json_type({g}, ?1) = 'true' AND json_extract({g}, ?2) IS NULL \
+AND json_type({g}, ?3) = 'text' AND json_extract({g}, ?3) = ?4 \
+AND json_extract({g}, ?5) IS NOT NULL AND json_type({g}, ?6) = 'false'"
+            )
+        );
+        assert_eq!(
+            binds,
+            vec![
+                BoundArg::Text("$.target_pinned".into()),
+                BoundArg::Text("$.expected_target_pinned".into()),
+                BoundArg::Text("$.run_id".into()),
+                BoundArg::Text("abc".into()),
+                BoundArg::Text("$.actor".into()),
+                BoundArg::Text("$.k".into()),
+            ]
+        );
+        assert!(
+            !frag.contains("target_pinned") && !frag.contains("abc"),
+            "键名与文本值不进 SQL 文本：{frag}"
+        );
+        let (frag, binds) = build_events_where(&q, &PgDialect);
+        assert_eq!(
+            frag,
+            " WHERE (payload -> $1::text) = 'true'::jsonb AND (payload ->> $2::text) IS NULL \
+AND (payload -> $3::text) = to_jsonb($4::text) AND (payload ->> $5::text) IS NOT NULL \
+AND (payload -> $6::text) = 'false'::jsonb"
+        );
+        assert_eq!(
+            binds,
+            vec![
+                BoundArg::Text("target_pinned".into()),
+                BoundArg::Text("expected_target_pinned".into()),
+                BoundArg::Text("run_id".into()),
+                BoundArg::Text("abc".into()),
+                BoundArg::Text("actor".into()),
+                BoundArg::Text("k".into()),
+            ]
+        );
+        // 与 kinds / actor 同栈：payload 段的占位编号顺延（kind 两个 + actor 一个 → 键是第 4 个）
+        let two_kinds = vec![
+            "memory.edit_applied".to_string(),
+            "memories.added".to_string(),
+        ];
+        let one = vec![("target_pinned".to_string(), PayloadVal::True)];
+        let q = EventQuery {
+            kinds: &two_kinds,
+            actor: Some("root"),
+            range: None,
+            payload: &one,
+        };
+        let (frag, binds) = build_events_where(&q, &SqliteDialect);
+        assert_eq!(
+            frag,
+            format!(" WHERE kind IN (?1, ?2) AND actor = ?3 AND json_type({g}, ?4) = 'true'")
+        );
+        assert_eq!(kinds(&binds), ["text", "text", "text", "text"]);
+        assert_eq!(binds[3], BoundArg::Text("$.target_pinned".into()));
+        let (frag, binds) = build_events_where(&q, &PgDialect);
+        assert_eq!(
+            frag,
+            " WHERE kind IN ($1::text, $2::text) AND actor = $3::text \
+AND (payload -> $4::text) = 'true'::jsonb"
+        );
+        assert_eq!(binds[3], BoundArg::Text("target_pinned".into()));
+        // 与 at 区间同栈：两界各占一个占位，payload 段的键 / 值顺延其后
+        let range = TimeRange {
+            since: Some("2026-12-01T00:00:00.000000000Z".to_string()),
+            until: Some("2026-12-02T00:00:00.000000000Z".to_string()),
+        };
+        let text = vec![("k".to_string(), PayloadVal::Text("abc".to_string()))];
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: Some(&range),
+            payload: &text,
+        };
+        let (frag, binds) = build_events_where(&q, &SqliteDialect);
+        assert_eq!(
+            frag,
+            format!(
+                " WHERE at >= ?1 AND at < ?2 AND json_type({g}, ?3) = 'text' AND json_extract({g}, ?3) = ?4"
+            )
+        );
+        assert_eq!(
+            binds,
+            vec![
+                BoundArg::Text("2026-12-01T00:00:00.000000000Z".into()),
+                BoundArg::Text("2026-12-02T00:00:00.000000000Z".into()),
+                BoundArg::Text("$.k".into()),
+                BoundArg::Text("abc".into()),
+            ]
+        );
+        let (frag, binds) = build_events_where(&q, &PgDialect);
+        assert_eq!(
+            frag,
+            " WHERE at >= $1::timestamptz AND at < $2::timestamptz AND (payload -> $3::text) = to_jsonb($4::text)"
+        );
+        assert_eq!(kinds(&binds), ["dt", "dt", "text", "text"]);
+        assert_eq!(
+            binds[2..],
+            vec![BoundArg::Text("k".into()), BoundArg::Text("abc".into())]
+        );
+        // 空栈零 WHERE
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: None,
+            payload: &[],
+        };
+        assert_eq!(
+            build_events_where(&q, &SqliteDialect),
+            (String::new(), vec![])
+        );
+        assert_eq!(build_events_where(&q, &PgDialect), (String::new(), vec![]));
     }
 }

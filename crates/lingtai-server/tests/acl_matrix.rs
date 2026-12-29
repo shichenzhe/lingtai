@@ -445,6 +445,9 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
     // ACL 管理面非超管 403（T2 已落，矩阵复检一格）
     let resp = req(&app, "GET", "/api/acl", &auth(&ids.bob), "").await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // 存量自检面（超管只读，门同 /api/audit）非超管 403（矩阵复检一格）
+    let resp = req(&app, "GET", "/api/admin/integrity", &auth(&ids.bob), "").await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 // ---- 矩阵：admin（carol@team:x）全通 ----

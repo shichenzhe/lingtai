@@ -173,10 +173,85 @@ fn list_events_filtered_propagates_malformed_payload() {
         kinds: &kinds,
         actor: None,
         range: None,
+        payload: &[],
     };
     let err = s.list_events_filtered(&q, 0, 10).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("decode event payload"), "{msg}");
+    assert!(msg.contains(dirty), "报错须指名脏行 id：{msg}");
+}
+
+/// 审计位按值筛选对坏 JSON 的守卫：payload 谓词以 json_valid CASE 守坏行——按值筛
+/// （真 / 假 / 文本）不命中坏行、语句不报错（json_extract 对坏 JSON 本会报错）；按空
+/// 值筛（`null`）选中坏行，解码照旧 fail-closed 上抛并指名脏行 id。
+#[test]
+fn list_events_filtered_payload_predicate_guards_malformed_json() {
+    use crate::query_ir::PayloadVal;
+    let t = tmp_store();
+    let s = &t.store;
+    let clean = s
+        .append_event(&NewEvent {
+            kind: "k.ok".into(),
+            actor: "u".into(),
+            payload: serde_json::json!({"target_pinned": true}),
+        })
+        .unwrap();
+    let dirty = "01zzzzzzzzzzzzzzzzzzzzzzzz9";
+    {
+        let c = s.inner.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                dirty,
+                "k.ok",
+                "u",
+                "{not json",
+                "2026-12-12T00:00:00.000000000Z"
+            ],
+        )
+        .unwrap();
+    }
+    let no_kinds: Vec<String> = Vec::new();
+    // (值, 干净行是否命中)：真 / 非空命中干净行，假 / 文本 "x" 谁都不命中——坏行在四臂都不命中
+    for (val, label, hits_clean) in [
+        (PayloadVal::True, "真", true),
+        (PayloadVal::NotNull, "非空", true),
+        (PayloadVal::False, "假", false),
+        (PayloadVal::Text("x".into()), "文本", false),
+    ] {
+        let payload = vec![("target_pinned".to_string(), val)];
+        let q = crate::query_ir::EventQuery {
+            kinds: &no_kinds,
+            actor: None,
+            range: None,
+            payload: &payload,
+        };
+        let (rows, total) = s.list_events_filtered(&q, 0, 10).unwrap();
+        let got: Vec<&str> = rows.iter().map(|e| e.id.as_str()).collect();
+        let want: Vec<&str> = if hits_clean {
+            vec![clean.as_str()]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            (got.clone(), total),
+            (want.clone(), want.len() as u64),
+            "按{label}筛：坏行不命中、不报错"
+        );
+    }
+    let payload = vec![("target_pinned".to_string(), PayloadVal::Null)];
+    let q = crate::query_ir::EventQuery {
+        kinds: &no_kinds,
+        actor: None,
+        range: None,
+        payload: &payload,
+    };
+    let err = s.list_events_filtered(&q, 0, 10).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("decode event payload"),
+        "按空筛选中坏行 → 解码失败上抛：{msg}"
+    );
     assert!(msg.contains(dirty), "报错须指名脏行 id：{msg}");
 }
 

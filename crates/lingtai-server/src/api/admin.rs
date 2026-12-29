@@ -11,8 +11,10 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::auth::{
-    AuthContext, acl_management_denied, scope_meta_management_denied, team_management_denied,
+    AuthContext, acl_management_denied, audit_management_denied, scope_meta_management_denied,
+    team_management_denied,
 };
+use lingtai_memory::chain_has_applied_snapshot;
 
 use super::team_project::{invalid_request, scope_name_validate, scope_note_validate};
 use super::{error_response, guard_of, system_write_denied, user_mgmt_actor};
@@ -106,6 +108,89 @@ pub(super) async fn embed_backfill(
         }
     };
     (StatusCode::OK, Json(body)).into_response()
+}
+
+// ---- 存量自检端点（超管只读；CLI `lingtai doctor` 的显示行消费） ----
+
+/// 存量自检每页枚举的待审行数（offset 窗口逐页走）。
+const INTEGRITY_PAGE: u32 = 500;
+/// 存量自检最多枚举的待审行数：扫满之后待审行还没完 → 响应带 `truncated: true`。
+const INTEGRITY_SCAN_CAP: u32 = 10_000;
+
+/// `GET /api/admin/integrity`：回到待审的已应用提案行（pending、带提案指针、链上有应用
+/// 归档快照——批准必被拒的存量）的 id 列表（升序），门同 `/api/audit`；经窄视图逐页读
+/// 待审行、带指针的逐行读链（不扩 store 契约）。响应 `{revived_applied_proposals, checked_at[, truncated]}`。
+pub(super) async fn integrity(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = audit_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match revived_applied_proposals(&st.lt.store).await {
+        Ok((ids, truncated)) => {
+            let mut body = serde_json::json!({
+                "revived_applied_proposals": ids,
+                "checked_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            });
+            if truncated {
+                body["truncated"] = serde_json::Value::Bool(true);
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// 存量扫描：逐页枚举全库待审行，带提案指针的（[`proposal_kind_of`] 有值）读版本链判
+/// 应用归档快照（判定单点 [`chain_has_applied_snapshot`]）；返回（id 升序，是否没扫完——
+/// 扫满 [`INTEGRITY_SCAN_CAP`] 后再探一行定 truncated，恰在上限的待审行集算扫完）。
+async fn revived_applied_proposals(
+    backend: &Arc<dyn lingtai_store::backend::StoreBackend>,
+) -> anyhow::Result<(Vec<String>, bool)> {
+    use lingtai_types::model::{MemoryStatus, proposal_kind_of};
+    let store = lingtai_store::Store::from_arc(Arc::clone(backend));
+    let pending = MemoryStatus::Pending;
+    // 非快照读：offset 分页走的是 `modified_at DESC, id ASC` 的活序，扫描期间待审集合一变
+    // （新行落到前面、已扫过的行被改而回到顶部）后面各页的起点会落回上一页——id 收进
+    // BTreeSet 去重；反过来，有待审行在扫到它之前离开集合时可能漏报，存量以重跑为准
+    // （不扩 store 契约就没有快照读，如实记）。
+    let mut offset = 0u32;
+    let mut revived = std::collections::BTreeSet::new();
+    loop {
+        let page = store
+            .memories()
+            .list_memories(
+                None,
+                Some(&pending),
+                None,
+                None,
+                None,
+                INTEGRITY_PAGE,
+                offset,
+            )
+            .await?;
+        let full = page.len() == INTEGRITY_PAGE as usize;
+        for m in &page {
+            if proposal_kind_of(&m.sources).is_some()
+                && chain_has_applied_snapshot(&store.compliance().list_versions(&m.id).await?)
+            {
+                revived.insert(m.id.clone());
+            }
+        }
+        if !full {
+            return Ok((revived.into_iter().collect(), false));
+        }
+        offset += INTEGRITY_PAGE;
+        if offset >= INTEGRITY_SCAN_CAP {
+            let more = !store
+                .memories()
+                .list_memories(None, Some(&pending), None, None, None, 1, offset)
+                .await?
+                .is_empty();
+            return Ok((revived.into_iter().collect(), more));
+        }
+    }
 }
 
 // ---- scope ACL 管理端点（仅超管） ----

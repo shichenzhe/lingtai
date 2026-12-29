@@ -1102,11 +1102,13 @@ impl StoreBackend for SqliteStore {
         let kinds = q.kinds.to_vec();
         let actor = q.actor.map(str::to_string);
         let range = q.range.cloned();
+        let payload = q.payload.to_vec();
         on_blocking_pool(move || {
             let q = crate::query_ir::EventQuery {
                 kinds: &kinds,
                 actor: actor.as_deref(),
                 range: range.as_ref(),
+                payload: &payload,
             };
             store.list_events_filtered(&q, offset, limit)
         })

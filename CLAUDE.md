@@ -79,7 +79,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/六 pass/安全/已知边界）/ api.md（79 路由条目 + MCP 十件套 + 可选的原生 skills 面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/六 pass/安全/已知边界）/ api.md（80 路由条目 + MCP 十件套 + 可选的原生 skills 面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
 2. **README.md**：入口（定位 / 特性速览 / Quickstart 三步 / 文档地图——CLI 速查与配置示例已移 docs/api.md、docs/configuration.md）
 3. `docs/archive/`（已收口的 specs 与实施 plans，2026-12-12 归档）、`docs/specs/`（仍在修订的在飞账本）与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 

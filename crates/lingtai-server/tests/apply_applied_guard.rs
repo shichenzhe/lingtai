@@ -6,7 +6,7 @@ mod common;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use common::{DataDir, authed_test_app};
+use common::{DataDir, authed_test_app, create_user_via_api};
 use lingtai_types::reasons::PROPOSAL_ROW_ARCHIVED;
 use tower::ServiceExt;
 
@@ -371,5 +371,200 @@ async fn a_revived_applied_deprecation_is_refused_too() {
             .len(),
         applied_before,
         "被拒的批准不落 applied 事件"
+    );
+}
+
+/// 带给定凭证的 GET（req 恒带 bootstrap；非超管 / 未鉴权两臂从这里走）。
+async fn get_with(
+    app: &axum::Router,
+    token: Option<&str>,
+    uri: &str,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder().method("GET").uri(uri);
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    app.clone()
+        .oneshot(b.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// 存量自检端点 `GET /api/admin/integrity`：恰返回复活行（edit 与 deprecate 各一）的 id、升序；
+/// 普通在途提案行、已归档的已应用提案行不出现；复活行落在第 1 页之后（前面压着 520 条更新的
+/// 待审行）仍被找到；`checked_at` 是 RFC3339；不超上限不带 `truncated`；门同 `/api/audit`
+/// （非超管 403、未鉴权 401）。
+#[tokio::test]
+async fn integrity_endpoint_lists_only_revived_applied_proposals() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let (revived_edit, _, _) = revived_edit_proposal(&dir, &app).await;
+    // 普通在途提案行（没批准过）
+    let t_open = make_active(&app, "存量自检的夹具：在途提案的目标行，长度足够通过校验").await;
+    let open = propose_edit(
+        &app,
+        &t_open,
+        "存量自检的夹具：在途提案要写进目标的正文，长度足够",
+    )
+    .await;
+    // 已归档的已应用提案行（批准后留在归档态）
+    let t_done = make_active(&app, "存量自检的夹具：已归档提案的目标行，长度足够通过校验").await;
+    let archived = propose_edit(
+        &app,
+        &t_done,
+        "存量自检的夹具：已归档提案要写进目标的正文，长度足够",
+    )
+    .await;
+    assert_eq!(approve(&app, &archived, "").await.status(), StatusCode::OK);
+    // 复活的下线提案行同理
+    let t_dep = make_active(&app, "存量自检的夹具：下线提案的目标行，长度足够通过校验").await;
+    let revived_dep = propose_deprecate(&app, &t_dep, "存量自检的夹具：下线提案的理由").await;
+    assert_eq!(
+        approve(&app, &revived_dep, "").await.status(),
+        StatusCode::OK
+    );
+    revive(&dir, &revived_dep);
+    assert_eq!(
+        (
+            row(&app, &open).await["status"].as_str(),
+            row(&app, &archived).await["status"].as_str()
+        ),
+        (Some("pending"), Some("archived")),
+        "夹具：在途行与归档行的状态"
+    );
+    // 直插的待审行比两条复活行新（扫描按 modified_at DESC 走）：复活行落到第 1 页之后
+    insert_plain_pending(&dir, 1, 520, NEWER_THAN_REVIVED);
+    for id in [&revived_edit, &revived_dep] {
+        assert!(
+            pending_rank(&dir, id) >= 500,
+            "夹具：复活行 {id} 落在 offset ≥ 500 的页里"
+        );
+    }
+
+    let resp = req(&app, "GET", "/api/admin/integrity", "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管应 200");
+    let v = json(resp).await;
+    let mut want = vec![revived_edit.as_str(), revived_dep.as_str()];
+    want.sort_unstable();
+    assert_eq!(
+        v["revived_applied_proposals"],
+        serde_json::json!(want),
+        "恰复活的两行（id 升序）：{v}"
+    );
+    let checked_at = v["checked_at"].as_str().expect("checked_at 字符串");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(checked_at).is_ok(),
+        "checked_at 是 RFC3339：{checked_at}"
+    );
+    assert!(v.get("truncated").is_none(), "不超上限不带 truncated：{v}");
+
+    // 门：非超管 403、未鉴权 401（建号不落记忆行，不影响上面的读数）
+    let user_tok = create_user_via_api(&app, BOOTSTRAP, "norman", false).await;
+    assert_eq!(
+        get_with(&app, Some(&user_tok), "/api/admin/integrity")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "非超管应 403"
+    );
+    assert_eq!(
+        get_with(&app, None, "/api/admin/integrity").await.status(),
+        StatusCode::UNAUTHORIZED,
+        "未鉴权应 401"
+    );
+}
+
+/// 直插的待审行用的 `modified_at`：比任何夹具行（都取当下）新 / 旧——存量扫描按
+/// `modified_at DESC, id ASC` 走，新行排在复活行前面、旧行排在后面。
+const NEWER_THAN_REVIVED: &str = "2099-12-31T00:00:00.000000000Z";
+const OLDER_THAN_REVIVED: &str = "2026-12-01T00:00:00.000000000Z";
+
+/// 直插 n 条无指针的待审行，id 的序号从 `first` 起、`modified_at` 取给定值（一条递归 CTE
+/// 语句；只给基表列——后加列都可空 / 带缺省）。
+fn insert_plain_pending(dir: &DataDir, first: usize, n: usize, modified_at: &str) {
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    let inserted = conn
+        .execute(
+            &format!(
+                "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, sources, \
+                   created_at, modified_at, occurred_at) \
+                 WITH RECURSIVE c(i) AS (SELECT {first} UNION ALL SELECT i + 1 FROM c WHERE i < {first} + {n} - 1) \
+                 SELECT printf('01PLAINCAP0000000000%06d', i), 'semantic', 'team:demo', 'plain', \
+                        'plain body', 0.9, 'pending', '[]', '[]', \
+                        '2026-12-01T00:00:00.000000000Z', ?1, \
+                        '2026-12-01T00:00:00.000000000Z' FROM c"
+            ),
+            rusqlite::params![modified_at],
+        )
+        .unwrap();
+    assert_eq!(inserted, n, "夹具：恰插 {n} 行");
+}
+
+/// 给定待审行在存量扫描顺序（`modified_at DESC, id ASC`）里的位次（0 起）——用来钉
+/// 夹具：复活行确实落在后面的页里，不是恒在第 1 页。
+fn pending_rank(dir: &DataDir, id: &str) -> usize {
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM memories p JOIN memories q ON q.id = ?1 \
+         WHERE p.status = 'pending' AND q.status = 'pending' AND p.id <> q.id \
+           AND (p.modified_at > q.modified_at \
+                OR (p.modified_at = q.modified_at AND p.id < q.id))",
+        rusqlite::params![id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// 存量自检的扫描上限：待审行恰 10 000（直插 9 999 条比复活行新的 + 复活行 1，复活行落在
+/// 最后一页）算扫完、不带 `truncated`；再多一条比复活行**旧**的（10 001）→ 带
+/// `truncated: true`，复活行在扫描范围内照常在；再多一条比复活行**新**的（10 002）→ 复活行
+/// 被挤出扫描范围，列表为空但仍带 `truncated: true`——截断时 N 只是下界。
+#[tokio::test]
+async fn integrity_endpoint_marks_truncation_beyond_the_scan_cap() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let (revived, _, _) = revived_edit_proposal(&dir, &app).await;
+    insert_plain_pending(&dir, 1, 9_999, NEWER_THAN_REVIVED);
+    assert_eq!(
+        pending_rank(&dir, &revived),
+        9_999,
+        "夹具：复活行是第 10 000 条"
+    );
+    let v = json(req(&app, "GET", "/api/admin/integrity", "").await).await;
+    assert_eq!(
+        v["revived_applied_proposals"],
+        serde_json::json!([revived.as_str()]),
+        "恰在上限：复活行在最后一页、照常在：{v}"
+    );
+    assert!(
+        v.get("truncated").is_none(),
+        "恰 10 000 行算扫完、不带 truncated：{v}"
+    );
+    insert_plain_pending(&dir, 10_000, 1, OLDER_THAN_REVIVED);
+    let v = json(req(&app, "GET", "/api/admin/integrity", "").await).await;
+    assert_eq!(
+        v["revived_applied_proposals"],
+        serde_json::json!([revived.as_str()]),
+        "超上限、复活行仍在扫描范围内：照常在：{v}"
+    );
+    assert_eq!(
+        v["truncated"],
+        serde_json::json!(true),
+        "超上限带 truncated：{v}"
+    );
+    insert_plain_pending(&dir, 10_001, 1, NEWER_THAN_REVIVED);
+    assert_eq!(
+        pending_rank(&dir, &revived),
+        10_000,
+        "夹具：复活行落到上限之外"
+    );
+    let v = json(req(&app, "GET", "/api/admin/integrity", "").await).await;
+    assert_eq!(
+        (
+            v["revived_applied_proposals"].clone(),
+            v["truncated"].clone()
+        ),
+        (serde_json::json!([]), serde_json::json!(true)),
+        "复活行被挤出扫描范围：列表为空、带 truncated（N 只是下界）：{v}"
     );
 }

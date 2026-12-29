@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::Extension;
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Query, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lingtai_store::query_ir::EventQuery;
@@ -125,7 +125,8 @@ pub(super) const AUDIT_KINDS: [&str; 67] = [
 /// 精确等值；`since`/`until` RFC3339（**半开区间 [since, until)**——at
 /// 列语义，与 memories 面的发生时间闭区间不同界）；`limit` 缺省 50
 /// 钳 [1,200]、`offset` 窗口位移（u32 形参负数/溢出由 Query 提取器 400
-/// 拒收）。
+/// 拒收）。`payload=`（可重复）不在此结构里：Query 提取器的 serde_urlencoded
+/// 不把重复键收进 Vec，从 [`RawQuery`] 取（见 [`payload_params`]）。
 #[derive(Deserialize)]
 pub(super) struct AuditQuery {
     #[serde(default)]
@@ -140,6 +141,19 @@ pub(super) struct AuditQuery {
     limit: Option<u32>,
     #[serde(default)]
     offset: Option<u32>,
+}
+
+/// 原始查询串里的全部 `payload=` 值（保持出现序）：按 axum 自身解析查询串的同一
+/// 口径（`form_urlencoded`——首个 `=` 分键值、`+` 与百分号解码），`payload=a=b`
+/// 的值是 `a=b`；重复键 AND。
+fn payload_params(raw: Option<&str>) -> Vec<String> {
+    raw.map(|q| {
+        form_urlencoded::parse(q.as_bytes())
+            .filter(|(k, _)| k == "payload")
+            .map(|(_, v)| v.into_owned())
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// `GET /api/events/kinds`：事件 kind 目录——审计页「类型」标题与
@@ -166,12 +180,15 @@ pub(super) async fn event_kinds_list() -> Response {
 /// `GET /api/audit`：超管门的审计事件浏览（`{events, total, kinds}`）。
 /// 行 = 全量 payload（无投影——治理呈现面语义锚，与 `/api/events`
 /// 的白名单投影分流）；`total` 与分页窗口解耦；`kinds` 回显白名单
-/// 全集（前端下拉单源）；排序 `at DESC, id ASC`（最新在前）。
+/// 全集（前端下拉单源）；排序 `at DESC, id ASC`（最新在前）；`payload=`
+/// 审计位按值筛选（`<key>=<value>`，真 / 假 / `null`（JSON null 或键缺席）/
+/// `!null` / 文本精确等值，多条 AND，谓词与 COUNT 同栈）。
 /// `Event` 无 serde derive → `json!` 手拼（stats handler 同款先例）。
 pub(super) async fn audit_list(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     Query(p): Query<AuditQuery>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
     if let Some(denied) = audit_management_denied(auth.as_deref()) {
         return denied;
@@ -196,12 +213,19 @@ pub(super) async fn audit_list(
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
+    // payload 线值解析（键白名单 / 值形态 / 重复键 → Invalid → 400；只认结构不触库）
+    let payload_owned =
+        match lingtai_store::query_ir::parse_payload_filters(&payload_params(raw.as_deref())) {
+            Ok(list) => list,
+            Err(e) => return error_response(anyhow::Error::new(e)),
+        };
     let limit = p.limit.unwrap_or(50).clamp(1, 200);
     let offset = p.offset.unwrap_or(0);
     let q = EventQuery {
         kinds: &kinds_owned,
         actor: p.actor.as_deref(),
         range: range.as_ref(),
+        payload: &payload_owned,
     };
     match st.lt.store.list_events_filtered(&q, offset, limit).await {
         Ok((rows, total)) => {

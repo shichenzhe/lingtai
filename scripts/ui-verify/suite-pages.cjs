@@ -1203,6 +1203,84 @@ module.exports = async (ctx) => {
       }
     });
 
+    // 审计位按值筛选：工具栏两个下拉（目标置顶位 / 知情确认）→ 提交后清单读带对应的 payload=<key>=<value>（可重复，`!` 编成 %21）、
+    // 选中态随重画留着；翻页不丢筛选；筛选一动偏移归零；重置 → 两个下拉回「全部」、请求不带 payload。
+    // 清单读由路由替身应答（一行 user.created 夹具 × 一页，让「下一页」可点）并记下每次请求的 URL
+    await scene("audit-payload-filter", [], async () => {
+      const page = await newPage(browser, "audit-payload-filter");
+      await page.goto(base + `/?token=${rootTok}`);
+      await page.waitForSelector(".lt-sider nav");
+      const urls = [];
+      const ev = (n) => ({ id: `01AU0PAYLOAD000000000000${String(n).padStart(2, "0")}`, at: "2026-12-25T01:02:03Z", kind: "user.created", actor: "root", payload: { n } });
+      const s = { body: { kinds: ["memory.edit_applied", "user.created"], total: 200, events: Array.from({ length: 50 }, (_, i) => ev(i)) } };
+      const handler = (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        urls.push(new URL(route.request().url()));
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(s.body) });
+      };
+      await page.route(/\/api\/audit(\?|$)/, handler);
+      await page.goto(base + "/app/audit");
+      const ready = await page.waitForSelector("#toolbar", { timeout: 8000 }).then(() => true, () => false);
+      await drain(page);
+      const sel = (id, v) => page.selectOption(`#${id}`, v, { timeout: 3000 }).then(() => true, () => false);
+      const submit = () => page.evaluate(() => document.querySelector("#toolbar").requestSubmit()).then(() => true, () => false);
+      const clickNext = () => page.click('[data-pg="next"]', { timeout: 3000 }).then(() => true, () => false);
+      const clickReset = () => page.click("#btn-reset", { timeout: 3000 }).then(() => true, () => false);
+      const values = () => page.evaluate(() => ({ pinned: document.querySelector("#audit-pinned")?.value ?? null, informed: document.querySelector("#audit-informed")?.value ?? null }));
+      // 提交并等那一次清单读落地；返回它的查询串读数（payload 参数全列、offset）
+      const readAfter = async (act) => {
+        const n = urls.length;
+        const ok = await act();
+        const sent = await until(() => urls.length > n);
+        await drain(page);
+        const u = urls.at(-1);
+        return { ok, sent, path: u?.pathname ?? null, payloads: u?.searchParams.getAll("payload") ?? null, offset: u?.searchParams.get("offset") ?? null, values: await values() };
+      };
+      const has = await page.evaluate(() => !!document.querySelector("#audit-pinned") && !!document.querySelector("#audit-informed"));
+      check("审计页工具栏：「目标置顶位」「知情确认」两个下拉在场、缺省都是「全部」；清单读不带 payload",
+        ready && has && urls.length === 1 && JSON.stringify(await values()) === JSON.stringify({ pinned: "", informed: "" }) && (urls.at(-1)?.searchParams.has("payload") ?? true) === false,
+        JSON.stringify({ ready, has, reads: urls.length, ...(await values()), payloads: urls.at(-1)?.searchParams.getAll("payload") ?? null }));
+      {
+        const picked = await sel("audit-pinned", "true");
+        const r = await readAfter(submit);
+        check("审计页：选「已置顶」提交 → 清单读带 payload=target_pinned=true（只这一个）、选中态留在下拉上",
+          ready && picked && r.ok && r.sent && r.path === "/api/audit" && JSON.stringify(r.payloads) === JSON.stringify(["target_pinned=true"]) && r.values.pinned === "true" && r.values.informed === "",
+          JSON.stringify({ ready, picked, ...r }));
+      }
+      {
+        const picked = await sel("audit-informed", "!null");
+        const r = await readAfter(submit);
+        check("审计页：再选「知情」提交 → 两个 payload 参数都在（知情位的 ! 编成 %21）",
+          ready && picked && r.ok && r.sent && JSON.stringify(r.payloads) === JSON.stringify(["target_pinned=true", "expected_target_pinned=!null"])
+            // 线上的形态：URLSearchParams 把 `=` 与 `!` 都编成 %3D / %21（浏览器记下的资源 URL 原样可查）
+            && (await page.evaluate(() => [...performance.getEntriesByType("resource")].some((e) => e.name.includes("/api/audit?") && e.name.includes("payload=expected_target_pinned%3D%21null")))),
+          JSON.stringify({ ready, picked, ...r }));
+      }
+      {
+        const r = await readAfter(clickNext);
+        const clicked = r.ok;
+        check("审计页：带筛选翻到下一页 → 请求带 offset=50、两个 payload 照带",
+          ready && clicked && r.sent && r.offset === "50" && JSON.stringify(r.payloads) === JSON.stringify(["target_pinned=true", "expected_target_pinned=!null"]),
+          JSON.stringify({ ready, clicked, ...r }));
+      }
+      {
+        const picked = await sel("audit-pinned", "false");
+        const r = await readAfter(submit);
+        check("审计页：翻页之后改筛选提交 → 偏移归零、请求按新的筛选带 payload=target_pinned=false",
+          ready && picked && r.ok && r.sent && r.offset === "0" && JSON.stringify(r.payloads) === JSON.stringify(["target_pinned=false", "expected_target_pinned=!null"]) && r.values.pinned === "false",
+          JSON.stringify({ ready, picked, ...r }));
+      }
+      {
+        const r = await readAfter(clickReset);
+        const clicked = r.ok;
+        check("审计页：重置 → 两个下拉回「全部」、清单读不带 payload、偏移归零",
+          ready && clicked && r.sent && (r.payloads ?? []).length === 0 && r.offset === "0" && JSON.stringify(r.values) === JSON.stringify({ pinned: "", informed: "" }),
+          JSON.stringify({ ready, clicked, ...r }));
+      }
+      await page.unroute(/\/api\/audit(\?|$)/, handler);
+      await page.context().close();
+    });
+
     // I2′ 会话详情页一条 + J7：提炼产出卡是在主卡之后另取的。恢复之后主读重发一次、走后台；数据没变时主卡不重画（打过的标记还在）、
     // 提炼产出不重取（那条读恰 0 次新增）、没有横幅；主读的数据变了才跟着多取一次
     await scene("detail-restore", [], async () => {

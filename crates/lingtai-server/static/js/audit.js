@@ -2,7 +2,8 @@
 // 名称，线值在悬停提示）+ 操作者补全 + 时间窗 + 分页；行点击展开载荷。
 // 两个提案应用类型的摘要把治理位（目标置顶位、知情位）前置；回滚类型
 // 显示回滚到的版本号与状态变化。
-// 数据面：GET /api/audit?kind&actor&since&until&limit&offset——包络
+// 数据面：GET /api/audit?kind&actor&since&until&payload&limit&offset（payload 可重复：审计位
+// 按值筛选，工具栏「目标置顶位」「知情确认」两个下拉各出一条）——包络
 // {events,total,kinds}（kinds = 审计白名单回显：类型下拉只列其中条目）；
 // 名称单源 GET /api/events/kinds。只选分类不带类型时，把该分类下的审计
 // 白名单类型整组作为 kind 多值下发（端点接受逗号多值）。
@@ -12,6 +13,7 @@ import { t } from "./i18n.js";
 const PAGE = 50;
 const state = {
   audited: new Set(), groups: [], domain: "", kind: "", actor: "", since: "", until: "",
+  pinned: "", informed: "",
   offset: 0, total: 0, hits: [], loading: false, loadError: null,
 };
 let expanded = null; // 展开行的事件 id
@@ -76,6 +78,9 @@ async function fetchPage(offset = state.offset, groups = state.groups) {
   const since = toIso(state.since), until = toIso(state.until);
   if (since) qs.set("since", since);
   if (until) qs.set("until", until);
+  // 两个治理位下拉 → payload=<key>=<value>（URLSearchParams 把 `=` 与 `!` 编成 %3D / %21）
+  if (state.pinned) qs.append("payload", `target_pinned=${state.pinned}`);
+  if (state.informed) qs.append("payload", `expected_target_pinned=${state.informed}`);
   qs.set("limit", String(PAGE));
   qs.set("offset", String(offset));
   const r = await api(`/api/audit?${qs}`);
@@ -96,6 +101,10 @@ async function reload({ background } = {}) {
   });
   if (background && landed === true) { expanded = null; render(); }
 }
+
+// 治理位下拉的选项（[线值片段, 文案]，空值 = 全部；文案由调用方经 t() 取——键要写成静态引用）
+const triOptions = (cur, opts) =>
+  opts.map(([v, label]) => `<option value="${v}"${cur === v ? " selected" : ""}>${label}</option>`).join("");
 
 // 类型下拉：不带分类 = 全部分组；带分类 = 只列该分类（不再重复「全部类型」
 // 之外的空组）。每项只有中文名称，线值在 value。
@@ -162,6 +171,10 @@ function render() {
       <input class="lt-input" name="since" type="datetime-local" value="${esc(state.since)}"></div>
     <div class="lt-field"><label>${t("audit.until")}</label>
       <input class="lt-input" name="until" type="datetime-local" value="${esc(state.until)}"></div>
+    <div class="lt-field"><label>${t("audit.f.pinned")}</label>
+      <select class="lt-select" name="pinned" id="audit-pinned">${triOptions(state.pinned, [["", t("audit.pinned.all")], ["true", t("audit.pinned.yes")], ["false", t("audit.pinned.no")]])}</select></div>
+    <div class="lt-field"><label>${t("audit.f.informed")}</label>
+      <select class="lt-select" name="informed" id="audit-informed">${triOptions(state.informed, [["", t("audit.informed.all")], ["!null", t("audit.informed.yes")], ["null", t("audit.informed.no")]])}</select></div>
     <button class="lt-btn primary" type="submit">${t("audit.query")}</button>
     <button class="lt-btn" type="button" id="btn-reset">${t("audit.reset")}</button>
   </form>
@@ -187,11 +200,14 @@ ${pager}`;
     state.actor = String(f.get("actor") ?? "");
     state.since = f.get("since") ?? "";
     state.until = f.get("until") ?? "";
+    state.pinned = f.get("pinned") ?? "";
+    state.informed = f.get("informed") ?? "";
     state.offset = 0;
     reload();
   };
   $("btn-reset").onclick = () => {
     state.domain = ""; state.kind = ""; state.actor = ""; state.since = ""; state.until = "";
+    state.pinned = ""; state.informed = "";
     state.offset = 0;
     reload();
   };

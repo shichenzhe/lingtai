@@ -52,6 +52,9 @@ metrics-exporter-prometheus = "0.19.0"
 ring = "0.17"
 # settings:llm 密文与 secrets.key 主密钥文件的编码
 base64.workspace = true
+# /api/audit 的可重复 `payload=` 查询参数（RawQuery 取串后按 axum 同一口径解析；
+# axum 经 serde_urlencoded 已在依赖树内）；tests/ 的查询串 / form 序列化夹具同用
+form_urlencoded = "1.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
@@ -65,9 +68,6 @@ tracing-subscriber.workspace = true
 wiremock = "0.6"
 # ui.yml 键集守卫测试（每键 zh/en 双字段——结构性防漏译）
 serde_yaml = "0.9"
-# 查询串/form 序列化与 sha256 hex 测试夹具（产线原语已随身份域/
-# oauth 迁 lingtai-identity——tests/ 五件仍消费）
-form_urlencoded = "1.2"
 sha2.workspace = true
 # run() 接线行为级锚——真起服（tokio::spawn run + 轮询
 # /api/index）后 /mcp 三步会话打 memory_add 的 HTTP 客户端

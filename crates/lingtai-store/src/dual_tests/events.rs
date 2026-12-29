@@ -411,6 +411,7 @@ async fn events_filtered_audit_window_equivalent() {
             kinds: &[],
             actor: None,
             range: None,
+            payload: &[],
         };
         let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
         assert_eq!(total, 6, "[{name}] 臂1 全量 total");
@@ -432,6 +433,7 @@ async fn events_filtered_audit_window_equivalent() {
             kinds: &added,
             actor: None,
             range: None,
+            payload: &[],
         };
         let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
         assert_eq!(total, 2, "[{name}] 臂2 单 kind total");
@@ -442,6 +444,7 @@ async fn events_filtered_audit_window_equivalent() {
             kinds: &two,
             actor: None,
             range: None,
+            payload: &[],
         };
         let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
         assert_eq!(total, 4, "[{name}] 臂3 双 kind 并集 total");
@@ -451,6 +454,7 @@ async fn events_filtered_audit_window_equivalent() {
             kinds: &[],
             actor: Some("dream"),
             range: None,
+            payload: &[],
         };
         let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
         assert_eq!(total, 3, "[{name}] 臂4 单 actor total");
@@ -466,6 +470,7 @@ async fn events_filtered_audit_window_equivalent() {
             kinds: &[],
             actor: None,
             range: Some(&range),
+            payload: &[],
         };
         let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
         assert_eq!(total, 4, "[{name}] 臂5 区间收窄 total");
@@ -480,6 +485,7 @@ async fn events_filtered_audit_window_equivalent() {
             kinds: &[],
             actor: None,
             range: None,
+            payload: &[],
         };
         let (rows, total) = b.list_events_filtered(&q, 2, 2).await.unwrap();
         assert_eq!(seq(&rows), vec![3, 2], "[{name}] 臂6 offset 窗口位移");
@@ -541,5 +547,272 @@ async fn events_filtered_audit_window_equivalent() {
         }
         let b = Arc::new(pg.clone()) as Arc<dyn StoreBackend>;
         arms("pg", b.as_ref()).await;
+    }
+}
+
+/// 审计位按值过滤双后端等价：四类值 × 行形态（键为真 / 为假 / JSON null / 键缺席 /
+/// payload 是数组 / payload 是字符串标量 / 值是字符串 "true" / 值是数字 1 / 文本 / 空文本 /
+/// payload 列为 SQL NULL——两后端该列都可空）逐臂同读数；COUNT 与窗口同栈；与 kinds /
+/// actor / at 区间的 AND（占位编号顺延）；多条件 AND；offset 窗口。
+/// 布尔与文本都是类型敏感的 JSON 等值：`true` 不命中字符串 "true" 与数字 1、文本 "1"
+/// 不命中数字 1；`null` 命中 JSON null / 键缺席 / 非对象 payload / SQL NULL 四者（两后端同）。
+/// at 钉值同 [`events_filtered_audit_window_equivalent`]；行以 id 认（非对象 / NULL payload
+/// 带不了标记）。
+#[tokio::test]
+async fn events_filtered_payload_predicates_equivalent() {
+    use crate::backend::StoreBackend;
+    use crate::query_ir::{EventQuery, PayloadVal};
+    use crate::sqlite::SqliteStore;
+    use std::sync::Arc;
+
+    let applied = "memory.edit_applied";
+    #[rustfmt::skip]
+    let corpus: Vec<(&str, serde_json::Value)> = vec![
+        (applied, serde_json::json!({"target_pinned": true, "reason": "x"})),          // 0
+        (applied, serde_json::json!({"target_pinned": false})),                        // 1
+        (applied, serde_json::json!({"target_pinned": null})),                         // 2
+        (applied, serde_json::json!({"other": 1})),                                    // 3 键缺席
+        (applied, serde_json::json!([true, false])),                                   // 4 数组
+        (applied, serde_json::json!("target_pinned")),                                 // 5 字符串标量
+        (applied, serde_json::json!({"target_pinned": "true"})),                       // 6
+        (applied, serde_json::json!({"target_pinned": 1})),                            // 7
+        (applied, serde_json::json!({"target_pinned": "abc"})),                        // 8
+        (applied, serde_json::json!({"target_pinned": ""})),                           // 9
+        ("memories.added", serde_json::json!({"target_pinned": true})),                // 10 异 kind
+        (applied, serde_json::json!({"target_pinned": true, "reason": "y"})),          // 11 actor 异
+        (applied, serde_json::json!({"target_pinned": true})),                         // 12 落库后改成 SQL NULL
+    ];
+    fn pin_at(i: usize) -> String {
+        format!("2026-12-10T00:00:{i:02}.000000000Z")
+    }
+    fn at(i: usize) -> String {
+        pin_at(i)
+    }
+
+    // 全 kind、无 actor、无时间窗，只带 payload 谓词的一臂（limit 50 取全）
+    async fn run(
+        b: &dyn StoreBackend,
+        payload: &[(String, PayloadVal)],
+    ) -> (Vec<crate::backend::Event>, u64) {
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: None,
+            payload,
+        };
+        b.list_events_filtered(&q, 0, 50).await.unwrap()
+    }
+
+    async fn arms(
+        name: &str,
+        b: &dyn StoreBackend,
+        idx: &std::collections::HashMap<String, usize>,
+    ) {
+        // 行集读子：按 id 认回语料下标、升序（at 钉值序与下标同向，这里不锁行序）
+        let ids = |rows: &[crate::backend::Event]| {
+            let mut v: Vec<usize> = rows.iter().map(|e| idx[&e.id]).collect();
+            v.sort_unstable();
+            v
+        };
+        let k = |s: &str| s.to_string();
+        let (rows, total) = run(b, &[(k("target_pinned"), PayloadVal::True)]).await;
+        assert_eq!(
+            (ids(&rows), total),
+            (vec![0, 10, 11], 3),
+            "[{name}] True：字符串 \"true\" 与数字 1 不命中"
+        );
+        let (rows, total) = run(b, &[(k("target_pinned"), PayloadVal::False)]).await;
+        assert_eq!((ids(&rows), total), (vec![1], 1), "[{name}] False");
+        let (rows, total) = run(b, &[(k("target_pinned"), PayloadVal::Null)]).await;
+        assert_eq!(
+            (ids(&rows), total),
+            (vec![2, 3, 4, 5, 12], 5),
+            "[{name}] Null：JSON null / 键缺席 / 非对象 payload / SQL NULL"
+        );
+        let (rows, total) = run(b, &[(k("target_pinned"), PayloadVal::NotNull)]).await;
+        assert_eq!(
+            (ids(&rows), total),
+            (vec![0, 1, 6, 7, 8, 9, 10, 11], 8),
+            "[{name}] NotNull：SQL NULL 不算非空"
+        );
+        let text = |v: &str| PayloadVal::Text(v.to_string());
+        for (raw, want) in [
+            ("abc", vec![8]),
+            ("", vec![9]),
+            ("true", vec![6]),
+            ("1", vec![]),
+        ] {
+            let (rows, total) = run(b, &[(k("target_pinned"), text(raw))]).await;
+            assert_eq!(
+                (ids(&rows), total),
+                (want.clone(), want.len() as u64),
+                "[{name}] Text({raw:?})：数字 1 不是字符串"
+            );
+        }
+        // 多条件 AND
+        let (rows, total) = run(
+            b,
+            &[
+                (k("target_pinned"), PayloadVal::True),
+                (k("reason"), text("x")),
+            ],
+        )
+        .await;
+        assert_eq!((ids(&rows), total), (vec![0], 1), "[{name}] 两条件 AND");
+        // 与 kinds 同栈 AND
+        let added = vec!["memories.added".to_string()];
+        let one = vec![(k("target_pinned"), PayloadVal::True)];
+        let q = EventQuery {
+            kinds: &added,
+            actor: None,
+            range: None,
+            payload: &one,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 50).await.unwrap();
+        assert_eq!(
+            (ids(&rows), total),
+            (vec![10], 1),
+            "[{name}] kind AND payload"
+        );
+        // 与 actor 同栈 AND
+        let q = EventQuery {
+            kinds: &[],
+            actor: Some("dream"),
+            range: None,
+            payload: &one,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 50).await.unwrap();
+        assert_eq!(
+            (ids(&rows), total),
+            (vec![11], 1),
+            "[{name}] actor AND payload"
+        );
+        // 与 at 区间同栈 AND（占位编号：两界在前、键在后）：[at1, at11) 内为真的是 10
+        let range = crate::backend::TimeRange {
+            since: Some(at(1)),
+            until: Some(at(11)),
+        };
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: Some(&range),
+            payload: &one,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 50).await.unwrap();
+        assert_eq!(
+            (ids(&rows), total),
+            (vec![10], 1),
+            "[{name}] at 区间 AND payload"
+        );
+        let null = vec![(k("target_pinned"), PayloadVal::Null)];
+        let range = crate::backend::TimeRange {
+            since: Some(at(3)),
+            until: Some(at(6)),
+        };
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: Some(&range),
+            payload: &null,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 50).await.unwrap();
+        assert_eq!(
+            (ids(&rows), total),
+            (vec![3, 4, 5], 3),
+            "[{name}] at 区间 AND payload=null"
+        );
+        // 窗口与 COUNT 同栈：NotNull 8 行，limit=3 offset=6 → 窗口 2 行、total 8
+        let not_null = vec![(k("target_pinned"), PayloadVal::NotNull)];
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: None,
+            payload: &not_null,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 6, 3).await.unwrap();
+        assert_eq!(
+            (rows.len(), total),
+            (2, 8),
+            "[{name}] offset 窗口与 total 解耦"
+        );
+        let raw: Vec<usize> = rows.iter().map(|e| idx[&e.id]).collect();
+        assert_eq!(
+            raw,
+            vec![1, 0],
+            "[{name}] 窗口是 at DESC 序的尾两行（下标 1、0）"
+        );
+    }
+
+    // sqlite：自建库播种 + 旁路连接钉 at
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteStore::open_with_dims(&dir.path().join("l.db"), 2).unwrap();
+        let mut idx = std::collections::HashMap::new();
+        let mut ids = Vec::new();
+        for (i, (kind, payload)) in corpus.iter().enumerate() {
+            let actor = if i == 11 { "dream" } else { "svc" };
+            let id = s
+                .append_event(&NewEvent {
+                    kind: (*kind).into(),
+                    actor: actor.into(),
+                    payload: payload.clone(),
+                })
+                .unwrap();
+            idx.insert(id.clone(), i);
+            ids.push(id);
+        }
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("l.db")).unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                conn.execute(
+                    "UPDATE events SET at = ?1 WHERE id = ?2",
+                    rusqlite::params![pin_at(i), id],
+                )
+                .unwrap();
+            }
+            // 第 12 行的 payload 列改成 SQL NULL（append 落的是 JSON 文本，不是列 NULL）
+            conn.execute(
+                "UPDATE events SET payload = NULL WHERE id = ?1",
+                rusqlite::params![ids[12]],
+            )
+            .unwrap();
+        }
+        let b = Arc::new(s) as Arc<dyn StoreBackend>;
+        arms("sqlite", b.as_ref(), &idx).await;
+    }
+
+    // pg：pg_only（未设 DSN → 跳过 PG 侧，sqlite 侧已断言）
+    if let Some(case) = pg_only().await {
+        let pg = &case.store;
+        let mut idx = std::collections::HashMap::new();
+        let mut ids = Vec::new();
+        for (i, (kind, payload)) in corpus.iter().enumerate() {
+            let actor = if i == 11 { "dream" } else { "svc" };
+            let id = pg
+                .append_event(&NewEvent {
+                    kind: (*kind).into(),
+                    actor: actor.into(),
+                    payload: payload.clone(),
+                })
+                .await
+                .unwrap();
+            idx.insert(id.clone(), i);
+            ids.push(id);
+        }
+        for (i, id) in ids.iter().enumerate() {
+            sqlx::query("UPDATE events SET at = $1::timestamptz WHERE id = $2")
+                .bind(pin_at(i))
+                .bind(id)
+                .execute(&pg.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE events SET payload = NULL WHERE id = $1")
+            .bind(&ids[12])
+            .execute(&pg.pool)
+            .await
+            .unwrap();
+        let b = Arc::new(pg.clone()) as Arc<dyn StoreBackend>;
+        arms("pg", b.as_ref(), &idx).await;
     }
 }

@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 79 route 项 / 99 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、实体图谱与 entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
+| REST | `http://<host>:8420/api/...` | 80 route 项 / 100 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、实体图谱与 entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关——只有工具面） | 10 个工具 + 可选的原生 skills 面（缺省关；只在直连 `/mcp` 的 http 形态上，网关不带） | 工具 wire 冻结：agent 面检索/读取/写入/提案/到期提醒确认/交接单列读接手；另有显式开启的 SEP-2640 skills/resources 供给面 |
 | Web UI | `http://<host>:8420/` | `/app` 工作台（21 页）+ `/login` | `/app` 静态工作台（原生 JS 模块走 REST，无构建链）：search / memories / entities / transcripts / review 批量+veto / handoffs / stats / profile 自助 / OAuth 授权同意 + 超管组（acl / users / teams / webhooks / audit / system / export / settings） |
 | CLI | `lingtai <子命令>` | 15 个顶层子命令（`memory`/`session`/`handoff` 名词组叶 + `config` 3 子命令；`pull` 已于 2026-12-16 退役） | 运维与客户端侧入口 |
 
-## 1. REST（79 route 项 / 99 个 method handler）
+## 1. REST（80 route 项 / 100 个 method handler）
 
-计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 67 项 / 82 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助四路由（tokens / peers / teams / profile）、账号状态两路由 `/api/users/{username}/disable` 与 `/enable`、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/export` 导出下载；团队 / 项目实体写路由；`/api/events/kinds`）+ `llm_settings.rs` 2 / 4 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：上一版数字（66 / 81）漏计了 `api/mod.rs` 里 `/api/users/{username}/disable` 与 `/enable` 两条账号状态路由——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。`GET /api/l0` 已于 2026-12-16（奥卡姆批 H）从 `api/mod.rs` 移除——上数为移除后的数（mod.rs 恰又回到 66 / 81，但成因不同）。
+计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 68 项 / 83 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助四路由（tokens / peers / teams / profile）、账号状态两路由 `/api/users/{username}/disable` 与 `/enable`、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/admin/integrity` 存量自检路由、`/api/export` 导出下载；团队 / 项目实体写路由；`/api/events/kinds`）+ `llm_settings.rs` 2 / 4 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：上一版数字（66 / 81）漏计了 `api/mod.rs` 里 `/api/users/{username}/disable` 与 `/enable` 两条账号状态路由——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。`GET /api/l0` 已于 2026-12-16（奥卡姆批 H）从 `api/mod.rs` 移除——上数为移除后的数（mod.rs 恰又回到 66 / 81，但成因不同）。
 
 整个 `/api` 面通用的约定：
 
@@ -311,11 +311,12 @@
   - 行 = `{id, kind, actor, payload, at}` 自游标升序（`Event` 无 serde derive → `json!` 手拼，stats handler 先例）；
   - `next` = **原始批**批末 id（空批 null）——kind 过滤不回退游标（webhook 投递面同款口径：被滤 kind 照推游标），回填为 `after` 即向后翻页，不漏行不重读；
   - 已认证全局门（stats 同款——本树 auth_mw 统一 401 早退，不做逐 scope 判定）；
-  - 审计浏览（超管、全量 payload、全 kind、时间窗）→ `/api/audit`（§1.8）。
+  - 审计浏览（超管、全量 payload、全 kind、时间窗）→ `/api/audit`（§1.8）；
+  - 审核底账的存量自检（超管：回到待审的已应用提案行）→ `GET /api/admin/integrity`（§1.8）。
 - `/api/l0`（L0 会话摘要）已于 2026-12-16 退役（奥卡姆批 H）——路由卸载、答路由层 404；`[gen] l0*` 配置键随之删除（存量配置带 `[gen]` 段启动失败并报键名）。
 - `/metrics`——Prometheus 文本暴露，标准 pull 采集端直接抓。响应 `Content-Type: text/plain; version=0.0.4; charset=utf-8`；只有 `# TYPE` 行（宏记录不带 description，无 `# HELP`）。指标族：`lingtai_http_requests_total`（标签 `method`/`route`/`status`）、`lingtai_http_request_duration_seconds`（标签 `route`）、`lingtai_dream_llm_tokens_total`（标签 `pass`/`direction`——逐 dream pass 的 prompt/completion token 计量，含 encode 内的写入时校验（`pass="check"`），另有 `query_rewrite`）、`lingtai_dream_pass_duration_seconds`（标签 `pass`）、`lingtai_search_duration_seconds`、`lingtai_scheduler_ticks_total`（标签 `scheduler`）、`lingtai_webhook_deliveries_total`（标签 `result`）。基数守卫：`route` 标签恒为**路由模板**（`/api/memories/{id}`——具体 id 值不入标签；未匹配与 404 fallback 读 `unmatched`）。HTTP 计数层是最外层中间件——401/404 响应同样被观测。计数器进程生命周期（Prometheus 抓取约定：重启 reset 由抓取端 `rate()` 处理）。鉴权开时无凭据答 **401** 带 `WWW-Authenticate: Bearer`（机器面形态——302 到登录页会让抓取端拿到 HTML）。
 
-### 1.8 治理：ACL、project-team、teams、scope-meta、审计浏览
+### 1.8 治理：ACL、project-team、teams、scope-meta、审计浏览、存量自检
 
 | 路由 | 方法 | 权限 | 概要 |
 |---|---|---|---|
@@ -332,7 +333,8 @@
 | `/api/teams/{team}/members/{user}` | PUT/DELETE | 仅超管 | 角色 UPSERT（首成员隐式建团）/ 幂等删除 |
 | `/api/scope-meta` | GET | 仅超管 | 档位行升序——`{scope, visibility, name, note}` |
 | `/api/scope-meta/{scope}` | PUT/DELETE | 仅超管 | 档位 UPSERT（天花板校验）——body `{visibility, name?, note?}` → `{scope, visibility, name, note}` / 回退 internal |
-| `/api/audit` | GET | 仅超管 | 审计事件浏览——全量 payload 行 `{events, total, kinds}`；过滤 kind×N（逗号分段，闭集白名单，未知 / 空段 / 超 64 段 400）/ actor / since-until（RFC3339） |
+| `/api/audit` | GET | 仅超管 | 审计事件浏览——全量 payload 行 `{events, total, kinds}`；过滤 kind×N（逗号分段，闭集白名单，未知 / 空段 / 超 64 段 400）/ actor / since-until（RFC3339）/ payload×N（`payload=<key>=<value>`，可重复 AND——见下方按值筛选一条；2026-12-29 起） |
+| `/api/admin/integrity` | GET | 仅超管 | 审核底账的存量自检——`{revived_applied_proposals: [id…], checked_at}`：**回到待审的已应用提案行**（状态 `pending`、带提案指针、版本链上有保留 reason `proposal applied` 的应用归档快照——审核页出「批准」但批准必被拒 422 的行）的 id 列表（升序）；`checked_at` 为 RFC3339；待审行按 500 一页枚举、上限 10 000 行，到上限还没走完响应多一个 `truncated: true`（不超不带这个键；此时列表只是下界——被挤出上限的复活行不报）；按 `modified_at DESC` 活序做的非快照读，扫描期间有待审行离开集合时可能漏报（id 去重；存量以重跑为准）；门同 `/api/audit`（401 / 403）；只读、零写入；`lingtai doctor` 把条数打成一行显示行（2026-12-29 起） |
 | `/api/system/config` | GET | 仅超管 | 配置白名单包络，六组 `capability` / `auth` / `runtime` / `governance` / `backup` / `ingest`；五类敏感值（api_key / service_password / postgres DSN / oauth signing_key / auth_token）零输出，只回已配置布尔；模型能力位 `llm_*` 与密钥位 `llm_*_api_key` 读**运行态**（随设置面的保存即时变化），其余为启动快照 |
 | `/api/system/settings/llm` | GET/PUT/DELETE | 仅超管 | 模型接入设置（存库，AES-256-GCM 加密落库；按槽覆盖配置文件 `[llm.*]` 基线——chat / chat_small / embedding / reranker / vision）。`GET` → `{saved, running, vector_dims, secrets_ready, key_source, key_path, unreadable}`，密钥一律脱敏为 `api_key_set` + 尾 4 位 `api_key_hint`（仅密钥 ≥8 字符时出现）；`PUT` body 按槽三态（键不在 = 不动、`null` = 清除覆盖、对象 = 整槽替换——`api_key` 留空沿用〔上一份库内覆盖，没有则取配置文件基线〕、`""` 清空；重排槽的 `format` / `model` 键不在同样沿用，不带这两个键不会把它们重置成缺省值），200 `{saved, slots, cleared}`，任一槽校验失败 → 400 带 `field` 且整次不写；`DELETE` 清空整份覆盖（幂等，200 `{}`）；主密钥不可用时 `PUT` / `DELETE` 答 503 `{error, code:"unavailable"}`；审计 `settings.updated`（payload 只含槽位名——密钥与地址都不进事件）。槽对象里的 `timeout_secs` 同样三态——键不在 = 沿用（库内覆盖，没有则取配置文件基线）、`null` = 回缺省、数字 = 覆盖（配 0 → 400，`field` = `<槽>.timeout_secs`）；设置页不发这个键，在页面上保存不会冲掉现行的超时 |
 | `/api/system/settings/llm/test` | POST | 仅超管 | 用表单里未保存的值探测一个槽——body `{slot, config}`（不带的 `api_key` / `format` / `model` 沿用已存配置：库内覆盖，没有则取配置文件基线——探测与保存后的真实请求同一形状）；恒 200 `{ok, latency_ms, detail[, dims]}`（端点故障 / 鉴权失败 / 维度不符都是「结果」不是错误；探测超时恒 15s，不看槽位的 `timeout_secs`）；请求形态不合法——未知槽位、配置非法——答 400 带 `field`；不落库 |
@@ -348,6 +350,7 @@
 - **`/api/audit` kind 白名单**——审计浏览的 `kind` 过滤是**闭集白名单**（`AUDIT_KINDS`，67 项）：组合根聚合各域事件常量（memories 含 `memories.rolled_back` / memory 提案-到期-确认，外加已退役的 feedback / exposed 两类（留给存量事件）/ conflicts / monitor-retention / user 账号族含 `user.login_failed` 与 `user.purged` / dream 各 pass（含已退役的 audit / decay / quality / feedback / link，留给只读目录）/ webhook 族含 `webhook.skipped`+`webhook.disabled` / entities / team+scope-meta / handoffs / 模型接入设置（`settings.updated`）/ `transcripts.purged`）；未知 kind → **400**，绝不静默空集。白名单漏列的 kind 仍全量可见（漏 = 损失过滤面不损失可见性）；新增事件 kind 落库须同批同步本表。
 - **`/api/audit` 包络与时间界**——行携带**全量 payload**（无投影——Langfuse audit log 同态；对照 `/api/events`：那条 authed 流保持 id 键投影），包络 `{events, total, kinds}`，其中 `kinds` 回显白名单全集 = 前端下拉单源。`since`/`until` 为带时区 RFC3339，作用 `at` 列成**半开区间 `[since, until)`**——**不是** memories 面作用 `created_at` 的闭区间 `[since, until]`：`at` 恰等于 `until` 值的行**被排除**，拿某事件自身时间戳当 `until` 传会差掉那一行。
 - **`/api/audit` 排序与分页**——`total` 与分页窗口解耦；`limit` 缺省 50 钳 [1,200]，`offset` 在过滤后行集上取窗；行序 `at DESC, id ASC`（最新在前，ULID 定平局）。门：未鉴权 401、已认证非超管 403、鉴权关信任态开放（users 族门口径）。
+- **`/api/audit` 按值筛选（payload）**——`payload=<key>=<value>` 按事件载荷里的一个值收窄行（可重复；多条之间 AND，与 kind / actor / 时间窗同栈叠加；`total` 与分页窗口同栈）。`<key>` 须匹配 `^[A-Za-z_][A-Za-z0-9_]*$`（键作为 JSON 路径参数绑定、不拼进 SQL——带点 / 引号 / 空白或数字起头的键 → **400**）。`<value>` 四种字面形态：`true` / `false`（只命中 JSON 布尔：字符串 `"true"` 或数字 `1` 都**不**算）、`null`（JSON null **或键缺席或 payload 不是对象**——三者在两后端同读数）、`!null`（非空的任何值）；其余文本是对 JSON **字符串**的精确等值（大小写与空格都算；写成数字或布尔的拼写的那种文本不命中任何行）。一条里没有 `=`、以 `!` 起头又不是 `!null`、值含控制字符（NUL、制表、换行等——PostgreSQL 的 text 参数不可含 NUL，解析器在两后端一致地拒掉，而不是一边 500、一边空集）、同一键出现两次、`payload=` 超过 64 条 → **400**。Web UI 审计页的两个下拉建在它上面（目标置顶位 → `target_pinned=true/false`；知情确认 → `expected_target_pinned=!null/null`）。
 
 **档位天花板 409 形状**——七个天花板写入点共用：此处点名的四个（`PUT /api/scope-meta/{project:…}` 调档 / `PUT /api/scope-meta/{team:…}` 收紧 / `PUT /api/project-team/{project}` 挂映射 / `DELETE /api/scope-meta/{project:…}` 回退 internal）外加 `PUT /api/teams/{team}` 改可见性、`POST /api/projects` 带团队新建、`PUT /api/projects/{project}` 编辑（team 侧 DELETE 豁免——回退 internal 恒不违例）：
 
@@ -657,7 +660,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `local` | 每台机器的 stdio MCP 网关（可选形态——install 缺省写直连条目）+ 本地挂载的 streamable-http MCP 面（缺省 `127.0.0.1:8421`）；两面共用同一上游 REST 通道到 serve（每次调用中继、转发总超时 60s；原生 skills 供给面在此随缺省关、网关自身没有开关，见 §3.1）——http 绑定被占时降级为仅 stdio |
 | `login` | LDAP 凭证换发——见下 login 段 |
 | `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`——`show` 把 `auth_token` 打码为尾 4 位，但 `set` 会明文回显刚写入的值，`auth_token` 亦然；`--config <PATH>` 挂组级 |
-| `doctor` | 连通性自检：REST `/api/index` + MCP `/mcp` initialize 握手，任一失败退出码 1 |
+| `doctor` | 连通性自检：REST `/api/index` + MCP `/mcp` initialize 握手，任一失败退出码 1；另有不参与 FAIL 的显示行——存储后端、鉴权探测，以及（2026-12-29 起）**存量自检行**：REST 可达时调一次 `GET /api/admin/integrity`——配了 token 就带上，信任态（无鉴权）部署没有 token 也发（端点在那里本就开放，这一行最常派的正是那个主场），打「存量自检：回到待审的已应用提案 N 条」（N > 0 追加「在审核队列把它们归档」；服务端答 `truncated: true` 时再追加「只扫了前 10000 条待审行，这个数是下界」）；401 / 403 / 404（旧服务端）/ 超时（这一请求 15 秒——比两项检查的 5 秒长，服务端对每条带指针的待审行读一次版本链）→ 这一行静默不打；REST 不可达 → 不发 |
 | `install <TARGET>` | 五 target 一键接入客户端——缺省写直连 `/mcp` 条目，`--gateway` 写 stdio 网关形态（见下 install 段）；幂等；落点清单见 [docs/integrations.md](integrations.zh-CN.md) §2.2 |
 | `uninstall <TARGET>` | 对称卸载——只移除 `install` 写入的内容（不动用户其他配置；无已安装内容即幂等无操作） |
 | `memory` | 记忆域名词组——叶命令见下诸行：`add` / `search` / `get` / `view` / `profile` / `pin` / `unpin` / `pinned` / `import` / `export` |
