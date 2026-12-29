@@ -279,4 +279,6 @@ export const load = async (state, render, fn) => {
 10. **重取期间的键盘可达**（整分支终审的发现，范围外）：遮罩只是伪元素——指针点不到子元素，键盘照样进得来；重取开头的 `render()` 重写 `innerHTML` 之后，下一次 Tab 落在操作行的下一个按钮上，在重取窗口里可能发出第二次写（与第 5 条同根：那条是写在途，这条是读在途）。处置方向：重取分支给 `#page-body` 置 `inert`、`settle()` 撤掉，把指针面与键盘面收成一处——列表页接入时在助手里统一给，届时一并量 Safari / Firefox 下的表现（套件只跑了 Playwright 自带的 Chromium）。
 11. **401 早退不复位的代价**（整分支终审的发现，范围外）：`load` 对 401 直接回 false、不复位不撤类，前提是跳转一定走完。走不完的两种形态——用户在跳转途中按 Esc / 停止；从 bfcache 恢复（`/app/*` 发的是 `cache-control: no-cache`、详情页没有 `pagehide` / `pageshow` 监听，可以进 bfcache：行读答 401 → 落到登录页 → 登录 → 后退，恢复出来的是跳转前那一帧——首次加载是一副转不停的骨架，重取是旧行加遮罩、页面主体点不到，没有一句文案）。补法：助手里加一条 `addEventListener("pageshow", (e) => { if (e.persisted) reload(); })`，顺带解决 bfcache 恢复后的陈旧数据；并入列表页那一批。
 12. **转圈的位置与光标**（整分支终审的发现，范围外）：`.lt-refetch::before` 以整个页面主体的 padding box 居中，长页面滚过之后转圈落在首屏之外、用户只看到内容被压暗；遮罩上没有 `cursor: progress`。本地服务重取通常几十毫秒，慢网 / 远程部署才看得到。
+〔2026-12-29 清账回标：已做——批 N 二十六级 `f49aae8c`：转圈改固定定位、忙碌光标挂内容区（清账台账 #235）。〕
 13. **两份套件的同形夹具收进 harness**（整分支终审的范围外观察）：`holdNext` / `unauthGets` / `SNAP` / `through401` / `until` 在页面套件与控制台套件里各一份，只有计时原语不同——列表页那一批要反复用，收进 `run.cjs` 的 `makeHarness`（与 `drain(page)` 同处），否则每条新断言的夹具都是第二份拷贝。
+〔2026-12-29 清账回标：已做——批 N 二十六级 `8ef4fe4e`（`makeHarness`）（清账台账 #236）。〕

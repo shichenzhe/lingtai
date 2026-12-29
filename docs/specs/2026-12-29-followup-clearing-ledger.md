@@ -20,12 +20,12 @@
 | ① | hook 投递与采集面 | 6 | 0 | 0 | 6 | — |
 | ② | 向量回填 | 5 | 0 | 0 | 5 | — |
 | ③ | 回滚 / 提案 / 审核面后端 | 12 | 0 | 0 | 12 | — |
-| ④ | 审核页 / 详情页 / 列表页前端 | 21 | 0 | 0 | 21 | — |
+| ④ | 审核页 / 详情页 / 列表页前端 | 21 | 1 | 0 | 20 | — |
 | ⑤ | 鉴权 / 网关 / serve | 4 | 0 | 0 | 4 | — |
-| ⑥ | 超限文件拆分与文档过时说法 | 8 | 0 | 0 | 8 | — |
-| ⑦ | 测试与验收脚本自身 | 19 | 0 | 0 | 19 | — |
+| ⑥ | 超限文件拆分与文档过时说法 | 8 | 1 | 0 | 7 | — |
+| ⑦ | 测试与验收脚本自身 | 19 | 4 | 6 | 9 | — |
 | ⑧ | 需要真模型评测或实机 | 3 | 0 | 0 | 3 | — |
-| 合计 | — | 84 | 6 | 0 | 78 | — |
+| 合计 | — | 84 | 12 | 6 | 66 | — |
 
 组一行里的「提交」只是该组的头一笔；逐条的提交号在下面各行。
 
@@ -44,8 +44,8 @@
 | 77 | 2026-12-20-direct-search-quiet-backfill §六-4 | serve 优雅退出等一拍在途回写任务 | ⑤ | — | — | 待做 |
 | 83 | 2026-12-20-review-approve-pinned-precondition §七-1c | 预弹框 GET 无 busy 态 / 无超时 | ④ | — | — | 待做 |
 | 89 | 2026-12-20-review-approve-pinned-precondition §七-7 | 批量确认产品面：点名被排除行、分报改写/下线 | 核实 | 没改——批 N 十二级已做（确认正文点名被排除的置顶行上的提案，随批提案分报「改写 / 下线」） | 对码核实：`crates/lingtai-server/static/js/i18n.js` 的 `rev.batch.proposal.edit` / `rev.batch.proposal.deprecate` / `rev.batch.pinned.names` 三组文案，与批 N 十二级规格的主题行 | 已做（批 N 十二级；清账时核实并回标） |
-| 91 | 2026-12-20-review-approve-pinned-precondition §七-9 | flex-wrap 无断言；invalid/error 两值无用例 | ⑦ | — | — | 待做 |
-| 92 | 2026-12-20-review-approve-pinned-precondition §七-10 | console 套件新建团队段时序依赖（waitClosed 后立读） | ⑦ | — | — | 待做 |
+| 91 | 2026-12-20-review-approve-pinned-precondition §七-9 | flex-wrap 无断言；invalid/error 两值无用例 | ⑦ | 清账前核实：后一半早已做掉——批 N 十二级 `0df62b82`（`batch_failure` 的 code 映射单元用例 `batch_failure_code_by_variant`）、批 N 十三级 `3262d3ca`（批量面 `invalid` 的集成断言）；`.side-h` 的 `flex-wrap` 那一半不补断言 | 对码 `crates/lingtai-server/src/api/memories.rs` 的 `batch_failure_code_by_variant` 与 `tests/proposals.rs` 的 `"invalid"` 断言；`flex-wrap` 是纯视觉，断言只能钉 CSS 字面（与读源码等价），不补 | 已做（后一半早已做掉；`flex-wrap` 那一半不补，原因见左） |
+| 92 | 2026-12-20-review-approve-pinned-precondition §七-10 | console 套件新建团队段时序依赖（waitClosed 后立读） | ⑦ | 清账前核实：已由批 N 十二级 `0df62b82` 做掉（`waitClosed()` 之后软等清单与信息条都出现新团队再读，断言名与条数不变） | 对码 `scripts/ui-verify/suite-console.cjs` 新建团队段的 `waitForFunction` 与 `git log` | 已做（核实回标） |
 | 94 | 2026-12-21-review-batch-edges §七-1 | 提示条被模态 top layer 压暗（跨面） | ④ | — | — | 待做 |
 | 95 | 2026-12-21-review-batch-edges §七-2 | i18n.js 2140 行、generate.rs 2317 行超限拆分 | ⑥ | — | — | 待做 |
 | 97 | 2026-12-21-review-batch-edges §七-4 | 大选择集重取无应用层并发上限 | ④ | — | — | 待做 |
@@ -75,15 +75,15 @@
 | 165 | 2026-12-23-vector-content-hash §七-10 | 缺行段条件写跳过无专属用例 | N42 | 补矩阵用例 `a_missing_row_rewritten_during_backfill_is_skipped_not_counted`、`a_segment_gone_while_embedding_is_skipped_not_counted`，另两条「embedder 中途被摘不算」（记忆行与会话段各一） | 修前红是 `[sqlite]` 臂的真断言失败（计成 (1, 0, 1)）；修复回合之后 `rollback_reembed` 16 / 0 / 0（PG 臂真跑）；MC 变异盖住；提交前检查全绿：fmt、clippy（workspace）与受影响 crate 的 `--all-targets` 测试——llm 36 / search 55 / memory 197 / dream 282 / mcp 192 / server 789 / cli 526，失败 0（PG 臂真跑；读数件在控制目录 `cargo-n42-*.out`、`tier-n42-*.out`） | 已做 |
 | 172 | 2026-12-23-vector-content-hash §七-17 | fresh_db 残库不跨进程清 | ⑦ | — | — | 待做 |
 | 173 | 2026-12-23-vector-content-hash §七-18 | 架构文档「段向量没有回填通道」是旧说法 | N42 | `docs/architecture.md` 与 `docs/architecture.zh-CN.md` 的已知边界改口：`backfill_embeddings` 也补缺向量的会话段（只扫过得过写入时守卫的行） | 文档订正脚本：11 个文件、17 处替换 + 7 处插入，锚点逐处核对，落盘后回读 | 已做 |
-| 174 | 2026-12-23-vector-content-hash §七-19 | 交错/掉队用例 PG 臂无单独变异 | ⑦ | — | — | 待做 |
-| 175 | 2026-12-23-vector-content-hash §七-20 | new_ulid 同毫秒随机序：存量测试偶发红面 | ⑦ | — | — | 待做 |
+| 174 | 2026-12-23-vector-content-hash §七-19 | 交错/掉队用例 PG 臂无单独变异 | ⑦ | 不做，回标关账 | — | 没做（口径已变：整条是「补只动 PG 侧调用路径的变异」，仓库主人 2026-12-29 起不配变异批） |
+| 175 | 2026-12-23-vector-content-hash §七-20 | new_ulid 同毫秒随机序：存量测试偶发红面 | ⑦ | 记档（无代码改动）：有界普查零发现——按 id 排序的读入口（`memories_without_vector` / `memory_ids_after` / `transcripts_without_vector` / `list_memories_by_source` 与两个 `*_by_ids`）的断言都已先排序再比（`want.sort()` 一类），没有按创建先后写下标的；普查有界，「同一事务批量改 `modified_at` 造成并列」那一类没扫到 | `git grep` 读入口的 `ORDER BY … id ASC` 与 `crates/lingtai-store/src/dual_tests/` 里的 `.sort()` 写法（分析者普查 + 批会话抽核） | 已做（记档：普查零发现，没有可修的点） |
 | 179 | 2026-12-23-rollback-audit-in-transaction §七-3 | 事件写序锁域三处欠账（purge 锁/行锁上限/跨进程） | ③ | — | — | 待做 |
 | 180 | 2026-12-23-rollback-audit-in-transaction §七-4 | rollback_memory 带回旧行 → 省 title/body 未变的嵌入 | ② | — | — | 待做 |
 | 181 | 2026-12-23-rollback-audit-in-transaction §七-5 | 审计姿态两记档点（旁路统一 / 失败可辨） | ③ | — | — | 待做 |
 | 185 | 2026-12-23-rollback-precondition §七-2 | 保留 reason 结构化标记（回滚 EXISTS 读者跟） | ③ | — | — | 待做 |
 | 186 | 2026-12-23-rollback-precondition §七-3 | 显式 Archived → Active 转移带同款键 | ③ | — | — | 待做 |
 | 191 | 2026-12-23-rollback-precondition §七-8 | 批准面对提案行自身内容的版本前置条件 | ③ | — | — | 待做 |
-| 193 | 2026-12-23-rollback-precondition §七-10 | 浏览器套件第三条流程（假过期重读） | ⑦ | — | — | 待做 |
+| 193 | 2026-12-23-rollback-precondition §七-10 | 浏览器套件第三条流程（假过期重读） | ⑦ | 清账前核实：已由批 N 二十三级 `245666f7` 做掉（场景 `pins-archive-review` 的「令牌旧、行新——答 409、页面提示并重读本行」与「假过期重读之后行仍是归档态」两条断言） | 对码 `scripts/ui-verify/suite-pages.cjs` 的两条断言名与 `git log` | 已做（核实回标） |
 | 196 | 2026-12-23-apply-applied-guard §七-2 | 复活行占互斥位：409 / 详情页指路（MCP 无解） | ③ | — | — | 待做 |
 | 197 | 2026-12-23-apply-applied-guard §七-3 | 保留 reason 结构化标记（store 侧纵深） | ③ | — | — | 待做 |
 | 199 | 2026-12-23-apply-applied-guard §七-5 | 存量检测 SQL 并进 lingtai doctor | ③ | — | — | 待做 |
@@ -95,10 +95,10 @@
 | 228 | 2026-12-24-shared-load-reload §七-5 | 写请求在途时动作按钮不禁用（busy()） | ④ | — | — | 待做 |
 | 229 | 2026-12-24-shared-load-reload §七-6 | 文档事实漂移（generate.rs / 套件体量） | ⑥ | — | — | 待做 |
 | 230 | 2026-12-24-shared-load-reload §七-7 | 骨架转圈定位在动画里被改写（transform 冲突） | ④ | — | — | 待做 |
-| 235 | 2026-12-24-shared-load-reload §七-12 | 转圈位置与光标（长页滚出首屏 / 无 progress） | ④ | — | — | 待做 |
-| 236 | 2026-12-24-shared-load-reload §七-13 | 两份套件同形夹具收进 harness（makeHarness） | ⑥ | — | — | 待做 |
+| 235 | 2026-12-24-shared-load-reload §七-12 | 转圈位置与光标（长页滚出首屏 / 无 progress） | ④ | 清账前核实：已由批 N 二十六级 `f49aae8c` 做掉（`.lt-refetch::before` 由 absolute 改 fixed——长页面滚到页尾时转圈仍在视口里；忙碌光标挂内容区 `.lt-content:has(> .lt-refetch) { cursor: progress; }`） | 对码 `crates/lingtai-server/static/css/app.css` 的两条规则与该提交的说明（浏览器级 I4「转圈与光标」两条） | 已做（核实回标） |
+| 236 | 2026-12-24-shared-load-reload §七-13 | 两份套件同形夹具收进 harness（makeHarness） | ⑥ | 清账前核实：已由批 N 二十六级 `8ef4fe4e` 做掉（`until` / `holdNext` / `unauthGets` / `failNext` / `through401` / `snapScript` / `waitBanner` 收进 `run.cjs` 的 `makeHarness`，两份套件从 harness 解构；`SNAP` 全仓 0 处） | 对码 `scripts/ui-verify/run.cjs` 的 `makeHarness`、两份套件开头的解构、`grep -rn SNAP scripts/ui-verify` 0 处 | 已做（核实回标） |
 | 238 | 2026-12-25-list-pages-load §七-2 | 写请求在途时动作按钮不禁用 | ④ | — | — | 待做 |
-| 239 | 2026-12-25-list-pages-load §七-3 | 加载态延迟：先量重取耗时分布再定 | ⑦ | — | — | 待做 |
+| 239 | 2026-12-25-list-pages-load §七-3 | 加载态延迟：先量重取耗时分布再定 | ⑦ | 没做；主流缺省（AntD Spin `delay` 缺省 0）是不加延迟，现行骨架与重取遮罩立即出现不变 | — | 没做（需仓库主人裁定：原文要「本地与远程部署各一」的重取耗时分布，远程读数只有仓库主人能取；要加就是一个 150 毫秒的常量） |
 | 241 | 2026-12-25-list-pages-load §七-5 | Firefox / Safari 实机（inert / 伪元素 / pageshow） | ⑧ | — | — | 待做 |
 | 243 | 2026-12-25-list-pages-load §七-7 | teams.js 接助手、登记回到本页重验、403 分工 | ④ | — | — | 待做 |
 | 244 | 2026-12-25-list-pages-load §七-8 | 文档事实漂移（generate.rs / 套件体量 / i18n 超限） | ⑥ | — | — | 待做 |
@@ -108,14 +108,14 @@
 | 253 | 2026-12-25-list-pages-load §七-17 | 转圈与短页面主体脱节 / 窄视口压侧栏 | ④ | — | — | 待做 |
 | 256 | 2026-12-25-list-pages-load §七-20 | /app/webhooks 403 文案把范围名写成 users | ④ | — | — | 待做 |
 | 262 | 2026-12-25-restore-revalidate-background §七-2 | 数据变了时未提交的输入仍丢 | ④ | — | — | 待做 |
-| 265 | 2026-12-25-restore-revalidate-background §七-5 | 控制台套件三组段序（FM2/M3/M8 只有中止读数） | ⑦ | — | — | 待做 |
+| 265 | 2026-12-25-restore-revalidate-background §七-5 | 控制台套件三组段序（FM2/M3/M8 只有中止读数） | ⑦ | 不做，回标关账 | — | 没做（口径已变：只有变异读数才受影响） |
 | 268 | 2026-12-25-restore-revalidate-background §七-8 | 被更新的加载顶掉之后读不中止 | ⑦ | — | — | 待做 |
 | 272 | 2026-12-25-restore-revalidate-background §七-12 | 验证脚本体量（suite-pages 4818 行等） | ⑥ | — | — | 待做 |
-| 273 | 2026-12-25-restore-revalidate-background §七-13 | 连锁变异中止点：C2 硬点击 / J2 填写改软等 | ⑦ | — | — | 待做 |
+| 273 | 2026-12-25-restore-revalidate-background §七-13 | 连锁变异中止点：C2 硬点击 / J2 填写改软等 | ⑦ | 不做，回标关账 | — | 没做（口径已变：整条是变异批下的中止读数） |
 | 280 | 2026-12-26-revalidate-on-visible §七-5 | 恢复那一张票上的草稿保护（数据变了输入丢） | ④ | — | — | 待做 |
 | 281 | 2026-12-26-revalidate-on-visible §七-6 | 下拉框草稿在套件里造不出来 | ⑦ | — | — | 待做 |
-| 294 | 2026-12-26-refetch-on-return §七-7 | 页面套件相邻断言共用夹具状态（连带红） | ⑦ | — | — | 待做 |
-| 297 | 2026-12-26-drain-settle-on-leave §七-2 | 过度清账类的变异没配（守卫钉着整行） | ⑦ | — | — | 待做 |
+| 294 | 2026-12-26-refetch-on-return §七-7 | 页面套件相邻断言共用夹具状态（连带红） | ⑦ | 不做，回标关账 | — | 没做（口径已变：连带红只在变异之下出现，绿路径与按场景隔离审计不受影响） |
+| 297 | 2026-12-26-drain-settle-on-leave §七-2 | 过度清账类的变异没配（守卫钉着整行） | ⑦ | 不做，回标关账 | — | 没做（口径已变：整条是变异批条目） |
 | 302 | 2026-12-26-drain-settle-on-leave §七-7 | 浏览器级全套逐套件墙钟（harness 段前后打行） | ⑦ | — | — | 待做 |
 
 ## 提交记录
