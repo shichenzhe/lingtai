@@ -1,14 +1,16 @@
 //! events 表审计事件 kind 常量单源：沿 events 表既有 `<域>.<动作>`
 //! 命名风格（dream.encode / memories.approved / … / transcript）。
 //! 消费方（serve 路由白名单 / mcp listen / dream 落库 / 测试断言）一律
-//! 引用本模块常量，勿手抄字符串字面量（memory.due/ack 一对与回滚审计的
-//! memories.rolled_back 定义在 lingtai-store::backend，经 `pub use` 再导出——本模块是消费单点
+//! 引用本模块常量，勿手抄字符串字面量（memory.due/ack 一对与回滚、恢复转移的审计
+//! memories.rolled_back / memories.restored 定义在 lingtai-store::backend，经 `pub use` 再导出——本模块是消费单点
 //! 入口，定义源仍在 store）。
 
 /// 事务内落库的事件 kind：到期触发/消费确认一对（due fire 落账 / ack 归零
-/// 落档）与回滚审计——定义在 lingtai-store::backend（与落库写入方同源），
+/// 落档）与回滚 / 恢复转移的审计——定义在 lingtai-store::backend（与落库写入方同源），
 /// 此处再导出为事件 kind 消费单一入口（值逐字节冻结）。
-pub use lingtai_store::backend::{EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_ACK, EVENT_MEMORY_DUE};
+pub use lingtai_store::backend::{
+    EVENT_MEMORIES_RESTORED, EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_ACK, EVENT_MEMORY_DUE,
+};
 
 /// rewrite 软失效联动的审计事件 kind：payload 带 machine/session 标识与
 /// 截断的 memory_ids + overflow 计数。

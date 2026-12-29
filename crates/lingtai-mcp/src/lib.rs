@@ -588,9 +588,10 @@ fn event_memory_ids(payload: &serde_json::Value) -> Vec<String> {
     out
 }
 
-/// 供给相关 kind 判定单点：记忆变更五类——dream 自动批准 / rewrite 联动失效 /
-/// 两提案 apply / 回滚（回滚改内容也改可见性）。常量单点在 `lingtai-memory::events`，
-/// serve 的 events 路由白名单同集；检索反馈等非内容事件不入集（见 docs/api.md 订阅通知节）。
+/// 供给相关 kind 判定单点：记忆变更六类——dream 自动批准 / rewrite 联动失效 /
+/// 两提案 apply / 回滚（回滚改内容也改可见性）/ 归档行恢复转移（只翻状态位，改可见性）。
+/// 常量单点在 `lingtai-memory::events`，serve 的 events 路由白名单同集；检索反馈等非内容事件不入集
+/// （见 docs/api.md 订阅通知节）。
 fn is_supply_relevant_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -599,6 +600,7 @@ fn is_supply_relevant_kind(kind: &str) -> bool {
             | lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED
             | lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED
             | lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK
+            | lingtai_memory::events::EVENT_MEMORIES_RESTORED
     )
 }
 

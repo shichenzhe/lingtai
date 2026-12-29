@@ -1007,6 +1007,20 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
+    async fn restore_archived(
+        &self,
+        id: &str,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> anyhow::Result<lingtai_store::backend::Restored> {
+        lingtai_store::backend::StoreBackend::restore_archived(
+            self.inner.as_ref(),
+            id,
+            actor,
+            expected_latest_version,
+        )
+        .await
+    }
     // M51：trait 扩口（编译期强制补齐）——转发即可，提案校验链由内层
     // 后端承担（本 mock 只注入 touch/list 两类失败）
     async fn propose_memory_edit(

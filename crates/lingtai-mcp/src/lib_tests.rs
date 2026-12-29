@@ -38,6 +38,26 @@ mod tests {
         ));
     }
 
+    /// 供给相关判定含归档行恢复转移：只翻状态位也是可见性变化（回到可检索面），
+    /// 进 listen 通知；payload 恰三键，memory_id 在提取键域内。
+    #[test]
+    fn restored_is_supply_relevant_and_yields_its_memory_id() {
+        assert!(is_supply_relevant_kind(
+            lingtai_memory::events::EVENT_MEMORIES_RESTORED
+        ));
+        let payload = serde_json::json!({
+            "memory_id": "m2",
+            "from_status": "archived",
+            "to_status": "pending",
+        });
+        assert_eq!(
+            payload.as_object().map(|o| o.len()),
+            Some(3),
+            "payload 恰三键"
+        );
+        assert_eq!(event_memory_ids(&payload), vec!["m2".to_string()]);
+    }
+
     /// owner 反解（前缀切分）：personal:<owner> → owner 段；team:/无前缀/
     /// 空段 → None（R-M31-5 递延面）。
     #[test]

@@ -23,12 +23,13 @@ use crate::{AppState, auth::AuthContext};
 /// 常量（组合根唯一性合法）；新增事件 kind 落库面须同步此表（非法
 /// kind 400 走白名单铁则）。能引常量则引；模块私有常量处字面量直书
 /// （域注释标注来源），升级可见性时可替换。
-pub(super) const AUDIT_KINDS: [&str; 67] = [
+pub(super) const AUDIT_KINDS: [&str; 68] = [
     // memories 域（lingtai-memory::events 常量单源）
     lingtai_memory::events::EVENT_MEMORIES_ADDED,
     lingtai_memory::events::EVENT_MEMORIES_APPROVED,
     lingtai_memory::events::EVENT_MEMORIES_INVALIDATED,
     lingtai_memory::events::EVENT_MEMORIES_ROLLED_BACK,
+    lingtai_memory::events::EVENT_MEMORIES_RESTORED,
     // memory 提案/曝光/到期域（due/ack 经 events 模块 pub use）
     lingtai_memory::events::EVENT_MEMORY_EDIT_PROPOSED,
     lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED,

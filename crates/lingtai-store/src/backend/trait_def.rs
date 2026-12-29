@@ -14,6 +14,17 @@ pub struct RolledBack {
     pub has_vector: bool,
 }
 
+/// 恢复转移的产物：恢复之后的那一行 + 事务内读到并快照的归档行（前像）+ 这一行有没有向量行
+/// （与 [`RolledBack`] 同形——服务层据此判「不重嵌 / 补向量」）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Restored {
+    pub memory: Memory,
+    pub previous: Memory,
+    /// 恢复事务内一条主键查询：这一行有没有向量行。恢复不动内容，有向量行就不重嵌；没有向量行的
+    /// 重嵌一次补上（否则这一行在向量检索里不可见、`backfill_secs = 0` 的部署永远不会补）。
+    pub has_vector: bool,
+}
+
 /// 向量写入的维度与库内固定维度不符（dims 在开库 / 连接时定死）。做成类型是为了让回填
 /// 在 anyhow 链上 `downcast_ref` 认出它——不挑内容的系统性失败，本轮试到它就不再往下试。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +297,16 @@ pub trait StoreBackend: Send + Sync {
         actor: &str,
         expected_latest_version: Option<i64>,
     ) -> anyhow::Result<RolledBack>;
+
+    /// 归档行的恢复转移：同一事务内快照归档行、只翻状态位（目标 = 链上最新一条非归档快照的状态，没有则 active）并落
+    /// `memories.restored`（事件写不进去则恢复失败）。行不在 → NotFound；非 archived 行与已应用的提案行 → IllegalTransition；
+    /// 期望值过期 → Stale——都在行锁之后判。返回 [`Restored`]：恢复后的行、事务内读到并快照的归档行、有没有向量行。
+    async fn restore_archived(
+        &self,
+        id: &str,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> anyhow::Result<Restored>;
 
     /// edit 提案：对 active 目标行单事务校验链——读
     /// 目标（缺失 → NotFound）→ 非 active 拒（IllegalTransition）/ 提案行

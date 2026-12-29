@@ -273,6 +273,19 @@ impl StoreBackend for SqliteStore {
         .await
     }
 
+    async fn restore_archived(
+        &self,
+        id: &str,
+        actor: &str,
+        _expected_latest_version: Option<i64>,
+    ) -> anyhow::Result<Restored> {
+        let store = self.clone();
+        let id = id.to_string();
+        let actor = actor.to_string();
+        on_blocking_pool(move || store.restore_archived(&id, &actor, _expected_latest_version))
+            .await
+    }
+
     async fn propose_memory_edit(
         &self,
         target_id: &str,

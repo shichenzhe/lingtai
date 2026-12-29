@@ -279,6 +279,17 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
+    // 归档行的恢复转移 = admin（与回滚同一道门）→ reader 403
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/restore"),
+        &auth_json(&ids.alice),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
     // upsert-by-source（watch push 落点）→ writer 403
     let resp = req(
         &app,
@@ -442,6 +453,15 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/restore"),
+        &auth_json(&ids.bob),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // ACL 管理面非超管 403（T2 已落，矩阵复检一格）
     let resp = req(&app, "GET", "/api/acl", &auth(&ids.bob), "").await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -506,6 +526,30 @@ async fn matrix_admin_team_scope_full_power() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(last_actor(&app, &ids.carol, &team_id).await, "human:carol");
+    // 归档行的恢复转移全通：先归档（回滚后回到待审）再恢复——actor 以 token 解析为准
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/status"),
+        &auth_json(&ids.carol),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/restore"),
+        &auth_json(&ids.carol),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        last_actor(&app, &ids.carol, &team_id).await,
+        "human:carol",
+        "恢复转移的 actor 以 token 解析为准"
+    );
 
     // 本人 personal scope 默认 admin：写通
     let resp = req(
@@ -1411,6 +1455,30 @@ async fn single_token_mode_super_admin_passes_all() {
         last_actor(&app, "tok-m8", &team_id).await,
         "human:default",
         "单 token 身份 = default 超管（R-M9-5 有身份模式）"
+    );
+    // 归档行的恢复转移同通（先归档再恢复）；有身份模式忽略 x-lingtai-actor 头
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/status"),
+        &hdrs,
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/restore"),
+        &hdrs,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        last_actor(&app, "tok-m8", &team_id).await,
+        "human:default",
+        "恢复转移的 actor 同样以 token 解析为准"
     );
 }
 

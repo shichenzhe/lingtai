@@ -260,10 +260,10 @@ async fn human_flipped_earlier_member_is_not_re_archived() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     assert_eq!(dream_merge_event_count(dir.path()), 1);
 
-    // ② 人工翻案：早入者翻回 active（archived→active 复活走 rollback——
-    // REST 状态机拒绝 archived 直接翻转，api/memories.rs"复活走 rollback"；回滚
-    // 到归档前 v1 快照（active 行），modified_at 刷为翻案时刻、版本链落
-    // human 落款）
+    // ② 人工翻案：早入者翻回 active（archived→active 有回滚与恢复转移两条
+    // 正门——REST 状态机拒绝 archived 直接翻转；这里走回滚，回滚到归档前 v1
+    // 快照（active 行），modified_at 刷为翻案时刻、版本链落 human 落款。
+    // 走恢复转移的同款用例见 human_restored_earlier_member_is_not_re_archived）
     lt.rollback(&m1.id, 1, "human:ui").await.unwrap();
     assert_eq!(
         lt.store.get_memory(&m1.id).await.unwrap().unwrap().status,
@@ -290,6 +290,70 @@ async fn human_flipped_earlier_member_is_not_re_archived() {
     assert_eq!(versions.len(), 2, "不得追加版本快照");
     assert_eq!(versions[0].2, format!("merge: superseded by {}", m2.id));
     assert_eq!(versions[1].1, "human:ui");
+    // 晚入者全程不动
+    assert_eq!(
+        lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+    assert!(versions_of(dir.path(), &m2.id).is_empty());
+}
+
+/// 翻案走恢复转移同效（brief Step 1 测② 的姊妹用例）：等价对自动归档后人工经
+/// `restore_archived`（只翻状态位）把早入者翻回 active → 判重锚同样命中、整对剔除——
+/// 不重送 LLM、全零报告、不落新事件、不重复归档；版本链两条的 reason 分别是归档落款与
+/// `restore from archive`。
+#[tokio::test]
+async fn human_restored_earlier_member_is_not_re_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let (m1, m2) = seed_near_pair(&lt).await;
+
+    // ① 等价 → 早入者自动归档（merged=1、LLM ×1、事件 ×1）
+    let (server, chat) = chat_returning(EQUIVALENT_TRUE).await;
+    let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
+    assert_eq!(rep.merged, 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(dream_merge_event_count(dir.path()), 1);
+
+    // ② 人工翻案：恢复转移只翻状态位——早入者翻回 active，modified_at 刷为翻案时刻、
+    // 版本链落 human 落款（reason `restore from archive`）
+    lt.restore_archived(&m1.id, "human:ui").await.unwrap();
+    assert_eq!(
+        lt.store.get_memory(&m1.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+
+    // 重跑：判重锚（早入者链 superseded 落款）命中 → 整对剔除——不重送
+    // LLM（调用数不增）、全零报告、不落新事件、不重新归档、不追加快照
+    let rep2 = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
+    assert_eq!(rep2, MergeReport::default(), "翻案对不得进任何计数");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "不得再触 LLM（翻案防重判必须斩断在送裁之前）"
+    );
+    assert_eq!(
+        lt.store.get_memory(&m1.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active,
+        "人工翻案后必须保持 active（不重复归档）"
+    );
+    assert_eq!(dream_merge_event_count(dir.path()), 1, "不得落新事件");
+    // m1 版本链仍 = 归档快照 + 人工恢复快照（各 1 条，无 dream 追加）
+    let versions = versions_of(dir.path(), &m1.id);
+    assert_eq!(versions.len(), 2, "不得追加版本快照");
+    assert_eq!(
+        versions[0].2,
+        format!("merge: superseded by {}", m2.id),
+        "第一条是归档落款"
+    );
+    assert_eq!(
+        (versions[1].1.as_str(), versions[1].2.as_str()),
+        (
+            "human:ui",
+            lingtai_store::backend::RESTORE_FROM_ARCHIVE_REASON
+        ),
+        "第二条是恢复转移写的那条"
+    );
     // 晚入者全程不动
     assert_eq!(
         lt.store.get_memory(&m2.id).await.unwrap().unwrap().status,
@@ -760,8 +824,8 @@ async fn flipped_pair_unlocks_on_member_edit_but_not_on_flip() {
     let rep = merge_pass(Arc::clone(&lt), &chat, 50, false).await.unwrap();
     assert_eq!(rep.merged, 1);
 
-    // 人工翻案：早入者回滚翻回 active（复活走 rollback；modified_at 刷为
-    // 翻案时刻）
+    // 人工翻案：早入者回滚翻回 active（翻案的正门之一；modified_at 刷为
+    // 翻案时刻——恢复转移同效）
     lt.rollback(&m1.id, 1, "human").await.unwrap();
     let m1_flipped = lt.store.get_memory(&m1.id).await.unwrap().unwrap();
 
@@ -845,7 +909,7 @@ async fn unlocked_flipped_pair_memoizes_as_near_miss_when_false() {
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     let (m1, m2) = seed_near_pair(&lt).await;
 
-    // 归档 → 翻案（rollback 复活）→ 编辑解锁 → 判不等价
+    // 归档 → 翻案（经回滚翻回 active）→ 编辑解锁 → 判不等价
     let (_s1, chat_true) = chat_returning(EQUIVALENT_TRUE).await;
     merge_pass(Arc::clone(&lt), &chat_true, 50, false)
         .await
@@ -919,7 +983,7 @@ async fn flipped_pair_unlock_survives_transient_llm_failure() {
     let (m1, m2) = seed_near_pair(&lt).await;
     let mj_key = lingtai_dream::merge::rejected_key(&m1.id, &m2.id);
 
-    // 归档 → 人工翻案（rollback 复活）→ 首次检测落 `mj:`（1:翻案时刻水位）
+    // 归档 → 人工翻案（经回滚翻回 active）→ 首次检测落 `mj:`（1:翻案时刻水位）
     let (_s1, chat_true) = chat_returning(EQUIVALENT_TRUE).await;
     merge_pass(Arc::clone(&lt), &chat_true, 50, false)
         .await
@@ -1142,8 +1206,9 @@ fn dream_merge_event_count(data_dir: &std::path::Path) -> i64 {
 }
 
 /// fix Important-1（人工翻案后的重归档环，M30 判重锚迁移）：等价对自动
-/// 归档 → 人工把早入者回滚翻回 active（"误判"翻案，复活走 rollback）
-/// → 回滚刷 modified_at 使其浮回窗口顶、文本/向量未变——若无滤除，
+/// 归档 → 人工把早入者回滚翻回 active（"误判"翻案——翻案有回滚与恢复转移
+/// 两条正门，这里走回滚；两者都刷 modified_at、同效）
+/// → 翻案刷 modified_at 使其浮回窗口顶、文本/向量未变——若无滤除，
 /// 同对每轮重送 LLM 重判等价再归档，人工无限复读。修复语义：早入者
 /// 版本链中已存在 `merge: superseded by <该晚者id>` 快照 = 同对已自动
 /// 归并且被人工翻案 → 整对剔除（不送 LLM、不进任何计数、不落事件）；
@@ -1161,7 +1226,7 @@ async fn human_flipped_pair_is_not_re_merged() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     assert_eq!(dream_merge_event_count(dir.path()), 1);
 
-    // 人工翻案：把早入者回滚翻回 active（复活走 rollback；版本链落
+    // 人工翻案：把早入者回滚翻回 active（翻案的正门之一；版本链落
     // human 快照；modified_at 被刷新 → 浮到 modified_at DESC 窗口顶）
     lt.rollback(&m1.id, 1, "human").await.unwrap();
     assert_eq!(

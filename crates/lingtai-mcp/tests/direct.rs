@@ -1405,6 +1405,20 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         )
         .await
     }
+    async fn restore_archived(
+        &self,
+        id: &str,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> anyhow::Result<lingtai_store::backend::Restored> {
+        lingtai_store::backend::StoreBackend::restore_archived(
+            self.inner.as_ref(),
+            id,
+            actor,
+            expected_latest_version,
+        )
+        .await
+    }
     async fn upsert_transcript_tristate_timed(
         &self,
         t: &lingtai_types::model::NewTranscript,

@@ -1,5 +1,5 @@
 //! REST API（前缀 `/api`）：search / memories get+add+list+patch / 审核
-//! （status 翻转 / versions / rollback）/ capture / index / embed-backfill /
+//! （status 翻转 / versions / rollback / 归档行 restore）/ capture / index / embed-backfill /
 //! upsert-by-source（`memory import` 落点；服务端 mtime 终审仲裁）。
 //!
 //! 写路径（add/capture）复用 `AppState.mcp.backend`（DirectBackend，
@@ -14,7 +14,7 @@
 //! search 走 `Lingtai::hybrid_search`（向量召回 + RRF + 条件 rerank；
 //! 未配置 embedder 时等价 BM25，wire 不变），index 需要 limit/max_lines
 //! 精确控制，直连 `Lingtai`；
-//! 审核/版本端点（PATCH/status/rollback/versions/list）走 `Lingtai` 门面
+//! 审核/版本端点（PATCH/status/rollback/restore/versions/list）走 `Lingtai` 门面
 //! （状态变更同步索引）。
 //! store 数据面经 async trait（阻塞池桥接在 SQLite 实现内部），
 //! 处理器直接 await。
@@ -23,7 +23,7 @@
 //! **全 handler 按 scope×角色矩阵执行**（[`crate::auth::ScopeGuard`]
 //! ——每请求一次 ACL 快照；无鉴权模式恒放行 = 现状零漂移）。矩阵：
 //! 读（get/versions/按 scope 的列表/检索/索引）= reader；写（add/PATCH/
-//! upsert-by-source）= writer；裁决（status/rollback）= admin；无 scope
+//! upsert-by-source）= writer；裁决（status/rollback/restore）= admin；无 scope
 //! 参数的跨库列表/检索走**行级可见谓词**（普通用户：
 //! `(非 personal) ∪ (personal:<me>) ∪ (显式行)`——列表 SQL 下推 / 检索
 //! 融合后内存版，两版语义一致；超管/无鉴权零漂移）；stats 仍为已认证
@@ -65,6 +65,7 @@ mod handoffs;
 pub(crate) mod kind_catalog;
 mod me;
 mod memories;
+mod restore;
 mod search;
 pub mod system;
 mod team_project;
@@ -109,6 +110,7 @@ use memories::{
     index_view, list_memories, patch_memory, rollback, scope_facets, set_status, status_batch,
     upsert_by_source, versions,
 };
+use restore::restore;
 use search::search;
 use system::{system_backup_get, system_config_get};
 use transcripts::{add_transcript, list_transcripts, transcript_view};
@@ -153,6 +155,9 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         )
         .route("/api/memories/{id}/versions", get(versions))
         .route("/api/memories/{id}/rollback/{version_no}", post(rollback))
+        // 归档行的恢复转移（只翻状态位、不撤回归档后的编辑）——与回滚同一道
+        // 裁决级门、同一个 DTO；处理函数在 api/restore.rs（memories.rs 近行数上限）
+        .route("/api/memories/{id}/restore", post(restore))
         // 请求体上限只在本路由放宽（[`CAPTURE_MAX_BODY_BYTES`]——上限
         // 须先于 Json 提取器进入请求扩展，故挂路由内层）
         .route(
@@ -182,7 +187,7 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         )
         // 只读统计端点（wire 唯一授权扩展，既有契约不动）
         .route("/api/stats", get(stats))
-        // （O-4 裁定）事件游标读——仅记忆变更五类 kind，payload 投影
+        // （O-4 裁定）事件游标读——仅记忆变更六类 kind（含归档行恢复转移），payload 投影
         // 为 id 键白名单（memory_id/target_id/memory_ids），无正文/无用户
         // 输入回显/无管理面配置字段；MCP 订阅 listen 循环（rest 形态）的
         // 数据面。authed 恒可读（stats 同款已认证全局门，本树 auth_mw

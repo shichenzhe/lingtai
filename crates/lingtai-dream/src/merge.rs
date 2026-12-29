@@ -25,8 +25,9 @@
 //!      判重锚迁移）：早入者版本链中已存在
 //!      `merge: superseded by <该晚者id>` 快照的对 = 该对已自动归并过
 //!      且被人工翻案（早入者翻回 active = "误判"裁决；archived→active
-//!      复活走 rollback——REST 状态机拒绝 archived 直接翻转，回滚刷
-//!      modified_at、版本链照落 human 落款）；存量兼容：晚入
+//!      有两条正门——回滚（内容回退）与恢复转移（只翻状态位），通用状态
+//!      路径拒绝 archived 直接翻转；两者都刷 modified_at、版本链照落
+//!      human 落款，对本滤除同效）；存量兼容：晚入
 //!      者版本链中存在旧前缀 `merge candidate: ~<该早者id>` 快照（迁移
 //!      前提议且人工否决）的存量对同样剔除——人工已裁的对不重复归档。
 //!      翻案状态记忆进 dream_state（`mj:` 键，值 = `<代数>:<成员
@@ -113,7 +114,7 @@ pub fn rejected_key(earlier: &str, later: &str) -> String {
 }
 
 /// 对成员 modified_at 水位：取较晚者。store 全路径（add/update/set_status/
-/// rollback）统一走 RFC3339 纳秒定长格式（`now_rfc3339` 口径），字符串
+/// rollback/restore_archived）统一走 RFC3339 纳秒定长格式（`now_rfc3339` 口径），字符串
 /// 字典序即时间序——任一成员被写（编辑/翻状态都刷 modified_at）水位即
 /// 严格推进，"内容变了才重判"。
 fn pair_watermark(earlier: &Memory, later: &Memory) -> String {
@@ -499,8 +500,9 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
 
 /// 人工翻案过的同对不重归档（fix Important-1；补解锁语义；
 /// 判重锚迁移，spec §B1）：等价对自动归档后人工把早入者翻回 active
-/// （"误判"翻案——archived→active 复活走 rollback，REST 状态机拒绝
-/// archived 直接翻转；回滚与翻转同效：刷 modified_at）时，被翻案者浮回
+/// （"误判"翻案——archived→active 有两条正门：回滚（内容回退）与恢复
+/// 转移（只翻状态位），REST 状态机拒绝 archived 直接翻转；两者都刷
+/// modified_at、同效）时，被翻案者浮回
 /// `modified_at DESC` 窗口顶，而其文本/向量未变 → 同一近邻对每轮重现、
 /// 同一内容反复送 LLM 重判等价、反复归档——人工无限复读。
 ///

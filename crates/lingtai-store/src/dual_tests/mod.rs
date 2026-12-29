@@ -16,6 +16,7 @@ mod migrations;
 mod occurred_at;
 mod pg_connect;
 mod pinned;
+mod restore_archived;
 mod retrieval;
 mod rollback_audit;
 mod rollback_guard;

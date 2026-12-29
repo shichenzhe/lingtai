@@ -292,6 +292,24 @@ impl Lingtai {
             .await
     }
 
+    /// 归档行的恢复转移：只翻状态位、不撤回归档后的编辑（不带前置条件；深语义见 docs/architecture.md）。
+    pub async fn restore_archived(&self, id: &str, actor: &str) -> Result<Memory> {
+        self.mem_svc().restore_archived(id, actor).await
+    }
+
+    /// [`Self::restore_archived`] 的前置条件形态：带调用方声明的链上最新快照号——恢复事务内比对，
+    /// 不符 `CoreError::Stale`（REST 409）；负数 `Invalid`。
+    pub async fn restore_archived_with_expectation(
+        &self,
+        id: &str,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> Result<Memory> {
+        self.mem_svc()
+            .restore_archived_with_expectation(id, actor, expected_latest_version)
+            .await
+    }
+
     /// edit 提案：store 落提案行 + 审计事件（审计失败仅 warn 不炸响应
     /// ——提案已持久，如实返回）。
     pub async fn propose_edit(

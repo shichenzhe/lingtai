@@ -39,8 +39,8 @@ use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
     AclRow, AliasRow, EVENT_USER_PURGED, Entity, ExportBundle, KnnFilter, MemoryOrder,
-    PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Role,
-    RolledBack, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow,
+    PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Restored,
+    Role, RolledBack, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow,
     TimeRange, TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord,
     VectorDimMismatch, VersionRow, Visibility, ensure_acl_input, ensure_alias_input,
     ensure_alias_name, ensure_asof_input, ensure_conflict_input, ensure_edge_hops,
@@ -54,8 +54,9 @@ use crate::query_ir::Dialect;
 use crate::sqlite::{
     SnapshotRow, Snapshoted, applied_proposal_final_msg, applied_proposal_reapply_msg,
     cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid,
-    new_ulid, parse_snapshot_full, seed_monotonic_event_ulid_db, stale_pinned_msg,
-    stale_proposal_msg, stale_rollback_msg,
+    new_ulid, not_archived_msg, parse_snapshot_full, restore_target_status,
+    seed_monotonic_event_ulid_db, stale_pinned_msg, stale_proposal_msg, stale_restore_msg,
+    stale_rollback_msg,
 };
 use lingtai_types::model::{
     ConflictKind, ConflictRecord, ConflictResolution, ConflictStatus, CoreError,
@@ -273,7 +274,7 @@ fn boot_lock_wait() -> u64 {
         .unwrap_or(120_000)
 }
 
-/// 事件写序锁域里的事务等行锁的上限（毫秒）：rollback / fire / ack / purge 持着事件写序锁
+/// 事件写序锁域里的事务等行锁的上限（毫秒）：rollback / restore / fire / ack / purge 持着事件写序锁
 /// 改 `memories` 行，行锁被别的会话扣住不放时同实例的事件写入会跟着停——到点答错、
 /// 写序锁随事务释放。经 [`PgStore::event_write_tx`] 以事务级 `lock_timeout` 下发。
 pub(crate) const EVENT_LOCK_ROW_WAIT_MS: u64 = 5_000;

@@ -121,6 +121,43 @@ English | [简体中文](frozen-contracts.zh-CN.md)
   list load to the confirm, not only from the chain read. No config key, no
   migration.
 
+27. **Announced additive endpoint and event kind on the archived-row face —
+  no wire change to any existing route** (2026-12-30, the archive-restore
+  transition batch): `POST /api/memories/{id}/restore` is a new route that
+  takes an archived row out of the archived state by flipping only the status
+  bit — the target status is the row's status in the archive action's own
+  snapshot (a proposal row still pending at archive time returns to
+  `pending`, a `conflict` row to `conflict`; `active` when the chain holds no
+  earlier non-archived snapshot — a row archived at birth and then edited in the
+  archived state returns to `active` as well) and every post-archive edit stays (title / body / tags /
+  type / scope / confidence / the pin flag / sources — the difference from
+  rollback, which overwrites the whole row from a snapshot). The current row
+  is snapshotted first with the reason `restore from archive`; the new event
+  kind `memories.restored` (`{memory_id, from_status, to_status}`, `from_status`
+  always `archived`) is written in the same transaction (a restore whose event
+  cannot be written fails as a whole; on PG the restore runs in the event
+  write-order lock domain with the 5-second row-lock wait cap). The route
+  takes the same optional JSON body as rollback — `{ "expected_latest_version":
+  <integer> }`, compared inside the transaction after the row lock, `409` on a
+  mismatch with
+  `{"error": "memory <id> moved on since it was read: latest version is <actual>, expected <expected>; nothing was restored"}`,
+  `400` for a body that does not parse (`invalid restore body: …`) or a negative
+  value — and the same gate (admin on the row's scope; `403` before `400`
+  before `404`). A row that is not archived answers `422`
+  (`memory <id> is <status>, not archived; only archived rows can be restored`)
+  with nothing written; an applied proposal row (item 24 (b)) answers the same
+  `422` as rollback; a stale view is answered first (`409`). The response is
+  the restored row in the rollback endpoint's DTO. `memories.restored` joins
+  the `/api/events` whitelist (eight kinds), the `/api/audit` kind whitelist
+  (68 kinds) and the kind catalog (zh "归档记忆已恢复" / en "Archived memory
+  restored"), and is supply-relevant for the MCP listen loop (six kinds).
+  Subscriptions to `memories.*` receive the new kind without changes; an older
+  server answers the new route with the route-layer 404. The Web UI is
+  unchanged in this batch: the detail page's "Restore" still sends the
+  rollback endpoint (which keeps undoing post-archive edits) and switches to
+  the restore transition in a follow-up batch. The generic status path still
+  refuses `archived → *` (422). No config key, no migration.
+
 ## Design rulings that survive on merit (do not undo casually)
 
 1. **No third retrieval road** (real-corpus A/B, frozen v4 devlog library:

@@ -11,9 +11,10 @@ use lingtai_types::model::{
 
 use crate::backend::{
     AclRow, AliasRow, Entity, Event, ExportBundle, KnnFilter, MemFilter, MemoryOrder,
-    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, RolledBack, ScopeMetaRow, ScopeView,
-    SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
-    TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility, WebhookRecord,
+    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Restored, Role, RolledBack, ScopeMetaRow,
+    ScopeView, SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord,
+    TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility,
+    WebhookRecord,
 };
 
 /// Clone = 共享同一后端 Arc 的廉价句柄（检索域 fire-and-forget 任务
@@ -161,6 +162,17 @@ impl MemoriesRef<'_> {
     ) -> anyhow::Result<RolledBack> {
         self.inner
             .rollback_memory(id, version_no, actor, _expected_latest_version)
+            .await
+    }
+
+    pub async fn restore_archived(
+        &self,
+        id: &str,
+        actor: &str,
+        _expected_latest_version: Option<i64>,
+    ) -> anyhow::Result<Restored> {
+        self.inner
+            .restore_archived(id, actor, _expected_latest_version)
             .await
     }
 

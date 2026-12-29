@@ -146,6 +146,16 @@ impl StoreBackend for PgStore {
             .await
     }
 
+    async fn restore_archived(
+        &self,
+        id: &str,
+        actor: &str,
+        _expected_latest_version: Option<i64>,
+    ) -> anyhow::Result<Restored> {
+        self.restore_archived(id, actor, _expected_latest_version)
+            .await
+    }
+
     async fn propose_memory_edit(
         &self,
         target_id: &str,

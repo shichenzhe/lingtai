@@ -72,8 +72,8 @@ impl MemoryStatus {
     }
 
     /// 合法转移判定（现行简化状态机的守卫单点；SQL 侧条件更新守卫不改，
-    /// 本函数供服务层复用与测试锁定）。唯一拒绝面 = archived 逃逸（复活
-    /// 唯一正门是 rollback_memory）；自环一律合法——幂等写（如幂等归档）
+    /// 本函数供服务层复用与测试锁定）。唯一拒绝面 = archived 逃逸（离开归档态走
+    /// rollback_memory 与 restore_archived 两个正门）；自环一律合法——幂等写（如幂等归档）
     /// 是既有语义。
     pub fn transition_allowed(from: Self, to: Self) -> bool {
         !matches!(
@@ -715,7 +715,7 @@ pub enum CoreError {
     #[error("invalid: {0}")]
     Invalid(String),
     /// 状态机拒绝：archived 行的条件更新守卫在 store 层单事务内原子
-    /// 判负——get→act 之间被并发归档的过期写由此拒绝（复活走 rollback）。
+    /// 判负——get→act 之间被并发归档的过期写由此拒绝（离开归档态走 rollback / restore_archived）。
     #[error("illegal transition: {0}")]
     IllegalTransition(String),
     /// 状态前置条件判负：调用方声明的「期望现值」在落库侧单事务内比对
@@ -1117,8 +1117,8 @@ mod status_transition_tests {
     use super::MemoryStatus as S;
 
     /// 16 格穷举锁定现行简化状态机（与 store 层 archived 条件更新守卫
-    /// 逐格一致，零漂移）：唯一拒绝面 = archived 逃逸（复活唯一正门是
-    /// rollback）；其余 13 格全合法——含全部自环（幂等写是既有语义，
+    /// 逐格一致，零漂移）：唯一拒绝面 = archived 逃逸（离开归档态走 rollback /
+    /// restore_archived 两个正门）；其余 13 格全合法——含全部自环（幂等写是既有语义，
     /// 幂等归档有测试锁定）与 active/conflict→pending（REST status 面
     /// 不设目标白名单，守卫只挡 archived 源）。
     #[test]

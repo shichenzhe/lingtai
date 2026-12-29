@@ -565,6 +565,120 @@ impl PgStore {
         })
     }
 
+    /// 归档行的恢复转移：锁行读（缺失 → NotFound）→ 非 archived 拒（零写）→ 快照归档行 → 前置条件比对（Stale）
+    /// → 已应用守卫（IllegalTransition）→ 目标状态取自版本链 → 只翻 status → 落 `memories.restored`；拒绝都在行锁之后判、
+    /// 事务随早退回滚。返回恢复后的行、事务内被快照的归档行（同一份）与这一行有没有向量行；语义见 trait 文档。
+    pub(crate) async fn restore_archived(
+        &self,
+        id: &str,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> anyhow::Result<Restored> {
+        // 事件写序锁域的事务入口（回滚同款）：锁罩「ULID 生成 → 事务提交」整窗，等行锁有上限
+        let (_wl, mut tx) = self.event_write_tx("restore").await?;
+        // 锁行并读：FOR UPDATE 取行锁——非 archived 的拒绝在这一步零写
+        let row = fetch_memory_tx_for_update(&mut tx, id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        if row.status != MemoryStatus::Archived {
+            return Err(
+                CoreError::IllegalTransition(not_archived_msg(id, row.status.as_str())).into(),
+            );
+        }
+        // now 取在行锁之后：锁前取的话，等锁（至多 5 秒）期间提交的归档态编辑会比恢复写下的 modified_at 还晚
+        let now = Utc::now();
+        let snapshotted = snapshot_old_version(
+            &mut tx,
+            id,
+            actor,
+            crate::backend::RESTORE_FROM_ARCHIVE_REASON,
+            now,
+        )
+        .await?;
+        // 前置条件在行锁之后比对、不加查询（回滚同款）：这次写入的快照号减一就是链上最新号
+        if let Some(expected) = expected_latest_version
+            && expected != snapshotted.version_no - 1
+        {
+            return Err(CoreError::Stale(stale_restore_msg(
+                id,
+                expected,
+                snapshotted.version_no - 1,
+            ))
+            .into());
+        }
+        // 终局守卫排在前置条件之后：视图先过期就先让调用方重读。恢复的目标恒为非归档态，
+        // 所以已应用的提案行一律不放开（回滚那边还看目标快照是不是归档态）
+        if snapshotted.is_proposal && chain_has_applied_snapshot(&mut tx, id).await? {
+            return Err(CoreError::IllegalTransition(applied_proposal_final_msg(id)).into());
+        }
+        let snapshots_desc: Vec<String> = sqlx::query_scalar(
+            "SELECT snapshot FROM memory_versions
+             WHERE memory_id = $1 AND version_no < $2 ORDER BY version_no DESC",
+        )
+        .bind(id)
+        .bind(snapshotted.version_no)
+        .fetch_all(&mut *tx)
+        .await
+        .context("read version chain for restore")?;
+        let target = restore_target_status(&snapshots_desc)
+            .with_context(|| format!("restore target of memory {id}"))?;
+        // 守卫下沉 WHERE（与 set_status 同款）；RETURNING 省掉一次回读
+        let updated_row = sqlx::query(&format!(
+            "UPDATE memories SET status = $1, modified_at = $2 \
+             WHERE id = $3 AND status = 'archived' RETURNING {MEMORY_COLS}"
+        ))
+        .bind(target.as_str())
+        .bind(now)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("guarded restore memory")?;
+        let updated = match updated_row {
+            Some(r) => row_to_memory(&r)?,
+            None => {
+                // 行存在性与归档态都已在行锁之内判定（锁内的读与 UPDATE 之间没有并发写者）——
+                // 到这里 0 行命中只可能是守卫拦下：重读现值归因
+                let cur = fetch_memory_tx(&mut tx, id)
+                    .await?
+                    .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+                return Err(CoreError::IllegalTransition(not_archived_msg(
+                    id,
+                    cur.status.as_str(),
+                ))
+                .into());
+            }
+        };
+        sqlx::query(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(monotonic_event_ulid())
+        .bind(crate::backend::EVENT_MEMORIES_RESTORED)
+        .bind(actor)
+        .bind(Json(serde_json::json!({
+            "memory_id": id,
+            "from_status": snapshotted.status.as_str(),
+            "to_status": updated.status.as_str(),
+        })))
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await
+        .context("insert memories.restored")?;
+        // 向量不随恢复变，读在事务里哪一步都一样：一条存在性查询
+        let has_vector = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM memory_vectors WHERE memory_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("check vector row for restore")?;
+        tx.commit().await.context("commit restore")?;
+        Ok(Restored {
+            memory: updated,
+            previous: snapshotted.memory,
+            has_vector,
+        })
+    }
+
     /// edit 提案——SQLite 版逐步等价：单事务校验链（读目标
     /// → active / 非提案行 → 合并 patch → validate → 单开提案 jsonb 精确
     /// 双前缀、同 scope 检查 → INSERT pending 提案行）。
@@ -792,9 +906,9 @@ impl PgStore {
             ))
             .into());
         }
-        // 目标 archived 守卫：提案批准只作用于未归档目标（归档行的唯一
-        // 复活正门是 rollback_memory）；两分支 UPDATE 的 WHERE 守卫（T-C4
-        // 形态）作纵深防御。
+        // 目标 archived 守卫：提案批准只作用于未归档目标（归档行离开归档态只有
+        // rollback_memory 与 restore_archived 两个正门，通用状态路径照旧 422）；两分支 UPDATE 的
+        // WHERE 守卫（T-C4 形态）作纵深防御。
         if target.status == MemoryStatus::Archived {
             return Err(CoreError::IllegalTransition(format!(
                 "proposals apply to active memories, got {} (memory {target_id})",

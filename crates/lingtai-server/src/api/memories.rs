@@ -21,7 +21,7 @@ use super::{
     actor_of, error_response, guard_of, require_scope_reader, system_write_denied, to_dto,
 };
 
-/// 按条目 scope 授权的预取三分支（set_status/rollback/versions 共用；
+/// 按条目 scope 授权的预取三分支（set_status/rollback/restore/versions 共用；
 /// fail-open → **fail-closed**）：
 /// - `Ok(Some)` → 按条目 scope 判所需角色（[`ScopeGuard::denied`]）；
 /// - `Ok(None)` → 放行：缺 id 的 404 / versions 200 `[]` 语义在原路径
@@ -29,7 +29,7 @@ use super::{
 /// - `Err` → **透传错误**（调用方 [`error_response`] 出 500）——权限执行
 ///   面不得因存储读失败跳过检查（对照 PATCH/get/UI 的既有 fail-closed
 ///   口径；利用窗口原为"同一 store 两次调用间瞬时故障恢复"，现收口）。
-fn prefetch_denied(
+pub(super) fn prefetch_denied(
     quiet: anyhow::Result<Option<Memory>>,
     guard: &ScopeGuard,
     needed: Role,
@@ -766,8 +766,9 @@ fn rollback_expectation(body: &[u8]) -> anyhow::Result<Option<i64>> {
 }
 
 /// POST /api/memories/{id}/rollback/{version_no}：快照整体覆盖（含状态——
-/// archived 的复活正门），当前行先再快照（版本链 +1）。裁决级操作 =
-/// admin。可选请求体见 [`RollbackRequest`]；已应用的提案行不离开归档态（422）。
+/// 归档行离开归档态的两个正门之一，另一个是只翻状态位的 restore），当前行先再快照
+/// （版本链 +1）。裁决级操作 = admin。可选请求体见 [`RollbackRequest`]；已应用的提案行不离开
+/// 归档态（422）。
 pub(super) async fn rollback(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,

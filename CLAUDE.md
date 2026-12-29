@@ -69,7 +69,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 - **PG 单写者守卫**：session advisory lock 启动强制 + 守卫连接周期探活，失联/失锁 fail-closed 退出。
 - **transcripts 按 `(owner, machine, session_id)` upsert**，Rewrite 触发旧 source 记忆软失效联动（置 conflict 不删除）；owner 由 token 解析，租户不可客户端声明。
 - **指针族**：`lt:t:`（transcript T0 原文）、`lt:e:`（encode 簇）、`lt:promote:`/`lt:generalize:`（晋升/泛化）、`lt:edit:`/`lt:deprecate:`（提案→目标原件），消费面 = REST `GET /api/transcripts/:id`（双语义）+ MCP `source_view`。
-- **回滚留痕**：store 的 `rollback_memory` 是回滚的唯一落库点——还原行、快照旧行、落 `memories.rolled_back`（payload 恰四键 `memory_id` / `version_no` / `from_status` / `to_status`，`from_status` 取事务内被快照的旧行状态）在同一事务里，事件写不进去则整个回滚失败（PG 侧取事件写序锁、事务内等行锁的上限 5 秒）；服务层成功后同步索引、title / body 变了或这一行没有向量行才重嵌向量（store 的 `rollback_memory` 带回事务内读到的前像与有无向量行 `RolledBack { memory, previous, has_vector }` 据此判定；嵌入失败只告警）；归档行的「恢复」是 `from_status` 为 archived 的那一支，不另开 kind、不补落 approved / invalidated。回滚事务里另判两件事：请求可带 `expected_latest_version`（确认时看到的链上最新快照号——行锁之后比对，不符 409、什么都不写；畸形 body 与负数 400）；已应用的提案行（带指针且链上有 `"proposal applied"` 快照）不离开归档态（422）。服务端自有的事件域（种类目录的域表）对 `POST /api/capture` 保留——kind 首段落在域表里的非 transcript 事件答 400 零写入，超管同拒（按域派生、不手抄清单；`capture_event` 的生产调用点唯一 = serve 的采集 handler）。
+- **回滚留痕**：store 的 `rollback_memory` 是回滚的唯一落库点——还原行、快照旧行、落 `memories.rolled_back`（payload 恰四键 `memory_id` / `version_no` / `from_status` / `to_status`，`from_status` 取事务内被快照的旧行状态）在同一事务里，事件写不进去则整个回滚失败（PG 侧取事件写序锁、事务内等行锁的上限 5 秒）；服务层成功后同步索引、title / body 变了或这一行没有向量行才重嵌向量（store 的 `rollback_memory` 带回事务内读到的前像与有无向量行 `RolledBack { memory, previous, has_vector }` 据此判定；嵌入失败只告警）；归档行离开归档态有两个正门：回滚（内容回退；`from_status` 为 archived 的那一支即经回滚取消归档）与恢复转移 `restore_archived`（只翻状态位、留痕 `restore from archive`、发 `memories.restored`），都不补落 approved / invalidated。回滚事务里另判两件事：请求可带 `expected_latest_version`（确认时看到的链上最新快照号——行锁之后比对，不符 409、什么都不写；畸形 body 与负数 400）；已应用的提案行（带指针且链上有 `"proposal applied"` 快照）不离开归档态（422）。服务端自有的事件域（种类目录的域表）对 `POST /api/capture` 保留——kind 首段落在域表里的非 transcript 事件答 400 零写入，超管同拒（按域派生、不手抄清单；`capture_event` 的生产调用点唯一 = serve 的采集 handler）。
 
 ### 运行时配置
 
@@ -79,7 +79,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/六 pass/安全/已知边界）/ api.md（80 路由条目 + MCP 十件套 + 可选的原生 skills 面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/六 pass/安全/已知边界）/ api.md（81 路由条目 + MCP 十件套 + 可选的原生 skills 面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
 2. **README.md**：入口（定位 / 特性速览 / Quickstart 三步 / 文档地图——CLI 速查与配置示例已移 docs/api.md、docs/configuration.md）
 3. `docs/archive/`（已收口的 specs 与实施 plans，2026-12-12 归档）、`docs/specs/`（仍在修订的在飞账本）与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 

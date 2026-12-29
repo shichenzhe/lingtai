@@ -1,4 +1,4 @@
-//! backend 事件/常量单源（due / ack / 回滚审计 / purge 族与目录面批上限）。
+//! backend 事件/常量单源（due / ack / 回滚与恢复转移的审计 / purge 族与目录面批上限）。
 
 /// 到期触发事件的 kind：fire 落账（fire_due_triggers 事务内 INSERT），webhook 拉取
 /// 游标 / listen 订阅 / hooks 的共同消费信号。单源约定：serve 的 events 路由 kind
@@ -9,9 +9,16 @@ pub const EVENT_MEMORY_DUE: &str = "memory.due";
 pub const EVENT_MEMORY_ACK: &str = "memory.ack";
 
 /// 回滚的审计事件 kind：两后端 `rollback_memory` 在回滚事务内落档，payload
-/// `{memory_id, version_no, from_status, to_status}`（归档行恢复是 from_status
-/// 为 archived 的那一支，不另开 kind）；同经 lingtai-memory::events 再导出。
+/// `{memory_id, version_no, from_status, to_status}`（整体覆盖内容的那一支；
+/// 只翻状态位的恢复转移另落 [`EVENT_MEMORIES_RESTORED`]）；同经 lingtai-memory::events 再导出。
 pub const EVENT_MEMORIES_ROLLED_BACK: &str = "memories.rolled_back";
+
+/// 恢复转移的审计事件 kind：两后端 `restore_archived` 在恢复事务内落档，payload
+/// `{memory_id, from_status, to_status}`（`from_status` 恒为 archived）；经 lingtai-memory::events 再导出。
+pub const EVENT_MEMORIES_RESTORED: &str = "memories.restored";
+
+/// 恢复转移写进版本链的快照 reason（归档行的恢复只翻状态位，这一条快照是它在链上唯一的留痕）。
+pub const RESTORE_FROM_ARCHIVE_REASON: &str = "restore from archive";
 
 /// fire 事件的 actor 身份：到期触发是 prospective 子系统的
 /// 机器行为（沿 `"retention"` / `"capture"` 机身份惯例——非人工编辑）。
@@ -76,7 +83,10 @@ pub const EVENT_USER_PURGED: &str = "user.purged";
 
 #[cfg(test)]
 mod event_kind_locks {
-    use super::{EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_ACK, EVENT_MEMORY_DUE};
+    use super::{
+        EVENT_MEMORIES_RESTORED, EVENT_MEMORIES_ROLLED_BACK, EVENT_MEMORY_ACK, EVENT_MEMORY_DUE,
+        RESTORE_FROM_ARCHIVE_REASON,
+    };
 
     /// 值锁：常量改名不改值——events 表存量与 webhook/listen/hooks
     /// 消费方按字面值匹配（wire 契约逐字节冻结）。
@@ -90,5 +100,12 @@ mod event_kind_locks {
     #[test]
     fn rolled_back_kind_value_frozen() {
         assert_eq!(EVENT_MEMORIES_ROLLED_BACK, "memories.rolled_back");
+    }
+
+    /// 值锁：恢复转移的事件 kind 与快照 reason——两后端同值、文档与测试都引它。
+    #[test]
+    fn restored_kind_and_reason_values_frozen() {
+        assert_eq!(EVENT_MEMORIES_RESTORED, "memories.restored");
+        assert_eq!(RESTORE_FROM_ARCHIVE_REASON, "restore from archive");
     }
 }

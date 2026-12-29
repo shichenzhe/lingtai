@@ -400,9 +400,9 @@ impl<'a> MemoryService<'a> {
         self.hooks.sync_index(&mem);
         // 回滚是一次内容写，写后重嵌向量（对称落点：PATCH / edit 提案应用）。前像是 store
         // 在事务里读到并快照的那一行：这一行有向量行、title / body 又与回滚后逐字相同 =
-        // 向量仍对得上内容，这一次嵌入调用省掉（纯状态回退——归档行的恢复就是这种）；
-        // 没有向量行的回退（写入时没配 embedder / 当时嵌入失败）照旧重嵌——否则这一行在
-        // 向量检索里不可见，`backfill_secs = 0` 的部署永远不会补。排在索引同步之后：
+        // 向量仍对得上内容，这一次嵌入调用省掉（纯状态回退）；没有向量行的回退（写入时没配
+        // embedder / 当时嵌入失败）照旧重嵌——否则这一行在向量检索里不可见、`backfill_secs = 0`
+        // 的部署永远不会补。排在索引同步之后：
         // 重嵌是这里唯一的外部 I/O（审计事件已在回滚事务里落定；嵌入客户端缺省总超时
         // 60 秒），端点挂着时索引一致不受它拖累（见 docs/architecture.md）
         if rolled.has_vector
@@ -415,6 +415,53 @@ impl<'a> MemoryService<'a> {
             tracing::warn!(memory_id = %mem.id, error = %e,
                 "re-embed after rollback failed; vector stays at the pre-rollback content \
                  until re-embedded (lingtai embed)");
+        }
+        Ok(mem)
+    }
+
+    /// 归档行的恢复转移（不带前置条件；带期望值的形态是 [`Self::restore_archived_with_expectation`]）。
+    pub async fn restore_archived(&self, id: &str, actor: &str) -> Result<Memory> {
+        self.restore_archived_with_expectation(id, actor, None)
+            .await
+    }
+
+    /// 归档行的恢复转移：store 在同一事务里快照归档行、只翻状态位（目标 = 归档前那一版的状态）并落
+    /// `memories.restored`，成功后同步索引、只对没有向量行的行重嵌（失败仅 warn）。期望值 = 调用方声明的
+    /// 链上最新快照号，恢复事务内在行锁之后比对——不符 `Stale`（REST 409）；负数 `Invalid`。
+    pub async fn restore_archived_with_expectation(
+        &self,
+        id: &str,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> Result<Memory> {
+        // 负数不是任何调用方「看到过」的版本号：请求写错了，不是视图过期——答 Invalid（回滚同款）
+        if let Some(expected) = expected_latest_version
+            && expected < 0
+        {
+            return Err(CoreError::Invalid(format!(
+                "expected_latest_version must be a version number (>= 0), got {expected}"
+            ))
+            .into());
+        }
+        let restored = self
+            .store
+            .memories()
+            .restore_archived(id, actor, expected_latest_version)
+            .await?;
+        let mem = restored.memory;
+        // 索引同步不变：状态位变了（检索按 status 过滤）
+        self.hooks.sync_index(&mem);
+        // 恢复不动内容——title / body 与前像逐字相同，回滚那段「有向量行且内容没变就不重嵌」的判定
+        // 在这里只剩「有向量行」一个条件；没有向量行的（写入时没配 embedder / 当时嵌入失败）重嵌
+        // 一次补上——否则这一行在向量检索里不可见、`backfill_secs = 0` 的部署永远不会补。排在
+        // 索引同步之后（回滚同款理由：重嵌是这里唯一的外部 I/O）
+        if restored.has_vector {
+            tracing::debug!(memory_id = %mem.id,
+                "restore kept title/body and the row has its vector; embedder not called");
+        } else if let Err(e) = self.hooks.embed_memory(&mem.id).await {
+            tracing::warn!(memory_id = %mem.id, error = %e,
+                "re-embed after restore failed; the row stays without a vector until backfilled \
+                 (lingtai embed)");
         }
         Ok(mem)
     }
@@ -674,7 +721,7 @@ mod tests {
     use lingtai_types::model::MemoryStatus;
 
     /// 状态机现实矩阵锁定：16 组合恰 13 合法——唯一拒绝面 = archived
-    /// 逃逸三组（复活唯一正门是 rollback）；自环一律合法（幂等写是既有
+    /// 逃逸三组（离开归档态走 rollback / restore_archived 两个正门）；自环一律合法（幂等写是既有
     /// 语义）。set_status 不接运行时守卫（守卫在 store 落库侧），本测试
     /// 锁文档化单点 [`MemoryStatus::transition_allowed`] 的现实。
     #[test]

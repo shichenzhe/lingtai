@@ -24,7 +24,7 @@ impl PgStore {
 
     /// 事件写序锁域里的事务入口：取 [`Self::event_write_lock`] → `begin` → 事务级
     /// `lock_timeout`（等行锁上限 [`EVENT_LOCK_ROW_WAIT_MS`]：到点答错、写序锁随事务释放）。
-    /// 事务内插 events 的四条路径（rollback / fire / ack / purge）统一走这里；guard 持到事务结束。
+    /// 事务内插 events 的五条路径（rollback / restore / fire / ack / purge）统一走这里；guard 持到事务结束。
     pub(crate) async fn event_write_tx(
         &self,
         what: &str,

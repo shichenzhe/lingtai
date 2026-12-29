@@ -61,7 +61,8 @@ impl SqliteStore {
     /// TOCTOU 收口：archived 守卫下沉进 UPDATE 的 WHERE 原子
     /// 判定——行已归档而本次写会把状态带离 archived（调用方在 get 后被并发
     /// 归档的过期合并值）时拒绝；被拒写连同其版本快照随事务回滚，归档行
-    /// 不被复活（复活的唯一正门是 [`SqliteStore::rollback_memory`]）。携带的
+    /// 不被复活（归档行离开归档态的正门是 [`SqliteStore::rollback_memory`] 与
+    /// [`SqliteStore::restore_archived`]）。携带的
     /// status 与行一致（archived→archived）则照常放行，watch upsert 对已
     /// 归档文件条目的更新依赖此语义。
     /// occurred_at / pinned：None = 保留库内现值（COALESCE），Some = 设值。
@@ -121,7 +122,7 @@ impl SqliteStore {
     /// 仅改状态：同样先落旧行快照，再改 status 与 modified_at。
     ///
     /// archived 守卫同 [`SqliteStore::update_memory`] 下沉 WHERE（T-C4）：简化状态机
-    /// "仅 archived→其他一律拒绝"在写点原子判定（复活走 rollback）。
+    /// "仅 archived→其他一律拒绝"在写点原子判定（离开归档态走 rollback 或 restore_archived）。
     pub(crate) fn set_status(
         &self,
         id: &str,
@@ -578,6 +579,112 @@ impl SqliteStore {
         })
     }
 
+    /// 归档行的恢复转移：读行（缺失 → NotFound）→ 非 archived 拒（零写）→ 快照归档行 → 前置条件比对（Stale）
+    /// → 已应用守卫（IllegalTransition）→ 目标状态取自版本链 → 只翻 status → 落 `memories.restored`；拒绝都在写之前判、
+    /// 事务随早退回滚。返回恢复后的行、事务内被快照的归档行（同一份）与这一行有没有向量行；语义见 trait 文档。
+    pub(crate) fn restore_archived(
+        &self,
+        id: &str,
+        actor: &str,
+        expected_latest_version: Option<i64>,
+    ) -> anyhow::Result<Restored> {
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        // 锁行并读：整段在连接互斥内，这一读就是「行锁」——读到归档态之后没有并发写者能改它
+        let row =
+            fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        if row.status != MemoryStatus::Archived {
+            return Err(
+                CoreError::IllegalTransition(not_archived_msg(id, row.status.as_str())).into(),
+            );
+        }
+        // now 取在行锁之后：锁前取的话，等锁期间提交的归档态编辑会比恢复写下的 modified_at 还晚
+        let now = now_rfc3339();
+        let snapshotted = snapshot_old_version(
+            &tx,
+            id,
+            actor,
+            crate::backend::RESTORE_FROM_ARCHIVE_REASON,
+            &now,
+        )?;
+        // 前置条件在行锁之后比对、不加查询：期望值 ≠ 链上最新快照号 → Stale（回滚同款）
+        if let Some(expected) = expected_latest_version
+            && expected != snapshotted.version_no - 1
+        {
+            return Err(CoreError::Stale(stale_restore_msg(
+                id,
+                expected,
+                snapshotted.version_no - 1,
+            ))
+            .into());
+        }
+        // 终局守卫排在前置条件之后：视图先过期就先让调用方重读。恢复的目标恒为非归档态，
+        // 所以已应用的提案行一律不放开（回滚那边还看目标快照是不是归档态）
+        if snapshotted.is_proposal && chain_has_applied_snapshot(&tx, id)? {
+            return Err(CoreError::IllegalTransition(applied_proposal_final_msg(id)).into());
+        }
+        let mut stmt = tx.prepare(
+            "SELECT snapshot FROM memory_versions
+             WHERE memory_id = ?1 AND version_no < ?2 ORDER BY version_no DESC",
+        )?;
+        let snapshots_desc = stmt
+            .query_map(params![id, snapshotted.version_no], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let target = restore_target_status(&snapshots_desc)
+            .with_context(|| format!("restore target of memory {id}"))?;
+        let n = tx.execute(
+            "UPDATE memories SET status = ?1, modified_at = ?2 WHERE id = ?3 AND status = 'archived'",
+            params![target.as_str(), now, id],
+        )?;
+        if n == 0 {
+            // 守卫下沉 WHERE（与 set_status 同款）：到这里 0 行命中只可能是行已不在归档态——
+            // 重读现值归因
+            let cur = fetch_memory(&tx, id)?
+                .ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+            return Err(
+                CoreError::IllegalTransition(not_archived_msg(id, cur.status.as_str())).into(),
+            );
+        }
+        let updated =
+            fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        // 审计事件与恢复同一事务；id 在 conn 锁内生成（与 append_event 同临界域）
+        tx.execute(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                monotonic_event_ulid(),
+                crate::backend::EVENT_MEMORIES_RESTORED,
+                actor,
+                serde_json::json!({
+                    "memory_id": id,
+                    "from_status": snapshotted.status.as_str(),
+                    "to_status": updated.status.as_str(),
+                })
+                .to_string(),
+                now_rfc3339()
+            ],
+        )
+        .context("insert memories.restored")?;
+        // 向量不随恢复变，读在事务里哪一步都一样：vec0 虚表按 memory_id 等值取
+        let has_vector = tx
+            .query_row(
+                "SELECT memory_id FROM mem_vec WHERE memory_id = ?1",
+                params![id],
+                |_r| Ok(()),
+            )
+            .optional()
+            .context("check vector row for restore")?
+            .is_some();
+        tx.commit()?;
+        Ok(Restored {
+            memory: updated,
+            previous: snapshotted.memory,
+            has_vector,
+        })
+    }
+
     /// edit 提案：单事务——读目标 → 校验（active /
     /// 非提案行）→ 合并 patch 成提案 NewMemory（未传字段继承目标）→
     /// validate → 单开提案检查（json_each 精确等值双前缀、同 scope）→ 插提案行。
@@ -759,9 +866,9 @@ impl SqliteStore {
             ))
             .into());
         }
-        // 目标 archived 守卫：提案批准只作用于未归档目标（归档行的唯一
-        // 复活正门是 rollback_memory）；edit 的改写 UPDATE 同款守卫下沉
-        // WHERE（T-C4 形态）作纵深防御。
+        // 目标 archived 守卫：提案批准只作用于未归档目标（归档行离开归档态只有
+        // rollback_memory 与 restore_archived 两个正门，通用状态路径照旧 422）；edit 的改写 UPDATE
+        // 同款守卫下沉 WHERE（T-C4 形态）作纵深防御。
         if target.status == MemoryStatus::Archived {
             return Err(CoreError::IllegalTransition(format!(
                 "proposals apply to active memories, got {} (memory {target_id})",
@@ -1088,6 +1195,21 @@ pub(crate) fn stale_rollback_msg(id: &str, expected: i64, actual: i64) -> String
     format!("memory {id} moved on: latest version is {actual}, expected {expected}")
 }
 
+/// 恢复转移的前置条件判负文案（REST 409 body）：与 [`stale_rollback_msg`] 同形另写一句——点名
+/// 行、两个号都给、说明什么都没发生。pub(crate)：pg 复用同一文案。
+pub(crate) fn stale_restore_msg(id: &str, expected: i64, actual: i64) -> String {
+    format!(
+        "memory {id} moved on since it was read: latest version is {actual}, expected {expected}; \
+         nothing was restored"
+    )
+}
+
+/// 非 archived 行的恢复拒绝文案（REST 422 body）：恢复只作用于归档行——点名行与实得状态。
+/// pub(crate)：pg 复用同一文案。
+pub(crate) fn not_archived_msg(id: &str, status: &str) -> String {
+    format!("memory {id} is {status}, not archived; only archived rows can be restored")
+}
+
 /// 批准面的提案内容版本前置条件判负文案（REST 409 body）：调用方声明的提案行链上最新
 /// 快照号（审核时看到的内容版本）与实得值不符——两个号都给。pub(crate)：pg 复用同一文案。
 pub(crate) fn stale_proposal_msg(proposal_id: &str, expected: i64, actual: i64) -> String {
@@ -1175,6 +1297,37 @@ pub(crate) fn chain_has_applied_snapshot(
         |r| r.get(0),
     )?;
     Ok(hit != 0)
+}
+
+/// 版本链快照里的 status（恢复转移取目标状态用）：只认这一个键，其余键的形态不管。快照解不出 JSON、
+/// 缺 status、状态串未知都是库里的数据坏了——答裸 anyhow（REST 500，不是任何 CoreError）、不猜。
+/// pub(crate)：pg 复用同一判定。
+pub(crate) fn snapshot_status(snapshot: &str) -> anyhow::Result<MemoryStatus> {
+    let v: serde_json::Value = serde_json::from_str(snapshot).context("parse version snapshot")?;
+    let status = v
+        .get("status")
+        .and_then(|s| s.as_str())
+        .with_context(|| "version snapshot has no status".to_string())?;
+    match MemoryStatus::from_str(status) {
+        Ok(status) => Ok(status),
+        Err(_) => Err(anyhow::anyhow!(
+            "version snapshot carries an unknown memory status: {status}"
+        )),
+    }
+}
+
+/// 恢复转移的目标状态：`snapshots_desc` 是版本链上恢复自己的快照之前的全部快照、按 version_no 降序——取第一条
+/// 状态非 archived 的快照的 status（归档动作自己落的那条就是它：归档时仍在途的提案行回到 pending、conflict 行回到
+/// conflict）；没有更早的非 archived 快照（链在它之前为空、或全是归档态）→ active。pub(crate)：pg 复用同一判定。
+pub(crate) fn restore_target_status(snapshots_desc: &[String]) -> anyhow::Result<MemoryStatus> {
+    for (i, snap) in snapshots_desc.iter().enumerate() {
+        let status = snapshot_status(snap)
+            .with_context(|| format!("snapshot {} below the restore's own (descending)", i + 1))?;
+        if status != MemoryStatus::Archived {
+            return Ok(status);
+        }
+    }
+    Ok(MemoryStatus::Active)
 }
 
 /// [`snapshot_old_version`] 的返回：被快照旧行的状态、这次写入的快照号、旧行是否带提案指针

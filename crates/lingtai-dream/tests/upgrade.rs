@@ -419,8 +419,9 @@ async fn legacy_pending_proposal_keeps_delayed_reconciliation_path() {
 
 /// （M30 回滚路径）自动批准可人工翻案：人工归档提议（active→archived
 /// 合法流转）后，原件经 rollback 复活——archived 复活不走 set_status
-/// （状态机拒绝、复活唯一入口是 rollback，版本链追加不截断）；翻案后
-/// 指针仍在（已归档）提议的 sources → dup 滤除防重提，机器不覆盖人裁。
+/// （状态机拒绝；离开归档态走 rollback 或恢复转移这两个正门，版本链追加
+/// 不截断）；翻案后指针仍在（已归档）提议的 sources → dup 滤除防重提，
+/// 机器不覆盖人裁。
 #[tokio::test]
 async fn auto_upgrade_can_be_manually_rejected_and_originals_revived() {
     let dir = tempfile::tempdir().unwrap();
@@ -445,8 +446,8 @@ async fn auto_upgrade_can_be_manually_rejected_and_originals_revived() {
     .await
     .unwrap();
 
-    // 原件复活：set_status 被 archived 守卫拒绝（合法流转断言——复活
-    // 唯一入口是 rollback）
+    // 原件复活：set_status 被 archived 守卫拒绝（合法流转断言——离开归档态
+    // 走 rollback 或恢复转移，不是直接 set_status）
     let err = lt
         .set_status(&m1.id, MemoryStatus::Active, "human:ui", "revive")
         .await
