@@ -179,3 +179,4 @@
 - **三处存量日志句的措辞**：PATCH（`crates/lingtai-server/src/api/memories.rs:337`）、提案应用（`service.rs:268`）、upsert-by-source（`api/memories.rs:1394`）的告警句都写「vector stale until next backfill」——回填只补没有向量行的行，修不了这些行——再对这一行写一次内容会重算，批量修正走 `lingtai embed --force` 全库重算（规格 §二-2）。本批只把自己新写的那一句写准；三处存量句与对应文档句要不要同步改（用户可见文案，属契约修订），由仓库主人裁。
 - **内容写之间的向量竞争**（存量）：两次内容写在同一次嵌入的时长内交错时，后写者的重嵌可能先落、先写者的后落，向量停在先写者的内容——PATCH / 提案应用 / upsert-by-source / 回滚共有，向量只是尽力收敛（architecture 已知边界两语已写）。候选：内容写后的重嵌带内容指纹、落库时比对——动 store 契约，单开一批。
 - **嵌入调用的超时不可配**：嵌入客户端缺省总超时 60 秒（`crates/lingtai-llm/src/lib.rs` 的 `DEFAULT_TIMEOUT_SECS`），serve 装配生产用的嵌入客户端时没有收紧（`with_timeout_secs` 的生产调用点只有评测的 chat 客户端与设置页的探活）、也没有配置键——回滚 / PATCH 的应答在端点挂起时最长等约 60 秒。候选：`[llm.embed]` 加超时键；动配置面与文档两语，单开一小批。
+〔2026-12-29 清账回标：已做——批 N 四十二级给 `[llm.*]` 五槽位加了可选键 `timeout_secs`（缺省 60、须 ≥ 1；serve 启动校验、设置面三态），嵌入客户端的超时自此可配（清账台账 #145）。〕
