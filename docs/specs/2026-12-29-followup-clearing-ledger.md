@@ -20,12 +20,12 @@
 | ① | hook 投递与采集面 | 6 | 6 | 0 | 0 | `b35d2430` |
 | ② | 向量回填 | 5 | 5 | 0 | 0 | ②a `9998b656`（#161 #162 #164）；②b `d1d4cf7f`（#180 #160） |
 | ③ | 回滚 / 提案 / 审核面后端 | 12 | 11 | 1 | 0 | ③a `2ca63454`（#200 #197 #113 #185 #196）；③b `d0cdbc47`（#115 #199）；③c `4c4b3738`（#179 #172）；③d `bac1274f`（#191）；③e `e5dbfda0`（#109 #186）；③f `ff3a8120`（#109 的前端） |
-| ④ | 审核页 / 详情页 / 列表页前端 | 21 | 5 | 0 | 16 | f1 `5b5c8aef`（#106 #102 #107 #97 #98） |
+| ④ | 审核页 / 详情页 / 列表页前端 | 21 | 8 | 0 | 13 | f1 `5b5c8aef`（#106 #102 #107 #97 #98）；f2 `5b7338ea`（#228 #238 #83，#120 的 busy 半边） |
 | ⑤ | 鉴权 / 网关 / serve | 4 | 1 | 1 | 2 | — |
 | ⑥ | 超限文件拆分与文档过时说法 | 8 | 8 | 0 | 0 | `a883862d` |
 | ⑦ | 测试与验收脚本自身 | 19 | 6 | 6 | 7 | — |
 | ⑧ | 需要真模型评测或实机 | 3 | 0 | 0 | 3 | — |
-| 合计 | — | 84 | 48 | 8 | 28 | — |
+| 合计 | — | 84 | 51 | 8 | 25 | — |
 
 组一行里的「提交」只是该组的头一笔；逐条的提交号在下面各行。
 
@@ -42,7 +42,7 @@
 | 65 | 2026-12-19-authz-before-side-effects §七-8 | 直连提案路径角色门窄窗（gated_target 复判只盖 owner） | ⑤ | 没做。原文：直连提案路径的角色门只判在工具层那次静默读到的 scope 上，`gated_target` 响读后的复判只覆盖 owner 门——行从调用者有角色的 scope 迁到无角色的 scope 的窄窗（只经 rollback 还原 scope 触达）里，直连形态仍会落提案（REST `row_for_write` 会拒）；要补须把守卫带进后端契约（`propose_*_as` 加参数） | — | 没做（需仓库主人裁定：属于收紧鉴权——要把 scope 角色门带进 store 契约（`propose_memory_edit` / `propose_memory_deprecation` 加参），按清账口径安全类不由批会话自裁；窗口只经 rollback 还原 scope 触达） |
 | 69 | 2026-12-20-recency-creation-anchor §七-4 | 缺省 recency 权重未在真实时间结构上量过 | ⑧ | — | — | 待做 |
 | 77 | 2026-12-20-direct-search-quiet-backfill §六-4 | serve 优雅退出等一拍在途回写任务 | ⑤ | — | — | 待做 |
-| 83 | 2026-12-20-review-approve-pinned-precondition §七-1c | 预弹框 GET 无 busy 态 / 无超时 | ④ | — | — | 待做 |
+| 83 | 2026-12-20-review-approve-pinned-precondition §七-1c | 预弹框 GET 无 busy 态 / 无超时 | ④ | 这一条转述的三条存量：前两条此前已做——归档行「启用」按钮是 422 死路 → 批 N 十三级起有恢复入口、清账 ③e / ③f 换成显式的恢复转移；归档提案行缺「已应用」标注 → 批 N 十三级的提案行终态标注，清账 ③a 的 #113 又补了结构化键。第三条「预弹框 GET 无 busy 态」这一批做掉：审核页单条与详情页批准在途提案时，被点的按钮在预弹框的读期间（读版本链 + 重取本行）进 busy（禁用 + 「执行中」），让位 / 读不到 / 过期 / 取消 / POST 落定各条路径都恢复，关框后焦点还回按钮 | 浏览器级两条新断言（审核页单条、详情页各一：读被扣住期间按钮 disabled、程序再点不发起第二轮读；放行后确认框出现；取消后按钮恢复可用、焦点回到按钮上，再点照常开框）改前红（按钮可点、再点发起第二轮读）→ 改后绿；既有「重取期间连点「批准」」两条改名重钉成「按钮强置可用后的第二份流程 → 先点的让位」；页面套件 `ui-f2-prered-pages2.out` 965 / 977（6 条 × 2 形态红）→ `ui-f2-pages2.out` 977 / 977、筛选 `ui-f2-scene.out` 321 / 321；控制台套件 `ui-f2-prered-console.out` 391 / 395（2 条 × 2 形态红）→ `ui-f2-console.out` 395 / 395；lingtai-server 全量 813 / 0；fmt、clippy | 已做 |
 | 89 | 2026-12-20-review-approve-pinned-precondition §七-7 | 批量确认产品面：点名被排除行、分报改写/下线 | 核实 | 没改——批 N 十二级已做（确认正文点名被排除的置顶行上的提案，随批提案分报「改写 / 下线」） | 对码核实：`crates/lingtai-server/static/js/i18n.js` 的 `rev.batch.proposal.edit` / `rev.batch.proposal.deprecate` / `rev.batch.pinned.names` 三组文案，与批 N 十二级规格的主题行 | 已做（批 N 十二级；清账时核实并回标） |
 | 91 | 2026-12-20-review-approve-pinned-precondition §七-9 | flex-wrap 无断言；invalid/error 两值无用例 | ⑦ | 清账前核实：后一半早已做掉——批 N 十二级 `0df62b82`（`batch_failure` 的 code 映射单元用例 `batch_failure_code_by_variant`）、批 N 十三级 `3262d3ca`（批量面 `invalid` 的集成断言）；`.side-h` 的 `flex-wrap` 那一半不补断言 | 对码 `crates/lingtai-server/src/api/memories.rs` 的 `batch_failure_code_by_variant` 与 `tests/proposals.rs` 的 `"invalid"` 断言；`flex-wrap` 是纯视觉，断言只能钉 CSS 字面（与读源码等价），不补 | 已做（后一半早已做掉；`flex-wrap` 那一半不补，原因见左） |
 | 92 | 2026-12-20-review-approve-pinned-precondition §七-10 | console 套件新建团队段时序依赖（waitClosed 后立读） | ⑦ | 清账前核实：已由批 N 十二级 `0df62b82` 做掉（`waitClosed()` 之后软等清单与信息条都出现新团队再读，断言名与条数不变） | 对码 `scripts/ui-verify/suite-console.cjs` 新建团队段的 `waitForFunction` 与 `git log` | 已做（核实回标） |
@@ -60,7 +60,7 @@
 | 115 | 2026-12-21-archive-restore-proposal-audit §七-8 | 审计位按值筛选（/api/audit payload 过滤） | ③ | `GET /api/audit?payload=<key>=<value>`（可重复，多条 AND）：store 的事件过滤栈 `EventQuery` 加 `payload`、方言加四个方法、解析器 `parse_payload_filters`（只认结构）。键过字节级白名单 `^[A-Za-z_][A-Za-z0-9_]*$`、键与文本值在两后端都只经绑定参数进语句；值四形态 `true` / `false` / `null`（JSON null、键缺席、payload 不是对象三者同读数）/ `!null`，其余文本精确等值；布尔与文本是类型敏感的 JSON 等值（字符串 `"true"`、数字 1 不等于布尔 true）；缺 `=` / 坏键 / 以 `!` 起头又不是 `!null` / 值含控制字符 / 重复键 / 超 64 条答 400。server 从原始查询串取重复参数（`RawQuery`）；审计页工具栏加「目标置顶位」「知情确认」两个下拉。行查询与 COUNT 同栈 | store 单测（解析器四形态与拒收面、带 / 不带 `at` 区间的 SQL 快照——SQL 文本里不出现键名与文本值）；双后端 `events_filtered_payload_predicates_equivalent`（12 行语料：真 / 假 / JSON null / 键缺席 / 数组 / 字符串标量 / 字符串 "true" / 数字 1 / 文本 / 空文本 / 异 kind / payload 列 SQL NULL，四类值逐臂同读数、AND、与 kinds / actor / at 区间同栈、分页窗口与 COUNT 同数）；SQLite 坏 JSON 守卫；server 用例（四类值、`%21null` 同义、两条 AND、与分页同栈、七种 400 + 控制字符三种，门 401 / 403 不变）。修前红 `cargo-g3b-store-prered3.out` 3 / 5、`cargo-g3b-audit-prered4.out` 2 / 1；浏览器级新场景 `audit-payload-filter` 六条修前红 `ui-g3b-pages-prered.out` 911 / 923，修后整跑 923 / 923、筛选 21 / 21。crate 全量 store 374 / memory 214 / server 804 / cli 555，失败 0（PG 臂真跑）；fmt、clippy；审查者核过安全面、没有发现问题。批会话简报里两处事实断言落笔前没核、实现者改判：axum 0.8 的 `Query` 不把重复键收进 `Vec`；简报给的布尔 / 文本等值写法两后端不等价 | 已做 |
 | 118 | 2026-12-21-archive-restore-proposal-audit §七-11 | 列表页的提案行终态标注（列表 DTO 回填或逐行取链） | ④ | — | — | 待做 |
 | 119 | 2026-12-21-archive-restore-proposal-audit §七-12 | 角色呈现：非 admin 见「恢复/禁用/批准」点了 403 | ④ | — | — | 待做 |
-| 120 | 2026-12-21-archive-restore-proposal-audit §七-13 | 预弹框 GET 无超时/busy（api.js AbortController） | ④ | — | — | 待做 |
+| 120 | 2026-12-21-archive-restore-proposal-audit §七-13 | 预弹框 GET 无超时/busy（api.js AbortController） | ④ | busy 半边已做（与 #83 同一笔）：点「批准」到确认框出现之间被点的按钮进 busy。超时半边（`api.js` 没有 AbortController、读不超时）与 #104 / #268 同做，排在下一批 | busy 半边的读数同 #83；超时半边待 #104 / #268 落地后补 | 待做（busy 半边已做，提交 `5b7338ea`；超时半边随 #104 / #268） |
 | 121 | 2026-12-21-archive-restore-proposal-audit §七-14 | i18n.js 拆表（存量超 2000 行） | ⑥ | `static/js/i18n.js`（2140 行）按键首段前缀拆成七个 `i18n-<域>.js` 片段（各导出 `{ zh, en }`），入口 44 行按文件名序 `Object.assign` 合并；页面模块的导入路径与接口不变。守卫随动：键集守卫逐片段提取、钉片段内与跨片段无重复键；`contains` 类守卫统一读 `i18n_src()` | 搬移前后 `--list` 逐行相同（`static_ui` 剥模块前缀排序后 65 / 65、CLI 485 / 485）；批会话独立做行多重集比对——只有守卫随动、读取替换与 rustfmt 重排；`static_ui` 65 / 0、`lingtai-server` 797 / 0、`lingtai-cli` 540 / 0、fmt、clippy（workspace）；浏览器级页面套件 909 / 909（两形态）；条目行多重集与旧表相等（2106 行、1053 键每键 zh / en 各一）；跨片段重复键的守卫红→绿各一次 | 已做 |
 | 129 | 2026-12-22-capture-kind-namespace §七-1 | kind 卫生：采集面无空白/长度/字符集校验 | ① | 采集面的 kind 与订阅条目共用形态校验 `event_kind_problem`（非空、至多 128 字符、不含空白 / 控制字符）；采集面不合的 400 零写入 | 先红后绿（`" hook.call"` 采集 204 → 400）；集成 `capture_rejects_malformed_kinds`；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
 | 130 | 2026-12-22-capture-kind-namespace §七-2 | 落库点 → 目录没有机械绑定（守卫缺口） | ① | ingest 三个事件常量下沉到 `lingtai-ingest`，落库点与目录同引一处；加两枚守卫——事件常量与生产段里的 kind 字面量必须在目录里（CLI 文案键按文案表顶层键机械放行） | 守卫现行树绿（13 / 0）、验牙两条（临时加常量与字面量各红一次）；对码 CLI 侧没有 `ingest.*` 的落库点；fmt、clippy（cli / server / ingest）、`lingtai-cli` 540 / 0、`lingtai-server` 797 / 0、`lingtai-ingest` 69 / 0（PG 臂真跑） | 已做 |
@@ -92,12 +92,12 @@
 | 219 | 2026-12-24-detail-pages-first-load §七-5 | 页面套件五条失败流程与 openApp 改用 drain(page) | ⑦ | — | — | 待做 |
 | 220 | 2026-12-24-detail-pages-first-load §七-6 | 文档事实漂移：generate.rs 行数史 / 套件脚本迟早拆 | ⑥ | `docs/architecture.md` 两语：`generate.rs` 行数史那条挂账收口（实测 800 行生产面 + 外置测试），「套件迟早拆」记为触发条件 | 纯文档；随 `a883862d` 提交 | 已做 |
 | 227 | 2026-12-24-shared-load-reload §七-4 | 五条失败流程与 openApp 改 drain(page) | ⑦ | — | — | 待做 |
-| 228 | 2026-12-24-shared-load-reload §七-5 | 写请求在途时动作按钮不禁用（busy()） | ④ | — | — | 待做 |
+| 228 | 2026-12-24-shared-load-reload §七-5 | 写请求在途时动作按钮不禁用（busy()） | ④ | Web UI 里写请求在途时不禁用的动作按钮全部接上既有的 `busy()`：详情页置顶 / 批准 / 归档、审核页单条批准 / 归档、删除团队、删除用户 / 清空数据（在途禁用 + 「执行中」，出错路径同样恢复）；列表页置顶图标键在途只置 disabled（列宽固定，不换文案）；两个置顶按钮另留一道入口守卫（全仓写调用点逐处核过，没包 busy 的就这几处） | 浏览器级新断言（列表页 / 详情页置顶、详情页归档、删除团队、删除用户）改前红（按钮可点，强置再点会发出第二、第三个 PATCH）→ 改后绿；变异去掉列表页的在途禁用 → 目标断言红（`ui-f2-mut2.out` 159 / 160），改回后与原件 sha256 相同；页面套件 `ui-f2-prered-pages2.out` 965 / 977（6 条 × 2 形态红）→ `ui-f2-pages2.out` 977 / 977、筛选 `ui-f2-scene.out` 321 / 321；控制台套件 `ui-f2-prered-console.out` 391 / 395（2 条 × 2 形态红）→ `ui-f2-console.out` 395 / 395；lingtai-server 全量 813 / 0；fmt、clippy。记档：强置可用再点批准 / 归档的「双 busy」路径（之后取消，按钮留在「执行中」文案上）真实用户走不到，没堵——`busy()` 改幂等另议 | 已做 |
 | 229 | 2026-12-24-shared-load-reload §七-6 | 文档事实漂移（generate.rs / 套件体量） | ⑥ | 同 #220（同一欠账的重复条目） | 同 #220 | 已做 |
 | 230 | 2026-12-24-shared-load-reload §七-7 | 骨架转圈定位在动画里被改写（transform 冲突） | ④ | — | — | 待做 |
 | 235 | 2026-12-24-shared-load-reload §七-12 | 转圈位置与光标（长页滚出首屏 / 无 progress） | ④ | 清账前核实：已由批 N 二十六级 `f49aae8c` 做掉（`.lt-refetch::before` 由 absolute 改 fixed——长页面滚到页尾时转圈仍在视口里；忙碌光标挂内容区 `.lt-content:has(> .lt-refetch) { cursor: progress; }`） | 对码 `crates/lingtai-server/static/css/app.css` 的两条规则与该提交的说明（浏览器级 I4「转圈与光标」两条） | 已做（核实回标） |
 | 236 | 2026-12-24-shared-load-reload §七-13 | 两份套件同形夹具收进 harness（makeHarness） | ⑥ | 清账前核实：已由批 N 二十六级 `8ef4fe4e` 做掉（`until` / `holdNext` / `unauthGets` / `failNext` / `through401` / `snapScript` / `waitBanner` 收进 `run.cjs` 的 `makeHarness`，两份套件从 harness 解构；`SNAP` 全仓 0 处） | 对码 `scripts/ui-verify/run.cjs` 的 `makeHarness`、两份套件开头的解构、`grep -rn SNAP scripts/ui-verify` 0 处 | 已做（核实回标） |
-| 238 | 2026-12-25-list-pages-load §七-2 | 写请求在途时动作按钮不禁用 | ④ | — | — | 待做 |
+| 238 | 2026-12-25-list-pages-load §七-2 | 写请求在途时动作按钮不禁用 | ④ | 与 #228 是同一笔欠账（沿上一批的观察另记一次）：动作按钮接既有的 `busy()`，见 #228 | 同 #228 | 已做 |
 | 239 | 2026-12-25-list-pages-load §七-3 | 加载态延迟：先量重取耗时分布再定 | ⑦ | 没做；主流缺省（AntD Spin `delay` 缺省 0）是不加延迟，现行骨架与重取遮罩立即出现不变 | — | 没做（需仓库主人裁定：原文要「本地与远程部署各一」的重取耗时分布，远程读数只有仓库主人能取；要加就是一个 150 毫秒的常量） |
 | 241 | 2026-12-25-list-pages-load §七-5 | Firefox / Safari 实机（inert / 伪元素 / pageshow） | ⑧ | — | — | 待做 |
 | 243 | 2026-12-25-list-pages-load §七-7 | teams.js 接助手、登记回到本页重验、403 分工 | ④ | — | — | 待做 |
@@ -127,6 +127,6 @@
 | ① | `b35d2430` | 六条一笔；#146（⑤ 组的条目，与 #129 共用校验器）并入同一笔；不派审查者（不动事务 / 并发 / 鉴权 / 检索可见性），批会话看差异 |
 | ② | ②a `9998b656`（#161 #162 #164）；②b `d1d4cf7f`（#180 #160） | 向量回填分两笔：②a 退避 / 单飞 / 游标（审查者指出退避不区分失败种类，修复回合按失败种类记账）；②b 回滚带回旧行 + 哈希带嵌入模型指纹（批会话在派单前补了系统性失败短路的刹车；审查者指出指纹带维度会在设置页保存后翻转，修复回合去掉维度、加连续失败刹车、没有向量行的回退不跳过重嵌） |
 | ③ | ③a `2ca63454`（#200 #197 #113 #185 #196）；③b `d0cdbc47`（#115 #199）；③c `4c4b3738`（#179 #172）；③d `bac1274f`（#191）；③e `e5dbfda0`（#109 #186）；③f `ff3a8120`（#109 的前端） | 「已应用」事实源一组：③a 导出关账 / store 侧拒写 / 结构化键 / 409 出路（审查者没有发现问题，补了两处文档精度与一条网关形态用例）；后面的批见各行；③b 审计位按值筛选 + doctor 存量自检（审查者核过安全面；实现者改判了简报里两处没核的事实断言）；③c PG 事件写序锁两处欠账 + 测试库残库清理（审查者指出批会话简报的「旧式名字也清 + 强制」会强删并行线在用的库，修复回合改成不带强制）；③d 批准面的提案内容版本前置条件（审查者指出批会话简报的取锁点前移与 purge 的堆序相反、新引入可达死锁，修复回合改回目标行 → 提案行）；③e 归档行的显式恢复转移（审查者没有发现正确性问题，修复回合统一损坏快照的错误形态、时间戳挪到行锁之后）；③f 详情页恢复入口切到恢复端点 + 审计页恢复摘要（不派审查者，批会话自己读了差异） |
-| ④ | f1 `5b5c8aef`（#106 #102 #107 #97 #98） | ④ 第一批：审核页批量面四件小账，超限提示随之退役；不派审查者（不动事务 / 并发 / 鉴权 / 检索可见性），批会话自己读了差异；简报漏列的文档随动（两份 architecture 的「批量批准边界」条目、两份 api 的重取句）由批会话补进同一笔 |
+| ④ | f1 `5b5c8aef`（#106 #102 #107 #97 #98）；f2 `5b7338ea`（#228 #238 #83，#120 的 busy 半边） | ④ 第一批：审核页批量面四件小账，超限提示随之退役；不派审查者（不动事务 / 并发 / 鉴权 / 检索可见性），批会话自己读了差异；简报漏列的文档随动（两份 architecture 的「批量批准边界」条目、两份 api 的重取句）由批会话补进同一笔；④ 第二批：五处写调用点接 `busy()` + 预弹框的读期间按钮进 busy（不派审查者，批会话自己读了差异；实现者自己裁了两处——入口守卫只加在两个置顶按钮上、关框后焦点还回按钮） |
 | ⑥ | `a883862d` | 七条一笔（三处纯搬移 + 四条文档）；提前到 ② 之前做——后面每批都要改这三个文件；不派审查者 |
 | ⑦ | — | #106（归在 ⑦ 的审核页读屏播报）随 ④ 第一批做掉（提交 `5b5c8aef`） |
