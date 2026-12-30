@@ -931,8 +931,12 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "正在跳登录（错上带 redirecting——api() 的 401 分流已置跳转）与过期的失败都不落地：不记错误、不渲染、不出横幅；信任态的 401 没有这个标记，照常落地",
         ),
         (
-            "if (seq !== state.loadSeq) return false;\n  landedAt.set(state, Date.now());\n  const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n  landed.set(state, raw);\n  if (same) return \"same\";",
-            "过期的成功不落地；fn 返回的结果由助手并入 state——后台重验的返回值与上一次落地逐字相同时不并入、回 \"same\"",
+            "if (seq !== state.loadSeq) return false;\n  const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n",
+            "过期的成功不落地；没过期的先判「返回值与上一次落地逐字相同」——后台重验据它回 \"same\"",
+        ),
+        (
+            "  landedAt.set(state, Date.now());\n  landed.set(state, raw);\n  if (same) return \"same\";",
+            "fn 返回的结果由助手记下并并入 state——后台重验的返回值与上一次落地逐字相同时不并入、回 \"same\"（因未提交的输入让路的那次在上一枚标记之后、这一处之前就回了 \"held\"，见另一条用例）",
         ),
         (
             "\n  Object.assign(state, result ?? {});\n  state.loadError = null;\n  state.loaded = true;\n",
@@ -1244,8 +1248,8 @@ fn a_return_triggers_respect_staleness_and_drafts() {
             "取数落定（成功、失败都算）之后减回来",
         ),
         (
-            "if (seq !== state.loadSeq) return false;\n  landedAt.set(state, Date.now());\n",
-            "落地（含没变的那一次）记下落地时刻——soft 票的陈旧度看它",
+            "  landedAt.set(state, Date.now());\n  landed.set(state, raw);\n  if (same) return \"same\";",
+            "落地（含没变的那一次）记下落地时刻——soft 票的陈旧度看它；因未提交的输入让路的那次不记（回 \"held\"，见另一条用例）",
         ),
     ] {
         assert!(
@@ -1294,8 +1298,9 @@ fn a_return_triggers_respect_staleness_and_drafts() {
 }
 
 /// 回到本页起的重验走后台：有票且加载过才不盖遮罩、不置 `inert`、入口不渲染；返回值与上一次落地逐字相同就回 `"same"`、
-/// 不重画；失败只出横幅。登记在上一条用例、soft 票的放行条件在下一条用例，深语义见
-/// `docs/specs/2026-12-25-restore-revalidate-background.md` §二——这里只钉改变画面的字面，行为由浏览器套件验（页面套件的恢复重验段与助手级时序矩阵）。
+/// 不重画；数据变了而页面主体里有未提交的输入则回 `"held"`、不重画（下一条用例）；失败只出横幅。登记在上一条用例、soft 票的
+/// 放行条件在下一条用例，深语义见 `docs/specs/2026-12-25-restore-revalidate-background.md` §二——这里只钉改变画面的字面，行为由
+/// 浏览器套件验（页面套件的恢复重验段与助手级时序矩阵）。
 #[test]
 fn a_restore_revalidation_runs_in_the_background() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
@@ -1318,7 +1323,11 @@ fn a_restore_revalidation_runs_in_the_background() {
             "后台入口不渲染——页面主体里的输入、焦点与展开态留着",
         ),
         (
-            "const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n  landed.set(state, raw);\n  if (same) return \"same\";",
+            "const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n",
+            "返回值与上一次落地的逐字比——后台重验据它回 \"same\"",
+        ),
+        (
+            "  landedAt.set(state, Date.now());\n  landed.set(state, raw);\n  if (same) return \"same\";",
             "返回值与上一次落地的逐字相同就回 \"same\"——不并入、不重渲染",
         ),
         (
@@ -1410,6 +1419,68 @@ fn a_restore_revalidation_runs_in_the_background() {
         tr.contains("if (landed === true) await loadRels();"),
         "会话详情页须在加载落地并重画之后才取提炼产出——恢复重验没变时不取（字面标记：改写时同步这里）"
     );
+}
+
+/// 后台重验取回的数据变了、而页面主体里有未提交的输入：不并入、不重画、不记这次落地（下一次恢复 / 切回仍判「变了」再试），只出
+/// 一句提示（同一页按 `HELD_NOTICE_MS` 节流）、回 `"held"`；前台加载不走这一支——检索页的查询框本身就是草稿控件，用户自己发起的
+/// 重取照旧重画。读返回值的五个模块只认 `true` / `"same"`，`"held"` 落到它们既有的「没落地」分支（收尾的字面钉在上面两条用例里）。
+/// 行为由页面套件验（profile-restore 场景：数据变了 + 草稿——不重画、出提示；数据没变 + 草稿——不出提示）。
+#[test]
+fn a_background_revalidation_holds_the_repaint_behind_unsaved_input() {
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    let at = common
+        .find("export const load = async (state, render, fn) => {")
+        .expect("common.js 应有导出的页面加载助手 load");
+    let load = &common[at..];
+    let load = &load[..load.find("\n};\n").expect("函数应有结尾")];
+    let branch = "  if (background && !same && hasDraft()) {\n    if (Date.now() - (heldAt.get(state) ?? 0) >= HELD_NOTICE_MS) {\n      heldAt.set(state, Date.now());\n      message(t(\"common.load.held\"));\n    }\n    return \"held\";\n  }\n";
+    assert!(
+        load.contains(branch),
+        "后台重验 × 数据变了 × 有草稿：只出一句提示（同一页两条之间隔满 HELD_NOTICE_MS 才再出）、回 \"held\"——不并入、不渲染（字面标记：改写时同步这里）：{load}"
+    );
+    let same_at = load
+        .find("const same = background && raw === landed.get(state);\n")
+        .expect("load 须先算出「返回值与上一次落地逐字相同」");
+    let held_at = load.find(branch).expect("load 应有让路的那一支");
+    let landed_at = load
+        .find("  landedAt.set(state, Date.now());\n  landed.set(state, raw);\n")
+        .expect("load 应有记落地的那一处");
+    assert!(
+        same_at < held_at && held_at + branch.len() == landed_at,
+        "让路的那一支须在算出 same 之后、紧接在记落地（landedAt / landed）之前——中间不得再夹别的语句：记了落地，下一次恢复 / 切回就判「没变」、服务端的改动再也进不来；并入了 state 或渲染了，草稿就白丢（字面标记：改写时同步这里）：{load}"
+    );
+    // 条件缺一不可：只认后台（前台照旧重画）、只认数据变了（没变照旧回 "same"、不出提示）、只认有草稿
+    for (marker, why) in [
+        (
+            "if (background && !same && hasDraft()) {\n",
+            "让路的三个条件：后台重验、数据变了、页面主体里有草稿",
+        ),
+        (
+            "const heldAt = new WeakMap();",
+            "上一次出提示的时刻按 state 记（弱引用——页面的 state 换了，旧条目跟着回收）",
+        ),
+        (
+            "const HELD_NOTICE_MS = 10000;",
+            "同一页两条提示之间至少隔 10 秒",
+        ),
+    ] {
+        assert!(common.contains(marker), "{why}（字面标记：改写时同步这里）");
+    }
+    let i18n = i18n_src();
+    assert_eq!(
+        i18n.matches("\"common.load.held\":").count(),
+        2,
+        "i18n 缺双语键 common.load.held"
+    );
+    for (needle, what) in [
+        ("已暂停自动刷新", "zh：点明自动刷新已暂停"),
+        ("auto-refresh paused", "en：点明自动刷新已暂停"),
+    ] {
+        assert!(
+            i18n.contains(needle),
+            "{what}（页面套件按 zh 原文断言提示）"
+        );
+    }
 }
 
 /// 实体页的后台重验失败不收起展开的详情卡：收尾的失败收起只认「屏上那一行还是占位」（用户发起的重读失败、后台重验失败

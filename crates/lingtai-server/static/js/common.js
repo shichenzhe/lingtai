@@ -198,7 +198,8 @@ export const loadView = (state, skeleton) => {
   return null;
 };
 // 回到本页的三个触发面——bfcache 恢复（带 persisted 的 pageshow）、切回本页（visibilitychange 到 visible）、网络恢复
-// （online，且页面可见）：都让页面把自己的加载重跑一遍——加载过的页面那一次走后台（见 load；数据没变不重画），没加载过的照首载
+// （online，且页面可见）：都让页面把自己的加载重跑一遍——加载过的页面那一次走后台（见 load；数据没变不重画，数据变了而有未提交的
+// 输入也不重画、出一句提示），没加载过的照首载
 // 分支。恢复出来的是离开前的那一帧——数据可能已旧，读答 401 去登录页的那一次加载停在跳转之前，所以必验；另两个带 soft 票，由 load 按
 // 陈旧度、草稿与在途情况放行。这份登记起的重验在途时后到的触发算同一次（真实恢复时 visibilitychange 先于 pageshow 到）；在途的
 // 那次失败了也不补跑被忽略的那一次，等下一次触发。一份文档只登记一次。加载之前发一张票，紧随其后的第一次加载取票即清；加载
@@ -234,13 +235,17 @@ const landed = new WeakMap();
 // 上一次落地的时刻（按 state 记，「没变」的那一次也算）——soft 票的陈旧度看它；没落地过的算陈旧。失败不记：失败不让数据
 // 变新，紧接着的切回 / 网络恢复照常再试（合盖睡醒：切回那一次常在网络恢复之前失败，网络恢复那一次要补得上）
 const landedAt = new WeakMap();
+// 上一次出「有未提交的输入，已暂停自动刷新」提示的时刻（按 state 记）：后台重验因草稿让路时，同一页连续触发只出一条
+const heldAt = new WeakMap();
+// 同一页两条「已暂停自动刷新」提示之间的最短间隔——提示自己不到 3 秒就自撤，切回与网络恢复常成对到
+const HELD_NOTICE_MS = 10000;
 // 在途的加载次数（按 state 记，取数在途才算）——soft 票不顶掉在途的那一次
 const inflight = new WeakMap();
 // 落地多久算陈旧：切回本页 / 网络恢复只在这之后重验（bfcache 恢复不看）
 const STALE_MS = 5000;
-// 页面主体里用户改过的表单控件：落地会重画页面主体、连它们的内容一起丢——soft 票遇到还连在文档里的就让路。只认用户的事件
-// （isTrusted；页面代码自己派发的不算）；模态框挂在 body 下、不在页面主体里，不算。被重画换掉的控件钉着旧的页面主体子树，
-// 每来一个事件、每次判草稿都先把它们清掉
+// 页面主体里用户改过的表单控件：落地会重画页面主体、连它们的内容一起丢——soft 票遇到还连在文档里的就让路，后台重验取回的
+// 数据变了时也让路（见 load）。只认用户的事件（isTrusted；页面代码自己派发的不算）；模态框挂在 body 下、不在页面主体里，不算。
+// 被重画换掉的控件钉着旧的页面主体子树，每来一个事件、每次判草稿都先把它们清掉
 const drafts = new Set();
 const dropGone = () => {
   for (const el of drafts) if (!el.isConnected) drafts.delete(el);
@@ -264,7 +269,8 @@ const hasDraft = () => {
 // signal、透传给它这次发出的读（键变了就中止旧查询——React Query / SWR 的做法），它的拒绝按序号丢弃。fn 抛出时记下错误、复位并重渲染
 // （没有行出空态，有旧行留着旧行，原因在横幅里）；正在跳登录的 401（错上带 redirecting）：画面与横幅都不动——信任态的「无身份」
 // 没有这个标记，照常按失败落地。回这次加载的结果：true 落地并
-// 重画；"same" 后台重验落地而返回值与上一次落地逐字相同、没重画；false 没落地（soft 票没放行 / 过期完成 / 正在跳登录 / 失败）。
+// 重画；"same" 后台重验落地而返回值与上一次落地逐字相同、没重画；"held" 后台重验取回的数据变了而页面主体里有未提交的输入——
+// 不并入、不重画、不记这次落地（下一次恢复 / 切回仍判「变了」再试），只出一句提示；false 没落地（soft 票没放行 / 过期完成 / 正在跳登录 / 失败）。
 // 回到本页的另两个触发面（切回标签页 / 网络恢复）带 soft 票：入口按陈旧度（距上一次落地满 STALE_MS；失败不算落地）、草稿与
 // 在途情况放行，没放行回 false、什么都不做
 export const load = async (state, render, fn) => {
@@ -316,9 +322,19 @@ export const load = async (state, render, fn) => {
     inflight.set(state, inflight.get(state) - 1);
   }
   if (seq !== state.loadSeq) return false;
-  landedAt.set(state, Date.now());
   const raw = JSON.stringify(result ?? {});
   const same = background && raw === landed.get(state);
+  // 数据变了而页面主体里有未提交的输入：不并入、不重画、不记这次落地（下一次恢复 / 切回仍判「变了」再试），只出一句提示
+  // （同一页 HELD_NOTICE_MS 内只出一条）——整块重画会把没提交的输入丢掉。只认后台重验：前台加载（用户自己发起的重取）照旧重画，
+  // 检索页的查询框本身就是草稿控件。读返回值的页面只认 true / "same"，"held" 落到它们既有的「没落地」分支
+  if (background && !same && hasDraft()) {
+    if (Date.now() - (heldAt.get(state) ?? 0) >= HELD_NOTICE_MS) {
+      heldAt.set(state, Date.now());
+      message(t("common.load.held"));
+    }
+    return "held";
+  }
+  landedAt.set(state, Date.now());
   landed.set(state, raw);
   if (same) return "same"; // 没变：state 与 DOM 一点不动
   Object.assign(state, result ?? {});

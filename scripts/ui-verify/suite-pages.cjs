@@ -792,6 +792,26 @@ module.exports = async (ctx) => {
       const DRAFT = "草稿未保存";
       const draftOf = () => ppage.evaluate((s) => document.querySelector(s)?.value ?? null, INPUT);
       const focusIn = () => ppage.evaluate((s) => document.activeElement === document.querySelector(s), INPUT);
+      // 提示读数：预建提示宿主（message() 见宿主已在不另建），挂 MutationObserver 记下每一条出过的提示文案——提示 2.8 秒后自撤，事后数 DOM 数不到
+      const watchToasts = () => ppage.evaluate(() => {
+        let host = document.getElementById("lt-message");
+        if (!host) {
+          host = document.createElement("div");
+          host.id = "lt-message";
+          host.className = "lt-message";
+          document.body.appendChild(host);
+        }
+        window.__toastObs?.disconnect(); // 再调一次是从这一步起重记：先摘掉上一个观察者，免得一条提示记两遍
+        window.__toasts = [];
+        window.__toastObs = new MutationObserver((ms) => {
+          for (const m of ms) for (const n of m.addedNodes) if (n instanceof Element && n.classList.contains("item")) window.__toasts.push(n.textContent.trim());
+        });
+        window.__toastObs.observe(host, { childList: true });
+      });
+      const toasts = () => ppage.evaluate(() => window.__toasts.slice());
+      const HELD = "有未提交的输入，已暂停自动刷新"; // common.load.held 的 zh 文案
+      const FORM = "#page-body #profile-form";
+      await watchToasts();
       await ppage.fill(INPUT, DRAFT); // fill 之后焦点在这个输入框里
       const draftBefore = await draftOf();
       const focusBefore = await focusIn();
@@ -829,14 +849,22 @@ module.exports = async (ctx) => {
         ready && held && draftBefore === DRAFT && focusBefore && draftDuring === DRAFT && focusDuring && btnFocus
           && draftAfter === DRAFT && focusAfter && after.banner === "none",
         JSON.stringify({ draftBefore, focusBefore, draftDuring, focusDuring, btnFocus, draftAfter, focusAfter }));
+      const toastsAfter1 = await toasts();
+      check("恢复重验走后台：个人设置页——数据没变、表单里有未提交的输入：不出提示（没变的那一支照旧什么都不出）",
+        held && toastsAfter1.length === 0,
+        JSON.stringify({ held, toastsAfter1 }));
 
-      // J2 数据变了才重画：重读被扣住期间经 REST 改服务端的档案 → 放行：表单换成服务端的值（数据变了的那一支照旧重画）。
+      // J2 数据变了、而表单里有未提交的输入：不重画 + 一句提示（主流的保守近似——React Query 与表单库各管各的状态；这里没有组件树）。
+      // 重读被扣住期间经 REST 改服务端的档案 → 放行：用户输入的值还在（服务端改掉的那一格没被盖掉）、表单元素还是原来那个（没重画）、
+      // 出一句提示；草稿还在时再恢复一次——服务端那处改动还没落地，仍判「变了」再试一次（读恰一次）、仍不重画、提示不重复出。
       // 页面登录的是 root——档案要按 root 的令牌改（api 缺省用夹具超管的令牌，改到的是另一个人的档案）
       const CHANGED = "服务端改过的显示名";
       const meProfile = (method, body) => api("/api/me/profile", body === undefined ? { method } : { method, body: JSON.stringify(body) }, rootTok);
       const origName = (await meProfile("GET")).json?.display_name ?? "";
       await drain(ppage);
       await ppage.fill(INPUT, DRAFT);
+      const formMarked2 = await markEl(ppage, FORM);
+      await watchToasts(); // 从这一步起记提示
       const hold2 = await holdNext(ppage, "/api/me/profile");
       await restore(ppage);
       const held2 = await until(() => hold2.gate.held);
@@ -845,10 +873,30 @@ module.exports = async (ctx) => {
       hold2.gate.release();
       await drain(ppage);
       const draftAfter2 = await draftOf();
+      const after2 = await lv(ppage);
+      const formKept2 = await marked(ppage, FORM);
+      const toastsAfter2 = await toasts();
       await hold2.undo();
-      check("恢复重验走后台：个人设置页——服务端的档案变了才重画：扣住期间草稿还在，放行之后表单换成服务端的值",
-        r.status < 300 && held2 && draftDuring2 === DRAFT && draftAfter2 === CHANGED,
-        JSON.stringify({ patch: r.status, held2, draftDuring2, draftAfter2 }));
+      check("恢复重验走后台：个人设置页——服务端的档案变了、而表单里有未提交的输入：扣住期间草稿还在，放行之后不重画（表单元素还是原来那个）、用户输入的值还在（服务端改掉的那一格没被盖掉）、出一句提示",
+        r.status < 300 && held2 && formMarked2 && draftDuring2 === DRAFT && draftAfter2 === DRAFT && draftAfter2 !== CHANGED
+          && formKept2 && !after2.refetch && !after2.inert && after2.skeleton === 0 && after2.banner === "none"
+          && toastsAfter2.length === 1 && toastsAfter2[0] === HELD,
+        JSON.stringify({ patch: r.status, held2, formMarked2, draftDuring2, draftAfter2, formKept2, after: brief(after2), toastsAfter2 }));
+      const gets2 = countGets(ppage, /\/api\/me\/profile/); // 页面主读一条 + 外壳一条（同上）
+      const g0 = gets2.n;
+      const hold3 = await holdNext(ppage, "/api/me/profile");
+      await restore(ppage);
+      const held3 = await until(() => hold3.gate.held);
+      hold3.gate.release();
+      await drain(ppage);
+      const draftAgain = await draftOf();
+      const formKept3 = await marked(ppage, FORM);
+      const toastsAfter3 = await toasts();
+      await hold3.undo();
+      gets2.off();
+      check("恢复重验走后台：个人设置页——输入仍未提交时再恢复一次：服务端那处改动还没落地，仍再试一次（读恰一次）、仍不重画、草稿还在；同一页连续触发只出一条提示",
+        held3 && gets2.n - g0 === 2 && draftAgain === DRAFT && formKept3 && toastsAfter3.length === 1 && toastsAfter3[0] === HELD,
+        JSON.stringify({ held3, gets: gets2.n - g0, draftAgain, formKept3, toastsAfter3 }));
       await meProfile("PATCH", { display_name: origName }); // 夹具的档案改回去
       await drain(ppage);
 
@@ -3338,6 +3386,47 @@ module.exports = async (ctx) => {
           && qgets.n - q0 === 2 && !qv.refetch && !qv.inert && qv.banner === "none",
         JSON.stringify({ qReady, afterFill, afterReshow, afterOnline, draftAfter, submitted, relanded, gets: qgets.n - q0, ...qv }));
       await qpage.context().close();
+
+      // 记忆列表页（en 界面——选项文案是 ASCII）：下拉框经真实键盘改选（type-ahead：聚焦之后按选项首字母 p → 「Pinned only」）→ 切回、网络恢复
+      // 都不重验，选中的值还在；提交筛选之后（控件随重画换掉）切回照常重验。Playwright 的 selectOption 发的是合成事件（isTrusted=false）、
+      // 方向键在这个无头环境里只开菜单不改值——两条都造不出草稿；按选项首字母这一条改选且 change 事件可信
+      const spage = await newPage(browser, "visible-select");
+      await spage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
+      await spage.goto(base + `/?token=${rootTok}`);
+      await spage.waitForSelector(".lt-sider nav");
+      await spage.goto(base + "/app/memories");
+      const sReady = await lvLoaded(spage);
+      await drain(spage);
+      const SSEL = "#filter-form select[name='pinned']";
+      const sgets = countGets(spage, /\/api\/memories\?/);
+      const s0 = sgets.n;
+      await spage.focus(SSEL);
+      await spage.keyboard.press("KeyP");
+      const selAfterKey = await spage.evaluate((s) => document.querySelector(s)?.value ?? null, SSEL);
+      const sAfterKey = sgets.n - s0; // 改选不发读
+      await age(spage, 60000);
+      await reshow(spage);
+      await until(() => sgets.n > s0, 600);
+      const sAfterReshow = sgets.n - s0;
+      await backOnline(spage);
+      await until(() => sgets.n > s0, 600);
+      const sAfterOnline = sgets.n - s0;
+      const selAfter = await spage.evaluate((s) => document.querySelector(s)?.value ?? null, SSEL);
+      await spage.click("#filter-form button[type='submit']"); // 提交筛选：用户发起的重取，落地整块重画（下拉框换成新元素）
+      const sSubmitted = await until(() => sgets.n >= s0 + 1, 4000);
+      await drain(spage);
+      const selAfterSubmit = await spage.evaluate((s) => document.querySelector(s)?.value ?? null, SSEL);
+      await age(spage, 60000);
+      await reshow(spage);
+      const sRelanded = await until(() => sgets.n >= s0 + 2, 4000);
+      await drain(spage);
+      const sv = await lv(spage);
+      sgets.off();
+      check("切回本页时让路：下拉框经真实键盘改选——切回与网络恢复都不重验（主读不增）、选中的值还在；提交之后（控件随重画换掉）切回照常重验",
+        sReady && selAfterKey === "1" && sAfterKey === 0 && sAfterReshow === 0 && sAfterOnline === 0 && selAfter === "1"
+          && sSubmitted && selAfterSubmit === "1" && sRelanded && sgets.n - s0 === 2 && !sv.refetch && !sv.inert && sv.skeleton === 0 && sv.banner === "none",
+        JSON.stringify({ sReady, selAfterKey, afterKey: sAfterKey, afterReshow: sAfterReshow, afterOnline: sAfterOnline, selAfter, submitted: sSubmitted, selAfterSubmit, relanded: sRelanded, gets: sgets.n - s0, ...sv }));
+      await spage.context().close();
 
       // Webhook 页：新建模态框（挂在 body 下、在页面主体之外）里打着字 → 切回：清单照常重验一遍，模态框与打进去的字都还在
       const hpage = await newPage(browser, "visible-modal");
