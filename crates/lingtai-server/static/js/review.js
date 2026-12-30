@@ -5,7 +5,9 @@
 //        POST /api/memories/{id}/status（批准/归档快操作；批准在途提案带确认时看到的置顶态
 //        与提案内容版本——弹框前读一次版本链取令牌）；POST /api/memories/status-batch（批量——
 //        按服务端的单批上限在前端分块、顺序提交）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeHtml, isLiveProposal, latestVersionOf, mapLimited, proposalApproval, proposalTag, pinnedTag, sameRowSeen, targetPinnedTag, statusName, refetchOnReturn } from "./common.js";
+//        行内裁决与勾选框按请求者角色出（角色位随行下发——见 common.js canDecide：裁决要 admin，
+//        没有权限的行出一句说明、不可勾）；批量前与弹框前「看一眼」的重取都走静默读 ?quiet=true
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, loadView, scopeHtml, canDecide, isLiveProposal, latestVersionOf, mapLimited, proposalApproval, proposalTag, pinnedTag, sameRowSeen, targetPinnedTag, statusName, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 // 三段分页（批 15b A4b）：每页条数 + limit+1 探测下一页存在性
@@ -109,11 +111,18 @@ async function turn(key, base, page, dir) {
 // 行首 checkbox 批量列（仅 pending 段——M101 C2）
 function memCard(title, sg, key, page, extraNote, selectable) {
   const rows = sg.rows;
-  const allChecked = selectable && rows.length && rows.every((m) => state.selected.has(m.id));
+  // 可裁决的行（请求者对该行 scope 是 admin）：全选只选它们；一行都不可裁决时全选不可用
+  const decidable = selectable ? rows.filter(canDecide) : [];
+  const allChecked = decidable.length > 0 && decidable.every((m) => state.selected.has(m.id));
   const headCell = selectable
     ? `<th style="width:32px"><input type="checkbox" data-sel-all ${allChecked ? "checked" : ""
-        } ${rows.length ? "" : "disabled"} title="${t("rev.batch.all")}"></th>`
+        } ${rows.length && decidable.length ? "" : "disabled"} title="${rows.length && !decidable.length ? t("rev.role.decide.note") : t("rev.batch.all")}"></th>`
     : "";
+  // 选中的条目里可裁决的条数：不可裁决的行勾不了，只有「勾选时还可裁决、之后角色变了」的存量会落进来；
+  // 不在当前页的选中条目没有行 DTO，按可裁决计（它们经批量前的重取再核）。为 0 时两个批量按钮 disabled
+  const decidableSelected = selectable
+    ? [...state.selected].filter((id) => { const m = rows.find((r) => r.id === id); return !m || canDecide(m); }).length
+    : 0;
   const pager = `
   <div style="display:flex; justify-content:flex-end; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
     <button class="lt-btn sm" data-seg="${key}" data-dir="-1" data-page="${page}" ${sg.page <= 1 ? "disabled" : ""}>${t("rev.page.prev")}</button>
@@ -130,7 +139,7 @@ function memCard(title, sg, key, page, extraNote, selectable) {
       <tbody>${rows.map((m) => {
         const head = headOf(m);
         const selCell = selectable
-          ? `<td><input type="checkbox" data-sel="${esc(m.id)}" ${state.selected.has(m.id) ? "checked" : ""}></td>`
+          ? `<td><input type="checkbox" data-sel="${esc(m.id)}" ${state.selected.has(m.id) ? "checked" : ""}${canDecide(m) ? "" : ` disabled title="${t("rev.role.decide.note")}"`}></td>`
           : "";
         return `
         <tr>
@@ -141,9 +150,10 @@ function memCard(title, sg, key, page, extraNote, selectable) {
           <td>${scopeHtml(m.scope)}</td>
           <td class="text-body-3">${(m.sources ?? []).length}</td>
           <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(m.modified_at))}</td>
-          <td style="white-space:nowrap; text-align:right">
-            <button class="lt-btn sm primary" data-status="active" data-id="${esc(m.id)}">${t("rev.btn.approve")}</button>
-            <button class="lt-btn sm" data-status="archived" data-id="${esc(m.id)}">${t("rev.btn.archive")}</button>
+          <td style="white-space:nowrap; text-align:right">${canDecide(m)
+            ? `<button class="lt-btn sm primary" data-status="active" data-id="${esc(m.id)}">${t("rev.btn.approve")}</button>
+               <button class="lt-btn sm" data-status="archived" data-id="${esc(m.id)}">${t("rev.btn.archive")}</button>`
+            : `<span class="text-body-3" data-role-note="decide">${t("rev.role.decide.note")}</span>`}
           </td>
         </tr>`;
       }).join("")}</tbody></table></div>`
@@ -154,8 +164,8 @@ function memCard(title, sg, key, page, extraNote, selectable) {
     <span class="text-body-3">${t("rev.batch.selected", { n: state.selected.size })}</span>
     ${state.batchBusy ? `<span class="text-body-3" data-batch-checking><span class="spin"></span> ${t("rev.batch.checking")}</span>` : ""}
     ${state.batchSending ? `<span class="text-body-3" data-batch-sending><span class="spin"></span> ${t("rev.batch.sending", state.batchProgress ?? {})}</span>` : ""}
-    <button class="lt-btn sm primary" data-batch="active" ${state.selected.size && !state.batchBusy && !state.batchSending ? "" : "disabled"}>${t("rev.batch.approve")}</button>
-    <button class="lt-btn sm danger" data-batch="archived" ${state.selected.size && !state.batchBusy && !state.batchSending ? "" : "disabled"}>${t("rev.batch.archive")}</button>
+    <button class="lt-btn sm primary" data-batch="active" ${state.selected.size && decidableSelected && !state.batchBusy && !state.batchSending ? "" : "disabled"}>${t("rev.batch.approve")}</button>
+    <button class="lt-btn sm danger" data-batch="archived" ${state.selected.size && decidableSelected && !state.batchBusy && !state.batchSending ? "" : "disabled"}>${t("rev.batch.archive")}</button>
   </div>` : ""}
 </div>`;
 }
@@ -294,7 +304,8 @@ ${queueCard(state.queue)}
   }
   const selAll = document.querySelector("input[data-sel-all]");
   if (selAll) selAll.onchange = () => {
-    if (selAll.checked) state.pending.rows.forEach((m) => state.selected.add(m.id));
+    // 全选只选可裁决的行（不可裁决的行勾不了，见 memCard）；取消全选清掉本页全部
+    if (selAll.checked) state.pending.rows.forEach((m) => { if (canDecide(m)) state.selected.add(m.id); });
     else state.pending.rows.forEach((m) => state.selected.delete(m.id));
     selectChanged();
   };
@@ -377,7 +388,8 @@ function offPageSelected(rows) {
 }
 
 // 批量前重取不在当前页的选中条目：有上限的并行读（同时最多 6 条在途——上百条一起打出去
-// 会占满浏览器与服务的连接池），读到的行按 id 回表。404 = 行已不在（读接口「不存在 404；
+// 会占满浏览器与服务的连接池），读到的行按 id 回表。读是看一眼的静默读（?quiet=true：应答与缺省读
+// 同形、不刷这些行的 last_accessed_at——批量前的核对不是一次访问）。404 = 行已不在（读接口「不存在 404；
 // 403 只对在场条目出」）——从选择集里清掉、计入 gone 后跳过：别页的行已不在待审面就渲染不出
 // 它的勾选框，留着会让每次批量都读失败，直到整页刷新。其它失败抛出，由调用方整批不发（状态
 // 未知的行不进批量）。读完按当时的选择集再算一遍没读过的别页选中条目，直到没有——核对期间
@@ -388,7 +400,7 @@ async function rereadOffPage() {
   let gone = 0;
   for (let todo = offPageSelected(rows); todo.length; todo = offPageSelected(rows)) {
     const got = await mapLimited(todo, 6, (id) =>
-      api(`/api/memories/${encodeURIComponent(id)}`).then((m) => [id, m], (e) => [id, e]));
+      api(`/api/memories/${encodeURIComponent(id)}?quiet=true`).then((m) => [id, m], (e) => [id, e]));
     for (const [id, r] of got) {
       if (!(r instanceof Error)) rows.set(id, r);
       else if (r.status === 404) {
@@ -491,7 +503,7 @@ async function batchSetStatus(status) {
     const sent = new Set(ids);
     const batchProps = props.filter((m) => sent.has(m.id));
     // 随批的提案逐条读版本链取内容版本的令牌，读完链再重取本行、与加载时的行比对内容
-    // （静默读、并行有上限；弹框之前——请求体在确认期间不变）：任一条读不到 → 整批不发
+    // （两样都是静默读——版本链端点本就静默、重取本行走 ?quiet=true；并行有上限；弹框之前——请求体在确认期间不变）：任一条读不到 → 整批不发
     // （不带令牌发出去等于静默丢掉保护）；任一条与加载时的行不同 → 审核人看到的已过期，
     // 整批不发、提示并重读本页。读的期间两个批量按钮禁用（单飞），读完已有弹框开着的让位
     let proposalVersions = null;
@@ -504,7 +516,7 @@ async function batchSetStatus(status) {
         read = await mapLimited(batchProps, 6, async (m) => ({
           m,
           vers: await api(`/api/memories/${encodeURIComponent(m.id)}/versions`),
-          now: await api(`/api/memories/${encodeURIComponent(m.id)}`),
+          now: await api(`/api/memories/${encodeURIComponent(m.id)}?quiet=true`), // 看一眼的静默读（同上）
         }));
       } catch {
         read = null; // 任一条读失败：下面的「读不到」分支整批不发

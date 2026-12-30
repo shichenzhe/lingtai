@@ -323,24 +323,33 @@ async fn webhook_kinds_reject_whitespace_and_malformed_wildcards() {
     }
 }
 
-/// 管理门：多用户形态普通用户 403（users 族同门）；bootstrap 超管放行。
+/// 管理门：多用户形态普通用户 403（管理面同门——403 体的面名是 `webhooks`）；
+/// bootstrap 超管放行。
 #[tokio::test]
 async fn webhook_management_gate_blocks_non_admin() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let pleb = create_user_via_api(&app, BOOTSTRAP, "m64pleb", false).await;
 
+    // 五条管理路由同门（含回放）。回放路由的请求体先过 Json 提取器再进门（空体会先答 415——
+    // 提取器先于 handler 的既有次序，不在本用例的面上），所以给它一个合法的空对象
     for (method, uri, body) in [
         ("GET", "/api/webhooks", ""),
         ("POST", "/api/webhooks", r#"{"url":"http://x.example/h"}"#),
         ("PATCH", "/api/webhooks/01X", r#"{"enabled":false}"#),
         ("DELETE", "/api/webhooks/01X", ""),
+        ("POST", "/api/webhooks/01X/replay", r#"{}"#),
     ] {
         let resp = bearer(&app, &pleb, method, uri, body).await;
         assert_eq!(
             resp.status(),
             StatusCode::FORBIDDEN,
             "普通用户 {method} {uri} 应 403"
+        );
+        let v = json_body(resp).await;
+        assert_eq!(
+            v["error"], "forbidden for scope webhooks as admin",
+            "403 体面名 webhooks（{method} {uri}）"
         );
     }
     // bootstrap 超管面照常

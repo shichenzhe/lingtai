@@ -204,6 +204,16 @@ async fn read_err(r: reqwest::Response) -> (StatusCode, String) {
     (status, body)
 }
 
+/// 抹掉只属 REST 面的随行键——serve 的单条 GET / 列表在行上下发、MCP 两形态同
+/// wire（direct 的恒 None）：提案目标置顶位、请求者角色位、归档提案行的已应用位。
+/// 网关每个解码 `MemoryDto` 的中继点都过这里，wire 上不出这些键。
+fn strip_rest_only_keys(mut dto: MemoryDto) -> MemoryDto {
+    dto.proposal_target_pinned = None;
+    dto.viewer_role = None;
+    dto.proposal_applied = None;
+    dto
+}
+
 /// source_view 聚合内**单指针回溯**失败的二分：
 ///
 /// - [`Infra`](PointerFailure::Infra)：回溯基础设施失败（传输错 / 5xx /
@@ -345,9 +355,23 @@ impl RestBackend {
     /// 逐字节一致（trait 版经 `From` 还原为 anyhow 硬 Err，聚合外通道
     /// 零漂移）。
     async fn get_graded(&self, id: &str) -> std::result::Result<Option<MemoryDto>, PointerFailure> {
+        self.get_graded_with(id, false).await
+    }
+
+    /// 单条 GET 中继；`quiet` → 带 `?quiet=true`（serve 的静默读：判权次序不变、不刷本行
+    /// `last_accessed_at`；旧 serve 忽略该参数、照旧响读）。错误口径与缺省读逐字相同。
+    async fn get_graded_with(
+        &self,
+        id: &str,
+        quiet: bool,
+    ) -> std::result::Result<Option<MemoryDto>, PointerFailure> {
         let url = self
             .base
-            .join(&format!("/api/memories/{}", encode_path_segment(id)))
+            .join(&format!(
+                "/api/memories/{}{}",
+                encode_path_segment(id),
+                if quiet { "?quiet=true" } else { "" }
+            ))
             .with_context(|| format!("join /api/memories/{id}"))
             .map_err(PointerFailure::Infra)?;
         let resp = self
@@ -366,15 +390,13 @@ impl RestBackend {
                 }))
             }
             _ => {
-                let mut dto = resp
+                let dto = resp
                     .json::<MemoryDto>()
                     .await
                     .with_context(|| format!("decode /api/memories/{id} response"))
                     .map_err(PointerFailure::Infra)?;
-                // 提案目标置顶位只属于 REST 面（serve 的单条 GET 在提案行上
-                // 回填）；MCP 两形态同 wire——不透传，与 direct 的恒 None 一致
-                dto.proposal_target_pinned = None;
-                Ok(Some(dto))
+                // 只属 REST 面的随行键不透传（MCP 两形态同 wire——与 direct 的恒 None 一致）
+                Ok(Some(strip_rest_only_keys(dto)))
             }
         }
     }
@@ -600,9 +622,11 @@ impl RestBackend {
             let (status, body) = read_err(resp).await;
             bail!("GET /api/memories (profile) failed: {status}: {body}");
         }
-        resp.json()
+        let dtos: Vec<crate::MemoryDto> = resp
+            .json()
             .await
-            .context("decode /api/memories (profile) body")
+            .context("decode /api/memories (profile) body")?;
+        Ok(dtos.into_iter().map(strip_rest_only_keys).collect())
     }
 
     /// 置顶列表（会话启动 hook 的置顶段取数）：GET `/api/memories?pinned=true&
@@ -646,7 +670,11 @@ impl RestBackend {
             .json()
             .await
             .context("decode /api/memories (pinned) body")?;
-        let mems: Vec<crate::MemoryDto> = mems.into_iter().filter(|m| m.pinned).collect();
+        let mems: Vec<crate::MemoryDto> = mems
+            .into_iter()
+            .map(strip_rest_only_keys)
+            .filter(|m| m.pinned)
+            .collect();
         // 旧服务端回的是全部 active 行、DTO 没有置顶位：过滤后为空，总数
         // 也按 0 算，免得尾部告知行凭空报「未加载」
         let total = if mems.is_empty() {
@@ -675,9 +703,11 @@ impl RestBackend {
             let (status, body) = read_err(resp).await;
             bail!("PATCH /api/memories/{id} (pinned) failed: {status}: {body}");
         }
-        resp.json()
+        let dto = resp
+            .json::<crate::MemoryDto>()
             .await
-            .context("decode PATCH /api/memories/{id} (pinned) body")
+            .context("decode PATCH /api/memories/{id} (pinned) body")?;
+        Ok(strip_rest_only_keys(dto))
     }
 
     /// scope 索引视图（MEMORY.md 列表文本）。GET `/api/index?scope=&max_lines=`。
@@ -771,9 +801,10 @@ impl MemoryBackend for RestBackend {
     }
 
     async fn get_quiet(&self, id: &str) -> Result<Option<MemoryDto>> {
-        // 网关形态的授权在 serve 的 REST 面（单条 GET 缺省分支先判权后响读），
-        // 工具层对它没有身份——委托 get 即是「先判权」
-        self.get(id).await
+        // 网关形态的授权在 serve 的 REST 面（静默读之后先判权、次序不变），工具层对它
+        // 没有身份——走 serve 的静默读 `?quiet=true`：判权预读不刷本行 last_accessed_at
+        //（与直连形态同口径；旧 serve 忽略该参数照旧响读）
+        self.get_graded_with(id, true).await.map_err(Into::into)
     }
 
     /// 中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/status/
@@ -808,7 +839,9 @@ impl MemoryBackend for RestBackend {
             bail!("GET /api/memories failed: {status}: {body}");
         }
         let dtos = resp.text().await.context("read /api/memories body")?;
-        serde_json::from_str(&dtos).context("decode /api/memories response (list_skills)")
+        let dtos: Vec<MemoryDto> =
+            serde_json::from_str(&dtos).context("decode /api/memories response (list_skills)")?;
+        Ok(dtos.into_iter().map(strip_rest_only_keys).collect())
     }
 
     /// 到期目录中继：GET `/api/due?scope=&window_secs=`（serve
@@ -837,7 +870,9 @@ impl MemoryBackend for RestBackend {
             bail!("GET /api/due failed: {status}: {body}");
         }
         let dtos = resp.text().await.context("read /api/due body")?;
-        serde_json::from_str(&dtos).context("decode /api/due response (list_due)")
+        let dtos: Vec<MemoryDto> =
+            serde_json::from_str(&dtos).context("decode /api/due response (list_due)")?;
+        Ok(dtos.into_iter().map(strip_rest_only_keys).collect())
     }
 
     async fn add(&self, req: MemoryAddRequest) -> Result<MemoryDto> {
@@ -861,7 +896,7 @@ impl MemoryBackend for RestBackend {
             .json::<MemoryDto>()
             .await
             .context("decode POST /api/memories response")?;
-        Ok(dto)
+        Ok(strip_rest_only_keys(dto))
     }
 
     /// edit 提案中继：POST `/api/memories/{id}/edit-proposal`，体
@@ -886,9 +921,11 @@ impl MemoryBackend for RestBackend {
             let (_, body) = read_err(resp).await;
             bail!("POST /api/memories/{target_id}/edit-proposal failed: {status}: {body}");
         }
-        resp.json::<MemoryDto>()
+        let dto = resp
+            .json::<MemoryDto>()
             .await
-            .context("decode edit-proposal response")
+            .context("decode edit-proposal response")?;
+        Ok(strip_rest_only_keys(dto))
     }
 
     /// deprecate 提案中继：POST `/api/memories/{id}/deprecate-proposal`，
@@ -911,9 +948,11 @@ impl MemoryBackend for RestBackend {
             let (_, body) = read_err(resp).await;
             bail!("POST /api/memories/{target_id}/deprecate-proposal failed: {status}: {body}");
         }
-        resp.json::<MemoryDto>()
+        let dto = resp
+            .json::<MemoryDto>()
             .await
-            .context("decode deprecate-proposal response")
+            .context("decode deprecate-proposal response")?;
+        Ok(strip_rest_only_keys(dto))
     }
 
     /// 身份感知 edit 提案覆写：rest 形态治理由 serve 端

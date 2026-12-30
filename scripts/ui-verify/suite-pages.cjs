@@ -4096,10 +4096,10 @@ module.exports = async (ctx) => {
     };
     const onPinned = await approveConfirm(pr.json.id);
     // 正向对照：监听确在记录、本行被读了两次（加载 + 弹框前重取）——否则
-    // 「不请求目标行」在监听没挂上时恒真
-    const selfGets = onPinned.hits.filter((u) => u.endsWith(`/api/memories/${pr.json.id}`)).length;
+    // 「不请求目标行」在监听没挂上时恒真（重取带 ?quiet=true，比对路径时去掉查询串）
+    const selfGets = onPinned.hits.filter((u) => u.split("?")[0].endsWith(`/api/memories/${pr.json.id}`)).length;
     check("置顶：详情页打开与弹框前重取都不请求目标行（置顶位随提案行回填）",
-      selfGets >= 2 && !onPinned.hits.some((u) => u.endsWith(`/api/memories/${tTarget}`)),
+      selfGets >= 2 && !onPinned.hits.some((u) => u.split("?")[0].endsWith(`/api/memories/${tTarget}`)),
       JSON.stringify({ selfGets, hits: onPinned.hits }));
     check("置顶：详情页提案行带「提案」与「目标已置顶」tag",
       onPinned.tags.some((x) => x.includes("提案")) && onPinned.tags.some((x) => x.includes("目标已置顶")),
@@ -4124,14 +4124,14 @@ module.exports = async (ctx) => {
       let bGate;
       const bHold = new Promise((r) => { bGate = r; });
       const bHeld = [];
-      const bRoute = `**${bRowPath}`;
+      const bRoute = `**${bRowPath}?quiet=true`; // 弹框前的重取是静默读（?quiet=true）
       const bHandler = async (route) => {
         if (route.request().method() !== "GET") return route.continue();
         bHeld.push(route);
         await bHold; await route.continue();
       };
       let bReads = 0;
-      const countBRead = (req) => { if (req.method() === "GET" && req.url().endsWith(bRowPath)) bReads += 1; };
+      const countBRead = (req) => { if (req.method() === "GET" && req.url().endsWith(`${bRowPath}?quiet=true`)) bReads += 1; };
       page.on("request", countBRead);
       await page.route(bRoute, bHandler);
       await page.click(bSel);
@@ -4208,7 +4208,7 @@ module.exports = async (ctx) => {
     // 响应抵达页面之前把目标置顶；之后放行（重读那次直接走）
     const targetBefore = (await api(`/api/memories/${tTarget2}`)).json.body;
     let raceArmed = true;
-    await page.route(`**/api/memories/${pr2.json.id}`, async (route) => {
+    await page.route(`**/api/memories/${pr2.json.id}?quiet=true`, async (route) => {
       if (!raceArmed || route.request().method() !== "GET") { await route.continue(); return; }
       raceArmed = false;
       const resp = await route.fetch();
@@ -4224,7 +4224,7 @@ module.exports = async (ctx) => {
       staleStatus = resp.status();
     };
     const onSelf = (req) => {
-      if (req.method() === "GET" && req.url().endsWith(`/api/memories/${pr2.json.id}`)) selfGets8d.push(req.url());
+      if (req.method() === "GET" && req.url().split("?")[0].endsWith(`/api/memories/${pr2.json.id}`)) selfGets8d.push(req.url()); // 弹框前重取是静默读、409 后的重读是响读——按路径名计
     };
     page.on("response", onStale);
     page.on("request", onSelf);
@@ -4251,7 +4251,7 @@ module.exports = async (ctx) => {
         .some((s) => s.textContent.includes("目标已置顶")), null, { timeout: 15000 }).catch(() => null);
     page.off("response", onStale);
     page.off("request", onSelf);
-    await page.unroute(`**/api/memories/${pr2.json.id}`);
+    await page.unroute(`**/api/memories/${pr2.json.id}?quiet=true`);
     allow4xx.delete(statusPath8d);
     check("置顶：重取到确认之间目标被置顶 → 确认框未点明置顶，批准请求带确认时看到的置顶态与提案内容版本、服务端答 409",
       !raced.text.includes("已置顶") && raced.danger === false
@@ -4285,7 +4285,7 @@ module.exports = async (ctx) => {
     // 的 continue() 撞「Route is already handled」——上下文收尾时随页一起走
     // 扣取对象必须就是弹框前重取的那个 URL：对不上时弹框会在第二次点击前
     // 出现，第二次点击被模态遮罩挡住——套件以超时中止，而不是清晰的红
-    await page.route(`**/api/memories/${pr2.json.id}`, async (route) => {
+    await page.route(`**/api/memories/${pr2.json.id}?quiet=true`, async (route) => {
       // 只扣 GET 本行（弹框前的那次重取）
       if (route.request().method() !== "GET") { await route.continue(); return; }
       await gate; await route.continue();
@@ -4308,6 +4308,21 @@ module.exports = async (ctx) => {
     check("置顶：批准后的提案行头部带「已应用」标注，不带「提案」与置顶标注（已应用 → 归档）",
       rereadDone && applied.some((x) => x.includes("已应用")) && !applied.some((x) => x.includes("提案"))
         && !applied.some((x) => x.includes("置顶")), JSON.stringify(applied));
+
+    // 记忆列表页：已应用的提案行（归档）在标题格带「已应用」标注——读的是列表 DTO 的 proposal_applied
+    // （服务端在归档 × 带指针的行上按版本链判；列表页不读版本链）；tooltip 同详情页的历史陈述；
+    // 不出在途的「提案」标注。修前：列表 DTO 没有已应用位、标题格不出标注
+    await page.goto(base + "/app/memories?status=archived");
+    await page.waitForFunction((id) => !!document.querySelector(`tr.rowlink[data-x="${id}"]`), pr2.json.id, { timeout: 15000 });
+    await drain(page);
+    const listApplied = await page.evaluate((id) => {
+      const td = document.querySelector(`tr.rowlink[data-x="${id}"] td.strong`);
+      return td ? [...td.querySelectorAll(".lt-tag")].map((s) => ({ text: s.textContent.trim(), title: s.title })) : null;
+    }, pr2.json.id);
+    check("归档面：记忆列表页已应用的提案行标题格带「已应用」标注（列表 DTO 的 proposal_applied），不出「提案」",
+      !!listApplied && listApplied.some((x) => x.text === "已应用" && x.title.includes(`当次改写了目标行 #${tTarget2.slice(0, 8)}`))
+        && !listApplied.some((x) => x.text.includes("提案")),
+      JSON.stringify(listApplied));
 
     // 8c') 详情页的提案内容版本令牌取自页面上的版本链（审核时看到的那一份）：页面加载之后
     // 提案正文被 PATCH 过——点击时看到的仍是旧正文、令牌是加载时的 0，服务端答 409、页面
@@ -5414,6 +5429,10 @@ module.exports = async (ctx) => {
         posts.push({ url: req.url().replace(base, ""), body: JSON.parse(req.postData() ?? "{}") });
       }
     });
+    // 某一行的单条读计数：弹框前 / 批量前「看一眼」的重取是静默读（`?quiet=true`——不刷该行的 last_accessed_at，
+    // 应答与缺省读同形）；缺省的响读页面不该发。按 URL 原文各计各的
+    const quietReads = (id) => gets.filter((u) => u === `/api/memories/${id}?quiet=true`).length;
+    const loudReads = (id) => gets.filter((u) => u === `/api/memories/${id}`).length;
     // 审核页加载到指定行都在场（待审段按页取）
     const openReview = async (ids) => {
       await rpage.goto(base + "/app/review");
@@ -5465,15 +5484,15 @@ module.exports = async (ctx) => {
     check("审核页：单条批准在途提案 → 确认正文点明目标、确认键为「批准」、未置顶不转 danger；弹框前重取本行、不回查目标行",
       rvPlain.text.includes(`批准将改写目标 #${tPlain}`) && !rvPlain.text.includes("已置顶")
         && rvPlain.ok === "批准" && rvPlain.danger === false
-        && gets.filter((u) => u === `/api/memories/${prPlain.json.id}`).length === 1
-        && !gets.includes(`/api/memories/${tPlain}`),
+        && quietReads(prPlain.json.id) === 1 && loudReads(prPlain.json.id) === 0
+        && !gets.some((u) => u.split("?")[0] === `/api/memories/${tPlain}`), // 目标行一次都不读（带不带 ?quiet=true 都算）
       JSON.stringify({ rvPlain, gets }));
     await approveRow(prPlain.json.id);
     // 同一次点击内的相邻两项：approveRow 那次点击的版本链读（最后一个 V）之后紧跟着本行读
     // （整体 indexOf/lastIndexOf 比较对 [V, R, V, R] 与 [R, V, R, V] 都为真——次序反了照样绿）
     {
       const vPath = `/api/memories/${prPlain.json.id}/versions`;
-      const rPath = `/api/memories/${prPlain.json.id}`;
+      const rPath = `/api/memories/${prPlain.json.id}?quiet=true`; // 弹框前的重取是静默读
       const vi = gets.lastIndexOf(vPath);
       const ri = vi < 0 ? -1 : gets.indexOf(rPath, vi);
       check("审核页：单条批准在途提案在弹框前先读版本链、再重取本行（同一次点击内两次读相邻、链在前——静默读）",
@@ -5507,7 +5526,7 @@ module.exports = async (ctx) => {
       await openReview([rvBusy.p]);
       let rvBusyGate;
       const rvBusyHold = new Promise((r) => { rvBusyGate = r; });
-      const rvBusyRoute = `**/api/memories/${rvBusy.p}`;
+      const rvBusyRoute = `**/api/memories/${rvBusy.p}?quiet=true`; // 扣的是弹框前的静默重取
       const rvBusyHeld = [];
       const rvBusyHandler = async (route) => {
         if (route.request().method() !== "GET") return route.continue();
@@ -5516,7 +5535,7 @@ module.exports = async (ctx) => {
       };
       const rvBusySel = `button[data-status="active"][data-id="${rvBusy.p}"]`;
       // 这条流程里的读：版本链 + 本行各算一次（第二轮读会让计数翻倍）
-      const rvBusyReads = () => gets.filter((u) => u === `/api/memories/${rvBusy.p}` || u === `/api/memories/${rvBusy.p}/versions`).length;
+      const rvBusyReads = () => gets.filter((u) => u === `/api/memories/${rvBusy.p}?quiet=true` || u === `/api/memories/${rvBusy.p}/versions`).length;
       await rpage.route(rvBusyRoute, rvBusyHandler);
       gets.length = 0;
       await rpage.click(rvBusySel);
@@ -5554,7 +5573,7 @@ module.exports = async (ctx) => {
     const rvRace = await mkProposal("审核页 · 竞态目标", false);
     await openReview([rvRace.p]);
     let rvRaceArmed = true;
-    await rpage.route(`**/api/memories/${rvRace.p}`, async (route) => {
+    await rpage.route(`**/api/memories/${rvRace.p}?quiet=true`, async (route) => {
       if (!rvRaceArmed || route.request().method() !== "GET") { await route.continue(); return; }
       rvRaceArmed = false;
       const resp = await route.fetch();
@@ -5577,7 +5596,7 @@ module.exports = async (ctx) => {
       [...document.querySelectorAll(`tr:has(button[data-id="${id}"]) .lt-tag`)].some((s) => s.textContent.includes("目标已置顶")),
       rvRace.p, { timeout: 15000 }).then(() => true).catch(() => false);
     rpage.off("response", rvOnRace);
-    await rpage.unroute(`**/api/memories/${rvRace.p}`);
+    await rpage.unroute(`**/api/memories/${rvRace.p}?quiet=true`);
     allow4xx.delete(rvRacePath);
     check("审核页：重取到确认之间目标被置顶 → 批准请求带确认时看到的置顶态与提案内容版本、服务端答 409",
       !rvRaced.includes("已置顶") && rvRaceStatus === 409
@@ -5593,7 +5612,7 @@ module.exports = async (ctx) => {
     const vrRace = await mkProposal("审核页 · 提案内容版本竞态目标", false);
     await openReview([vrRace.p]);
     let vrArmed = true;
-    await rpage.route(`**/api/memories/${vrRace.p}`, async (route) => {
+    await rpage.route(`**/api/memories/${vrRace.p}?quiet=true`, async (route) => {
       if (!vrArmed || route.request().method() !== "GET") { await route.continue(); return; }
       vrArmed = false;
       const resp = await route.fetch();
@@ -5615,7 +5634,7 @@ module.exports = async (ctx) => {
     // 重读本页：待审面重新拉取（之后行仍在场——提案没被应用）
     const vrReread = await until(() => gets.filter((u) => u.startsWith("/api/memories?status=pending")).length > vrListBefore, 15000);
     rpage.off("response", vrOn);
-    await rpage.unroute(`**/api/memories/${vrRace.p}`);
+    await rpage.unroute(`**/api/memories/${vrRace.p}?quiet=true`);
     allow4xx.delete(vrPath);
     check("审核页：重取到确认之间提案正文被改 → 批准请求带确认时看到的令牌 0、服务端答 409、提示并重读本页（提案仍在途、链上 v1、目标未改写）",
       vrStatus === 409 && posts.at(-1)?.body?.expected_proposal_version === 0
@@ -5724,9 +5743,9 @@ module.exports = async (ctx) => {
     // stale 那条路）：普通行与被剔除的置顶行提案不回查；随批的提案读链之后重取本行一次——
     // 只为与加载时的行比对内容，置顶位不从它取；别页选中的另见跨页那几条
     check("审核页：批量前不重取当前页的普通行与被剔除的置顶行提案（当前页的行用加载时的置顶位）；随批的提案读链之后重取本行一次",
-      ![plain3, bPinned.p].some((id) => gets.includes(`/api/memories/${id}`))
-        && gets.filter((u) => u === `/api/memories/${bPlain.p}`).length === 1
-        && gets.indexOf(`/api/memories/${bPlain.p}/versions`) < gets.indexOf(`/api/memories/${bPlain.p}`),
+      ![plain3, bPinned.p].some((id) => quietReads(id) + loudReads(id) > 0)
+        && quietReads(bPlain.p) === 1 && loudReads(bPlain.p) === 0
+        && gets.indexOf(`/api/memories/${bPlain.p}/versions`) < gets.indexOf(`/api/memories/${bPlain.p}?quiet=true`),
       JSON.stringify(gets));
     // 取消后选中态保留（选择集在页面状态里）——再点一次并确认
     await rpage.click('button[data-batch="active"]');
@@ -5919,7 +5938,7 @@ module.exports = async (ctx) => {
     let depGate;
     const depHold = new Promise((r) => { depGate = r; });
     const depHeld = [];
-    await rpage.route(`**/api/memories/${prDep.json.id}`, async (route) => {
+    await rpage.route(`**/api/memories/${prDep.json.id}?quiet=true`, async (route) => {
       if (route.request().method() !== "GET") { await route.continue(); return; }
       depHeld.push(route);
       await depHold; await route.continue();
@@ -5944,7 +5963,7 @@ module.exports = async (ctx) => {
     await rpage.waitForTimeout(400);
     const reopened = await rpage.$$eval("dialog[open]", (d) => d.length);
     // 路由不在放行后撤：处理函数还在途时 unroute 会让路由被自动处理
-    await rpage.unroute(`**/api/memories/${prDep.json.id}`);
+    await rpage.unroute(`**/api/memories/${prDep.json.id}?quiet=true`);
     check("审核页：重取期间再点「批准」（按钮强置可用后的第二份流程）→ 读期间按钮在 busy（disabled、「执行中」）；先点的让位：只出一份弹框、一次确认只发一次状态请求、之后不复开",
       depHeldOk && depDuring.disabled === true && depDuring.text.includes("执行中")
         && posts.length === postsBefore + 1 && reopened === 0,
@@ -6000,9 +6019,9 @@ module.exports = async (ctx) => {
     // 别页那条（置顶行提案，被剔除）只在批量前重取一次；当前页随批的提案读链之后重取本行一次
     // （比对内容）；当前页的普通行不回查
     check("审核页：跨页批量只重取不在当前页的选中条目与随批的提案（当前页的普通行不回查）",
-      gets.filter((u) => u === `/api/memories/${xOld.p}`).length === 1
-        && gets.filter((u) => u === `/api/memories/${xNew.p}`).length === 1
-        && !gets.includes(`/api/memories/${xPlain}`), JSON.stringify(gets));
+      quietReads(xOld.p) === 1 && loudReads(xOld.p) === 0
+        && quietReads(xNew.p) === 1 && loudReads(xNew.p) === 0
+        && quietReads(xPlain) + loudReads(xPlain) === 0, JSON.stringify(gets));
     // 取消后选择态保留——再点一次并确认
     await rpage.click('button[data-batch="active"]');
     await rpage.waitForSelector("#lt-confirm[open]");
@@ -6066,7 +6085,7 @@ module.exports = async (ctx) => {
       const xFailPath = `/api/memories/${xOld.p}`;
       allow4xx.add(xFailPath); // 有意制造的 500：在「无 4xx-5xx」守卫上放行本路径，用完即撤
       let xArm = true;
-      await rpage.route(`**/api/memories/${xOld.p}`, async (route) => {
+      await rpage.route(`**/api/memories/${xOld.p}?quiet=true`, async (route) => {
         if (!xArm || route.request().method() !== "GET") { await route.continue(); return; }
         xArm = false;
         await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "reread probe" }) });
@@ -6075,7 +6094,7 @@ module.exports = async (ctx) => {
       xFailTip = await errTip();
       xFailDialog = await rpage.$$eval("#lt-confirm[open]", (d) => d.length);
       xFailEnabled = await rpage.$$eval("button[data-batch]", (bs) => bs.length === 2 && bs.every((b) => !b.disabled));
-      await rpage.unroute(`**/api/memories/${xOld.p}`);
+      await rpage.unroute(`**/api/memories/${xOld.p}?quiet=true`);
       allow4xx.delete(xFailPath);
     }
     check("审核页：不在当前页的选中条目重取失败 → 整批不发（提示、不出确认框、未发批量请求）、批量按钮恢复可用",
@@ -6100,7 +6119,7 @@ module.exports = async (ctx) => {
         let xGate;
         const xHold = new Promise((r) => { xGate = r; });
         const xHeldN = [];
-        await rpage.route(`**/api/memories/${xOld.p}`, async (route) => {
+        await rpage.route(`**/api/memories/${xOld.p}?quiet=true`, async (route) => {
           if (route.request().method() !== "GET") { await route.continue(); return; }
           xHeldN.push(route);
           await xHold; await route.continue();
@@ -6146,7 +6165,7 @@ module.exports = async (ctx) => {
         });
         await rpage.waitForTimeout(300); // 再点之后给第二份重取（若发了）进扣留队列的时间
         xBusy.held = xHeldN.length;
-        xBusy.gets = gets.filter((u) => u === `/api/memories/${xOld.p}`).length;
+        xBusy.gets = quietReads(xOld.p);
         xGate();
         await rpage.waitForSelector("#lt-confirm[open]");
         xBusy.first = await rpage.textContent("#lt-confirm .lt-confirm-text");
@@ -6162,7 +6181,7 @@ module.exports = async (ctx) => {
           const el = document.querySelector("[data-batch-live]");
           return el ? { text: el.textContent, kept: el.dataset.probe === "kept" } : null;
         });
-        await rpage.unroute(`**/api/memories/${xOld.p}`);
+        await rpage.unroute(`**/api/memories/${xOld.p}?quiet=true`);
       }
       check("审核页：重取不在当前页的选中条目期间两个批量按钮禁用、批量条显示「核对中」、再点不发第二次重取；放行后只出一份确认、一次确认只发一次批量请求、之后不复开",
         xStill3 && xBusy.disabled === "both" && /正在核对选中的行/.test(xBusy.checking ?? "")
@@ -6204,7 +6223,7 @@ module.exports = async (ctx) => {
         await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
         let xGateL;
         const xHoldL = new Promise((r) => { xGateL = r; });
-        await rpage.route(`**/api/memories/${xOld.p}`, async (route) => {
+        await rpage.route(`**/api/memories/${xOld.p}?quiet=true`, async (route) => {
           if (route.request().method() !== "GET") { await route.continue(); return; }
           await xHoldL; await route.continue();
         });
@@ -6217,7 +6236,7 @@ module.exports = async (ctx) => {
         await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
           xLMate1, { timeout: 15000 }).catch(() => null);
         xLive.post = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
-        await rpage.unroute(`**/api/memories/${xOld.p}`);
+        await rpage.unroute(`**/api/memories/${xOld.p}?quiet=true`);
       }
       check("审核页：重取期间取消勾选本页的选中行 → 确认正文第一行与请求体都以重取完成后的选择集为准（被取消的那条不发出、仍在待审面）",
         xStill6 && /将把选中的 1 条记忆置为启用/.test(xLive.first ?? "")
@@ -6243,7 +6262,7 @@ module.exports = async (ctx) => {
         const xGPath = `/api/memories/${xOld.p}`;
         allow4xx.add(xGPath); // 有意制造的 404：在「无 4xx-5xx」守卫上放行本路径，用完即撤
         let xArmG = true;
-        await rpage.route(`**${xGPath}`, async (route) => {
+        await rpage.route(`**${xGPath}?quiet=true`, async (route) => {
           if (!xArmG || route.request().method() !== "GET") { await route.continue(); return; }
           xArmG = false;
           await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "memory gone probe" }) });
@@ -6254,13 +6273,13 @@ module.exports = async (ctx) => {
         xGone.first = await rpage.$eval("#lt-confirm[open] .lt-confirm-text", (e) => e.textContent).catch(() => null); // 没开框时是 null（关着的确认框还留着上一份正文）
         xGone.tips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
         await rpage.click("#lt-confirm [data-cancel]").catch(() => null); // 取消：选择集保留，看下一次批量
-        await rpage.unroute(`**${xGPath}`);
+        await rpage.unroute(`**${xGPath}?quiet=true`);
         allow4xx.delete(xGPath);
         gets.length = 0;
         await rpage.click('button[data-batch="active"]');
         await rpage.waitForSelector("#lt-confirm[open]");
         xGone.second = await rpage.textContent("#lt-confirm .lt-confirm-text");
-        xGone.rereads = gets.filter((u) => u === xGPath).length;
+        xGone.rereads = quietReads(xOld.p) + loudReads(xOld.p);
         await rpage.click("#lt-confirm [data-ok]");
         await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
           xGMate, { timeout: 15000 }).catch(() => null);
@@ -6293,7 +6312,7 @@ module.exports = async (ctx) => {
         let xArmN = true;
         let xGateN;
         const xHoldN = new Promise((r) => { xGateN = r; });
-        await rpage.route(`**${xNPath}`, async (route) => {
+        await rpage.route(`**${xNPath}?quiet=true`, async (route) => {
           if (!xArmN || route.request().method() !== "GET") { await route.continue(); return; }
           xArmN = false;
           await xHoldN;
@@ -6315,7 +6334,7 @@ module.exports = async (ctx) => {
         }
         await rpage.waitForTimeout(300);
         xNone.posts = posts.filter((x, i) => i >= xNPb && x.url === "/api/memories/status-batch").length;
-        await rpage.unroute(`**${xNPath}`);
+        await rpage.unroute(`**${xNPath}?quiet=true`);
         allow4xx.delete(xNPath);
       }
       check("审核页：核对期间本页选中的行全取消勾选、别页那条又已不在 → 选择集清空后不出确认框、不发批量请求，「已不在」照常提示",
@@ -6342,7 +6361,7 @@ module.exports = async (ctx) => {
           await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
           const xGAPath = `/api/memories/${xOffR}`;
           allow4xx.add(xGAPath); // 有意制造的 404：在「无 4xx-5xx」守卫上放行本路径，用完即撤
-          await rpage.route(`**${xGAPath}`, async (route) => {
+          await rpage.route(`**${xGAPath}?quiet=true`, async (route) => {
             if (route.request().method() !== "GET") { await route.continue(); return; }
             await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "memory gone probe" }) });
           });
@@ -6355,7 +6374,7 @@ module.exports = async (ctx) => {
           if (xGA.dialog) await rpage.click("#lt-confirm [data-cancel]");
           await rpage.waitForTimeout(300);
           xGA.posts = posts.filter((x, i) => i >= xGAPb && x.url === "/api/memories/status-batch").length;
-          await rpage.unroute(`**${xGAPath}`);
+          await rpage.unroute(`**${xGAPath}?quiet=true`);
           allow4xx.delete(xGAPath);
         }
       }
@@ -6383,7 +6402,7 @@ module.exports = async (ctx) => {
         await rpage.waitForFunction(() => !document.querySelector("#lt-message .item"), null, { timeout: 10000 }).catch(() => null);
         let xGate3;
         const xHold3 = new Promise((r) => { xGate3 = r; });
-        await rpage.route(`**/api/memories/${xOld.p}`, async (route) => {
+        await rpage.route(`**/api/memories/${xOld.p}?quiet=true`, async (route) => {
           if (route.request().method() !== "GET") { await route.continue(); return; }
           await xHold3; await route.continue();
         });
@@ -6404,7 +6423,7 @@ module.exports = async (ctx) => {
         xYield.status = xSent.filter((x) => x.url.endsWith("/status"));
         xYield.batch = xSent.filter((x) => x.url === "/api/memories/status-batch").length;
         xYield.reopened = await rpage.$$eval("dialog[open]", (d) => d.length);
-        await rpage.unroute(`**/api/memories/${xOld.p}`);
+        await rpage.unroute(`**/api/memories/${xOld.p}?quiet=true`);
       }
       check("审核页：重取期间单条批准先开了确认框 → 批量让位（仍只有一个框、正文没被改写、确认后只发单条那一次状态请求、不发批量请求）",
         xStill5 && xYield.first !== null && /批准将改写目标/.test(xYield.first) && !/将把选中的/.test(xYield.first)
@@ -6434,8 +6453,8 @@ module.exports = async (ctx) => {
           xParHeld.push(route);
           await xHoldP; await route.continue();
         };
-        await rpage.route(`**/api/memories/${xP1}`, xParRoute);
-        await rpage.route(`**/api/memories/${xP2}`, xParRoute);
+        await rpage.route(`**/api/memories/${xP1}?quiet=true`, xParRoute);
+        await rpage.route(`**/api/memories/${xP2}?quiet=true`, xParRoute);
         await rpage.click('button[data-batch="active"]');
         await xUntil(() => xParHeld.length >= 2);
         await rpage.waitForTimeout(300);
@@ -6449,8 +6468,8 @@ module.exports = async (ctx) => {
           bar: !!document.querySelector("[data-batch-bar]"),
           busy: document.querySelector("[data-batch-bar]")?.getAttribute("aria-busy") ?? null,
         }));
-        await rpage.unroute(`**/api/memories/${xP1}`, xParRoute);
-        await rpage.unroute(`**/api/memories/${xP2}`, xParRoute);
+        await rpage.unroute(`**/api/memories/${xP1}?quiet=true`, xParRoute);
+        await rpage.unroute(`**/api/memories/${xP2}?quiet=true`, xParRoute);
       }
       check("审核页：不在当前页的选中条目并行重取——两份重取同时在途",
         xStill9 && xPar.held === 2 && /将把选中的 2 条记忆置为启用/.test(xPar.first ?? ""), JSON.stringify(xPar));
@@ -6475,7 +6494,7 @@ module.exports = async (ctx) => {
         let xArmR = true;
         let xGateR;
         const xHoldR = new Promise((r) => { xGateR = r; });
-        await rpage.route(`**${xRMPath}`, async (route) => {
+        await rpage.route(`**${xRMPath}?quiet=true`, async (route) => {
           if (route.request().method() !== "GET") { await route.continue(); return; }
           if (xArmR) { xArmR = false; await xHoldR; }
           await route.continue();
@@ -6490,12 +6509,12 @@ module.exports = async (ctx) => {
         await rpage.waitForSelector("#lt-confirm[open]", { timeout: 8000 }).catch(() => null);
         xRr.text = await rpage.$eval("#lt-confirm[open] .lt-confirm-text", (e) => e.textContent).catch(() => null); // 没开框时是 null（$eval 不等元素）
         xRr.danger = await rpage.$eval("#lt-confirm[open] [data-ok]", (b) => b.classList.contains("danger")).catch(() => null);
-        xRr.rereads = gets.filter((u) => u === `/api/memories/${xOld.p}`).length;
+        xRr.rereads = quietReads(xOld.p);
         if (xRr.text) await rpage.click("#lt-confirm [data-ok]");
         await rpage.waitForFunction((id) => !document.querySelector(`button[data-status="active"][data-id="${id}"]`),
           xRMate, { timeout: 15000 }).catch(() => null);
         xRr.post = posts.filter((x) => x.url === "/api/memories/status-batch").at(-1);
-        await rpage.unroute(`**${xRMPath}`);
+        await rpage.unroute(`**${xRMPath}?quiet=true`);
       }
       check("审核页：核对期间翻页后新勾选的别页行也补读——确认正文按它的置顶位排除并点名、请求体只有随批的行",
         xStill11 && xRr.routed && xRr.rereads === 1
@@ -6643,7 +6662,7 @@ module.exports = async (ctx) => {
         await rpage.waitForSelector("#lt-confirm[open]");
         xRej.first = await rpage.$eval("#lt-confirm[open] .lt-confirm-text", (e) => e.textContent);
         xRej.danger = await rpage.$eval("#lt-confirm[open] [data-ok]", (b) => b.classList.contains("danger"));
-        xRej.gets = gets.filter((u) => u === `/api/memories/${rA}` || u === `/api/memories/${rB}`).length;
+        xRej.gets = quietReads(rA) + loudReads(rA) + quietReads(rB) + loudReads(rB);
         // 先注册再点确认：等这次批量请求的应答——两条行的状态要在服务端处理完之后读
         const xRjResp = rpage.waitForResponse(
           (r) => r.request().method() === "POST" && r.url().endsWith("/api/memories/status-batch"), { timeout: 20000 });
@@ -6742,7 +6761,7 @@ module.exports = async (ctx) => {
           qHeld.push(route);
           await qHold; await route.continue();
         };
-        for (const id of qIds) await rpage.route(`**/api/memories/${id}`, qRoute);
+        for (const id of qIds) await rpage.route(`**/api/memories/${id}?quiet=true`, qRoute);
         const qPb = posts.length;
         gets.length = 0;
         await rpage.click('button[data-batch="active"]');
@@ -6753,8 +6772,8 @@ module.exports = async (ctx) => {
         await rpage.waitForSelector("#lt-confirm[open]", { timeout: 8000 }).catch(() => null);
         const qFirst = await rpage.$eval("#lt-confirm[open] .lt-confirm-text", (e) => e.textContent).catch(() => null);
         await rpage.click("#lt-confirm [data-cancel]").catch(() => null);
-        const qTotal = gets.filter((u) => qIds.some((id) => u === `/api/memories/${id}`)).length;
-        for (const id of qIds) await rpage.unroute(`**/api/memories/${id}`, qRoute);
+        const qTotal = qIds.reduce((n, id) => n + quietReads(id), 0);
+        for (const id of qIds) await rpage.unroute(`**/api/memories/${id}?quiet=true`, qRoute);
         check("审核页：跨页选 13 条、只有不在当前页的被重取 → 任一时刻在途的重取 ≤ 6、总数不变",
           qInflight === 6 && qTotal === 13 && /将把选中的 13 条记忆置为启用/.test(qFirst ?? "") && posts.length === qPb,
           JSON.stringify({ qInflight, qTotal, qFirst, posts: posts.length - qPb }));
@@ -6936,7 +6955,7 @@ module.exports = async (ctx) => {
           const c2Route = (route) => (route.request().method() !== "GET"
             ? route.continue()
             : route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "memory gone probe" }) }));
-          await rpage.route(`**${c2Path}`, c2Route);
+          await rpage.route(`**${c2Path}?quiet=true`, c2Route);
           const c2Pb = posts.length;
           gets.length = 0;
           await rpage.click('button[data-batch="active"]');
@@ -6947,11 +6966,11 @@ module.exports = async (ctx) => {
             await rpage.waitForFunction((x) => !document.querySelector(`button[data-status="active"][data-id="${x}"]`), c2Top, { timeout: 20000 }).catch(() => null);
             await rpage.waitForTimeout(500);
           }
-          c2.gets = gets.filter((u) => u === c2Path).length; // 重取只读它一次（答 404 后从选择集清掉）
+          c2.gets = gets.filter((u) => u === `${c2Path}?quiet=true`).length; // 重取只读它一次（答 404 后从选择集清掉）
           c2.posts = batchPostsSince(c2Pb);
           c2.tips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
           c2.after = await sendRead();
-          await rpage.unroute(`**${c2Path}`, c2Route);
+          await rpage.unroute(`**${c2Path}?quiet=true`, c2Route);
           allow4xx.delete(c2Path);
         }
       }
@@ -7019,7 +7038,7 @@ module.exports = async (ctx) => {
             await rpage.waitForFunction((x) => !document.querySelector(`button[data-status="active"][data-id="${x}"]`), c3Top, { timeout: 20000 }).catch(() => null);
             await rpage.waitForTimeout(500);
           }
-          c3.gets = gets.filter((u) => /^\/api\/memories\/[^/?]+$/.test(u)).length; // 驳回不重取：不读单条
+          c3.gets = gets.filter((u) => /^\/api\/memories\/[^/]+$/.test(u)).length; // 驳回不重取：不读单条（带不带查询串都算）
           c3.posts = batchPostsSince(c3Pb);
           c3.prog = await progRead();
           c3.tips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
@@ -7191,6 +7210,149 @@ module.exports = async (ctx) => {
       "普通用户直连导出页：提交 → 403 横幅、留在本页",
       /403/.test(await page.textContent("#lt-alert")) && page.url().endsWith("/app/export"),
     );
+
+    // 角色位随行下发（viewer_role——服务端按请求者对该行 scope 的有效角色算）：bob 对 team:demo 是兜底
+    // Reader。审核页：待审 / 矛盾行在场，但没有行内裁决按钮、行首出「需要管理员权限」的说明；勾选框不可勾、
+    // 全选不可用、两个批量按钮 disabled。修前：按钮无条件出、勾选框可勾——点了 403
+    await page.goto(base + "/app/review");
+    await page.waitForSelector("#page-body td.rowlink");
+    await drain(page);
+    const rvRole = await page.evaluate(() => ({
+      rows: document.querySelectorAll("#page-body tr:has(td.rowlink)").length,
+      buttons: document.querySelectorAll("#page-body button[data-status]").length,
+      sels: document.querySelectorAll("#page-body input[data-sel]").length,
+      selsDisabled: [...document.querySelectorAll("#page-body input[data-sel]")].every((c) => c.disabled),
+      selAll: (() => {
+        const c = document.querySelector("#page-body input[data-sel-all]");
+        return c ? { disabled: c.disabled, title: c.title } : null;
+      })(),
+      batch: [...document.querySelectorAll("#page-body button[data-batch]")].map((b) => b.disabled),
+      notes: [...document.querySelectorAll("#page-body td [data-role-note]")].map((n) => n.textContent.trim()),
+    }));
+    check("普通用户：审核页有待审行但没有行内裁决按钮（角色位 reader），操作格出「需要管理员权限」说明",
+      rvRole.rows > 0 && rvRole.buttons === 0 && rvRole.notes.length === rvRole.rows
+        && rvRole.notes.every((x) => x === "需要管理员权限"),
+      JSON.stringify(rvRole));
+    check("普通用户：审核页行首勾选框不可勾（待审段每行一只、全 disabled）、全选不可用、两个批量按钮 disabled",
+      rvRole.sels > 0 && rvRole.selsDisabled && !!rvRole.selAll && rvRole.selAll.disabled === true
+        && rvRole.selAll.title === "需要管理员权限" && rvRole.batch.length === 2 && rvRole.batch.every(Boolean),
+      JSON.stringify(rvRole));
+
+    // team:demo 待审行（链头 S）的详情页：没有批准 / 禁用 / 恢复 / 编辑 / 置顶，版本链不出「回滚到此版」，
+    // 操作区出两句权限说明
+    await page.goto(base + `/app/memories/detail?id=${S}`);
+    await page.waitForSelector("#page-body .mem-detail");
+    await drain(page);
+    const dtReader = await page.evaluate(() => ({
+      approve: !!document.querySelector("#btn-approve"),
+      archive: !!document.querySelector("#btn-archive"),
+      restore: !!document.querySelector("#btn-restore"),
+      edit: !!document.querySelector("#btn-edit"),
+      pin: !!document.querySelector("#btn-pin"),
+      rb: document.querySelectorAll("#page-body [data-rb]").length,
+      notes: [...document.querySelectorAll("#page-body .actions-row [data-role-note]")].map((n) => n.textContent.trim()),
+    }));
+    check("普通用户：team:demo 待审行的详情页没有批准 / 禁用 / 编辑 / 置顶按钮、版本链不出回滚，操作区出权限说明",
+      !dtReader.approve && !dtReader.archive && !dtReader.restore && !dtReader.edit && !dtReader.pin && dtReader.rb === 0
+        && dtReader.notes.includes("需要管理员权限：批准 / 禁用 / 恢复 / 回滚")
+        && dtReader.notes.includes("需要本范围的编辑权限：编辑 / 置顶"),
+      JSON.stringify(dtReader));
+
+    // team:demo 的矛盾态行（有版本链、不带提案指针）：批准 / 禁用 / 恢复都不出（状态不在那三态里），
+    // 版本链上的「回滚到此版」按 admin 收起——操作区照出「需要管理员权限」那句。修前：这句只看待审 /
+    // 启用 / 可恢复三态，矛盾行的回滚入口静默消失、只剩编辑权限那句。正向对照：超管开同一行看得到回滚键
+    const cRow = await mk("team:demo · 矛盾态的行");
+    const cSet = await api(`/api/memories/${cRow}/status`, { method: "POST", body: JSON.stringify({ status: "conflict" }) });
+    const cVers = await api(`/api/memories/${cRow}/versions`);
+    await page.goto(base + `/app/memories/detail?id=${cRow}`);
+    await page.waitForSelector("#page-body .mem-detail");
+    await drain(page);
+    const dtConflict = await page.evaluate(() => ({
+      status: document.querySelector("#page-body .lt-card-head .extra")?.textContent ?? "",
+      approve: !!document.querySelector("#btn-approve"),
+      archive: !!document.querySelector("#btn-archive"),
+      restore: !!document.querySelector("#btn-restore"),
+      rb: document.querySelectorAll("#page-body [data-rb]").length,
+      diffs: document.querySelectorAll("#page-body [data-diff]").length,
+      notes: [...document.querySelectorAll("#page-body .actions-row [data-role-note]")].map((n) => n.textContent.trim()),
+    }));
+    const rpage = await newPage(browser, "bob-conflict-root");
+    await rpage.goto(base + `/?token=${rootTok}`);
+    await rpage.waitForSelector(".lt-sider nav");
+    await rpage.goto(base + `/app/memories/detail?id=${cRow}`);
+    await rpage.waitForSelector("#page-body .mem-detail");
+    await drain(rpage);
+    const rbAdmin = await rpage.$$eval("#page-body [data-rb]", (els) => els.length);
+    await rpage.context().close();
+    check("普通用户：team:demo 矛盾态行的详情页不出「回滚到此版」（角色位 reader），操作区照出「需要管理员权限」那句（修前只剩编辑权限那句）",
+      cSet.status === 200 && Array.isArray(cVers.json) && cVers.json.length >= 1 && /矛盾/.test(dtConflict.status)
+        && !dtConflict.approve && !dtConflict.archive && !dtConflict.restore && dtConflict.rb === 0 && dtConflict.diffs >= 1
+        && dtConflict.notes.includes("需要管理员权限：批准 / 禁用 / 恢复 / 回滚")
+        && dtConflict.notes.includes("需要本范围的编辑权限：编辑 / 置顶")
+        && rbAdmin >= 1,
+      JSON.stringify({ cSet: cSet.status, vers: cVers.json?.length, rbAdmin, dtConflict }));
+
+    // 记忆列表：team:demo 行没有置顶键（行首出锁定说明）；本人 personal:bob 的行照出
+    const mineR = await api("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({ type: "semantic", title: "bob 自己的待审行", body: "本人库的待审行正文，用于浏览器级验证。", scope: "personal:bob" }),
+    }, bobTok);
+    const mine = mineR.json?.id;
+    await page.goto(base + "/app/memories?scope=team%3Ademo");
+    await page.waitForSelector("#page-body tr.rowlink");
+    await drain(page);
+    const pinTeam = await page.evaluate(() => ({
+      rows: document.querySelectorAll("#page-body tr.rowlink").length,
+      pins: document.querySelectorAll("#page-body button[data-pin]").length,
+      locks: [...document.querySelectorAll("#page-body [data-pin-locked]")].map((n) => n.title),
+    }));
+    await page.goto(base + "/app/memories?scope=personal%3Abob");
+    await page.waitForFunction((id) => !!document.querySelector(`tr.rowlink[data-x="${id}"]`), mine, { timeout: 15000 });
+    await drain(page);
+    const pinMine = await page.evaluate((id) => {
+      const tr = document.querySelector(`tr.rowlink[data-x="${id}"]`);
+      return { pins: tr ? tr.querySelectorAll("button[data-pin]").length : -1, locks: document.querySelectorAll("#page-body [data-pin-locked]").length };
+    }, mine);
+    check("普通用户：记忆列表 team:demo 行没有置顶键、行首出锁定说明（角色位 reader）；本人 personal:bob 的行照出置顶键（admin）",
+      mineR.status === 201 && !!mine && pinTeam.rows > 0 && pinTeam.pins === 0 && pinTeam.locks.length === pinTeam.rows
+        && pinTeam.locks.every((x) => x === "置顶需要本范围的编辑权限") && pinMine.pins === 1 && pinMine.locks === 0,
+      JSON.stringify({ mineR: mineR.status, pinTeam, pinMine }));
+
+    // 本人 personal:bob 的待审行（admin）：详情页按钮照出——批准 / 编辑 / 置顶（归档只对启用行出），不出权限说明
+    await page.goto(base + `/app/memories/detail?id=${mine}`);
+    await page.waitForSelector("#page-body .mem-detail");
+    await drain(page);
+    const dtMine = await page.evaluate(() => ({
+      approve: !!document.querySelector("#btn-approve"),
+      edit: !!document.querySelector("#btn-edit"),
+      pin: !!document.querySelector("#btn-pin"),
+      notes: [...document.querySelectorAll("#page-body .actions-row [data-role-note]")].map((n) => n.textContent.trim()),
+    }));
+    check("普通用户：本人 personal:bob 的待审行详情页照出批准 / 编辑 / 置顶按钮（角色位 admin），不出权限说明",
+      dtMine.approve && dtMine.edit && dtMine.pin && dtMine.notes.length === 0, JSON.stringify(dtMine));
+
+    // 真实 403 走既有分支到真实服务端（详情页的 403 流程此前是改写应答）：超管个人库的行 bob 无读权——
+    // 版本链与行两次读都答 403（路径挂白名单）；空态说「无权查看」、骨架不在、服务端原话在顶部横幅里
+    const rootRow = await mk("超管个人库 · bob 无读权的行", "personal:root");
+    allow4xx.add(`/api/memories/${rootRow}`);
+    allow4xx.add(`/api/memories/${rootRow}/versions`);
+    await page.goto(base + `/app/memories/detail?id=${rootRow}`);
+    const got403 = await page.waitForFunction(() => !!document.querySelector("#page-body > .lt-empty"), null, { timeout: 8000 })
+      .then(() => true, () => false);
+    const v403 = await page.evaluate(() => ({
+      empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
+      skeleton: document.querySelectorAll("#page-body .skeleton").length,
+      spinmask: document.querySelectorAll("#page-body .lt-spinmask").length,
+      banner: document.querySelector("#lt-alert")?.style.display ?? "",
+      bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+    }));
+    await drain(page);
+    allow4xx.delete(`/api/memories/${rootRow}`);
+    allow4xx.delete(`/api/memories/${rootRow}/versions`);
+    check("普通用户打开他人个人库的记忆详情（真实 403）——空态说「无权查看」、骨架不在，服务端原话在顶部横幅里",
+      got403 && v403.empty === "无权查看" && v403.skeleton === 0 && v403.spinmask === 0 && v403.banner === "flex"
+        && /^HTTP 403 forbidden for scope personal:root as reader/.test(v403.bannerText),
+      JSON.stringify(v403));
     await page.context().close();
   });
 

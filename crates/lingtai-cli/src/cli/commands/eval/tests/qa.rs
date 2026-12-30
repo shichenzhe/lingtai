@@ -583,6 +583,8 @@ fn qa_pure_helpers_locks() {
         proposal_kind: None,
         proposal_target: None,
         proposal_target_pinned: None,
+        viewer_role: None,
+        proposal_applied: None,
         extracted_ids: None,
         pinned: false,
     };

@@ -114,19 +114,22 @@ async fn rest_backend_get_404_is_none() {
     );
 }
 
-/// 静默读口在网关形态委托单条 GET（授权在 serve 的 REST 面）：同一条请求、
-/// 同样的 404 → None 约定。
+/// 静默读口在网关形态经 REST 的静默读 `GET /api/memories/{id}?quiet=true`（授权仍在
+/// serve 的 REST 面、次序不变；不刷本行 recency——与直连形态同口径）：中继的请求带
+/// `quiet=true`（path 匹配器不看查询串，查询参数另钉）、同样的 404 → None 约定。
 #[tokio::test]
 async fn rest_backend_get_quiet_relays_single_get() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/01ARZQUIET000000000000"))
+        .and(query_param("quiet", "true"))
         .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01ARZQUIET000000000000")))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/api/memories/01NOPE2"))
+        .and(query_param("quiet", "true"))
         .respond_with(
             ResponseTemplate::new(404)
                 .set_body_json(serde_json::json!({"error": "memory 01NOPE2 not found"})),
@@ -211,6 +214,81 @@ async fn rest_get_does_not_relay_proposal_target_pinned() {
     assert_eq!(
         got.proposal_target_pinned, None,
         "rest 网关不透传目标置顶位"
+    );
+}
+
+/// 另外两个只属 REST 面的随行键同样不透传：`viewer_role`（请求者角色位）与
+/// `proposal_applied`（归档提案行的已应用位）在单条 GET 中继上抹掉——MCP 两形态同 wire。
+#[tokio::test]
+async fn rest_get_does_not_relay_viewer_role_or_proposal_applied() {
+    let server = MockServer::start().await;
+    let mut body = dto_json("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    body["status"] = serde_json::json!("archived");
+    body["proposal_kind"] = serde_json::json!("deprecate");
+    body["proposal_target"] = serde_json::json!("01JD6WQ0MV7Z2XK5N8YTF3ABCD");
+    body["viewer_role"] = serde_json::json!("reader");
+    body["proposal_applied"] = serde_json::json!(true);
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01ARZ3NDEKTSV4RRFFQ69G5FAV"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+
+        timeout: None,
+    };
+    let got = b.get("01ARZ3NDEKTSV4RRFFQ69G5FAV").await.unwrap().unwrap();
+    // 对照：行照常解出（mock 命中、键在场——非空锁）
+    assert_eq!(got.status, "archived");
+    assert_eq!(got.proposal_kind.as_deref(), Some("deprecate"));
+    assert_eq!(got.viewer_role, None, "rest 网关不透传角色位");
+    assert_eq!(got.proposal_applied, None, "rest 网关不透传已应用位");
+}
+
+/// 列表中继（置顶段 / 画像段——技能段与到期目录同款）同样抹掉两个随行键：serve 的
+/// 列表在每一行上下发 `viewer_role`，网关解码后不得带到 MCP wire 上。
+#[tokio::test]
+async fn rest_list_relays_strip_the_rest_only_keys() {
+    let server = MockServer::start().await;
+    let mut row = dto_json("01A");
+    row["type"] = serde_json::json!("user");
+    row["status"] = serde_json::json!("active");
+    row["pinned"] = serde_json::json!(true);
+    row["viewer_role"] = serde_json::json!("writer");
+    row["proposal_applied"] = serde_json::json!(false);
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([row]))
+                .insert_header("X-Total-Count", "1"),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+
+        timeout: None,
+    };
+    let (pinned, total) = b.pinned_fetch(None, 10).await.unwrap();
+    assert_eq!((pinned.len(), total), (1, 1), "对照：置顶行照常取回");
+    assert!(
+        pinned[0].viewer_role.is_none() && pinned[0].proposal_applied.is_none(),
+        "置顶段不带两个随行键：{:?}",
+        pinned[0]
+    );
+    let profile = b.profile_fetch(None, 10, false).await.unwrap();
+    assert_eq!(profile.len(), 1, "对照：画像行照常取回");
+    assert!(
+        profile[0].viewer_role.is_none() && profile[0].proposal_applied.is_none(),
+        "画像段不带两个随行键：{:?}",
+        profile[0]
     );
 }
 

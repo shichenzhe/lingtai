@@ -101,7 +101,7 @@ async fn seed_transcript(lt: &lingtai_memory::Lingtai) {
     .unwrap();
 }
 
-/// 下载门：无认证 401；普通账号 403（面名指认 users）。
+/// 下载门：无认证 401；普通账号 403（403 体的面名指认 export）。
 #[tokio::test]
 async fn export_download_gate() {
     let dir = DataDir::new();
@@ -139,6 +139,11 @@ async fn export_download_gate() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "普通账号 403");
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(
+        v["error"], "forbidden for scope export as admin",
+        "403 体面名 export"
+    );
 }
 
 /// 缺省下载：记忆层单文件 markdown 附件、无 transcripts 节（文件头标

@@ -66,6 +66,7 @@ pub(crate) mod kind_catalog;
 mod me;
 mod memories;
 mod restore;
+mod row_access;
 mod search;
 pub mod system;
 mod team_project;
@@ -690,6 +691,8 @@ fn to_dto(m: &Memory) -> MemoryDto {
         // 提案目标置顶位由处理器二次标注（to_dto 本体恒 None）——列表与
         // 单条 GET 缺省路径两处
         proposal_target_pinned: None,
+        viewer_role: None,
+        proposal_applied: None,
         extracted_ids: None,
         pinned: m.pinned,
     }

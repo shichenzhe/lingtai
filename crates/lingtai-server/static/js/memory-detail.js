@@ -6,7 +6,7 @@
 //        两个写请求都带确认时看到的链上最新快照号——确认期间这条行被改过则 409、什么都不写）；
 //        POST /api/memories/{id}/status（批准在途提案带确认时看到的置顶态与提案内容版本——
 //        同样 409、什么都不写）
-import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, proposalEndTag, emptyState, refetchOnReturn } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle, isLiveProposal, proposalApproval, proposalTag, statusName, targetPinnedTag, proposalEndTag, emptyState, canDecide, canWrite, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -196,6 +196,14 @@ function render() {
   // 归档行的恢复入口：归档态且未应用，链上找得到归档前那一版的状态（目标状态——服务端按同一条
   // 规则从版本链取，这里只用来出入口与写确认框）；找不到不出
   const restorable = m.status === "archived" && !applied ? restoreVersion(vers) : null;
+  // 动作按钮按请求者的角色出（角色位由服务端随行下发）：编辑 / 置顶要 writer，批准 / 禁用 / 恢复 / 回滚要
+  // admin——没有对应角色的按钮不出，原本会出按钮的位置给一句权限说明（让人看得出是权限不够、不是功能没了）；
+  // 键缺席（旧服务端）放行显示。「裁决类说明」的出场条件除待审 / 启用 / 可恢复三态外也算上版本链里会被
+  // 收起的回滚入口（矛盾态等行只有这一处裁决入口，否则入口静默消失、看不出是权限不够）
+  const write = canWrite(m);
+  const decide = canDecide(m);
+  const decideOffered = (m.status === "pending" && !applied) || m.status === "active" || !!restorable
+    || vers.some((v) => rollbackOffered(v, applied));
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(m.title?.trim()) || t("mem.untitled")}</span>
@@ -212,11 +220,13 @@ function render() {
       ${(m.sources ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.sources")}</span><span class="v">${(m.sources ?? []).map((s) => sourceLink(s, m.scope)).join(" ")}</span></div>` : ""}
       <div class="kv"><span class="k">${t("mem.k.body")}</span><pre class="lt-pre">${esc(m.body)}</pre></div>
       <div class="actions-row">
-        <button class="lt-btn primary sm" id="btn-edit">✎ ${t("mem.btn.edit")}</button>
-        <button class="lt-btn sm" id="btn-pin">📌 ${m.pinned ? t("mem.btn.unpin") : t("mem.btn.pin")}</button>
-        ${m.status === "pending" && !applied ? `<button class="lt-btn primary sm" id="btn-approve">${t("mem.btn.approve")}</button>` : ""}
-        ${m.status === "active" ? `<button class="lt-btn danger sm" id="btn-archive">${t("mem.btn.archive")}</button>` : ""}
-        ${restorable ? `<button class="lt-btn primary sm" id="btn-restore">${t("mem.btn.restore")}</button>` : ""}
+        ${write ? `<button class="lt-btn primary sm" id="btn-edit">✎ ${t("mem.btn.edit")}</button>
+        <button class="lt-btn sm" id="btn-pin">📌 ${m.pinned ? t("mem.btn.unpin") : t("mem.btn.pin")}</button>` : ""}
+        ${m.status === "pending" && !applied && canDecide(m) ? `<button class="lt-btn primary sm" id="btn-approve">${t("mem.btn.approve")}</button>` : ""}
+        ${m.status === "active" && canDecide(m) ? `<button class="lt-btn danger sm" id="btn-archive">${t("mem.btn.archive")}</button>` : ""}
+        ${restorable && canDecide(m) ? `<button class="lt-btn primary sm" id="btn-restore">${t("mem.btn.restore")}</button>` : ""}
+        ${decideOffered && !decide ? `<span class="text-body-3" data-role-note="decide">${t("mem.role.decide.note")}</span>` : ""}
+        ${!write ? `<span class="text-body-3" data-role-note="write">${t("mem.role.write.note")}</span>` : ""}
       </div>
     </div>
   </div>
@@ -235,7 +245,7 @@ function render() {
           <td class="text-body-3">${esc(v.reason ?? "—")}</td>
           <td style="text-align:right">
             <button class="lt-btn sm" data-diff="${v.version_no}">${t("mem.versions.diff")}</button>
-            ${rollbackOffered(v, applied) ? `<button class="lt-btn sm danger-ghost" data-rb="${v.version_no}">${t("mem.versions.rollback")}</button>` : ""}
+            ${rollbackOffered(v, applied) && canDecide(m) ? `<button class="lt-btn sm danger-ghost" data-rb="${v.version_no}">${t("mem.versions.rollback")}</button>` : ""}
           </td>
         </tr>
         ${state.openDiff === v.version_no
@@ -246,7 +256,8 @@ function render() {
   </div>
 </div>`;
 
-  $("btn-edit").onclick = openEdit;
+  const be = $("btn-edit"); // 无编辑权的行不出编辑按钮（见上面的角色位）
+  if (be) be.onclick = openEdit;
   const bp = $("btn-pin");
   if (bp) {
     // 在途期间入口不接（禁用之外的一道守卫）：禁用失效——被强置可用——时的程序点击也不发第二个 PATCH

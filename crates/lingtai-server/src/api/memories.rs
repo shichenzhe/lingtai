@@ -18,7 +18,8 @@ use crate::AppState;
 use crate::auth::{AuthContext, ScopeGuard};
 
 use super::{
-    actor_of, error_response, guard_of, require_scope_reader, system_write_denied, to_dto,
+    actor_of, error_response, guard_of, require_scope_reader, row_access, system_write_denied,
+    to_dto,
 };
 
 /// 按条目 scope 授权的预取三分支（set_status/rollback/restore/versions 共用；
@@ -41,13 +42,16 @@ pub(super) fn prefetch_denied(
     }
 }
 
-/// GET /api/memories/{id} 查询参数（as-of additive）：`at` 省略 =
-/// 现状当前行读（零漂移）；在场 → as-of 历史读。未知查询参沿 serde
+/// GET /api/memories/{id} 查询参数（均为 additive）：`at` 在场 → as-of 历史读
+/// （静默）；`quiet=true` → 看一眼的静默读（不刷 `last_accessed_at`，应答与缺省读
+/// 同形）；都省略 = 现状响读（零漂移）。两者并带以 `at` 为准。未知查询参沿 serde
 /// 缺省忽略——既有调用方不受新增提取器影响。
 #[derive(Deserialize)]
 pub(super) struct GetMemoryQuery {
     #[serde(default)]
     at: Option<String>,
+    #[serde(default)]
+    quiet: Option<bool>,
 }
 
 /// 单条不在场的 404 应答（缺省分支两处共用）。
@@ -92,9 +96,9 @@ fn write_not_found(id: &str) -> Response {
     ))))
 }
 
-/// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对在场
-/// 条目出）；缺省分支静默读 → 判权 → 响读，提案行回填 `proposal_target_pinned`。
-/// `?at=` 是 additive 的 as-of 历史读（quiet、不带回填）。键义见 docs/api.md。
+/// GET /api/memories/{id}：按条目 scope 判 reader（不存在 404；403 只对在场条目出）；
+/// 缺省分支静默读 → 判权 → 响读（`?quiet=true` 跳过响读、不刷 recency，判权次序不变），
+/// 两个随行键与提案行的 `proposal_target_pinned` 回填见 `row_access`；`?at=` 是 additive 的 as-of 历史读（静默、不带回填），键义见 docs/api.md。
 pub(super) async fn get_memory(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -125,13 +129,25 @@ pub(super) async fn get_memory(
                 if let Some(d) = guard.denied(&quiet.scope, Role::Reader) {
                     return d.rest();
                 }
-                match st.lt.get(&id).await {
+                // quiet：看一眼、不刷 recency——直接用静默读到的行（判权已在上面，
+                // 读不到的行照样 403 / 404）；缺省响读仍触本行 last_accessed_at
+                let row: anyhow::Result<Option<Memory>> = if p.quiet.unwrap_or(false) {
+                    Ok(Some(quiet))
+                } else {
+                    st.lt.get(&id).await
+                };
+                match row {
                     Ok(Some(m)) => {
                         // 静默读与响读之间行被迁 scope：按响读到的现 scope 复判
                         if let Some(d) = guard.denied(&m.scope, Role::Reader) {
                             return d.rest();
                         }
                         let mut dto = to_dto(&m);
+                        row_access::set_viewer_role(&mut dto, &m.scope, &guard);
+                        if let Err(e) = row_access::set_proposal_applied(&mut dto, &m, &st.lt).await
+                        {
+                            return error_response(e);
+                        }
                         // 目标 quiet 读（不触目标行 recency）；目标行不在、或不在提案
                         // 行的 scope（存量伪造行）都按无置顶位——不为他人的行泄露那 1
                         // bit；非提案行不带键
@@ -1082,6 +1098,12 @@ pub(super) async fn list_memories(
                     );
                 }
             }
+        }
+        // 两个随行键（同一份 guard 快照逐行算角色位；归档提案行逐行读一次版本链判
+        // 已应用——这种行每页通常只有几条）：见 row_access
+        for (dto, m) in dtos.iter_mut().zip(mems.iter()) {
+            row_access::set_viewer_role(dto, &m.scope, &guard);
+            row_access::set_proposal_applied(dto, m, &lt).await?;
         }
         Ok((dtos, total))
     }

@@ -48,7 +48,7 @@ pub(super) async fn export_download(
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<ExportQuery>,
 ) -> Response {
-    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+    if let Some(denied) = crate::auth::export_management_denied(auth.as_deref()) {
         return denied;
     }
     let archive = match archive_kind(q.archive.as_deref()) {

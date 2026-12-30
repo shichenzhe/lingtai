@@ -112,6 +112,16 @@ pub struct MemoryDto {
     /// 行 `pinned` 的快照，目标已删按 `false`。review 面与详情页据此渲染。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proposal_target_pinned: Option<bool>,
+    /// 请求者对该行 scope 的有效角色（`reader` / `writer` / `admin`，与判权同一份
+    /// `role_for`）——**仅 REST 单条读与列表读随行下发**，前端据此出 / 不出动作按钮、
+    /// 不复制角色判定；其余面恒缺席（MCP 两形态同不带，rest 网关不透传）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub viewer_role: Option<String>,
+    /// 归档提案行是否已应用（版本链上有 apply 事务落的保留 reason 快照）——**仅 REST
+    /// 单条读与列表读在「归档 × 带提案指针」的行上携带**，列表页据此出终态标注；其余行
+    /// 缺席，MCP 两形态同不带。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proposal_applied: Option<bool>,
     /// 写入面原子化抽取结果（M102 R4-D1——**仅抽取触发的 add 响应
     /// 序列化**）：本次拆分落库的全部行 id（含响应体本行 = 首条）；
     /// 未触发 = None = wire 形状零漂移（direct/rest 两形态同 schema）。

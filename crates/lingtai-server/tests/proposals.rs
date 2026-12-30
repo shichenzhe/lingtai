@@ -1291,6 +1291,278 @@ async fn get_annotates_proposal_target_pinned() {
     assert_eq!(v["proposal_target_pinned"], false, "目标行不在 → false");
 }
 
+/// 夹具：建 active 目标 → edit 提案，返回提案行 id。
+async fn make_edit_proposal(app: &axum::Router, body: &str) -> String {
+    let t = make_target(app, &format!("{body}的目标正文，长度足够通过校验")).await;
+    let resp = propose_edit(app, &t, &format!("{body}的提案正文，长度足够通过校验")).await;
+    assert_eq!(resp.status(), StatusCode::OK, "夹具：提案应 200");
+    json_body(resp).await["id"].as_str().unwrap().to_string()
+}
+
+/// 列表 DTO 在「归档 × 带提案指针」的行上带 `proposal_applied`（列表页终态标注的
+/// 依据）：已应用的提案行 true、被驳回（未应用）的提案行 false；普通归档行与
+/// 在途（非归档）的提案行不带键。
+#[tokio::test]
+async fn list_annotates_proposal_applied_on_archived_proposal_rows() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 已应用：批准 → 提案行归档、链上恰一条保留 reason 快照
+    let applied = make_edit_proposal(&app, "列表已应用标注验证").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{applied}/status"),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "批准 → 200（已应用）");
+    // 未应用：驳回 → 提案行归档、链上没有应用快照
+    let rejected = make_edit_proposal(&app, "列表未应用标注验证").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{rejected}/status"),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "驳回 → 200（归档、未应用）");
+    // 普通归档行（不带指针）：不带键
+    let plain = make_target(&app, "列表普通归档行的原始正文，长度足够通过校验").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{plain}/status"),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "普通行归档 → 200");
+    // 在途提案行（非归档）：不带键
+    let live = make_edit_proposal(&app, "列表在途提案标注验证").await;
+
+    let rows = json_body(
+        bearer(
+            &app,
+            BOOTSTRAP,
+            "GET",
+            "/api/memories?status=archived&limit=200",
+            "",
+        )
+        .await,
+    )
+    .await;
+    let arr = rows.as_array().unwrap();
+    let row = |id: &str| {
+        arr.iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("行 {id} 应在归档列表"))
+    };
+    assert_eq!(
+        row(&applied)["proposal_applied"],
+        true,
+        "已应用的提案行 → true"
+    );
+    assert_eq!(
+        row(&rejected)["proposal_applied"],
+        false,
+        "未应用的提案行 → false"
+    );
+    assert!(
+        row(&plain).get("proposal_applied").is_none(),
+        "普通归档行不带 proposal_applied 键"
+    );
+    assert!(
+        arr.iter()
+            .filter(|m| m.get("proposal_kind").is_none())
+            .all(|m| m.get("proposal_applied").is_none()),
+        "不带指针的归档行都不带该键"
+    );
+
+    let rows = json_body(
+        bearer(
+            &app,
+            BOOTSTRAP,
+            "GET",
+            "/api/memories?status=pending&limit=200",
+            "",
+        )
+        .await,
+    )
+    .await;
+    let live_row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == live.as_str())
+        .expect("在途提案行在 pending 列表");
+    assert_eq!(live_row["proposal_kind"], "edit", "夹具自证：这确是提案行");
+    assert!(
+        live_row.get("proposal_applied").is_none(),
+        "在途（非归档）的提案行不带该键"
+    );
+}
+
+/// 单条 GET 缺省分支同样在归档提案行上带 `proposal_applied`（已应用 true / 未应用
+/// false），普通行、在途提案行与 `?at=` 历史读不带键。
+#[tokio::test]
+async fn get_annotates_proposal_applied_on_archived_proposal_rows() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let applied = make_edit_proposal(&app, "单条已应用标注验证").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{applied}/status"),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rejected = make_edit_proposal(&app, "单条未应用标注验证").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        &format!("/api/memories/{rejected}/status"),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let live = make_edit_proposal(&app, "单条在途标注验证").await;
+
+    async fn get(app: &axum::Router, id: &str, q: &str) -> serde_json::Value {
+        let resp = bearer(app, BOOTSTRAP, "GET", &format!("/api/memories/{id}{q}"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        json_body(resp).await
+    }
+    let v = get(&app, &applied, "").await;
+    assert_eq!(v["proposal_applied"], true, "已应用的提案行 → true");
+    let v = get(&app, &rejected, "").await;
+    assert_eq!(v["proposal_applied"], false, "未应用的提案行 → false");
+    let v = get(&app, &live, "").await;
+    assert_eq!(v["status"], "pending", "夹具自证：在途");
+    assert!(v.get("proposal_applied").is_none(), "在途提案行不带键");
+    // `?at=` 历史读不带键（终局标注是现状读的投影）
+    let v = get(&app, &applied, "?at=2999-01-01T00:00:00Z").await;
+    assert!(v.get("as_of").is_some(), "as-of 读带 as_of 键");
+    assert!(v.get("proposal_applied").is_none(), "as-of 不带键");
+    assert!(
+        v.get("viewer_role").is_none(),
+        "as-of 也不带角色位（文档明说）"
+    );
+}
+
+/// `GET /api/memories/{id}?quiet=true` 是看一眼、不刷 recency 的读：应答与缺省读同形
+/// （提案行照常回填 `proposal_target_pinned`）、本行 `last_accessed_at` 不动；判权不变（无读权 403、
+/// 不在场 404）；`quiet=false` 与缺省读照旧触；`at` 与 `quiet` 并带以 `at` 为准。
+#[tokio::test]
+async fn get_quiet_reads_the_row_without_touching_recency() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let t = make_target(&app, "静读验证的原始正文，长度足够通过校验").await;
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "PATCH",
+        &format!("/api/memories/{t}"),
+        r#"{"pinned":true}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "置顶 PATCH → 200");
+    let resp = propose_edit(&app, &t, "静读验证的提案修改内容，长度足够通过校验").await;
+    assert_eq!(resp.status(), StatusCode::OK, "提案落库 → 200");
+    let p = json_body(resp).await["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        last_accessed(&lt, &p).await,
+        None,
+        "夹具自证：提案行起初未触 recency"
+    );
+
+    // quiet 读：200、回填键照常在场、不触 recency
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        &format!("/api/memories/{p}?quiet=true"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["id"], p.as_str());
+    assert_eq!(v["proposal_target_pinned"], true, "quiet 读照常回填置顶位");
+    assert_eq!(
+        v["viewer_role"], "admin",
+        "quiet 读与缺省读同形：照常带角色位"
+    );
+    assert_eq!(
+        last_accessed(&lt, &p).await,
+        None,
+        "quiet 读不触本行 last_accessed_at"
+    );
+
+    // quiet=false 显式 = 缺省读：触
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        &format!("/api/memories/{p}?quiet=false"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first = last_accessed(&lt, &p).await;
+    assert!(first.is_some(), "quiet=false 走响读：已触");
+
+    // 缺省读再触一次：前进
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let resp = bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{p}"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let second = last_accessed(&lt, &p).await;
+    assert_ne!(second, first, "缺省读之后 last_accessed_at 前进");
+
+    // 判权不变：quiet 不是绕过判权的通道——无读权 403（且不触）、不在场 404
+    let bob = create_user(&app, BOOTSTRAP, "bob").await;
+    let resp = bearer(
+        &app,
+        &bob,
+        "GET",
+        &format!("/api/memories/{p}?quiet=true"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "无读权 → 403");
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        "/api/memories/01NOSUCHMEMORY00000000?quiet=true",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "不在场 → 404");
+
+    // at 与 quiet 并带：以 at 为准（as-of 应答、不带回填键）
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        &format!("/api/memories/{p}?at=2999-01-01T00:00:00Z&quiet=true"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("as_of").is_some(), "as-of 读带 as_of 键");
+    assert!(
+        v.get("proposal_target_pinned").is_none(),
+        "as-of 不带回填键"
+    );
+}
+
 /// 批 N 四级：status 请求体带 `expected_target_pinned`（知情确认的前置
 /// 条件）——apply 事务内与目标置顶态不符 → 409（提案留 pending、目标不
 /// 动、无 applied 事件）；相符 → 200 应用；不带键在置顶目标上照常应用

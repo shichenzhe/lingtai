@@ -227,6 +227,8 @@ mod tests {
             proposal_kind: None,
             proposal_target: None,
             proposal_target_pinned: None,
+            viewer_role: None,
+            proposal_applied: None,
             extracted_ids: None,
             pinned: false,
         };
@@ -1555,6 +1557,8 @@ mod m92_skill_catalog_tests {
             proposal_kind: None,
             proposal_target: None,
             proposal_target_pinned: None,
+            viewer_role: None,
+            proposal_applied: None,
             extracted_ids: None,
             pinned: false,
         }
@@ -1606,6 +1610,8 @@ mod m96_due_catalog_tests {
             proposal_kind: None,
             proposal_target: None,
             proposal_target_pinned: None,
+            viewer_role: None,
+            proposal_applied: None,
             extracted_ids: None,
             trigger_at: Some(trigger_at.into()),
             fired_at: Some("2026-12-02T00:00:00Z".into()),

@@ -124,6 +124,8 @@ fn dto_serde_roundtrip() {
         proposal_kind: None,
         proposal_target: None,
         proposal_target_pinned: None,
+        viewer_role: None,
+        proposal_applied: None,
         extracted_ids: None,
         pinned: false,
     };
@@ -2990,6 +2992,15 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
         v.get("proposal_target_pinned").is_none(),
         "direct memory_get 不带 proposal_target_pinned: {v}"
     );
+    // 请求者角色位与归档提案行的已应用位同样只属 REST 面：direct 不带
+    assert!(
+        v.get("viewer_role").is_none(),
+        "direct memory_get 不带 viewer_role: {v}"
+    );
+    assert!(
+        v.get("proposal_applied").is_none(),
+        "direct memory_get 不带 proposal_applied: {v}"
+    );
     client.cancel().await.unwrap();
     srv.await.unwrap();
 
@@ -4708,6 +4719,8 @@ fn dto_wire_extracted_ids_additive() {
         proposal_kind: None,
         proposal_target: None,
         proposal_target_pinned: None,
+        viewer_role: None,
+        proposal_applied: None,
         extracted_ids: None,
         pinned: false,
     };

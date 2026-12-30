@@ -140,6 +140,19 @@ pub fn system_management_denied(auth: Option<&AuthContext>) -> Option<Response> 
     management_denied(auth, "system")
 }
 
+/// Webhook 订阅管理权限门（**仅超管**可管订阅——订阅是出站投递的授权数据，
+/// 同 [`acl_management_denied`] 的 v1 简化口径）。无鉴权模式 = 信任态放行；
+/// 鉴权模式非超管 → 403（face="webhooks"）。
+pub fn webhook_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "webhooks")
+}
+
+/// 库级导出下载权限门（**仅超管**可下载全库导出）。无鉴权模式 = 信任态
+/// 放行；鉴权模式非超管 → 403（face="export"）。
+pub fn export_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "export")
+}
+
 /// 管理面权限门公共底座：无身份（无鉴权信任态）放行；超管放行；其余 403
 /// （`{"error":"forbidden for scope <面> as admin"}`——与 scope ACL 的
 /// 403 形状同源）。
@@ -255,19 +268,28 @@ impl ScopeGuard {
         }
     }
 
-    /// 判定：角色不足 → [`Denial`]（Some）；足够或无鉴权态 → None。
-    /// 所需角色按 [`lingtai_store::backend::Role`] 偏序（None < Reader
-    /// < Writer < Admin）以 `>=` 比较。
-    pub fn denied(&self, scope: &str, needed: lingtai_store::backend::Role) -> Option<Denial> {
-        let ctx = self.auth.as_ref()?;
-        if role_for(
+    /// 请求者对 scope 的有效角色——与 [`Self::denied`] 同一份快照、同一个
+    /// [`role_for`]（读面随行下发的角色位据此算，前端不复制判定）；无鉴权
+    /// 信任态恒 Admin（与 `denied` 的恒放行同口径）。
+    pub fn effective_role(&self, scope: &str) -> lingtai_store::backend::Role {
+        let Some(ctx) = self.auth.as_ref() else {
+            return lingtai_store::backend::Role::Admin;
+        };
+        role_for(
             ctx,
             scope,
             &self.acl,
             &self.memberships,
             &self.private_roots,
-        ) >= needed
-        {
+        )
+    }
+
+    /// 判定：角色不足 → [`Denial`]（Some）；足够或无鉴权态 → None。
+    /// 所需角色按 [`lingtai_store::backend::Role`] 偏序（None < Reader
+    /// < Writer < Admin）以 `>=` 比较。
+    pub fn denied(&self, scope: &str, needed: lingtai_store::backend::Role) -> Option<Denial> {
+        self.auth.as_ref()?; // 无鉴权态恒放行
+        if self.effective_role(scope) >= needed {
             None
         } else {
             Some(Denial {
@@ -521,5 +543,80 @@ mod tests {
             role_for(&ctx, "personal:default", &[], &[], &[]),
             Role::Admin
         );
+    }
+
+    /// 有效角色与 denied 同一份快照、同一个 role_for：成员 Writer 对成员根子树是
+    /// Writer（writer 面放、admin 面拒）；本人的 personal 行 Admin、他人的 None；
+    /// 无鉴权信任态恒 Admin 且恒放行；超管恒 Admin。
+    #[test]
+    fn effective_role_shares_the_denied_snapshot() {
+        let guard = ScopeGuard {
+            auth: Some(ctx("carol", false)),
+            acl: Vec::new(),
+            memberships: vec![lingtai_store::backend::TeamMemberRow {
+                team: "team:eng".into(),
+                user: "carol".into(),
+                role: Role::Writer,
+                created_at: String::new(),
+                modified_at: String::new(),
+            }],
+            private_roots: Vec::new(),
+        };
+        assert_eq!(guard.effective_role("team:eng"), Role::Writer);
+        assert_eq!(guard.effective_role("team:eng:lingtai"), Role::Writer);
+        assert!(guard.denied("team:eng", Role::Writer).is_none());
+        assert_eq!(
+            guard.denied("team:eng", Role::Admin).map(|d| d.needed),
+            Some(Role::Admin)
+        );
+        assert_eq!(guard.effective_role("personal:carol"), Role::Admin);
+        assert_eq!(guard.effective_role("personal:alice"), Role::None);
+        assert!(guard.denied("personal:alice", Role::Reader).is_some());
+
+        let trusted = ScopeGuard::trusted();
+        assert_eq!(trusted.effective_role("personal:alice"), Role::Admin);
+        assert!(trusted.denied("personal:alice", Role::Admin).is_none());
+
+        let super_ = ScopeGuard {
+            auth: Some(ctx("root", true)),
+            acl: Vec::new(),
+            memberships: Vec::new(),
+            private_roots: Vec::new(),
+        };
+        assert_eq!(super_.effective_role("personal:alice"), Role::Admin);
+        assert!(super_.denied("team:eng", Role::Admin).is_none());
+    }
+
+    /// webhooks / export 两个管理面各答自己的面名（此前借用 users 族的门、正文写成了
+    /// users）；超管与信任态放行。
+    #[tokio::test]
+    async fn webhook_and_export_management_gates_name_their_own_face() {
+        async fn body_of(resp: Response) -> serde_json::Value {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        let pleb = ctx("bob", false);
+        let resp = webhook_management_denied(Some(&pleb)).expect("普通用户 403");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_of(resp).await,
+            serde_json::json!({"error": "forbidden for scope webhooks as admin"})
+        );
+        let resp = export_management_denied(Some(&pleb)).expect("普通用户 403");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_of(resp).await,
+            serde_json::json!({"error": "forbidden for scope export as admin"})
+        );
+        let root = ctx("root", true);
+        assert!(webhook_management_denied(Some(&root)).is_none(), "超管放行");
+        assert!(export_management_denied(Some(&root)).is_none(), "超管放行");
+        assert!(
+            webhook_management_denied(None).is_none(),
+            "无鉴权信任态放行"
+        );
+        assert!(export_management_denied(None).is_none(), "无鉴权信任态放行");
     }
 }

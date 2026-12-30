@@ -160,6 +160,42 @@ English | [简体中文](frozen-contracts.zh-CN.md)
   `<memory short id> Restored from archive: {from} → {to}`. The generic status
   path still refuses `archived → *` (422). No config key, no migration.
 
+28. **Announced additive keys on the memory read faces, a quiet-read parameter,
+  and a face-name correction in a 403 body** (2026-12-30, the role-presentation
+  and quiet-read batch): (a) additive keys — `GET /api/memories/{id}` (the
+  default branch and `?quiet=true`) and every row of the `GET /api/memories`
+  list carry two more optional keys: `viewer_role` (the requester's effective
+  role on the row's scope — `reader` / `writer` / `admin`, from the same
+  `role_for` and the same guard snapshot as the authorization decision, `admin`
+  always in the unauthenticated trust state; the Web UI shows or hides its
+  action buttons from it and never copies the role decision) and
+  `proposal_applied` (only on archived rows carrying a proposal pointer,
+  boolean — `true` when the version chain holds the reserved-reason snapshot the
+  apply transaction wrote; the same rule as the versions endpoint's structured
+  key; the list page renders its end-state tag from it). The `?at=` history
+  read, PATCH / save / proposal responses, search and the due catalog, and both
+  MCP forms do not carry them (the rest gateway strips them, direct never sets
+  them). (b) `GET /api/memories/{id}?quiet=true` — a look-only quiet read: it
+  does not touch the row's `last_accessed_at` and the response has the same
+  shape as the default read (a proposal row still backfills
+  `proposal_target_pinned`); the authorization order is unchanged (`reader` is
+  judged right after the quiet read; a row that cannot be read still answers
+  403 / 404); with `at` present `at` wins; the parameterless default read still
+  feeds recency. The review page's pre-batch re-read and both pre-confirm
+  re-reads of a live proposal row use it; the MCP gateway form's quiet reads
+  (`MemoryBackend::get_quiet` — `memory_get`'s pre-judge read and
+  `ensure_identity_row`'s role precheck) go through it too (2026-12-30 fix
+  round; they used to delegate to the default aloud read). (c) **Face-name
+  correction in a 403
+  body (handled as a typo fix — it touches the "protocol-layer English is a
+  stable contract" rule, recorded here)**: the 403 body `/api/webhooks*` and
+  `GET /api/export` answered for a non-super-admin used to be
+  `{"error":"forbidden for scope users as admin"}` — the face was misnamed
+  `users`; since 2026-12-30 it is `forbidden for scope webhooks as admin` /
+  `forbidden for scope export as admin`. The decision (super admin only; the
+  unauthenticated trust state passes) and the status code are unchanged; no
+  code in the repository matched on the old sentence.
+
 ## Design rulings that survive on merit (do not undo casually)
 
 1. **No third retrieval road** (real-corpus A/B, frozen v4 devlog library:

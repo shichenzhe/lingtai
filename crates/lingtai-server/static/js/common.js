@@ -103,8 +103,15 @@ export const targetPinnedTag = (m) => m.proposal_kind && m.proposal_target_pinne
   ? `<span class="lt-tag gold" title="${esc(t("rev.pinned.target.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">📌 ${t("rev.pinned.target.tag")}</span> `
   : "";
 
+/* 角色位：服务端按请求者对该行 scope 算好随行下发（行 DTO 的 viewer_role：reader / writer / admin），前端不复制
+   角色判定。canDecide = 裁决类动作（批准 / 禁用 / 恢复 / 回滚）要 admin；canWrite = 编辑 / 置顶要 writer 以上。键缺席
+   （旧服务端、as-of 读、MCP 面的行）= 不判、放行显示，与键出现之前一致；不可见的行不出现在读面上。 */
+export const canDecide = (m) => m?.viewer_role == null || m.viewer_role === "admin";
+export const canWrite = (m) => m?.viewer_role == null || ["writer", "admin"].includes(m.viewer_role);
+
 /* 批准在途提案的知情确认（详情页与审核页共用）：弹框前重取本行——置顶位随
-   本行回填、不触目标行 recency（重取失败沿用加载时的值）；正文点明目标与
+   本行回填、不触目标行 recency（重取失败沿用加载时的值）；这次重取是看一眼的静默读
+   （?quiet=true，应答与缺省读同形、不刷本行 last_accessed_at——它不是一次访问）；正文点明目标与
    置顶态，目标置顶转 danger（置顶行上的提案不自动应用——人工裁决）。回
    { expected, pinned, body, danger, okText }：expected = 请求体要带的前置条件
    键。stale() 为真（重取期间已有弹框开着，或本次点击已被更新的一次取代）
@@ -129,7 +136,7 @@ export async function proposalApproval({ id, m, stale, version, fromList = false
     if (!Array.isArray(vers)) return { failed: true };
     latest = latestVersionOf(vers);
   }
-  const now = await api(`/api/memories/${encodeURIComponent(id)}`).catch(() => null);
+  const now = await api(`/api/memories/${encodeURIComponent(id)}?quiet=true`).catch(() => null);
   if (stale()) return null;
   if (fromList) {
     if (!now) return { failed: true };

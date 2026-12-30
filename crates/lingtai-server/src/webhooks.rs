@@ -2,7 +2,7 @@
 //! 裁定——订阅进表动态增删即刻生效，配置文件只承载调度参数）。
 //! 四路由：POST/GET `/api/webhooks` + PATCH/DELETE `/api/webhooks/{id}`；
 //! 第五路由 POST `/api/webhooks/{id}/replay`（游标回拨补历史）；
-//! 门沿 users 族（`user_management_denied`——多用户形态超管门，单
+//! 门是超管门（`webhook_management_denied`——403 正文的面名 `webhooks`；单
 //! token/无鉴权自然放行）。secret 是**须送达接收方**的 HMAC 共享密钥
 //! （明文行存哈希即无法投递），创建响应唯一一次可见、列表
 //! 脱敏尾 4 位（token_hash「hash 不出门」同精神，脱敏边界在管理面）；
@@ -163,7 +163,7 @@ async fn audit(st: &Arc<AppState>, kind: &str, actor: &str, payload: serde_json:
 /// GET /api/webhooks：全量订阅（id 升序，含 disabled——管理面全量可见，
 /// 调度器自行过滤 enabled）。
 async fn list(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthContext>>) -> Response {
-    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+    if let Some(denied) = crate::auth::webhook_management_denied(auth.as_deref()) {
         return denied;
     }
     match st.lt.store.list_webhooks().await {
@@ -184,7 +184,7 @@ async fn create(
     headers: HeaderMap,
     Json(req): Json<CreateWebhookRequest>,
 ) -> Response {
-    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+    if let Some(denied) = crate::auth::webhook_management_denied(auth.as_deref()) {
         return denied;
     }
     let url = match validate_url(&req.url) {
@@ -251,7 +251,7 @@ async fn update(
     Path(id): Path<String>,
     Json(req): Json<UpdateWebhookRequest>,
 ) -> Response {
-    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+    if let Some(denied) = crate::auth::webhook_management_denied(auth.as_deref()) {
         return denied;
     }
     let url = match req.url.as_deref().map(validate_url) {
@@ -316,7 +316,7 @@ async fn delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+    if let Some(denied) = crate::auth::webhook_management_denied(auth.as_deref()) {
         return denied;
     }
     // 前置读只负责 404 与 audit payload（删除以返回值为准）
@@ -372,7 +372,7 @@ async fn replay(
     Path(id): Path<String>,
     Json(req): Json<ReplayRequest>,
 ) -> Response {
-    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+    if let Some(denied) = crate::auth::webhook_management_denied(auth.as_deref()) {
         return denied;
     }
     // 前置读只负责 404/409 与 audit payload（回拨以 set_webhook_cursor

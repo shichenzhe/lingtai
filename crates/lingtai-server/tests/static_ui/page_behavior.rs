@@ -160,11 +160,11 @@ fn a_revived_applied_proposal_offers_no_approval_on_the_detail_page() {
     );
     assert_eq!(
         detail.matches(
-            "m.status === \"pending\" && !applied ? `<button class=\"lt-btn primary sm\" id=\"btn-approve\">"
+            "m.status === \"pending\" && !applied && canDecide(m) ? `<button class=\"lt-btn primary sm\" id=\"btn-approve\">"
         )
         .count(),
         1,
-        "「批准启用」只对待审且未应用的行出，且只有这一处入口（字面标记：入口改写时同步这里）"
+        "「批准启用」只对待审、未应用且请求者可裁决的行出，且只有这一处入口（字面标记：入口改写时同步这里）"
     );
     // 头部标注：链上有应用快照的行先落终态标注，不落在途那支
     let at = detail
@@ -214,6 +214,148 @@ fn a_revived_applied_proposal_offers_no_approval_on_the_detail_page() {
         review.contains("data-status=\"archived\""),
         "审核队列应有行内「禁用」入口"
     );
+}
+
+/// 动作按钮按请求者的角色出：角色位由服务端随行下发（行 DTO 的 `viewer_role`），前端只认
+/// `common.js` 的 `canDecide` / `canWrite`（键缺席放行显示）、不复制角色判定；按钮不出的位置出一句权限说明，
+/// 列表页标题格读 `proposal_applied` 出终态标注，三处「看一眼」的重取走静默读 `?quiet=true`（行为由浏览器套件验）。
+#[test]
+fn action_buttons_follow_the_server_side_role_bit() {
+    let read = |name: &str| {
+        blank_js_comments(
+            &std::fs::read_to_string(name).unwrap_or_else(|e| panic!("{name} readable: {e}")),
+        )
+    };
+    for (needle, what) in [
+        (
+            "export const canDecide = (m) => m?.viewer_role == null || m.viewer_role === \"admin\";",
+            "裁决要 admin、键缺席放行显示",
+        ),
+        (
+            "export const canWrite = (m) => m?.viewer_role == null || [\"writer\", \"admin\"].includes(m.viewer_role);",
+            "编辑 / 置顶要 writer、键缺席放行显示",
+        ),
+        (
+            "api(`/api/memories/${encodeURIComponent(id)}?quiet=true`)",
+            "弹框前重取本行是静默读（字面标记：改读写法时同步这里）",
+        ),
+    ] {
+        assert!(
+            read("static/js/common.js").contains(needle),
+            "common.js {what}：缺 {needle:?}"
+        );
+    }
+    for (needle, what) in [
+        ("const write = canWrite(m);", "编辑 / 置顶按 canWrite"),
+        (
+            "${write ? `<button class=\"lt-btn primary sm\" id=\"btn-edit\">",
+            "编辑按钮随 write 出",
+        ),
+        (
+            "${m.status === \"active\" && canDecide(m) ? `<button class=\"lt-btn danger sm\" id=\"btn-archive\">",
+            "禁用按 canDecide",
+        ),
+        (
+            "${restorable && canDecide(m) ? `<button class=\"lt-btn primary sm\" id=\"btn-restore\">",
+            "恢复按 canDecide",
+        ),
+        (
+            "${rollbackOffered(v, applied) && canDecide(m) ? `<button class=\"lt-btn sm danger-ghost\" data-rb=",
+            "回滚按 canDecide",
+        ),
+        (
+            "data-role-note=\"decide\">${t(\"mem.role.decide.note\")}",
+            "裁决按钮不出的位置出权限说明",
+        ),
+        (
+            "|| vers.some((v) => rollbackOffered(v, applied));",
+            "版本链里会被收起的回滚入口也算裁决说明的出场条件",
+        ),
+        (
+            "data-role-note=\"write\">${t(\"mem.role.write.note\")}",
+            "编辑 / 置顶不出的位置出权限说明",
+        ),
+        (
+            "if (be) be.onclick = openEdit;",
+            "编辑按钮可能不在场——接线带判空",
+        ),
+    ] {
+        assert!(
+            read("static/js/memory-detail.js").contains(needle),
+            "memory-detail.js {what}：缺 {needle:?}"
+        );
+    }
+    for (needle, what) in [
+        (
+            "${canDecide(m) ? \"\" : ` disabled title=\"${t(\"rev.role.decide.note\")}\"`}",
+            "不可裁决的行的勾选框 disabled",
+        ),
+        (
+            "${canDecide(m)\n            ? `<button class=\"lt-btn sm primary\" data-status=\"active\"",
+            "行内裁决按钮按 canDecide（字面标记：改写时同步这里）",
+        ),
+        (
+            "if (canDecide(m)) state.selected.add(m.id);",
+            "全选只选可裁决的行",
+        ),
+        (
+            "${state.selected.size && decidableSelected && !state.batchBusy && !state.batchSending ?",
+            "批量按钮叠加可裁决条数（既有条件不回退）",
+        ),
+        (
+            "data-role-note=\"decide\">${t(\"rev.role.decide.note\")}",
+            "行内裁决不出的位置出权限说明",
+        ),
+        (
+            "api(`/api/memories/${encodeURIComponent(id)}?quiet=true`).then((m) => [id, m], (e) => [id, e])",
+            "批量前重取别页行是静默读",
+        ),
+        (
+            "now: await api(`/api/memories/${encodeURIComponent(m.id)}?quiet=true`)",
+            "批量面读完链重取本行是静默读",
+        ),
+    ] {
+        assert!(
+            read("static/js/review.js").contains(needle),
+            "review.js {what}：缺 {needle:?}"
+        );
+    }
+    for (needle, what) in [
+        (
+            "white-space:nowrap\">${canWrite(m)", // 条件起头（按钮与锁定说明二选一，字面标记：改写时同步这里）
+            "置顶键按 canWrite 出",
+        ),
+        (
+            "? `<button class=\"lt-btn sm${m.pinned ? \" primary\" : \"\"}\" data-pin=\"${esc(m.id)}\"",
+            "置顶键的模板跟在 canWrite 之后",
+        ),
+        (
+            "${isLiveProposal(m) ? proposalTag(m) : \"\"}${proposalEndTag(m, m.proposal_applied ?? null)}",
+            "标题格按 DTO 的 proposal_applied 出终态标注",
+        ),
+    ] {
+        assert!(
+            read("static/js/memories.js").contains(needle),
+            "memories.js {what}：缺 {needle:?}"
+        );
+    }
+    let i18n = i18n_src();
+    for key in [
+        "mem.role.decide.note",
+        "mem.role.write.note",
+        "mem.role.pin.note",
+        "rev.role.decide.note",
+    ] {
+        assert_eq!(
+            i18n.matches(&format!("\"{key}\":")).count(),
+            2,
+            "i18n 缺双语键 {key}"
+        );
+    }
+    // 说明点明「需要管理员」——读者看得出是权限不够，不是功能没了
+    assert!(i18n.contains("\"rev.role.decide.note\": \"需要管理员权限\""));
+    assert!(i18n.contains("\"rev.role.decide.note\": \"Admin role required\""));
+    assert!(i18n.contains("需要管理员权限：批准 / 禁用 / 恢复 / 回滚"));
 }
 
 /// 详情页两个带前置条件入口的令牌（规格 2026-12-23-rollback-precondition §二-6）：版本链的「回滚到此版」经

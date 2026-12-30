@@ -32,9 +32,10 @@ pub mod oauth;
 pub use context::{AuthContext, MemIdentity};
 pub use credentials::{constant_time_eq, generate_user_token, sha256_hex};
 pub use guard::{
-    Denial, ScopeGuard, acl_management_denied, audit_management_denied, forbidden, is_privileged,
-    project_management_denied, role_for, scope_meta_management_denied, system_management_denied,
-    team_management_denied, user_management_denied,
+    Denial, ScopeGuard, acl_management_denied, audit_management_denied, export_management_denied,
+    forbidden, is_privileged, project_management_denied, role_for, scope_meta_management_denied,
+    system_management_denied, team_management_denied, user_management_denied,
+    webhook_management_denied,
 };
 pub use identities::{AuthIdentities, SUPER_USER, valid_username};
 pub use jwt::{b64url_decode, hmac_sha256, verify_jwt};

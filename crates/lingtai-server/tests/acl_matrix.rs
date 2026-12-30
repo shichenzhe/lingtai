@@ -2270,3 +2270,160 @@ async fn m96_due_prefix_scope_row_view_filters_subtree_rows() {
         "owner 前缀全子树可见（fired_at 升序）：{got:?}"
     );
 }
+
+// ---- 角色位随行下发：前端据此出 / 不出动作按钮，不复制角色判定 ----
+
+/// 记忆 DTO 的 `viewer_role`（请求者对该行 scope 的有效角色）：成员 Writer 对 team 行
+/// 的单条读与列表读同值 `writer`（列表逐行算、同一份 guard 快照）；兜底 Reader 与 ACL 行的
+/// Reader 都是 `reader`（ACL 行先于成员默认）；本人的 personal 行与各超管态恒 `admin`。
+#[tokio::test]
+async fn viewer_role_is_projected_on_single_and_list_reads() {
+    let dir = DataDir::new();
+    let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
+    lt.store
+        .upsert_team_member("team:eng", "carol", Role::Writer)
+        .await
+        .unwrap();
+    let team_id = seed_mem(
+        &lt,
+        "team:eng",
+        "角色位成员行正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+    let own_id = seed_mem(
+        &lt,
+        "personal:carol",
+        "角色位本人行正文，内容互异以稳定词法",
+        MemoryStatus::Active,
+    )
+    .await;
+    let carol = create_user_via_api(&app, BOOTSTRAP, "carol", false).await;
+    let root = create_user_via_api(&app, BOOTSTRAP, "root", true).await;
+    async fn get_json(app: &axum::Router, tok: &str, uri: &str) -> serde_json::Value {
+        let resp = req(app, "GET", uri, &auth(tok), "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+        serde_json::from_str(&body_string(resp).await).unwrap()
+    }
+
+    // 成员 Writer：单条读 → writer；本人的 personal 行 → admin
+    let v = get_json(&app, &carol, &format!("/api/memories/{team_id}")).await;
+    assert_eq!(v["viewer_role"], "writer", "成员 Writer 对 team 行的单条读");
+    let v = get_json(&app, &carol, &format!("/api/memories/{own_id}")).await;
+    assert_eq!(v["viewer_role"], "admin", "本人的 personal 行 → admin");
+
+    // 列表读逐行同值（带 scope 的列表——行全在 team:eng）
+    let v = get_json(&app, &carol, "/api/memories?scope=team:eng").await;
+    let rows = v.as_array().expect("列表应答是数组");
+    assert!(!rows.is_empty(), "team:eng 列表非空（已直落一行）");
+    assert!(
+        rows.iter().all(|m| m["viewer_role"] == "writer"),
+        "列表逐行同值：{rows:?}"
+    );
+
+    // 兜底 Reader（第 5 层：共享 scope 对任何已认证用户 reader）：非成员的 bob 对 team 行
+    // 的单条读与列表行都是 reader（Role::as_str 的 reader 档）
+    let bob = create_user_via_api(&app, BOOTSTRAP, "bob", false).await;
+    let v = get_json(&app, &bob, &format!("/api/memories/{team_id}")).await;
+    assert_eq!(v["viewer_role"], "reader", "兜底 Reader 对 team 行的单条读");
+    let v = get_json(&app, &bob, "/api/memories?scope=team:eng").await;
+    let rows = v.as_array().expect("列表应答是数组");
+    assert!(!rows.is_empty(), "兜底 Reader 看得见 team:eng 列表");
+    assert!(
+        rows.iter().all(|m| m["viewer_role"] == "reader"),
+        "兜底 Reader 的列表逐行 reader：{rows:?}"
+    );
+
+    // ACL 行角色先于成员默认：dana 既是 team:eng 的成员 Writer、又有 ACL Reader 行 → reader
+    lt.store
+        .set_acl("team:eng", "dana", Role::Reader)
+        .await
+        .unwrap();
+    lt.store
+        .upsert_team_member("team:eng", "dana", Role::Writer)
+        .await
+        .unwrap();
+    let dana = create_user_via_api(&app, BOOTSTRAP, "dana", false).await;
+    let v = get_json(&app, &dana, &format!("/api/memories/{team_id}")).await;
+    assert_eq!(v["viewer_role"], "reader", "ACL 行角色先于成员默认");
+    let v = get_json(&app, &dana, "/api/memories?scope=team:eng").await;
+    let rows = v.as_array().expect("列表应答是数组");
+    assert!(
+        !rows.is_empty() && rows.iter().all(|m| m["viewer_role"] == "reader"),
+        "ACL 行角色的列表逐行同值：{rows:?}"
+    );
+
+    // 超管：单条与列表恒 admin
+    let v = get_json(&app, &root, &format!("/api/memories/{team_id}")).await;
+    assert_eq!(v["viewer_role"], "admin", "超管单条读");
+    let v = get_json(&app, &root, "/api/memories?scope=team:eng").await;
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["viewer_role"] == "admin"),
+        "超管列表读恒 admin"
+    );
+
+    // 同一数据面另挂两个 router：单 token 超管 / 无鉴权信任态——都恒 admin
+    let state = AppState {
+        system_config: Default::default(),
+        lt: Arc::clone(&lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        mcp: MemServer {
+            backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    let single = build_router_with_auth(state, Some("tok-viewer".into()));
+    let resp = req(
+        &single,
+        "GET",
+        &format!("/api/memories/{team_id}"),
+        &auth("tok-viewer"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["viewer_role"], "admin", "单 token 超管恒 admin");
+
+    let state = AppState {
+        system_config: Default::default(),
+        lt: Arc::clone(&lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        mcp: MemServer {
+            backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    let noauth = build_router(state);
+    let resp = req(&noauth, "GET", &format!("/api/memories/{team_id}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["viewer_role"], "admin", "无鉴权信任态恒 admin");
+    let resp = req(&noauth, "GET", "/api/memories?scope=team:eng", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["viewer_role"] == "admin"),
+        "无鉴权信任态列表读恒 admin"
+    );
+}

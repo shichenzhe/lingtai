@@ -2,8 +2,8 @@
 // 数据面：GET /api/memories?type&status&scope&order&limit&offset&include_expired&pinned
 //        + /api/scope-facets（R7-I① scope 下拉单源）+ X-Total-Count（R7-I②）
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
-//        置顶开关：PATCH /api/memories/{id} body {pinned}
-import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, loadView, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions, refetchOnReturn } from "./common.js";
+//        置顶开关：PATCH /api/memories/{id} body {pinned}（行内开关按请求者角色出——角色位随行下发，见 common.js canWrite）
+import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, loadView, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions, canWrite, isLiveProposal, proposalTag, proposalEndTag, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -238,9 +238,11 @@ function render() {
         ${sortable("created_at", t("mem.h.created"))}${sortable("modified_at", t("mem.h.modified"))}<th>${t("mem.h.occurred")}</th></tr></thead>
       <tbody>${state.rows.map((m) => `
         <tr class="rowlink" data-x="${esc(m.id)}" title="${t("mem.rowdetail")}">
-          <td style="white-space:nowrap"><button class="lt-btn sm${m.pinned ? " primary" : ""}" data-pin="${esc(m.id)}" title="${m.pinned ? t("mem.pin.tip.on") : t("mem.pin.tip.off")}">📌</button></td>
+          <td style="white-space:nowrap">${canWrite(m)
+            ? `<button class="lt-btn sm${m.pinned ? " primary" : ""}" data-pin="${esc(m.id)}" title="${m.pinned ? t("mem.pin.tip.on") : t("mem.pin.tip.off")}">📌</button>`
+            : `<span class="text-body-3" data-pin-locked title="${t("mem.role.pin.note")}">🔒</span>`}</td>
           <td class="strong" style="max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
-            ${esc(m.title?.trim() || (m.body ?? "").slice(0, 46)) || t("mem.untitled")}</td>
+            ${isLiveProposal(m) ? proposalTag(m) : ""}${proposalEndTag(m, m.proposal_applied ?? null)}${esc(m.title?.trim() || (m.body ?? "").slice(0, 46)) || t("mem.untitled")}</td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
           <td>${scopeHtml(m.scope)}</td>
           <td>${STATUS_TAG[m.status] ?? esc(m.status)}</td>
