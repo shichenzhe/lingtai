@@ -1107,6 +1107,18 @@ async function main() {
         const t0 = Date.now();
         const run = await runSuite({ ...common, filter: plans[suite] ?? null });
         for (const r of run.results) results.push({ suite, ...r });
+        // 逐套件读数——不带筛选的全量趟也打：断言数、红数、起跑时刻、墙钟，另列最慢的三个单元（total 含台内场景）
+        const slow = run.units
+          .filter((u) => u.total > 0)
+          .sort((a, b) => b.total - a.total)
+          .slice(0, 3)
+          .map((u) => `${u.id} ${seconds(u.total)} 秒`);
+        console.log(
+          `== [${FORM_LABEL[form]}] ${SUITE_LABEL[suite]}读数：断言 ${run.results.length} 条、红 ${run.results.filter((r) => !r.ok).length} 条，` +
+            `起 ${new Date(t0).toLocaleTimeString("zh-CN", { hour12: false })}，墙钟 ${seconds(Date.now() - t0)} 秒` +
+            (slow.length ? `；最慢 ${slow.join("、")}` : "") +
+            " ==",
+        );
         if (plans[suite]) {
           const p = plans[suite];
           const ran = run.results.map((r) => r.name);

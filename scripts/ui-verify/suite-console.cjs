@@ -29,11 +29,13 @@ const dialogShape = (page, sel) =>
 module.exports = async (ctx) => {
   const { browser, base, boot, shots, check, newPage, api, allow4xx, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, scene } = ctx;
 
-  /** 登录后的页面：?token= 换 cookie，再等指定元素出现。 */
+  /** 登录后的页面：?token= 换 cookie，再等指定元素出现。落地页一出来先等它的请求落定再导航走——建文档时并行发出的读（身份探测、
+   *  角标）还在途就被导航中止，会记成 reqfail；等不到上限也照常往下走。 */
   const openApp = async (key, url, waitSel) => {
     const page = await newPage(browser, key);
     await page.goto(base + `/?token=${boot}`);
     await page.waitForSelector(".lt-sider nav");
+    await drain(page);
     await page.goto(base + url);
     if (waitSel) await page.waitForSelector(waitSel, { timeout: 15000 });
     return page;
@@ -1388,6 +1390,7 @@ module.exports = async (ctx) => {
     await page.reload();
     await page.waitForSelector(".team-block");
     await settled();
+    await drain(page); // 与主读并行的 /api/projects、/api/users 读可能还在途：落定之后再读画面、撤路由
     const broke = await page.evaluate(() => ({
       text: document.getElementById("page-body").textContent.replace(/\s+/g, " "),
       retry: !!document.querySelector('#page-body [data-act="retry"]'),
@@ -1414,9 +1417,10 @@ module.exports = async (ctx) => {
     const p2 = await newPage(browser, "console-teams-plain");
     await p2.goto(base + `/?token=${plain.json.token}`);
     await p2.waitForSelector(".lt-sider nav");
+    await drain(p2);
     await p2.goto(base + "/app/teams");
     await p2.waitForFunction(() => !document.querySelector("#page-body .lt-spinmask"), null, { timeout: 10000 });
-    await sleep(300);
+    await drain(p2); // 三条读都答 403：先落地的那条就出了空态，其余的可能还在途——落定之后再读画面、撤白名单
     const forbidden = await p2.evaluate(() => ({
       text: document.getElementById("page-body").textContent.replace(/\s+/g, " "),
       spin: document.querySelectorAll("#page-body .lt-spinmask").length,

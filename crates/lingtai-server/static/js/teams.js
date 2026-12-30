@@ -8,22 +8,25 @@
 // 代码建后不可改，名称用于界面显示；成员增删按人逐条请求，批量 = 并发 + 汇总。
 // 渲染分区：左栏清单 / 右栏信息卡 / 面板各自重画，表格只换行——勾选、筛选、
 // 记忆数补齐都不重建正在操作的控件（焦点与未提交的输入不丢）。网址记当前
-// 团队与页签（#team:<代码>/<页签>），可直达、刷新不丢。
-import { $, api, apiMeta, esc, init, message, confirmAction, busy, modalForm, fieldTaken, loadScopeNames, rememberProjects, rememberTeams, rememberUsers, userLabel, relAt } from "./common.js";
+// 团队与页签（#team:<代码>/<页签>），可直达、刷新不丢。加载经 common.js 的
+// 共用加载助手（过期保护、首载失败出块 + 横幅、回到本页的后台重验）。
+import { $, api, apiMeta, esc, init, message, confirmAction, busy, modalForm, fieldTaken, loadScopeNames, rememberProjects, rememberTeams, rememberUsers, userLabel, relAt, refetchOnReturn } from "./common.js";
 import { t, lang } from "./i18n.js";
 
 const state = {
   teams: [], projects: [], users: [], members: [], counts: {},
   team: null, tab: "members", selected: new Set(),
-  loading: true, painted: false, loadError: null, membersReady: false, membersError: "",
+  loading: true, painted: false, loadError: null, membersReady: false, membersError: "", membersTeam: null,
   mFilter: { q: "", role: "" }, pFilter: { q: "" }, noteOpen: false,
 };
 const app = init({
   active: "/app/teams", area: t("nav.group.admin"), crumb: t("nav.teams"),
   title: t("nav.teams"), sub: t("team.page.sub"),
 });
-const { banner, guard } = app;
+const { banner, guard, load } = app;
 const hideBanner = () => { $("lt-alert").style.display = "none"; };
+// 首次加载失败（成功加载过之前）：出失败块。重取失败时 loadError 照样记着——旧内容留屏，原因在横幅里
+const firstLoadFailed = () => !!state.loadError && state.loaded !== true;
 
 const enc = encodeURIComponent;
 const codeOf = (scope) => String(scope ?? "").replace(/^[a-z]+:/, "");
@@ -102,22 +105,26 @@ function writeHash() {
 
 /* ---------- 数据 ---------- */
 
-async function fetchLists() {
+// 三份清单并行取，只返回结果、不写 state——过期保护由加载助手按返回值做；signal 透传给它这次发出的读
+// （名称表页面生存期只取一次，不传：中止它的读会让它永久落空）。remember* 的副作用照旧
+async function fetchLists(signal) {
   const [teams, projects, users] = await Promise.all([
-    api("/api/teams"), api("/api/projects"), api("/api/users").catch(() => []), loadScopeNames(),
+    api("/api/teams", { signal }), api("/api/projects", { signal }), api("/api/users", { signal }).catch(() => []), loadScopeNames(),
   ]);
-  // 按显示名排序（缺名回落代码）——用各自行的名称，新建或改名后立即归位
-  state.teams = [...teams].sort((a, b) =>
-    (a.name || codeOf(a.team)).localeCompare(b.name || codeOf(b.team), "zh"));
-  state.projects = projects;
-  state.users = users;
   rememberTeams(teams);
   rememberProjects(projects);
   rememberUsers(users);
+  // 按显示名排序（缺名回落代码）——用各自行的名称，新建或改名后立即归位
+  return {
+    teams: [...teams].sort((a, b) => (a.name || codeOf(a.team)).localeCompare(b.name || codeOf(b.team), "zh")),
+    projects,
+    users,
+  };
 }
 
 // 成员清单：请求序号把关——快速连点团队时先发后到的响应直接丢弃。keep =
-// 留下仍在团队的勾选（增删改后不清空选集）
+// 留下仍在团队的勾选（增删改后不清空选集）。membersTeam 记这份清单属于哪个
+// 团队——换了团队而新清单还没取回时面板先出骨架，不拿上一个团队的成员顶着
 let membersSeq = 0;
 async function loadMembers({ keep = false } = {}) {
   const team = state.team;
@@ -127,7 +134,7 @@ async function loadMembers({ keep = false } = {}) {
   state.members = [];
   state.membersError = "";
   state.membersReady = false;
-  if (!team || isUnassigned()) return true;
+  if (!team || isUnassigned()) { state.membersTeam = team; return true; }
   try {
     const rows = await api(`/api/teams/${enc(team)}/members`);
     if (seq !== membersSeq) return false;
@@ -137,31 +144,56 @@ async function loadMembers({ keep = false } = {}) {
     state.membersError = e.message;
   }
   state.membersReady = true;
+  state.membersTeam = team;
   if (keep) for (const m of state.members) if (prev.has(m.user)) state.selected.add(m.user);
   return true;
 }
 
-// 首屏与增删改后的数据重取。fromUrl = 以网址片段为准选中（首屏与重试）；
-// 否则沿用当前选中，被删掉的团队回落到首个
-async function reload({ fromUrl = false } = {}) {
-  try {
-    await fetchLists();
-  } catch (e) {
-    state.loading = false;
-    if (state.painted) banner(e.message);
-    else { state.loadError = e; renderAll(); }
-    return false;
+// 新建团队之后要当场选中的那一个：清单落地时在 reload 的取数回调里兑现、落地之后清掉
+let wantedTeam = null;
+
+// 首屏与增删改后的数据重取，经共用加载助手（过期保护、被顶掉的读中止、首载失败出块 + 横幅、回到本页的后台重验都在助手里）：
+// fromUrl = 以网址片段为准选中（首屏与重试），否则沿用当前选中、被删掉的团队回落到首个；background = 登记助手传来的——
+// 后台落地没有调用方替它补读记忆数，这里补。清单落地之后（含后台重验没变的那一次）再取一次成员清单——回到本页时成员也是
+// 新的；成员页签上成员有变才重画面板（项目页签的面板不依赖成员）。回 true = 清单落地（没变的后台重验也算），调用方按成功走
+async function reload({ fromUrl = false, background = false } = {}) {
+  // 这次取数定下的当前团队与页签留在本加载函数的局部量里，落地重画之前由传给助手的渲染函数写回。回调不直接写 state——
+  // 「没变」与让路的那两次不重画，回调写了 state 就会对不上画面（让路那一次：当前团队已被别处删掉时屏上还是它、state 里
+  // 已换成回落的那一个，随后按屏上操作会打到别的团队上）
+  let sel = null;
+  const render = () => {
+    if (sel) { state.team = sel.team; state.tab = sel.tab; }
+    renderAll();
+  };
+  const landed = await load(state, render, async (signal) => {
+    const lists = await fetchLists(signal);
+    // 当前团队与页签是用户的选择、不是数据，在这里就地算定（同一个同步段里读 state.team、算；读与写之间用户切不了团队；被顶掉
+    // 的那次算过的值随更新的那一次重算）。不进返回值：助手拿返回值的 JSON 判「数据没变」，切过团队 / 页签之后再回到本页
+    // 不该被判成「变了」而重画。wantedTeam（新建之后当场选中）在这里兑现——提前写 state.team 的话，重取入口那次重渲染时清单里还没有它
+    const has = (scope) => lists.teams.some((x) => x.team === scope);
+    let team = state.team;
+    let tab = state.tab;
+    if (wantedTeam && has(wantedTeam)) team = wantedTeam;
+    else {
+      const h = fromUrl ? readHash() : null;
+      if (h && (h.team === UNASSIGNED || has(h.team))) {
+        team = h.team;
+        if (TABS.includes(h.tab)) tab = h.tab;
+      }
+    }
+    if (team !== UNASSIGNED && !has(team)) team = lists.teams[0]?.team ?? UNASSIGNED;
+    if (team === UNASSIGNED) tab = "projects";
+    sel = { team, tab };
+    return lists;
+  });
+  if (landed !== true && landed !== "same") return false;
+  wantedTeam = null;
+  const seen = JSON.stringify([state.members, state.membersError, state.membersTeam, state.membersReady]);
+  if (!(await loadMembers({ keep: !fromUrl }))) return true; // 被更新的一次成员读取顶掉：那一次落地后自己重画
+  if (state.tab === "members" && seen !== JSON.stringify([state.members, state.membersError, state.membersTeam, state.membersReady])) {
+    renderPanel();
   }
-  state.loadError = null;
-  const h = fromUrl ? readHash() : null;
-  if (h && (h.team === UNASSIGNED || teamRow(h.team))) {
-    state.team = h.team;
-    if (TABS.includes(h.tab)) state.tab = h.tab;
-  }
-  if (!isUnassigned() && !curTeam()) state.team = state.teams[0]?.team ?? UNASSIGNED;
-  if (isUnassigned()) state.tab = "projects";
-  state.loading = false;
-  await loadMembers({ keep: !fromUrl });
+  if (background) loadCounts();
   return true;
 }
 
@@ -225,18 +257,19 @@ function report(results, done, partial) {
 
 /* ---------- 骨架 ---------- */
 
-// 整页：骨架 / 加载失败空态 / 左栏 + 右栏。首次出骨架时先铺两栏的壳
+// 整页：骨架 / 首次加载失败的失败块 / 左栏 + 右栏。首次出骨架时先铺两栏的壳
 function renderAll() {
   if (state.loading) {
     app.body.innerHTML = `<div class="team-grid"><div>${spinCard()}</div><div>${spinCard()}</div></div>`;
     state.painted = false;
     return;
   }
-  if (state.loadError) {
+  // 失败块：403 是按页的管理语义文案；其余失败用共用键，原因在横幅里（与其余页面一致）——「通用键与按页 403 文案」的分工
+  if (firstLoadFailed()) {
     const forbidden = state.loadError.status === 403;
     app.body.innerHTML = `<div class="lt-card"><div class="lt-card-body">${BLOCK(
-      forbidden ? t("team.load.forbidden") : t("team.load.failed"),
-      forbidden ? "" : t("api.opfail", { msg: esc(state.loadError.message) }),
+      forbidden ? t("team.load.forbidden") : t("common.loadfail"),
+      "",
       forbidden ? "" : RETRY("retry"),
     )}</div></div>`;
     state.painted = false;
@@ -344,11 +377,12 @@ function syncNoteClamp() {
   note.classList.toggle("clamped", !state.noteOpen);
 }
 
-// 面板：成员页签要等成员清单到位（期间先出骨架）；项目数据随清单已在内存
+// 面板：成员页签要等当前团队的成员清单到位（期间先出骨架——换了团队而新清单还没取回也算）；
+// 项目数据随清单已在内存
 function renderPanel() {
   const panel = $("panel");
   if (!panel) return;
-  if (state.tab === "members" && !state.membersReady) {
+  if (state.tab === "members" && (!state.membersReady || state.membersTeam !== state.team)) {
     panel.innerHTML = spinCard();
     return;
   }
@@ -357,7 +391,7 @@ function renderPanel() {
 }
 
 function switchTeam(team) {
-  if (team === state.team || state.loading || state.loadError) return Promise.resolve();
+  if (team === state.team || state.loading || firstLoadFailed()) return Promise.resolve();
   state.team = team;
   if (isUnassigned()) state.tab = "projects";
   state.noteOpen = false;
@@ -722,9 +756,10 @@ function openTeamForm(row) {
             method: "PUT", body: JSON.stringify({ name: v.name.trim(), visibility: v.visibility, note: v.note.trim() }),
           });
         } catch (e) {
-          // 页面不知道的内部项目（别处刚建）：先把清单读回来才叫得出名字
+          // 页面不知道的内部项目（别处刚建）：先把清单读回来才叫得出名字（弹框开着，不经加载助手——读回来直接并入）
           if (!Array.isArray(e.body?.violations)) throw e;
-          await fetchLists().catch(() => {});
+          const lists = await fetchLists().catch(() => null);
+          if (lists) Object.assign(state, lists);
           h.setFieldError("visibility", ceiling(e.body.violations.map((x) => x.project)));
           renderAll();
           return;
@@ -735,7 +770,8 @@ function openTeamForm(row) {
           method: "POST",
           body: JSON.stringify({ code: v.code.trim(), name: v.name.trim(), visibility: v.visibility, note: v.note.trim() }),
         });
-        state.team = r.team;
+        // 当场选中：留给清单落地时兑现（见 wantedTeam）
+        wantedTeam = r.team;
         message(t("team.new.done", { name: esc(v.name.trim()) }));
       }
       h.close();
@@ -764,7 +800,7 @@ async function deleteTeam(row, btn) {
         throw e;
       }
       message(t("team.del.done"));
-      state.team = null;
+      // 不预置 state.team：清单落地时「被删掉的团队回落到首个」自会换掉它（预置成空会让重取入口那次重渲染没有当前团队）
       await refresh();
     });
   } finally {
@@ -804,11 +840,8 @@ async function run(b) {
   if (b.dataset.detach !== undefined) return detachProject(b.dataset.detach, b);
   if (b.dataset.delp !== undefined) return deleteProject(b.dataset.delp, b);
   if (b.dataset.act === "retry") {
-    state.loading = true;
-    state.loadError = null;
-    renderAll();
-    if (await reload({ fromUrl: true })) renderAll();
-    return loadCounts();
+    if (await reload({ fromUrl: true })) return loadCounts();
+    return;
   }
   if (b.dataset.act === "retry-members") {
     if (await loadMembers({ keep: true })) renderPanel();
@@ -870,8 +903,8 @@ app.body.addEventListener("submit", (ev) => {
 });
 
 async function start() {
-  if (await reload({ fromUrl: true })) renderAll();
-  return loadCounts();
+  if (await reload({ fromUrl: true })) return loadCounts();
 }
 renderAll(); // 先出骨架，数据到位后分区重画
 start();
+refetchOnReturn(reload); // 回到本页（bfcache 恢复 / 切回标签页 / 网络恢复）时重验：走后台——没成功加载过的页面照首载分支重跑，见 common.js

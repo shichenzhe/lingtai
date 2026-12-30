@@ -725,6 +725,9 @@ fn teams_page_structural_markers() {
         "writeHash",
         "readHash",
         r#"hidden>${t("team.filter.clear")}"#,
+        // 首次加载失败的失败块：403 是按页的管理语义文案，其余失败用共用键（原因在横幅里）——通用键与按页 403 文案的分工
+        r#"forbidden ? t("team.load.forbidden") : t("common.loadfail"),"#,
+        "const firstLoadFailed = () => !!state.loadError && state.loaded !== true;",
     ] {
         assert!(teams.contains(marker), "teams.js 缺标记 {marker:?}");
     }
@@ -754,7 +757,6 @@ fn teams_page_structural_markers() {
         "team.unassigned.summary",
         "team.unassigned.empty",
         "team.load.forbidden",
-        "team.load.failed",
         "team.members.loadfail",
         "team.members.type.ph",
         "team.filter.clear",

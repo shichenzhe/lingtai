@@ -848,6 +848,112 @@ module.exports = async (ctx) => {
           && !after.refetch && !after.inert && after.busy === null && after.rows === before.rows && after.banner === "none",
         JSON.stringify({ ready, quiet, held, gets: gets.n, markedBefore, during, markedDuring, stillMarked, after }));
     });
+    // 团队页接上共用加载助手之后的同一条：合成恢复起一次后台重验——主读（/api/teams）扣住期间两栏都在、没有遮罩、不置 inert；
+    // 放行之后数据没变：左栏 / 信息卡 / 面板都没有重画（打过的标记还在）、当前团队与页签保留、没有横幅；清单落地之后成员清单
+    // 与记忆数各重取一次（回到本页时它们也是新的）。修前团队页没登记 refetchOnReturn：恢复不起重读（held 为假）。夹具经接口建
+    // 两个团队（选中的不是首个——重验后回落到首个会被看出来）、一个归属项目与一名成员；页面登录的是 root（超管）
+    await scene("teams-restore", [], async () => {
+      const must = (r, what) => { if (r.status >= 300) throw new Error(`seed failed ${what} ${r.status} ${r.text}`); };
+      for (const code of ["alpha", "zeta"]) {
+        must(await api("/api/teams", { method: "POST", body: JSON.stringify({ code, name: `重验团队 ${code}` }) }), `team ${code}`);
+      }
+      must(await api("/api/projects", { method: "POST", body: JSON.stringify({ code: "rstp", name: "重验项目", teams: ["team:zeta"] }) }), "project");
+      must(await api("/api/teams/team%3Azeta/members/bob", { method: "PUT", body: JSON.stringify({ role: "reader" }) }), "member");
+      await lpage.goto(base + "/app/teams");
+      const ready = await lpage.waitForFunction(() => !!document.querySelector('.lt-teamlist [data-team="team:zeta"]'), null, { timeout: 15000 }).then(() => true, () => false);
+      // 选中不在首位的团队、切到「项目」页签：重验之后团队与页签都该原样保留
+      await lpage.click('.lt-teamlist [data-team="team:zeta"]');
+      await lpage.waitForFunction(() => document.getElementById("team-info")?.textContent.includes("team:zeta"), null, { timeout: 8000 });
+      await lpage.click('.lt-tabs [data-tab="projects"]');
+      await lpage.waitForFunction(() => document.querySelector('.lt-tabs [data-tab="projects"]')?.getAttribute("aria-selected") === "true", null, { timeout: 8000 });
+      await drain(lpage);
+      const teamView = () => lpage.evaluate(() => ({
+        team: document.querySelector(".lt-teamlist button.active")?.dataset.team ?? "",
+        tab: document.querySelector(".lt-tabs .active")?.dataset.tab ?? "",
+        hash: location.hash,
+        panel: !!document.getElementById("panel"),
+        rows: document.querySelectorAll("#panel tbody tr").length,
+      }));
+      const before = { ...(await lv(lpage)), ...(await teamView()) };
+      const SIDE = ".lt-teamlist", INFO = "#team-info", PANEL = "#panel .lt-card";
+      const marks = () => Promise.all([SIDE, INFO, PANEL].map((s) => marked(lpage, s))).then((all) => all.every(Boolean));
+      const markedBefore = (await markEl(lpage, SIDE)) && (await markEl(lpage, INFO)) && (await markEl(lpage, PANEL));
+      const gets = countGets(lpage, /\/api\/teams(\?|$)/);
+      const mgets = countGets(lpage, /\/api\/teams\/[^/?]+\/members$/);
+      const cgets = countGets(lpage, /\/api\/memories\?scope=/);
+      const hold = await holdNext(lpage, /\/api\/teams$/);
+      await restore(lpage);
+      const held = await until(() => hold.gate.held);
+      const during = { ...(await lv(lpage)), ...(await teamView()) };
+      const markedDuring = await marks();
+      hold.gate.release();
+      await drain(lpage);
+      const after = { ...(await lv(lpage)), ...(await teamView()) };
+      const stillMarked = await marks();
+      await hold.undo();
+      gets.off(); mgets.off(); cgets.off();
+      check("恢复后重验走后台：团队页——persisted: true 起一次重读（/api/teams 恰一次）：扣住期间两栏都在、没有遮罩、不置 inert；放行之后数据没变、左栏 / 信息卡 / 面板没有重画（打过的标记还在），当前团队与页签保留、没有横幅；成员清单与记忆数各重取一次",
+        ready && before.rows === 1 && before.team === "team:zeta" && before.tab === "projects" && markedBefore && held && gets.n === 1
+          && !during.refetch && !during.inert && during.busy === null && during.skeleton === 0 && during.spinmask === 0
+          && during.panel && during.rows === 1 && during.team === "team:zeta" && markedDuring
+          && !after.refetch && !after.inert && after.busy === null && after.skeleton === 0 && after.spinmask === 0 && after.panel && after.rows === 1
+          && stillMarked && after.team === "team:zeta" && after.tab === "projects" && after.hash === before.hash && after.banner === "none"
+          && mgets.n === 1 && cgets.n === 2,
+        JSON.stringify({ ready, before, markedBefore, held, gets: gets.n, mgets: mgets.n, cgets: cgets.n, during, markedDuring, after, stillMarked }));
+    });
+    // 团队页的后台重验让路（取回的数据变了、页面主体里有草稿）：画面不动——屏上还是离开前的那一帧（当前团队已被别处删掉：高亮 /
+    // 信息卡 / 面板还是它，打过的标记还在），没有遮罩、不置 inert、没有错误横幅，出一句「有未提交的输入，已暂停自动刷新」；屏上看到
+    // 的与页面内部一致——点「编辑团队」弹出的表单，名称字段是被删团队的名称（不是回落到的那一个；看完关掉，不改数据）。修前取数回调
+    // 直接写回 state.team：让路的那一次画面没跟、state 里已换成回落的那一个，表单里就是它的名称。夹具另建两个团队（选中的不在首位、
+    // 名下有一名成员——成员筛选框才在场），草稿 = 成员筛选框里打进去的字（可信事件）
+    await scene("teams-held", [], async () => {
+      const must = (r, what) => { if (r.status >= 300) throw new Error(`seed failed ${what} ${r.status} ${r.text}`); };
+      const HELD = "有未提交的输入，已暂停自动刷新"; // common.load.held 的 zh 文案
+      for (const [code, name] of [["hfirst", "让路甲"], ["hgone", "让路乙"]]) {
+        must(await api("/api/teams", { method: "POST", body: JSON.stringify({ code, name }) }), `team ${code}`);
+      }
+      must(await api("/api/teams/team%3Ahgone/members/bob", { method: "PUT", body: JSON.stringify({ role: "reader" }) }), "member");
+      await lpage.goto(base + "/app/teams");
+      await lpage.waitForSelector('.lt-teamlist [data-team="team:hgone"]', { timeout: 15000 });
+      await lpage.click('.lt-teamlist [data-team="team:hgone"]');
+      await lpage.waitForFunction(() => document.getElementById("team-info")?.textContent.includes("team:hgone"), null, { timeout: 8000 });
+      const FILTER = "#m-toolbar input[name=q]";
+      await lpage.waitForSelector(FILTER, { timeout: 8000 });
+      await lpage.click(FILTER);
+      await lpage.keyboard.type("bo"); // 草稿：筛选框里打进去的字（匹配 bob）
+      await lpage.waitForFunction(() => document.querySelectorAll("#panel tbody tr").length === 1, null, { timeout: 8000 });
+      await drain(lpage);
+      const teamView = () => lpage.evaluate(() => ({
+        team: document.querySelector(".lt-teamlist button.active")?.dataset.team ?? "",
+        info: document.getElementById("team-info")?.textContent.replace(/\s+/g, " ") ?? "",
+        hash: location.hash,
+        filter: document.querySelector("#m-toolbar input[name=q]")?.value ?? null,
+      }));
+      const before = { ...(await lv(lpage)), ...(await teamView()) };
+      const ACTIVE = ".lt-teamlist button.active", INFO = "#team-info", PANEL = "#panel .lt-card";
+      const marks = () => Promise.all([ACTIVE, INFO, PANEL].map((s) => marked(lpage, s))).then((all) => all.every(Boolean));
+      const markedBefore = (await markEl(lpage, ACTIVE)) && (await markEl(lpage, INFO)) && (await markEl(lpage, PANEL));
+      const gets = countGets(lpage, /\/api\/teams(\?|$)/);
+      must(await api("/api/teams/team%3Ahgone", { method: "DELETE" }), "delete hgone");
+      await restore(lpage);
+      // 提示 2.8 秒即散：等到它出现再 drain（读数只看有没有出过）
+      const toast = await lpage.waitForFunction((text) => [...document.querySelectorAll("#lt-message .item")].some((n) => n.textContent.includes(text)), HELD, { timeout: 8000 }).then(() => true, () => false);
+      await drain(lpage);
+      const during = { ...(await lv(lpage)), ...(await teamView()) };
+      const stillMarked = await marks();
+      gets.off();
+      // 屏上看到的与页面内部一致：点「编辑团队」，表单的名称字段该是被删团队的名称；看完 Esc 关掉
+      await lpage.click("#btn-edit-team", { timeout: 3000 }).catch(() => null);
+      const formName = await lpage.evaluate(() => document.querySelector('#lt-modal-form [name="name"]')?.value ?? null);
+      await lpage.keyboard.press("Escape");
+      await lpage.waitForFunction(() => !document.querySelector("#lt-modal-form[open]"), null, { timeout: 8000 }).catch(() => null);
+      check("后台重验让路的那一次画面不动、屏上看到的与页面内部一致：团队页——成员筛选框里有草稿、当前团队在别处被删之后恢复：出一句「有未提交的输入，已暂停自动刷新」；左栏高亮 / 信息卡 / 面板还是被删的那个团队（打过的标记还在）、没有遮罩、不置 inert、没有错误横幅；点「编辑团队」弹出的表单名称是被删团队的名称（不是回落到的那一个）",
+        before.team === "team:hgone" && before.filter === "bo" && before.rows === 1 && markedBefore && gets.n === 1 && toast && stillMarked
+          && !during.refetch && !during.inert && during.busy === null && during.skeleton === 0 && during.spinmask === 0 && during.banner === "none"
+          && during.team === "team:hgone" && /让路乙/.test(during.info) && during.filter === "bo" && during.rows === 1 && during.hash === before.hash
+          && formName === "让路乙",
+        JSON.stringify({ before, markedBefore, gets: gets.n, toast, during, stillMarked, formName }));
+    });
     // I2′ 个人设置页一条 + J1：这一页的 reload 开头有「首次加载先画骨架过身份门」的一步——恢复时的重读是重取，旧档案（编辑表单卡）
     // 留在屏上。重读走后台、不阻塞：输入框里打进去的草稿与焦点都留着、页面主体里的按钮能聚焦；数据没变，放行之后不重画
     await scene("profile-restore", [], async () => {
@@ -2943,13 +3049,14 @@ module.exports = async (ctx) => {
     });
 
     // K1 助手级时序矩阵（后台重验那一面）：真实浏览器里直接 import common.js 的 load 与 refetchOnReturn——state 与 render 是替身，
-    // fn 的完成时刻由测试控制；读的是真实 #page-body 上的遮罩、inert 与真实横幅。宿主用团队页：它的模块不登记 pageshow
-    // （登记了的页面，合成恢复时页面自己的处理器会抢票）。登记只有一份、靶子可换——多个替身各登记一次也会互相抢票
+    // fn 的完成时刻由测试控制；读的是真实 #page-body 上的遮罩、inert 与真实横幅。宿主用导出页：它的模块不登记 pageshow
+    // （登记了的页面，合成恢复时页面自己的处理器会抢票——团队页接上回到本页重验之后不能再当宿主）。登记只有一份、靶子可换——
+    // 多个替身各登记一次也会互相抢票
     await scene("restore-matrix", [], async () => {
       const kpage = await newPage(browser, "restore-matrix");
       await kpage.goto(base + `/?token=${rootTok}`);
       await kpage.waitForSelector(".lt-sider nav");
-      await kpage.goto(base + "/app/teams");
+      await kpage.goto(base + "/app/export");
       const kReady = await lvLoaded(kpage);
       await drain(kpage);
       const kMatrix = await kpage.evaluate(async () => {
@@ -3150,7 +3257,7 @@ module.exports = async (ctx) => {
       const wpage = await newPage(browser, "visible-matrix");
       await wpage.goto(base + `/?token=${rootTok}`);
       await wpage.waitForSelector(".lt-sider nav");
-      await wpage.goto(base + "/app/teams");
+      await wpage.goto(base + "/app/export");
       const wReady = await lvLoaded(wpage);
       await drain(wpage);
       const vMatrix = await wpage.evaluate(async () => {
@@ -5658,6 +5765,7 @@ module.exports = async (ctx) => {
       for (const p of gonePaths) allow4xx.add(p);
       await dpage.goto(base + `/app/memories/detail?id=${goneId}`);
       const goneSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      await drain(dpage); // 与主读并行的 /versions 读可能还在途：落定之后再读画面、撤白名单
       const gone = await goneView();
       for (const p of gonePaths) allow4xx.delete(p);
       check("详情页首次加载：行读答 404——页面主体是「未找到该记忆」的空态、骨架不在、原因在顶部横幅里",
@@ -5676,6 +5784,7 @@ module.exports = async (ctx) => {
       await dpage.route(`**${failPath}`, failRoute);
       await dpage.goto(base + `/app/memories/detail?id=${plain}`);
       const failSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      await drain(dpage); // 并行的 /versions 读落定之后再读画面、撤路由与白名单
       const fail = await goneView();
       await dpage.unroute(`**${failPath}`, failRoute);
       allow4xx.delete(failPath);
@@ -5696,6 +5805,7 @@ module.exports = async (ctx) => {
       await dpage.route(`**${deniedPath}`, deniedRoute);
       await dpage.goto(base + `/app/memories/detail?id=${plain}`);
       const deniedSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      await drain(dpage); // 并行的 /versions 读落定之后再读画面、撤路由与白名单
       const denied = await goneView();
       await dpage.unroute(`**${deniedPath}`, deniedRoute);
       allow4xx.delete(deniedPath);
@@ -5732,6 +5842,7 @@ module.exports = async (ctx) => {
         const el = document.querySelector("#lt-alert");
         return el?.style.display === "flex" && (el.querySelector("[data-text]")?.textContent ?? "").includes(needle);
       }, "detail reread probe", 8000);
+      await drain(dpage); // 重读期间并行发出的读落定之后再读画面、撤路由与白名单
       const rereadView = await goneView();
       const rereadRow = await dpage.evaluate(() => !!document.querySelector("#page-body .actions-row #btn-edit"));
       await dpage.unroute(`**${rereadPath}`, rereadRoute);
@@ -5753,6 +5864,7 @@ module.exports = async (ctx) => {
       for (const p of enGonePaths) allow4xx.add(p);
       await dpage.goto(base + `/app/memories/detail?id=${enGoneId}`);
       const enGoneSettled = await eventually(() => !!document.querySelector("#page-body .lt-empty"), null, 8000);
+      await drain(dpage); // 与主读并行的 /versions 读可能还在途：落定之后再读画面、撤白名单
       const enGoneText = await dpage.textContent("#page-body .lt-empty").catch(() => null);
       for (const p of enGonePaths) allow4xx.delete(p);
       check("详情页首次加载：英文下行读 404 的空态是「Memory not found」",

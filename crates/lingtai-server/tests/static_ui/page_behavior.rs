@@ -570,7 +570,8 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
 }
 
 /// 列表页接共用加载助手：十三个列表页模块的加载函数一律经 `load`、取数回调只返回结果（不写 `state`、不写模块级的
-/// 可变状态）、渲染经 `loadView` 分三态、没有兜底复位行；助手侧 403 另有一个键。这里钉的是改变画面的字面（规格
+/// 可变状态）、渲染经 `loadView` 分三态、没有兜底复位行；助手侧 403 另有一个键；团队页的取数回调同一条契约（它的渲染不经
+/// `loadView`，另段钉）。这里钉的是改变画面的字面（规格
 /// 2026-12-25-list-pages-load §二、2026-12-25-restore-revalidate-background §四）；行为由浏览器套件验（页面套件的列表页加载段）。
 #[test]
 fn list_pages_load_through_the_shared_helper() {
@@ -896,6 +897,35 @@ fn list_pages_load_through_the_shared_helper() {
             writes.join(" | ")
         );
     }
+    // 团队页（渲染自己分骨架 / 失败块 / 两栏、不经 loadView，上面那张表收不了它）：取数回调同一条契约——只返回清单，不写 state、
+    // 不写模块级的可变状态。当前团队与页签是用户的选择、不是数据：回调把这次定下的选择留在加载函数的局部量里，落地重画之前由
+    // 传给助手的渲染函数写回（让路的那一次画面不动——回调写了 state，屏上还是旧选择、state 里已是新的，按屏上操作会打到别的团队上）
+    let teams = std::fs::read_to_string("static/js/teams.js").expect("teams.js readable");
+    let c = code(body_to_end(
+        &teams,
+        "async function reload({ fromUrl = false, background = false } = {}) {",
+    ));
+    let at = c
+        .find("await load(state, render, async (signal) => {")
+        .expect("团队页的加载须经共用加载助手");
+    let cb = &c[at..];
+    let cb = &cb[..cb.find("\n  });").expect("取数回调应有结尾")];
+    assert!(
+        state_writes(cb).is_empty() && !cb.contains("Object.assign(state"),
+        "teams.js 的取数回调不得直接写 state——取数结果只能返回给加载助手，当前团队与页签留在加载函数的局部量里由渲染函数写回（字面标记：改写时同步这里）：{} | Object.assign(state 出现 {} 次",
+        state_writes(cb).join(" | "),
+        cb.matches("Object.assign(state").count()
+    );
+    let module_state_writes = module_writes(cb, &module_bindings(&teams));
+    assert!(
+        module_state_writes.is_empty(),
+        "teams.js 的取数回调不得写模块级的可变状态——取数回调只返回结果，模块级的状态在加载函数的入口与落地之后动（字面标记：改写时同步这里）：{}",
+        module_state_writes.join(" | ")
+    );
+    assert!(
+        cb.contains("return lists"),
+        "teams.js 的取数回调须把清单返回给加载助手（字面标记：改写时同步这里）：{cb}"
+    );
 }
 
 /// 共用加载助手的重取行为：重取留旧行（`#page-body` 加 `lt-refetch`、`aria-busy` 与 `inert`）、过期的完成连同
@@ -1062,7 +1092,7 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
 }
 
 /// 回到本页（bfcache 恢复、切回标签页、网络恢复）：`refetchOnReturn` 在带 `persisted` 的 `pageshow` 上必验，在回到可见与网络
-/// 恢复上带 soft 票（放行条件在 `a_return_triggers_respect_staleness_and_drafts`）；接了加载助手的十七个页面模块各登记恰一处。
+/// 恢复上带 soft 票（放行条件在 `a_return_triggers_respect_staleness_and_drafts`）；接了加载助手的十八个页面模块各登记恰一处。
 /// 深语义见 `docs/specs/2026-12-25-list-pages-load.md` §二-5 与 `docs/specs/2026-12-26-revalidate-on-visible.md` §二——这里只钉判据与登记。
 #[test]
 fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
@@ -1077,7 +1107,7 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
         ),
         "恢复那一张票只认带 persisted 的 pageshow、不带 soft——首次加载那一次也发 pageshow、不带 persisted；恢复必验（字面标记：改写时同步这里）"
     );
-    // 检索页的加载函数叫 run，其余十六个模块是 reload
+    // 检索页的加载函数叫 run，其余十七个模块是 reload
     for (file, call) in [
         ("acl.js", "reload"),
         ("audit.js", "reload"),
@@ -1089,6 +1119,7 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
         ("search.js", "run"),
         ("stats.js", "reload"),
         ("system.js", "reload"),
+        ("teams.js", "reload"),
         ("transcripts.js", "reload"),
         ("users.js", "reload"),
         ("webhooks.js", "reload"),
@@ -1114,8 +1145,8 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
     }
 }
 
-/// 被顶掉的加载中止旧读：十七个登记了加载函数的页面模块，取数回调接加载助手给的 `signal`，回调里每一处读——直接发出的
-/// `api()` / `apiMeta()`、经取数助手（`fetchPage` / `fetchSeg` / `app.people`）发出的——都把它透传下去；页面生存期只取一次的
+/// 被顶掉的加载中止旧读：十八个登记了加载函数的页面模块，取数回调接加载助手给的 `signal`，回调里每一处读——直接发出的
+/// `api()` / `apiMeta()`、经取数助手（`fetchPage` / `fetchSeg` / `fetchLists` / `app.people`）发出的——都把它透传下去；页面生存期只取一次的
 /// 名称表（`loadScopeNames` / `loadKindCatalog`）与加载函数之外的读不传：中止名称表的读会让它永久落空。深语义见
 /// `docs/architecture.md`——这里只钉接线（每个读的调用行都带 signal），行为由浏览器套件验（页面套件的 visible-matrix）。
 #[test]
@@ -1148,6 +1179,7 @@ fn a_load_callback_passes_the_abort_signal_to_its_reads() {
         ("search.js", "run"),
         ("stats.js", "reload"),
         ("system.js", "reload"),
+        ("teams.js", "reload"),
         ("transcripts.js", "reload"),
         ("users.js", "reload"),
         ("webhooks.js", "reload"),
@@ -1157,9 +1189,11 @@ fn a_load_callback_passes_the_abort_signal_to_its_reads() {
         ("user-detail.js", "reload"),
     ] {
         let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
-        // 三个接 background 的页面加载函数带头参（另一枚守卫钉着那一行）
+        // 三个接 background 的页面与团队页的加载函数带头参（另一枚守卫钉着 audit / stats 那一行）
         let sig = if matches!(file, "audit.js" | "stats.js" | "memory-detail.js") {
             format!("async function {loader}({{ background }} = {{}}) {{")
+        } else if file == "teams.js" {
+            "async function reload({ fromUrl = false, background = false } = {}) {".to_string()
         } else {
             format!("async function {loader}() {{")
         };
@@ -1173,9 +1207,16 @@ fn a_load_callback_passes_the_abort_signal_to_its_reads() {
         let bare: Vec<&str> = cb
             .lines()
             .filter(|l| {
-                let is_read = ["api(", "apiMeta(", "fetchPage(", "fetchSeg(", "app.people("]
-                    .iter()
-                    .any(|k| l.contains(k));
+                let is_read = [
+                    "api(",
+                    "apiMeta(",
+                    "fetchPage(",
+                    "fetchSeg(",
+                    "fetchLists(",
+                    "app.people(",
+                ]
+                .iter()
+                .any(|k| l.contains(k));
                 is_read && !l.contains("signal")
             })
             .collect();
