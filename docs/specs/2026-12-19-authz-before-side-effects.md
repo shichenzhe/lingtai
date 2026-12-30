@@ -117,6 +117,7 @@
 2. 「新鲜度」要不要按创建 / 修改时间算：本批之后 recency 只反映真实访问；想让新记忆自带出生加成是一个设计决定（`weight_parts` 的输入换成 `max(last_accessed_at, created_at)` 或单列一项），等仓库主人裁定。
 3. 混合检索矩阵臂（真 embedder）上的读数：本批没重跑，需要时按 testing §1.1 的配方补。
 4. `memory_add` 的 `sources` 参数描述（prompt 面，改它须附行为证据）。
+〔2026-12-29 清账回标：已做（清账 ⑤ 组，提交 `cc7f1cdc`）——`memory_add` 的 `sources` 参数带描述（含保留前缀警告）；行为证据：边界场景一组两臂对照 + 服务端守卫守住，写场景基线饱和、量不出增量（testing §2.16 / §2.15）（清账台账 #61）。〕
 5. `/status` 对目标行再判 Admin + 留痕（批 N 四级遗留）。
 6. 批 N 七级规格 §七 的七条不变：保留期豁免按 owner 绑定、存量伪造行巡检与批量处置（等裁定）、pending / conflict 画像行口径、画像探测的前缀共享、画像轮探测与更新之间的窄窗、畸形 4+ 段 scope 与精确相等的交互（修法等裁定）、批 N 六级其余条目。
 7. 网关形态若日后带上非超管身份：工具层的 `needs_row_gate` 按身份判、`ScopeGuard::is_privileged` 按守卫判（`RestBackend::scope_guard` 恒回信任态、不读身份），两者会分叉——`memory_get` 会打两次 REST GET（目标行多触一次），判权仍由 REST 面承担、不漏判。要带身份时先让 `scope_guard` 读身份。
