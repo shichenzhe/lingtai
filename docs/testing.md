@@ -916,6 +916,57 @@ Arms ran strictly sequentially; the pass lines were pre-registered before any re
 - **Instrument notes**: cold-start model load 12.3 s (first probe), T-on median ≈ 3.1–3.4 s per call (250 calls ≈ 15 min per arm), T-off median 64 ms — 50× faster but strictly worse everywhere it matters: band-5 means jump to 0.44 (zh) / 0.25 (en), the self-contradicting item scores 0.95, R3 inverts on both languages, R4 low end collapses to 61–83%. Thinking mode is what buys the contradiction detection; do not ship the judge with `enable_thinking = false` on this model.
 - The gate hook (in-repo, `#[ignore]`d): `confidence_judge_behavior_matrix` in `judge.rs`, plus a non-ignored structural guard `judge_gate_items_fixture_is_well_formed`. Usage: `source` an env file carrying `LINGTAI_JUDGE_GATE_BASE_URL`, `LINGTAI_JUDGE_GATE_MODEL`, `LINGTAI_JUDGE_GATE_ITEMS` (fixture path), `LINGTAI_JUDGE_GATE_SAMPLES`, `LINGTAI_JUDGE_GATE_OUT` (optional `LINGTAI_JUDGE_GATE_THINKING=off`, optional `LINGTAI_JUDGE_GATE_API_KEY`), then `cargo test -p lingtai-mcp --lib confidence_judge_behavior_matrix -- --ignored --nocapture`. One JSON line per call is appended to OUT (`{"id","lang","band","sample","ok","score","error","millis"}`); failed parses are rows too and are never retried (the fail-closed rate is itself a reading).
 
+### 2.18 The recency weight sweep on corpus-native time structure (2026-12-30)
+
+The question the recency anchor batch left open (spec `docs/specs/2026-12-20-recency-creation-anchor.md` §七-4): §2.15 measured the default recency weight as a net negative on a synthetically age-stratified library (timestamps laid linearly by corpus position), and as ≈ off on a same-age library — but the defaults had never been read on a **real** time structure. This reading re-lays the LoCoMo mother library onto its corpus-native time structure and sweeps the two knobs around the defaults. **The defaults (0.1 / 30) are untouched — whether to change them is not this reading's call.** The verdict rule was written down before any arm ran (the paired-net shape of §2.15: 有益 = net > max(random band, noise ruler) on both k; 有害 = net < −max(…) on either k; else 中性, report-only).
+
+- **Design**: the LoCoMo memory arm (5882 memories / 1973 queries, 1650 scored — the same 323 SQLite strict-parser skips as §2.15), hybrid mode (local omlx `bge-m3-mlx-8bit`; every arm's report reads `mode` embedding / `probe_hits` 20 / 1650 scored — scored counts asserted equal across arms), SQLite. Arms strictly serial with no cargo on the machine meanwhile; every arm a fresh `cp -r` copy of the same mother library — except D-warm, which deliberately re-runs D's directory immediately after D. Control rows: L0 = the seeding run itself (landing wall-clock timestamps, heterogenization access times still present; report-level only — that run carried no per-query dump); L0f = a fresh copy of that library with `last_accessed_at` cleared, default weights, with dump (hit@k donor for L0 — the two agree on recall@20 to 4 decimals).
+- **The native-time relay** (script over a copy of the seeded SQLite): every memory's `created_at` / `modified_at` := shift_c + its own session's corpus date-time. Rows map to corpus sessions through `eval-seed-map.json` (request order = converter output order; stored row ids are server-assigned ULIDs, not the converter's ids); the `[<session time>]` body prefix the converter wrote is parsed independently and asserted equal to the corpus session time for **every** row (0 mismatches / 5882). shift_c aligns **each conversation's latest session at "now"** — each of the ten conversations reads as an ongoing relationship; row ages therefore span 0–293 days (30-day buckets: 1343 / 927 / 665 / 650 / 575 / 494 / 545 / 572 / 35 / 76; max 293.2), inside the kernels swept (τ = 30 / 90 / 365) rather than §2.15's linear 180-day spread. `last_accessed_at` cleared (the relay sets it NULL on every row). `occurred_at` untouched (the recency anchor does not read it).
+- **Ten arms + one control** (`recency_weight` / `recency_tau_days` via `LINGTAI_EVAL_EXTRA_TOML`; hit@k = share of scored queries with ≥1 gold row in the top-k):
+
+| Arm | Config | hit@5 | hit@20 | recall@5 | recall@20 | MRR@20 |
+|---|---|---|---|---|---|---|
+| W0 (recency off) | 0.0 / 30 | 939 / 1650 (0.5691) | 1280 (0.7758) | 0.5200 | 0.7195 | 0.4251 |
+| D (defaults) | 0.1 / 30 | 917 / 1650 (0.5558) | 1267 (0.7679) | 0.5044 | 0.7105 | 0.4114 |
+| D′ (defaults, second copy — noise ruler) | 0.1 / 30 | 917 / 1650 (0.5558) | 1268 (0.7685) | 0.5042 | 0.7111 | 0.4118 |
+| W05 | 0.05 / 30 | 933 / 1650 (0.5655) | 1277 (0.7739) | 0.5137 | 0.7175 | 0.4217 |
+| W20 | 0.2 / 30 | 895 / 1650 (0.5424) | 1232 (0.7467) | 0.4909 | 0.6872 | 0.3932 |
+| W40 | 0.4 / 30 | 866 / 1650 (0.5248) | 1158 (0.7018) | 0.4742 | 0.6443 | 0.3698 |
+| T7 | 0.1 / 7 | 914 / 1650 (0.5539) | 1264 (0.7661) | 0.5026 | 0.7084 | 0.4089 |
+| T90 | 0.1 / 90 | 923 / 1650 (0.5594) | 1271 (0.7703) | 0.5085 | 0.7145 | 0.4157 |
+| T365 | 0.1 / 365 | 940 / 1650 (0.5697) | 1282 (0.7770) | 0.5183 | 0.7209 | 0.4252 |
+| D-warm (defaults, second pass on D's library) | 0.1 / 30 | 949 / 1650 (0.5752) | 1275 (0.7727) | 0.5243 | 0.7180 | 0.4300 |
+| L0f control (landing wall-clock library, access cleared, defaults) | 0.1 / 30 | 949 / 1650 (0.5752) | 1282 (0.7770) | 0.5243 | 0.7218 | 0.4295 |
+| L0 (the seeding run itself; report-level only, no dump) | defaults | n/a | n/a | 0.5246 | 0.7218 | 0.4286 |
+
+- **Paired net vs W0** (net = W0-miss & arm-hit − W0-hit & arm-miss; random band = 2·√flips; noise ruler = |net(D′ vs D)| = 0 / 1 — the same-config copies differ on 0 / 1 queries, so at this effect scale the instrument is deterministic):
+
+| Pairing | net (k = 5 / k = 20) | flips | random band | noise ruler | verdict |
+|---|---|---|---|---|---|
+| D vs W0 | +16 − 38 = −22 / +8 − 21 = −13 | 54 / 29 | 14.7 / 10.8 | 0 / 1 | 有害 |
+| D′ vs W0 | +16 − 38 = −22 / +9 − 21 = −12 | 54 / 30 | 14.7 / 11.0 | 0 / 1 | 有害 |
+| W05 vs W0 | +15 − 21 = −6 / +8 − 11 = −3 | 36 / 19 | 12.0 / 8.7 | 0 / 1 | 中性 |
+| W20 vs W0 | +20 − 64 = −44 / +18 − 66 = −48 | 84 / 84 | 18.3 / 18.3 | 0 / 1 | 有害 |
+| W40 vs W0 | +26 − 99 = −73 / +28 − 150 = −122 | 125 / 178 | 22.4 / 26.7 | 0 / 1 | 有害 |
+| T7 vs W0 | +20 − 45 = −25 / +8 − 24 = −16 | 65 / 32 | 16.1 / 11.3 | 0 / 1 | 有害 |
+| T90 vs W0 | +15 − 31 = −16 / +7 − 16 = −9 | 46 / 23 | 13.6 / 9.6 | 0 / 1 | 有害 (k = 5) |
+| T365 vs W0 | +12 − 11 = +1 / +6 − 4 = +2 | 23 / 10 | 9.6 / 6.3 | 0 / 1 | 中性 |
+| D-warm vs W0 | +10 − 0 = +10 / +4 − 9 = −5 | 10 / 13 | 6.3 / 7.2 | 0 / 1 | report-only (no line) |
+
+- **Age-stratified net (D vs W0)**, grouped by the relaid age of the question's newest gold row — recency does not help even the freshest bucket here; the harm sits on everything older than ~30 days:
+
+| Age bucket | n | net k=5 | net k=20 |
+|---|---|---|---|
+| ≤30 days | 441 | +2 | −1 |
+| 31–90 days | 495 | −9 | −1 |
+| 91–180 days | 454 | −7 | −3 |
+| >180 days | 260 | −8 | −8 |
+
+(T365's shape for contrast, net k = 5 / k = 20 per bucket: +2 / +1, +2 / +2, +2 / 0, −5 / −1 — flat-to-positive everywhere.)
+
+- **D-warm vs D**: net +39 − 7 = +32 (k = 5, 46 flips, band 13.6) / +12 − 4 = +8 (k = 20, 16 flips, band 8.0) — report-only by pre-registration, no line. Both k exceed that pairing's random band, so the accumulated access-time term reads positive against the default arm too; the warm pass reads back to W0's macro level (hit@5 949, recall@5 0.5243). There is no config key that separates the hit write-back from the creation anchor (`docs/configuration.md` and `crates/lingtai-search/src` carry only `recency_weight` / `recency_tau_days`; the write-back is engine code), so a second pass over the same library is the nearest reading the current instrument can take of "should the write-back count as access".
+- **Conclusion**: on this corpus-native time structure the default recency (0.1 / 30) is 有害 — paired net −22 / −13 vs recency off, reproduced by the second default copy, with a monotone dose-response in both knobs (W05 中性, W20 / W40 worse; T7 / T90 有害, T365 中性). The best position read is τ = 365 (or W05): it removes the harm without turning the term positive, and the write-back accumulation reads +32 / +8 against the default arm (both k beyond that pairing's random band, but report-only — no adoption claim). Not measured: whether real retrieval queries actually skew toward recent sessions — LoCoMo's QA carries no such correlation, and that layer is this design's boundary.
+
 ## 3. Full-suite testing standard
 
 ### 3.1 The standard and its entry point
