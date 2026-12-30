@@ -1024,20 +1024,26 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
         1,
         "去登录页的导航只在 toLogin 一处"
     );
-    // 重取遮罩的样式：定位基准在 .lt-refetch 上，遮罩与转圈都画在伪元素上（页面重渲染重写 innerHTML 不会冲掉）
+    // 重取遮罩与转圈的样式：遮罩的定位基准在 .lt-refetch 上、画在伪元素上（页面重渲染重写 innerHTML 不会冲掉）；转圈是内容区里常驻的
+    // sticky 真元素（#page-body 的前一个兄弟，init() 建外壳时放进 .lt-content），显示由 #page-body 的重取类带出来——横向落在内容区里、
+    // 纵向钉在视口中线、被 .lt-content 的内容盒夹住
     let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
     for (marker, why) in [
         (
-            ".lt-refetch {\n  position: relative; min-height: 88px;\n}\n",
-            "重取遮罩的定位基准——去掉它，遮罩与转圈改按整页定位，侧栏与顶栏也被盖住点不到",
+            ".lt-refetch {\n  position: relative; min-height: 88px;\n",
+            "重取遮罩的定位基准——去掉它，遮罩改按整页定位，侧栏与顶栏也被盖住点不到",
         ),
         (
             ".lt-refetch::after {\n  content: \"\"; position: absolute; inset: 0;\n",
             "重取遮罩",
         ),
         (
-            ".lt-refetch::before {\n  content: \"\"; position: fixed; inset: 0; margin: auto; z-index: 1;\n",
-            "重取转圈——固定定位、以视口居中（改回 absolute 就落在首屏之外）",
+            ".lt-refetch-spin {\n  display: none; position: sticky; top: calc(50vh + 13px);\n",
+            "重取转圈——内容区里 sticky 的真元素，钉在视口中线（改回 fixed 以视口居中：短页面落在主体之外、窄视口偏离内容区）",
+        ),
+        (
+            ".lt-content:has(> .lt-refetch) > .lt-refetch-spin { display: block; }\n",
+            "重取转圈的显示门——由 #page-body 的重取类带出来，加载助手不碰 DOM 次序",
         ),
         (
             ".lt-content:has(> .lt-refetch) {\n  cursor: progress;\n}\n",
@@ -1046,6 +1052,13 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
     ] {
         assert!(css.contains(marker), "{why}（字面标记：改写时同步这里）");
     }
+    // 转圈元素由外壳放进内容区、在 #page-body 之前：页面重渲染重写 #page-body 的 innerHTML，放在它里面会被冲掉
+    assert!(
+        common.contains(
+            "<div class=\"lt-refetch-spin\" aria-hidden=\"true\"><span class=\"lt-spin\"></span></div>\n      <div id=\"page-body\"></div>"
+        ),
+        "init() 应把重取转圈的 sticky 元素放在 #page-body 之前（字面标记：改写时同步这里）"
+    );
 }
 
 /// 回到本页（bfcache 恢复、切回标签页、网络恢复）：`refetchOnReturn` 在带 `persisted` 的 `pageshow` 上必验，在回到可见与网络

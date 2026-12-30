@@ -573,8 +573,10 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
   background: color-mix(in srgb, var(--ant-bg-container) 65%, transparent);
   border-radius: inherit;
 }
+/* 骨架转圈：居中走独立的 translate 属性——antspin 只改 transform（旋转），两者互不覆盖（都写在 transform 上时，动画的隐式起点是
+   居中平移、终点是旋转，按矩阵分解插值：不转、只平移着走） */
 .lt-spinmask .lt-spin {
-  position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%);
+  position: absolute; left: 50%; top: 42%; translate: -50% -50%;
   width: 26px; height: 26px; border-radius: 50%;
   border: 2.5px solid var(--ant-primary-bg-hover);
   border-top-color: var(--ant-primary);
@@ -582,18 +584,26 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
 }
 
 /* 重取期间：旧行留在屏上，盖一层与骨架同色的轻遮罩与转圈——页面主体置 inert，取数期间点不到也聚焦不了
-   （与骨架期间同义）；转圈画在伪元素上，页面重渲染（重写 #page-body 的 innerHTML）不会把它冲掉；转圈固定定位、
-   以视口居中——长页面滚过之后仍在首屏 */
+   （与骨架期间同义）。遮罩画在伪元素上，页面重渲染（重写 #page-body 的 innerHTML）不会把它冲掉；垫 1px 底部内边距让子元素的
+   底部外边距留在主体盒内——主体的下沿就是转圈的夹取边界 */
 .lt-refetch {
   position: relative; min-height: 88px;
+  padding-bottom: 1px;
 }
 .lt-refetch::after {
   content: ""; position: absolute; inset: 0;
   background: color-mix(in srgb, var(--ant-bg-container) 65%, transparent);
   border-radius: inherit;
 }
-.lt-refetch::before {
-  content: ""; position: fixed; inset: 0; margin: auto; z-index: 1;
+/* 转圈是内容区里常驻的 sticky 元素（外壳建在 #page-body 之前，重渲染碰不到），显示由 #page-body 的重取类带出来：横向落在内容区里
+   （不压侧栏），纵向钉在视口中线（元素自身零高，转圈画在它上方 26px、中心恰在 50vh），被 .lt-content 的内容盒夹住——短页面时贴在
+   页面主体下沿之上，长页面滚过仍钉在视口中线 */
+.lt-refetch-spin {
+  display: none; position: sticky; top: calc(50vh + 13px);
+  height: 0; margin: 0; z-index: 1;
+}
+.lt-refetch-spin .lt-spin {
+  position: absolute; left: calc(50% - 13px); bottom: 0;
   width: 26px; height: 26px; border-radius: 50%;
   border: 2.5px solid var(--ant-primary-bg-hover); border-top-color: var(--ant-primary);
   animation: antspin .8s linear infinite;
@@ -603,6 +613,7 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
 .lt-content:has(> .lt-refetch) {
   cursor: progress;
 }
+.lt-content:has(> .lt-refetch) > .lt-refetch-spin { display: block; }
 .skeleton {
   height: 14px; border-radius: 4px; margin: 12px 0;
   background: linear-gradient(90deg, var(--ant-split) 25%, var(--ant-bg-spotlight) 50%, var(--ant-split) 75%);

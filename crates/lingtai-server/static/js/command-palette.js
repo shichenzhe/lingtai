@@ -5,7 +5,7 @@
 // import（页面清单单一事实源；循环依赖安全——仅函数体内消费）。
 import { api, esc } from "./api.js";
 import { t } from "./i18n.js";
-import { MENU } from "./common.js";
+import { MENU, placeMessageHost } from "./common.js";
 
 const SEARCH_DEBOUNCE_MS = 300;
 const SEARCH_LIMIT = 5;
@@ -45,6 +45,7 @@ export function installPalette() {
     active = 0;
     renderPages("");
     dlg.showModal(); // 焦点自动入浮层；close 后浏览器还原焦点
+    placeMessageHost(dlg); // 已有提示条的宿主挪进浮层（与 openModal 同款：挂在 body 下会被遮罩压暗）
     input.focus();
   };
 

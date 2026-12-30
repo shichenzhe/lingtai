@@ -472,8 +472,8 @@ async function batchSetStatus(status) {
     }
     // 已有弹框开着（重取期间别的流程到了确认）：这份让位
     if (document.querySelector("dialog[open]")) return;
-    // 重取答 404 的行已跳过：出确认框时写进正文（提示条在模态遮罩之下、2.8 秒
-    // 即散，传不到）；不出确认框的早退路径走提示条
+    // 重取答 404 的行已跳过：出确认框时写进正文（提示条 2.8 秒即散、确认框可能开得
+    // 更久）；不出确认框的早退路径走提示条
     const goneTip = () => {
       if (gone) message(t("rev.batch.gone", { n: gone }), false);
     };

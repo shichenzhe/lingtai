@@ -174,6 +174,43 @@ module.exports = async (ctx) => {
       const b = document.querySelector("#page-body");
       return !!b && !b.classList.contains("lt-refetch");
     }, null, { timeout: 8000 }).then(() => true, () => false);
+    // 重取转圈的名义盒（视口坐标；cx / cy 是中心）：改后画在内容区里的 sticky 真元素上（.lt-refetch-spin .lt-spin，直接量）；改前是
+    // #page-body 的 ::before 伪元素——只能经 CDP 取盒。转圈在旋转，方块的轴对齐包围盒随角度变大（对角线最长）——量的是名义盒
+    // （排版尺寸 26×26，不受 transform 影响；视觉是圆），以包围盒的中心为中心；伪元素同理（中心取四个变换后顶点的均值）。
+    // 真元素优先、没有再量伪元素，读数里注明来源（src）
+    const spinBox = async (pg) => {
+      const real = await pg.evaluate(() => {
+        const el = document.querySelector(".lt-refetch-spin .lt-spin");
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        const cx = r.x + r.width / 2; const cy = r.y + r.height / 2;
+        const w = el.offsetWidth; const h = el.offsetHeight;
+        return { x: cx - w / 2, y: cy - h / 2, w, h, cx, cy };
+      });
+      if (real) return { src: "element", ...real };
+      const cdp = await pg.context().newCDPSession(pg);
+      try {
+        const doc = await cdp.send("DOM.getDocument");
+        const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: doc.root.nodeId, selector: "#page-body" });
+        const { node } = await cdp.send("DOM.describeNode", { nodeId, depth: 1 });
+        const before = node.pseudoElements?.find((p) => p.pseudoType === "before")?.nodeId ?? 0;
+        const q = before ? (await cdp.send("DOM.getBoxModel", { nodeId: before })).model.content : null;
+        if (!q) return null;
+        const nominal = await pg.evaluate(() => {
+          const cs = getComputedStyle(document.querySelector("#page-body"), "::before");
+          return { w: parseFloat(cs.width), h: parseFloat(cs.height) };
+        });
+        const cx = (q[0] + q[2] + q[4] + q[6]) / 4;
+        const cy = (q[1] + q[3] + q[5] + q[7]) / 4;
+        return { src: "pseudo", x: cx - nominal.w / 2, y: cy - nominal.h / 2, w: nominal.w, h: nominal.h, cx, cy };
+      } finally {
+        await cdp.detach();
+      }
+    };
+    // 一块盒是否整个落在矩形 r 里（半像素容差）；r 已与视口求过交
+    const boxInside = (b, r) => !!b && b.x >= r.x - 0.5 && b.y >= r.y - 0.5 && b.x + b.w <= r.right + 0.5 && b.y + b.h <= r.bottom + 0.5;
+    const boxIntersects = (a, b) => !!a && !!b && a.x < b.right && a.x + a.w > b.x && a.y < b.bottom && a.y + a.h > b.y;
+    const boxCenter = (b) => (b ? { cx: b.cx, cy: b.cy } : {});
 
     // 十三个路由与各自的主读。带查询串的主读用正则（glob 里的 ? 是单字符通配）；白名单按路径名挂
     const LISTS = [
@@ -331,6 +368,40 @@ module.exports = async (ctx) => {
       check("列表页首次加载答 404：users——列表没有「未找到」这一态，空态同说「加载失败」，原因在顶部横幅里",
         seen && v.empty === "加载失败" && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 404 list gone probe",
         JSON.stringify({ seen, ...v }));
+    });
+    // 骨架转圈的居中不走 transform：骨架卡里的转圈以 translate(-50%,-50%) 居中、又挂旋转动画（只改 transform）——居中与旋转各写各的属性，
+    // 互不覆盖。扣住首次加载的主读 → 骨架停在屏上 → 相隔约 300 毫秒取两次包围盒与计算样式的 transform 矩阵：包围盒的中心不动
+    // （转的是方块、中心不漂；旋转中的方块包围盒会变大，中心不变）、落在骨架卡内，矩阵在转（b / c 分量非零——只转不平移）。
+    // 修前居中与旋转都写在 transform 上：动画的隐式起点是居中平移、终点是旋转，两者按矩阵分解插值——转圈在 0.8 秒里平移着走、到点跳回
+    await scene("skeleton-spin", [], async () => {
+      const hold = await holdNext(lpage, /\/api\/memories\?/);
+      await lpage.goto(base + "/app/memories");
+      const seen = await lpage.waitForSelector("#page-body .lt-spinmask .lt-spin", { timeout: 8000 }).then(() => true, () => false);
+      const read = () => lpage.evaluate(() => {
+        const spin = document.querySelector("#page-body .lt-spinmask .lt-spin");
+        if (!spin) return null;
+        const r = spin.getBoundingClientRect();
+        const card = spin.closest(".lt-spinmask").getBoundingClientRect();
+        const m = /matrix\(([^)]+)\)/.exec(getComputedStyle(spin).transform);
+        const [a, b, c, d, e, f] = m ? m[1].split(",").map(Number) : [1, 0, 0, 1, 0, 0];
+        return {
+          cx: r.x + r.width / 2, cy: r.y + r.height / 2, w: r.width, h: r.height,
+          a, b, c, d, e, f, card: { x: card.x, y: card.y, right: card.right, bottom: card.bottom },
+        };
+      });
+      const r1 = await read();
+      await sleep(300);
+      const r2 = await read();
+      hold.gate.release();
+      await lvLoaded(lpage);
+      await drain(lpage);
+      await hold.undo();
+      const drift = r1 && r2 ? Math.hypot(r2.cx - r1.cx, r2.cy - r1.cy) : null;
+      const inside = (p) => !!p && p.cx >= p.card.x && p.cx <= p.card.right && p.cy >= p.card.y && p.cy <= p.card.bottom;
+      check("列表页骨架：转圈的包围盒中心在动画中途两次读数里不动（≤ 0.5 像素）、落在骨架卡内，且计算样式的 transform 矩阵在转（b / c 分量非零）",
+        seen && !!r1 && !!r2 && drift <= 0.5 && inside(r1) && inside(r2)
+          && [r1, r2].some((p) => Math.abs(p.b) > 0.1 || Math.abs(p.c) > 0.1),
+        JSON.stringify({ seen, drift, 第一次: r1, 第二次: r2 }));
     });
 
     // 下面几段的数据：检索只出启用态记忆，而 mk 经 REST save 落 pending——单独建一条并批准；会话 / 交接单两页各种一行，
@@ -1576,9 +1647,9 @@ module.exports = async (ctx) => {
         JSON.stringify({ ready, dialog, before, frame, markedBefore, held, during, gets: gets.n, stillMarked, after }));
     });
 
-    // I4 转圈与光标：矮视口（高 160）下的长页面，重读被扣住、滚到页尾——转圈画在伪元素上、固定定位，盒的中心落在视口里；
-    // 指针落点（页面主体置 inert 之后命中穿到内容区）上的光标是 progress。夹具前提一并断言：转圈若还按页面主体的盒子居中
-    // （改固定定位之前），滚到页尾之后它的中心在视口之外——页面不够长的话两种定位都落在视口里，这条断言分不出来
+    // I4 转圈与光标：矮视口（高 160）下的长页面，重读被扣住、滚到页尾——转圈钉在视口中线（改后是内容区里的 sticky 真元素，长页面滚过
+    // 仍钉得住），盒的中心落在视口里；指针落点（页面主体置 inert 之后命中穿到内容区）上的光标是 progress。夹具前提一并断言：转圈若
+    // 按页面主体的盒子居中，滚到页尾之后它的中心在视口之外——页面不够长的话两种定位都落在视口里，这条断言分不出来
     await scene("list-refetch-view", ["detail-inert"], async () => {
       const spage = await newPage(browser, "list-refetch-view", { viewport: { width: 1280, height: 160 } });
       await spage.goto(base + `/?token=${rootTok}`);
@@ -1592,18 +1663,12 @@ module.exports = async (ctx) => {
         scrollTo(0, document.documentElement.scrollHeight);
       });
       const held = await until(() => hold.gate.held);
-      // 伪元素的盒只能经 CDP 取：DOM.getBoxModel 给视口坐标下的四个角
-      const cdp = await spage.context().newCDPSession(spage);
-      const doc = await cdp.send("DOM.getDocument");
-      const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: doc.root.nodeId, selector: "#page-body" });
-      const { node } = await cdp.send("DOM.describeNode", { nodeId, depth: 1 });
-      const spin = node.pseudoElements?.find((p) => p.pseudoType === "before")?.nodeId ?? 0;
-      const box = spin ? (await cdp.send("DOM.getBoxModel", { nodeId: spin })).model.content : null;
-      await cdp.detach();
+      const spin = await spinBox(spage); // 伪元素的盒只能经 CDP 取（改前的结构）；真元素直接量
       const view = await spage.evaluate(() => {
         const body = document.querySelector("#page-body");
         const r = body.getBoundingClientRect();
-        const el = document.elementFromPoint(r.x + r.width / 2, innerHeight / 2);
+        // 探针点取主体四分之一处、视口中线上：转圈钉在内容区中线的视口中点上，取正中会落在转圈自己身上
+        const el = document.elementFromPoint(r.x + r.width / 4, innerHeight / 2);
         return {
           scrollY, height: document.documentElement.scrollHeight, bodyH: r.height, refetch: body.classList.contains("lt-refetch"),
           hit: el ? { el: el.id || el.className.split(" ")[0] || el.tagName, cursor: getComputedStyle(el).cursor } : null,
@@ -1614,14 +1679,102 @@ module.exports = async (ctx) => {
       await drain(spage);
       await hold.undo();
       await spage.context().close();
-      const cx = box ? (box[0] + box[4]) / 2 : null;
-      const cy = box ? (box[1] + box[5]) / 2 : null;
+      const { cx, cy } = boxCenter(spin);
       // 滚到页尾时页面主体的下沿在视口底上方 24 像素（内容区的内边距）：按它的盒子居中的话，转圈中心的纵坐标是 (160 − 24) − 高度的一半
       const centeredInBody = 160 - 24 - view.bodyH / 2;
-      check("转圈与光标：矮视口（高 160）下的长页面滚到页尾、重读被扣住——转圈（固定定位的伪元素）的中心落在视口里（按页面主体盒子居中的话在视口之外）；指针落点上的光标是 progress",
-        ready && held && view.height > 600 && view.scrollY > 0 && view.refetch && !!box && centeredInBody < 0
+      check("转圈与光标：矮视口（高 160）下的长页面滚到页尾、重读被扣住——转圈（内容区里 sticky 的真元素）的中心落在视口里（按页面主体盒子居中的话在视口之外）；指针落点上的光标是 progress",
+        ready && held && view.height > 600 && view.scrollY > 0 && view.refetch && !!spin && spin.src === "element" && centeredInBody < 0
           && cx > 0 && cx < 1280 && cy > 0 && cy < 160 && view.hit?.el === "lt-content" && view.hit?.cursor === "progress",
-        JSON.stringify({ ready, held, ...view, 按盒子居中的纵坐标: centeredInBody, spinCenter: box ? [cx, cy] : null }));
+        JSON.stringify({ ready, held, ...view, 按盒子居中的纵坐标: centeredInBody, spin }));
+    });
+
+    // 重取转圈落在内容区：短页面（筛选结果为空的记忆列表，视口高 1200）重取被扣住——转圈整个落在 #page-body 矩形 ∩ 视口内（修前以视口
+    // 居中：主体不到一屏时转圈落在页面主体之外）；窄视口宽 800（侧栏在左、内容区窄）——转圈落在内容区的内盒里、中心与内盒中心对齐、
+    // 不压侧栏（修前按视口居中，偏向侧栏一侧）；宽 400（侧栏折成顶栏）同样落在内容区里、不压侧栏
+    await scene("refetch-spin-place", [], async () => {
+      // 短页面 = 主体的下沿在视口中线之上。空筛选的记忆列表主体下沿约 540：视口高 1200 时中线 600 在它之下才算短；缺省的 900 高
+      // 视口里它不短（中线 450 在主体里），两种定位都落在主体里，这条断言分不出来。筛选组合「feedback × 已归档 × 置顶」在本套件的
+      // 数据里必然为空
+      const spage = await newPage(browser, "refetch-spin-short", { viewport: { width: 1280, height: 1200 } });
+      await spage.goto(base + `/?token=${rootTok}`);
+      await spage.waitForSelector(".lt-sider nav");
+      await spage.goto(base + "/app/memories");
+      const ready = await lvLoaded(spage);
+      await drain(spage);
+      for (const [name, value] of Object.entries({ type: "feedback", status: "archived", pinned: "1" })) {
+        await spage.selectOption(`#filter-form select[name="${name}"]`, value);
+      }
+      await spage.evaluate(() => { document.querySelector("#filter-form").requestSubmit(); });
+      const landed = await lvQuiet(spage);
+      await drain(spage);
+      const empty = await spage.evaluate(() => ({
+        rows: document.querySelectorAll("#page-body table tbody tr").length,
+        emptyShown: !!document.querySelector("#page-body .lt-empty"),
+        skeleton: document.querySelectorAll("#page-body .skeleton").length,
+      }));
+      const hold = await holdNext(spage, /\/api\/memories\?/);
+      await spage.evaluate(() => { document.querySelector("#filter-form").requestSubmit(); });
+      const held = await until(() => hold.gate.held);
+      const during = await lv(spage);
+      const spin = await spinBox(spage);
+      const body = await spage.evaluate(() => {
+        const r = document.querySelector("#page-body").getBoundingClientRect();
+        return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, vh: innerHeight };
+      });
+      hold.gate.release();
+      await lvQuiet(spage);
+      await drain(spage);
+      await hold.undo();
+      await spage.context().close();
+      // 页面主体 ∩ 视口：主体整个在视口内时就是它自己的矩形
+      const short = body.bottom < body.vh / 2;
+      check("重取转圈落在内容区：短页面（筛选结果为空的记忆列表，视口高 1200）重取被扣住——转圈整个落在 #page-body 矩形 ∩ 视口内（主体不到一屏；修前以视口居中、落在主体之外）",
+        ready && landed && empty.rows === 0 && empty.emptyShown && empty.skeleton === 0 && held && during.refetch && short && boxInside(spin, body),
+        JSON.stringify({ ready, landed, ...empty, held, refetch: during.refetch, body, short, spin }));
+      // 窄视口：量转圈、内容区的内盒（.lt-content 去掉内边距）与侧栏
+      const narrow = async (width, key) => {
+        const npage = await newPage(browser, key, { viewport: { width, height: 900 } });
+        await npage.goto(base + `/?token=${rootTok}`);
+        await npage.waitForSelector(".lt-sider nav");
+        await npage.goto(base + "/app/memories");
+        const ok = await lvLoaded(npage);
+        await drain(npage);
+        const h = await holdNext(npage, /\/api\/memories\?/);
+        await npage.evaluate(() => { document.querySelector("#filter-form").requestSubmit(); });
+        const got = await until(() => h.gate.held);
+        const sp = await spinBox(npage);
+        const geo = await npage.evaluate(() => {
+          const content = document.querySelector(".lt-content");
+          const r = content.getBoundingClientRect();
+          const cs = getComputedStyle(content);
+          const box = (el) => { const q = el.getBoundingClientRect(); return { x: q.x, y: q.y, right: q.right, bottom: q.bottom, w: q.width, h: q.height }; };
+          return {
+            content: { x: r.x + parseFloat(cs.paddingLeft), y: r.y + parseFloat(cs.paddingTop), right: r.right - parseFloat(cs.paddingRight), bottom: r.bottom - parseFloat(cs.paddingBottom) },
+            sider: box(document.querySelector(".lt-sider")), siderPos: getComputedStyle(document.querySelector(".lt-sider")).position,
+            vw: innerWidth,
+          };
+        });
+        h.gate.release();
+        await lvQuiet(npage);
+        await drain(npage);
+        await h.undo();
+        await npage.context().close();
+        return { ok, got, sp, ...geo };
+      };
+      const w800 = await narrow(800, "refetch-spin-800");
+      const c800 = boxCenter(w800.sp);
+      const contentCx = (w800.content?.x + w800.content?.right) / 2;
+      check("重取转圈落在内容区：视口宽 800（侧栏在左、内容区窄）重取被扣住——转圈落在内容区的内盒里、中心与内盒中心对齐（≤ 1 像素）、不压侧栏（修前按视口居中，偏离内盒中心）",
+        w800.ok && w800.got && w800.siderPos === "sticky" && !!w800.sp
+          && boxInside(w800.sp, w800.content) && Math.abs(c800.cx - contentCx) <= 1 && !boxIntersects(w800.sp, w800.sider),
+        JSON.stringify({ ...w800, 转圈中心: c800.cx, 内盒中心: contentCx }));
+      const w400 = await narrow(400, "refetch-spin-400");
+      const c400 = boxCenter(w400.sp);
+      const contentCx400 = (w400.content?.x + w400.content?.right) / 2;
+      check("重取转圈落在内容区：视口宽 400（侧栏折成顶栏）重取被扣住——转圈落在内容区的内盒里、中心与内盒中心对齐（≤ 1 像素）、不压侧栏",
+        w400.ok && w400.got && !!w400.sp
+          && boxInside(w400.sp, w400.content) && Math.abs(c400.cx - contentCx400) <= 1 && !boxIntersects(w400.sp, w400.sider),
+        JSON.stringify({ ...w400, 转圈中心: c400.cx, 内盒中心: contentCx400 }));
     });
 
     // 两个浏览器都不经代理（run.cjs 的 NO_PROXY）：系统配了 PAC 而取不到时，完整 Chromium 的首次导航卡在代理解析上。PAC 取得到的
@@ -3550,13 +3703,14 @@ module.exports = async (ctx) => {
     // 软等待：限时内成立 → true，超时 → false（不抛）
     const eventually = (fn, arg, ms = 15000) =>
       dpage.waitForFunction(fn, arg, { timeout: ms }).then(() => true, () => false);
-    // 画面读数：重取遮罩与转圈、行在不在、骨架、空态、横幅
+    // 画面读数：重取遮罩与转圈（内容区里的 sticky 真元素，显示着且在转）、行在不在、骨架、空态、横幅
     const refetchView = () => dpage.evaluate(() => {
       const body = document.querySelector("#page-body");
+      const spinEl = document.querySelector(".lt-refetch-spin .lt-spin");
       return {
         refetch: body.classList.contains("lt-refetch"),
         busy: body.getAttribute("aria-busy"),
-        spin: getComputedStyle(body, "::before").animationName,
+        spin: spinEl && spinEl.getClientRects().length > 0 ? getComputedStyle(spinEl).animationName : "none",
         row: !!document.querySelector("#page-body .actions-row #btn-edit"),
         skeleton: document.querySelectorAll("#page-body .skeleton").length,
         empty: document.querySelector("#page-body > .lt-empty")?.textContent?.trim() ?? null,
@@ -6483,7 +6637,7 @@ module.exports = async (ctx) => {
       // 模态遮罩之下、传不到）；不出「读取失败」。取消后再点批量不再重读它（别页的
       // 幽灵选中没法取消勾选——不清掉会让每次批量都读失败，直到整页刷新）。前置同上
       const xStill7 = (await api(`/api/memories/${xOld.p}`)).json.status === "pending";
-      let xGone = { first: null, tips: null, second: null, rereads: -1, post: null, mate: null };
+      let xGone = { first: null, tips: null, second: null, rereads: -1, post: null, mate: null, toast: null, hostBack: null };
       if (xStill7) {
         const xGMate = await mk("审核页 · 幽灵选中的同页普通行"); // 最新 → 第 1 页首位
         xGone.mate = xGMate;
@@ -6505,7 +6659,30 @@ module.exports = async (ctx) => {
         await rpage.waitForSelector("#lt-confirm[open]", { timeout: 8000 }).catch(() => null);
         xGone.first = await rpage.$eval("#lt-confirm[open] .lt-confirm-text", (e) => e.textContent).catch(() => null); // 没开框时是 null（关着的确认框还留着上一份正文）
         xGone.tips = await rpage.$$eval("#lt-message .item", (els) => els.map((e) => e.textContent.trim()));
+        // 提示条在开着的模态里：确认框开着时出一条提示（页面自己的 message()）→ 宿主 #lt-message 挂在 dialog[open] 之下、提示条仍按视口
+        // 定位（顶 12px）、提示条中心点的命中是提示条自己而不是遮罩（修前宿主挂在 body 下、被 top layer 的遮罩压着：命中落在 <dialog>
+        // 上）；取消关掉确认框之后宿主挪回 body（关着的 dialog 是 display:none，不挪回提示条会随模态消失）。提示 2.8 秒后自撤——量完就取消
+        xGone.toast = await rpage.evaluate(() => new Promise((resolve) => {
+          import("/static/js/common.js").then(({ message }) => {
+            message("提示条探针", false);
+            setTimeout(() => {
+              const host = document.getElementById("lt-message");
+              const item = host?.querySelector(".item");
+              const dlg = document.querySelector("dialog[open]");
+              const r = item?.getBoundingClientRect();
+              const hit = r ? document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) : null;
+              resolve({
+                hostInDialog: !!dlg && host?.parentElement === dlg, top: r ? r.top : null,
+                hit: hit ? `${hit.tagName.toLowerCase()}${hit.id ? "#" + hit.id : ""}.${String(hit.className).split(" ")[0]}` : null,
+                hitInItem: !!hit && item.contains(hit),
+              });
+            }, 400); // 入场动画（0.25 秒）走完再量
+          });
+        }));
         await rpage.click("#lt-confirm [data-cancel]").catch(() => null); // 取消：选择集保留，看下一次批量
+        // dialog 的 close 事件是排队派发的：等宿主挪回 body（限时 → false，落在断言上）
+        xGone.hostBack = await rpage.waitForFunction(() => document.getElementById("lt-message")?.parentElement === document.body, null, { timeout: 3000 })
+          .then(() => true, () => false);
         await rpage.unroute(`**${xGPath}?quiet=true`);
         allow4xx.delete(xGPath);
         gets.length = 0;
@@ -6527,6 +6704,10 @@ module.exports = async (ctx) => {
           && xGone.rereads === 0 && !!xGone.post && JSON.stringify(xGone.post.body.ids) === JSON.stringify([xGone.mate])
           && (await api(`/api/memories/${xOld.p}`)).json.status === "pending",
         JSON.stringify(xGone));
+      check("审核页：确认框开着时出提示条 → 宿主挂在开着的模态里、提示条仍按视口定位（顶 12px）、中心点的命中是提示条自己而不是遮罩；关掉确认框后宿主挪回 body",
+        xStill7 && !!xGone.toast && xGone.toast.hostInDialog && xGone.toast.top !== null && Math.abs(xGone.toast.top - 12) <= 1
+          && xGone.toast.hitInItem && xGone.hostBack === true,
+        JSON.stringify(xGone.toast));
 
       // 核对期间本页选中的行全取消勾选、别页那条又已不在（重取答 404）→ 选择集
       // 清空：不出确认框（不出「将把选中的 0 条」）、不发批量请求；「已不在」照常

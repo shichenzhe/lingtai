@@ -122,8 +122,33 @@ module.exports = async (ctx) => {
     check("新建用户：补全姓名后保存 → 进入令牌一次可见弹框", userPosts === 1, `posts=${userPosts}`);
     const sec = await dialogShape(page, "#lt-secret");
     check("令牌弹框：同一套标准壳（右上关闭按钮在位）", !!sec?.closeVisible && sec.headIcon === false, JSON.stringify(sec));
+    // 模态开着时点模态里的按钮出提示条（复制 → 「已复制」/ 复制失败）：提示条宿主挂在开着的模态下、仍按视口定位（顶 12px、水平居中）、
+    // 中心点的命中是提示条自己而不是遮罩；关掉模态后宿主挪回 body（修前宿主挂在 body 下——被 top layer 的遮罩压暗，中心点命中落到
+    // <dialog> 上）。提示 2.8 秒后自撤，入场动画 0.25 秒——等动画走完再量
+    await page.click("#secret-copy");
+    await page.waitForSelector("#lt-message .item", { timeout: 8000 });
+    await page.waitForTimeout(400);
+    const toast = await page.evaluate(() => {
+      const host = document.getElementById("lt-message");
+      const item = host?.querySelector(".item");
+      const dlg = document.querySelector("dialog[open]");
+      const r = item?.getBoundingClientRect();
+      const hit = r ? document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) : null;
+      return {
+        hostInDialog: !!dlg && host?.parentElement === dlg, dialog: dlg?.id ?? null,
+        top: r?.top ?? null, cx: r ? r.x + r.width / 2 : null, vw: innerWidth,
+        hit: hit ? `${hit.tagName.toLowerCase()}${hit.id ? "#" + hit.id : ""}` : null,
+        hitInItem: !!hit && item.contains(hit), text: item?.textContent.trim() ?? null,
+      };
+    });
     await page.click("#lt-secret .lt-modal-close");
     await page.waitForFunction(() => !document.querySelector("#lt-secret[open]"));
+    // dialog 的 close 事件是排队派发的：等宿主挪回 body（限时 → false，落在断言上）
+    const hostBack = await page.waitForFunction(() => document.getElementById("lt-message")?.parentElement === document.body, null, { timeout: 3000 })
+      .then(() => true, () => false);
+    check("提示条在开着的模态里：令牌弹框里点「复制」出提示条 → 宿主挂在开着的模态下、仍按视口定位（顶 12px、水平居中）、中心点的命中是提示条自己而不是遮罩；关掉弹框后宿主挪回 body",
+      toast.hostInDialog && toast.dialog === "lt-secret" && Math.abs(toast.top - 12) <= 1 && Math.abs(toast.cx - toast.vw / 2) <= 1 && toast.hitInItem && hostBack,
+      JSON.stringify({ ...toast, hostBack }));
     const carol = (await api("/api/users")).json.find((u) => u.username === "carol");
     check("新建用户：落库姓名与提交一致", carol?.display_name === "卡罗尔", JSON.stringify(carol));
     // 列表显示姓名、无姓名回落用户名
@@ -2614,19 +2639,23 @@ module.exports = async (ctx) => {
       }),
     });
     const me = (await api("/api/me/profile")).json.username;
-    const view = (page) => page.evaluate(() => ({
-      empty: document.querySelector("#page-body .lt-empty")?.textContent?.trim() ?? null,
-      skeleton: document.querySelectorAll("#page-body .skeleton").length,
-      banner: document.querySelector("#lt-alert")?.style.display ?? "",
-      bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
-      sub: document.querySelector("#page-actions")?.parentElement?.querySelector("p.sub")?.textContent ?? "",
-      // 重取遮罩与转圈：页面主体带 lt-refetch、aria-busy，::before 伪元素在转
-      refetch: document.querySelector("#page-body").classList.contains("lt-refetch"),
-      busy: document.querySelector("#page-body").getAttribute("aria-busy"),
-      spin: getComputedStyle(document.querySelector("#page-body"), "::before").animationName,
-      // 交接单的撤单入口在不在——重取期间行在屏上的直接判据
-      cancel: !!document.querySelector("[data-act=cancel]"),
-    }));
+    const view = (page) => page.evaluate(() => {
+      const body = document.querySelector("#page-body");
+      const spinEl = document.querySelector(".lt-refetch-spin .lt-spin"); // 重取转圈：内容区里的 sticky 真元素，显示着且在转
+      return {
+        empty: document.querySelector("#page-body .lt-empty")?.textContent?.trim() ?? null,
+        skeleton: document.querySelectorAll("#page-body .skeleton").length,
+        banner: document.querySelector("#lt-alert")?.style.display ?? "",
+        bannerText: document.querySelector("#lt-alert [data-text]")?.textContent ?? "",
+        sub: document.querySelector("#page-actions")?.parentElement?.querySelector("p.sub")?.textContent ?? "",
+        // 重取遮罩与转圈：页面主体带 lt-refetch、aria-busy，转圈元素在转
+        refetch: body.classList.contains("lt-refetch"),
+        busy: body.getAttribute("aria-busy"),
+        spin: spinEl && spinEl.getClientRects().length > 0 ? getComputedStyle(spinEl).animationName : "none",
+        // 交接单的撤单入口在不在——重取期间行在屏上的直接判据
+        cancel: !!document.querySelector("[data-act=cancel]"),
+      };
+    });
     // 软等待：限时内成立 → true，超时 → false（不抛）
     const settled = (page) => page.waitForFunction(() => !!document.querySelector("#page-body .lt-empty"), null, { timeout: 8000 })
       .then(() => true, () => false);

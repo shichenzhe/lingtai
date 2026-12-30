@@ -31,13 +31,25 @@ function cycleTheme() {
 
 /* ---------- AntD 交互原语 ---------- */
 
+// 提示条宿主该挂的父节点：有模态开着就是它——经 showModal() 打开的 <dialog> 在 top layer，挂在 body 下的提示条被压在遮罩之下、
+// 还被压暗；没有模态就是 body
+const messageHostParent = () => document.querySelector("dialog[open]") ?? document.body;
+// 把已有提示条的宿主挪到 parent 之下（缺省 = 该挂的父节点）；还没有宿主（没出过提示）什么都不做。模态打开之后（openModal、命令面板）
+// 传那个 dialog；dialog 关掉时由下面捕获阶段的 close 监听挪回——close 不冒泡；关着的 dialog 是 display:none，不挪回提示条会随模态消失
+export const placeMessageHost = (parent = messageHostParent()) => {
+  const host = $("lt-message");
+  if (host && host.parentElement !== parent) parent.appendChild(host);
+  return host;
+};
+document.addEventListener("close", (e) => { if (e.target instanceof HTMLDialogElement) placeMessageHost(); }, true);
+
 export function message(msg, ok = true) {
-  let host = $("lt-message");
+  let host = placeMessageHost(); // 已有的宿主不在该挂的父节点下（上一次出提示之后开了模态）就挪过去
   if (!host) {
     host = document.createElement("div");
     host.id = "lt-message";
     host.className = "lt-message";
-    document.body.appendChild(host);
+    messageHostParent().appendChild(host);
   }
   const el = document.createElement("div");
   el.className = `item ${ok ? "ok" : "err"}`;
@@ -414,6 +426,7 @@ function modalShell({ id, title, body, foot, size = "default", maskClose = false
 function openModal(dlg, focusEl) {
   dlg.returnValue = "";
   dlg.showModal();
+  placeMessageHost(dlg); // 已有提示条的宿主挪进模态（挂在 body 下会被遮罩压暗）
   (focusEl ?? dlg.querySelector(".lt-modal-close"))?.focus();
 }
 
@@ -734,6 +747,7 @@ export function init(opts = {}) {
         <span>⚠</span><span data-text></span>
         <button class="x" id="lt-alert-close" aria-label="${t("common.close")}">✕</button>
       </div>
+      <div class="lt-refetch-spin" aria-hidden="true"><span class="lt-spin"></span></div>
       <div id="page-body"></div>
     </div>`;
   const layout = document.createElement("div");
