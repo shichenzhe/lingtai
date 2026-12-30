@@ -1001,3 +1001,71 @@ async fn wildcard_subscription_stops_at_the_dot_boundary() {
         "游标越过被过滤的那条（照推）"
     );
 }
+
+/// 点结尾条目（kinds=["memories."]，无星）过创建校验、原样存回，按精确
+/// kind 匹配投递：只吃 kind 恰为 `memories.` 的行，同域更长 kind 照滤、
+/// 游标照推（`memories.*` 通配吃 `memories.` 的那半边在 webhook_sched
+/// 单测）。`memories.` 直落 store——采集面保留域拦首段 memories 的冒写，
+/// 点后为空的形态也拦。
+#[tokio::test]
+async fn trailing_dot_kinds_entry_is_exact_match_end_to_end() {
+    let dir = DataDir::new();
+    let (app, st, lt) = replay_app(dir.path());
+    let server = MockServer::start().await;
+
+    // 创建：点结尾条目不含星、走精确分支，kinds 校验不拒
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/webhooks",
+        &format!(r#"{{"url":"{}","kinds":["memories."]}}"#, server.uri()),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "点结尾条目过 kinds 校验"
+    );
+    let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    // kinds 原样存回（列表面读回）
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/webhooks", "").await;
+    let row = json_body(resp)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"].as_str() == Some(id.as_str()))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        row["kinds"],
+        serde_json::json!(["memories."]),
+        "kinds 原样存回"
+    );
+
+    let filtered = append_history(&lt, 2).await; // memories.approved：应被滤掉（在前）
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({ "n": 1 }),
+        })
+        .await
+        .unwrap();
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    tick(&st, &no_proxy_client(), &replay_cfg(), 1000)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        received_kinds(&server).await,
+        vec!["memories.".to_string()],
+        "精确条目只吃 kind 恰为 memories. 的事件"
+    );
+    assert!(cursor_of(&lt, &id).await > filtered, "被滤掉的那条游标照推");
+}

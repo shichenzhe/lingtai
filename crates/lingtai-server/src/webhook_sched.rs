@@ -502,6 +502,29 @@ mod tests {
         assert!(!kind_matches(&s(&[".*"]), ""));
     }
 
+    /// 点后为空的 kind（`memories.`）落在 `memories.*` 通配域内：剥去前缀
+    /// 恰剩一个点、满足点分界——空段不是例外（现行行为）。
+    #[test]
+    fn kind_matches_wildcard_covers_empty_segment_after_the_dot() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert!(
+            kind_matches(&s(&["memories.*"]), "memories."),
+            "点后为空的 kind 与 memories.added 同域，通配照吃"
+        );
+    }
+
+    /// 点结尾条目（`memories.`，无星）走精确分支：只吃 kind 恰为 `memories.`
+    /// 的行，不吃同域更长的 kind——点结尾不隐含通配。
+    #[test]
+    fn kind_matches_trailing_dot_entry_is_exact_not_wildcard() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert!(kind_matches(&s(&["memories."]), "memories."));
+        assert!(
+            !kind_matches(&s(&["memories."]), "memories.approved"),
+            "点结尾条目是精确 kind，不是通配"
+        );
+    }
+
     /// M69 退避曲线：几何增长（1→base、2→2b、3→4b）+ cap 封顶 + base
     /// 钳 ≥1 + 溢出安全（位移 30 钳 + saturating_mul）。
     #[test]

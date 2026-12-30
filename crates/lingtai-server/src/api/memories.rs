@@ -1165,6 +1165,8 @@ pub(super) async fn capture(
     // 与投递面）；`transcript` 无点，不在域表里
     if let Some(domain) = super::kind_catalog::reserved_capture_domain(&ev.kind) {
         let msg = super::kind_catalog::reserved_capture_kind_msg(&ev.kind, domain);
+        tracing::warn!(kind_head = domain, reason = %msg,
+            "reserved capture domain rejected");
         return error_response(anyhow::Error::new(CoreError::Invalid(msg)));
     }
     let actor = guard.actor().unwrap_or_else(|| "agent".into());
