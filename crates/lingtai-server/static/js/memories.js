@@ -76,7 +76,7 @@ async function loadScopeFacets() {
 
 async function reload() {
   syncUrl();
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const qs = new URLSearchParams();
     if (filters.scope) qs.set("scope", filters.scope);
     if (filters.type) qs.set("type", filters.type);
@@ -86,14 +86,14 @@ async function reload() {
     if (filters.order) qs.set("order", filters.order);
     qs.set("limit", String(PAGE + 1));
     qs.set("offset", String(state.offset));
-    let { data: rows, headers } = await apiMeta(`/api/memories?${qs}`);
+    let { data: rows, headers } = await apiMeta(`/api/memories?${qs}`, { signal });
     // 空页回退：写操作（置顶开关）可让当前页的行消失——offset 悬在页界外
     // 时回退一页重取一次，避免空页 + pager 倒挂
     let offset = state.offset;
     if (!rows.length && offset > 0) {
       offset = Math.max(0, offset - PAGE);
       qs.set("offset", String(offset));
-      ({ data: rows, headers } = await apiMeta(`/api/memories?${qs}`));
+      ({ data: rows, headers } = await apiMeta(`/api/memories?${qs}`, { signal }));
     }
     // R7-I②「共 N 条」：头值 = 过滤后行集大小（与窗口行数解耦）；
     // 头缺席（旧形态响应）降级 null——pager 不渲染 total 段

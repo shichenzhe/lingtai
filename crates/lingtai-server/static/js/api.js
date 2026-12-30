@@ -4,6 +4,8 @@
 // 非 2xx 抛 ApiError：message 取 `HTTP <状态码> <服务端 error>`（页内横幅沿用），
 // 另挂 status / code / field / body——表单模态按 field 把错误落到对应字段下，
 // 按 code（conflict 等）换成本地化文案，页面不必解析 message。
+// 读请求缺省 30 秒超时（GET / HEAD，带不带调用方的 signal 都配——两个中止源合一）；写请求不设缺省——超时只是客户端放弃，
+// 服务端可能已提交，报「失败」会误导。中止的拒绝（缺省超时的、调用方自己的 signal 被中止的）一律映射成 timeout: true、status 0
 import { t } from "./i18n.js";
 
 export class ApiError extends Error {
@@ -65,6 +67,24 @@ async function on401() {
 
 // 401 的分流已置跳转；抛出的错挂上 status 与 redirecting——加载助手据此认出「正在跳登录」，画面与横幅都不动
 const unauth = () => Object.assign(new Error(t("api.unauth")), { status: 401, redirecting: true });
+const READ_TIMEOUT_MS = 30_000;
+const timedOut = () => Object.assign(new Error(t("api.timeout")), { status: 0, timeout: true });
+// 给读请求配缺省计时器（计到响应体读完；finally 里清计时器、摘监听）；写请求不配。调用方自己带了 signal 时沿用它的中止：
+// 它一中止、计时器一到，任一发生都中止这次读（React Query 的 queryFn 把传入 signal 与超时组合是同一个做法）
+function readTimer(opts) {
+  const method = String(opts.method ?? "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") return null;
+  const ctrl = new AbortController();
+  const abort = () => ctrl.abort();
+  if (opts.signal?.aborted) abort();
+  else if (opts.signal) opts.signal.addEventListener("abort", abort, { once: true });
+  return { ctrl, timer: setTimeout(abort, READ_TIMEOUT_MS), detach: () => opts.signal?.removeEventListener("abort", abort) };
+}
+// 中止的拒绝映射成 timedOut()：缺省计时器到了、或 signal（调用方的 / 这里配的）已中止；别的原因原样抛
+const rethrow = (e, timed, opts) => {
+  if ((timed?.ctrl.signal ?? opts.signal)?.aborted) throw timedOut();
+  throw e;
+};
 
 // 三个入口共用：去了登录页才抛 unauth()；信任态的「无身份」按普通失败抛给调用方
 const reject = async (resp) => {
@@ -73,19 +93,27 @@ const reject = async (resp) => {
 };
 
 export async function api(path, opts = {}) {
-  const resp = await fetch(path, {
-    credentials: "same-origin",
-    headers: opts.body ? { "content-type": "application/json" } : {},
-    ...opts,
-  });
-  if (resp.status === 401) await reject(resp);
-  if (!resp.ok) await fail(resp);
-  if (resp.status === 204) return null;
-  return resp.json();
+  const timed = readTimer(opts);
+  try {
+    const resp = await fetch(path, {
+      credentials: "same-origin",
+      headers: opts.body ? { "content-type": "application/json" } : {},
+      ...opts,
+      ...(timed ? { signal: timed.ctrl.signal } : {}),
+    });
+    if (resp.status === 401) await reject(resp);
+    if (!resp.ok) await fail(resp);
+    if (resp.status === 204) return null;
+    return await resp.json();
+  } catch (e) {
+    rethrow(e, timed, opts);
+  } finally {
+    if (timed) { clearTimeout(timed.timer); timed.detach(); }
+  }
 }
 
 /* 原始响应（非 JSON 体消费方——附件下载）：401/非 2XX 分流与 api() 同源，
-   回 Response 本体由调用方处置 */
+   回 Response 本体由调用方处置；不设缺省超时（大附件下载不该被 30 秒掐断） */
 export async function apiRaw(path) {
   const resp = await fetch(path, { credentials: "same-origin" });
   if (resp.status === 401) await reject(resp);
@@ -108,15 +136,23 @@ export function hideErr(el) {
 }
 
 /* 响应头伴取（X-Total-Count「共 N 条」）：body + headers 一起回（api() 只回
-   body——401/非 2XX 分流语义同源不复制） */
+   body——401/非 2XX 分流语义同源不复制）；读请求的缺省超时与中止的映射同 api() */
 export async function apiMeta(path, opts = {}) {
-  const resp = await fetch(path, {
-    credentials: "same-origin",
-    headers: opts.body ? { "content-type": "application/json" } : {},
-    ...opts,
-  });
-  if (resp.status === 401) await reject(resp);
-  if (!resp.ok) await fail(resp);
-  const data = resp.status === 204 ? null : await resp.json();
-  return { data, headers: resp.headers };
+  const timed = readTimer(opts);
+  try {
+    const resp = await fetch(path, {
+      credentials: "same-origin",
+      headers: opts.body ? { "content-type": "application/json" } : {},
+      ...opts,
+      ...(timed ? { signal: timed.ctrl.signal } : {}),
+    });
+    if (resp.status === 401) await reject(resp);
+    if (!resp.ok) await fail(resp);
+    const data = resp.status === 204 ? null : await resp.json();
+    return { data, headers: resp.headers };
+  } catch (e) {
+    rethrow(e, timed, opts);
+  } finally {
+    if (timed) { clearTimeout(timed.timer); timed.detach(); }
+  }
 }

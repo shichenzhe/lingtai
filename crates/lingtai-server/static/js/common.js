@@ -260,7 +260,8 @@ const hasDraft = () => {
 // 不受影响；侧栏、顶栏与横幅在页面主体之外，重取期间照常可用）。
 // fn 返回的对象只在这一次仍是最近一次加载时才并入 state：连点起的两次重读里先起的那次，连同它的
 // 错误一起丢弃——fn 要这份保护就把结果返回出来，别直接写 state；返回值须 JSON 兼容（判没变拿它的 JSON 文本比——带循环
-// 引用或 BigInt 的返回值会让那一步抛出，加载函数的 promise 没有人接）。fn 抛出时记下错误、复位并重渲染
+// 引用或 BigInt 的返回值会让那一步抛出，加载函数的 promise 没有人接）。起新加载时中止被顶掉的那次的读：fn 接加载助手给的
+// signal、透传给它这次发出的读（键变了就中止旧查询——React Query / SWR 的做法），它的拒绝按序号丢弃。fn 抛出时记下错误、复位并重渲染
 // （没有行出空态，有旧行留着旧行，原因在横幅里）；正在跳登录的 401（错上带 redirecting）：画面与横幅都不动——信任态的「无身份」
 // 没有这个标记，照常按失败落地。回这次加载的结果：true 落地并
 // 重画；"same" 后台重验落地而返回值与上一次落地逐字相同、没重画；false 没落地（soft 票没放行 / 过期完成 / 正在跳登录 / 失败）。
@@ -275,6 +276,10 @@ export const load = async (state, render, fn) => {
   // soft 票（切回本页 / 网络恢复）：数据够旧、页面主体里没有用户的草稿、没有别的加载在途（在途的那次会带着新数据落定）才重验
   if (ticket?.soft && !((inflight.get(state) ?? 0) === 0 && !hasDraft() && Date.now() - (landedAt.get(state) ?? 0) >= STALE_MS)) return false;
   const seq = (state.loadSeq = (state.loadSeq ?? 0) + 1);
+  // 被顶掉的旧读：客户端中止（soft 票没放行的早退在上面，不碰在途的那次）
+  state.loadAbort?.abort();
+  const ctrl = new AbortController();
+  state.loadAbort = ctrl;
   const body = $("page-body");
   // 正在跳登录的早退留下的重取那一帧带着遮罩与 inert 进 bfcache——后台入口把它们撤掉
   if (background) {
@@ -300,7 +305,7 @@ export const load = async (state, render, fn) => {
   let result;
   inflight.set(state, (inflight.get(state) ?? 0) + 1);
   try {
-    result = await fn();
+    result = await fn(ctrl.signal);
   } catch (e) {
     if (e.redirecting || seq !== state.loadSeq) return false;
     state.loadError = e;
@@ -828,8 +833,9 @@ export function init(opts = {}) {
     return Promise.all([soft("/api/teams"), soft("/api/projects")]);
   };
   // 在册用户清单（姓名表来源）：同样先问身份——对非超管恒 403
-  const adminUsers = async () =>
-    ((await selfFace) === "on" && profile?.is_super === false) ? [] : api("/api/users").catch(() => []);
+  // 这两条读可带调用方（页面加载回调）的 signal：被顶掉的加载中止它们
+  const adminUsers = async (signal) =>
+    ((await selfFace) === "on" && profile?.is_super === false) ? [] : api("/api/users", { signal }).catch(() => []);
   // 当前用户名（「是不是本人的行」的判据）：已登录取档案（顺带把本人姓名
   // 记入姓名表）、鉴权关闭为内置 default 身份；探测不出回 null——页面按
   // 「都是本人的」处理，判权交给服务端
@@ -843,19 +849,19 @@ export function init(opts = {}) {
   };
   // 同事姓名表属 /api/me 自助面：鉴权关闭形态没有身份、该端点恒 401——先问身份，
   // 无身份就不取，省一次注定失败的读（adminUsers 同法；api() 读答 401 时自己会先探身份面，不会再去 /login）
-  const peersNames = async () =>
+  const peersNames = async (signal) =>
     (await selfFace) === "off"
       ? []
-      : api("/api/me/peers")
+      : api("/api/me/peers", { signal })
           .then((r) => (Array.isArray(r?.peers) ? r.peers : []))
           .catch(() => []);
   // 姓名表取齐（所有者 / 收发人列）：本人档案 + 超管的在册用户清单 +
   // 同事姓名（/api/me/peers = 本人 + 同团队成员，非超管也可见）+ 可见范围名
-  const people = async () => {
+  const people = async (signal) => {
     const [, users, peers] = await Promise.all([
       whoami(),
-      adminUsers(),
-      peersNames(),
+      adminUsers(signal),
+      peersNames(signal),
       loadScopeNames(),
     ]);
     rememberUsers(users);

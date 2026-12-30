@@ -32,13 +32,13 @@ function syncUrl() {
 
 async function reload() {
   syncUrl();
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(filters)) if (v) qs.set(k, v);
     qs.set("limit", String(PAGE + 1));
     qs.set("offset", String(state.offset));
     const [{ data: rows, headers }] = await Promise.all([
-      apiMeta(`/api/transcripts?${qs}`), app.people(),
+      apiMeta(`/api/transcripts?${qs}`, { signal }), app.people(signal),
     ]);
     // R7-I② 头值 = 过滤后行集大小；缺席（旧形态）降级 null
     const total = parseInt(headers.get("x-total-count") ?? "", 10);

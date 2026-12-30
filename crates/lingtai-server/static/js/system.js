@@ -154,11 +154,11 @@ function render() {
 }
 
 async function reload() {
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     // 三请求失败高度相关——all 任一失败统一横幅；范围名称失败不拖垮主面
     const [cfg, backup] = await Promise.all([
-      api("/api/system/config"),
-      api("/api/system/backup"),
+      api("/api/system/config", { signal }),
+      api("/api/system/backup", { signal }),
       loadScopeNames(),
     ]);
     return { cfg, backup };

@@ -44,12 +44,12 @@ function dailyChart(days, values) {
 // 展开的行照留——取数回调里不碰它们（回调只返回结果）
 async function reload({ background } = {}) {
   if (!background) { expandedRun = null; runDetail.clear(); }
-  const landed = await load(state, render, async () => {
+  const landed = await load(state, render, async (signal) => {
     // stats 主面与 runs 并行（allSettled——runs 失败只隐去本段，主面照常）
     // 名称表（范围 / 事件类型）一并预取：失败不拖垮主面（名称回落线值）
     const [statsRes, runsRes] = await Promise.allSettled([
-      api("/api/stats"),
-      api("/api/dream/runs?limit=10"),
+      api("/api/stats", { signal }),
+      api("/api/dream/runs?limit=10", { signal }),
       loadScopeNames(),
       loadKindCatalog(),
     ]);

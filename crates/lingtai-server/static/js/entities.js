@@ -29,8 +29,8 @@ async function reload() {
   const params = new URLSearchParams();
   if (filters.scope.trim()) params.set("scope", filters.scope.trim());
   if (filters.q.trim()) params.set("q", filters.q.trim());
-  const landed = await load(state, render, async () => {
-    const [r] = await Promise.all([api(`/api/entities?${params}`), loadScopeNames()]);
+  const landed = await load(state, render, async (signal) => {
+    const [r] = await Promise.all([api(`/api/entities?${params}`, { signal }), loadScopeNames()]);
     return { rows: r.items ?? [], total: r.total ?? 0 };
   });
   if (!open || expanded !== open) return;

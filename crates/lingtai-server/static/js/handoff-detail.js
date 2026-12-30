@@ -27,9 +27,9 @@ async function reload() {
     render();
     return;
   }
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const [d] = await Promise.all([
-      api(`/api/handoffs/${encodeURIComponent(id)}`), app.people(),
+      api(`/api/handoffs/${encodeURIComponent(id)}`, { signal }), app.people(signal),
     ]);
     return { d }; // 结果交给助手并入：过期的重读写不进 state
   });

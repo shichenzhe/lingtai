@@ -46,11 +46,11 @@ async function run() {
   if (!q) return;
   state.searched = true;
   syncUrl();
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const qs = new URLSearchParams({ q, limit: String(PAGE + 1), offset: String(state.offset) });
     if (filters.type) qs.set("type", filters.type);
     if (filters.scope) qs.set("scope", filters.scope);
-    const [d] = await Promise.all([api(`/api/search?${qs}`), loadScopeNames()]);
+    const [d] = await Promise.all([api(`/api/search?${qs}`, { signal }), loadScopeNames()]);
     return { hasNext: (d.hits ?? []).length > PAGE, hits: (d.hits ?? []).slice(0, PAGE), graphHits: d.graph_hits ?? [] };
   });
 }

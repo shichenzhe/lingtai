@@ -21,10 +21,10 @@ async function reload() {
     render();
     return;
   }
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const [rows, tokens] = await Promise.all([
-      api("/api/users"),
-      api(`/api/users/${encodeURIComponent(username)}/tokens`),
+      api("/api/users", { signal }),
+      api(`/api/users/${encodeURIComponent(username)}/tokens`, { signal }),
     ]);
     return { u: rows.find((r) => r.username === username) ?? null, tokens }; // 结果交给助手并入：过期的重读写不进 state
   });

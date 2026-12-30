@@ -78,7 +78,8 @@ function groupsFor(audited) {
 }
 
 // 取一页：查询参数取调用时的筛选与页码（只选了分类时，按给定的分类清单展开类型——缺省用页面上的）；结果返回给调用方
-async function fetchPage(offset = state.offset, groups = state.groups) {
+// signal = 加载助手给的（经 reload 透传）：被顶掉的加载中止这次取页
+async function fetchPage(offset = state.offset, groups = state.groups, signal) {
   const qs = new URLSearchParams();
   const group = state.domain ? groups.find((g) => g.domain === state.domain) : null;
   const kinds = state.kind ? [state.kind] : group ? group.kinds.map(([k]) => k) : [];
@@ -92,7 +93,7 @@ async function fetchPage(offset = state.offset, groups = state.groups) {
   if (state.informed) qs.append("payload", `expected_target_pinned=${state.informed}`);
   qs.set("limit", String(PAGE));
   qs.set("offset", String(offset));
-  const r = await api(`/api/audit?${qs}`);
+  const r = await api(`/api/audit?${qs}`, { signal });
   return { audited: new Set(r.kinds ?? []), total: r.total ?? 0, hits: r.events ?? [] };
 }
 
@@ -100,12 +101,12 @@ async function fetchPage(offset = state.offset, groups = state.groups) {
 // 取数回调里不碰它（回调只返回结果）
 async function reload({ background } = {}) {
   if (!background) expanded = null;
-  const landed = await load(state, render, async () => {
-    const [page] = await Promise.all([fetchPage(), loadKindCatalog()]);
+  const landed = await load(state, render, async (signal) => {
+    const [page] = await Promise.all([fetchPage(state.offset, state.groups, signal), loadKindCatalog()]);
     const groups = groupsFor(page.audited);
     // offset 越界（窗口空但全量非空——筛选收紧/数据淘汰后）回 0 重查
     const offset = state.offset > 0 && page.hits.length === 0 && page.total > 0 ? 0 : state.offset;
-    if (offset !== state.offset) Object.assign(page, await fetchPage(offset, groups));
+    if (offset !== state.offset) Object.assign(page, await fetchPage(offset, groups, signal));
     return { ...page, offset, groups };
   });
   if (background && landed === true) { expanded = null; render(); }

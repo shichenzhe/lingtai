@@ -36,10 +36,10 @@ async function reload() {
     render();
     return;
   }
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const [profile, tokens] = await Promise.all([
-      api("/api/me/profile"),
-      api("/api/me/tokens"),
+      api("/api/me/profile", { signal }),
+      api("/api/me/tokens", { signal }),
     ]);
     return { profile, tokens: tokens ?? [] };
   });

@@ -15,8 +15,8 @@ const { load } = app;
 
 
 async function reload() {
-  await load(state, render, async () => {
-    const rows = await api("/api/users");
+  await load(state, render, async (signal) => {
+    const rows = await api("/api/users", { signal });
     return { rows };
   });
 }

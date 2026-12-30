@@ -21,10 +21,10 @@ const STATUS_TAG = {
 };
 
 async function reload() {
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const qs = new URLSearchParams({ direction: filters.direction });
     if (filters.status.size) qs.set("status", [...filters.status].join(","));
-    const [rows] = await Promise.all([api(`/api/handoffs?${qs}`), app.people()]);
+    const [rows] = await Promise.all([api(`/api/handoffs?${qs}`, { signal }), app.people(signal)]);
     return { rows };
   });
 }

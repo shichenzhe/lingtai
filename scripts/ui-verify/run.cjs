@@ -297,6 +297,17 @@ function isMainDocNavigation(page, r) {
   }
 }
 
+/** 请求中止那一类失败的 errorText：页面自己 abort() 的读在 Chromium 里报 net::ERR_ABORTED（playwright-core 1.64.1 实测）。 */
+const ABORT_ERROR_TEXTS = new Set(["net::ERR_ABORTED"]);
+const isAbortErrorText = (text) => ABORT_ERROR_TEXTS.has(text);
+
+/** requestfailed 入不入页面的报错袋：路径登记了「预期中止」（按 pathname，形同 allow4xx）且 errorText 是中止那一类 → null（不入袋）；
+ *  别的一律入袋——回入袋的那一行（路径 + errorText）。 */
+function requestFailureLine(allowAbort, url, errorText) {
+  const { pathname } = new URL(url);
+  return allowAbort.has(pathname) && isAbortErrorText(errorText) ? null : `reqfail ${pathname} ${errorText}`;
+}
+
 /** 浏览器夹具：建上下文（zh-CN + 记录报错 + 捕获 cytoscape 实例）与 REST 助手。 */
 function makeHarness({ browser, base, check, chromium, unitNow = () => null }) {
   const errors = {};
@@ -304,6 +315,9 @@ function makeHarness({ browser, base, check, chromium, unitNow = () => null }) {
   const owners = new Map();
   /** 脚本故意触发的负向用例（期望 4xx）路径——不计入「无 4xx」。 */
   const allow4xx = new Set();
+  /** 预期中止的路径（按 pathname）：页面自己中止的读——加载助手起新加载时中止被顶掉的旧读、读请求的缺省超时——
+   *  requestfailed 的 errorText 是中止那一类时不入报错袋；用完即撤，别的一律照旧入袋（判据在 requestFailureLine）。 */
+  const allowAbort = new Set();
   /** 每个页面的在途请求与它最近一次归零的时刻（watch 时建；drain 用）。 */
   const inflight = new WeakMap();
 
@@ -320,9 +334,10 @@ function makeHarness({ browser, base, check, chromium, unitNow = () => null }) {
         bag.push(`http ${r.status()} ${u.pathname}`);
       }
     });
-    page.on("requestfailed", (r) =>
-      bag.push(`reqfail ${new URL(r.url()).pathname} ${r.failure()?.errorText ?? ""}`),
-    );
+    page.on("requestfailed", (r) => {
+      const line = requestFailureLine(allowAbort, r.url(), r.failure()?.errorText ?? "");
+      if (line) bag.push(line);
+    });
     /** 在途账：request 记入、requestfinished / requestfailed 划掉。主文档发出跨文档导航的请求时整账划掉——旧文档里还没结束的请求
      *  再也等不到结束事件（读答 401 的页面不读响应体就跳登录页，那条读如此；扣着没应答的、服务端还没答的也一样），不划掉
      *  账就归不了零，之后每次 drain 都等满上限。前提是「导航请求发出 ⇒ 文档会走」：发了请求而文档没走时账会少数
@@ -567,7 +582,7 @@ function makeHarness({ browser, base, check, chromium, unitNow = () => null }) {
     return { landed, snap };
   };
 
-  return { errors, owners, allow4xx, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser, launchArgsOf };
+  return { errors, owners, allow4xx, allowAbort, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser, launchArgsOf };
 }
 
 const STATIC_UNIT = "#static"; // sweepStatic 那两条断言的归属（伪单元：不是套件声明出来的）
@@ -1185,6 +1200,8 @@ module.exports = {
   EXIT_SKIP,
   UsageError,
   STATIC_UNIT,
+  isAbortErrorText,
+  requestFailureLine,
   hasSelection,
   parseArgs,
   indexPath,

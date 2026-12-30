@@ -75,11 +75,11 @@ const TYPE_TAG = {
 };
 
 async function reload() {
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const [pend, conf, queue] = await Promise.all([
-      fetchSeg("pending", `/api/memories?status=pending&limit=${PAGE + 1}`, PAGE),
-      fetchSeg("conflicts", `/api/memories?status=conflict&limit=${PAGE + 1}`, PAGE),
-      fetchSeg("queue", `/api/conflicts?status=all&limit=${QPAGE + 1}`, QPAGE),
+      fetchSeg("pending", `/api/memories?status=pending&limit=${PAGE + 1}`, PAGE, signal),
+      fetchSeg("conflicts", `/api/memories?status=conflict&limit=${PAGE + 1}`, PAGE, signal),
+      fetchSeg("queue", `/api/conflicts?status=all&limit=${QPAGE + 1}`, QPAGE, signal),
       loadScopeNames(),
     ]);
     // 只换行与 hasMore：段上的页码 / 偏移与批量选择集不动（重取沿用当前页）
@@ -91,9 +91,9 @@ async function reload() {
   });
 }
 
-// 单段按当前 offset 取页（limit+1 探测 hasMore 后裁回页宽）；结果返回给调用方
-async function fetchSeg(key, base, page) {
-  const rows = await api(`${base}&offset=${state[key].offset}`);
+// 单段按当前 offset 取页（limit+1 探测 hasMore 后裁回页宽）；结果返回给调用方。signal 可选：加载回调传它（被顶掉的加载中止这次读），翻页不传
+async function fetchSeg(key, base, page, signal) {
+  const rows = await api(`${base}&offset=${state[key].offset}`, { signal });
   return { hasMore: rows.length > page, rows: rows.slice(0, page) };
 }
 

@@ -131,10 +131,21 @@ async function main() {
   // 断言名是契约（次序按规格表）；一条断言体里抛的错只红这一条，后面的照跑
   const assertions = [
     ["exports：跑批器导出纯调度函数、被 require 时不跑 main", () => {
-      for (const k of ["EXIT_OK", "EXIT_FAIL", "EXIT_ERROR", "EXIT_SKIP", "UsageError", "STATIC_UNIT", "hasSelection", "parseArgs", "indexPath", "sourcePrints", "loadIndex", "writeIndex", "makeUnits", "makePlanner", "near", "onlyRegex", "resolve", "plannedIds", "planLine", "planForms", "judgeRun", "keepsIndex", "missingOf", "verdict"]) {
+      for (const k of ["EXIT_OK", "EXIT_FAIL", "EXIT_ERROR", "EXIT_SKIP", "UsageError", "STATIC_UNIT", "isAbortErrorText", "requestFailureLine", "hasSelection", "parseArgs", "indexPath", "sourcePrints", "loadIndex", "writeIndex", "makeUnits", "makePlanner", "near", "onlyRegex", "resolve", "plannedIds", "planLine", "planForms", "judgeRun", "keepsIndex", "missingOf", "verdict"]) {
         const t = typeof mod[k];
         if (t !== "function" && t !== "number" && t !== "string") throw new Error(`${k} 不在导出里（typeof ${t}）`);
       }
+    }],
+    ["requestFailureLine：预期中止白名单——登记了的路径 + 中止类 errorText 不入报错袋（null）；没登记的照旧入；登记了但 errorText 不是中止类照旧入；按 pathname 认（带查询串的 URL 也算登记了的）；空名单一律入", () => {
+      const allow = new Set(["/api/memories"]);
+      ok(mod.isAbortErrorText("net::ERR_ABORTED") && !mod.isAbortErrorText("net::ERR_CONNECTION_REFUSED") && !mod.isAbortErrorText(""), "中止类的 errorText 只有 net::ERR_ABORTED");
+      eq(mod.requestFailureLine(allow, "http://127.0.0.1:1/api/memories?limit=21&offset=0", "net::ERR_ABORTED"), null, "登记了的中止不入袋");
+      eq(mod.requestFailureLine(allow, "http://127.0.0.1:1/api/memories", "net::ERR_ABORTED"), null, "登记了的路径不带查询串也不入袋");
+      eq(mod.requestFailureLine(allow, "http://127.0.0.1:1/api/memories/01A", "net::ERR_ABORTED"), "reqfail /api/memories/01A net::ERR_ABORTED", "登记是整个 pathname 相等——前缀相同不算");
+      eq(mod.requestFailureLine(allow, "http://127.0.0.1:1/api/other", "net::ERR_ABORTED"), "reqfail /api/other net::ERR_ABORTED", "没登记的中止照旧入袋");
+      eq(mod.requestFailureLine(allow, "http://127.0.0.1:1/api/memories", "net::ERR_CONNECTION_REFUSED"), "reqfail /api/memories net::ERR_CONNECTION_REFUSED", "登记了但 errorText 不是中止类照旧入袋");
+      eq(mod.requestFailureLine(allow, "http://127.0.0.1:1/api/memories", ""), "reqfail /api/memories ", "登记了但没有 errorText 照旧入袋");
+      eq(mod.requestFailureLine(new Set(), "http://127.0.0.1:1/api/memories", "net::ERR_ABORTED"), "reqfail /api/memories net::ERR_ABORTED", "空名单");
     }],
     ["parseArgs：--list 与 --audit 同给是用法错", () => {
       eq(usageThrow(() => mod.parseArgs(["--list", "--audit"])), "--list 与 --audit 不能一起用", "message");

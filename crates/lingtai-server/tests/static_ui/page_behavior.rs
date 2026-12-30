@@ -441,8 +441,10 @@ fn rollback_requests_carry_the_latest_version_and_handle_409() {
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    let row = code.find("const m = await api(`/api/memories/${encodeURIComponent(id)}`)");
-    let vers = code.find("await api(`/api/memories/${encodeURIComponent(id)}/versions`)");
+    let row =
+        code.find("const m = await api(`/api/memories/${encodeURIComponent(id)}`, { signal })");
+    let vers =
+        code.find("await api(`/api/memories/${encodeURIComponent(id)}/versions`, { signal })");
     assert!(
         matches!((row, vers), (Some(r), Some(v)) if v < r) && !code.contains("Promise.all("),
         "reload 须先取版本链、再取行（不并行）——令牌晚于行读时「旧行 + 新令牌」的确认照常通过（字面标记：取数的两行改写时同步这里）：{load}"
@@ -517,8 +519,8 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            reload.contains("await load(state, render, async () => {"),
-            "{file} 的加载须经共用加载助手（字面标记：改写时同步这里）：{reload}"
+            reload.contains("await load(state, render, async (signal) => {"),
+            "{file} 的加载须经共用加载助手、取数回调接它给的 signal（字面标记：改写时同步这里）：{reload}"
         );
         assert!(
             code.contains(&format!(
@@ -774,7 +776,7 @@ fn list_pages_load_through_the_shared_helper() {
         };
         let f = body_to_end(&src, &sig);
         let c = code(f);
-        let head = "await load(state, render, async () => {";
+        let head = "await load(state, render, async (signal) => {";
         let at = c.find(head).unwrap_or_else(|| {
             panic!("{file} 的加载须经共用加载助手（字面标记：改写时同步这里）：{f}")
         });
@@ -883,7 +885,7 @@ fn list_pages_load_through_the_shared_helper() {
         // 取数回调同样不写模块级的可变状态（与上面十三个列表页同一条规则）
         let c = code(body_to_end(&src, "async function reload("));
         let at = c
-            .find("await load(state, render, async () => {")
+            .find("await load(state, render, async (signal) => {")
             .expect("详情页的加载须经共用加载助手");
         let cb = &c[at..];
         let cb = &cb[..cb.find("\n  });").expect("取数回调应有结尾")];
@@ -993,7 +995,7 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
     let tr = std::fs::read_to_string("static/js/transcript-detail.js")
         .expect("transcript-detail.js readable");
     assert!(
-        tr.contains("const landed = await load(state, render, async () => {")
+        tr.contains("const landed = await load(state, render, async (signal) => {")
             && tr.contains("if (landed === true) await loadRels();"),
         "会话详情页须按加载有没有「落地并重画」决定取不取提炼产出——恢复重验没变（回 \"same\"）时不取（字面标记：改写时同步这里）"
     );
@@ -1095,6 +1097,78 @@ fn a_page_revalidates_when_restored_from_the_back_forward_cache() {
     }
 }
 
+/// 被顶掉的加载中止旧读：十七个登记了加载函数的页面模块，取数回调接加载助手给的 `signal`，回调里每一处读——直接发出的
+/// `api()` / `apiMeta()`、经取数助手（`fetchPage` / `fetchSeg` / `app.people`）发出的——都把它透传下去；页面生存期只取一次的
+/// 名称表（`loadScopeNames` / `loadKindCatalog`）与加载函数之外的读不传：中止名称表的读会让它永久落空。深语义见
+/// `docs/architecture.md`——这里只钉接线（每个读的调用行都带 signal），行为由浏览器套件验（页面套件的 visible-matrix）。
+#[test]
+fn a_load_callback_passes_the_abort_signal_to_its_reads() {
+    fn body_to_end<'a>(src: &'a str, head: &str) -> &'a str {
+        let at = src.find(head).unwrap_or_else(|| panic!("应有 {head}"));
+        let f = &src[at..];
+        let end = [f.find("\n}\n"), f.find("\n};\n")]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("函数应有结尾");
+        &f[..end]
+    }
+    fn code(fn_body: &str) -> String {
+        fn_body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    for (file, loader) in [
+        ("acl.js", "reload"),
+        ("audit.js", "reload"),
+        ("entities.js", "reload"),
+        ("handoffs.js", "reload"),
+        ("memories.js", "reload"),
+        ("profile.js", "reload"),
+        ("review.js", "reload"),
+        ("search.js", "run"),
+        ("stats.js", "reload"),
+        ("system.js", "reload"),
+        ("transcripts.js", "reload"),
+        ("users.js", "reload"),
+        ("webhooks.js", "reload"),
+        ("memory-detail.js", "reload"),
+        ("transcript-detail.js", "reload"),
+        ("handoff-detail.js", "reload"),
+        ("user-detail.js", "reload"),
+    ] {
+        let src = std::fs::read_to_string(format!("static/js/{file}")).expect("页面模块可读");
+        // 三个接 background 的页面加载函数带头参（另一枚守卫钉着那一行）
+        let sig = if matches!(file, "audit.js" | "stats.js" | "memory-detail.js") {
+            format!("async function {loader}({{ background }} = {{}}) {{")
+        } else {
+            format!("async function {loader}() {{")
+        };
+        let c = code(body_to_end(&src, &sig));
+        let head = "load(state, render, async (signal) => {";
+        let at = c.find(head).unwrap_or_else(|| {
+            panic!("{file} 的取数回调须接加载助手给的 signal（字面标记：改写时同步这里）：{c}")
+        });
+        let cb = &c[at..];
+        let cb = &cb[..cb.find("\n  });").expect("取数回调应有结尾")];
+        let bare: Vec<&str> = cb
+            .lines()
+            .filter(|l| {
+                let is_read = ["api(", "apiMeta(", "fetchPage(", "fetchSeg(", "app.people("]
+                    .iter()
+                    .any(|k| l.contains(k));
+                is_read && !l.contains("signal")
+            })
+            .collect();
+        assert!(
+            bare.is_empty(),
+            "{file} 的取数回调里这些读没接 signal——被顶掉的加载中止不了它们（字面标记：改写时同步这里）：{bare:?}"
+        );
+    }
+}
+
 /// 回到本页的另两个触发面（切回标签页、网络恢复）：登记助手发的是 soft 票，`load` 入口按陈旧度（距上一次落地满 `STALE_MS`；失败不算
 /// 落地）、草稿（页面主体里用户改过、还连在文档里的控件）与在途情况放行，没放行回 `false`；这份登记起的重验在途时后到的触发算同一次。
 /// 深语义见 `docs/specs/2026-12-26-revalidate-on-visible.md` §二——这里只钉改变行为的字面，行为由页面套件验（K2 矩阵、K3 页面级流程）。
@@ -1158,8 +1232,12 @@ fn a_return_triggers_respect_staleness_and_drafts() {
             "soft 票的放行条件缺一不可：没有别的加载在途、页面主体里没有用户的草稿、距上一次落地满 STALE_MS（没落地过算陈旧）；没放行回 false——不发读、不动画面与 state",
         ),
         (
-            "inflight.set(state, (inflight.get(state) ?? 0) + 1);\n  try {\n    result = await fn();\n",
-            "取数在途计入——soft 票据此不顶掉在途的那一次",
+            "state.loadAbort?.abort();\n  const ctrl = new AbortController();\n  state.loadAbort = ctrl;\n",
+            "起新加载就中止被顶掉的旧读（键变了就中止旧查询）——放在 soft 票的早退之后、取数之前；signal 记在 state 上，下一次加载中止它",
+        ),
+        (
+            "inflight.set(state, (inflight.get(state) ?? 0) + 1);\n  try {\n    result = await fn(ctrl.signal);\n",
+            "取数在途计入——soft 票据此不顶掉在途的那一次；signal 交给 fn 透传给它这次发出的读",
         ),
         (
             "    return false;\n  } finally {\n    inflight.set(state, inflight.get(state) - 1);\n  }\n",
@@ -1311,7 +1389,7 @@ fn a_restore_revalidation_runs_in_the_background() {
         for (marker, why) in [
             (keep, format!("用户发起的重取照旧在重读一开始就收起{what}")),
             (
-                "const landed = await load(state, render, async () => {",
+                "const landed = await load(state, render, async (signal) => {",
                 "取加载的返回值——落地并重画、没变、没落地三种去向不同".to_string(),
             ),
             (

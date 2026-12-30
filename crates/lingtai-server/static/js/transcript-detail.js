@@ -57,7 +57,7 @@ async function reload() {
     render();
     return;
   }
-  const landed = await load(state, render, async () => {
+  const landed = await load(state, render, async (signal) => {
     // 指针径（lt:t:）必须带 owner，缺它服务端答 400：优先取链接带来的
     // owner（记忆详情页的溯源链接带范围所有者），没有才回落本人；行 id 径
     // 不收 owner 参数（判权按行自身）
@@ -65,7 +65,7 @@ async function reload() {
       || (id.startsWith("lt:t:") ? await app.whoami() : null);
     const owner = id.startsWith("lt:t:") && me ? `?owner=${encodeURIComponent(me)}` : "";
     const [d] = await Promise.all([
-      api(`/api/transcripts/${encodeURIComponent(id)}${owner}`), app.people(),
+      api(`/api/transcripts/${encodeURIComponent(id)}${owner}`, { signal }), app.people(signal),
     ]);
     return { d }; // 结果交给助手并入：过期的重读写不进 state
   });

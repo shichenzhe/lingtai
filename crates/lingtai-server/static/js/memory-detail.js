@@ -154,7 +154,7 @@ async function reload({ background } = {}) {
     return;
   }
   if (!background) state.openDiff = null; // 版本链刷新后旧行可能已变，展开态收起；后台重验等落地之后按变没变再定
-  const landed = await load(state, render, async () => {
+  const landed = await load(state, render, async (signal) => {
     // 先取版本链、再取行（范围名并行、失败静默）：回滚 / 恢复请求的前置条件令牌取自版本链，不得晚于
     // 它所对照的那次行读——两样并行取时，两次读之间落进的一次写会让页面成了「旧行 + 新令牌」，
     // 确认按没看到过的行发出、照常通过；这个次序下那样的写只会让令牌过期（409 → 重读）
@@ -163,11 +163,11 @@ async function reload({ background } = {}) {
     // 取自这条链，读不到就不批准（否则令牌是 0，改过的提案会陷进「409 → 重读仍失败 → 再点
     // 又一样」的循环，提示失实）；读恢复后的重读把它清掉
     let versFailed = false;
-    const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => {
+    const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`, { signal }).catch(() => {
       versFailed = true;
       return [];
     });
-    const m = await api(`/api/memories/${encodeURIComponent(id)}`);
+    const m = await api(`/api/memories/${encodeURIComponent(id)}`, { signal });
     await scopeNames;
     return { m, vers, versFailed }; // 结果交给助手并入：过期的重读写不进 state
   });

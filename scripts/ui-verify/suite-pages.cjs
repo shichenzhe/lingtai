@@ -33,7 +33,7 @@ const cyState = (page) =>
   });
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf, errors, scene, stage } = ctx;
+  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, allowAbort, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf, errors, scene, stage } = ctx;
 
   // ---- A. 未登录面 ----
   await scene("a-unauth", [], async () => {
@@ -222,6 +222,74 @@ module.exports = async (ctx) => {
           seen && v.empty === "无权查看" && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 403 list denied probe",
           JSON.stringify({ seen, ...v }));
       }
+    });
+    // 读请求的缺省超时（api.js：GET / HEAD 没带 signal 的读 30 秒中止；写请求不设缺省——超时只是客户端放弃，服务端可能已提交，
+    // 报「失败」会误导）。页面里的时钟由 page.clock 驱动：装上之后拨快，setTimeout 跟着走。memories 的主读扣住、打开页面、拨过 30 秒：
+    // 客户端中止这次读——空态「加载失败」、横幅「请求超时」，不是骨架（修前没有缺省超时：一直骨架）。角标轮询与时钟一起被拨快，
+    // /api/stats 那条读不扣、照常放行。被中止的读是页面自己的行为：登记「预期中止」不入报错袋，收尾断言只看别的
+    await scene("api-timeout", [], async () => {
+      const tpage = await newPage(browser, "api-timeout");
+      await tpage.clock.install();
+      await tpage.goto(base + `/?token=${rootTok}`);
+      await tpage.waitForSelector(".lt-sider nav");
+      await drain(tpage);
+      const fails = [];
+      let statsDone = 0;
+      const onStats = (r) => { if (new URL(r.url()).pathname === "/api/stats") statsDone += 1; };
+      // 从这里起算（登录那份文档的角标读不算）：下面只数 memories 这份文档的
+      tpage.on("requestfailed", (r) => fails.push(`${new URL(r.url()).pathname} ${r.failure()?.errorText ?? ""}`));
+      tpage.on("requestfinished", onStats);
+      allowAbort.add("/api/memories");
+      const hold = await holdNext(tpage, /\/api\/memories\?/);
+      await tpage.goto(base + "/app/memories");
+      const held = await until(() => hold.gate.held);
+      await until(() => statsDone >= 1, 4000); // 角标那一条读先落定（它也挂着 30 秒的计时器，别让它被同一次拨快中止）
+      const before = await lv(tpage);
+      await tpage.clock.fastForward(30_001); // 过了缺省的 30 秒
+      const aborted = await until(() => fails.length > 0, 3000);
+      const seen = await waitBanner(tpage, "请求超时");
+      const after = await lv(tpage);
+      hold.gate.release(); // 被中止的读上挂着的桩：放行不抛、服务端也收不到它（实测）
+      await drain(tpage);
+      await hold.undo();
+      allowAbort.delete("/api/memories");
+      tpage.off("requestfinished", onStats);
+      check("读请求的缺省超时：memories 首次加载的主读扣住、时钟拨过 30 秒——客户端中止这次读，空态「加载失败」、横幅「请求超时」（不是骨架）；恰一次预期的中止、没有别的失败读",
+        held && before.skeleton > 0 && before.empty === null && aborted && fails.length === 1 && fails[0] === "/api/memories net::ERR_ABORTED"
+          && seen && after.skeleton === 0 && after.spinmask === 0 && after.empty === "加载失败" && after.banner === "flex" && after.bannerText === "请求超时",
+        JSON.stringify({ held, before, aborted, fails, seen, after }));
+      // 写请求不设缺省：页面上经同一个封装发一个 POST、扣住、拨过 60 秒——还在途、没报超时；放行之后照常落地（桩应答，不动夹具）
+      const MADE = "01APROBE0000000000000000";
+      const post = { sent: false, release: null };
+      const openPost = new Promise((r) => { post.release = r; });
+      const postStub = async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        post.sent = true;
+        await openPost;
+        await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: MADE }) });
+      };
+      await tpage.route("**/api/memories", postStub);
+      await tpage.evaluate(() => {
+        import("/static/js/api.js").then(({ api }) => {
+          window.__post = api("/api/memories", { method: "POST", body: JSON.stringify({ type: "semantic", title: "超时探针", body: "写请求不设缺省超时", scope: "team:demo" }) })
+            .then((r) => { window.__postResult = { ok: r }; }, (e) => { window.__postResult = { err: e.message, timeout: e.timeout === true }; });
+        });
+      });
+      const sentPost = await until(() => post.sent, 4000);
+      const failsBefore = fails.length;
+      await tpage.clock.fastForward(60_000);
+      await sleep(300); // 真时间：给微任务落定的机会
+      const pending = await tpage.evaluate(() => window.__postResult === undefined);
+      const failsMid = fails.length - failsBefore; // 这一段里新增的失败读（期望 0）
+      post.release();
+      const landed = await tpage.waitForFunction(() => window.__postResult !== undefined, null, { timeout: 5000 }).then(() => true, () => false);
+      const result = await tpage.evaluate(() => window.__postResult);
+      await tpage.unroute("**/api/memories", postStub);
+      await drain(tpage);
+      check("写请求不设缺省超时：同一个封装发的 POST 扣住、时钟拨过 60 秒——请求仍在途、没有报超时；放行之后照常落地",
+        sentPost && pending && failsMid === 0 && landed && result?.ok?.id === MADE && !result?.timeout,
+        JSON.stringify({ sentPost, pending, failsMid, landed, result }));
+      await tpage.context().close();
     });
     // L2 真实的 403：普通用户的会话打开只有超管能读的五页（页面路由本身答 200、读答 403）——空态同说「无权查看」，
     // 服务端原话在顶部横幅里
@@ -967,8 +1035,9 @@ module.exports = async (ctx) => {
       }
       {
         // 用户发起的重读在途（展开态还在——详情卡里加别名之后的重读：清单读扣着、展开行已重画成占位）时离开再回来：恢复重验起的
-        // 那一次把在途的那次顶成过期（它不落地）；数据没变时助手不重画——屏上留着的是占位，落地之后照原样补取详情。加别名那一个写
-        // 请求由路由替身应答（不动夹具）；放行之前的画面是这条断言量的（放行之后流程自己的收尾会把那一行收起）
+        // 那一次把在途的那次顶掉——客户端中止它的读（恰一次预期的 requestfailed），加别名流程自己的收尾随即把那一行收起（不留一个
+        // 转不停的占位；修前那次重读跑完才收，期间靠恢复重验落地后的补取填占位）；数据没变时助手不重画，恢复落地后展开态已收起、不补取详情。
+        // 加别名那一个写请求由路由替身应答（不动夹具）
         const ready = await openFirst();
         const rxAdd = /\/api\/entities\/[^/?]+\/aliases(\?|$)/;
         const stubAdd = (route) => (route.request().method() === "POST"
@@ -978,6 +1047,9 @@ module.exports = async (ctx) => {
         const rx = /\/api\/entities(\?|$)/;
         const gets = countGets(lpage, rx);
         const dgets = countGets(lpage, /\/api\/entities\/[^/?]+(\?|$)/);
+        const eFails = [];
+        const onEFail = (r) => { if (rx.test(r.url())) eFails.push(r.failure()?.errorText ?? ""); };
+        lpage.on("requestfailed", onEFail);
         const hold = await holdNext(lpage, rx);
         const sent = await lpage.evaluate(() => {
           const form = document.querySelector("#page-body tr[data-detail] form[data-add]");
@@ -988,21 +1060,26 @@ module.exports = async (ctx) => {
         });
         const held = await until(() => hold.gate.held);
         const during = await entView(lpage);
+        allowAbort.add("/api/entities"); // 在途的那一条被恢复重验顶掉：客户端中止——预期
         await restore(lpage);
         const resent = await until(() => gets.n >= 2); // 在途的那一条 + 恢复重验的那一条
-        const filled = await detailFilled(6000); // 在途的那一条还扣着——补取详情的是恢复重验那一次的收尾
+        await drain(lpage); // 恢复重验那一条落地（在途的那一条已被中止、划出在途账）
         const mid = await entView(lpage);
         hold.gate.release();
         await drain(lpage);
+        allowAbort.delete("/api/entities");
         const v = await entView(lpage);
         await lpage.unroute(rxAdd, stubAdd);
         await hold.undo();
         gets.off();
         dgets.off();
-        check("恢复重验走后台：实体页——用户发起的重读在途时恢复，数据没变：在途的那一条还扣着时展开行的详情已补取恰一次、里面不是转圈；放行之后没有遮罩、转圈与横幅",
-          ready === "ok" && sent && held && during.placeholder && resent && filled && dgets.n === 1 && mid.detail && !mid.placeholder
-            && !mid.refetch && v.spinmask === 0 && !v.refetch && v.banner === "none",
-          JSON.stringify({ ready, sent, held, gets: gets.n, dgets: dgets.n, during, resent, filled, mid, after: v }));
+        lpage.off("requestfailed", onEFail);
+        check("恢复重验走后台：实体页——用户发起的重读在途时恢复，数据没变：在途的那一条被顶掉时客户端中止它（恰一次预期的 requestfailed），加别名流程自己的收尾把那一行收起（不留转不停的占位）；恢复落地后不补取详情；之后没有遮罩、转圈与横幅",
+          ready === "ok" && sent && held && during.placeholder && resent && dgets.n === 0
+            && eFails.length === 1 && eFails[0] === "net::ERR_ABORTED"
+            && !mid.detail && !mid.placeholder && mid.spinmask === 0 && !mid.refetch && mid.banner === "none" && mid.listRows === during.listRows
+            && v.spinmask === 0 && !v.refetch && v.banner === "none",
+          JSON.stringify({ ready, sent, held, gets: gets.n, dgets: dgets.n, eFails, during, resent, mid, after: v }));
       }
       {
         // 上一条夹具的失败版：恢复那一次清单读答 500——屏上那一行还是占位，收尾把它收起（不留一个转不停的占位）。后台重验失败时
@@ -1026,18 +1103,20 @@ module.exports = async (ctx) => {
         const held = await until(() => hold.gate.held);
         const during = await entView(lpage);
         allow4xx.add("/api/entities");
+        allowAbort.add("/api/entities"); // 在途的那一条被恢复重验顶掉：客户端中止——预期
         const undo = await failNext(lpage, rx, 500, "entity restore probe"); // 后登记的先应答：答给恢复那一次；在途的那一条已经扣着
         await restore(lpage);
         const seen = await waitBanner(lpage, "entity restore probe");
         const mid = await entView(lpage);
         hold.gate.release();
         await drain(lpage);
+        allowAbort.delete("/api/entities");
         const v = await entView(lpage);
         await lpage.unroute(rxAdd, stubAdd);
         await hold.undo();
         await undo();
         allow4xx.delete("/api/entities");
-        check("恢复重验走后台：实体页——用户发起的重读在途时恢复，恢复那一次失败：屏上的占位收起（不留一个转不停的占位）、旧行留着、原因在顶部横幅里；在途的那一条放行之后没有遮罩与转圈",
+        check("恢复重验走后台：实体页——用户发起的重读在途时恢复，恢复那一次失败：屏上的占位收起（不留一个转不停的占位）、旧行留着、原因在顶部横幅里；在途的那一条被顶掉之后放行没有遮罩与转圈",
           ready === "ok" && sent && held && during.placeholder && seen && !mid.detail && mid.spinmask === 0 && !mid.refetch
             && mid.listRows === during.listRows && mid.banner === "flex" && mid.bannerText === "HTTP 500 entity restore probe"
             && v.spinmask === 0 && !v.refetch && v.banner === "flex",
@@ -1396,9 +1475,12 @@ module.exports = async (ctx) => {
       const frame = await lv(lpage);
       await hold.undo();
       const gets = countGets(lpage, /\/api\/users(\?|$)/);
+      // 恢复起的新加载会中止上一帧那条读（它答 401 后没读响应体、还没收到结束事件）——预期
+      allowAbort.add("/api/users");
       await restore(lpage);
       const landed = await lvLoaded(lpage);
       await drain(lpage);
+      allowAbort.delete("/api/users");
       const after = await lv(lpage);
       gets.off();
       await arm.undo();
@@ -1425,7 +1507,9 @@ module.exports = async (ctx) => {
       const ROW = "#page-body table tbody tr";
       const markedBefore = await markEl(lpage, ROW);
       const hold = await holdNext(lpage, /\/api\/memories\?/);
+      allowAbort.add("/api/memories"); // 恢复起的新加载会中止 401 早退那一帧的读（没读响应体、还没结束）——预期
       await restore(lpage);
+      allowAbort.delete("/api/memories");
       const held = await until(() => hold.gate.held);
       const during = await lv(lpage);
       hold.gate.release();
@@ -1633,6 +1717,7 @@ module.exports = async (ctx) => {
           allow4xx.add("/api/memories");
           allow4xx.add("/api/stats");
           allow4xx.add("/api/me/profile"); // 恢复时外壳也探一次身份面（common.js 的 shellReturn）——清了 cookie，这一条同样答 401
+          allowAbort.add("/api/memories"); // 恢复出的那一帧自己重验：新加载中止 401 早退那条读（没读响应体、还没结束）——预期
           await bpage.context().clearCookies();
           await bpage.evaluate(() => { document.querySelector("#filter-form").requestSubmit(); });
           const landed = await bpage.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 }).then(() => true, () => false);
@@ -1642,6 +1727,7 @@ module.exports = async (ctx) => {
           const again = await bpage.waitForFunction(() => location.pathname === "/app/login", null, { timeout: 8000 }).then(() => true, () => false);
           const shown2 = await bpage.evaluate(() => sessionStorage.getItem("__ltUiVerifyRestored") === "1").catch(() => false);
           await drain(bpage);
+          allowAbort.delete("/api/memories");
           allow4xx.delete("/api/memories");
           allow4xx.delete("/api/stats");
           allow4xx.delete("/api/me/profile");
@@ -2699,11 +2785,11 @@ module.exports = async (ctx) => {
           t.arg = JSON.stringify(a);
           if (t.thrower) throw new Error("加载函数在 load 之前抛出");
           if (t.skip) return;
-          t.last = await load(t.st, t.render, () => t.run());
+          t.last = await load(t.st, t.render, (sig) => t.run(sig)); // 把加载助手给的 signal 透传给替身：被顶掉的那次看得到自己被中止
           return t.last;
         });
         const rig = (run) => {
-          const r = { st: { n: 0 }, run, renders: 0, last: "没跑", arg: "没调" };
+          const r = { st: { n: 0 }, run, renders: 0, last: "没跑", arg: "没调", sigs: [] };
           r.render = () => { r.renders += 1; };
           return r;
         };
@@ -2748,33 +2834,34 @@ module.exports = async (ctx) => {
           target = r; restore(); await tick(); await tick(); target = null;
           out.D = { last: r.last, renders: r.renders - r0, stateSame: snap(r) === s0, n: r.st.n, ...view() };
         }
-        { // E：后台重验在途时用户发起重取——前台照旧盖遮罩；后台那次成了过期的完成，丢弃；前台落地
+        { // E：后台重验在途时用户发起重取——前台照旧盖遮罩；后台那次的 signal 被中止（它的完成迟到了照旧按序号丢弃）；前台落地
           tidy();
           const r = await prime(rig());
           const d1 = defer(), d2 = defer();
-          r.run = () => d1.promise;
+          r.run = (sig) => { r.sigs.push(sig); return d1.promise; };
           target = r; restore(); await tick(); target = null;
           const during = { ...view(), renders: r.renders };
-          r.run = () => d2.promise;
-          const p2 = load(r.st, r.render, () => r.run());
-          const fgDuring = { ...view() };
+          r.run = (sig) => { r.sigs.push(sig); return d2.promise; };
+          const p2 = load(r.st, r.render, (sig) => r.run(sig));
+          const fgDuring = { ...view(), aborted: r.sigs.map((s) => s?.aborted === true) };
           const beforeStale = r.renders;
           d1.resolve({ n: 9 }); await tick();
-          const stale = { last: r.last, n: r.st.n, renders: r.renders - beforeStale };
+          const stale = { last: r.last, n: r.st.n, renders: r.renders - beforeStale, aborted: r.sigs.map((s) => s?.aborted === true) };
           d2.resolve({ n: 2 });
           out.E = { during, fgDuring, stale, r2: await p2, n: r.st.n };
         }
-        { // F：用户发起的重取在途时恢复——后台入口撤掉前台留下的遮罩；前台那次成了过期的完成，后台那次照常落地
+        { // F：用户发起的重取在途时恢复——后台入口撤掉前台留下的遮罩；前台那次的 signal 被中止（完成迟到照旧丢弃）、后台那次照常落地
           tidy();
           const r = await prime(rig());
           const d1 = defer(), d2 = defer();
-          const p1 = load(r.st, r.render, () => d1.promise);
+          r.run = (sig) => { r.sigs.push(sig); return d1.promise; };
+          const p1 = load(r.st, r.render, (sig) => r.run(sig));
           const fgDuring = { ...view() };
-          r.run = () => d2.promise;
+          r.run = (sig) => { r.sigs.push(sig); return d2.promise; };
           target = r; restore(); await tick(); target = null;
-          const during = { ...view() };
+          const during = { ...view(), aborted: r.sigs.map((s) => s?.aborted === true) };
           d1.resolve({ n: 7 }); await tick();
-          const stale = { r1: await p1, n: r.st.n };
+          const stale = { r1: await p1, n: r.st.n, aborted: r.sigs.map((s) => s?.aborted === true) };
           d2.resolve({ n: 3 }); await tick();
           out.F = { fgDuring, during, stale, last: r.last, n: r.st.n };
         }
@@ -2835,11 +2922,12 @@ module.exports = async (ctx) => {
         kReady && C.last === false && C.renders === 0 && C.n === 1 && C.loadError === "boom" && C.banner === "flex" && C.bannerText === "boom"
           && D.last === false && D.renders === 0 && D.n === 1 && D.stateSame === true && D.banner === "none",
         JSON.stringify(kMatrix));
-      check("加载助手·恢复重验：后台重验在途时用户发起重取——前台照旧盖遮罩、置 inert，后台那次成了过期的完成就丢弃；前台在途时恢复——前台那次成了过期的完成、后台那次照常落地",
+      check("加载助手·恢复重验：后台重验在途时用户发起重取——前台照旧盖遮罩、置 inert，后台那次的 signal 被中止（迟到的完成照旧按序号丢弃、不落地）；前台在途时恢复——前台那次的 signal 被中止（完成照旧丢弃）、后台那次照常落地",
         kReady && E.during?.refetch === false && E.during?.inert === false && E.fgDuring?.refetch === true && E.fgDuring?.inert === true && E.fgDuring?.busy === "true"
           && E.stale?.last === false && E.stale?.n === 1 && E.stale?.renders === 0 && E.r2 === true && E.n === 2
+          && E.fgDuring?.aborted?.[0] === true && E.fgDuring?.aborted?.[1] === false && E.stale?.aborted?.[0] === true
           && F.fgDuring?.refetch === true && F.during?.refetch === false && F.during?.inert === false && F.stale?.r1 === false && F.stale?.n === 1
-          && F.last === true && F.n === 3,
+          && F.last === true && F.n === 3 && F.during?.aborted?.[0] === true && F.stale?.aborted?.[1] === false,
         JSON.stringify(kMatrix));
       check("加载助手·恢复重验：用户发起的重取照旧盖遮罩、置 inert、入口与落地各渲染一次（数据没变也重画）",
         kReady && G.during?.refetch === true && G.during?.busy === "true" && G.during?.inert === true && G.during?.renders === 1
@@ -2906,11 +2994,11 @@ module.exports = async (ctx) => {
           if (!t) return;
           t.arg = JSON.stringify(a);
           if (t.skip) return;
-          t.last = await load(t.st, t.render, () => t.run());
+          t.last = await load(t.st, t.render, (sig) => t.run(sig)); // 把加载助手给的 signal 透传给替身：被顶掉的那次看得到自己被中止
           return t.last;
         });
         const rig = (run) => {
-          const r = { st: { n: 0 }, run, renders: 0, last: "没跑", arg: "没调", reads: 0 };
+          const r = { st: { n: 0 }, run, renders: 0, last: "没跑", arg: "没调", reads: 0, sigs: [] };
           r.render = () => { r.renders += 1; };
           return r;
         };
@@ -3046,19 +3134,19 @@ module.exports = async (ctx) => {
             out.M = { refused, reads: r.reads, last: r.last };
             target = null;
           }
-          { // N：软票被拒之后紧跟恢复票——取数在途被拒的：恢复照旧顶掉在途的那次并落地
+          { // N：软票被拒之后紧跟恢复票——取数在途被拒的：恢复照旧顶掉在途的那次（它的 signal 被中止；完成迟到照旧丢弃）并落地
             tidy();
             const r = rig();
             const d = defer();
-            r.run = () => { r.reads += 1; return d.promise; };
+            r.run = (sig) => { r.reads += 1; r.sigs.push(sig); return d.promise; };
             await load(r.st, r.render, async () => ({ n: 1 }));
             target = r;
-            const fg = load(r.st, r.render, () => r.run()); // 用户发起的重取：取数挂着
+            const fg = load(r.st, r.render, (sig) => r.run(sig)); // 用户发起的重取：取数挂着
             const fgDuring = { ...view() };
             age(60000); reshow(); await tick(); await tick();
             const during = { ...view(), reads: r.reads };
             restore(); await tick();
-            const bgDuring = { ...view(), reads: r.reads };
+            const bgDuring = { ...view(), reads: r.reads, aborted: r.sigs.map((s) => s?.aborted === true) };
             d.resolve({ n: 5 });
             out.N = { fgDuring, during, bgDuring, landed: await fg, reads: r.reads, n: r.st.n, after: view() };
             target = null;
@@ -3139,9 +3227,10 @@ module.exports = async (ctx) => {
           && K.during?.renders === 1 && K.during?.refetch === false && K.during?.inert === false && K.during?.arg === '{"background":true}'
           && K.landed?.last === true && K.landed?.loaded === true && K.landed?.n === 1 && K.landed?.reads === 2 && K.fresh === 2 && K.after === false,
         JSON.stringify(vMatrix));
-      check("加载助手·被拒的软票之后紧跟恢复票：陈旧度不够被拒的——恢复照旧重验（读恰一次、落地）；取数在途被拒的——恢复照旧顶掉在途的那次并落地",
+      check("加载助手·被拒的软票之后紧跟恢复票：陈旧度不够被拒的——恢复照旧重验（读恰一次、落地）；取数在途被拒的——恢复照旧顶掉在途的那次（它的 signal 被中止、完成迟到照旧丢弃）并落地",
         wReady && M.refused === 0 && M.reads === 1 && M.last === "same"
           && N.fgDuring?.refetch === true && N.during?.reads === 1 && N.during?.refetch === true && N.bgDuring?.reads === 2 && N.bgDuring?.refetch === false
+          && N.bgDuring?.aborted?.[0] === true && N.bgDuring?.aborted?.[1] === false
           && N.landed === false && N.reads === 2 && N.n === 5 && N.after?.refetch === false,
         JSON.stringify({ M, N }));
       check("加载助手·失败不推迟下一次触发：切回起的重验失败之后，网络恢复紧接着到——再试一次；再切回也再试；试成了就落地、横幅收起",
@@ -3155,6 +3244,61 @@ module.exports = async (ctx) => {
           && L.last === true && L.during?.refetch === true && L.during?.inert === true && L.after?.refetch === false,
         JSON.stringify(vMatrix));
       await wpage.context().close();
+
+      // 页面级一条：切回重验在途时提交筛选（用户发起的重取）——被顶掉的那次后台读由客户端中止：恰一次预期的 requestfailed
+      // （ERR_ABORTED，登记了「预期中止」不入报错袋）、没有别的失败读；新读落定、页面落的是新读的结果（桩在真实应答上改一行标题）。
+      // 修前被顶掉的那次照旧跑完、靠序号丢弃——没有 requestfailed
+      const apage = await newPage(browser, "visible-abort");
+      await apage.goto(base + `/?token=${rootTok}`);
+      await apage.waitForSelector(".lt-sider nav");
+      await apage.goto(base + "/app/memories");
+      const aReady = await lvLoaded(apage);
+      await drain(apage);
+      const aBefore = await lv(apage);
+      const AGET = /\/api\/memories\?/;
+      const MARK = "新读落地探针";
+      const aReads = []; // 每条主读：第一条扣住（不应答，等页面中止它）、第二条取真实应答改首行标题后应答
+      const aStub = async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        aReads.push(route.request().url());
+        if (aReads.length === 1) return;
+        const resp = await route.fetch();
+        const body = await resp.json();
+        const rows = Array.isArray(body) ? body : (body.items ?? []); // 记忆清单的应答体是数组
+        const markedRows = rows.map((m, i) => (i === 0 ? { ...m, title: MARK } : m));
+        // 应答头沿用真实应答（x-total-count 等），只摘掉体长度与压缩——正文改过了
+        const headers = { ...resp.headers() };
+        delete headers["content-length"];
+        delete headers["content-encoding"];
+        await route.fulfill({ status: resp.status(), contentType: "application/json", headers, body: JSON.stringify(Array.isArray(body) ? markedRows : { ...body, items: markedRows }) });
+      };
+      await apage.route(AGET, aStub);
+      const fails = [];
+      apage.on("requestfailed", (r) => fails.push(`${new URL(r.url()).pathname} ${r.failure()?.errorText ?? ""}`));
+      allowAbort.add("/api/memories");
+      await age(apage, 60000);
+      await reshow(apage); // 切回：后台重验起读——被扣住
+      const aHeld = await until(() => aReads.length === 1, 4000);
+      const heldUrl = aReads[0] ?? "";
+      await apage.selectOption("#filter-form select[name='status']", "pending");
+      await apage.evaluate(() => { document.querySelector("#filter-form").requestSubmit(); }); // 提交筛选：起新加载、中止被顶掉的那次
+      const aborted = await until(() => fails.length >= 1, 4000);
+      const aBoth = await until(() => aReads.length >= 2, 4000);
+      const settled = await lvQuiet(apage);
+      await drain(apage);
+      await sleep(300); // 被中止的那次若还有迟到的收尾，落进读数
+      const after = await lv(apage);
+      const marked = await apage.evaluate((s) => document.querySelector("#page-body")?.innerText.includes(s) ?? false, MARK);
+      const urlStatus = new URL(apage.url()).searchParams.get("status");
+      await apage.unroute(AGET, aStub);
+      allowAbort.delete("/api/memories");
+      check("加载助手·被顶掉的加载中止旧读（页面级）：切回重验在途时提交筛选——旧读被中止（恰一次预期的 requestfailed、没有别的失败读），新读落定、页面落的是新读的结果",
+        aReady && aBefore.rows > 0 && aHeld && aborted && aBoth && settled
+          && fails.length === 1 && fails[0] === "/api/memories net::ERR_ABORTED"
+          && aReads.length === 2 && !/[?&]status=/.test(heldUrl) && /[?&]status=pending(&|$)/.test(aReads[1])
+          && marked && urlStatus === "pending" && after.rows > 0 && after.skeleton === 0 && after.spinmask === 0 && !after.refetch && after.banner === "none",
+        JSON.stringify({ aReady, before: brief(aBefore), aHeld, aborted, aBoth, settled, fails, reads: aReads, marked, urlStatus, after: brief(after), bannerText: after.bannerText }));
+      await apage.context().close();
     });
 
     // K3 页面级：草稿让路（检索页的查询框里打着字）、模态框里的输入不算草稿（挂在 body 下）、数据变了落地重画、重验失败画面不动、

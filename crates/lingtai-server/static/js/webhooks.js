@@ -21,8 +21,8 @@ const { guard, load } = app;
 const domainOf = (kind) => String(kind ?? "").split(".")[0];
 
 async function reload() {
-  await load(state, render, async () => {
-    const [rows] = await Promise.all([api("/api/webhooks"), loadKindCatalog()]);
+  await load(state, render, async (signal) => {
+    const [rows] = await Promise.all([api("/api/webhooks", { signal }), loadKindCatalog()]);
     return {
       rows,
       domains: [...new Set(rows.flatMap((w) => (w.kinds ?? []).map(domainOf)))],

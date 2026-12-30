@@ -26,12 +26,12 @@ const ROLE_OPTIONS = [
 ];
 
 async function reload() {
-  await load(state, render, async () => {
+  await load(state, render, async (signal) => {
     const [rows, users, teams, projects] = await Promise.all([
-      api("/api/acl"),
-      api("/api/users").catch(() => []), // 普通用户 403 → 用户下拉退空（可手输）
-      api("/api/teams").catch(() => []),
-      api("/api/projects").catch(() => []),
+      api("/api/acl", { signal }),
+      api("/api/users", { signal }).catch(() => []), // 普通用户 403 → 用户下拉退空（可手输）
+      api("/api/teams", { signal }).catch(() => []),
+      api("/api/projects", { signal }).catch(() => []),
       loadScopeNames(),
     ]);
     rememberUsers(users);
