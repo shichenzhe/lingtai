@@ -91,6 +91,15 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     assert_eq!(add_s["properties"]["type"]["default"], "episodic");
     assert!(add_s["properties"].get("body").is_some());
     assert!(add_s["properties"].get("tags").is_some());
+    // sources 参数带 description（提示面契约：Agent 读 schema 决定带不带来源；
+    // 文案须点名保留前缀 `lt:`，与入口拒绝同口径——两形态同 schema）
+    let sources_desc = add_s["properties"]["sources"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        sources_desc.contains("provenance") && sources_desc.contains("lt:"),
+        "memory_add 的 sources 参数须带 description（含 provenance 与保留前缀 lt:）: {add_s}"
+    );
     let search_s = schema_of("memory_search");
     assert!(search_s["properties"].get("query").is_some());
     assert!(

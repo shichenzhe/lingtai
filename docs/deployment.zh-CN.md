@@ -113,6 +113,8 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**（fail-closed，退出码非 0）——这是**特性不是崩溃**：重启后重新竞争 session advisory lock，旧持锁进程真死则新进程安全接管；半开代理连接滞留锁则新进程启动失败、`RestartSec` 后再试。守护回路 = systemd `Restart=on-failure` + 固定 `RestartSec=5s`（样例单元 [deploy/systemd/lingtai.service](../deploy/systemd/lingtai.service)）；compose `restart: unless-stopped` 与 k8s restart policy 同构——任意外部监督器皆可，lingtai 自身不 fork watcher。
 
+**停机要多久**：`lingtai serve` 停机的最坏时长 = 排空窗口 10 秒 +（排空成功时）等在途的检索回写至多 2 秒（`last_accessed_at` 回写）；排空超时则不等回写，最坏仍是 10 秒。容器的停止宽限期缺省 10 秒（docker `-t`、compose `stop_grace_period`）——要让等回写那一截走完就设到 12 秒以上。
+
 ## 4. 备份、灾备与 schema 迁移
 
 ### 4.1 备份与快照

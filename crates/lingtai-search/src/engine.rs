@@ -24,10 +24,12 @@ pub use crate::tuning::SearchTuning;
 
 mod engine_backfill;
 mod engine_stages;
+mod engine_touch;
 #[cfg(test)]
 mod recency_anchor_tests;
 
 use engine_backfill::RowBackoff;
+use engine_touch::TouchInflight;
 
 /// 纯 BM25 加权路径的候选窗上限：窗口取
 /// `min(max(limit, hybrid_recall 槽位缺省), 本上限)`——既拉足候选供加权可见
@@ -363,6 +365,9 @@ pub struct SearchEngine {
     /// 同一时刻只跑一次——调度器 tick 与 REST / CLI 撞车时后来者 `try_lock`
     /// 拿不到即答 `busy`，不排队。
     backfill_guard: tokio::sync::Mutex<()>,
+    /// 在途的检索回写计数（spawn 前 +1、任务体结束 -1）：serve 优雅退出
+    /// 经 [`Self::wait_touches`] 等它归零；逻辑在 engine_touch.rs。
+    inflight_touches: Arc<TouchInflight>,
     /// 存储视图（from_arc 共享同一后端 Arc）。
     store: lingtai_store::Store,
 }
@@ -474,6 +479,7 @@ impl SearchEngine {
             backoff: std::sync::Mutex::new(HashMap::new()),
             backfill_guard: tokio::sync::Mutex::new(()),
             store: lingtai_store::Store::from_arc(store),
+            inflight_touches: Arc::new(TouchInflight::default()),
         })
     }
 
@@ -1606,23 +1612,6 @@ impl SearchEngine {
                 hits
             }
         }
-    }
-
-    /// 命中 id 异步回写 last_accessed_at（fire-and-forget）：克隆
-    /// store 句柄丢给后台任务，[`StoreBackend::touch_accessed`] 失败仅 warn
-    /// ——回写永不上抛、永不阻塞检索响应。空命中空转。
-    fn touch_hits_async(&self, hits: &[SearchHit]) {
-        if hits.is_empty() {
-            return;
-        }
-        let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
-        let store = self.store.clone();
-        tokio::spawn(async move {
-            if let Err(e) = store.memories().touch_accessed(&ids).await {
-                tracing::warn!(error = %e,
-                    "touch_accessed failed; last_accessed_at stays stale (search unaffected)");
-            }
-        });
     }
 
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + 状态可见性：显式状态

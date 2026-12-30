@@ -319,9 +319,11 @@ pub(crate) fn build_rate_limiter(
 /// 运行——entity / promote 在 pass 内自跳过，热加载需要循环在场）。
 /// 优雅退出：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
 /// （`SHUTDOWN_DRAIN_SECS` 超时后放弃等待强退——runtime 收尾切断连接）；
-/// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。排空期内第二个
-/// SIGINT/SIGTERM → warn + 立即退出（见 [`shutdown_sequence`]
-/// ——冻结验收脚本只发一次信号，不受影响）。
+/// 排空成功后再等在途的检索回写归零至多 `SHUTDOWN_TOUCH_WAIT_SECS`（超时
+/// 只 warn），排空超时则不等（强退路径不再拖长停机），然后 `run` 返回，
+/// 进程以退出码 0 结束。停机期内（排空 + 等回写）第二个 SIGINT/SIGTERM
+/// → warn + 立即退出（见 [`shutdown_sequence`]——冻结验收脚本只发一次
+/// 信号，不受影响）。
 pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     let Prepared {
         cfg,
@@ -751,6 +753,9 @@ async fn serve_loop(
             cfg.backup.keep,
         ));
     }
+    // 退出前等在途回写用的门面句柄：state 下面整体移入 build_router，先
+    // 留一份（所有角色都留——api 副本同样接检索请求、同样回写）。
+    let drain_lt = Arc::clone(&state.lt);
     let app = build_router_with_identities(state, identities);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind)
@@ -765,15 +770,17 @@ async fn serve_loop(
     // 启动提示：优雅退出语义一行（-l info 起可见）
     tracing::info!(
         drain_secs = SHUTDOWN_DRAIN_SECS,
-        "graceful shutdown armed: SIGINT/SIGTERM 停止接入新请求，在途请求排空（超时强退）；\
-         排空期内第二信号立即退出"
+        touch_wait_secs = SHUTDOWN_TOUCH_WAIT_SECS,
+        "graceful shutdown armed: SIGINT/SIGTERM 停止接入新请求，在途请求排空（超时强退），\
+         排空后等在途的检索回写至多 {} 秒（排空超时则不等）；停机期内第二信号立即退出",
+        SHUTDOWN_TOUCH_WAIT_SECS
     );
     // 优雅退出接线：信号经 watch 广播给两方——axum 的
     // graceful shutdown 触发器（停 accept、排空在途）与 run() 自己的
     // 排空窗口计时。**超时只罩信号后的排空段**，不罩正常服务期（首版
     // 误把 timeout 套在整个 serve future 上：无信号也会在 10s 处被当
     // 排空超时强退——验收脚本段 C 的 serve 活不到断言就死，已修）。
-    // 排空期内第二个信号 → warn 一句 + 立即退出。
+    // 停机期内（排空 + 等回写两段）第二个信号 → warn 一句 + 立即退出。
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(shutdown_sequence(shutdown_tx));
     let shutdown_seen = shutdown_rx.clone();
@@ -796,26 +803,60 @@ async fn serve_loop(
         // 信号到达 → 排空窗口开始
         _ = flag_when(shutdown_seen) => None,
     };
-    match drained {
-        Some(res) => res.context("axum serve")?,
+    // 排空是否在窗口内完成（serve 自行结束 / 排空成功 → true；排空超时 →
+    // false）：只有 true 才往下等回写
+    let drained_in_time = match drained {
+        Some(res) => {
+            res.context("axum serve")?;
+            true
+        }
         None => {
             let drain = std::time::Duration::from_secs(SHUTDOWN_DRAIN_SECS);
             match tokio::time::timeout(drain, &mut server).await {
-                Ok(res) => res.context("axum serve")?,
-                Err(_) => tracing::warn!(
-                    drain_secs = SHUTDOWN_DRAIN_SECS,
-                    "graceful shutdown 超时：在途请求未排空，强制退出（连接被切断）"
-                ),
+                Ok(res) => {
+                    res.context("axum serve")?;
+                    true
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        drain_secs = SHUTDOWN_DRAIN_SECS,
+                        "graceful shutdown 超时：在途请求未排空，强制退出（连接被切断）"
+                    );
+                    tracing::warn!(
+                        "排空超时，在途的检索回写不等：随进程退出丢弃（last_accessed_at 可能陈旧，检索不受影响）"
+                    );
+                    false
+                }
             }
         }
+    };
+    // HTTP 排空之后再等一拍在途的检索回写：命中回写是 fire-and-forget 的
+    // spawn，此前随进程退出即丢（last_accessed_at 留陈旧）；至多等
+    // SHUTDOWN_TOUCH_WAIT_SECS，超时只 warn——回写本就是尽力而为。排空
+    // 超时（强退路径）不等：最坏停机时长仍是 SHUTDOWN_DRAIN_SECS。
+    if drained_in_time
+        && !drain_lt
+            .search
+            .wait_touches(std::time::Duration::from_secs(SHUTDOWN_TOUCH_WAIT_SECS))
+            .await
+    {
+        tracing::warn!(
+            wait_secs = SHUTDOWN_TOUCH_WAIT_SECS,
+            "在途的检索回写未在时限内归零，放弃等待（last_accessed_at 可能陈旧，检索不受影响）"
+        );
     }
     tracing::info!("lingtai-server stopped");
     Ok(())
 }
 
 /// 优雅退出窗口：SIGINT/SIGTERM 后在途请求的排空时限——超时即
-/// 放弃等待（在途连接被 runtime 收尾切断），防单条悬挂请求拖死停机。
+/// 放弃等待（在途连接被 runtime 收尾切断），防单条悬挂请求拖死停机；
+/// 也是停机的最坏时长（排空超时后不再等回写）。
 const SHUTDOWN_DRAIN_SECS: u64 = 10;
+
+/// 排空成功之后等在途检索回写（命中回写 spawn）归零的时限：超时即放弃
+/// 等待（此后仍在途的回写随进程退出丢弃），停机不被回写拖长。
+const SHUTDOWN_TOUCH_WAIT_SECS: u64 = 2;
 
 /// watch 置位（true）即 resolve；供 graceful-shutdown 触发器与排空计时
 /// 两方共享同一信号事件（各持一个 clone）。
@@ -829,15 +870,15 @@ async fn flag_when(mut rx: tokio::sync::watch::Receiver<bool>) {
 
 /// 信号两段接线：首个 SIGINT/SIGTERM → watch 置位
 /// （axum 停 accept + run() 开始排空计时，在途请求继续服务至完成）；
-/// **排空期内第二个** SIGINT/SIGTERM → warn 一句 + 立即退出——第二击
-/// = 操作者不愿再等排空。退出码 0（与排空超时强退同口径，"停止"语义
-/// 统一，systemd/脚本的成功判定不受影响）。同一对已注册信号流贯穿
-/// 两段等待，无重装丢号窗口。
+/// **停机期内第二个** SIGINT/SIGTERM（排空或等回写两段都算）→ warn 一句
+/// 并立即退出——第二击 = 操作者不愿再等停机。退出码 0（与排空超时强退
+/// 同口径，"停止"语义统一，systemd/脚本的成功判定不受影响）。同一对
+/// 已注册信号流贯穿两段等待，无重装丢号窗口。
 ///
 /// Windows 移植：无 unix 信号流，
 /// 以 `tokio::signal::ctrl_c`（Ctrl+C；Ctrl+Break 未接——保持系统缺省
 /// 强杀，类比 unix 侧不接 SIGQUIT）等价两段口径——首击置 watch 排空、
-/// 排空期第二击立即退出；unix 路径代码生成零漂移。
+/// 停机期第二击立即退出；unix 路径代码生成零漂移。
 async fn shutdown_sequence(shutdown_tx: tokio::sync::watch::Sender<bool>) {
     #[cfg(unix)]
     {
@@ -854,7 +895,7 @@ async fn shutdown_sequence(shutdown_tx: tokio::sync::watch::Sender<bool>) {
             _ = sigterm.recv() => {}
         }
         tracing::warn!(
-            "second SIGINT/SIGTERM during drain; exiting immediately (in-flight connections cut)"
+            "second SIGINT/SIGTERM during shutdown (drain or touch wait); exiting immediately (in-flight connections cut)"
         );
         std::process::exit(0);
     }
@@ -871,7 +912,7 @@ async fn shutdown_sequence(shutdown_tx: tokio::sync::watch::Sender<bool>) {
         let _ = shutdown_tx.send(true);
         let _ = ctrl_c().await;
         tracing::warn!(
-            "second Ctrl+C during drain; exiting immediately (in-flight connections cut)"
+            "second Ctrl+C during shutdown (drain or touch wait); exiting immediately (in-flight connections cut)"
         );
         std::process::exit(0);
     }

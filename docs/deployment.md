@@ -113,6 +113,8 @@ create accounts → members use their own token (direct client entries by defaul
 
 The PG single-writer guard kills serve on guard-lock loss / guard-connection loss (fail-closed, non-zero exit) — that is a **feature, not a crash**: a restart re-contends the session advisory lock, so if the old holder is truly dead the new process takes over safely; if a half-open proxy connection keeps the lock held, the new process fails startup and retries after `RestartSec`. The supervision loop = systemd `Restart=on-failure` + fixed `RestartSec=5s` (sample unit at [deploy/systemd/lingtai.service](../deploy/systemd/lingtai.service)); compose `restart: unless-stopped` and k8s restart policies are isomorphic — any external supervisor works, lingtai itself never forks watchers.
 
+**How long a stop takes**: the worst case for `lingtai serve` to stop is the drain window (10 s) plus — only when the drain succeeded — up to 2 s of waiting for in-flight search write-backs (`last_accessed_at` touches); when the drain times out the write-backs are not waited for, so the worst case stays 10 s. Container runtimes default to a 10 s stop grace period (docker `-t`, compose `stop_grace_period`) — set it to 12 s or more if you want the write-back wait to run to completion.
+
 ## 4. Backup, disaster recovery, and schema migrations
 
 ### 4.1 Backup and snapshots

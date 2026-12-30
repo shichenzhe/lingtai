@@ -819,6 +819,7 @@ struct MemoryAddParams {
     scope: Option<String>,
     #[serde(default)]
     tags: Option<Vec<String>>,
+    /// Optional provenance strings — where this memory came from (a file path, URL, document name or conversation reference). Entries starting with `lt:` are system-owned pointer prefixes and are rejected; never pass them.
     #[serde(default)]
     sources: Option<Vec<String>>,
     /// 已忽略——置信度由服务端判定（配了模型则模型判定，否则取 0.5），

@@ -5,7 +5,7 @@
 //! - F2：gateway_bind 端口被占时 `lingtai local` 不退出，stdio MCP 握手照常完成；
 //! - M4-C1：serve 收 SIGTERM 后优雅退出——在途慢请求（半发送头）被排空
 //!   服务完成为 200，进程退出码 0；
-//! - M6-B3：排空期内第二个 SIGINT/SIGTERM → warn 一句 + 立即退出（真进程
+//! - M6-B3：停机期内（排空或等回写）第二个 SIGINT/SIGTERM → warn 一句 + 立即退出（真进程
 //!   双信号，退出码 0）；
 //! - M49（spec §6）：api + worker 双进程同库 e2e——worker 持锁起 / api
 //!   无守卫并存（LINGTAI_ROLE env 覆盖 toml 同验）/ api 写入落库 /
@@ -448,7 +448,7 @@ async fn serve_second_signal_exits_immediately_during_drain() {
         "首击应有排空日志：{log}"
     );
     assert!(
-        log.contains("second SIGINT/SIGTERM during drain"),
+        log.contains("second SIGINT/SIGTERM during shutdown"),
         "第二击应有立即退出 warn：{log}"
     );
 }

@@ -195,6 +195,21 @@ English | [简体中文](frozen-contracts.zh-CN.md)
   `forbidden for scope export as admin`. The decision (super admin only; the
   unauthenticated trust state passes) and the status code are unchanged; no
   code in the repository matched on the old sentence.
+29. **A parameter description on the MCP write tool, and a wait before exit on
+  graceful shutdown** (2026-12-30, the backlog-sweep batch): (a) `memory_add`'s
+  `inputSchema.properties.sources` carries one more key, `description` —
+  additive: only the parameter's description text is added (provenance strings;
+  entries starting with `lt:` are rejected and must never be passed); the
+  tool-level description and the rest of the schema are unchanged, and both MCP
+  forms serve the same schema; no parameter was added, renamed or made
+  required, and the server-side `lt:` rejection is unchanged. (b) serve's
+  graceful shutdown waits, after draining HTTP and only when the drain
+  succeeded, up to 2 s for in-flight search write-backs
+  (`SearchEngine::wait_touches`) — a behaviour change, not a wire change:
+  nothing in the REST / MCP wire differs, `last_accessed_at` is merely less
+  often left stale after a stop; a drain timeout skips the wait, so the
+  worst-case stop time stays at the 10 s drain window; a second SIGINT/SIGTERM
+  during either stage (drain or write-back wait) still exits immediately.
 
 ## Design rulings that survive on merit (do not undo casually)
 

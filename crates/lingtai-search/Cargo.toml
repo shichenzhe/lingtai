@@ -23,5 +23,8 @@ metrics = "0.25.1"
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
+# engine_touch 的虚时钟单测（#[tokio::test(start_paused)]）——test-util feature
+# 经 dev-dep 生效（编译期门：release 恒关）
+tokio = { workspace = true, features = ["test-util"] }
 # 单测构造 HttpStatusError 用的状态码（lingtai-llm 的类型字段即 reqwest::StatusCode）
 reqwest.workspace = true

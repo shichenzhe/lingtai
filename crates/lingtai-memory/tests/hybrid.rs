@@ -1592,6 +1592,8 @@ async fn hybrid_recall_slot_widens_window() {
             fail_list: std::sync::atomic::AtomicBool::new(false),
             knn_ks: Default::default(),
             fail_aliases: std::sync::atomic::AtomicBool::new(false),
+            touch_forward: std::sync::atomic::AtomicBool::new(false),
+            touch_gate: tokio::sync::watch::channel(false).1,
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
             .await
@@ -3518,6 +3520,8 @@ async fn reweight_metadata_failure_degrades_type_factor_with_recency() {
         fail_list: AtomicBool::new(false),
         knn_ks: Default::default(),
         fail_aliases: std::sync::atomic::AtomicBool::new(false),
+        touch_forward: std::sync::atomic::AtomicBool::new(false),
+        touch_gate: tokio::sync::watch::channel(false).1,
     });
     let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
         .await
@@ -3733,6 +3737,8 @@ async fn reweight_metadata_failure_keeps_bm25_order_no_panic() {
         fail_list: AtomicBool::new(false),
         knn_ks: Default::default(),
         fail_aliases: std::sync::atomic::AtomicBool::new(false),
+        touch_forward: std::sync::atomic::AtomicBool::new(false),
+        touch_gate: tokio::sync::watch::channel(false).1,
     });
     let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
         .await
@@ -3845,6 +3851,8 @@ async fn touch_accessed_failure_warns_but_search_succeeds() {
             fail_list: std::sync::atomic::AtomicBool::new(false),
             knn_ks: Default::default(),
             fail_aliases: std::sync::atomic::AtomicBool::new(false),
+            touch_forward: std::sync::atomic::AtomicBool::new(false),
+            touch_gate: tokio::sync::watch::channel(false).1,
         }),
     )
     .await
@@ -3874,6 +3882,86 @@ async fn touch_accessed_failure_warns_but_search_succeeds() {
         .await
         .unwrap();
     assert_eq!(hits2.len(), 1);
+}
+
+/// 在途回写的计数与等待（[`SearchEngine::wait_touches`]）：TouchFail 的
+/// 转发闸门把回写压在途中——命中返回时 last_accessed_at 还空（前置，闸门
+/// 关着即确定）；放行后 `wait_touches` 在远小于时限之内回 true、此时已
+/// 写上；闸门关着时 `wait_touches(50 毫秒)` 回 false。serve 退出处的接线
+/// （信号流程）没有确定性用例。
+#[tokio::test]
+async fn wait_touches_waits_for_inflight_touch_writeback() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner =
+        lingtai_store::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2)
+            .unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let inject = std::sync::Arc::new(TouchFail {
+        inner: std::sync::Arc::new(inner),
+        fail_list: std::sync::atomic::AtomicBool::new(false),
+        knn_ks: Default::default(),
+        fail_aliases: std::sync::atomic::AtomicBool::new(false),
+        touch_forward: std::sync::atomic::AtomicBool::new(true),
+        touch_gate: gate_rx,
+    });
+    let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
+        .await
+        .unwrap();
+    let m = lt
+        .add(sem(None, "连接耗尽排查记录甲篇", "personal:hjx"))
+        .await
+        .unwrap();
+
+    // 第一臂：闸门关着 → 读到空；放行 → 归零即返回 → 读到已写上
+    let hits = lt
+        .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        accessed_map(&lt, std::slice::from_ref(&m.id)).await,
+        vec![false],
+        "前置：命中已返回而回写被闸门压在途中，last_accessed_at 仍空"
+    );
+    gate_tx.send(true).unwrap();
+    let released_at = std::time::Instant::now();
+    assert!(
+        lt.search
+            .wait_touches(std::time::Duration::from_secs(5))
+            .await,
+        "放行后在途回写应在 5 秒内归零"
+    );
+    let waited = released_at.elapsed();
+    assert!(
+        waited < std::time::Duration::from_secs(2),
+        "归零即返回：等了 {waited:?}，应远小于 5 秒时限"
+    );
+    assert_eq!(
+        accessed_map(&lt, std::slice::from_ref(&m.id)).await,
+        vec![true],
+        "归零即回写已落库"
+    );
+
+    // 第二臂：关闸再检索 → 没放行 → 超时回 false → 放行 → 回 true
+    gate_tx.send(false).unwrap();
+    let hits = lt
+        .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(
+        !lt.search
+            .wait_touches(std::time::Duration::from_millis(50))
+            .await,
+        "闸门关着：应超时回 false"
+    );
+    gate_tx.send(true).unwrap();
+    assert!(
+        lt.search
+            .wait_touches(std::time::Duration::from_secs(5))
+            .await,
+        "放行后归零（收尾：不留后台任务出测试）"
+    );
 }
 
 // ---- M10-TA2：行级可见检索（融合后内存谓词，R-M10-1 与 SQL 版同语义） ----
@@ -5189,8 +5277,11 @@ async fn rewrite_feeds_bm25_only_vector_leg_keeps_original_query() {
 
 // ---- M22（spec §12.18，R-M22-2）：edge_weight_floor 图路边门槛 ----
 
-/// 委托包装（失败注入专用）：touch_accessed 恒 Err（M5-T1 回写降级
-/// 铁则测试）；list_memories 受 `fail_list` 开关控制（M6-B1 reweight
+/// 委托包装（失败注入专用）：touch_accessed 缺省恒 Err（M5-T1 回写降级
+/// 铁则测试）；`touch_forward` 置真后改为转发内层——转发前先过
+/// `touch_gate` 闸门（关着就等放行；在途回写等待用例的观察面：命中已
+/// 返回而回写还压在途中的窗口，放行时机由用例掌握、不靠时间余量）。
+/// list_memories 受 `fail_list` 开关控制（M6-B1 reweight
 /// 元数据降级测试——开关闭合后恒 Err，闭合前正常以供 open 装配与
 /// 对照组）；list_entity_aliases 受 `fail_aliases` 开关控制（M57 Part A
 /// search_graph_hits 别名拉取 fail-open 测试，闭合语义同 fail_list）。
@@ -5204,6 +5295,12 @@ struct TouchFail {
     fail_list: std::sync::atomic::AtomicBool,
     fail_aliases: std::sync::atomic::AtomicBool,
     knn_ks: std::sync::Mutex<Vec<usize>>,
+    /// touch_accessed 的转发开关：false = 恒 Err（缺省，回写降级用例）；
+    /// true = 转发内层 sqlite（先过 `touch_gate` 闸门）。
+    touch_forward: std::sync::atomic::AtomicBool,
+    /// 转发闸门（watch，false = 关）：转发前等它置真；缺省 `channel(false)`
+    /// 的接收端——不转发时无人读。用例持发送端放行。
+    touch_gate: tokio::sync::watch::Receiver<bool>,
 }
 
 #[async_trait::async_trait]
@@ -6387,8 +6484,18 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
-    async fn touch_accessed(&self, _ids: &[String]) -> anyhow::Result<()> {
-        anyhow::bail!("touch boom (injected failure)")
+    async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
+        if !self
+            .touch_forward
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            anyhow::bail!("touch boom (injected failure)")
+        }
+        // 闸门关着就等放行（watch 持状态：放行先于等待到达也不丢；发送端
+        // 没了就照常转发）
+        let mut gate = self.touch_gate.clone();
+        let _ = gate.wait_for(|open| *open).await;
+        lingtai_store::backend::StoreBackend::touch_accessed(self.inner.as_ref(), ids).await
     }
     // M113 契约扩口四原语（编译期强制补齐）——纯转发（本 mock 只注
     // 入 touch/list 两类失败，新面零注入）。
