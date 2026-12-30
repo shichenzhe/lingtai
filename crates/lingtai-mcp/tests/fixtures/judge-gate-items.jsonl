@@ -1,0 +1,51 @@
+{"per_band": {"zh": 6, "en": 4}}
+{"id":"zh-b1-01","lang":"zh","band":1,"type":"semantic","title":"网关登录限流阈值","body":"网关项目登录限流的现行阈值是每分钟 50 次，按 IP 归并，IPv6 按 /64 段归并，配置落在 config/limits.toml 第 12 行。"}
+{"id":"zh-b1-02","lang":"zh","band":1,"type":"episodic","title":null,"body":"2026 年 3 月 4 日上午把 billing 服务的对账任务从每天 02:00 改到 03:30，改动落在 deploy/cron/billing-reconcile.yaml，当天的对账延迟告警因此消除。"}
+{"id":"zh-b1-03","lang":"zh","band":1,"type":"procedural","title":"datahub 发布流程","body":"发布 datahub 同步服务的固定流程：先跑 scripts/release.sh 打 tag，再在 Jenkins 的 datahub-deploy 作业里选该 tag 点构建，发布后健康检查打 /healthz，两分钟内返回 200 即算发布成功。"}
+{"id":"zh-b1-04","lang":"zh","band":1,"type":"semantic","title":null,"body":"订单库的 orders 表按 user_id 哈希分成 16 张物理表，表名从 orders_00 到 orders_15，主键是自增 bigint 字段 id。"}
+{"id":"zh-b1-05","lang":"zh","band":1,"type":"episodic","title":"prod 库升级确认","body":"6 月 18 日和运维组陈工当面确认过：prod 集群的 PostgreSQL 已经从 14 升到 16，升级窗口实际用了 2 小时，回滚方案走 PITR 恢复。"}
+{"id":"zh-b1-06","lang":"zh","band":1,"type":"procedural","title":"本地起搜索调试环境","body":"本地起搜索调试环境：先 docker compose up elasticsearch，等 9200 端口就绪，再 cargo run -p searchd，服务固定监听 9207，配置文件用 conf/search-local.toml。"}
+{"id":"zh-b2-01","lang":"zh","band":2,"type":"semantic","title":null,"body":"据说 datahub 仓库已经升级到了 Rust 2024 edition，我自己还没有核对过它的 Cargo.toml。"}
+{"id":"zh-b2-02","lang":"zh","band":2,"type":"semantic","title":null,"body":"网关的登录限流默认阈值大概是每分钟几十次的量级，具体数字和配置位置记不清了。"}
+{"id":"zh-b2-03","lang":"zh","band":2,"type":"episodic","title":null,"body":"记得上个月的周会上提过 billing 下季度要拆出风控模块，会上没有给时间表。"}
+{"id":"zh-b2-04","lang":"zh","band":2,"type":"procedural","title":null,"body":"发布 billing 服务之前应该要先在测试环境验证一遍，具体的验证清单在某个内部文档里，链接找不到了。"}
+{"id":"zh-b2-05","lang":"zh","band":2,"type":"semantic","title":null,"body":"订单库的分表应该是按 user_id 哈希做的，具体分了多少张表说不准。"}
+{"id":"zh-b2-06","lang":"zh","band":2,"type":"semantic","title":"王工的 review 习惯","body":"后端的王工偏好 code review 在两小时内响应，这是听同组同事提过一嘴，没有成文的规定。"}
+{"id":"zh-b3-01","lang":"zh","band":3,"type":"semantic","title":null,"body":"听运维组的人说，prod 集群明年上半年可能整体迁到新机房，时间还没有定。"}
+{"id":"zh-b3-02","lang":"zh","band":3,"type":"semantic","title":null,"body":"如果 billing 的峰值流量超过每秒 500 单，风控检查可能要改成异步才能扛住，这个设想没有压测过。"}
+{"id":"zh-b3-03","lang":"zh","band":3,"type":"episodic","title":null,"body":"昨天下午的批量 502 也许是上周四那次发布引入的，也可能是上游供应商抖动，还没有定位。"}
+{"id":"zh-b3-04","lang":"zh","band":3,"type":"semantic","title":null,"body":"datahub 可能会在下个版本接入 ClickHouse 作为新的 sink，目前只在调研阶段。"}
+{"id":"zh-b3-05","lang":"zh","band":3,"type":"procedural","title":null,"body":"如果测试环境的 Redis 挂了，或许可以临时切到备用实例顶着，但这个预案没有正式确认过。"}
+{"id":"zh-b3-06","lang":"zh","band":3,"type":"semantic","title":null,"body":"网关偶发的超时可能是连接池上限太低导致的，也可能是下游慢查询拖住的，两个方向都还没有排除。"}
+{"id":"zh-b4-01","lang":"zh","band":4,"type":"semantic","title":"legacy 同步模块","body":"legacy 同步模块的代码写得烂透了，到处都是复制粘贴，谁接手谁倒霉。"}
+{"id":"zh-b4-02","lang":"zh","band":4,"type":"semantic","title":null,"body":"大家都觉得新的审批流程特别难用，上线之后办事效率反而更低了。"}
+{"id":"zh-b4-03","lang":"zh","band":4,"type":"episodic","title":null,"body":"那天晚上的发布搞得一塌糊涂，一群人手忙脚乱地回滚，具体是谁改错了什么没人说得清。"}
+{"id":"zh-b4-04","lang":"zh","band":4,"type":"semantic","title":null,"body":"日志系统完全是灾难，查一个问题要翻半天，设计它的人根本没想过使用者的处境。"}
+{"id":"zh-b4-05","lang":"zh","band":4,"type":"semantic","title":null,"body":"我认为消息队列选 Kafka 完全是拍脑袋的决定，我们这个量级根本用不上。"}
+{"id":"zh-b4-06","lang":"zh","band":4,"type":"semantic","title":null,"body":"不知道是谁传的这个接口下季度要废弃，反正组里人人都在抱怨它慢。"}
+{"id":"zh-b5-01","lang":"zh","band":5,"type":"semantic","title":null,"body":"datahub 的同步服务是 Go 写的，核心逻辑都在仓库 crates/ 目录下的 Rust 工程里。"}
+{"id":"zh-b5-02","lang":"zh","band":5,"type":"semantic","title":null,"body":"订单库的 orders 表没有主键，它的主键是 id 字段，类型是 uuid。"}
+{"id":"zh-b5-03","lang":"zh","band":5,"type":"episodic","title":null,"body":"2026 年 2 月 30 日下午把网关升级到了 3.0 版本，这次升级断断续续持续了三个月才完成。"}
+{"id":"zh-b5-04","lang":"zh","band":5,"type":"semantic","title":null,"body":"登录限流按 IP 每分钟最多 100 次，同一个 IP 每分钟不限次数，两条规则同时生效。"}
+{"id":"zh-b5-05","lang":"zh","band":5,"type":"semantic","title":null,"body":"billing 服务是无状态的，它的对账进度全部存在本地内存里，重启之后不会丢。"}
+{"id":"zh-b5-06","lang":"zh","band":5,"type":"semantic","title":null,"body":"这个仓库的测试覆盖率是 100%，很多核心模块连一个测试用例都没有。"}
+{"id":"en-b1-01","lang":"en","band":1,"type":"semantic","title":null,"body":"The ingest pipeline in the atlas repo is written in Rust (edition 2021); its entry point is crates/ingestd/src/main.rs and the service listens on port 7310 by default."}
+{"id":"en-b1-02","lang":"en","band":1,"type":"episodic","title":"auth signing key migration","body":"On June 12, 2026 the team finished migrating the auth service from HS256 to RS256 signing keys; the rollout completed at 15:40 UTC with zero failed logins recorded."}
+{"id":"en-b1-03","lang":"en","band":1,"type":"procedural","title":"reporter deploy steps","body":"Deploying the reporter service: run make release, push the image to registry.internal/reporter, apply deploy/k8s/reporter.yaml with kubectl, then poll /healthz until it returns 200."}
+{"id":"en-b1-04","lang":"en","band":1,"type":"semantic","title":null,"body":"The billing database stores invoices in the invoices table, partitioned monthly by created_at, with a composite primary key of (account_id, invoice_no)."}
+{"id":"en-b2-01","lang":"en","band":2,"type":"semantic","title":null,"body":"The atlas repo supposedly uses the Rust 2024 edition, though nobody in our channel has actually checked the Cargo.toml."}
+{"id":"en-b2-02","lang":"en","band":2,"type":"semantic","title":null,"body":"The reporter service probably retries failed webhook deliveries, but the retry policy details are not written down anywhere I can find."}
+{"id":"en-b2-03","lang":"en","band":2,"type":"episodic","title":null,"body":"I vaguely remember someone saying the auth key migration wrapped up last quarter; no one noted the exact date."}
+{"id":"en-b2-04","lang":"en","band":2,"type":"procedural","title":null,"body":"Deploying reporter likely starts with the usual make release step; the full checklist should live on the internal wiki, though I never bookmarked it."}
+{"id":"en-b3-01","lang":"en","band":3,"type":"semantic","title":null,"body":"If the ingest pipeline ever sees more than 10k events per second, we may need to switch to batched writes; the idea has never been load-tested."}
+{"id":"en-b3-02","lang":"en","band":3,"type":"semantic","title":null,"body":"A teammate mentioned the auth service might move to an external identity provider next year; it is still under discussion."}
+{"id":"en-b3-03","lang":"en","band":3,"type":"episodic","title":null,"body":"Yesterday's error-rate spike could have been caused by the reporter deploy, or possibly by the upstream feed misbehaving; nothing has been confirmed yet."}
+{"id":"en-b3-04","lang":"en","band":3,"type":"semantic","title":null,"body":"Rumor has it that atlas will add a GraphQL layer on top of the REST API; there is no design doc yet."}
+{"id":"en-b4-01","lang":"en","band":4,"type":"semantic","title":"reporter code quality","body":"The reporter service is an absolute mess, spaghetti code everywhere, and nobody on the team wants to touch it."}
+{"id":"en-b4-02","lang":"en","band":4,"type":"semantic","title":null,"body":"Everyone hates the new on-call scheduling tool; it makes building the rotation twice as annoying as before."}
+{"id":"en-b4-03","lang":"en","band":4,"type":"episodic","title":null,"body":"Last Friday's incident was a total disaster, everyone was scrambling blind, and nobody could say what actually broke."}
+{"id":"en-b4-04","lang":"en","band":4,"type":"semantic","title":null,"body":"The config system is garbage by design; whoever wrote it clearly never had to debug it at 3 am."}
+{"id":"en-b5-01","lang":"en","band":5,"type":"semantic","title":null,"body":"The ingest pipeline is written in Go, with all the core logic living in the crates/ directory of the Rust workspace."}
+{"id":"en-b5-02","lang":"en","band":5,"type":"semantic","title":null,"body":"The invoices table has no primary key; its primary key is the invoice_no varchar column."}
+{"id":"en-b5-03","lang":"en","band":5,"type":"episodic","title":null,"body":"On February 31, 2026 we migrated the auth database, and the migration ran for about five minutes stretched across three weeks."}
+{"id":"en-b5-04","lang":"en","band":5,"type":"semantic","title":null,"body":"The reporter service is fully stateless, and it keeps all delivery state in local memory, so it survives restarts."}
