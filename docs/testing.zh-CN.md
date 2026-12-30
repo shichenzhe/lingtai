@@ -1081,6 +1081,9 @@ Webhook 通配订阅按点分界批（2026-12-22）没有跑全量——第一�
 
 一次全量的代价（2026-12-22，内容回退后向量随之重算批的尖端，起跑瞬间宿主 load1 190.91）：643 秒——编译与链接约 287 秒、103 个测试二进制的执行 320 秒、examples / clippy / fmt 35 秒。没有哪条用例要跑几分钟；最慢的二进制是 `lingtai_store` 单测（45 秒 / 308 例）、`pg_facade`（33 秒 / 21 例）、`mcp_stateless`（23 秒 / 21 例）、`rollback_reembed`（21 秒 / 7 例）。按 crate：lingtai-server 约 100 秒、lingtai-memory 80 秒、lingtai-cli 47 秒、lingtai-store 45 秒、lingtai-dream 26 秒。
 
+
+**清账批**（2026-12-30，欠账清账）：每批仪式精简为本表——fmt、clippy 与受影响 crate 的 `cargo test -p <crate> --all-targets`；动了 `static/` 只跑涉及的 ui-verify 场景；变异只对本表最后一行的断言；动了事务 / 并发 / 鉴权 / 检索可见性才派一个只列问题的审查者；每条一行入台账（[docs/specs/2026-12-29-followup-clearing-ledger.md](2026-12-29-followup-clearing-ledger.md)）代替逐批报告；`scripts/test-all.sh` 与浏览器级全套在清账收尾各跑一次。
+
 构建缓存：整条批次链共用一个工作树与一个 `CARGO_TARGET_DIR`（约 35 GB，超过约 60 GB 时清一次），不再一批一对。
 
 ## 4. 验收脚本体系

@@ -1086,6 +1086,9 @@ Mutation checks and the final review stay inside this table (settled 2026-12-28 
 
 What one full run costs (2026-12-22, rollback-reembed tip, host load1 190.91 at launch): 643 s — about 287 s of compile and link, 320 s of test execution across 103 binaries, 35 s for examples / clippy / fmt. No single case takes minutes; the slowest binaries are the `lingtai_store` unit tests (45 s / 308 cases), `pg_facade` (33 s / 21), `mcp_stateless` (23 s / 21) and `rollback_reembed` (21 s / 7). By crate: lingtai-server about 100 s, lingtai-memory 80 s, lingtai-cli 47 s, lingtai-store 45 s, lingtai-dream 26 s.
 
+
+**Clearing-mode batches** (2026-12-30, the followup-clearing sweep): the per-batch ritual is cut to this table — fmt, clippy and `cargo test -p <crate> --all-targets` on the affected crates; only the ui-verify scenes a `static/` change touches; mutations only for this table's last row; a reviewer that only lists problems when the batch touches transactions / concurrency / authz / retrieval visibility; one ledger line per item ([docs/specs/2026-12-29-followup-clearing-ledger.md](../specs/2026-12-29-followup-clearing-ledger.md)) instead of per-batch reports; `scripts/test-all.sh` and the browser-level full run once at the sweep's end.
+
 Build caches: one worktree and one `CARGO_TARGET_DIR` for the whole batch chain (about 35 GB; prune when it passes about 60 GB) instead of one pair per batch.
 
 ## 4. Acceptance script system
