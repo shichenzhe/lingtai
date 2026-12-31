@@ -1862,6 +1862,18 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::delete_acl(self.inner.as_ref(), scope, user).await
     }
+    async fn create_login_code(
+        &self,
+        code: &lingtai_store::backend::NewLoginCode,
+    ) -> anyhow::Result<lingtai_store::backend::LoginCodeRow> {
+        lingtai_store::backend::StoreBackend::create_login_code(self.inner.as_ref(), code).await
+    }
+    async fn consume_login_code(
+        &self,
+        code: &str,
+    ) -> anyhow::Result<Option<lingtai_store::backend::LoginCodeRow>> {
+        lingtai_store::backend::StoreBackend::consume_login_code(self.inner.as_ref(), code).await
+    }
     // M48：trait 扩口（编译期强制补齐）——转发即可
     async fn list_team_members(
         &self,

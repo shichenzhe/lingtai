@@ -2444,7 +2444,8 @@ async fn status_denials_are_audited_and_allowed_calls_are_not() {
     let (app, ids) = multi_router(state).await;
 
     // 留痕读面 = 审计浏览 /api/audit（管理门；/api/events 是 skills 订阅面，
-    // 只放记忆变更类且 payload 投影收 id 键——带 scope/action 的留痕不出那个面）
+    // 只放记忆变更类且 payload 投影收 id 键——带 scope/action 的留痕不出那个面，
+    // 负向断言钉住这条防线：往 EVENTS_ROUTE_KINDS 白名单加 kind 由此红）
     let denied_events = |app: &axum::Router, tok: &str| {
         let app = app.clone();
         let tok = tok.to_string();
@@ -2466,6 +2467,20 @@ async fn status_denials_are_audited_and_allowed_calls_are_not() {
                 .filter(|e| e["kind"] == "memories.status_denied")
                 .cloned()
                 .collect::<Vec<_>>()
+        }
+    };
+    let events_route_has_denial = |app: &axum::Router, tok: &str| {
+        let app = app.clone();
+        let tok = tok.to_string();
+        async move {
+            let resp = req(&app, "GET", "/api/events?limit=500", &auth(&tok), "").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+            v["events"]
+                .as_array()
+                .expect("events 数组")
+                .iter()
+                .any(|e| e["kind"] == "memories.status_denied")
         }
     };
 
@@ -2576,4 +2591,11 @@ async fn status_denials_are_audited_and_allowed_calls_are_not() {
         .find(|e| e["actor"] == "human:alice")
         .expect("reader 的留痕应已落");
     assert_eq!(alice_ev["payload"]["action"], "set_status", "reader 留痕");
+
+    // 负向：留痕不出 skills 订阅面 /api/events（EVENTS_ROUTE_KINDS 白名单外的
+    // kind 不回显——带 scope/action 的审计字段不进 authed 恒可读路由）
+    assert!(
+        !events_route_has_denial(&app, &ids.root).await,
+        "memories.status_denied 不应出 /api/events 订阅面"
+    );
 }

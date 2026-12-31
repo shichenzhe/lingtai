@@ -323,6 +323,14 @@ impl StoreBackend for PgStore {
         self.delete_acl(scope, user).await
     }
 
+    async fn create_login_code(&self, code: &NewLoginCode) -> anyhow::Result<LoginCodeRow> {
+        self.create_login_code(code).await
+    }
+
+    async fn consume_login_code(&self, code: &str) -> anyhow::Result<Option<LoginCodeRow>> {
+        self.consume_login_code(code).await
+    }
+
     // ---- project_team DAO（与 SQLite 同形同口径） ----
 
     async fn list_project_team(&self) -> anyhow::Result<Vec<ProjectTeamRow>> {

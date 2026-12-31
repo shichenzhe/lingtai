@@ -375,6 +375,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 | `/api/users` | GET/POST | super admin | list accounts / create — body `{username, is_admin?, display_name?, email?}`, 201 `{username, token}` (token returned once); duplicate name → 409 |
 | `/api/users/{username}` | PATCH/DELETE | super admin | flip the super-admin flag — `is_admin` required, optional `display_name` / `email` ride along / delete the account |
 | `/api/users/{username}/reset-token` | POST | super admin | revoke all tokens, issue one new (permanent) |
+| `/api/users/{username}/login-code` | POST | super admin | mint a one-time login code (short-lived, single-use; `?code=` browser exchange) |
 | `/api/users/{username}/disable` · `/api/users/{username}/enable` | POST | super admin | disable / enable the account |
 | `/api/users/{username}/tokens` | GET | super admin | token list `[{id, label, created_at}]` (no `expires_at` on this DTO) |
 | `/api/users/{username}/tokens/{id}` | DELETE | super admin | revoke one token, idempotent 204 |
@@ -396,6 +397,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 - `GET …/tokens` lists ascending `[{id, label, created_at}]` (no `expires_at` on this DTO) — the store keeps only a sha256 token hash, and the listing carries not even that;
 - `DELETE …/tokens/{id}` — audited `user.token_revoked` only when a row was actually deleted;
 - `reset-token` revokes all the user's tokens and issues one new **permanent** one (reset bypasses any TTL).
+- `login-code` mints a one-time login code (`#20` signed-URL): `path` (cookie Path scope, default `/app`; must be a same-origin path segment), `ttl_secs` (default 900, clamped 60–86400). Response `201 {username, code, path, expires_at}` — the code is visible exactly once (stored as sha256) and doubles as that user's token once exchanged (`?code=` on any page → Set-Cookie + 302). Audits `user.login_code_issued` / `user.login_code_used` (payload carries no code). Path/`ttl` violations → 400.
 
 **Self-service `/api/me`** — the token-holder's own face; identity comes from the auth state (path carries **zero parameters** — there is no "someone else's id" to probe), and super admins consume the same face (the management face `PATCH /api/users/{u}` stays; the audit `actor` field distinguishes who acted):
 
@@ -648,9 +650,9 @@ Pages (21):
 
 `/login` enters routing only when auth is enabled:
 
-- it always answers **303 to the static login page** `/app/login`: with `[auth.ldap]` configured the page is the username+password form (POST back to `/login`, walking the same login pipeline as REST — success sets the cookie + 302 `/`; `next` is whitelisted and echoed back); unconfigured the page is the token notice mode (`?notice=token`: how to obtain a token, the `?token=` cookie exchange, the programmatic channels);
+- it always answers **303 to the static login page** `/app/login`: with `[auth.ldap]` configured the page is the username+password form (POST back to `/login`, walking the same login pipeline as REST — success sets the cookie + 302 `/`; `next` is whitelisted and echoed back); unconfigured the page is the token notice mode (`?notice=token`: how to obtain a one-time login code, the `?code=` cookie exchange, the programmatic channels);
 - POST is answered per caller — no credentials → the middleware's 401, valid credentials → 404 at the handler (capability not exposed);
-- with auth off entirely, `/login` renders a static bilingual notice page (200 — since 2026-12-31; it answered 404 before); the `?token=` cookie-exchange flow is unchanged.
+- with auth off entirely, `/login` renders a static bilingual notice page (200 — since 2026-12-31; it answered 404 before); the browser login gesture is the one-time login code exchange (`?code=`, #20) — the old `?token=` exchange is retired and a `token` query parameter falls through to the normal 401 face.
 
 Shell localization: `/app/*` HTML shells get a server-side `<html lang>` + `<title>` swap for non-zh languages (`locales/ui.yml`); page content is localized client-side by `static/js/i18n.js`. Asset delivery: every file under `static/` is embedded at build time (a `build.rs`-generated `include_bytes!` table, guarded to cover the whole tree); at runtime a file on disk wins — the source-tree path first, then `./static` — so editing static files in the source tree needs no rebuild, and release binaries and images serve the whole workbench from the embedded copy.
 

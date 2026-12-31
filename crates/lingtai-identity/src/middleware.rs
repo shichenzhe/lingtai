@@ -189,8 +189,11 @@ pub fn inject_identity(ext: &mut axum::http::Extensions, user: &str, is_super: b
 
 // ---- 九段 Step（判定逻辑自 serve auth_mw 逐字节搬运；段序=装配序） ----
 
-/// 段①：GET `?token=` 换 cookie（命中身份表 → 302 回原路径 + Set-Cookie，
-/// cookie 值 = 呈递的那枚 token）——恒最先。
+/// 段①：GET `?code=` 一次性登录码换 cookie（码表消费：未用未过期 →
+/// 302 回原路径 + Set-Cookie，cookie 值与 Path 限定取码行；一次性/短时效
+/// ——URL 泄露面从永续 token 本体收窄为即焚码，#20 签名 URL 裁定）——
+/// 恒最先。旧 `?token=` 换发已退役：token 查询参数不再被本段认领，带值
+/// 走普通鉴权面（自然 401 / 登录重定向）。
 struct TokenExchange;
 
 #[async_trait::async_trait]
@@ -204,14 +207,15 @@ impl AuthStep for TokenExchange {
         if parts.method == Method::GET
             && let Some(query) = parts.uri.query()
         {
-            let split = split_token_query(query);
-            if let Some(t) = split.token.as_deref()
-                && ctx.ids.resolve(t).await.is_some()
+            let split = split_code_query(query);
+            if let Some(c) = split.code.as_deref()
+                && let Some(row) = ctx.ids.consume_login_code(c).await
             {
                 return StepOutcome::Early(exchange_response(
                     &path,
                     split.rest.as_deref(),
-                    t,
+                    &row.cookie_value,
+                    &row.path_prefix,
                     ctx.ids.cookie_secure,
                 ));
             }
@@ -546,19 +550,19 @@ pub fn cookie_token(headers: &HeaderMap) -> &str {
 /// 查询串拆解结果：`token` 参数值（解码后）与去 token 的其余查询串
 /// （无剩余参数 → None，回跳不带尾随 `?`）。
 struct SplitQuery {
-    token: Option<String>,
+    code: Option<String>,
     rest: Option<String>,
 }
 
-/// 拆出 `token` 参数（首个出现者生效，重复出现不覆盖也不回填进 rest），
+/// 拆出 `code` 参数（首个出现者生效，重复出现不覆盖也不回填进 rest），
 /// 其余参数按原语义重编码保留（百分号转义往返等价）。
-fn split_token_query(query: &str) -> SplitQuery {
-    let mut token = None;
+fn split_code_query(query: &str) -> SplitQuery {
+    let mut code = None;
     let mut ser = form_urlencoded::Serializer::new(String::new());
     for (k, v) in form_urlencoded::parse(query.as_bytes()) {
-        if k == "token" {
-            if token.is_none() {
-                token = Some(v.into_owned());
+        if k == "code" {
+            if code.is_none() {
+                code = Some(v.into_owned());
             }
         } else {
             ser.append_pair(&k, &v);
@@ -566,7 +570,7 @@ fn split_token_query(query: &str) -> SplitQuery {
     }
     let rest = ser.finish();
     SplitQuery {
-        token,
+        code,
         rest: (!rest.is_empty()).then_some(rest),
     }
 }
@@ -631,10 +635,16 @@ pub fn see_other(location: &str) -> Response {
     resp
 }
 
-/// `?token=` 有效命中：Set-Cookie（HttpOnly/SameSite=Lax/Path=/，
-/// cookie_secure 开时尾追 Secure）+ 302 回原路径（token 剥离；
+/// `?code=` 有效兑换：Set-Cookie（HttpOnly/SameSite=Lax/Path=码行
+/// path_prefix，cookie_secure 开时尾追 Secure）+ 302 回原路径（code 剥离；
 /// `/login` 命中则回首页——已登录不再停提示页）。
-fn exchange_response(path: &str, rest: Option<&str>, token: &str, cookie_secure: bool) -> Response {
+fn exchange_response(
+    path: &str,
+    rest: Option<&str>,
+    cookie_value: &str,
+    cookie_path: &str,
+    cookie_secure: bool,
+) -> Response {
     let location = if path == "/login" {
         "/".to_string()
     } else {
@@ -644,18 +654,24 @@ fn exchange_response(path: &str, rest: Option<&str>, token: &str, cookie_secure:
         }
     };
     let mut resp = found_redirect(&location);
-    set_auth_cookie(&mut resp, token, cookie_secure);
+    set_auth_cookie_at(&mut resp, cookie_value, cookie_path, cookie_secure);
     resp
 }
 
 /// 登录 cookie 下发（HttpOnly/SameSite=Lax/Path=/；`cookie_secure` 开时
-/// 尾追 `; Secure`——仅 HTTPS 发送，缺省关时串逐字节不变）：`?token=`
-/// 换发流（本中间件）与表单登录流（serve `/login` 表单壳）共用——
-/// cookie 参数单一格式权威。token 由服务端生成（64 hex，URL/Cookie 安全
-/// 字符）或来自请求 URI 的百分号转义 ASCII——from_str 失败仅剩防御位
-///（warn 不阻断）。
+/// 尾追 `; Secure`——仅 HTTPS 发送，缺省关时串逐字节不变）：`/login`
+/// 表单登录流（serve 表单壳）用——cookie 参数单一格式权威。token 由服务端
+/// 生成（64 hex，URL/Cookie 安全字符）——from_str 失败仅剩防御位
+///（warn 不阻断）。一次性码换发流（[`exchange_response`]）用
+/// [`set_auth_cookie_at`]（Path 按码行限定）。
 pub fn set_auth_cookie(resp: &mut Response, token: &str, secure: bool) {
-    let mut cookie = format!("{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/");
+    set_auth_cookie_at(resp, token, "/", secure);
+}
+
+/// [`Self::set_auth_cookie`] 的 Path 变体：`path` 是码行的 cookie 限定前缀
+/// （`?code=` 换发流——码签发时定死的浏览器侧可见范围）。
+pub fn set_auth_cookie_at(resp: &mut Response, token: &str, path: &str, secure: bool) {
+    let mut cookie = format!("{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path={path}");
     if secure {
         cookie.push_str("; Secure");
     }
@@ -748,30 +764,34 @@ mod tests {
         assert_eq!(cookie_token(&HeaderMap::new()), "");
     }
 
-    const TOKEN: &str = "sekret-token-m8";
+    const CODE: &str = "sekret-login-code-m8";
 
     #[test]
-    fn split_token_query_variants() {
-        // 仅 token → rest None（回跳不带尾随 ?）
-        let s = split_token_query(&format!("token={TOKEN}"));
-        assert_eq!(s.token.as_deref(), Some(TOKEN));
+    fn split_code_query_variants() {
+        // 仅 code → rest None（回跳不带尾随 ?）
+        let s = split_code_query(&format!("code={CODE}"));
+        assert_eq!(s.code.as_deref(), Some(CODE));
         assert_eq!(s.rest, None);
-        // 其余参数保留（token 在首）
-        let s = split_token_query(&format!("token={TOKEN}&q=%E7%81%B5&n=1"));
-        assert_eq!(s.token.as_deref(), Some(TOKEN));
+        // 其余参数保留（code 在首）
+        let s = split_code_query(&format!("code={CODE}&q=%E7%81%B5&n=1"));
+        assert_eq!(s.code.as_deref(), Some(CODE));
         assert_eq!(s.rest.as_deref(), Some("q=%E7%81%B5&n=1"));
-        // token 在中/尾、百分号解码（重编码取 form 规范形：空格 → '+'）
-        let s = split_token_query("q=a%20b&token=tok%2Fx&z=1");
-        assert_eq!(s.token.as_deref(), Some("tok/x"));
+        // code 在中/尾、百分号解码（重编码取 form 规范形：空格 → '+'）
+        let s = split_code_query("q=a%20b&code=cod%2Fx&z=1");
+        assert_eq!(s.code.as_deref(), Some("cod/x"));
         assert_eq!(s.rest.as_deref(), Some("q=a+b&z=1"));
-        // 无 token 参数
-        let s = split_token_query("q=1");
-        assert_eq!(s.token, None);
+        // 无 code 参数
+        let s = split_code_query("q=1");
+        assert_eq!(s.code, None);
         assert_eq!(s.rest.as_deref(), Some("q=1"));
-        // 重复 token：首个生效
-        let s = split_token_query("token=a&token=b");
-        assert_eq!(s.token.as_deref(), Some("a"));
+        // 重复 code：首个生效
+        let s = split_code_query("code=a&code=b");
+        assert_eq!(s.code.as_deref(), Some("a"));
         assert_eq!(s.rest, None);
+        // 旧 token 参数不再是认领位（#20 退役——变普通参数进 rest）
+        let s = split_code_query("token=sekret-token-m8");
+        assert_eq!(s.code, None);
+        assert_eq!(s.rest.as_deref(), Some("token=sekret-token-m8"));
     }
 
     /// 放行表分组形态与判定语义：各组条目数/方法位/前缀界全锁定（挂载

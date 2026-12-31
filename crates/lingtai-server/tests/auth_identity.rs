@@ -192,25 +192,22 @@ async fn multi_token_each_identity_passes_three_channels() {
     );
 }
 
-// ---- ?token= 换 cookie：按命中的那枚 token 下发（身份随 cookie 走） ----
+// ---- `?token=` 换发退役（#20）：多用户形态同样不再经 URL 换 cookie ----
 
 #[tokio::test]
 async fn multi_token_query_exchange_sets_matched_token_cookie() {
     let dir = DataDir::new();
     let (app, ids) = multi_app(dir.path()).await;
 
-    // bob 的 token 换 cookie → Set-Cookie 值 = bob 的那枚 token
+    // 退役：带合法 token 本体的 URL 不再 Set-Cookie（换 cookie 走
+    // `?code=` 一次性码——tests/auth.rs `auth_on_login_code_exchange`）
     let resp = req(&app, "GET", &format!("/?token={}", ids.bob), &[], "").await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(
-        resp.headers()
-            .get(header::SET_COOKIE)
-            .and_then(|v| v.to_str().ok()),
-        Some(format!("lingtai_auth={}; HttpOnly; SameSite=Lax; Path=/", ids.bob).as_str()),
-        "Set-Cookie 应下发呈递的那枚 token + HttpOnly/SameSite=Lax/Path=/"
+    assert!(
+        resp.headers().get(header::SET_COOKIE).is_none(),
+        "?token= 退役：多用户形态同样不再换发（URL 里永续凭证即收紧对象）"
     );
 
-    // 换得的 cookie 能过鉴权
+    // bob 的 token 三通道解析不受影响（cookie 值手动置仍过门）
     assert_eq!(
         req(
             &app,
@@ -224,7 +221,7 @@ async fn multi_token_query_exchange_sets_matched_token_cookie() {
         StatusCode::SEE_OTHER
     );
 
-    // 错 token 换 cookie：302 /login 且不下发（与 M8 同）
+    // 错 token：无换发、无 cookie（未鉴权 GET 落 302 /login）
     let resp = req(&app, "GET", "/?token=tok-m9-alif", &[], "").await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(

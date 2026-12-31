@@ -1009,6 +1009,18 @@ pub trait StoreBackend: Send + Sync {
     /// DELETE 语义同 204 不区分存在性）。
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()>;
 
+    /// 一次性登录码签发（#20）：`code` 经 [`login_code_hash`] 存哈希
+    /// （明文不出库），同 user 的**过期/已用**行先顺手清（签发是低频
+    /// 管理操作，零新调度）；`NewLoginCode` 的校验在 serve 写入面收口
+    /// （ACL 同口径）。返回行（含 ULID id 与 created_at）。
+    async fn create_login_code(&self, code: &NewLoginCode) -> anyhow::Result<LoginCodeRow>;
+
+    /// 一次性登录码兑换（identity 段① 换发流）：按哈希等值查（无时序
+    /// 侧信道）→ 未用且未过期 → 条件 UPDATE `WHERE used_at IS NULL`
+    /// （并发双兑换单赢）；未命中 / 已用 / 过期 → `None`（三态对调用方
+    /// 同形——不区分哪一种，不泄漏存在性）。返回兑换成功的行。
+    async fn consume_login_code(&self, code: &str) -> anyhow::Result<Option<LoginCodeRow>>;
+
     /// 团队成员全量:管理面清单与 serve 快照共用(GET /api/teams、
     /// ScopeGuard——serve 侧按 user 过滤,同 `list_acl()` 快照模式)。
     /// team 升序确定性返回。

@@ -581,6 +581,25 @@ const MIGRATE_V31: &[&str] =
 const MIGRATE_V32: &[&str] =
     &["ALTER TABLE memory_vectors ADD COLUMN IF NOT EXISTS content_hash TEXT"];
 
+/// v33（#20 一次性登录码；与 SQLite `migrate_v32` 语义等价）：`login_codes`
+/// 表——码只存 sha256（明文不出库）、`used_at` 非空即焚（一次性）、
+/// `expires_at` TIMESTAMPTZ（原时刻比较）；哈希等值查走部分索引（未用行
+/// 才可兑换）。幂等（`CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT
+/// EXISTS`——自愈探针重放同源）。
+const MIGRATE_V33: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS login_codes (
+      id TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL UNIQUE,
+      user TEXT NOT NULL,
+      cookie_value TEXT NOT NULL,
+      path_prefix TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_login_codes_open ON login_codes(code_hash) WHERE used_at IS NULL",
+];
+
 /// 四通道可见性视图（与 SQLite 版 [`crate::sqlite`] 的
 /// `VIEW_SCOPE_VISIBLE` 逐通道语义等价）：`v_scope_visible(owner, scope)`
 /// = 「视角用户 owner 可见 scope 行」对的全集——① personal 本人：scope
@@ -695,6 +714,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     baseline.extend(collect(MIGRATE_V30)); // handoffs to_user 可空 + to_team 池位列 + idx_team
     baseline.extend(collect(MIGRATE_V31)); // memories.pinned
     baseline.extend(collect(MIGRATE_V32)); // memory_vectors.content_hash
+    baseline.extend(collect(MIGRATE_V33)); // login_codes（#20 一次性登录码）
     // —— 索引段（列归一之后——索引引用的列此时必在：旧形态表先补列
     // 再建索引；v1 内不置任何索引，全部索引集中于此，旧版本链的
     // MIGRATE_V10_INDEXES 换代终态两条 + v1 原两条 memories 部分索引）。
@@ -1492,6 +1512,31 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
                         .execute(pool)
                         .await
                         .context("self-heal memory_vectors.content_hash (v32)")?;
+                }
+            }
+        }
+        // v33 自愈：已记账但 login_codes 缺表（DBA DROP TABLE 残态）→ 重放
+        // MIGRATE_V33 补建空表；存量一次性码不恢复（码失效即失效——一次性
+        // 凭证没有「恢复」语义）。纯结构自愈。
+        if current >= 33 {
+            let has_codes: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                   SELECT 1 FROM pg_attribute
+                   WHERE attrelid = to_regclass('login_codes') AND attname = 'code_hash')",
+            )
+            .fetch_one(pool)
+            .await
+            .context("check login_codes presence")?;
+            if !has_codes {
+                tracing::info!(
+                    "login_codes 表缺失（schema_migrations 已记 v33）：自愈补建空表，\
+                     存量码不恢复（一次性码失效即失效）"
+                );
+                for stmt in MIGRATE_V33 {
+                    sqlx::query(stmt)
+                        .execute(pool)
+                        .await
+                        .context("self-heal login_codes (v33)")?;
                 }
             }
         }

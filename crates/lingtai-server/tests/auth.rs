@@ -348,30 +348,89 @@ async fn auth_on_three_channels_pass() {
     assert_eq!(resp.status(), StatusCode::OK, "cookie 通道 POST 应通过");
 }
 
-// ---- ③ ?token= 换 cookie 流（Set-Cookie 属性 + 回跳） ----
+// ---- ③ `?code=` 一次性登录码换 cookie 流（Set-Cookie 属性 + 回跳；#20——
+// 旧 `?token=` 本体换发退役，负向断言同锁） ----
 
 #[tokio::test]
-async fn auth_on_token_query_exchange() {
+async fn auth_on_login_code_exchange() {
     let dir = DataDir::new();
-    let (app, id) = authed_app_with_memory(dir.path()).await;
+    let state = test_state(dir.path());
+    let m = state
+        .lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: Some("m8 鉴权测试".into()),
+            body: "m8 auth middleware test body".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap();
+    let id = m.id;
+    // db_backed 形态（码表在 store——single_super 纯静态形态无 DB 源不换发）
+    let lt = state.lt.clone();
+    let app = build_router_with_identities(
+        state,
+        Some(AuthIdentities::db_backed(
+            Some(TOKEN.to_string()),
+            lt.clone(),
+        )),
+    );
+    // 签发一枚码（store 直落、模拟 serve 签发端点的两步——码行 + 同值
+    // token 行〔用户行先行〕；HTTP 签发面在 tests/users.rs 全链盖）
+    let code = "test-login-code-0123456789abcdef";
+    let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    use sha2::Digest as _;
+    let code_hash = {
+        let d = sha2::Sha256::digest(code.as_bytes());
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    lt.store
+        .create_user("default", "bootstrap-hash-not-a-token", true, None)
+        .await
+        .unwrap();
+    lt.store
+        .issue_token("default", &code_hash, "login-code", None)
+        .await
+        .unwrap();
+    lt.store
+        .create_login_code(&lingtai_store::backend::NewLoginCode {
+            code: code.to_string(),
+            user: "default".to_string(),
+            cookie_value: code.to_string(),
+            path_prefix: "/app".to_string(),
+            expires_at: expires,
+        })
+        .await
+        .unwrap();
 
-    // 详情页带有效 ?token= → 302 回原路径（token 剥离）+ Set-Cookie 全属性
+    // 详情页带有效 ?code= → 302 回原路径（code 剥离）+ Set-Cookie 全属性
+    //（Path = 码行限定 /app）
     let detail = format!("/app/memories/detail?id={id}");
-    let resp = req(&app, "GET", &format!("{detail}&token={TOKEN}"), &[], "").await;
+    let resp = req(&app, "GET", &format!("{detail}&code={code}"), &[], "").await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
         Some(detail.as_str()),
-        "回跳应剥离 token 参数"
+        "回跳应剥离 code 参数"
     );
     assert_eq!(
         resp.headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok()),
-        Some(format!("lingtai_auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/").as_str()),
-        "Set-Cookie 应含 HttpOnly/SameSite=Lax/Path=/ 全属性"
+        Some(format!("lingtai_auth={code}; HttpOnly; SameSite=Lax; Path=/app").as_str()),
+        "Set-Cookie 值 = 码、Path = 码行限定"
     );
 
     // 换得的 cookie 能过鉴权（首页 303 = 过门后落静态前端入口）
@@ -380,7 +439,7 @@ async fn auth_on_token_query_exchange() {
             &app,
             "GET",
             "/",
-            &[("cookie", &format!("lingtai_auth={TOKEN}"))],
+            &[("cookie", &format!("lingtai_auth={code}"))],
             ""
         )
         .await
@@ -388,53 +447,26 @@ async fn auth_on_token_query_exchange() {
         StatusCode::SEE_OTHER
     );
 
-    // 其他查询参数保留、token 剥离（token 在首）
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/?token={TOKEN}&q=%E7%81%B5"),
-        &[],
-        "",
-    )
-    .await;
-    assert_eq!(
-        resp.headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok()),
-        Some("/?q=%E7%81%B5")
-    );
-
-    // token-only 查询串：换发 302 回原 URL 无尾随 ?（样本取静态导出页）
-    let resp = req(&app, "GET", &format!("/app/export?token={TOKEN}"), &[], "").await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(
-        resp.headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok()),
-        Some("/app/export")
-    );
+    // 一次性：重放不再换发
+    let resp = req(&app, "GET", &format!("/?code={code}&x=1"), &[], "").await;
     assert!(
-        resp.headers().get(header::SET_COOKIE).is_some(),
-        "换发 cookie"
+        resp.headers().get(header::SET_COOKIE).is_none(),
+        "已用码重放不再 Set-Cookie"
     );
 
-    // /login 带有效 token → cookie + 回首页（已登录不再停在提示页）
-    let resp = req(&app, "GET", &format!("/login?token={TOKEN}"), &[], "").await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(
-        resp.headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok()),
-        Some("/")
+    // 旧 `?token=` 换发退役：带 token 本体的 URL 不再换发（无 Set-Cookie）
+    let resp = req(&app, "GET", &format!("/?token={TOKEN}"), &[], "").await;
+    assert!(
+        resp.headers().get(header::SET_COOKIE).is_none(),
+        "?token= 退役（#20）——URL 里永续凭证的换发流即收紧对象"
     );
-    assert!(resp.headers().get(header::SET_COOKIE).is_some());
 
-    // POST 不走 ?token= 换 cookie（JSON body 不会被 302 重放）→ 401
+    // POST 不走 `?code=` 换 cookie（JSON body 不会被 302 重放）→ 401
     assert_eq!(
         req(
             &app,
             "POST",
-            &format!("/api/memories/{id}/rollback/1?token={TOKEN}"),
+            &format!("/api/memories/{id}/rollback/1?code={code}"),
             &[("content-type", "application/x-www-form-urlencoded")],
             ""
         )
@@ -446,24 +478,54 @@ async fn auth_on_token_query_exchange() {
 
 // ---- SEC-3（M54 Task 3）：cookie_secure 开 → 换发流 cookie 追加 Secure ----
 
-/// `?token=` 换 cookie 流在 cookie_secure 开启时 Set-Cookie 尾追
-/// `; Secure`（缺省关闭面由上方 `auth_on_token_query_exchange` 的逐字节
+/// `?code=` 换 cookie 流在 cookie_secure 开启时 Set-Cookie 尾追
+/// `; Secure`（缺省关闭面由上方 `auth_on_login_code_exchange` 的逐字节
 /// 断言锁——无 Secure 即零漂移）。
 #[tokio::test]
-async fn auth_on_token_query_exchange_secure_cookie_when_configured() {
+async fn auth_on_login_code_exchange_secure_cookie_when_configured() {
     let dir = DataDir::new();
+    let state = test_state(dir.path());
+    let lt = state.lt.clone();
     let app = build_router_with_identities(
-        test_state(dir.path()),
-        Some(AuthIdentities::single_super(TOKEN.to_string()).with_cookie_secure(true)),
+        state,
+        Some(
+            AuthIdentities::db_backed(Some(TOKEN.to_string()), lt.clone()).with_cookie_secure(true),
+        ),
     );
+    let code = "test-login-code-secure-0123456789";
+    let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    use sha2::Digest as _;
+    let code_hash = {
+        let d = sha2::Sha256::digest(code.as_bytes());
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    lt.store
+        .create_user("default", "bootstrap-hash-not-a-token", true, None)
+        .await
+        .unwrap();
+    lt.store
+        .issue_token("default", &code_hash, "login-code", None)
+        .await
+        .unwrap();
+    lt.store
+        .create_login_code(&lingtai_store::backend::NewLoginCode {
+            code: code.to_string(),
+            user: "default".to_string(),
+            cookie_value: code.to_string(),
+            path_prefix: "/".to_string(),
+            expires_at: expires,
+        })
+        .await
+        .unwrap();
 
-    let resp = req(&app, "GET", &format!("/?token={TOKEN}"), &[], "").await;
-    assert_eq!(resp.status(), StatusCode::FOUND, "有效 token 换 cookie 302");
+    let resp = req(&app, "GET", &format!("/?code={code}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::FOUND, "有效码换 cookie 302");
     assert_eq!(
         resp.headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok()),
-        Some(format!("lingtai_auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/; Secure").as_str()),
+        Some(format!("lingtai_auth={code}; HttpOnly; SameSite=Lax; Path=/; Secure").as_str()),
         "cookie_secure 开 → Set-Cookie 尾追 ; Secure"
     );
 }

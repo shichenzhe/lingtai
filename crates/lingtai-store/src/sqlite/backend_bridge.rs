@@ -513,6 +513,18 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.delete_acl(&scope, &user)).await
     }
 
+    async fn create_login_code(&self, code: &NewLoginCode) -> anyhow::Result<LoginCodeRow> {
+        let store = self.clone();
+        let code = code.clone();
+        on_blocking_pool(move || store.create_login_code(&code)).await
+    }
+
+    async fn consume_login_code(&self, code: &str) -> anyhow::Result<Option<LoginCodeRow>> {
+        let store = self.clone();
+        let code = code.to_string();
+        on_blocking_pool(move || store.consume_login_code(&code)).await
+    }
+
     // ---- project_team DAO trait 桥（阻塞池转发） ----
 
     async fn list_project_team(&self) -> anyhow::Result<Vec<ProjectTeamRow>> {

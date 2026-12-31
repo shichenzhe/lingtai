@@ -23,7 +23,7 @@ use crate::{AppState, auth::AuthContext};
 /// 常量（组合根唯一性合法）；新增事件 kind 落库面须同步此表（非法
 /// kind 400 走白名单铁则）。能引常量则引；模块私有常量处字面量直书
 /// （域注释标注来源），升级可见性时可替换。
-pub(super) const AUDIT_KINDS: [&str; 69] = [
+pub(super) const AUDIT_KINDS: [&str; 71] = [
     // memories 域（lingtai-memory::events 常量单源）
     lingtai_memory::events::EVENT_MEMORIES_ADDED,
     lingtai_memory::events::EVENT_MEMORIES_APPROVED,
@@ -74,6 +74,9 @@ pub(super) const AUDIT_KINDS: [&str; 69] = [
     crate::llm_settings::SETTINGS_EVENT_UPDATED,
     "user.ldap_login",
     "user.token_issued",
+    // #20 签名 URL：一次性登录码的签发/兑换审计
+    super::users::USER_EVENT_LOGIN_CODE_ISSUED,
+    lingtai_identity::login::USER_EVENT_LOGIN_CODE_USED,
     lingtai_identity::login::USER_EVENT_LOGIN_FAILED,
     lingtai_store::backend::EVENT_USER_PURGED,
     // dream 域（lingtai-dream 常量：在役六 pass，外加已退役五类的存量事件）

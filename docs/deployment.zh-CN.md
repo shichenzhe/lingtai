@@ -166,15 +166,16 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 ## 5. 凭证、日志与传输安全
 
-### 5.1 URL 里的 `?token=`——按杠杆排序的缓解
+### 5.1 URL 里的凭据——按杠杆排序的缓解
 
-在任意页面带 `?token=<t>` 命中一次换取 cookie，是浏览器登录的官方方式。但 query string 的旅程远不止地址栏：**服务端 access log**（反向代理缺省 `combined` 格式完整记录请求行）与**浏览器历史/书签**都会留存明文 token。换发后的 redirect 剥参只救地址栏，救不了日志。缓解：
+浏览器登录手势 = 一次性登录码（`?code=<c>`，#20 签名 URL）：管理员按用户签码（`POST /api/users/<用户名>/login-code`，短时效、一次性、cookie Path 限定），URL 能泄露的只是几分钟（缺省 15）内或首次使用即废的码——不是永续令牌。已退役的 `?token=<t>` 换发（URL 里放永续令牌）曾把明文 token 送进**服务端 access log**（反向代理缺省 `combined` 格式完整记录请求行）与**浏览器历史/书签**；换发后的 redirect 剥参只救地址栏，救不了日志。缓解（按代码流次序）：
 
-1. **日志不落 query string**：随仓 `environments/cluster/nginx.conf` 显式声明 `log_format`，以 `$uri`（归一化路径）替代 `$request`（完整请求行）——token 参数不进 access log（样例受静态测试锁定）。自管反代照抄同款配方——log_format 中不得出现 `$request`/`$args`。
-2. **凭证不走 URL**：配置 `[auth.ldap]` 后人类走 `/login` 表单或 CLI `lingtai login`（密码在 POST body / 隐藏读，永不进 URL）；`?token=` 留给程序化/书签用法。
-3. **压缩暴露窗口**：短寿命 login token（机制见 §3.6）。
+1. **进 URL 的是码不是令牌**：换发 URL 只带一次性码；永续令牌永不进 URL（换发下发的 cookie 值 = 码自身的令牌值）。仍在分发 `?token=` 链接的改用签码。
+2. **日志不落 query string**：随仓 `environments/cluster/nginx.conf` 显式声明 `log_format`，以 `$uri`（归一化路径）替代 `$request`（完整请求行）——码参数不进 access log（样例受静态测试锁定）。自管反代照抄同款配方——log_format 中不得出现 `$request`/`$args`。
+3. **凭证不走 URL**：配置 `[auth.ldap]` 后人类走 `/login` 表单或 CLI `lingtai login`（密码在 POST body / 隐藏读，永不进 URL）。
+4. **压缩暴露窗口**：短寿命 login token（机制见 §3.6）。
 
-另有两项低危观察项已记档、未修。**login CSRF**：`?token=` 换发对任意页面的 GET 都生效、不带任何 anti-CSRF 状态，攻击者可以用自己的 token 构造灵台 URL，令受害者以攻击者身份登录——受害者之后写入的内容落在攻击者可见的 scope。前提是受害者打开攻击者构造的 URL，面窄；人类改走 `/login` 表单后此面继续萎缩。**恒时小缝**：token 解析先查 bootstrap 静态表、命中即返回不再查 users 表，响应时序可区分呈递的是 bootstrap token 还是用户 token。「token 属哪个源」未评为高价值秘密，故未加垫齐用的查表。
+另有两项低危观察项已记档。**login CSRF**：`?code=` 换发对任意页面的 GET 都生效、不带任何 anti-CSRF 状态，攻击者可以用自己的码构造灵台 URL，令受害者以攻击者身份登录——受害者之后写入的内容落在攻击者可见的 scope。前提是受害者打开攻击者构造的 URL，面窄；人类改走 `/login` 表单后此面继续萎缩（码的短时效同时收窄重放窗）。**恒时小缝**：token 解析先查 bootstrap 静态表、命中即返回不再查 users 表，响应时序可区分呈递的是 bootstrap token 还是用户 token。「token 属哪个源」未评为高价值秘密，故未加垫齐用的查表。
 
 ### 5.2 无鉴权启动警告
 
@@ -182,7 +183,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 ### 5.3 cookie Secure 标记
 
-TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`（仅经 HTTPS 发送）。纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。键参考见 [configuration.md](configuration.zh-CN.md) §1。
+TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cookie（`?code=` 换发与 `/login` 表单两流）追加 `Secure`（仅经 HTTPS 发送）。纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。键参考见 [configuration.md](configuration.zh-CN.md) §1。
 
 ### 5.4 DSN 安全
 
@@ -273,7 +274,7 @@ db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + v
 把 `/mcp` 暴露给信任边界外的 MCP client（其他机器上的 agent 经不可信网络直连——install 缺省即直连形态）。叠在形态 B/C 之上——启用配方是三段配置齐备：
 
 - `[server] auth_token`——前提：鉴权须开启（鉴权关闭 + `[auth.oauth]` 在场启动报错）；
-- `[auth.ldap]`——表单登录，浏览器流的完整支持面。bootstrap-token-only 部署无表单，但换发流通路实测可用：浏览器打开授权 URL 时直接附 `&token=<bootstrap>`——`?token=` 换发分支 302 剥 token 回 authorize + Set-Cookie，登录态即成（表单 UX 仍限 LDAP 形态）；
+- `[auth.ldap]`——表单登录，浏览器流的完整支持面。bootstrap-token-only 部署无表单，登录态建立走一次性登录码：先经用户管理端点给 bootstrap 管理员签码（用户名 `default`），浏览器以 `?code=<码>` 命中任意页即换出登录 cookie（表单 UX 仍限 LDAP 形态）；
 - `[auth.oauth]`——键表见 [configuration.md](configuration.zh-CN.md) §2.2；整段缺席 = 全部 OAuth 面 404 零漂移。
 
 MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.zh-CN.md) §4.5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页是 `/app` 静态工作台的一页，浏览器须启用 JavaScript）→ token → `Bearer <JWT>` 连 /mcp。

@@ -166,15 +166,16 @@ The PG single-writer guard kills serve on guard-lock loss / guard-connection los
 
 ## 5. Credentials, logs, and transport security
 
-### 5.1 `?token=` in URLs — mitigations in order of leverage
+### 5.1 Credentials in URLs — mitigations in order of leverage
 
-Hitting any page with `?token=<t>` once to exchange it for a cookie is the official browser login gesture, and the query string travels further than the address bar — the **server-side access log** (a reverse proxy's default `combined` format records the full request line) and **browser history/bookmarks** all retain the plaintext token; the post-exchange redirect strips the parameter from the address bar but cannot scrub logs. Mitigations:
+The browser login gesture is the one-time login code (`?code=<c>`, `#20`): an admin mints a short-lived, single-use, cookie-Path-scoped code per user (`POST /api/users/<username>/login-code`), so what a URL can leak is a code that dies within minutes (default 15) or on first use — not a perpetual token. The retired `?token=<t>` exchange (a perpetual token in the URL) used to put the full plaintext token into the **server-side access log** (a reverse proxy's default `combined` format records the full request line) and **browser history/bookmarks**; the post-exchange redirect stripped the parameter from the address bar but could not scrub logs. Mitigations, in the code-flow order:
 
-1. **Do not log query strings**: the shipped `environments/cluster/nginx.conf` declares its own `log_format` recording `$uri` (the normalized path) instead of `$request` (the full request line), so the token parameter never reaches the access log (locked by a static test on the sample). A self-managed reverse proxy should copy the same recipe — no `$request`/`$args` in the log_format.
-2. **Credentials out of the URL**: with `[auth.ldap]` configured, humans go through the `/login` web form or CLI `lingtai login` (the password travels in a POST body / hidden read, never a URL); `?token=` remains for programmatic/bookmarked use.
-3. **Bound the exposure window**: short-lived login tokens (mechanics in §3.6).
+1. **The code, not the token, goes in the URL**: the exchange URL carries only the one-time code; the perpetual token never enters a URL (the exchange sets the cookie to the code's own token value). Anyone still distributing `?token=` links should switch to minting codes.
+2. **Do not log query strings**: the shipped `environments/cluster/nginx.conf` declares its own `log_format` recording `$uri` (the normalized path) instead of `$request` (the full request line), so the code parameter never reaches the access log (locked by a static test on the sample). A self-managed reverse proxy should copy the same recipe — no `$request`/`$args` in the log_format.
+3. **Credentials out of the URL**: with `[auth.ldap]` configured, humans go through the `/login` web form or CLI `lingtai login` (the password travels in a POST body / hidden read, never a URL).
+4. **Bound the exposure window**: short-lived login tokens (mechanics in §3.6).
 
-Two low-severity observations are on record and left unfixed. **Login CSRF**: the `?token=` exchange takes effect on a GET of any page and carries no anti-CSRF state, so an attacker can build a LingTai URL that carries the attacker's own token and log the victim in under the attacker's identity — the victim's subsequent writes land in scopes the attacker can read. It needs the victim to open an attacker-built URL, and shrinks as humans move to the `/login` form. **A constant-time gap**: token resolution checks the bootstrap table first and returns on a hit without the users-table query, so response timing tells a presented bootstrap token apart from a user token. Which source a token belongs to is not rated a high-value secret, so no padding lookup was added.
+Two low-severity observations are on record. **Login CSRF**: the `?code=` exchange takes effect on a GET of any page and carries no anti-CSRF state, so an attacker can build a LingTai URL that carries the attacker's own code and log the victim in under the attacker's identity — the victim's subsequent writes land in scopes the attacker can read; it needs the victim to open an attacker-built URL, and shrinks as humans move to the `/login` form (the code's short life also bounds a replay). **A constant-time gap**: token resolution checks the bootstrap table first and returns on a hit without the users-table query, so response timing tells a presented bootstrap token apart from a user token. Which source a token belongs to is not rated a high-value secret, so no padding lookup was added.
 
 ### 5.2 No-auth startup warning
 
@@ -182,7 +183,7 @@ With no `auth_token` configured **and** a non-loopback bind (the default `0.0.0.
 
 ### 5.3 Cookie Secure flag
 
-Where TLS terminates at the reverse proxy, set `[server] cookie_secure = true` — the login cookie (`?token=` exchange and `/login` form, both flows) then carries `Secure` (sent over HTTPS only). Do not enable on plain HTTP (browsers reject Secure cookies and login breaks). Key reference in [configuration.md](configuration.md) §1.
+Where TLS terminates at the reverse proxy, set `[server] cookie_secure = true` — the login cookie (`?code=` exchange and `/login` form, both flows) then carries `Secure` (sent over HTTPS only). Do not enable on plain HTTP (browsers reject Secure cookies and login breaks). Key reference in [configuration.md](configuration.md) §1.
 
 ### 5.4 DSN security
 
@@ -274,7 +275,7 @@ Deployment rulings:
 Exposing `/mcp` to MCP clients outside the trusted perimeter (agents on other machines connecting to it directly — the default install form — over an untrusted network). Stacks on Topology B/C — the enabling recipe is three config sections together:
 
 - `[server] auth_token` — prerequisite: auth must be on (auth off + `[auth.oauth]` present fails startup);
-- `[auth.ldap]` — form login, the browser flow's full support face. A bootstrap-token-only deployment has no form, but the token-exchange path is verified working: append `&token=<bootstrap>` to the authorization URL in the browser — the `?token=` exchange branch 302s back to authorize with the token stripped + sets the auth cookie, establishing the login state (the form UX remains LDAP-only);
+- `[auth.ldap]` — form login, the browser flow's full support face. A bootstrap-token-only deployment has no form; establish the login state via a one-time login code: mint one for the bootstrap admin (username `default`) through the user-management endpoint, then hit any page with `?code=<code>` in the browser to exchange it for the auth cookie (the form UX remains LDAP-only);
 - `[auth.oauth]` — key table in [configuration.md](configuration.md) §2.2; the whole section absent = every OAuth face 404, zero drift.
 
 MCP-client onboarding (Claude Code direct-connection form) walks the seven-step flow of [architecture.md](architecture.md) §4.5: client discovery (credential-less /mcp → 401 challenge header → protected-resource metadata → AS metadata) → dynamic registration → browser authorization (the consent page is a page of the `/app` static workbench and needs JavaScript in that browser) → token → `Bearer <JWT>` on /mcp.

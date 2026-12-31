@@ -1169,12 +1169,12 @@ fn purge_cascades_vector_hash_rows() {
     assert_eq!(n, 0, "哈希行随记忆行连带清");
 }
 
-/// 升级须知的 SQLite 配方锁（docs/deployment.zh-CN.md §4.3）：停在 v30 的库（哈希表不在、
-/// 版本账 30）被最低版本门拒开；按配方补建 `mem_vec_hash`、把 `user_version` 记到 31 之后
+/// 升级须知的 SQLite 配方锁（docs/deployment.zh-CN.md §4.3）：停在 v31 的库（码表不在、
+/// 版本账 31）被最低版本门拒开；按配方补建 `login_codes`、把 `user_version` 记到 32 之后
 /// 新二进制可用、表在场、升级前的向量行还在且按来历不明处理。配方里的 DDL 与
-/// `migrate_v31` 的建表语句一致——那边改了这里先红。
+/// `migrate_v32` 的建表语句一致——那边改了这里先红。
 #[test]
-fn hand_recipe_books_a_v30_library_to_v31() {
+fn hand_recipe_books_a_v31_library_to_v32() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("lingtai.db");
     {
@@ -1183,23 +1183,30 @@ fn hand_recipe_books_a_v30_library_to_v31() {
         s.upsert_vector(&m.id, 2, &[0.6, 0.8]).unwrap();
         drop(s);
         let c = Connection::open(&db).unwrap();
-        c.execute_batch("DROP TABLE mem_vec_hash; PRAGMA user_version = 30;")
+        c.execute_batch("DROP TABLE login_codes; PRAGMA user_version = 31;")
             .unwrap();
     }
-    // 停在 v30：拒开（报错点名「库 schema 版本过旧」）
+    // 停在 v31：拒开（报错点名「库 schema 版本过旧」）
     let err = SqliteStore::open_with_dims(&db, 2)
         .err()
-        .expect("v30 库应被最低版本门拒开")
+        .expect("v31 库应被最低版本门拒开")
         .to_string();
     assert!(err.contains("库 schema 版本过旧"), "{err}");
     {
         let c = Connection::open(&db).unwrap();
         c.execute_batch(
-            "CREATE TABLE IF NOT EXISTS mem_vec_hash (
-      memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
-      content_hash TEXT NOT NULL
+            "CREATE TABLE IF NOT EXISTS login_codes (
+      id TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL UNIQUE,
+      user TEXT NOT NULL,
+      cookie_value TEXT NOT NULL,
+      path_prefix TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
     );
-    PRAGMA user_version = 31;",
+    CREATE INDEX IF NOT EXISTS idx_login_codes_open ON login_codes(code_hash) WHERE used_at IS NULL;
+    PRAGMA user_version = 32;",
         )
         .unwrap();
     }

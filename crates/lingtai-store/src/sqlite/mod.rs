@@ -10,15 +10,15 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, AliasRow, EVENT_USER_PURGED, Entity, ExportBundle, MemoryOrder, PURGE_PAYLOAD_KINDS,
-    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Restored, Role, RolledBack,
-    ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
-    TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord,
-    VectorDimMismatch, VersionRow, Visibility, ensure_acl_input, ensure_alias_input,
-    ensure_alias_name, ensure_asof_input, ensure_conflict_input, ensure_edge_hops,
-    ensure_entity_input, ensure_handoff_input, ensure_relation_input, ensure_relation_scopes,
-    ensure_scope_input, ensure_user_exists, escape_like, normalize_entity_name, purged_actor,
-    valid_username_shape,
+    AclRow, AliasRow, EVENT_USER_PURGED, Entity, ExportBundle, LoginCodeRow, MemoryOrder,
+    NewLoginCode, PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation,
+    ReplaceKind, Restored, Role, RolledBack, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts,
+    StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter, TranscriptSummary,
+    TranscriptUpsert, UserRecord, VectorDimMismatch, VersionRow, Visibility, ensure_acl_input,
+    ensure_alias_input, ensure_alias_name, ensure_asof_input, ensure_conflict_input,
+    ensure_edge_hops, ensure_entity_input, ensure_handoff_input, ensure_relation_input,
+    ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like, login_code_hash,
+    normalize_entity_name, purged_actor, valid_username_shape,
 };
 use crate::backend::{MemFilter, SearchHit};
 use crate::purge_ir::{PURGE_FULL_START, PURGE_OWNER_START, PURGE_TABLES_ORDER, purge_delete_sql};
@@ -42,7 +42,7 @@ use lingtai_types::model::{
 /// v30 = memories 置顶位列（PG 侧同语义落 31）、v31 = 向量内容哈希表
 /// `mem_vec_hash`（PG 侧同语义落 32——给 `memory_vectors` 加列）。
 /// 各步建表/加列语义见对应 migrate_vN / MIGRATE_VN 文档。
-pub const SQLITE_SCHEMA_VERSION: i64 = 31;
+pub const SQLITE_SCHEMA_VERSION: i64 = 32;
 
 /// 缺省向量维度（bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -277,6 +277,7 @@ mod conflicts;
 mod entity_graph;
 mod events;
 mod handoffs;
+mod login_codes;
 mod memories;
 mod migrations;
 mod retrieval;

@@ -56,6 +56,9 @@ use crate::login_throttle::{LoginGuard, Reached};
 
 /// 建号审计事件 kind：JIT 建号与建号管理面同 kind（serve 转发消费）。
 pub const USER_EVENT_CREATED: &str = "user.created";
+/// 一次性登录码兑换审计（#20 签名 URL 换发流）：payload 含 username；
+/// serve 转发消费（签发侧 kind `user.login_code_issued` 驻 serve users 面）。
+pub const USER_EVENT_LOGIN_CODE_USED: &str = "user.login_code_used";
 const USER_EVENT_LDAP_LOGIN: &str = "user.ldap_login";
 const USER_EVENT_TOKEN_ISSUED: &str = "user.token_issued";
 /// 凭据错的登录失败事件 kind：与无效 token 的 401 共用一个 kind，payload

@@ -278,6 +278,16 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         en: "Token issued",
     },
     EventKindInfo {
+        kind: "user.login_code_issued",
+        zh: "登录码已签发",
+        en: "Login code issued",
+    },
+    EventKindInfo {
+        kind: "user.login_code_used",
+        zh: "登录码已兑换",
+        en: "Login code exchanged",
+    },
+    EventKindInfo {
         kind: "user.login_failed",
         zh: "登录失败",
         en: "Login failed",

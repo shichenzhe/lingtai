@@ -772,6 +772,29 @@ fn migrate_v31(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// v32（#20 一次性登录码）：`login_codes` 表——码只存 sha256（明文不出库）、
+/// `used_at` 非空即焚（一次性）、`expires_at` 字典序即时间序（RFC3339 UTC
+/// 定形，同域既有约定）；哈希等值查走部分索引（未用行才可兑换）。
+fn migrate_v32(conn: &Connection) -> anyhow::Result<()> {
+    if !table_exists(conn, "login_codes")? {
+        conn.execute_batch(
+            "CREATE TABLE login_codes (
+      id TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL UNIQUE,
+      user TEXT NOT NULL,
+      cookie_value TEXT NOT NULL,
+      path_prefix TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_login_codes_open ON login_codes(code_hash) WHERE used_at IS NULL;",
+        )
+        .context("create login_codes (v32)")?;
+    }
+    Ok(())
+}
+
 /// v5（迁移截断后瘦身）：建 sqlite-vec vec0 虚拟表
 /// `mem_vec`（`memory_id TEXT PRIMARY KEY, embedding float[dims]
 /// distance_metric=cosine`，dims 取 [`resolve_vec_dims`] 事实源优先级）。
@@ -918,6 +941,7 @@ impl SqliteStore {
             migrate_v29(&conn).context("migrate to v29 (handoffs pool)")?;
             migrate_v30(&conn).context("migrate to v30 (memories.pinned)")?;
             migrate_v31(&conn).context("migrate to v31 (mem_vec_hash)")?;
+            migrate_v32(&conn).context("migrate to v32 (login_codes)")?;
         } else {
             // 现役库（version==SQLITE_SCHEMA_VERSION）结构自愈：结构探针
             // 序贯幂等修复（缺表补表/缺列补列/缺索引补索引，探针序 = 原版本
@@ -1171,6 +1195,13 @@ impl SqliteStore {
                      既有向量行按来历不明处理"
                 );
                 migrate_v31(&conn).context("self-heal v31 (mem_vec_hash)")?;
+            }
+            if !table_exists(&conn, "login_codes")? {
+                tracing::info!(
+                    "login_codes 表缺失（user_version=32 已记账）：自愈补建空表，\
+                     存量码不恢复（一次性码失效即失效）"
+                );
+                migrate_v32(&conn).context("self-heal v32 (login_codes)")?;
             }
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨

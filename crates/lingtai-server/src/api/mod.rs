@@ -116,8 +116,9 @@ use search::search;
 use system::{system_backup_get, system_config_get};
 use transcripts::{add_transcript, list_transcripts, transcript_view};
 use users::{
-    users_create, users_delete, users_disable, users_enable, users_export, users_list, users_purge,
-    users_reset_token, users_set_admin, users_token_revoke, users_tokens_list,
+    users_create, users_delete, users_disable, users_enable, users_export, users_list,
+    users_login_code, users_purge, users_reset_token, users_set_admin, users_token_revoke,
+    users_tokens_list,
 };
 
 /// `/api/*` 响应头名：`x-lingtai-storage: sqlite|postgres`。
@@ -293,6 +294,9 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // 返回，明文永不落库/日志/事件。
         .route("/api/users", get(users_list).post(users_create))
         .route("/api/users/{username}/reset-token", post(users_reset_token))
+        // #20 签名 URL：一次性登录码签发（码明文一次性返回；兑换走
+        // `?code=` 换发流——identity 段①）
+        .route("/api/users/{username}/login-code", post(users_login_code))
         .route("/api/users/{username}/disable", post(users_disable))
         .route("/api/users/{username}/enable", post(users_enable))
         // （spec §3）PATCH is_admin 挂既有项（get/delete 旁）

@@ -37,6 +37,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// 一次性登录码的存储形态（#20）：码明文的 sha256 hex 小写——库存哈希不存
+/// 明文（脱库即失效，不放大泄露面）；兑换按等值查询（无时序侧信道）。
+pub fn login_code_hash(code: &str) -> String {
+    hex(sha2::Sha256::new()
+        .chain_update(code.as_bytes())
+        .finalize()
+        .as_slice())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{content_hash, content_hash_for};

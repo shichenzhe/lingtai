@@ -10,11 +10,11 @@ use lingtai_types::model::{
 };
 
 use crate::backend::{
-    AclRow, AliasRow, Entity, Event, ExportBundle, KnnFilter, MemFilter, MemoryOrder,
-    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Restored, Role, RolledBack, ScopeMetaRow,
-    ScopeView, SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord,
-    TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility,
-    WebhookRecord,
+    AclRow, AliasRow, Entity, Event, ExportBundle, KnnFilter, LoginCodeRow, MemFilter, MemoryOrder,
+    NewLoginCode, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Restored, Role, RolledBack,
+    ScopeMetaRow, ScopeView, SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
+    TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,
+    Visibility, WebhookRecord,
 };
 
 /// Clone = 共享同一后端 Arc 的廉价句柄（检索域 fire-and-forget 任务
@@ -57,6 +57,11 @@ impl Store {
     }
     pub fn acl(&self) -> AclRef<'_> {
         AclRef {
+            inner: self.inner.as_ref(),
+        }
+    }
+    pub fn login_codes(&self) -> LoginCodesRef<'_> {
+        LoginCodesRef {
             inner: self.inner.as_ref(),
         }
     }
@@ -687,6 +692,21 @@ impl AclRef<'_> {
 
     pub async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
         self.inner.list_scope_meta().await
+    }
+}
+
+/// 一次性登录码域视图（#20：签发与兑换，消费方 = serve 写入面与 identity 换发流）。
+pub struct LoginCodesRef<'a> {
+    inner: &'a dyn StoreBackend,
+}
+
+impl LoginCodesRef<'_> {
+    pub async fn create_login_code(&self, code: &NewLoginCode) -> anyhow::Result<LoginCodeRow> {
+        self.inner.create_login_code(code).await
+    }
+
+    pub async fn consume_login_code(&self, code: &str) -> anyhow::Result<Option<LoginCodeRow>> {
+        self.inner.consume_login_code(code).await
     }
 }
 

@@ -376,6 +376,7 @@ HTTP/1.1 409 Conflict
 | `/api/users` | GET/POST | 仅超管 | 账号列表 / 建号——body `{username, is_admin?, display_name?, email?}`，201 `{username, token}`（token 仅返回一次）；重名 → 409 |
 | `/api/users/{username}` | PATCH/DELETE | 仅超管 | 翻超管位——`is_admin` 必填，可选 `display_name` / `email` 一并改 / 删号 |
 | `/api/users/{username}/reset-token` | POST | 仅超管 | 吊销全部 token、签发一枚新（恒永久） |
+| `/api/users/{username}/login-code` | POST | 仅超管 | 签发一次性登录码（短时效、一次性；`?code=` 浏览器换发） |
 | `/api/users/{username}/disable` · `/api/users/{username}/enable` | POST | 仅超管 | 禁用 / 启用账号 |
 | `/api/users/{username}/tokens` | GET | 仅超管 | 令牌列表 `[{id, label, created_at}]`（本 DTO 无 `expires_at`） |
 | `/api/users/{username}/tokens/{id}` | DELETE | 仅超管 | 单枚吊销，幂等 204 |
@@ -397,6 +398,7 @@ HTTP/1.1 409 Conflict
 - `GET …/tokens` 升序列出 `[{id, label, created_at}]`（本 DTO 无 `expires_at`）——库里只存 sha256 token hash，列表连 hash 也不带；
 - `DELETE …/tokens/{id}`——审计 `user.token_revoked`（仅实际删行时落）；
 - `reset-token` 吊销该用户全部 token 并签发一枚新的**永久** token（reset 不吃任何 TTL）。
+- `login-code` 签发一次性登录码（#20 签名 URL）：`path`（换发 cookie 的 Path 限定，缺省 `/app`；须同源路径段）、`ttl_secs`（缺省 900、钳 60–86400）。响应 `201 {username, code, path, expires_at}`——code 明文唯一一次可见（库存 sha256），兑换后即该用户的普通令牌（任意页 `?code=` → Set-Cookie + 302）。审计 `user.login_code_issued` / `user.login_code_used`（payload 不含码）。path/ttl 违例 400。
 
 **自助面 `/api/me`**——token 持有者本人的面；身份取认证态（路径**零参数**——不存在「探测别人 id」的面），超管同样走此面（管理面 `PATCH /api/users/{u}` 保留不动；审计 `actor` 字段区分操作方）：
 
@@ -649,9 +651,9 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 `/login` 仅在开启鉴权时进入路由：
 
-- 恒 **303 到静态登录页** `/app/login`：配置了 `[auth.ldap]` 即用户名+密码表单（POST 回 `/login`，走与 REST 同一条登录管道——成功 Set-Cookie + 302 `/`；`next` 过白名单后回传）；未配置即 token 提示模式（`?notice=token`：token 获取途径、`?token=` 换 cookie、程序化通道）；
+- 恒 **303 到静态登录页** `/app/login`：配置了 `[auth.ldap]` 即用户名+密码表单（POST 回 `/login`，走与 REST 同一条登录管道——成功 Set-Cookie + 302 `/`；`next` 过白名单后回传）；未配置即 token 提示模式（`?notice=token`：一次性登录码获取途径、`?code=` 换 cookie、程序化通道）；
 - POST 按呈递分岔——无凭证落中间件 401，带有效凭证穿到 handler 404（能力未开放）；
-- 鉴权全关时 `/login` 渲染一张静态双语说明页（200——2026-12-31 起；之前答 404）；既有 `?token=` 换 cookie 流不变。
+- 鉴权全关时 `/login` 渲染一张静态双语说明页（200——2026-12-31 起；之前答 404）；浏览器登录手势 = 一次性登录码换 cookie（`?code=`，#20）——旧 `?token=` 换发退役，`token` 查询参数自然落 401 面。
 
 壳页本地化：`/app/*` 的 HTML 壳由服务端替换 `<html lang>` 与 `<title>`（非 zh 语言，字典 `locales/ui.yml`）；页面正文由 `static/js/i18n.js` 在客户端本地化。**资产交付**：`static/` 下全部文件在构建期内嵌（`build.rs` 生成的 `include_bytes!` 表，守卫测试锁全覆盖）；运行时磁盘文件优先——先源码树路径、其次 `./static`——源码树内改静态文件免重编，发布二进制与镜像则由内嵌副本服务整个工作台。
 

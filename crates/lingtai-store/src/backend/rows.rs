@@ -53,6 +53,34 @@ pub struct AclRow {
     pub role: Role,
 }
 
+/// login_codes 行的签发入参（#20 一次性登录码）：`code` 为 128bit 随机的
+/// base64url 明文（**只此一次**出现在签发应答里，库存 sha256 hex）；
+/// `cookie_value` 是换发时 Set-Cookie 下发的现值（现状 token 形态——库内
+/// 明文等级与 users.token 列同）；`path_prefix` 是换发 cookie 的 Path
+/// 限定（缺省 `/app`）；`expires_at` RFC3339 UTC（短时效）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLoginCode {
+    pub code: String,
+    pub user: String,
+    pub cookie_value: String,
+    pub path_prefix: String,
+    pub expires_at: String,
+}
+
+/// login_codes 行（消费读面）：`cookie_value` 是换发下发的现值（段①
+/// Set-Cookie 用）；`used_at` NULL = 未兑换（一次性——条件 UPDATE 单赢）；
+/// `code` 的明文与哈希都不出行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginCodeRow {
+    pub id: String,
+    pub user: String,
+    pub cookie_value: String,
+    pub path_prefix: String,
+    pub expires_at: String,
+    pub used_at: Option<String>,
+    pub created_at: String,
+}
+
 /// project_team 行：项目 slug → 团队 scope 的归属映射，
 /// L2 泛化的目标解析源。created_at 首插定、modified_at 随 UPSERT 刷新
 ///（行形状与 gen_cache 同为两后端 TEXT RFC3339）。

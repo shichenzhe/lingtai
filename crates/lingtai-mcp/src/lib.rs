@@ -1118,7 +1118,7 @@ impl MemServer {
             .as_ref()
             .filter(|m| !m.is_super)
             .map(|m| m.user.as_str());
-        let row_gate = (!guard.is_privileged()).then_some(&guard);
+        let row_gate = needs_row_gate(&identity).then_some(&guard);
         self.backend
             .propose_edit_as(
                 &p.id,
@@ -1160,7 +1160,7 @@ impl MemServer {
             .as_ref()
             .filter(|m| !m.is_super)
             .map(|m| m.user.as_str());
-        let row_gate = (!guard.is_privileged()).then_some(&guard);
+        let row_gate = needs_row_gate(&identity).then_some(&guard);
         self.backend
             .propose_deprecate_as(&p.id, &p.reason, operator, row_gate)
             .await

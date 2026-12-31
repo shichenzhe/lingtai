@@ -10,6 +10,7 @@ mod conflicts;
 mod entity_graph;
 mod events;
 mod harness;
+mod login_codes;
 mod memories;
 mod memories_query;
 mod migrations;

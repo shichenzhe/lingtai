@@ -1282,6 +1282,18 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::delete_acl(self.inner.as_ref(), scope, user).await
     }
+    async fn create_login_code(
+        &self,
+        code: &lingtai_store::backend::NewLoginCode,
+    ) -> anyhow::Result<lingtai_store::backend::LoginCodeRow> {
+        lingtai_store::backend::StoreBackend::create_login_code(self.inner.as_ref(), code).await
+    }
+    async fn consume_login_code(
+        &self,
+        code: &str,
+    ) -> anyhow::Result<Option<lingtai_store::backend::LoginCodeRow>> {
+        lingtai_store::backend::StoreBackend::consume_login_code(self.inner.as_ref(), code).await
+    }
     // M44：trait 扩口（编译期强制补齐）——转发即可（本 mock 只注入
     // touch/list 两类失败）
     async fn list_project_team(

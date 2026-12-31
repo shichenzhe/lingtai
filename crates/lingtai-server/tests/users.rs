@@ -120,15 +120,13 @@ async fn users_lifecycle_and_plaintext_never_stored() {
             "用户 token 经 {k} 通道应通过（首页 303 = 过门落静态前端入口）"
         );
     }
-    // ?token= 换 cookie：换得的是呈递的那枚（用户自己的）
+    // `?token=` 换发已退役（#20 签名 URL——URL 里永续凭证的换发流即收紧
+    // 对象）：带合法 token 本体的 URL 不再 Set-Cookie，token 不经 URL 进
+    // cookie；换 cookie 走 `?code=` 一次性码（users.rs 尾部专用用例）
     let resp = req(&app, "GET", &format!("/?token={tok_alice}"), &[], "").await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(
-        resp.headers()
-            .get(header::SET_COOKIE)
-            .and_then(|v| v.to_str().ok()),
-        Some(format!("lingtai_auth={tok_alice}; HttpOnly; SameSite=Lax; Path=/").as_str()),
-        "Set-Cookie 下发用户 token"
+    assert!(
+        resp.headers().get(header::SET_COOKIE).is_none(),
+        "?token= 退役：不出 Set-Cookie（带值走普通鉴权面）"
     );
 
     // token 明文永不落库：直查 user_tokens 表（M50 v16 起 hash 迁此）——
@@ -1160,4 +1158,178 @@ async fn users_token_revoke_non_numeric_id_400() {
         StatusCode::BAD_REQUEST,
         "非数字 id 由 Path 拒收 400"
     );
+}
+
+// ---- #20 签名 URL：一次性登录码（签发门/校验 → `?code=` 换发 → 一次性/过期 → 老 ?token= 退役） ----
+
+/// 全链：超管给 alice 签码（201 + code 一次性可见 + path 回显）→ GET 带
+/// `?code=` 302 + Set-Cookie（值 = 码、Path=签发 path）→ cookie 值即
+/// alice 的合法 token（探针 200）→ 码重放不再换发（落 401 面）；签发落
+/// `user.login_code_issued`、兑换落 `user.login_code_used`（payload 无码）。
+#[tokio::test]
+async fn login_code_issued_exchanged_once_and_audited() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let alice_tok = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
+
+    // 非超管 403
+    let resp = bearer(
+        &app,
+        &alice_tok,
+        "POST",
+        "/api/users/alice/login-code",
+        r#"{"path":"/app","ttl_secs":900}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "非超管签发 403");
+
+    // 超管签发：path 校验（非 / 开头 400 / 含分号 400 / 含 // 400）
+    for bad in [
+        r#"{"path":"evil.com/x"}"#,
+        r#"{"path":"/a;b"}"#,
+        r#"{"path":"/a//b"}"#,
+    ] {
+        let resp = bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/login-code", bad).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "path 校验 {bad}");
+    }
+
+    // 正常签发：201 + code + path 回显 + expires_at
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/users/alice/login-code",
+        r#"{"path":"/app","ttl_secs":600}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let v = json_body(resp).await;
+    assert_eq!(v["username"], "alice");
+    assert_eq!(v["path"], "/app");
+    let code = v["code"].as_str().unwrap().to_string();
+    assert!(!code.is_empty(), "code 明文一次性可见");
+
+    // `?code=` 换发：302 + Set-Cookie（lingtai_auth=code、Path=/app）+
+    // Location 剥参回原路径
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/app/index.html?code={code}&q=1"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let loc = resp
+        .headers()
+        .get("location")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        loc.starts_with("/app/index.html?q=1"),
+        "剥 code 回原路径：{loc}"
+    );
+    let set_cookie = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        set_cookie.starts_with(&format!(
+            "lingtai_auth={code}; HttpOnly; SameSite=Lax; Path=/app"
+        )),
+        "cookie 值 = 码、Path = 签发限定：{set_cookie}"
+    );
+
+    // cookie 值即 alice 的合法 token（换发后普通通道）
+    let resp = req(
+        &app,
+        "GET",
+        PROBE,
+        &[("cookie".into(), format!("lingtai_auth={code}"))],
+        "",
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "换发出的 cookie 走普通 token 通道"
+    );
+
+    // 一次性：重放不换发（无 Set-Cookie；带码页请求落 401 面的登录重定向）
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/app/index.html?code={code}"),
+        &[],
+        "",
+    )
+    .await;
+    let re_issued = resp.headers().get("set-cookie").is_some();
+    assert!(!re_issued, "已用码重放不再换发");
+
+    // 审计两 kind（payload 不含码明文）
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/audit", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let issued = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "user.login_code_issued")
+        .expect("签发审计");
+    assert_eq!(issued["payload"]["username"], "alice");
+    assert_eq!(issued["payload"]["path"], "/app");
+    assert!(
+        !issued["payload"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|val| val.as_str().is_some_and(|s| s == code)),
+        "事件不含码明文"
+    );
+    let used = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "user.login_code_used")
+        .expect("兑换审计");
+    assert_eq!(used["actor"], "human:alice");
+
+    // store 直查：码库存哈希（明文不在 login_codes 行）
+    // （哈希面由 store dual_tests 锁——这里锁 wire 面即可）
+    let _ = lt;
+}
+
+/// 老通道退役：`?token=<本体>` 不再换发——带合法 token 本体的 URL 不出
+/// Set-Cookie（自然落 401 面），token 本体不因 URL 换发进 cookie。
+#[tokio::test]
+async fn legacy_token_query_no_longer_exchanges() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let alice_tok = create_user_via_api(&app, BOOTSTRAP, "alice", false).await;
+
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/app/index.html?token={alice_tok}"),
+        &[],
+        "",
+    )
+    .await;
+    assert!(
+        resp.headers().get("set-cookie").is_none(),
+        "?token= 不再换发（#20 退役——URL 里永续凭证的换发流即收紧对象）"
+    );
+}
+
+/// 缺目标用户 404；未认证 401（门序同族端点）。
+#[tokio::test]
+async fn login_code_gates_missing_user_and_unauthenticated() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let resp = bearer(&app, BOOTSTRAP, "POST", "/api/users/ghost/login-code", "").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = req(&app, "POST", "/api/users/alice/login-code", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }

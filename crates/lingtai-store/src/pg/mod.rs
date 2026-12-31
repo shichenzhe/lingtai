@@ -38,15 +38,15 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row};
 
 use crate::backend::{
-    AclRow, AliasRow, EVENT_USER_PURGED, Entity, ExportBundle, KnnFilter, MemoryOrder,
-    PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Restored,
-    Role, RolledBack, ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow,
-    TimeRange, TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord,
-    VectorDimMismatch, VersionRow, Visibility, ensure_acl_input, ensure_alias_input,
-    ensure_alias_name, ensure_asof_input, ensure_conflict_input, ensure_edge_hops,
-    ensure_entity_input, ensure_handoff_input, ensure_relation_input, ensure_relation_scopes,
-    ensure_scope_input, ensure_user_exists, escape_like, normalize_entity_name, purged_actor,
-    valid_username_shape,
+    AclRow, AliasRow, EVENT_USER_PURGED, Entity, ExportBundle, KnnFilter, LoginCodeRow,
+    MemoryOrder, NewLoginCode, PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope,
+    Relation, ReplaceKind, Restored, Role, RolledBack, ScopeMetaRow, ScopeSel, ScopeView,
+    StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
+    TranscriptSummary, TranscriptUpsert, UserRecord, VectorDimMismatch, VersionRow, Visibility,
+    ensure_acl_input, ensure_alias_input, ensure_alias_name, ensure_asof_input,
+    ensure_conflict_input, ensure_edge_hops, ensure_entity_input, ensure_handoff_input,
+    ensure_relation_input, ensure_relation_scopes, ensure_scope_input, ensure_user_exists,
+    escape_like, login_code_hash, normalize_entity_name, purged_actor, valid_username_shape,
 };
 use crate::backend::{MemFilter, SearchHit};
 use crate::purge_ir::{PURGE_FULL_START, PURGE_OWNER_START, PURGE_TABLES_ORDER, purge_delete_sql};
@@ -72,6 +72,7 @@ mod conflicts;
 mod entity_graph;
 mod events;
 mod handoffs;
+mod login_codes;
 mod memories;
 mod migrations;
 mod retrieval;
@@ -98,7 +99,7 @@ use migrations::*;
 /// `memory_vectors.content_hash` 向量内容哈希列（与 SQLite `migrate_v31`
 /// 语义等价——其侧单独建 `mem_vec_hash` 表）。
 /// 各步建表/加列语义见对应 MIGRATE_VN / migrate_vN 文档。
-pub const PG_SCHEMA_VERSION: i64 = 32;
+pub const PG_SCHEMA_VERSION: i64 = 33;
 
 /// serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用

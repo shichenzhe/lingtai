@@ -873,7 +873,7 @@ Legacy `[auth]` note: the section was removed — legacy keys such as `tokens`/`
 
 Channel and credential semantics:
 
-- **Three channels**: `Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` headers; hitting `?token=<t>` once on any browser page exchanges it for an **HttpOnly SameSite=Lax** cookie.
+- **Three channels**: `Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` headers; the browser login gesture is the one-time login code (`#20` signed-URL ruling): an admin mints a code per user (`POST /api/users/<username>/login-code`, short-lived + single-use + cookie Path scoped), and hitting `?code=<c>` once on any browser page exchanges it for an **HttpOnly SameSite=Lax** cookie (the code itself is that cookie's token value). The old `?token=<t>` exchange (a perpetual token in the URL — server logs, browser history, Referer) is retired: a `token` query parameter is no longer claimed and such URLs fall through to the normal 401 face.
 - Bootstrap comparison is a constant-time XOR fold; the users-table path is a sha256 equality lookup on user_tokens (empty credentials early-return, skipping the probe); the same token hitting both sources logs a **warn at startup, not a crash** (bootstrap wins; 2^256 is theoretically unreachable); an empty-string auth_token fails startup (config errors must not be silent).
 - The username whitelist is `^[a-z0-9][a-z0-9_-]{0,31}$` (no colons — the scope delimiter); the reserved name `default` cannot be created; the bootstrap token whitelist is `[A-Za-z0-9-._~+/=]` (user tokens are server-generated and always hex, naturally compliant).
 - **401 (unauthenticated) / 403 (authenticated, unauthorized)** are strictly distinguished.

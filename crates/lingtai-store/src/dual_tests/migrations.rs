@@ -1603,12 +1603,12 @@ async fn pg_handoff_pool_v30_self_heal() {
 fn schema_versions_pinned() {
     use crate::sqlite::SQLITE_SCHEMA_VERSION;
     assert_eq!(
-        SQLITE_SCHEMA_VERSION, 31,
-        "sqlite v31 = mem_vec_hash 建表（向量内容哈希；v30 = memories.pinned 加列）"
+        SQLITE_SCHEMA_VERSION, 32,
+        "sqlite v32 = login_codes 建表（#20 一次性登录码；v31 = mem_vec_hash）"
     );
     assert_eq!(
-        PG_SCHEMA_VERSION, 32,
-        "pg v32 = memory_vectors.content_hash 加列（向量内容哈希；v31 = memories.pinned 加列）"
+        PG_SCHEMA_VERSION, 33,
+        "pg v33 = login_codes 建表（#20 一次性登录码；v32 = memory_vectors.content_hash）"
     );
 }
 

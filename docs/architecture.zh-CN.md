@@ -798,7 +798,7 @@ MCP OAuth   = JWT 第五通道（AS 判登录态依赖前三）
 
 通道与凭据语义：
 
-- **三通道**：`Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` 头；浏览器任意页 `?token=<t>` 一次即换 **HttpOnly SameSite=Lax** cookie。
+- **三通道**：`Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` 头；浏览器登录手势 = 一次性登录码（#20 签名 URL 裁定）：管理员按用户签码（`POST /api/users/<用户名>/login-code`，短时效 + 一次性 + cookie Path 限定），浏览器任意页 `?code=<c>` 一次即换 **HttpOnly SameSite=Lax** cookie（cookie 值即这枚码——它同时是该用户的普通令牌）。旧 `?token=<t>` 换发退役（URL 里的永续凭证——服务器日志、浏览器历史、Referer）：`token` 查询参数不再被认领，带它的 URL 自然落 401 面。
 - bootstrap token 比较为常量时间 XOR fold；users 表路径是对 user_tokens 的 sha256 等值查（空呈递早退，省一次探测）。同 token 同时命中两个来源时，启动只打 **warn 不中断**（bootstrap 优先，2^256 理论上不可达）；空串 auth_token 启动报错（配置错误不得静默）。
 - username 白名单 `^[a-z0-9][a-z0-9_-]{0,31}$`（禁冒号——scope 定界符）；保留名 `default` 不可建；bootstrap token 白名单 `[A-Za-z0-9-._~+/=]`（用户 token 服务端生成恒 hex，天然合规）。
 - **401（未认证）/ 403（已认证无权）** 语义严格区分。

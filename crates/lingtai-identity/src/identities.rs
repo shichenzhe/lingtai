@@ -199,6 +199,40 @@ impl AuthIdentities {
             }
         }
     }
+
+    /// 一次性登录码兑换（#20 换发流，段① 消费）：码行（未用未过期——
+    /// store 条件 UPDATE 单赢）→ 换发三件套（user / cookie 值 / cookie
+    /// Path 限定）。未命中 / 已用 / 过期 / 无 DB 身份源 → None（三态对
+    /// 调用方同形——不泄漏存在性）；store 读失败 fail-closed 按 None
+    /// （认证面同款纪律）。兑换成功顺手落 `user.login_code_used` 审计
+    /// （warn 旁路——主操作已提交）。禁用用户的老码在段② cookie 兑换时
+    /// 自然失权（token 解析过滤 disabled），此处不再判。
+    pub async fn consume_login_code(
+        &self,
+        code: &str,
+    ) -> Option<lingtai_store::backend::LoginCodeRow> {
+        if code.is_empty() {
+            return None;
+        }
+        let store = self.store.as_ref()?;
+        let row = match store.login_codes().consume_login_code(code).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::error!(error = %e, "login_codes 兑换查询失败：fail-closed 按未命中处理");
+                return None;
+            }
+        };
+        let e = lingtai_types::model::NewEvent {
+            kind: crate::login::USER_EVENT_LOGIN_CODE_USED.into(),
+            actor: format!("human:{}", row.user),
+            payload: serde_json::json!({ "username": row.user }),
+        };
+        if let Err(err) = store.events().append_event(&e).await {
+            tracing::warn!(error = %err, "login_code_used 审计落库失败（兑换已提交）");
+        }
+        Some(row)
+    }
 }
 
 #[cfg(test)]

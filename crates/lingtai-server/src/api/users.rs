@@ -299,6 +299,156 @@ pub(super) async fn users_reset_token(
     (StatusCode::OK, Json(UserTokenDto { username, token })).into_response()
 }
 
+/// 一次性登录码签发审计（#20 签名 URL）：payload 含目标 username +
+/// path/ttl（码明文与 token 面**永不进事件**；兑换侧 kind
+/// `user.login_code_used` 单点在 lingtai-identity）。
+pub(crate) const USER_EVENT_LOGIN_CODE_ISSUED: &str = "user.login_code_issued";
+
+/// `POST /api/users/{u}/login-code` 的请求体（可选键，空 body 与 `{}` 同义）：
+/// `path` = 换发 cookie 的浏览器侧可见范围（缺省 `/app`——UI 面）；`ttl_secs`
+/// = 码时效（缺省 900、钳 [60, 86400]——URL 里的码过窗即废）。
+#[derive(Deserialize, Default)]
+struct LoginCodeRequest {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+/// 登录码响应：`code` 明文唯一一次可见（库存 sha256）；`path` 回显换发
+/// cookie 的 Path 限定——调用方自拼 `https://<host><path>?code=<code>`
+///（服务端不拼 origin——反代部署的公网地址服务端不可知）。
+#[derive(serde::Serialize)]
+struct LoginCodeDto {
+    username: String,
+    code: String,
+    path: String,
+    expires_at: String,
+}
+
+/// `path` 键校验（Set-Cookie Path 属性值 + 回跳 Location 前缀——两者都
+/// 吃这个串）：`/` 开头、无空白/控制字符、无 `;`（cookie 参数分隔符）、
+/// 无 `//`（防 `Path=//evil` 异站形态）；相对路径段——带 scheme/host 的
+/// 串天然不 `/` 开头即拒。
+fn login_code_path_validate(raw: &str) -> Result<String, String> {
+    let p = raw.trim();
+    if !p.starts_with('/') {
+        return Err("path 必须以 / 开头（相对本站路径段）".into());
+    }
+    if p.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == ';' || c == '\\')
+    {
+        return Err("path 含空白/控制字符/分号/反斜杠——非法".into());
+    }
+    if p.contains("//") {
+        return Err("path 不得含 //".into());
+    }
+    Ok(p.to_string())
+}
+
+/// POST /api/users/{u}/login-code（#20 签名 URL）：给目标用户签一枚
+/// 一次性登录码（128bit+ 随机，库存 sha256、过期/已用即废）+ 同值落一枚
+/// user_tokens 令牌（label `login-code`）——兑换后 Set-Cookie 的值即码，
+/// 自此走普通 token 通道（`?code=` 换发 URL 里的凭证形态从永续 token
+/// 收窄为短时效一次性码）。门序照 reset-token：超管门 → 目标 404。
+///LDAP/JWT-only 用户（无 token 通道）同可签——码本身就是那枚 token。
+pub(super) async fn users_login_code(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    if let Err(resp) = get_target_user(&st, &username).await {
+        return resp;
+    }
+    let req: LoginCodeRequest = if body.is_empty() {
+        LoginCodeRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(anyhow::Error::new(CoreError::Invalid(format!(
+                    "invalid login-code body: {e}"
+                ))));
+            }
+        }
+    };
+    let path = match req.path.as_deref() {
+        None => "/app".to_string(),
+        Some(p) => match login_code_path_validate(p) {
+            Ok(v) => v,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let ttl = req.ttl_secs.unwrap_or(900).clamp(60, 86_400);
+    let code = crate::auth::generate_user_token();
+    // 码即凭证：同值落 user_tokens（兑换后 cookie 值 = 码 = 普通 token——
+    // 段② 起与既有 token 形态无异；label 名义归组，UI 令牌清单可辨）
+    let hash = crate::auth::sha256_hex(&code);
+    let token_id = match st
+        .lt
+        .store
+        .issue_token(&username, &hash, "login-code", None)
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => return error_response(e),
+    };
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let row = match st
+        .lt
+        .store
+        .create_login_code(&lingtai_store::backend::NewLoginCode {
+            code: code.clone(),
+            user: username.clone(),
+            cookie_value: code.clone(),
+            path_prefix: path.clone(),
+            expires_at: expires_at.clone(),
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // 码行落库失败：已落的 token 行撤回（兑换不了码就该没有 token 面）
+            let _ = st.lt.store.revoke_token(&username, token_id).await;
+            return error_response(e);
+        }
+    };
+    let actor = user_mgmt_actor(&auth, &headers);
+    audit_user_event_payload(
+        &st,
+        USER_EVENT_LOGIN_CODE_ISSUED,
+        &actor,
+        serde_json::json!({
+            "username": username,
+            "path": row.path_prefix,
+            "expires_at": row.expires_at,
+        }),
+    )
+    .await;
+    (
+        StatusCode::CREATED,
+        Json(LoginCodeDto {
+            username,
+            code,
+            path: row.path_prefix,
+            expires_at: row.expires_at,
+        }),
+    )
+        .into_response()
+}
+
 /// POST /api/users/{u}/disable：软禁用（`disabled_at` 落当前时间——认证
 /// 即时失效）；最后超管锁死（单语句条件 UPDATE——判定与写入
 /// 原子）；审计 `user.disabled`；响应刷新后的用户行。
