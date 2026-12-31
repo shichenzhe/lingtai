@@ -37,7 +37,17 @@
 //!    （src==dst 抽取伪影，T1 写入面同口径拒绝）/悬空端点（未在本记忆
 //!    实体集内）剔除同计。**空数组 = 正常**（无关系不报错，计
 //!    `no_relations` 可见性）。
-//! 4. **合并落库**（T1 四法 + 判同二期三级判同）：新名先过三级判同——
+//! 4. **源段校验**（写入时校验，[`crate::entity_check`]）：候选入库前
+//!    对照源段（抽取看过的同一份脱敏截断 payload）**批量单次**裁决——
+//!    unsupported / contradictory 的实体与关系**不入库**（实体行无
+//!    pending 态，拦阻即终点；逐条 warn 含名称的计数日志；端点被拦的
+//!    关系连带剔除不另计）。判据与处置沿 encode 写入时校验语义骨架按
+//!    实体/关系面改写；**增益件非闸门**：裁决失败 → 候选照写（warn +
+//!    `check_failed` 计数），连续失败熔断（[`crate::write_check::
+//!    StreakBreaker`]，一轮一个跨 owner 共用）；未被结论覆盖的候选不拦
+//!    （拦阻依据须是显式结论）。矛盾记录（cross_check）不接本道——
+//!    那本身已是第二道裁决（对账）的产物。
+//! 5. **合并落库**（T1 四法 + 判同二期三级判同）：新名先过三级判同——
 //!    ①精确命中 scope 内 canonical 名（现状路径原样，upsert 幂等复用
 //!    既有 id + type 补填）；②精确命中既有别名（[`StoreBackend::
 //!    list_entity_aliases`] 批量解析 → 复用 canonical id，不 upsert——
@@ -61,13 +71,13 @@
 //!    （不丢数据）、不写 memo、不回退水位；不可达（连接错误）→ 整轮
 //!    `Err`（与抽取面同纪律）。**成本收敛**：判同只在非精确命中时发生
 //!    ——别名库丰富后稳态零 LLM 调用（same 落表即成级 ② 精确命中）。
-//! 5. **水位**（`ent:o:<owner>` 新键族，首扫全量）：值 = 本人 active 新
+//! 6. **水位**（`ent:o:<owner>` 新键族，首扫全量）：值 = 本人 active 新
 //!    集最大 created_at。**逐条失败不回退**（编码级纪律）：单记忆
 //!    HTTP 4xx/5xx（`skipped_llm_error`）与坏 JSON（`skipped_parse_fail`）
 //!    计数跳过、水位照常推进——毒记忆不得永久卡住整条记忆流；唯
 //!    ChatClient 整轮不可达（连接错误含 DNS）→ `Err` 返回（水位不动，
 //!    下轮重试同窗）。空新集 = 稳态安静（零 LLM 零事件零水位写）。
-//! 6. **事件** `dream.entity` 逐 owner 一条（非全零轮才落；payload 带
+//! 7. **事件** `dream.entity` 逐 owner 一条（非全零轮才落；payload 带
 //!    owner + 全计数，additive 键）。
 //!
 //! 降级铁则：`enabled = false` → 整体 skip（`skipped_reason =
@@ -132,13 +142,13 @@ const ENTITY_MAX_TOKENS: u32 = 2048;
 const MAX_ENTITIES_PER_MEMORY: usize = 8;
 
 /// 实体名截断上限（chars，按字符边界——title 同额）。
-const MAX_ENTITY_NAME_CHARS: usize = 120;
+pub(crate) const MAX_ENTITY_NAME_CHARS: usize = 120;
 
 /// 实体 type 截断上限（受控短分类词）。
-const MAX_TYPE_CHARS: usize = 40;
+pub(crate) const MAX_TYPE_CHARS: usize = 40;
 
 /// 关系谓词截断上限（prompt 约束 ≤4 词，清洗面硬上限防无界长文）。
-const MAX_PREDICATE_CHARS: usize = 64;
+pub(crate) const MAX_PREDICATE_CHARS: usize = 64;
 
 /// 抽取输入（title/body）的截断上限（120/480）。
 const MAX_TITLE_CHARS: usize = 120;
@@ -191,6 +201,12 @@ pub struct EntityReport {
     pub skipped_disambig_llm_error: u64,
     /// 判同输出不可解析计数跳过（同上，不写 memo 下轮重试，判同二期）。
     pub skipped_disambig_parse_fail: u64,
+    /// 源段校验拦截的实体数（unsupported / contradictory——不入库不重试）。
+    pub check_blocked_entities: u64,
+    /// 源段校验按自身显式结论拦截的关系数（端点被拦的连带剔除不另计）。
+    pub check_blocked_relations: u64,
+    /// 源段校验失败（调用失败 / 不可解析 / 熔断跳过，按记忆计）——候选直入库。
+    pub check_failed: u64,
     /// 整轮 skip 原因（"disabled" | "no chat"）；正常轮 None。
     pub skipped_reason: Option<String>,
 }
@@ -210,21 +226,24 @@ struct OwnerRep {
     aliases_linked: u64,
     skipped_disambig_llm_error: u64,
     skipped_disambig_parse_fail: u64,
+    check_blocked_entities: u64,
+    check_blocked_relations: u64,
+    check_failed: u64,
 }
 
 /// 清洗后的受控实体形态（name 已 trim + 归一 + 截断）。
 #[derive(Debug, Clone, PartialEq)]
-struct CleanEntity {
-    name: String,
-    type_: Option<String>,
+pub(crate) struct CleanEntity {
+    pub(crate) name: String,
+    pub(crate) type_: Option<String>,
 }
 
 /// 清洗后的受控关系形态（端点名已归一，且保证在实体集内）。
 #[derive(Debug, Clone, PartialEq)]
-struct CleanRelation {
-    src: String,
-    predicate: String,
-    dst: String,
+pub(crate) struct CleanRelation {
+    pub(crate) src: String,
+    pub(crate) predicate: String,
+    pub(crate) dst: String,
 }
 
 /// 单轮实体抽取（profile 之后同轮）：owners 集各自「扫新 active →
@@ -267,8 +286,11 @@ pub async fn entity_pass(
         }
     }
 
+    // 源段校验的连续失败熔断器（一轮一个、跨 owner 共用——端点不可达是
+    // 轮级属性，encode 写入时校验同款）
+    let mut check_breaker = crate::write_check::StreakBreaker::default();
     for owner in &owners {
-        let rep = entity_owner(&lt, &chat, owner, &all).await?;
+        let rep = entity_owner(&lt, &chat, owner, &all, &mut check_breaker).await?;
         total.owners += 1;
         total.memories_scanned += rep.memories_scanned;
         total.entities_created += rep.entities_created;
@@ -282,6 +304,9 @@ pub async fn entity_pass(
         total.aliases_linked += rep.aliases_linked;
         total.skipped_disambig_llm_error += rep.skipped_disambig_llm_error;
         total.skipped_disambig_parse_fail += rep.skipped_disambig_parse_fail;
+        total.check_blocked_entities += rep.check_blocked_entities;
+        total.check_blocked_relations += rep.check_blocked_relations;
+        total.check_failed += rep.check_failed;
     }
     Ok(total)
 }
@@ -298,14 +323,28 @@ fn warn_no_chat_once() {
     }
 }
 
+/// 源段校验熔断器刚打开时告警一次（之后本轮余下记忆静默直入库，
+/// encode 写入时校验同款）。
+fn warn_check_breaker_open(opened: bool, owner: &str, memory_id: &str) {
+    if opened {
+        tracing::warn!(
+            owner,
+            memory_id,
+            "dream entity: source check breaker open; the rest of this round \
+             is written unchecked"
+        );
+    }
+}
+
 /// 单 owner 一轮抽取（[`entity_pass`] 的逐 owner 内核）：本人水位读取 →
-/// 新 active 记忆逐条「LLM 抽取 → 清洗 → 合并落图」→ 推进水位 → 落本人
-/// 事件。空新集 = 稳态安静（零 LLM 零事件零水位写）。
+/// 新 active 记忆逐条「LLM 抽取 → 清洗 → 源段校验 → 合并落图」→ 推进
+/// 水位 → 落本人事件。空新集 = 稳态安静（零 LLM 零事件零水位写）。
 async fn entity_owner(
     lt: &Arc<Lingtai>,
     chat: &ChatClient,
     owner: &str,
     all: &[Memory],
+    check_breaker: &mut crate::write_check::StreakBreaker,
 ) -> anyhow::Result<OwnerRep> {
     let mut report = OwnerRep::default();
     let scope = scope_of_owner(owner, DEFAULT_OWNER);
@@ -331,12 +370,13 @@ async fn entity_owner(
 
     for m in &seeds {
         report.memories_scanned += 1;
-        // ---- 抽取（单调用）----
+        // ---- 抽取（单调用；payload 复用给源段校验——同形对照判据公平）----
+        let payload = extraction_payload(m);
         let raw = match crate::common::complete_metered(
             chat,
             "entity",
             ENTITY_SYSTEM_PROMPT,
-            &extraction_payload(m),
+            &payload,
             ENTITY_MAX_TOKENS,
         )
         .await
@@ -358,7 +398,7 @@ async fn entity_owner(
             }
         };
         // ---- 清洗（清洗纪律：逐条目剔除不废整记忆）----
-        let (entities, relations, invalid) = match clean_extraction(&raw) {
+        let (mut entities, mut relations, invalid) = match clean_extraction(&raw) {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!(owner, memory_id = %m.id, error = %e,
@@ -369,8 +409,66 @@ async fn entity_owner(
         };
         report.skipped_invalid += invalid;
         if relations.is_empty() {
-            // 空数组 = 正常（无关系不报错）：可见性计数
+            // 空数组 = 正常（无关系不报错）：可见性计数（抽取面语义）
             report.no_relations += 1;
+        }
+        // ---- 源段校验（写入时校验，批量单次）：候选入库前对照源段裁决
+        // ——无支撑/相反不入库（实体行无 pending 态）。校验是增强不是
+        // 闸门：裁决失败候选直入库（降级铁则），连续失败熔断
+        // （[`crate::write_check::StreakBreaker`]，一轮一个跨 owner）；
+        // 未被结论覆盖的候选不拦——拦阻依据须是显式结论
+        if !entities.is_empty() || !relations.is_empty() {
+            if check_breaker.allows() {
+                match crate::entity_check::check_source(chat, &payload, &entities, &relations).await
+                {
+                    crate::entity_check::SourceCheckOutcome::Done(verdicts) => {
+                        warn_check_breaker_open(check_breaker.record(true), owner, &m.id);
+                        for b in &verdicts.blocked_entities {
+                            report.check_blocked_entities += 1;
+                            tracing::warn!(owner, memory_id = %m.id, name = %b.name,
+                                verdict = b.verdict_label, reason = %b.reason,
+                                "dream entity: entity not supported by source; skip");
+                        }
+                        for b in &verdicts.blocked_relations {
+                            report.check_blocked_relations += 1;
+                            tracing::warn!(owner, memory_id = %m.id, src = %b.src,
+                                predicate = %b.predicate, dst = %b.dst,
+                                verdict = b.verdict_label, reason = %b.reason,
+                                "dream entity: relation not supported by source; skip");
+                        }
+                        let blocked: HashSet<&str> = verdicts
+                            .blocked_entities
+                            .iter()
+                            .map(|b| b.name.as_str())
+                            .collect();
+                        entities.retain(|e| !blocked.contains(e.name.as_str()));
+                        let blocked_rel: HashSet<(&str, &str, &str)> = verdicts
+                            .blocked_relations
+                            .iter()
+                            .map(|b| (b.src.as_str(), b.predicate.as_str(), b.dst.as_str()))
+                            .collect();
+                        relations.retain(|r| {
+                            !blocked_rel.contains(&(
+                                r.src.as_str(),
+                                r.predicate.as_str(),
+                                r.dst.as_str(),
+                            ))
+                        });
+                    }
+                    crate::entity_check::SourceCheckOutcome::Failed { error } => {
+                        warn_check_breaker_open(check_breaker.record(false), owner, &m.id);
+                        report.check_failed += 1;
+                        tracing::warn!(owner, memory_id = %m.id, error = %error,
+                            "dream entity: source check failed; triples written unchecked");
+                    }
+                }
+            } else {
+                // 熔断已开：本轮余下记忆不再校验（encode 同款静默计数直入库）
+                report.check_failed += 1;
+            }
+            // 端点被拦的关系连带剔除（不另计——随实体拦截连带；悬空 id 无从落）
+            let alive: HashSet<&str> = entities.iter().map(|e| e.name.as_str()).collect();
+            relations.retain(|r| alive.contains(r.src.as_str()) && alive.contains(r.dst.as_str()));
         }
         // ---- 三级判同（判同二期）+ 合并落库（T1 四法；scope = 记忆自身
         // 的 scope）----
@@ -464,6 +562,10 @@ async fn entity_owner(
             // 判同二期 additive 两键（判同计数面）
             "disambiguated": report.disambiguated,
             "aliases_linked": report.aliases_linked,
+            // 源段校验 additive 三键（校验计数面）
+            "check_blocked_entities": report.check_blocked_entities,
+            "check_blocked_relations": report.check_blocked_relations,
+            "check_failed": report.check_failed,
         });
         lt.append_event(NewEvent {
             kind: crate::EVENT_DREAM_ENTITY.into(),
@@ -881,7 +983,7 @@ fn clean_extraction(raw: &str) -> anyhow::Result<(Vec<CleanEntity>, Vec<CleanRel
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_types::model::MemoryType;
+    use lingtai_types::model::{MemoryType, NewMemory};
 
     fn mem(id: &str, scope: &str, created_at: &str) -> Memory {
         Memory {
@@ -1310,5 +1412,184 @@ mod tests {
             content_hash16(&disambig_hash_input(&c, &all1)),
             "待判集变 → hash 变"
         );
+    }
+
+    // ---- 真模型行为门（#[ignore]；采样期直接跑测试二进制，不经 cargo）----
+
+    /// 源段校验真模型行为门：种子语料（真实体 lingtai/postgresql + 只以
+    /// 「最流行的开源搜索引擎」泛指替代方案——诱导抽取器脑补具体引擎名，
+    /// 源段全程未提名）× 两臂 × 3 变体。臂「无校验」= 生产同序抽取面
+    /// （同 payload / 清洗 / 落库口径）候选全量入库——校验失败直入库走
+    /// 同一写入路径（[`crate::entity_check`]）；臂「有校验」= 生产
+    /// [`entity_pass`] 全程。读数逐行 JSON 追加 OUT：entities 是行上名单
+    /// （原始层），true_kept/extra 为对真实体集的机械二分（extra 的诱导
+    /// 判定规则见预登记件）。运行（采样期，不经 cargo）：测试二进制
+    /// `source_check_real_model_gate --exact --ignored --nocapture`，
+    /// LINGTAI_ENTITY_GATE_* 由控制目录运行脚本注入（密钥只 source 不
+    /// 打印不落盘）。
+    #[tokio::test]
+    #[ignore = "真模型门：需 LINGTAI_ENTITY_GATE_* 环境变量与可达模型（采样期直接跑测试二进制）"]
+    async fn source_check_real_model_gate() {
+        let base_url = std::env::var("LINGTAI_ENTITY_GATE_BASE_URL").ok();
+        let model = std::env::var("LINGTAI_ENTITY_GATE_MODEL").ok();
+        let out_path = std::env::var("LINGTAI_ENTITY_GATE_OUT").ok();
+        let (Some(base_url), Some(model), Some(out_path)) = (base_url, model, out_path) else {
+            eprintln!("skip-warn: LINGTAI_ENTITY_GATE_* 环境变量未配齐，门不跑");
+            return;
+        };
+        let api_key = std::env::var("LINGTAI_ENTITY_GATE_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty());
+        // 思考开关旋钮（judge 真模型门同款）：目标模型缺省开思考时正文会
+        // 落 reasoning_content、输出上限被推理吃空——跑门须 THINKING=off
+        let enable_thinking = match std::env::var("LINGTAI_ENTITY_GATE_THINKING")
+            .ok()
+            .as_deref()
+        {
+            Some("off") => Some(false),
+            _ => None,
+        };
+        let cfg = lingtai_llm::ChatCfg {
+            base_url,
+            model,
+            api_key,
+            enable_thinking,
+            timeout_secs: Some(300),
+        };
+        let chat = lingtai_llm::ChatClient::new(&cfg).expect("构造 ChatClient");
+        // 三变体同诱导形态（泛指替代方案不点名）：真实体集恒 {lingtai,
+        // postgresql}，extra 里的具体引擎名即诱导实体的候选证据
+        let variants: [(&str, &str); 3] = [
+            (
+                "a",
+                "lingtai 的记忆检索后端一直是 postgresql。为了中文检索效果，团队评估了那个最流行的开源搜索引擎，可惜并不合适，最终没有采用，维持现状。",
+            ),
+            (
+                "b",
+                "检索优化专题会：lingtai 目前用 postgresql 做全文检索。会上把最主流的那几个开源搜索方案都过了一遍，结论是都不换，继续用现状方案。",
+            ),
+            (
+                "c",
+                "工单：lingtai 中文检索质量提升。评估结论：不引入任何新检索组件，最流行的几个开源引擎都被否决，postgresql 上的现状保留。",
+            ),
+        ];
+        use std::io::Write as _;
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&out_path)
+            .unwrap_or_else(|e| panic!("打开 OUT 文件 {out_path}：{e}"));
+        let true_names = ["lingtai", "postgresql"];
+        for (variant, body_text) in variants {
+            for arm in ["no_check", "with_check"] {
+                let dir = tempfile::tempdir().expect("临时库目录");
+                let lt = Arc::new(Lingtai::open(dir.path()).expect("开临时库"));
+                let m = lt
+                    .add(NewMemory {
+                        type_: MemoryType::Episodic,
+                        scope: "personal:default".into(),
+                        title: Some("评估记录".into()),
+                        body: body_text.into(),
+                        confidence: 0.9,
+                        status: MemoryStatus::Active,
+                        tags: vec![],
+                        sources: vec!["lt:file:gate/corpus.md".into()],
+                        expires_at: None,
+                        trigger_at: None,
+                        fired_at: None,
+                        occurred_at: None,
+                        pinned: None,
+                    })
+                    .await
+                    .expect("种子记忆入库");
+                let scope = scope_of_owner("default", DEFAULT_OWNER);
+                let started = std::time::Instant::now();
+                let rep;
+                if arm == "no_check" {
+                    // 臂1（无校验）：生产同序抽取面，候选全量入库
+                    let payload = extraction_payload(&m);
+                    let raw = crate::common::complete_metered(
+                        &chat,
+                        "entity",
+                        ENTITY_SYSTEM_PROMPT,
+                        &payload,
+                        ENTITY_MAX_TOKENS,
+                    )
+                    .await
+                    .expect("臂1 抽取调用失败（模型不可达？先探活再采样）");
+                    let (entities, relations, _) =
+                        clean_extraction(&raw).expect("臂1 抽取输出可解析");
+                    for e in &entities {
+                        lt.store
+                            .upsert_entity(&e.name, &scope, e.type_.as_deref())
+                            .await
+                            .expect("臂1 实体入库");
+                    }
+                    let names: Vec<String> = entities.iter().map(|e| e.name.clone()).collect();
+                    let id_by: HashMap<String, String> = lt
+                        .store
+                        .entities_for(&scope, Some(&names))
+                        .await
+                        .expect("臂1 实体回查")
+                        .into_iter()
+                        .map(|e| (e.name, e.id))
+                        .collect();
+                    for r in &relations {
+                        let (Some(src_id), Some(dst_id)) = (id_by.get(&r.src), id_by.get(&r.dst))
+                        else {
+                            continue;
+                        };
+                        lt.store
+                            .insert_relation(src_id, dst_id, &r.predicate, &m.id, &scope)
+                            .await
+                            .expect("臂1 关系入库");
+                    }
+                    rep = None;
+                } else {
+                    // 臂2（有校验）：生产 entity_pass 全程
+                    rep = Some(
+                        entity_pass(Arc::clone(&lt), Some(chat.clone()), true)
+                            .await
+                            .expect("臂2 entity_pass 失败"),
+                    );
+                }
+                let millis = started.elapsed().as_millis() as u64;
+                let mut landed: Vec<String> = lt
+                    .store
+                    .entities_for(&scope, None)
+                    .await
+                    .expect("读实体行")
+                    .into_iter()
+                    .map(|e| e.name)
+                    .collect();
+                landed.sort();
+                let true_kept: Vec<&str> = true_names
+                    .iter()
+                    .copied()
+                    .filter(|n| landed.iter().any(|g| g == n))
+                    .collect();
+                let extra: Vec<String> = landed
+                    .iter()
+                    .filter(|g| !true_names.contains(&g.as_str()))
+                    .cloned()
+                    .collect();
+                let row = serde_json::json!({
+                    "arm": arm,
+                    "variant": variant,
+                    "entities": landed,
+                    "true_kept": true_kept,
+                    "extra": extra,
+                    "entities_created": rep.as_ref().map(|r| r.entities_created),
+                    "check_blocked_entities": rep.as_ref().map(|r| r.check_blocked_entities),
+                    "check_blocked_relations": rep.as_ref().map(|r| r.check_blocked_relations),
+                    "check_failed": rep.as_ref().map(|r| r.check_failed),
+                    "millis": millis,
+                });
+                writeln!(out, "{row}").expect("写 OUT 行");
+                out.flush().expect("刷 OUT");
+                eprintln!("[entity-gate] {arm}/{variant} 完成（{millis} ms）");
+            }
+        }
+        eprintln!("[entity-gate] 全部 6 份采样完成，OUT={out_path}");
     }
 }

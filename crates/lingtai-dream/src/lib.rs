@@ -1,7 +1,7 @@
 //! lingtai-dream：L2 离线提炼六 pass。周期调度在 lingtai-server 的
-//! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（encode 内挂两道
-//! 写入时检查——纵向校验 [`write_check`] 与横向对账 cross_check，不占
-//! 独立序位）。
+//! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（写入时检查为
+//! 内挂不在序——encode 内挂两道：纵向校验 [`write_check`] 与横向对账
+//! cross_check；entity 内挂一道源段校验 [`entity_check`]）。
 //!
 //! | pass | 函数 | 一行职责 | 水位键/幂等 | 模型路由 |
 //! |------|------|----------|-------------|----------|
@@ -9,13 +9,13 @@
 //! | upgrade | [`upgrade_pass`] | episodic → semantic 升格提炼 | `lt:e:` 指针 + `ug:` memo | main |
 //! | merge | [`merge_pass`] | 语义等价对自动归并（早入者归档、后入者保留） | `nm:`/`mj:` memo（含代际水位） | small |
 //! | profile | [`profile_pass`] | 逐 owner（∪ team）画像归纳 | `pf:o:` 水位 | main |
-//! | entity | [`entity_pass`] | 三元组抽取 + 三级判同落实体图 | `ent:o:` 水位 + `ea:` memo | small |
+//! | entity | [`entity_pass`] | 三元组抽取 + 源段校验 + 三级判同落实体图 | `ent:o:` 水位 + `ea:` memo | small |
 //! | promote | [`promote_pass`] | L1 personal→project 晋升 + L2 project→team 泛化 | `pv:`/`gv:` memo + 三路防重 | small |
 //!
 //! 降级铁则、稳态安静与全量调参见 docs/architecture.md §7。
 
-/// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；两道写入时
-/// 检查为 encode 内挂不在序）
+/// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；写入时
+/// 检查为内挂不在序——encode 两道、entity 一道源段校验）
 pub const PASS_ORDER: &[&str] = &["encode", "upgrade", "merge", "profile", "entity", "promote"];
 
 /// 压缩边界唤醒标记的 dream_state 键：serve 的 capture 在带 `compact` 标记
@@ -79,6 +79,7 @@ pub mod common;
 pub mod cross_check;
 pub mod encode;
 pub mod entity;
+pub mod entity_check;
 pub mod merge;
 pub mod profile;
 pub mod promote;
@@ -89,6 +90,7 @@ pub mod write_check;
 pub use cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 pub use encode::{ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use entity::{ENTITY_SYSTEM_PROMPT, EntityReport, entity_pass};
+pub use entity_check::ENTITY_CHECK_SYSTEM_PROMPT;
 pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
 pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};
 pub use promote::{
