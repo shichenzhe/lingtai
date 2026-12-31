@@ -606,9 +606,12 @@ pub struct BackupCfg {
 /// 早期 0.2/0.2 温和缺省已退役）：hybrid 融合分（及纯 BM25 降级
 /// 路径分）乘 `1 + w_r·exp(-days_ago/τ) + w_c·confidence` 后重排
 /// ——只改相对序，不改召回集与 wire。任一键 ≤0 = 对应因子关闭
-/// （"0=关"；负值钳 0）；recency 信号取 recency 锚点——最近访问 /
-/// 创建 / 修改里可解析的最晚者。τ 缺省 30：单独开 recency_weight
-/// 即得可用时间常数，无需同时配 τ。
+/// （"0=关"；负值钳 0）；recency 信号取 recency 锚点——`occurred_at`
+/// 单键（业务发生时间，读面对缺值行回落 created_at；2026-12-31 起，
+/// 见 §2.19）。τ 缺省 365（2026-12-31 三轮清账 G1 门落定：语料原生
+/// 时间结构上 τ30 配对净 −23 超随机带（有害）、τ365 +1/+2 中性——
+/// testing §2.19）：单独开 recency_weight 即得可用时间常数，无需
+/// 同时配 τ。
 /// rerank 精排文本上下文（`[search] rerank_context`；日期源
 /// = 事件时间）：
 /// - [`RerankContext::Plain`]（**缺省** = "plain"）：精排文本 = 嵌入文本
@@ -771,11 +774,13 @@ pub struct SearchCfg {
     /// [`SearchCfg::type_weights`]。
     pub type_weights: Option<TypeWeightsCfg>,
     /// transcripts 段检索通道总开关（spec §1.4 `[search]
-    /// transcript_enabled`）：缺省 **false** = 通道整体关闭
-    /// （`Lingtai::transcript_search` 恒空——REST/MCP 面零新键，既有
-    /// 检索行为零漂移）；true 时段混合通道（BM25+向量 RRF + 会话级
-    /// 两级重排 + token 预算尾裁）就绪，`transcript_hits` 包络面（T4）
-    /// 消费。
+    /// transcript_enabled`）：缺省 **true**（2026-12-31 三轮 G1 门落定：
+    /// ③ 门读数 §2.19——T 轨管线工作、LoCoMo 单会话段评分对照
+    /// recall@5 0.791 vs 指针回溯 0.348、LME 十题配对中性、延迟 p50
+    /// 32ms 预算内、memory 面零漂移）；关 = 通道整体关闭
+    /// （`Lingtai::transcript_search` 恒空——REST/MCP 面零新键）；开时段
+    /// 混合通道（BM25+向量 RRF + 会话级两级重排 + token 预算尾裁）
+    /// 就绪，`transcript_hits` 包络面（T4）消费。
     pub transcript_enabled: bool,
     /// 邻段扩展窗（`[search] adjacent_w`）：`transcript_hits`
     /// 入选每段随附同会话 ±w 相邻段（`adjacent` 键——不占 top_k
@@ -814,7 +819,7 @@ impl Default for SearchCfg {
             rerank_score_min: 0.0,
             recency_weight: 0.1,
             confidence_weight: 0.0,
-            recency_tau_days: 30.0,
+            recency_tau_days: 365.0,
             rrf_k: 60,
             bm25_road_weight: 1.0,
             vec_road_weight: 1.0,
@@ -824,11 +829,13 @@ impl Default for SearchCfg {
             query_rewrite_roads: RewriteRoads::Bm25,
             hybrid_recall: 30,
             type_weights: None,
-            // transcripts 段检索通道缺省关（零漂移铁则）；其余
-            // 两键 = spec §1.2 起步值。adjacent_w 缺省
-            // 0 = 不扩（opt-in）。transcript_render 缺省 full =
-            // 现行三件套渲染（零漂移）
-            transcript_enabled: false,
+            // transcripts 段检索通道缺省开（2026-12-31 三轮 G1 ③ 门
+            // §2.19 读数落定：底账最强面进缺省——LoCoMo 单会话
+            // recall@5 0.791 vs 指针回溯 0.348；关回 false = 既有
+            // 关闭态零漂移）。其余两键 = spec §1.2 起步值。adjacent_w
+            // 缺省 0 = 不扩（opt-in）。transcript_render 缺省 full =
+            // 现行三件套渲染
+            transcript_enabled: true,
             transcript_top_k: 20,
             transcript_budget_tokens: 16_000,
             adjacent_w: 0,

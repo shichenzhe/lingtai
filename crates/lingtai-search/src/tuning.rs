@@ -67,8 +67,9 @@ pub struct SearchTuning {
     /// 杠杆证伪——收编为可配键）；0 钳 1。
     pub hybrid_recall: usize,
     /// transcripts 段检索通道总开关（spec §1.4 `[search]
-    /// transcript_enabled`）：缺省 **false** = transcript_search 恒空
-    /// 返回（REST/MCP 面零新键——既有检索行为零漂移铁则）。
+    /// transcript_enabled`）：缺省 **true**（2026-12-31 三轮 G1 ③ 门
+    /// §2.19 读数落定）；false = transcript_search 恒空返回
+    /// （REST/MCP 面 transcript_hits 键缺席）。
     pub transcript_enabled: bool,
     /// transcript 通道两路召回窗（`[search] transcript_top_k`）：
     /// 缺省 20（spec §1.2——transcript_hits 独立 top_k，不与 memory
@@ -111,10 +112,11 @@ impl Default for SearchTuning {
             rerank_meta: false,
             rewrite_both: false,
             hybrid_recall: HYBRID_RECALL,
-            // transcripts 段检索通道缺省关（enabled=false——
-            // [search] transcript_enabled 缺省一致的零漂移态；其余三键
+            // transcripts 段检索通道缺省开（enabled=true——
+            // 2026-12-31 三轮 G1 ③ 门 §2.19 读数落定，与
+            // [search] transcript_enabled 服务端缺省一致；其余三键
             // 缺省 = spec §1.2/§1.3-1 起步值）
-            transcript_enabled: false,
+            transcript_enabled: true,
             transcript_top_k: TRANSCRIPT_TOP_K,
             transcript_budget_tokens: TRANSCRIPT_BUDGET_TOKENS,
             // 邻段扩展缺省 0 = 不扩（[search] adjacent_w 缺省一致

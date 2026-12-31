@@ -1473,24 +1473,17 @@ impl SearchEngine {
         (boost, cw)
     }
 
-    /// recency 锚点到 `now` 的天数：锚点 = `last_accessed_at` / `created_at` /
-    /// `modified_at` 里可解析者的最晚一个（最近被用到、写下或改过），都不可解析 → None。
-    /// 双输入取整到秒：精确平局不被毫秒差打破，排序的 id 次键才有触发面。
+    /// recency 锚点到 `now` 的天数：锚点 = `occurred_at` 单键（业务发生
+    /// 时间——#59/#73 裁定：读面对缺值行已回落 `created_at`（出生锚点），
+    /// 导入行携带源侧事件时间）。`last_accessed_at`（检索回写会挪锚——
+    /// 自增强环，§2.18 的 D-warm 机制）与 `modified_at`（编辑挪锚）不再
+    /// 进锚。不可解析 → None。双输入取整到秒：精确平局不被毫秒差打破，
+    /// 排序的 id 次键才有触发面。
     fn recency_anchor_days_ago(m: &Memory, now: chrono::DateTime<chrono::Utc>) -> Option<f64> {
-        let secs = |s: &str| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .ok()
-                .map(|t| t.with_timezone(&chrono::Utc).timestamp())
-        };
-        let anchor = [
-            m.last_accessed_at.as_deref(),
-            Some(m.created_at.as_str()),
-            Some(m.modified_at.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(secs)
-        .max()?;
+        let anchor = chrono::DateTime::parse_from_rfc3339(&m.occurred_at)
+            .ok()?
+            .with_timezone(&chrono::Utc)
+            .timestamp();
         Some((now.timestamp() - anchor) as f64 / 86_400.0)
     }
 
@@ -1802,6 +1795,79 @@ mod tests {
         let (b, _) = SearchEngine::weight_parts(Some(&m), &w, now_b);
         assert_eq!(a, b, "亚秒 now 差不得改变 boost");
         assert!(a.is_some(), "recency 开启时 boost 在场");
+    }
+
+    /// 锚点 = `occurred_at` 单键（#59/#73）：命中回写（`last_accessed_at`）
+    /// 与编辑（`modified_at`）不再挪锚——同 occurred_at 的两行，访问/改写
+    /// 时间再新也同 boost；occurred_at 不同的两行，boost 由它决定。
+    #[test]
+    fn recency_anchor_is_occurred_at_only() {
+        use super::SearchEngine;
+        use crate::vector::SearchWeights;
+        use lingtai_types::model::{Memory, MemoryStatus, MemoryType};
+        fn m(occurred_at: &str, accessed: Option<&str>, modified: &str) -> Memory {
+            Memory {
+                id: "m1".into(),
+                type_: MemoryType::Episodic,
+                scope: "personal:hjx".into(),
+                title: Some("规则".into()),
+                body: "b".into(),
+                confidence: 0.5,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+                created_at: "2026-11-15T00:00:00.000000000Z".into(),
+                modified_at: modified.into(),
+                last_accessed_at: accessed.map(|s| s.to_string()),
+                expires_at: None,
+                trigger_at: None,
+                fired_at: None,
+                occurred_at: occurred_at.into(),
+                pinned: false,
+            }
+        }
+        let w = SearchWeights {
+            recency_weight: 0.5,
+            recency_tau_days: 30.0,
+            ..Default::default()
+        };
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let occurred = "2026-12-10T00:00:00.000000000Z";
+        let a = SearchEngine::weight_parts(
+            Some(&m(occurred, None, "2026-11-15T00:00:00.000000000Z")),
+            &w,
+            now,
+        );
+        let b = SearchEngine::weight_parts(
+            Some(&m(
+                occurred,
+                Some("2026-12-16T11:59:00.000000000Z"),
+                "2026-12-16T11:59:00.000000000Z",
+            )),
+            &w,
+            now,
+        );
+        assert_eq!(a, b, "访问回写与编辑不再挪锚：同 occurred_at 的行同 boost");
+        let c = SearchEngine::weight_parts(
+            Some(&m(
+                "2026-11-20T00:00:00.000000000Z",
+                None,
+                "2026-11-15T00:00:00.000000000Z",
+            )),
+            &w,
+            now,
+        );
+        assert!(
+            a.0.unwrap() > c.0.unwrap(),
+            "occurred_at 更近的行 boost 更大"
+        );
+        let d = m("not-a-timestamp", None, "2026-12-16T00:00:00.000000000Z");
+        assert!(
+            SearchEngine::weight_parts(Some(&d), &w, now).0.is_none(),
+            "occurred_at 不可解析 → 无锚（不回落 modified_at）"
+        );
     }
 
     // ---- M60：改写次行协议解析（R-M60-1/2）----

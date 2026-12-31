@@ -992,6 +992,18 @@ The entity/relation write-time source check, two arms on the local omlx model (`
 
 - **Verdict: the both-arms-same branch** — the extraction face does not hallucinate proper nouns at temperature 0.2 on this corpus, so the check had no interception opportunity and its value is **unproven** (recorded as such; no extra sampling to force it). The harm line passes: 6/6 true entities kept, zero failed checks; the five non-brand `extra` names are all literal phrases from the source (supported verdicts are correct).
 
+### 2.19 The occurred_at anchor + τ default gate (2026-12-31)
+
+The pre-registered verdict rule (written before any arm ran, in the round-3 dispatch): **guard arm first** — the D-warm rerun on the same directory must read a paired net of 0 (flips within the random band), which is the consequence of the anchor no longer reading `last_accessed_at` (a nonzero reading would mean the anchor change is ineffective and voids the gate); **adoption line** — if D (w_r = 0.1, τ = 30, new anchor) reads not-harmful against W0 on both k (net ≥ −max(band, noise)), the default τ stays 30; **otherwise the default falls to τ = 365**, with T365 vs W0 re-checked as the landing reading.
+
+- **Design**: the §2.18 instrument replayed with the occurred_at anchor in the binary — LoCoMo memory arm (5882 / 1650 scored), hybrid (local omlx `bge-m3-mlx-8bit`), SQLite, every arm a fresh `cp -r` of the relayed mother library (the relay this time also re-lays `occurred_at` — the anchor reads it now, and a real import carries the source-side event time there; §2.18 left it untouched only because the anchor did not read it yet), `last_accessed_at` NULL on every row, arms strictly serial. Dataset re-downloaded (snap-research/locomo `data/locomo10.json`); the report's `mode` field reads `bm25` because it keys off `--embedding-url` and not the `[llm.embedding]` EXTRA section (label-only — 5882 `mem_vec` rows present, the retrieval is hybrid; recorded as an instrument-label caveat).
+- **Four arms** (pairing per §2.15, band = 2√flips; analyze script re-derived from dump lines `{idx, subset, gold, ranked}`):
+  - guard, D-warm vs D: net −1 / +1 at k = 5 / 20 (flips 1 / 1, band 2.0) — **guard passes**: warm ≡ cold, the write-back loop is closed by the anchor change;
+  - adoption line, D vs W0: net **−23 / −7** (flips 59 / 25, band 15.4 / 10.0) — k = 5 outside the band, **harmful**: the anchor change stabilizes the anchor value but does not change the half-life shape (the §2.18 bucket reading already put the harm in the >180-day rows that τ = 30 boosts to zero);
+  - landing check, T365 vs W0: net +1 / +2 (flips 23 / 8) — neutral, and byte-identical to §2.18's T365 reading;
+  - recorded, T365 vs D: net +24 / +9 (flips 48 / 19, band 13.9 / 8.7) — the long half-life is strictly better than the short one on this time structure.
+- **Verdict: the default τ falls to 365** (w_r stays 0.1); `recency_tau_days` default moved 30 → 365, the anchor is `occurred_at` single-key — configuration.md's `search.recency_*` rows and architecture §6.2 carry the readings. hit@5 base rates: W0 939 (0.5691), D 916 (0.5552), T365 940 (0.5697), D-warm 915 (0.5545); hit@20: 1281 / 1274 / 1283 / 1275.
+
 ## 3. Full-suite testing standard
 
 ### 3.1 The standard and its entry point

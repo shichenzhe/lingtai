@@ -177,7 +177,8 @@ rerank_score_min = 0.0        # rerank 分数门阈值：精排 top 分 < 此值
 recency_weight = 0.1        # recency 加权强度 w_r（0 = 关；负值钳 0）
 confidence_weight = 0.0     # confidence 加权强度 w_c（缺省 0 = 实测有害
                             # 因子不启用）
-recency_tau_days = 30.0     # recency 时间常数 τ，天（负值钳 0）
+recency_tau_days = 365.0    # recency 时间常数 τ，天（负值钳 0；缺省 365 =
+                            # 2026-12-31 语料原生时间结构四臂门落定）
 rrf_k = 60                  # RRF 融合常数 k（0 钳 1；负值/非整数解析即拒）
 bm25_road_weight = 1.0      # RRF 两路权重之 BM25 路（缺省等权；0 = 该路
                             # 零贡献；负值钳 0；NaN 启动报错）
@@ -192,9 +193,10 @@ query_rewrite_roads = "bm25"  # 改写喂哪几路："bm25"（缺省）| "both"�
                             # 同吃改写产物）；未知值解析即拒
 hybrid_recall = 30          # 两路召回条数（0 钳 1；过滤在场的 over-fetch
                             # 窗仍受 CAP 200 钳制；负值/非整数解析即拒）
-transcript_enabled = false  # transcripts 段检索通道总开关（true 时
+transcript_enabled = true   # transcripts 段检索通道总开关（缺省开——
+                            # 2026-12-31 三轮 G1 ③ 门读数落定；
                             # /api/search 与 memory_search 附
-                            # transcript_hits 原文证据层；缺省关）
+                            # transcript_hits 原文证据层；false = 关闭）
 transcript_top_k = 20       # transcript 通道独立召回窗（不与 memory 通道
                             # 共享 limit；0 钳 1）
 transcript_budget_tokens = 16000  # transcript_hits token 预算（chars/4

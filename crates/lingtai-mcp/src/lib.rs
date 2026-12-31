@@ -180,8 +180,8 @@ impl From<&lingtai_graph::GraphHit> for GraphHitDto {
 /// `.hits` 适配。
 /// （spec 2026-11-29 §1.2）扩第三键 `transcript_hits?`：transcripts
 /// 段检索通道的独立上下文块（原文证据层——与 `hits` 提炼层并列分层
-/// 排序，不融合不重排；`[search] transcript_enabled` 缺省关 →
-/// 恒空键缺席——additive 先例延续）。
+/// 排序，不融合不重排；`[search] transcript_enabled` 缺省开——
+/// 2026-12-31 三轮 G1 ③ 门落定；关 → 恒空键缺席——additive 先例延续）。
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct MemorySearchResponse {
     /// 检索命中（至多 20 条，形状/排序与此前逐项一致）。
@@ -889,7 +889,7 @@ impl MemServer {
     /// 闭区间过滤（缺值回落 `created_at`）；每条命中带 `occurred_at` 读键。
     /// 响应为 `{hits, graph_hits?}` 包络（见 [`MemorySearchResponse`]）；
     /// 扩 `transcript_hits?`（transcripts 段检索独立上下文块，
-    /// `[search] transcript_enabled` 开启的部署才出现——缺省键缺席）。
+    /// `[search] transcript_enabled` 关闭的部署缺席——缺省开）。
     /// scope 入口按读权判（尾星剥离后的段基）；没传 scope 时跨库，只见
     /// 调用方可见的行——与 REST `/api/search` 同判法。
     #[tool(

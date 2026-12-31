@@ -1013,9 +1013,9 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
                  负值钳 0、NaN 报错、inf 合法）
                           ↓
               加权：final = rrf × (1 + w_r·exp(-Δdays/τ) + w_c·confidence) × w_type
-                Δdays 基于 recency 锚点（2026-12-20 起：last_accessed_at / created_at / modified_at 里
-                可解析的最晚一个——第一个只由真实访问写入，见 §10；三者都不可解析的行无锚点、
-                无 recency 项）；
+                Δdays 基于 recency 锚点（2026-12-31 起：occurred_at 单键——业务发生时间；缺值行
+                读面回落 created_at，新行自带最强项；访问回写与编辑不再挪锚——§2.14 暴露的命中
+                回写反馈环就此闭合；occurred_at 不可解析的行无锚点、无 recency 项）；
                 w_type 来自 [search.type_weights]（缺省无子表=全 1 identity）
                           ↓
               （可选）Reranker 精排（format=tei 缺省|cohere）：加权后前
@@ -1053,7 +1053,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 
 | 键 | 缺省 | 含义 |
 |---|---|---|
-| `recency_weight` | `0.1` | 加权公式中的 recency 权重 w_r（信号是 recency 锚点：`last_accessed_at`〔只由真实访问写入〕/ `created_at` / `modified_at` 里可解析的最晚一个；0 = recency 项整体关） |
+| `recency_weight` | `0.1` | 加权公式中的 recency 权重 w_r（信号是 recency 锚点：`occurred_at` 单键——业务发生时间，缺值读面回落 `created_at`；0 = recency 项整体关） |
 | `confidence_weight` | `0.0` | 加权公式中的置信度权重 w_c |
 | `recency_tau_days` | `30` | recency 衰减常数 τ（天；自锚点距今） |
 | `rrf_k` | `60` | RRF 融合常数 k |
@@ -1067,7 +1067,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 | `confidence_hint` | `true` | 低置信元信号总开关——结果偏薄（命中少于 3 条）时响应附 additive `retrieval` 键（§6.1）；`false` = 恒缺席 |
 | `rerank_score_min` | `0.0` | hint `rerank_score` 理由背后的精排分数门（跑过精排且最高分低于它 → 附该理由）；`0.0` = 门关——tei/cohere 分数域不同，按部署自校准后再开 |
 | `backfill_secs` | `300` | 嵌入回填调度间隔（§2.1 L1——收敛缺向量行、重算掉队的向量行；无 embedder 时空转）；0 = 关；钳 ≥60 |
-| `transcript_enabled` | `false` | transcript 检索通道总开关（§6.6；关 = 通道、additive `transcript_hits` 块与四机制整体缺席） |
+| `transcript_enabled` | `true` | transcript 检索通道总开关（§6.6；2026-12-31 三轮 G1 ③ 门落定缺省开；关 = 通道、additive `transcript_hits` 块与四机制整体缺席） |
 | `transcript_top_k` | `20` | transcript 通道自有召回/返回窗（0 钳 1；受 200 上限钳制） |
 | `transcript_budget_tokens` | `16000` | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁 |
 | `transcript_render` | `"full"` | transcript snippet 渲染模式：`full` = 三件套渲染（框架标签 + 自然日期前缀 + 相对时间标注）；`plain` = 裸 snippet |
@@ -1111,7 +1111,7 @@ CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供
 
 ### 6.6 transcript 检索通道
 
-原始会话层升为**一等可检索公民**（Zep episode / Letta conversation 脉络）——与记忆面、实体图谱并列的第三检索面，缺省关（`[search] transcript_enabled = false`，零漂移）：
+原始会话层升为**一等可检索公民**（Zep episode / Letta conversation 脉络）——与记忆面、实体图谱并列的第三检索面，缺省开（`[search] transcript_enabled = true`，2026-12-31 三轮 G1 ③ 门落定；`false` 整面关闭）：
 
 - **检索单位 = ingest 段**（`-wNNN`，30 分钟/20 条消息窗）。段正文双后端各持混合索引：sqlite（tantivy + sqlite-vec）/ PG（pg_search + pgvector）；写入走 capture 单点（`index_transcript` / `deindex_transcript`——轮换、保留清理、抹除三联动同步；索引是可重建缓存）。`untrusted` 段与 docs 键域 `-pNNN` 默认不进索引。
 - **通道内独立融合**：transcript 通道自身 BM25 + 向量两路 RRF（k=60 缺省）；会话键取 `session_id` 原生字段剥 `-wNNN` 后缀，**非指针回溯**。**不与 memory 通道做跨层 RRF**（§7.6 负读数的一般化：第三路污染排序）。
@@ -1507,7 +1507,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - **提案面之外的存量 `lt:` 指针行：消费位已绑定属主，残留两面**（2026-12-19 消费位绑定批更新）：2026-12-19 起写面拒一切以 `lt:` 打头的条目——整个命名空间，含裸前缀、未知族与嵌套前缀；save、两形态的 `memory_add` 与 upsert-by-source 各在客户端入口判，领域咽口（`MemoryService::add` / `update`）仍只守提案两族——dream 各 pass 经它落其余族。所以客户端再也造不出其余族（`lt:t:`、`lt:e:`、`lt:promote:`、`lt:generalize:`、`lt:profile:` 等）的伪造行；那天之前造的留在底账里，dream / 合规面的消费位现在按 encode 判重的既有先例把每条指针绑定到承载行所在的库：升格轮的 `reconcile_archived` 只在承载行与目标同 scope 时归档 `lt:e:` 指向的原件（跨库指针 debug 级跳过——存量行每轮都会撞到）；参与资格判重只认原件所在 scope 的 `lt:e:` 引用，别库的指针不再压制升格；晋升 / 泛化的指针防重只认目标库（`project:<slug>`，或映射到的 team）里的指针行，别库的伪造行不再压制晋升，映射改过的 team 重新获得泛化；画像轮只探测自己的库（别的库里的同键行不当锚、不更新），同库多行取首见的未归档行，画像件已归档则不动——计 `skipped_archived`、水位照推进、不调归纳、不再在单 `?` 处中止整轮（归纳调用进行期间才被归档的窄窗除外——仍会中止本轮一次，见上文画像轮一条）；转录保留期的「被引用」豁免两后端都是元素级精确匹配（元素须以 `lt:t:` 打头，且含转录 id 或 `:<session_id>:`），SQLite 的两条现存绕过——无 `lt:t:` 前缀的 source、`LT:t:` 大小写变体——与 LIKE 对 `_` / `%` 的通配读法一并收掉。`source_view` 对记忆指针族的回表不再先于读权门触被指向的行（2026-12-19 起直连形态回表走静默读，工具层先按条目自带的 `scope` 逐条判；网关形态由 REST 单条 GET 的改动覆盖）。对存量行自 2026-12-20 起的变化：保留期豁免已绑定转录的 owner（语义见 §7.8）——他人库里的 active 行，就算它的 `lt:t:` 元素含那条转录的 id 或 `:<session_id>:` 段，也不再让那条转录超期保留（此前会保留，够得着的只有带目标转录 id 或 session id 的存量伪造行）；存量行本身既不清理也不驳回——巡检与批量处置等仓库主人的裁定。基线既有。
 - **`source_view` 下钻的 recency 对两类身份收窄**：2026-12-19 起直连形态对记忆指针族的回表走静默读，超管与无身份会话的下钻不再触被指向行的 `last_accessed_at`（此前会触——这两类身份不进工具层的逐条判权，也就不再回表响读被指向行）。有读权的普通用户下钻仍算被指向行一次访问；网关形态不变（回表仍经 REST `GET /api/memories/{id}`）。只读旁效，如实记档。
 - **工具层与 REST 写面先判权后取行**（2026-12-19 判权先于副作用收尾批更新）：`ensure_identity_row`（`source_view` / `memory_edit` / `memory_deprecate` / `reminder_ack` 共用的按 id 预检）、`memory_get` 与直连形态的提案取目标门（`gated_target`）都经后端契约的静默读口——`MemoryBackend::get_quiet`：直连形态走 `get_memory_quiet`，网关形态经 REST 静默读 `GET /api/memories/{id}?quiet=true`（判权仍在 serve、次序不变；2026-12-30 起——此前委托 `get` 走缺省响读，被拒的请求也会触该行；旧 serve 忽略该参数照旧响读）——取行、对行所在 scope 判角色、通过后才响读；REST `PATCH /api/memories/{id}` 与两条提案路由共用取行门 `row_for_write`，次序相同，并按响读到的现 scope 复判。被拒的请求不触任何行的 `last_accessed_at`；有权限的读取与编辑仍算一次访问。直连形态的 `reminder_ack` 不再触目标行（此前经预检触——现在与 REST ack 同口径）。
-- **谁写 `last_accessed_at`**（2026-12-19 起）：只有三类访问——检索命中（引擎的 `touch_accessed` 异步回写，尽力而为——回写失败只 warn；serve 排空 HTTP 成功之后等在途的检索回写至多 2 秒（排空超时则不等；`SearchEngine::wait_touches`，超时只 warn；2026-12-30 起），之后仍在途的随进程退出丢弃——调度器与备份循环的在途轮次仍随进程退出丢弃；回填 Dto 的逐命中取行在两个检索面上都收成了静默读单点——REST `/api/search` 自 2026-12-20 起（`hit_rows`）、直连形态 `memory_search` 自 2026-12-20 起（`hit_dtos`）——两个面上命中行的访问时刻都只来自命中回写，自此两个面上都是尽力而为（直连形态改前是随请求同步写上））；有读权的单行读取（REST 单条 GET 缺省分支、MCP `memory_get`、`source_view` 对持有行与放行条目的下钻）；有写权的编辑取行（REST PATCH 与两条提案路由、MCP `memory_edit` / `memory_deprecate`）。其余一律静默：status / ack / versions / rollback、重嵌（内联与回填）、审阅队列的侧记忆快照、dream 横向对账的近邻回表、图谱命中的溯源状态回表——后四类此前都是响读，所以带内联重嵌落库的行（REST save 与 MCP `memory_add` 都在内）一出生就带 recency 加成、跑一次回填就把真实的访问历史抹平。新行因此从出生起不带访问时刻——2026-12-20 起这在排序上不再吃亏：recency 锚点取 `last_accessed_at` / `created_at` / `modified_at` 里可解析的最晚一个，新写的行自带最强的 recency 项、从写入时刻起衰减，带不带内联重嵌都一样；之后的命中回写会把锚点推后。定稿的 A/B 与它暴露出的反馈环（旧语义下一行在首次被命中之前不带加成，所以被命中过的行对尚未被命中的行恒有 ×1.1 的先手）见 [testing.zh-CN.md](testing.zh-CN.md) §2.14 与 `docs/specs/2026-12-20-recency-creation-anchor.md` §六 / §七。仍存的两条窄窗：静默读与响读之间行被迁 scope——`memory_get`、`row_for_write`、直连形态的 `gated_target`（只复判 operator 门：门面自己不带 operator 守卫，这道门是该路径上唯一的 operator 判定；角色门只判在静默读到的 scope 上）与 `source_view` 的持有行都按响读到的现 scope 复判（复判不过时该行已被触一次，接受）；`source_view` 下钻读失败降级 warn、不再让调用整体报错（某一行读失败不拖累其后的行；日志不断言那一行是否已被触）。
+- **谁写 `last_accessed_at`**（2026-12-19 起）：只有三类访问——检索命中（引擎的 `touch_accessed` 异步回写，尽力而为——回写失败只 warn；serve 排空 HTTP 成功之后等在途的检索回写至多 2 秒（排空超时则不等；`SearchEngine::wait_touches`，超时只 warn；2026-12-30 起），之后仍在途的随进程退出丢弃——调度器与备份循环的在途轮次仍随进程退出丢弃；回填 Dto 的逐命中取行在两个检索面上都收成了静默读单点——REST `/api/search` 自 2026-12-20 起（`hit_rows`）、直连形态 `memory_search` 自 2026-12-20 起（`hit_dtos`）——两个面上命中行的访问时刻都只来自命中回写，自此两个面上都是尽力而为（直连形态改前是随请求同步写上））；有读权的单行读取（REST 单条 GET 缺省分支、MCP `memory_get`、`source_view` 对持有行与放行条目的下钻）；有写权的编辑取行（REST PATCH 与两条提案路由、MCP `memory_edit` / `memory_deprecate`）。其余一律静默：status / ack / versions / rollback、重嵌（内联与回填）、审阅队列的侧记忆快照、dream 横向对账的近邻回表、图谱命中的溯源状态回表——后四类此前都是响读，所以带内联重嵌落库的行（REST save 与 MCP `memory_add` 都在内）一出生就带 recency 加成、跑一次回填就把真实的访问历史抹平。新行因此从出生起不带访问时刻——2026-12-20 起这在排序上不再吃亏，2026-12-31 起进一步与访问历史解耦：recency 锚点读 `occurred_at` 单键（缺值行读面回落 `created_at`），新写的行自带最强的 recency 项、从事件时刻起衰减，带不带内联重嵌都一样；命中回写不再把锚点推后（§2.14 的反馈环按构造闭合；四臂确认见 testing.zh-CN.md §2.18）。定稿的 A/B 与它暴露出的反馈环（旧语义下一行在首次被命中之前不带加成，所以被命中过的行对尚未被命中的行恒有 ×1.1 的先手）见 [testing.zh-CN.md](testing.zh-CN.md) §2.14 与 `docs/specs/2026-12-20-recency-creation-anchor.md` §六 / §七。仍存的两条窄窗：静默读与响读之间行被迁 scope——`memory_get`、`row_for_write`、直连形态的 `gated_target`（只复判 operator 门：门面自己不带 operator 守卫，这道门是该路径上唯一的 operator 判定；角色门只判在静默读到的 scope 上）与 `source_view` 的持有行都按响读到的现 scope 复判（复判不过时该行已被触一次，接受）；`source_view` 下钻读失败降级 warn、不再让调用整体报错（某一行读失败不拖累其后的行；日志不断言那一行是否已被触）。
 - **失败登录限流**（§4.2）：
   - 计数在进程内存里——重启即清，每个 api 副本各计各的窗（全局上限交给反向代理 / 网关）；
   - 账号维度谁都能触发（知道用户名就行，即锁定式 DoS）——要可用性就配 `login_max_failures_per_account = 0`；

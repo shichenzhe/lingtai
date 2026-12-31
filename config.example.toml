@@ -320,9 +320,10 @@ recency_weight = 0.1        # recency 加权强度 w_r：融合分（及纯 BM25
                             # 0 = 关该因子；负值钳 0
 confidence_weight = 0.0     # confidence 加权强度 w_c（0 = 关；负值钳 0）。
                             # 缺省 0 = 实测有害因子不启用
-recency_tau_days = 30.0     # recency 时间常数 τ，天（0 = 关 recency 因子；
+recency_tau_days = 365.0    # recency 时间常数 τ，天（0 = 关 recency 因子；
                             # 单独开 recency_weight 即得可用 τ，无需同时配；
-                            # 负值钳 0）
+                            # 负值钳 0；缺省 365 = 2026-12-31 语料原生时间
+                            # 结构四臂门落定——τ30 有害、τ365 中性）
 rrf_k = 60                  # RRF 融合常数 k：两路 id 按 1/(k+rank) 求和（k
                             # 越大位次差越平缓；业界常用 60，权重全关下
                             # k∈{1,60,600} 读数持平）；0 钳 1；负值/非整数
@@ -352,11 +353,12 @@ hybrid_recall = 30          # hybrid 两路召回条数（缺省 30 = 召回窗�
                             # 收益实证背书——扩窗双臂负收益）；0 钳 1；过滤
                             # 在场的 over-fetch 窗仍受 CAP 200 钳制；负值/
                             # 非整数解析即拒
-transcript_enabled = false  # transcripts 段检索通道总开关：true 时段通道
+transcript_enabled = true   # transcripts 段检索通道总开关（缺省开——
+                            # 2026-12-31 三轮 G1 ③ 门读数落定）：段通道
                             #（BM25+向量独立融合 + token 预算尾裁）就绪，
                             # /api/search 与 memory_search 附
                             # transcript_hits 原文证据层包络（不与 memory
-                            # 通道跨层 RRF）；缺省关 = 通道整体关闭
+                            # 通道跨层 RRF）；false = 通道整体关闭
 transcript_top_k = 20       # transcript 通道独立召回窗（transcript_hits 自带
                             # 条数闸门，不与 memory 通道共享 limit；0 钳 1；
                             # 窗仍受 CAP 200 钳制）

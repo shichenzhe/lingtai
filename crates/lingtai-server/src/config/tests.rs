@@ -625,7 +625,7 @@ fn config_search_defaults_mild_and_overridable() {
             rerank_score_min: 0.0,
             recency_weight: 0.1,
             confidence_weight: 0.0,
-            recency_tau_days: 30.0,
+            recency_tau_days: 365.0,
             rrf_k: 60,
             bm25_road_weight: 1.0,
             vec_road_weight: 1.0,
@@ -635,17 +635,17 @@ fn config_search_defaults_mild_and_overridable() {
             query_rewrite_roads: RewriteRoads::Bm25,
             hybrid_recall: 30,
             type_weights: None,
-            // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）；
-            // M91 T5：adjacent_w 缺省 0 = 不扩；M91 T8c：
+            // transcripts 段检索通道缺省开（2026-12-31 三轮 G1 ③ 门
+            // §2.19 读数落定）；adjacent_w 缺省 0 = 不扩；
             // transcript_render 缺省 full（现行渲染零漂移）
-            transcript_enabled: false,
+            transcript_enabled: true,
             transcript_top_k: 20,
             transcript_budget_tokens: 16_000,
             adjacent_w: 0,
             transcript_render: TranscriptRender::Full,
             backfill_secs: 300,
         },
-        "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
+        "缺省 = 0.1/0/τ365（2026-12-31 三轮 G1 门落定：§2.19 四臂读数）"
     );
     // 段缺失 → 缺省（serde(default)，与既有段语义一致）
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
@@ -654,7 +654,7 @@ fn config_search_defaults_mild_and_overridable() {
     let cfg = parse_cfg("[search]\nrecency_weight = 0.5\n");
     assert_eq!(cfg.search.recency_weight, 0.5);
     assert_eq!(cfg.search.confidence_weight, 0.0);
-    assert_eq!(cfg.search.recency_tau_days, 30.0);
+    assert_eq!(cfg.search.recency_tau_days, 365.0);
     // M91 T5：[search] adjacent_w 缺省 0（不扩）/ 显式覆盖生效
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
     assert_eq!(cfg.search.adjacent_w, 0, "段缺失 → 缺省 0 = 不扩");
