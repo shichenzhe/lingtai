@@ -1339,8 +1339,8 @@ async fn search_not_filter_excluding_all_yields_empty_across_backends() {
 }
 
 /// M91 T3：transcript_search 门面双后端等价——tantivy 面（sqlite /
-/// PG 逃生舱）缺省关零行为、开启后纯 BM25 路命中 + owner 隔离
-/// （无 embedder 形态 = 通道内降级铁则的门面面）；pg_search 主路径
+/// PG 逃生舱）显式关零行为、开启后纯 BM25 路命中 + owner 隔离
+/// （无 embedder 形态 = 通道内降级铁则的门面面；pg_search 主路径
 /// （skip-if-missing）native BM25 路同命中。
 #[tokio::test]
 async fn transcript_search_channel_gate_and_hits_across_backends() {
@@ -1360,13 +1360,17 @@ async fn transcript_search_channel_gate_and_hits_across_backends() {
             .unwrap()
             .record;
         lt.search.transcript_index_add(&rec).unwrap();
-        // 缺省关：零行为（零漂移铁门）
+        // 显式关：零行为（通道缺省已开——禁用态须显式置 false）
+        lt.apply_search_tuning(SearchTuning {
+            transcript_enabled: false,
+            ..lt.search_tuning()
+        });
         assert!(
             lt.transcript_search("蓝绿发布", "o1", 5, None)
                 .await
                 .unwrap()
                 .is_empty(),
-            "[{name}] 未启用应零行为"
+            "[{name}] 显式关闭应零行为"
         );
         lt.apply_search_tuning(SearchTuning {
             transcript_enabled: true,
