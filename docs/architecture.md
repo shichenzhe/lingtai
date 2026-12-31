@@ -765,7 +765,8 @@ The machine in one sentence: new writes land **pending** and reach active only t
 - **Graphiti semantic alignment (honest)**: against Zep/Graphiti's bi-temporal model —
   - LingTai's as-of answers **"what did this memory look like at T"** on a single **system-time** axis ordered by change (the snapshot-chain row form);
   - a conflict/archived memory's on-chain snapshot `at` plays the role of Graphiti's `invalid_at` (soft invalidation keeps the row — conflict/archived is a status flip, the pre-flip form stays chained);
-  - LingTai does **not** claim business-time validity "which facts were true at T": the single-sided business time landed first (`memories.occurred_at` — when the remembered event happened, filterable through `since` / `until`), while validity intervals and the `invalid_at` edge stay a deferred independent line;
+  - **historical look-up on the retrieval face (2026-12-31 round-3 G2)**: the `as_of` parameter (REST `/api/search` + MCP `memory_search`, mutually exclusive with `since`/`until`) answers "what was visible at T" — the visible set widens to active|conflict|archived (pending stays hidden) and only rows whose event time is at or before T are returned (folded into the `TimeRange` chain); the default face without `as_of` stays byte-for-byte active-only. Wire precedent: the single-row `?at=` above; industry anchor: Graphiti's `SearchFilters` interval filters;
+  - LingTai still does **not** claim automatic business-time validity "which facts were true at T": validity intervals per row and the `invalid_at` edge remain a deferred independent line — `as_of` is an explicit look-up channel, not an automatic validity filter;
   - edge-level dual-time columns are likewise deferred (entity_relations carry only created_at — LingTai models change history as row-level snapshot chains, not edge attributes; a shape difference recorded as-is).
 
 ### 3.4 Time Range Comparison Semantics (`TimeRange`)

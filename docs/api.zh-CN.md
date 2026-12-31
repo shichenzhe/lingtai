@@ -57,6 +57,8 @@
 
 - `type`（记忆类型枚举）、`status`（省略 = 不过滤——pending / conflict / archived 行一并返回；generate 等消费方显式传 `status=active`）、`scope`（单值，允许尾星前缀；纯星 → 400）；`limit` 钳制 ≥1、缺省 100；`offset` 缺省 0。分页窗口取在全部谓词过滤后的行集上。
 - `since`/`until`（RFC3339 **必带时区**，闭区间，作用于业务发生时间 `occurred_at`（缺值行回落 `created_at`）；非法 → 400）。
+- `as_of` 历史回看时点（RFC3339 **必带时区**；G2 通道）——与 `since`/`until` **互斥**（同时给 → 400）。时间效果：行时间（`occurred_at`，缺值回落 `created_at`）≤ 时点的行才可见（折叠为 `time.until`，下推/后滤全链复用）；状态效果：可见集放宽为 active|conflict|archived（pending 仍不放——未审内容不因历史回看泄漏）。不带 `as_of` 的默认面逐字节零漂移。业界对标：Graphiti SearchFilters 的显式 valid_at/invalid_at 区间过滤；与单条 GET `?at=` 同型。
+- `as_of` 空串守卫：显式传空或纯空白 → 400（与 `since`/`until` 同族）。
 - `tags`（逗号分段多值）：清单内 **OR**（行的 tags 数组含任一所列值即命中——精确、区分大小写的全等），跨过滤字段与其余参数 **AND**；经共享 query IR 双后端 SQL 下推（分页窗口取在过滤后行集上）；空段或超 64 段 → 400。
 - `source`（前缀过滤）：行的 sources 数组存在以该前缀开头的元素即命中（逐字节等值字符窗，无 LIKE 语义——`lt:t:` 尾段 content-addressed hash16 不可枚举，前缀是 transcript 反查硬约束）；走窄路径（行级可见谓词 + status + 分页窗全下推，返回序 id ASC——窄路径不滤 TTL，过期行无视 `include_expired` 照常返回，且忽略 `order=`）；**仅可与 `status` 组合**，与其余任一过滤参数同现 → 400（组合语义未定 fail-closed；唯一例外是 `order=`——接受并静默忽略）；会话详情页「提炼产出」反查专用。
 - **空串守卫**：六个字符串参数（`type`/`status`/`scope`/`source`/`since`/`until`）任一显式传空或纯空白 → 400（`tags` 空串经多值守卫的空段判定同样 400）。省略即不过滤，这是唯一的免过滤方式。
@@ -166,7 +168,7 @@
 
 响应形状：
 
-- `hits` 数组（条目形状与排序不变）+ 实体图谱命中时的 additive 顶层 `graph_hits` 键（形状见 §1.7 / §3）+ transcript 检索通道开且命中时的 additive `transcript_hits` 键（形状见 §1.4 的 transcript 检索面段；`[search] transcript_enabled = false`（缺省）时键缺席）；
+- `hits` 数组（条目形状与排序不变）+ 实体图谱命中时的 additive 顶层 `graph_hits` 键（形状见 §1.7 / §3）+ transcript 检索通道开且命中时的 additive `transcript_hits` 键（形状见 §1.4 的 transcript 检索面段；通道自 2026-12-31 三轮 G1 门 §2.20 起缺省开——`[search] transcript_enabled = false` 时键缺席）；
 - 普通用户无 `scope=` 走行级可见路径（over-fetch 3× → 融合 → 内存谓词 → 截断）；超管/无鉴权走原路径；
 - 缺省命中集**仅 active 行**——pending / conflict / archived 永不出现（本面没有 `status=`；`include_expired=true` 只解除 active 行的 TTL 隐身）；
 - 结果偏弱时带 additive 顶层 `retrieval` 键（`[search] confidence_hint`，缺省 true）：`{hint: "low", reasons: [...], suggestion: "rephrase-or-graph"}`——返回命中不足 3 条时 `reasons: ["thin"]`；置信时缺席。
@@ -398,7 +400,7 @@ HTTP/1.1 409 Conflict
 - `GET …/tokens` 升序列出 `[{id, label, created_at}]`（本 DTO 无 `expires_at`）——库里只存 sha256 token hash，列表连 hash 也不带；
 - `DELETE …/tokens/{id}`——审计 `user.token_revoked`（仅实际删行时落）；
 - `reset-token` 吊销该用户全部 token 并签发一枚新的**永久** token（reset 不吃任何 TTL）。
-- `login-code` 签发一次性登录码（#20 签名 URL）：`path`（换发 cookie 的 Path 限定，缺省 `/app`；须同源路径段）、`ttl_secs`（缺省 900、钳 60–86400）。响应 `201 {username, code, path, expires_at}`——code 明文唯一一次可见（库存 sha256），兑换后即该用户的普通令牌（任意页 `?code=` → Set-Cookie + 302）。审计 `user.login_code_issued` / `user.login_code_used`（payload 不含码）。path/ttl 违例 400。
+- `login-code` 签发一次性登录码（#20 签名 URL）：`ttl_secs`（缺省 900、钳 60–86400）。响应 `201 {username, code, expires_at}`——code 明文唯一一次可见（库存 sha256），兑换后即该用户的普通令牌（任意页 `?code=` → Set-Cookie `Path=/` + 302；登录 cookie 两流同一全站形态——cookie Path 限定试过当日退役：Path 只限浏览器发送范围、不是安全边界，`Path=/app` 反把壳页 JS 的 /api 调用全打 401）。旧 `path` 请求键退役，勿再携带。审计 `user.login_code_issued` / `user.login_code_used`（payload 不含码）。ttl 违例 400。
 
 **自助面 `/api/me`**——token 持有者本人的面；身份取认证态（路径**零参数**——不存在「探测别人 id」的面），超管同样走此面（管理面 `PATCH /api/users/{u}` 保留不动；审计 `actor` 字段区分操作方）：
 
@@ -525,7 +527,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 | 工具 | 签名 | 概要 |
 |---|---|---|
-| `memory_search` | `(query, type?, scope?, since?, until?)` | 混合检索；返回包络 `{hits, graph_hits?, transcript_hits?, retrieval?}`；`since`/`until` additive 键（RFC3339 必带时区，闭区间作用于业务发生时间 `occurred_at`（缺值行回落 `created_at`）；非法 → `invalid_params`；tags 维持 REST-only，wire 冻结） |
+| `memory_search` | `(query, type?, scope?, since?, until?, as_of?)` | 混合检索；返回包络 `{hits, graph_hits?, transcript_hits?, retrieval?}`；`since`/`until` additive 键（RFC3339 必带时区，闭区间作用于业务发生时间 `occurred_at`（缺值行回落 `created_at`）；非法 → `invalid_params`；tags 维持 REST-only，wire 冻结）；`as_of` 历史回看键（G2——见 §3 memory_search 段） |
 | `memory_get` | `(id)` | 读单条；additive `sources_readable` 键 |
 | `memory_add` | `(type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?)` | 写入——`type` 自 2026-12-16 起可选（奥卡姆批 H）：省略 = `episodic`；semantic 的升格归服务端 dream 管线、Agent 不必也不宜自行标注（`user` 画像事实、`procedural` 流程记忆按需）；先落 pending，系统判定置信度 ≥ `[governance] auto_approve_min_confidence` 阈值时同调用内自动批（无鉴权部署未配该阈值：缺省 0.5；判定调用失败则留 pending；`confidence` 不采信——系统判定，无判定器取缺省 0.5；procedural 豁免）；`trigger_at` additive 键 = 到期触发时刻（落库归一 UTC，非法 → `invalid_params`；过去时间合法 = 立即触发；行走同一道 pending → 自动审门——批准后进扫描面）；`occurred_at` additive 键 = 这条记忆所述的事何时发生（落库归一 UTC，非法 → `invalid_params`；不校验方向；不传 = 取创建时刻）；原子化抽取：`[governance] extract_on_add` 开 + body ≥ `extract_min_chars` 字符 → 正文经 LLM 拆为至多 `extract_max_items` 条自包含原子事实，逐条走同一道门（原文行不落库；拆分行继承 `occurred_at`、不带 `trigger_at` / `expires_at`；响应 = 首行 + additive `extracted_ids` 含全部 id）；失败或 <2 条回退原文单条（fail-open）；`sources` = 可选的来源串（文件路径、URL、文档名或会话引用——2026-12-30 起工具 schema 带参数描述）；2026-12-31 起 `confidence` / `expires_at` / `trigger_at` 也带面向 Agent 的参数描述（confidence：被忽略——服务端判定，不要传；两个时间键：RFC3339，非法即拒、零落库，拆分行不带）；`sources` 里以 `lt:` 指针命名空间打头的条目被拒——2026-12-19 起是整个命名空间，不再只是提案两族（`invalid_params`、零写入——判定在工具层，两形态一致） |
 | `source_view` | `(id)` | 聚合回溯：T0 原文 + 记忆指针族 |
@@ -540,10 +542,10 @@ EXISTS (SELECT 1 FROM handoffs h
 
 工具语义：
 
-- `memory_search(query, type?, scope?, since?, until?)`——`scope` 支持尾星前缀值语法；时间参数仅 `since` / `until`（M99 起 additive——RFC3339 必带时区，闭区间作用于业务发生时间 `occurred_at`（缺值行回落 `created_at`），与 REST 同语义）；其余过滤（`not_*` / `tags` / `include_expired` / `explain`）仍 REST-only，缺省命中集与 REST 同样仅 active 行；
+- `memory_search(query, type?, scope?, since?, until?, as_of?)`——`scope` 支持尾星前缀值语法；时间参数 `since` / `until`（M99 起 additive——RFC3339 必带时区，闭区间作用于业务发生时间 `occurred_at`（缺值行回落 `created_at`），与 REST 同语义）与 `as_of`（G2 历史回看：RFC3339 必带时区，与 since/until 互斥 → `invalid_params`；可见集放宽为 active|conflict|archived 且只回行时间 ≤ 时点的行——回答「当时 / as of <某时刻>」类问题时带上；非法 → `invalid_params`）；其余过滤（`not_*` / `tags` / `include_expired` / `explain`）仍 REST-only，缺省命中集（不带 `as_of`）与 REST 同样仅 active 行；
   - `graph_hits` 是实体图谱的独立上下文块——命中实体 1-2 跳关系子图的线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status`（溯源记忆当前状态）；
   - 图谱关闭 / scope 无锚 / 实体无匹配时该键缺席；
-  - `transcript_hits` 是原文证据块——REST 检索面同款 additive `transcript_hits`（形状与机制见 §1.4 的 transcript 检索面段）；通道关（缺省）或无命中时缺席；存储错丢块 fail-open（graph_hits 先例）；
+  - `transcript_hits` 是原文证据块——REST 检索面同款 additive `transcript_hits`（形状与机制见 §1.4 的 transcript 检索面段）；通道关（显式 false——缺省自 2026-12-31 三轮 G1 门起为开）或无命中时缺席；存储错丢块 fail-open（graph_hits 先例）；
   - `retrieval` 是低置信提示 `{hint, reasons, suggestion}`（REST §1.2）——仅 serve `/mcp` 直连形态携带；`lingtai local` 网关恒缺。
 - `memory_get(id)`——携带 additive `sources_readable` 键：存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:` 任一）时为 true。直连形态对持有行先判权后响读：非超管会话的 `memory_get` 先静默读行、对行所在 scope 判 `reader`、通过后才响读——被拒的请求答 `invalid_params`，不触该行的 `last_accessed_at`（2026-12-19 起；行不在场仍回 null）。网关形态的这次预读自 2026-12-30 起经 REST 静默读 `GET /api/memories/{id}?quiet=true`（判权仍在 serve、次序不变；此前委托缺省响读——被拒的请求也会触该行；旧 serve 忽略该参数照旧响读），两形态的预读都不刷 recency。
 - `source_view(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。`kind:"memory"` 条目携带 `{kind, pointer, id, type, title?, status, excerpt, scope}`——`scope`（被指向行的 scope，2026-12-19 起 additive，两形态同）只在行在场的 memory 条目上携带，`missing` 条目不带。2026-12-19 起下钻对被指向行先判权后触：直连形态的回表走静默读，工具层按条目自带的 scope 判 `reader`，通过后才回表响读被指向行——先判完全部条目再响读，下钻算每个被指向行一次访问，被拒的下钻什么都不触。持有行本身判两次——响读之前一次、聚合应答带回来的现 scope 上再一次。2026-12-19 起这次只承担副作用的读失败时降级 warn、不再让调用整体报错——聚合应答照常返回，其后的行照常读，日志不断言那一行是否已被触。有一处读旁效收窄：直连形态下超管与无身份会话的下钻不再触被指向行的 `last_accessed_at`（此前会触——这两类身份不进逐条判权，也就不再回表响读被指向行）；网关形态的回表仍经 REST `GET /api/memories/{id}`，网关 token 有读权即对该条照触（逐条先判后读——靠后的条目被拒时，排在它前面的条目可能已各算一次访问）。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。结果还可能含 `kind:"error"` 条目 `{kind, pointer, error}`——单指针的基础设施失败（传输 / 5xx / 解码）按指针隔离，其余聚合照常成功；403 仍是硬错，404 归 `missing`。经 `lingtai local` 网关时，任一指针原件对调用者不可读会让整个调用失败（典型：团队成员回溯晋升件的 `lt:promote:` 个人库原件）。
@@ -617,7 +619,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 | 工具 | 职责一句话 | 入参要点 |
 |---|---|---|
-| `memory_search` | 混合检索；包络 `{hits, graph_hits?, transcript_hits?, retrieval?}` | `query, type?, scope?, since?, until?`（since/until——RFC3339 必带时区，闭区间作用于业务发生时间 occurred_at（缺值行回落 created_at）；非法 → invalid_params；tags 维持 REST-only，wire 冻结） |
+| `memory_search` | 混合检索；包络 `{hits, graph_hits?, transcript_hits?, retrieval?}` | `query, type?, scope?, since?, until?, as_of?`（since/until——RFC3339 必带时区，闭区间作用于业务发生时间 occurred_at（缺值行回落 created_at）；as_of——历史回看时点（G2）：与 since/until 互斥，可见集放宽 active|conflict|archived 且只回行时间 ≤ 时点的行；非法 → invalid_params） |
 | `memory_get` | 读单条记忆 | `id` |
 | `memory_add` | 写入——`type` 可选（省略 = episodic；semantic 升格归服务端，勿自行标注）；先落 pending，再按置信阈值自动审（无鉴权部署缺省 ≥ 0.5）；`extract_on_add` 将长正文拆为至多 `extract_max_items` 条原子事实（additive `extracted_ids`）；`sources` 里以 `lt:` 指针命名空间打头的条目被拒（`invalid_params`、零写入——判定在工具层、两形态一致；2026-12-19 起整族） | `type?, body, title?, scope?, tags?, sources?, confidence?, expires_at?, trigger_at?, occurred_at?` |
 | `source_view` | 聚合回溯——T0 原文 + 指针族 | `id` |

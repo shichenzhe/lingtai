@@ -691,7 +691,8 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - **Graphiti 语义对齐（如实）**——对照 Zep/Graphiti 的 bi-temporal 模型：
   - 灵台 as-of 答的是**「T 时刻这条记忆长什么样」**——system-time 单轴 + 变更序（快照链行形态重建）；
   - conflict/archived 记忆的链上快照 `at` ≈ Graphiti 的 `invalid_at`（软失效不删行——conflict/archived 是状态翻转，翻转前形态仍在链上）；
-  - 灵台**不宣称** business-time 有效期「T 时刻哪些事实为真」：单边的业务时间已先落地（`memories.occurred_at`——这条记忆所述的事何时发生，可经 `since` / `until` 过滤），有效期区间与 `invalid_at` 失效边仍属递延的独立线；
+  - **检索面历史回看通道（2026-12-31 三轮 G2）**：`as_of` 参数（REST `/api/search` + MCP `memory_search`，与 `since`/`until` 互斥）回答「T 时点检索面能看到什么」——可见集放宽为 active|conflict|archived（pending 仍不放），且只回行时间 ≤ T 的行（折叠进 `TimeRange` 链）；不带 `as_of` 的默认面仍逐字节仅 active。wire 先例：上面的单条 `?at=`；业界对标：Graphiti 的 `SearchFilters` 区间过滤；
+  - 灵台仍**不宣称**自动的 business-time 有效期「T 时刻哪些事实为真」：逐行有效期区间与 `invalid_at` 失效边仍属递延的独立线——`as_of` 是显式回看通道，不是自动有效期过滤；
   - 边级双时间列同样递延（entity_relations 只有 created_at——灵台把变更史建模在行级快照链非边属性，形态差异如实记）。
 
 ### 3.4 时间区间比较语义（`TimeRange`）

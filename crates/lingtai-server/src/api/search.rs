@@ -9,7 +9,7 @@ use lingtai_dream::encode::DEFAULT_OWNER;
 use lingtai_mcp::MemoryDto;
 use lingtai_memory::Lingtai;
 use lingtai_search::index::MemFilter;
-use lingtai_store::backend::{ScopeSel, TimeRange};
+use lingtai_store::backend::ScopeSel;
 use lingtai_types::model::MemoryType;
 use serde::Deserialize;
 
@@ -51,6 +51,13 @@ pub(super) struct SearchQuery {
     /// wire 冻结，沿 explain 先例）；非法/无时区 → 400（[`TimeRange`]）。
     since: Option<String>,
     until: Option<String>,
+    /// `as_of` 历史回看时点（RFC3339 带时区；G2 通道）——与
+    /// `since`/`until` 互斥（400）。时间效果 = 行时间 ≤ 时点（折叠为
+    /// `time.until`，下推/后滤全链复用）；状态效果 = 可见集放宽为
+    /// active|conflict|archived（pending 不放）。默认面（无 as_of）
+    /// 行为逐字节零漂移。业界对标：Graphiti SearchFilters 显式
+    /// 时间区间过滤、单条 GET `?at=` 的检索面同型。
+    as_of: Option<String>,
     /// TTL 过期行可见开关（记忆级 TTL）——缺省 false
     /// （检索面滤过期行），true 显式含过期（治理/巡检；REST-only 沿
     /// explain 先例，与列表端点同参数名）。
@@ -236,9 +243,15 @@ pub(super) async fn search(
             }
             Err(resp) => return *resp,
         };
-    // since/until 时间区间解析（REST-only）——非法/无时区/空串 →
-    // CoreError::Invalid → 400（空串守卫与 type/status/scope 同口径）
-    for (name, v) in [("since", &p.since), ("until", &p.until)] {
+    // since/until/as_of 时间参数解析（REST-only）——非法/无时区/空串 →
+    // CoreError::Invalid → 400（空串守卫与 type/status/scope 同口径）；
+    // as_of 与 since/until 互斥（wire 层 with_as_of 单点折叠——时间效果
+    // 折叠为 time.until、状态效果 = historical 放宽，G2 历史回看通道）
+    for (name, v) in [
+        ("since", &p.since),
+        ("until", &p.until),
+        ("as_of", &p.as_of),
+    ] {
         if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -251,10 +264,13 @@ pub(super) async fn search(
                 .into_response();
         }
     }
-    let time = match TimeRange::parse_opt(p.since.as_deref(), p.until.as_deref()) {
-        Ok(r) => r,
-        Err(e) => return error_response(anyhow::Error::new(e)),
-    };
+    let flt =
+        match MemFilter::with_as_of(p.since.as_deref(), p.until.as_deref(), p.as_of.as_deref()) {
+            Ok(f) => f,
+            Err(e) => return error_response(anyhow::Error::new(e)),
+        };
+    let time = flt.time;
+    let historical = flt.historical;
     // tags 多值切分（M99）——纯字符串列表（无枚举校验，逐段 trim
     // 沿 split_multi_param 全规则）；None = 不过滤
     let tags_list = match split_multi_param(p.tags.as_deref(), "tags") {
@@ -289,6 +305,9 @@ pub(super) async fn search(
         }),
         tags: tags_list,
         time,
+        // G2 历史回看通道：as_of 折叠产物（as_of 在场 = active|conflict|
+        // archived 放宽；无 as_of = false 零漂移）
+        historical,
         // TTL 过期行检索面缺省隐身；include_expired=true
         // 显式含过期（治理/巡检——与列表端点同参数名同语义）
         include_expired: p.include_expired.unwrap_or(false),

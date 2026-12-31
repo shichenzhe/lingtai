@@ -6372,13 +6372,19 @@ async fn search_transcript_hits_wire_three_states() {
         metrics: None,
     });
 
-    // 态一：disabled（缺省）——语料在场键也不出现（响应形状零漂移）
+    // 态一：显式关（③ 后缺省 true——「关」形态改显式 false：语料在场
+    // 键也不出现）
+    lt.apply_search_tuning(SearchTuning {
+        transcript_enabled: false,
+        ..lt.search_tuning()
+    });
     let resp = get(&app, "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json_body(resp).await;
-    assert!(v.get("transcript_hits").is_none(), "disabled 键不出现：{v}");
+    assert!(v.get("transcript_hits").is_none(), "显式关键不出现：{v}");
 
-    // 态二：enabled 无匹配——键不出现
+    // 态二：开 + 无匹配——键不出现（transcript_enabled 已在态一显式
+    // 翻回 true 之前的缺省，此处补显式）
     lt.apply_search_tuning(SearchTuning {
         transcript_enabled: true,
         ..lt.search_tuning()

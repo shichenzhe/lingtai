@@ -1635,6 +1635,14 @@ impl SearchEngine {
             .into_iter()
             .filter(|m| match &f.status {
                 Some(s) => m.status == *s,
+                // historical（wire 层 as_of 折叠）：历史行放回候选
+                // （时间上界由 time 谓词链后滤收口；pending 不放）
+                None if f.historical => {
+                    matches!(
+                        m.status,
+                        MemoryStatus::Active | MemoryStatus::Conflict | MemoryStatus::Archived
+                    )
+                }
                 None => matches!(m.status, MemoryStatus::Active | MemoryStatus::Pending),
             })
             // tags 多值过滤收口点（M99）：候选集即过滤集——BM25 路

@@ -257,6 +257,83 @@ async fn hybrid_time_filter_uses_occurred_at() {
     );
 }
 
+/// G2 历史回看通道（wire 层 as_of 折叠）：`historical=true` 放宽可见
+/// 状态集为 active|conflict|archived（pending 不放），行时间上界 =
+/// `time.until`（occurred_at ≤ 时点才可见——折叠产物走既有 time 谓词
+/// 链）。默认面（historical=false）行为逐字节零漂移（conflict/archived
+/// 仍不可见）。生产 supersession 语义模拟：新值写入把旧值置 conflict。
+#[tokio::test]
+async fn hybrid_historical_as_of_widens_status_with_time_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    // 旧值行（事件时间 2024-03）→ 新值行（今日）→ 旧值置 conflict
+    let mut old = sem(None, "网关限流的旧配置值（第一版）", "personal:hjx");
+    old.occurred_at = Some("2024-03-01T00:00:00.000000000Z".into());
+    let old = lt.add(old).await.unwrap();
+    let fresh = lt
+        .add(sem(None, "网关限流的新配置值（第二版）", "personal:hjx"))
+        .await
+        .unwrap();
+    let pending = lt
+        .add(sem(None, "网关限流的待审候选（未审）", "personal:hjx"))
+        .await
+        .unwrap();
+    lt.set_status(&pending.id, MemoryStatus::Pending, "t", "test", None)
+        .await
+        .unwrap();
+    lt.set_status(&old.id, MemoryStatus::Conflict, "t", "superseded", None)
+        .await
+        .unwrap();
+
+    async fn ids(lt: &Lingtai, f: &MemFilter) -> Vec<String> {
+        let mut v: Vec<String> = lt
+            .hybrid_search("网关限流", f, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        v.sort();
+        v
+    }
+
+    // 默认面零漂移：conflict/pending 均不可见，只见新值
+    assert_eq!(
+        ids(&lt, &MemFilter::default()).await,
+        vec![fresh.id.clone()],
+        "默认面：历史行不放回"
+    );
+    // historical（无时间上界）：旧值行放回（active fresh + conflict old），
+    // pending 仍不放
+    let mut got = ids(
+        &lt,
+        &MemFilter {
+            historical: true,
+            ..MemFilter::default()
+        },
+    )
+    .await;
+    got.retain(|id| id != &pending.id);
+    assert_eq!(
+        got,
+        vec![old.id.clone(), fresh.id.clone()],
+        "historical：conflict 行放回、pending 仍不放"
+    );
+    // historical + 时间上界（as_of=2024-06）：今日写入的新值行不可见
+    // （行时间晚于时点），旧值行可见——「当时」语义
+    let f = MemFilter {
+        historical: true,
+        time: lingtai_store::backend::TimeRange::parse_opt(None, Some("2024-06-01T00:00:00Z"))
+            .unwrap(),
+        ..MemFilter::default()
+    };
+    assert_eq!(
+        ids(&lt, &f).await,
+        vec![old.id.clone()],
+        "historical + 时间上界：只见 as_of 时点已存在的行"
+    );
+}
+
 // ---- M91 T3：transcript_search 通道（开关门 / owner 隔离 / 预算尾裁） ----
 
 /// M91 T3 测试 helper：落一段 transcripts 行并进段索引（生产写入联动
@@ -294,15 +371,21 @@ async fn ingest_one_segment(
 /// limit=0 入口钳制（控制器裁定：统一收口 tantivy/PG 的 limit=0
 /// 分歧）。
 #[tokio::test]
-async fn transcript_search_off_by_default_and_on_when_enabled() {
+async fn transcript_search_off_when_disabled_and_hits_when_enabled() {
+    // ③（2026-12-31 三轮）缺省翻 true——「关」形态改为显式关（false 仍
+    // 是合法部署档：通道整体关闭、恒空）。
     let dir = tempfile::tempdir().unwrap();
     let lt = Lingtai::open(dir.path()).unwrap();
     ingest_one_segment(&lt, "o1", "s-w001", "部署采用了蓝绿发布策略").await;
+    lt.apply_search_tuning(SearchTuning {
+        transcript_enabled: false,
+        ..lt.search_tuning()
+    });
     let off = lt
         .transcript_search("蓝绿发布", "o1", 5, None)
         .await
         .unwrap();
-    assert!(off.is_empty(), "未启用时应零行为");
+    assert!(off.is_empty(), "显式关 = 通道整体关闭、恒空");
     lt.apply_search_tuning(SearchTuning {
         transcript_enabled: true,
         ..lt.search_tuning()
@@ -2815,23 +2898,28 @@ fn age_write_times(dir: &std::path::Path, id: &str, days_ago: i64) {
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let n = conn
         .execute(
-            "UPDATE memories SET created_at = ?1, modified_at = ?1 WHERE id = ?2",
+            // 三列一起拨：recency 锚点 = occurred_at 单键（① #59/#73，
+            // 2026-12-31 三轮）——拨锚列本身；created/modified 随拨保持
+            // 行时间面貌一致（访问/改写时间不进锚，拨不拨皆不影响排序）
+            "UPDATE memories SET created_at = ?1, modified_at = ?1, occurred_at = ?1 \
+             WHERE id = ?2",
             rusqlite::params![old, id],
         )
         .unwrap();
     assert_eq!(n, 1, "恰回拨这一行");
 }
 
-/// 把库里**全部**行的写入时间回拨 3650 天（recency 加成在 f32 下恰为 0.0）。
-/// 跨实例逐位比分的用例用：recency 锚点读写入时刻，两实例各在自己的墙钟
-/// 时刻落库，加成在末位上不等——回拨后因子逐位相同（不回拨约七分之一偶红）。
+/// 把库里**全部**行的业务时间回拨 3650 天（recency 加成在 f32 下恰为 0.0）。
+/// 跨实例逐位比分的用例用：recency 锚点读 occurred_at（① 单键——两实例
+/// 各在自己的墙钟时刻落库，加成在末位上不等——回拨后因子逐位相同
+///（不回拨约七分之一偶红））。
 fn age_all_write_times(dir: &std::path::Path) {
     let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
     let old = (chrono::Utc::now() - chrono::Duration::days(3650))
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let n = conn
         .execute(
-            "UPDATE memories SET created_at = ?1, modified_at = ?1",
+            "UPDATE memories SET created_at = ?1, modified_at = ?1, occurred_at = ?1",
             rusqlite::params![old],
         )
         .unwrap();
@@ -4531,12 +4619,13 @@ async fn explain_recency_missing_when_anchor_unparseable() {
         ..lt.search_tuning()
     });
     let _ = lt.get(&b_id).await.unwrap(); // 只触 B
-    // 破坏 A 的三个时间（访问时刻落库后本就为 NULL）
+    // 破坏 A 的全部时间（锚点 = occurred_at 单键，读面回落 created_at——
+    // 两列都要坏才到「锚点缺失」形态；访问时刻落库后本就为 NULL）
     let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
     let n = conn
         .execute(
-            "UPDATE memories SET created_at = 'not-a-time', modified_at = 'not-a-time',
-                last_accessed_at = NULL WHERE id = ?1",
+            "UPDATE memories SET created_at = 'not-a-time', modified_at = 'not-a-time', \
+                occurred_at = 'not-a-time', last_accessed_at = NULL WHERE id = ?1",
             rusqlite::params![a_id],
         )
         .unwrap();

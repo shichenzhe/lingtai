@@ -85,6 +85,7 @@ fn search(scope: Option<&str>) -> Parameters<MemorySearchParams> {
         scope: scope.map(Into::into),
         since: None,
         until: None,
+        as_of: None,
     })
 }
 

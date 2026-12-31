@@ -259,12 +259,32 @@ impl Indexer {
         };
         // status 规则：conflict/archived 对任何查询不可见（显式过滤也返回空）；
         // pending 默认不可见（R-B15-1：审批真正拦截内容生效），显式
-        // status=Pending 查询可见（review/CLI 管理面）。
+        // status=Pending 查询可见（review/CLI 管理面）；未指定且
+        // historical（wire 层 as_of 历史回看折叠，G2 通道）→ active OR
+        // conflict OR archived——历史行按行时间上界（time.until）放回，
+        // pending 仍不放（未审内容不因历史回看泄漏）。
         let status_query: Box<dyn Query> = match &f.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => {
                 Box::new(self.term_query(self.status_field, s.as_str()))
             }
             Some(_) => return Ok(Vec::new()),
+            None if f.historical => Box::new(BooleanQuery::new(vec![
+                (
+                    Occur::Should,
+                    Box::new(self.term_query(self.status_field, MemoryStatus::Active.as_str()))
+                        as Box<dyn Query>,
+                ),
+                (
+                    Occur::Should,
+                    Box::new(self.term_query(self.status_field, MemoryStatus::Conflict.as_str()))
+                        as Box<dyn Query>,
+                ),
+                (
+                    Occur::Should,
+                    Box::new(self.term_query(self.status_field, MemoryStatus::Archived.as_str()))
+                        as Box<dyn Query>,
+                ),
+            ])),
             None => Box::new(self.term_query(self.status_field, MemoryStatus::Active.as_str())),
         };
 
@@ -900,6 +920,63 @@ mod tests {
         // 显式 filter status=Conflict 同样不可见。
         let f = MemFilter {
             status: Some(MemoryStatus::Conflict),
+            ..MemFilter::default()
+        };
+        assert!(ix.search("记忆", &f, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn historical_widens_status_pending_still_hidden() {
+        // G2 历史回看通道（wire 层 as_of 折叠）：historical=true 的
+        // status 放宽在 tantivy 层——conflict/archived 放回、pending 仍
+        // 不放（未审内容不因历史回看泄漏）；historical=false 零漂移。
+        let mems = [
+            m(
+                "a1",
+                "灵台负责让记忆与上下文清明有序",
+                MemoryType::Semantic,
+                MemoryStatus::Active,
+            ),
+            m(
+                "b2",
+                "部署 Jenkins 流水线时先装 agent",
+                MemoryType::Episodic,
+                MemoryStatus::Pending,
+            ),
+            m(
+                "c3",
+                "记忆冲突被新值取代的条目",
+                MemoryType::Semantic,
+                MemoryStatus::Conflict,
+            ),
+            m(
+                "d4",
+                "已归档的历史记忆条目",
+                MemoryType::Semantic,
+                MemoryStatus::Archived,
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::create(dir.path()).unwrap();
+        ix.rebuild(&mems).unwrap();
+
+        // 默认面零漂移：只有 a1。
+        let f = MemFilter::default();
+        assert_eq!(ids(&ix.search("记忆", &f, 10).unwrap()), vec!["a1"]);
+        // historical：a1 + c3 + d4（b2 pending 仍不放）。
+        let f = MemFilter {
+            historical: true,
+            ..MemFilter::default()
+        };
+        let hits = ix.search("记忆", &f, 10).unwrap();
+        let mut got = ids(&hits);
+        got.sort_unstable();
+        assert_eq!(got, vec!["a1", "c3", "d4"]);
+        // 显式 status 优先于 historical（显式 Conflict 依旧空手——
+        // 「显式过滤也返回空」的既有契约不被放宽分支覆盖）。
+        let f = MemFilter {
+            status: Some(MemoryStatus::Conflict),
+            historical: true,
             ..MemFilter::default()
         };
         assert!(ix.search("记忆", &f, 10).unwrap().is_empty());

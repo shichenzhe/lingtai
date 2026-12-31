@@ -2845,13 +2845,14 @@ async fn rest_backend_search_as_since_until_passthrough() {
             Some("2026-01-01T00:00:00Z"),
             Some("2026-02-01T00:00:00Z"),
             None,
+            None,
         )
         .await
         .unwrap();
     assert_eq!(out.hits.len(), 1);
     // None 形态两键缺席
     let out = b
-        .search_as("x", None, None, None, None, None, None)
+        .search_as("x", None, None, None, None, None, None, None)
         .await
         .unwrap();
     assert!(out.hits.is_empty());

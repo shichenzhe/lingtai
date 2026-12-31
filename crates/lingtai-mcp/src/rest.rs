@@ -494,7 +494,7 @@ impl RestBackend {
         limit: usize,
     ) -> std::result::Result<Vec<MemoryDto>, SearchError> {
         Ok(self
-            .search_fetch_graded(query, type_, scope, None, None, limit)
+            .search_fetch_graded(query, type_, scope, None, None, None, limit)
             .await?
             .hits)
     }
@@ -509,7 +509,7 @@ impl RestBackend {
         until: &str,
     ) -> std::result::Result<Vec<MemoryDto>, SearchError> {
         Ok(self
-            .search_fetch_graded(query, None, None, None, Some(until), limit)
+            .search_fetch_graded(query, None, None, None, Some(until), None, limit)
             .await?
             .hits)
     }
@@ -528,7 +528,7 @@ impl RestBackend {
         limit: usize,
     ) -> std::result::Result<(Vec<MemoryDto>, Vec<TranscriptHitDto>), SearchError> {
         let resp = self
-            .search_fetch_graded(query, type_, scope, None, None, limit)
+            .search_fetch_graded(query, type_, scope, None, None, None, limit)
             .await?;
         Ok((resp.hits, resp.transcript_hits))
     }
@@ -537,6 +537,7 @@ impl RestBackend {
     /// 完整响应（`hits` + additive `graph_hits`——键缺席解码为
     /// 空集，旧服务端零破坏）。`since`/`until`（M99）非 None 时
     /// append 到 query（serve 端校验——非法 400 原样上抛）。
+    #[allow(clippy::too_many_arguments)] // as_of 一参超 7 上限（G2 通道；仓库既有口径）
     async fn search_fetch_graded(
         &self,
         query: &str,
@@ -544,6 +545,7 @@ impl RestBackend {
         scope: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        as_of: Option<&str>,
         limit: usize,
     ) -> std::result::Result<SearchResponse, SearchError> {
         let mut url = self
@@ -565,6 +567,10 @@ impl RestBackend {
             }
             if let Some(v) = until {
                 q.append_pair("until", v);
+            }
+            // G2 历史回看通道：as_of 透传（与 since/until 互斥在 serve 端 400）
+            if let Some(v) = as_of {
+                q.append_pair("as_of", v);
             }
             q.append_pair("limit", &limit.max(1).to_string());
         }
@@ -754,7 +760,15 @@ impl MemoryBackend for RestBackend {
         // transcript_hits 同款中继（serve 已渲染——snippet 直通
         // 不重渲染；空集 → 键缺席）。
         let resp = self
-            .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), None, None, 20)
+            .search_fetch_graded(
+                query,
+                type_.as_deref(),
+                scope.as_deref(),
+                None,
+                None,
+                None,
+                20,
+            )
             .await
             .map_err(Into::<anyhow::Error>::into)?;
         Ok(MemorySearchResponse {
@@ -780,10 +794,19 @@ impl MemoryBackend for RestBackend {
         _owner: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        as_of: Option<&str>,
         _view: Option<&ScopeView>,
     ) -> Result<MemorySearchResponse> {
         let resp = self
-            .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), since, until, 20)
+            .search_fetch_graded(
+                query,
+                type_.as_deref(),
+                scope.as_deref(),
+                since,
+                until,
+                as_of,
+                20,
+            )
             .await
             .map_err(Into::<anyhow::Error>::into)?;
         Ok(MemorySearchResponse {

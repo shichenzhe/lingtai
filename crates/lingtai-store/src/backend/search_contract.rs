@@ -108,12 +108,55 @@ pub struct MemFilter {
     /// [`Lingtai::hybrid_search_inner`]）；true 显式含过期（治理/巡检）。
     /// 既有构造点缺省 false：存量库全 NULL 谓词恒过，行为零漂移。
     pub include_expired: bool,
+    /// 历史回看标志（wire 层 `as_of` 参数折叠产物，见
+    /// [`MemFilter::with_as_of`]）：true = 检索可见状态集放宽为
+    /// active|conflict|archived（pending 不放——未审内容不因历史回看
+    /// 泄漏），行时间上界走 `time.until`（wire 层折叠为 as_of 时点）。
+    /// 缺省 false = 既有可见性逐字节零漂移。业界对标：Graphiti
+    /// SearchFilters 的 valid_at/invalid_at 显式区间过滤、单条 GET
+    /// `?at=` 的检索面同型（默认面不动，显式参数进历史）。
+    pub historical: bool,
 }
 
 impl MemFilter {
+    /// wire 层折叠单点（REST `/api/search` 与 MCP memory_search 共用）：
+    /// `as_of`（RFC3339 带时区）给历史回看检索——时间效果折叠为
+    /// `time.until`（行 occurred_at，缺值回落 created_at，≤ 时点才可见；
+    /// 下推与后滤全链复用 [`TimeRange`] 既有消费面），状态效果 =
+    /// `historical`（三通道 status 规则的放宽分支）。`as_of` 与
+    /// `since`/`until` 并存 → `Invalid`（一个参数一个语义，不造组合
+    /// 矩阵）。不带 `as_of` 时与 [`TimeRange::parse_opt`] 逐字节同语义。
+    pub fn with_as_of(
+        since: Option<&str>,
+        until: Option<&str>,
+        as_of: Option<&str>,
+    ) -> Result<Self, CoreError> {
+        let mut f = MemFilter::default();
+        match as_of {
+            Some(a) => {
+                if since.is_some() || until.is_some() {
+                    return Err(CoreError::Invalid(
+                        "as_of is mutually exclusive with since/until".into(),
+                    ));
+                }
+                f.time = Some(TimeRange {
+                    since: None,
+                    until: Some(normalize_bound("as_of", a)?),
+                });
+                f.historical = true;
+            }
+            None => {
+                f.time = TimeRange::parse_opt(since, until)?;
+            }
+        }
+        Ok(f)
+    }
+
     /// MemFilter → KNN pre-filter：status 归一为可见状态集——
     /// 显式 active/pending → 单状态；未指定 → {active}（R-B15-1：
     /// pending 默认不可见——审批拦截内容生效，管理面走显式查询）；
+    /// 未指定且 `historical`（as_of 历史回看）→ {active, conflict,
+    /// archived}（历史行按行时间上界放回——G2 通道，pending 仍不放）；
     /// conflict/archived → 空集（对任何检索不可见，与 [`Indexer::search`]
     /// 的状态规则同口径，归一在门面 hybrid_search 的 early-return 之后
     /// 属双保险）。type/scope 原样透传（列表形态，OR 语义由
@@ -125,6 +168,11 @@ impl MemFilter {
         let statuses = match &self.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => vec![s.clone()],
             Some(_) => Vec::new(),
+            None if self.historical => vec![
+                MemoryStatus::Active,
+                MemoryStatus::Conflict,
+                MemoryStatus::Archived,
+            ],
             None => vec![MemoryStatus::Active],
         };
         crate::backend::KnnFilter {

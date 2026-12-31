@@ -381,6 +381,7 @@ pub trait MemoryBackend: Send + Sync {
         owner: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        as_of: Option<&str>,
         view: Option<&ScopeView>,
     ) -> anyhow::Result<MemorySearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
@@ -796,6 +797,14 @@ struct MemorySearchParams {
     /// = 不过滤；非法/无时区 = invalid_params。
     #[serde(default)]
     until: Option<String>,
+    /// 历史回看时点（RFC3339 **带时区**；G2 通道）——历史检索：可见集
+    /// 放宽为 active|conflict|archived（pending 不放），且只回行时间
+    /// （occurred_at，缺值回落 created_at）≤ 该时点的行。与
+    /// since/until 互斥（同时给 = invalid_params）。回答「当时 / as of
+    /// <某时刻>」类问题时带上它；不带 = 只搜当前有效记忆（默认面
+    /// 零变化）。非法/无时区 = invalid_params。
+    #[serde(default)]
+    as_of: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -919,6 +928,7 @@ impl MemServer {
                 t_owner.as_deref(),
                 p.since.as_deref(),
                 p.until.as_deref(),
+                p.as_of.as_deref(),
                 guard.scope_view().as_ref(),
             )
             .await

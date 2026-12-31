@@ -3495,15 +3495,20 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
     let rec = ingest_segment(&lt, "default", "conv-1-w001", "昨天聊了蓝绿发布的灰度策略").await;
 
-    // 态一：disabled（缺省）——键缺席
+    // 态一：显式关（③ 后缺省 true——「关」形态改显式 false，仍是合法
+    // 部署档：通道整体关闭、键缺席）
+    lt.apply_search_tuning(lingtai_search::engine::SearchTuning {
+        transcript_enabled: false,
+        ..lt.search_tuning()
+    });
     let out = b.search("蓝绿发布", None, None).await.unwrap();
     assert!(out.hits.is_empty());
     assert!(
         out.transcript_hits.is_none(),
-        "disabled 恒空（键缺席语义，零漂移）"
+        "显式关 = 通道整体关闭（键缺席语义）"
     );
 
-    // 态二：enabled 有命中——渲染产物 + 结构化字段原值
+    // 态二：开（缺省即 true，显式写明形态）有命中——渲染产物 + 结构化字段原值
     lt.apply_search_tuning(lingtai_search::engine::SearchTuning {
         transcript_enabled: true,
         ..lt.search_tuning()
@@ -3614,7 +3619,16 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 
     // 会话身份 alice：只命中 alice 段
     let out = b
-        .search_as("蓝绿发布", None, None, Some("alice"), None, None, None)
+        .search_as(
+            "蓝绿发布",
+            None,
+            None,
+            Some("alice"),
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let th = out.transcript_hits.as_ref().expect("alice 段应命中");
@@ -3623,7 +3637,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 
     // 他人段域（bob）：零命中键缺席（owner 等值隔离）
     let out = b
-        .search_as("蓝绿发布", None, None, Some("bob"), None, None, None)
+        .search_as("蓝绿发布", None, None, Some("bob"), None, None, None, None)
         .await
         .unwrap();
     assert!(
@@ -3633,7 +3647,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 
     // 缺省 None：回落配置 trusted-operator（default）
     let out = b
-        .search_as("蓝绿发布", None, None, None, None, None, None)
+        .search_as("蓝绿发布", None, None, None, None, None, None, None)
         .await
         .unwrap();
     let th = out.transcript_hits.as_ref().expect("配置 owner 段应命中");

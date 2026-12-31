@@ -29,7 +29,6 @@ use lingtai_types::model::{
     ProposalPatch, reserved_pointer, reserved_pointer_msg,
 };
 use lingtai_types::pointer::PointerResolution;
-use lingtai_types::query::TimeRange;
 
 use crate::{
     GraphHitDto, HANDOFF_ACTIVE, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemIdentity,
@@ -508,7 +507,7 @@ impl MemoryBackend for DirectBackend {
         // 现状语义单点收口在 search_as 覆写，两法不异化——
         // propose_edit → propose_edit_as 同款先例；时间键 M99
         // 仅 memory_search 工具面，search 面 None 不过滤零漂移）
-        self.search_as(query, type_, scope, None, None, None, None)
+        self.search_as(query, type_, scope, None, None, None, None, None)
             .await
     }
 
@@ -533,14 +532,19 @@ impl MemoryBackend for DirectBackend {
         owner: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        as_of: Option<&str>,
         view: Option<&ScopeView>,
     ) -> Result<MemorySearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
-        let time = TimeRange::parse_opt(since, until).map_err(|e| {
+        // wire 折叠单点（G2 历史回看通道）：as_of 与 since/until 互斥 +
+        // 时间效果折叠 time.until + 状态效果 historical——与 REST
+        // handler 同用 [`MemFilter::with_as_of`]（错误语义同源）。
+        let flt = MemFilter::with_as_of(since, until, as_of).map_err(|e| {
             anyhow::Error::new(CoreError::Invalid(format!(
-                "parameter since/until invalid: {e}"
+                "parameter since/until/as_of invalid: {e}"
             )))
         })?;
+        let historical = flt.historical;
         // MemFilter type_/scope 列表化——MCP wire 冻结单值，
         // 构造点机械 vec 化（vec![单值] 与旧单值同语义，行为零漂移）。
         // graph_hits 锚定仍吃原始 scope 参数（单值 raw 串）。
@@ -556,11 +560,12 @@ impl MemoryBackend for DirectBackend {
             // 原文 REST 面；not_* 同口径），恒 None
             tags: None,
             // M99 解冻：since/until additive 时间键（非法 → 上方
-            // invalid_params；均 None = 不过滤零漂移）
-            time,
+            // invalid_params；均 None = 不过滤零漂移）；G2：as_of 折叠产物
+            time: flt.time,
             // TTL 过期行检索面缺省隐身（false——与 REST
             // /api/search 缺省同口径；wire 不加开关键，治理面走 REST）
             include_expired: false,
+            historical,
         };
         // memory_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
         // embedder 时等价 BM25）。门面内部的同步短调用按 brief 约定内联。

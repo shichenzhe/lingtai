@@ -639,6 +639,7 @@ mod m76_direct_clamp_tests {
                 scope: scope.map(Into::into),
                 since: None,
                 until: None,
+                as_of: None,
             })
         };
         // 缺省 → 跨库 + 行级可见性：本人库与本人项目库，他人库隐身
@@ -687,6 +688,7 @@ mod m76_direct_clamp_tests {
                 scope: None,
                 since: since.map(Into::into),
                 until: until.map(Into::into),
+                as_of: None,
             })
         };
         // 零漂移锚：不传 → 全量 2 行
