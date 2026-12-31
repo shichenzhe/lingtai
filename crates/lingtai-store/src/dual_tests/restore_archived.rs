@@ -25,9 +25,15 @@ async fn archived_row(b: &dyn StoreBackend) -> Memory {
     let mut seed = nm("恢复转移的夹具正文：第一版");
     seed.status = MemoryStatus::Active;
     let m = b.add_memory(&seed).await.unwrap();
-    b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .unwrap();
+    b.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .unwrap();
     m
 }
 
@@ -362,7 +368,7 @@ async fn restore_reports_whether_the_row_has_a_vector_and_leaves_it_alone_across
             "[{name}] 回到 active"
         );
         // 再归档一次再恢复（离开归档态只有恢复与回滚两个正门）：仍如实
-        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档")
+        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档", None)
             .await
             .unwrap();
         let out = b
@@ -402,7 +408,7 @@ async fn an_archived_pending_proposal_row_restores_to_pending_with_its_pointer_a
             .propose_memory_edit(&t.id, &patch_of("恢复转移的夹具：被驳回的提案正文"))
             .await
             .unwrap();
-        b.set_status(&p.id, MemoryStatus::Archived, "human:rev", "驳回")
+        b.set_status(&p.id, MemoryStatus::Archived, "human:rev", "驳回", None)
             .await
             .unwrap();
         assert_eq!(
@@ -440,12 +446,18 @@ async fn an_archived_conflict_row_restores_to_conflict_across_backends() {
         let mut seed = nm("恢复转移的夹具：conflict 行的正文");
         seed.status = MemoryStatus::Active;
         let m = b.add_memory(&seed).await.unwrap();
-        b.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+        b.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾", None)
             .await
             .unwrap();
-        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-            .await
-            .unwrap();
+        b.set_status(
+            &m.id,
+            MemoryStatus::Archived,
+            "human:alice",
+            "人工归档",
+            None,
+        )
+        .await
+        .unwrap();
 
         let out = b.restore_archived(&m.id, "human:bob", None).await.unwrap();
 
@@ -733,7 +745,7 @@ async fn a_stale_latest_version_takes_the_restore_down_across_backends() {
         );
 
         // 再归档一次（链上五条）：刚才的期望值现在过期；链为空时声明的 0 也过期（最新是 4）
-        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档")
+        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档", None)
             .await
             .unwrap();
         for stale in [4, 0] {

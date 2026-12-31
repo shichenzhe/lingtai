@@ -22,7 +22,7 @@ use anyhow::Result;
 use lingtai_identity::{AuthContext, ScopeGuard};
 use lingtai_memory::Lingtai;
 use lingtai_search::index::MemFilter;
-use lingtai_store::backend::{Event, MemoryOrder, ScopeView, SearchHit};
+use lingtai_store::backend::{Event, MemoryOrder, Role, ScopeView, SearchHit};
 use lingtai_store::tpointer_store::resolve_pointer;
 use lingtai_types::model::{
     CoreError, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
@@ -205,7 +205,15 @@ impl DirectBackend {
     /// 提案族（edit / deprecate）的取目标门：静默读 → not found → owner 自查门 → 响读
     /// → 按响读到的现 scope 复判（有权限的提案请求触目标行一次，行为不变；目标在
     /// 两次读之间被删，由门面自己的静默读答 not found）——被拒的请求不触目标行 recency。
-    async fn gated_target(&self, target_id: &str, operator: Option<&str>) -> Result<()> {
+    /// `guard = Some(非特权身份的授权门)` 时复判含角色门（#65：此前只复判 owner 门，
+    /// 行迁 scope 的窄窗里直连落提案而 REST `row_for_write` 会拒）；None = 信任态
+    /// 直过（超管/无身份——与工具层 `ensure_identity_row` 直过分支同源）。
+    async fn gated_target(
+        &self,
+        target_id: &str,
+        operator: Option<&str>,
+        guard: Option<&ScopeGuard>,
+    ) -> Result<()> {
         let target = self
             .lt
             .store
@@ -215,8 +223,11 @@ impl DirectBackend {
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
         if let Some(m) = self.lt.get(target_id).await? {
             // 门面的 propose 不带 operator 守卫：行在两次读之间被迁 scope 时，
-            // 这里是直连提案路径上唯一会再判一次的地方
+            // 这里是直连提案路径上唯一会再判一次的地方（owner 门 + #65 的角色门）
             self.ensure_operator_scope(target_id, &m.scope, operator)?;
+            if let Some(guard) = guard {
+                crate::access::authorize_row(guard, target_id, &m.scope, Role::Writer)?;
+            }
         }
         Ok(())
     }
@@ -781,21 +792,23 @@ impl MemoryBackend for DirectBackend {
 
     /// edit 提案：门面 reviewed 单点（本人库且自动审开启时同调用内应用
     /// 并返回目标行，否则返回 pending 提案行）。DRY 委托
-    /// [`Self::propose_edit_as`] 的 `None` 形态（配置 owner 现状）。
+    /// [`Self::propose_edit_as`] 的 `None` 形态（配置 owner 现状、信任态）。
     async fn propose_edit(&self, target_id: &str, patch: ProposalPatch) -> Result<MemoryDto> {
-        self.propose_edit_as(target_id, patch, None).await
+        self.propose_edit_as(target_id, patch, None, None).await
     }
 
     /// 身份感知 edit 提案：静默读 → not found → owner 自查门（`operator`
-    /// 在场按会话身份判，缺省按配置 owner）→ 响读（[`Self::gated_target`]）
-    /// → 门面 reviewed 单点；actor 记 operator 或 "agent"。
+    /// 在场按会话身份判，缺省按配置 owner）→ 响读（[`Self::gated_target`]，
+    /// `guard` 在场时按现 scope 复判角色门——#65）→ 门面 reviewed 单点；
+    /// actor 记 operator 或 "agent"。
     async fn propose_edit_as(
         &self,
         target_id: &str,
         patch: ProposalPatch,
         operator: Option<&str>,
+        guard: Option<&ScopeGuard>,
     ) -> Result<MemoryDto> {
-        self.gated_target(target_id, operator).await?;
+        self.gated_target(target_id, operator, guard).await?;
         // actor 身份联动——operator 在场记会话用户名（提案审计可追），
         // 缺省 "agent"
         let m = self
@@ -813,7 +826,8 @@ impl MemoryBackend for DirectBackend {
     /// deprecate 提案：门序同 [`Self::propose_edit`]，reason 兼提案 body；
     /// DRY 委托 [`Self::propose_deprecate_as`] 的 `None` 形态。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> Result<MemoryDto> {
-        self.propose_deprecate_as(target_id, reason, None).await
+        self.propose_deprecate_as(target_id, reason, None, None)
+            .await
     }
 
     /// 身份感知 deprecate 提案：门序与 operator 语义同
@@ -823,8 +837,9 @@ impl MemoryBackend for DirectBackend {
         target_id: &str,
         reason: &str,
         operator: Option<&str>,
+        guard: Option<&ScopeGuard>,
     ) -> Result<MemoryDto> {
-        self.gated_target(target_id, operator).await?;
+        self.gated_target(target_id, operator, guard).await?;
         let m = self
             .lt
             .propose_deprecate_reviewed(target_id, reason, operator.unwrap_or("agent"))

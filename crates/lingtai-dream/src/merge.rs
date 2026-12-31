@@ -304,7 +304,7 @@ pub async fn merge_pass(
                 // 门面 set_status：store 落定后同步索引，archived
                 // 即时对检索不可见；旧行快照进版本链可回滚，reason 落款即
                 // 翻案防重判的判重锚
-                lt.set_status(&earlier.id, MemoryStatus::Archived, "dream", &reason)
+                lt.set_status(&earlier.id, MemoryStatus::Archived, "dream", &reason, None)
                     .await?;
                 archived.insert(earlier.id.clone());
                 tracing::debug!(memory_id = %earlier.id, keep = %later.id,

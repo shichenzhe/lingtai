@@ -37,6 +37,7 @@ async fn direct_search_hit_access_time_is_written_back_asynchronously() {
         MemoryStatus::Active,
         "tester",
         "search_recency fixture",
+        None,
     )
     .await
     .unwrap();

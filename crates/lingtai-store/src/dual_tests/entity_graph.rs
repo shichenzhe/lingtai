@@ -21,7 +21,7 @@ async fn missing_entities_return_none_or_err() {
             "[{name}]"
         );
         assert!(
-            b.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
+            b.set_status("nope", MemoryStatus::Active, "human:hjx", "r", None)
                 .await
                 .is_err(),
             "[{name}]"

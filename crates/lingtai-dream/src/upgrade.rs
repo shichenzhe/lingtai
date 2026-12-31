@@ -425,7 +425,7 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
                 continue;
             }
             let reason = format!("{ARCHIVE_REASON_PREFIX}{}", sem.id);
-            lt.set_status(id, MemoryStatus::Archived, "dream", &reason)
+            lt.set_status(id, MemoryStatus::Archived, "dream", &reason, None)
                 .await?;
             status_by_id.insert(
                 id.to_string(),

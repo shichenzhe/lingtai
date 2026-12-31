@@ -943,6 +943,7 @@ async fn direct_source_view_lte_resolves_archived_original() {
             MemoryStatus::Archived,
             "dream",
             "upgrade cluster archived",
+            None,
         )
         .await
         .unwrap();
@@ -1281,6 +1282,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         status: lingtai_types::model::MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<lingtai_types::model::Memory> {
         lingtai_store::backend::StoreBackend::set_status(
             self.inner.as_ref(),
@@ -1288,6 +1290,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
             status,
             actor,
             reason,
+            expected_scope,
         )
         .await
     }
@@ -3097,7 +3100,7 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
     assert_eq!(e.status, "active", "目标行状态如实透出");
 
     // 6) lt.set_status 批准（提案批准流门面单点）→ get 得目标新内容
-    lt.set_status(&dto.id, MemoryStatus::Active, "operator", "批准修正")
+    lt.set_status(&dto.id, MemoryStatus::Active, "operator", "批准修正", None)
         .await
         .unwrap();
     let applied = b.get(&mine.id).await.unwrap().unwrap();
@@ -3170,7 +3173,7 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
     );
 
     // set_status 批准 → 目标置 conflict（提案行归档）
-    lt.set_status(&dto.id, MemoryStatus::Active, "operator", "批准废弃")
+    lt.set_status(&dto.id, MemoryStatus::Active, "operator", "批准废弃", None)
         .await
         .unwrap();
     let target = b.get(&mine.id).await.unwrap().unwrap();
@@ -3210,7 +3213,7 @@ async fn direct_proposing_against_a_revived_applied_proposal_names_the_way_out()
         )
         .await
         .unwrap();
-    lt.set_status(&p.id, MemoryStatus::Active, "operator", "批准修正")
+    lt.set_status(&p.id, MemoryStatus::Active, "operator", "批准修正", None)
         .await
         .unwrap();
     let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
@@ -4944,7 +4947,7 @@ async fn propose_as_owner_gate_rejection_does_not_touch_target() {
         .await
         .unwrap();
     let err = b
-        .propose_edit_as(&target.id, patch(), Some("bob"))
+        .propose_edit_as(&target.id, patch(), Some("bob"), None)
         .await
         .unwrap_err();
     assert!(
@@ -4952,7 +4955,7 @@ async fn propose_as_owner_gate_rejection_does_not_touch_target() {
         "{err:#}"
     );
     let err = b
-        .propose_deprecate_as(&target.id, "bob 的废弃理由。", Some("bob"))
+        .propose_deprecate_as(&target.id, "bob 的废弃理由。", Some("bob"), None)
         .await
         .unwrap_err();
     assert!(
@@ -4977,7 +4980,7 @@ async fn propose_as_owner_gate_rejection_does_not_touch_target() {
         .await
         .unwrap();
     let prop = b
-        .propose_edit_as(&own_edit.id, patch(), Some("bob"))
+        .propose_edit_as(&own_edit.id, patch(), Some("bob"), None)
         .await
         .unwrap();
     assert_eq!(prop.status, "pending", "本人行提案照常落");
@@ -4996,7 +4999,7 @@ async fn propose_as_owner_gate_rejection_does_not_touch_target() {
         .await
         .unwrap();
     let prop = b
-        .propose_deprecate_as(&own_deprecate.id, "bob 的废弃理由。", Some("bob"))
+        .propose_deprecate_as(&own_deprecate.id, "bob 的废弃理由。", Some("bob"), None)
         .await
         .unwrap();
     assert_eq!(prop.status, "pending", "本人行废弃提案照常落");

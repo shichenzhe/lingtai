@@ -123,17 +123,27 @@ impl SqliteStore {
     ///
     /// archived 守卫同 [`SqliteStore::update_memory`] 下沉 WHERE（T-C4）：简化状态机
     /// "仅 archived→其他一律拒绝"在写点原子判定（离开归档态走 rollback 或 restore_archived）。
+    /// `expected_scope` 前置条件在快照（连接互斥临界域）之后判：不符 `Stale` 零写——
+    /// 行在此期间被迁 scope 时调用方的判权已失效。
     pub(crate) fn set_status(
         &self,
         id: &str,
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<Memory> {
         let now = now_rfc3339();
         let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        snapshot_old_version(&tx, id, actor, reason, &now)?;
+        let snapshotted = snapshot_old_version(&tx, id, actor, reason, &now)?;
+        if let Some(expected) = expected_scope
+            && snapshotted.memory.scope != expected
+        {
+            return Err(
+                CoreError::Stale(stale_scope_msg(id, expected, &snapshotted.memory.scope)).into(),
+            );
+        }
         let n = tx.execute(
             "UPDATE memories SET status = ?1, modified_at = ?2 \
              WHERE id = ?3 AND NOT (status = 'archived' AND ?1 != 'archived')",
@@ -1215,6 +1225,16 @@ pub(crate) fn not_archived_msg(id: &str, status: &str) -> String {
 pub(crate) fn stale_proposal_msg(proposal_id: &str, expected: i64, actual: i64) -> String {
     format!(
         "proposal {proposal_id} changed since review: latest version is {actual}, expected {expected}"
+    )
+}
+
+/// 状态翻转的 scope 前置条件判负文案（REST 409 body）：调用方判权时读到的 scope 与
+/// 行锁下的现 scope 不符——两个值都给、说明什么都没发生，调用方重读重判。pub(crate)：
+/// pg 复用同一文案。
+pub(crate) fn stale_scope_msg(id: &str, expected: &str, actual: &str) -> String {
+    format!(
+        "memory {id} moved on since it was read: scope is now {actual}, expected {expected}; \
+         nothing was changed"
     )
 }
 

@@ -1911,7 +1911,7 @@ async fn pgsearch_facade_search_via_engine_tantivy_untouched() {
     );
     assert!(!hits[0].snippet.is_empty(), "snippet 兜底非空（正文摘要）");
     // facade set_status → 引擎通道即时不可见
-    lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+    lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾", None)
         .await
         .unwrap();
     let hits = lt
@@ -2009,12 +2009,18 @@ async fn rollback_event_shape_is_equivalent_across_backends() {
             .await
             .unwrap();
         // v1 = 建行时的 pending 行、v2 = active 行
-        lt.set_status(&m.id, MemoryStatus::Active, "human:alice", "批准")
+        lt.set_status(&m.id, MemoryStatus::Active, "human:alice", "批准", None)
             .await
             .unwrap();
-        lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-            .await
-            .unwrap();
+        lt.set_status(
+            &m.id,
+            MemoryStatus::Archived,
+            "human:alice",
+            "人工归档",
+            None,
+        )
+        .await
+        .unwrap();
         async fn count(b: &Arc<dyn StoreBackend>, kind: &str) -> usize {
             b.list_events_by_kind(kind, 10).await.unwrap().len()
         }

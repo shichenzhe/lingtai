@@ -428,7 +428,7 @@ pub async fn cross_check(
             // 新代旧：旧条版本链快照后归档（软删可回滚），落款指向新条
             let reason = format!("{REASON_PREFIX}superseded by {}", new.id);
             if let Err(e) = lt
-                .set_status(old_id, MemoryStatus::Archived, "dream", &reason)
+                .set_status(old_id, MemoryStatus::Archived, "dream", &reason, None)
                 .await
             {
                 tracing::warn!(memory_id = %new.id, old_id = %old_id, error = %e,
@@ -533,7 +533,7 @@ async fn act_new_suspect(
         None => format!("{REASON_PREFIX}suspected contradiction, needs human review"),
     };
     if let Err(e) = lt
-        .set_status(&new.id, MemoryStatus::Conflict, "dream", &reason)
+        .set_status(&new.id, MemoryStatus::Conflict, "dream", &reason, None)
         .await
     {
         tracing::warn!(memory_id = %new.id, error = %e,

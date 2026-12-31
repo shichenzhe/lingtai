@@ -57,8 +57,23 @@ pub(super) async fn restore(
     let lt = Arc::clone(&st.lt);
     // 鉴权门与判定次序照回滚处理函数：预取走无副作用读；缺 id 的 404 由服务层给，排在
     // 请求体解析之后；越权者拿 403（请求体形态差异不另开响应面）
-    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Admin) {
-        Ok(Some(d)) => return d.rest(),
+    let quiet = lt.store.get_memory_quiet(&id).await;
+    let quiet_scope = match &quiet {
+        Ok(Some(m)) => Some(m.scope.clone()),
+        _ => None,
+    };
+    match prefetch_denied(quiet, &guard, Role::Admin) {
+        Ok(Some(d)) => {
+            super::memories::audit_status_denied(
+                &lt,
+                "restore",
+                &id,
+                &actor,
+                quiet_scope.as_deref(),
+            )
+            .await;
+            return d.rest();
+        }
         Ok(None) => {}
         Err(e) => return error_response(e),
     }

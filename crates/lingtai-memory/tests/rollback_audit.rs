@@ -43,9 +43,15 @@ async fn rollback_emits_one_rolled_back_event_with_four_keys() {
     let dir = tempdir();
     let lt = Lingtai::open(dir.path()).unwrap();
     let m = active(&lt).await;
-    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .unwrap();
 
     // 恢复：回滚到 v1（归档前的 active 快照）
     let out = lt.rollback(&m.id, 1, "human:bob").await.unwrap();
@@ -72,9 +78,15 @@ async fn rollback_emits_one_rolled_back_event_with_four_keys() {
 
     // → conflict 再回滚（v1 快照仍是归档前的 active 行）：from 取事务内被
     // 快照的旧行状态，不是写死的「归档」
-    lt.set_status(&m.id, MemoryStatus::Conflict, "human:alice", "发现矛盾")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Conflict,
+        "human:alice",
+        "发现矛盾",
+        None,
+    )
+    .await
+    .unwrap();
     lt.rollback(&m.id, 1, "human:carol").await.unwrap();
     let evs = rolled_back_events(&lt).await;
     assert_eq!(evs.len(), 2, "两次回滚两条事件（实得 {}）", evs.len());
@@ -112,9 +124,15 @@ async fn failed_rollback_leaves_no_event_and_a_rollback_never_touches_recency() 
     );
     assert!(rolled_back_events(&lt).await.is_empty(), "回滚失败不落事件");
 
-    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .unwrap();
     let before = lt.store.get_memory_quiet(&m.id).await.unwrap().unwrap();
     assert_eq!(before.last_accessed_at, None, "夹具前提：还没被访问过");
     lt.rollback(&m.id, 1, "human:bob").await.unwrap();
@@ -149,12 +167,18 @@ async fn rollback_toward_pending_and_archived_snapshots_emits_no_status_events()
     };
     let m = lt.add(seed).await.unwrap();
     // v1 = 建行时的 pending 行、v2 = active 行
-    lt.set_status(&m.id, MemoryStatus::Active, "human:alice", "批准")
+    lt.set_status(&m.id, MemoryStatus::Active, "human:alice", "批准", None)
         .await
         .unwrap();
-    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .unwrap();
     async fn status_events(lt: &Lingtai, kind: &str) -> usize {
         lt.store.list_events_by_kind(kind, 10).await.unwrap().len()
     }

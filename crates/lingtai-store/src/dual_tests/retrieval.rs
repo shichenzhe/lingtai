@@ -1261,19 +1261,19 @@ async fn pgsearch_bm25_update_delete_immediate_visibility() {
     assert_eq!(pending_ids, vec![m.id.clone()], "pending 显式可查");
 
     // pending → active：仍命中（UPDATE 后即时）
-    pgs.set_status(&m.id, MemoryStatus::Active, "human:hjx", "批准")
+    pgs.set_status(&m.id, MemoryStatus::Active, "human:hjx", "批准", None)
         .await
         .unwrap();
     assert_eq!(hit_ids().await, vec![m.id.clone()], "active 后即时仍命中");
 
     // active → conflict：即时不可见
-    pgs.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+    pgs.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾", None)
         .await
         .unwrap();
     assert!(hit_ids().await.is_empty(), "conflict 后即时不可见");
 
     // 翻回 active：命中恢复
-    pgs.set_status(&m.id, MemoryStatus::Active, "human:hjx", "复核恢复")
+    pgs.set_status(&m.id, MemoryStatus::Active, "human:hjx", "复核恢复", None)
         .await
         .unwrap();
     assert_eq!(hit_ids().await, vec![m.id.clone()], "翻回 active 命中恢复");

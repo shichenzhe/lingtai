@@ -1796,7 +1796,7 @@ async fn vector_path_respects_mem_filter() {
     assert!(!hits.iter().any(|h| h.id == a_id), "向量路须遵守 type 过滤");
 
     // conflict 状态：A 置 conflict 后对任何查询不可见（向量路同样遵守）
-    lt.set_status(&a_id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+    lt.set_status(&a_id, MemoryStatus::Conflict, "dream", "audit: 矛盾", None)
         .await
         .unwrap();
     let hits = lt
@@ -5401,6 +5401,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<Memory> {
         lingtai_store::backend::StoreBackend::set_status(
             self.inner.as_ref(),
@@ -5408,6 +5409,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             status,
             actor,
             reason,
+            expected_scope,
         )
         .await
     }

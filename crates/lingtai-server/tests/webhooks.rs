@@ -919,9 +919,15 @@ async fn rollback_event_is_delivered_with_full_payload() {
         })
         .await
         .unwrap();
-    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .unwrap();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))

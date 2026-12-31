@@ -239,25 +239,34 @@ impl Lingtai {
     /// 即时对检索不可见）；pending 提案行 × target=Active 走单事务 apply
     /// 分支。转移矩阵文档化单点 = `lingtai_types::model::MemoryStatus::
     /// transition_allowed`（无运行时守卫——守卫在 store 落库侧）。
+    /// `expected_scope` = 调用方判权时读到的 scope 前置条件（store 事务内
+    /// 比对，不符 `Stale`）；内部系统调用传 None。
     pub async fn set_status(
         &self,
         id: &str,
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> Result<Memory> {
-        self.mem_svc().set_status(id, status, actor, reason).await
+        self.mem_svc()
+            .set_status(id, status, actor, reason, expected_scope)
+            .await
     }
 
-    /// [`Self::set_status`] 的知情确认形态：批准在途提案时带期望目标置顶态与期望
-    /// 提案内容版本（提案行链上最新快照号）——apply 事务内任一不符 →
-    /// `CoreError::Stale`（REST 409）；版本负数 `Invalid`。
+    /// [`Self::set_status`] 的知情确认形态：`expected_scope` 同父方法；
+    /// 批准在途提案时带期望目标置顶态与期望提案内容版本（提案行链上最新
+    /// 快照号）——apply 事务内任一不符 → `CoreError::Stale`（REST 409）；
+    /// 版本负数 `Invalid`。8 参 allow 有意——同 [`crate::service::
+    /// MemoryService::set_status_with_expectation`]。
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_status_with_expectation(
         &self,
         id: &str,
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
         expected_target_pinned: Option<bool>,
         expected_proposal_version: Option<i64>,
     ) -> Result<Memory> {
@@ -267,9 +276,25 @@ impl Lingtai {
                 status,
                 actor,
                 reason,
+                expected_scope,
                 expected_target_pinned,
                 expected_proposal_version,
             )
+            .await
+    }
+
+    /// 状态转移面越权被拒的留痕（审计旁路——失败仅 warn）；语义见
+    /// [`lingtai_memory::events::EVENT_MEMORIES_STATUS_DENIED`]。
+    pub async fn record_status_denied(
+        &self,
+        action: &str,
+        memory_id: &str,
+        actor: &str,
+        scope: &str,
+        needed: &str,
+    ) {
+        self.mem_svc()
+            .record_status_denied(action, memory_id, actor, scope, needed)
             .await
     }
 
@@ -431,6 +456,7 @@ impl Lingtai {
                 MemoryStatus::Active,
                 "auto",
                 &reason,
+                None,
                 Some(false),
                 None,
             )

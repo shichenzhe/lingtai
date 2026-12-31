@@ -1112,6 +1112,7 @@ async fn rest_and_direct_faces_agree() {
             },
             // 直连面的 owner 自查门按会话身份判：目标是 personal:hjx
             Some("hjx"),
+            None,
         )
         .await
         .unwrap();

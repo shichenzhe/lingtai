@@ -168,6 +168,7 @@ async fn conflicts_resolve_state_machine_dual() {
             MemoryStatus::Conflict,
             "dream",
             "audit_write: suspect",
+            None,
         )
         .await
         .unwrap();
@@ -281,6 +282,7 @@ async fn conflicts_resolve_state_machine_dual() {
             MemoryStatus::Conflict,
             "dream",
             "audit: unverifiable",
+            None,
         )
         .await
         .unwrap();
@@ -333,6 +335,7 @@ async fn conflicts_resolve_state_machine_dual() {
             MemoryStatus::Conflict,
             "dream",
             "audit_write: suspect",
+            None,
         )
         .await
         .unwrap();
@@ -384,9 +387,15 @@ async fn conflicts_resolve_state_machine_dual() {
             })
             .await
             .unwrap();
-        b.set_status(&old5.id, MemoryStatus::Archived, "human:hjx", "external")
-            .await
-            .unwrap();
+        b.set_status(
+            &old5.id,
+            MemoryStatus::Archived,
+            "human:hjx",
+            "external",
+            None,
+        )
+        .await
+        .unwrap();
         let cf4 = b
             .insert_conflict(&NewConflict {
                 owner: "hjx".into(),

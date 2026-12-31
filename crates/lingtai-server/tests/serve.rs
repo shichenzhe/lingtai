@@ -3877,7 +3877,7 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         ))
         .await
         .unwrap();
-    lt.set_status(&p.id, MemoryStatus::Conflict, "dream", "audit: 统计")
+    lt.set_status(&p.id, MemoryStatus::Conflict, "dream", "audit: 统计", None)
         .await
         .unwrap();
     let f = lt
@@ -3888,7 +3888,7 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         ))
         .await
         .unwrap();
-    lt.set_status(&f.id, MemoryStatus::Archived, "human:t", "ui: 归档")
+    lt.set_status(&f.id, MemoryStatus::Archived, "human:t", "ui: 归档", None)
         .await
         .unwrap();
     let _u = lt

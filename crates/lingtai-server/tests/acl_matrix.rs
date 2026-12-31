@@ -1737,7 +1737,7 @@ async fn m10_cross_library_list_row_filtered() {
     let carol_id = id_of("personal:carol")[0].clone();
     state
         .lt
-        .set_status(&carol_id, MemoryStatus::Pending, "test", "m10")
+        .set_status(&carol_id, MemoryStatus::Pending, "test", "m10", None)
         .await
         .unwrap();
     let bob_own = state
@@ -2426,4 +2426,154 @@ async fn viewer_role_is_projected_on_single_and_list_reads() {
             .all(|m| m["viewer_role"] == "admin"),
         "无鉴权信任态列表读恒 admin"
     );
+}
+
+// ---- 转移面越权留痕（#62/#85）：403 落 memories.status_denied、授权与 404 不落 ----
+
+#[tokio::test]
+async fn status_denials_are_audited_and_allowed_calls_are_not() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    let team_id = seed_mem(
+        &state.lt,
+        "team:x",
+        "anchor-status-denied 留痕正文十个字",
+        MemoryStatus::Active,
+    )
+    .await;
+    let (app, ids) = multi_router(state).await;
+
+    // 留痕读面 = 审计浏览 /api/audit（管理门；/api/events 是 skills 订阅面，
+    // 只放记忆变更类且 payload 投影收 id 键——带 scope/action 的留痕不出那个面）
+    let denied_events = |app: &axum::Router, tok: &str| {
+        let app = app.clone();
+        let tok = tok.to_string();
+        async move {
+            let resp = req(
+                &app,
+                "GET",
+                "/api/audit?kind=memories.status_denied",
+                &auth(&tok),
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+            v["events"]
+                .as_array()
+                .expect("events 数组")
+                .iter()
+                .filter(|e| e["kind"] == "memories.status_denied")
+                .cloned()
+                .collect::<Vec<_>>()
+        }
+    };
+
+    assert!(
+        denied_events(&app, &ids.root).await.is_empty(),
+        "夹具前提：开局无留痕"
+    );
+
+    // bob（writer@team:x）转移面逐端点 403，各落一条留痕（action 点名端点）
+    let attempts: [(&str, String, String); 5] = [
+        (
+            "set_status",
+            format!("/api/memories/{team_id}/status"),
+            r#"{"status":"archived"}"#.to_string(),
+        ),
+        (
+            "status_batch",
+            "/api/memories/status-batch".to_string(),
+            format!(r#"{{"ids":["{team_id}"],"status":"archived"}}"#),
+        ),
+        ("ack", format!("/api/memories/{team_id}/ack"), String::new()),
+        (
+            "rollback",
+            format!("/api/memories/{team_id}/rollback/1"),
+            String::new(),
+        ),
+        (
+            "restore",
+            format!("/api/memories/{team_id}/restore"),
+            String::new(),
+        ),
+    ];
+    for (action, uri, body) in attempts {
+        let resp = req(&app, "POST", &uri, &auth_json(&ids.bob), body.as_str()).await;
+        if action == "status_batch" {
+            // 批量面逐条上报、整体恒 200——越权条目在 results 里 forbidden
+            assert_eq!(resp.status(), StatusCode::OK, "[{action}] 批量整体恒 200");
+            let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(v["results"][0]["ok"], false, "[{action}] 逐条 forbidden");
+            assert_eq!(
+                v["results"][0]["code"], "forbidden",
+                "[{action}] 逐条 forbidden"
+            );
+        } else {
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "[{action}] writer 应 403"
+            );
+        }
+        let ev = denied_events(&app, &ids.root).await;
+        let last = ev
+            .iter()
+            .find(|e| e["payload"]["action"] == action)
+            .unwrap_or_else(|| panic!("[{action}] 留痕应已落"));
+        assert_eq!(last["payload"]["memory_id"], team_id, "[{action}]");
+        assert_eq!(last["payload"]["scope"], "team:x", "[{action}]");
+        assert_eq!(last["payload"]["needed"], "admin", "[{action}]");
+        assert_eq!(last["actor"], "human:bob", "[{action}] actor 记会话身份");
+    }
+
+    // carol（admin@team:x）同面 200/204，授权操作零留痕
+    let before = denied_events(&app, &ids.root).await.len();
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/status"),
+        &auth_json(&ids.carol),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        denied_events(&app, &ids.root).await.len(),
+        before,
+        "授权操作不落留痕"
+    );
+
+    // 缺 id 的 404 不落留痕（预取 None 不出 403 面）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories/does-not-exist/status",
+        &auth_json(&ids.bob),
+        r#"{"status":"archived"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        denied_events(&app, &ids.root).await.len(),
+        before,
+        "404 不落留痕"
+    );
+
+    // reader（alice）同样 403 留痕（矩阵另一格：读者身份打转移面）
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{team_id}/status"),
+        &auth_json(&ids.alice),
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let ev = denied_events(&app, &ids.root).await;
+    let alice_ev = ev
+        .iter()
+        .find(|e| e["actor"] == "human:alice")
+        .expect("reader 的留痕应已落");
+    assert_eq!(alice_ev["payload"]["action"], "set_status", "reader 留痕");
 }

@@ -149,8 +149,11 @@ impl MemoriesRef<'_> {
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<Memory> {
-        self.inner.set_status(id, status, actor, reason).await
+        self.inner
+            .set_status(id, status, actor, reason, expected_scope)
+            .await
     }
 
     pub async fn rollback_memory(

@@ -42,6 +42,22 @@ pub(super) fn prefetch_denied(
     }
 }
 
+/// 转移面越权留痕（#62/#85）：预读 scope 在手才落（缺 id 的分支不出 403
+/// 那个面）；审计旁路（失败仅 warn），不改变既有应答。versions 是 Reader
+/// 读面、不在转移族，不落。
+pub(super) async fn audit_status_denied(
+    lt: &Lingtai,
+    action: &str,
+    id: &str,
+    actor: &str,
+    scope: Option<&str>,
+) {
+    if let Some(scope) = scope {
+        lt.record_status_denied(action, id, actor, scope, "admin")
+            .await;
+    }
+}
+
 /// GET /api/memories/{id} 查询参数（均为 additive）：`at` 在场 → as-of 历史读
 /// （静默）；`quiet=true` → 看一眼的静默读（不刷 `last_accessed_at`，应答与缺省读
 /// 同形）；都省略 = 现状响读（零漂移）。两者并带以 `at` 为准。未知查询参沿 serde
@@ -562,12 +578,22 @@ pub(super) async fn status_batch(
         // 缺 id 透传单条路径的 NotFound、读失败 fail-closed 记 error）
         // 期望键只交给「批准在途提案」的条目——判定与服务层 apply 分支同一单源
         let quiet = lt.store.get_memory_quiet(id).await;
+        // 预取读到的 scope 留作写时前置条件（#62/#85：apply 前再判的落点）；
+        // 批准提案条目不带——apply 事务自有「提案行与目标同 scope」守卫，
+        // expected_scope 对那条路径没有对象（服务层带它即拒）
+        let quiet_scope = match &quiet {
+            Ok(Some(m)) => Some(m.scope.clone()),
+            _ => None,
+        };
         let is_approval =
             matches!(&quiet, Ok(Some(p)) if proposal_approval_of(p, &target).is_some());
         match prefetch_denied(quiet, &guard, Role::Admin) {
-            Ok(Some(_)) => results.push(serde_json::json!({
-                "id": id, "ok": false, "error": "forbidden", "code": "forbidden",
-            })),
+            Ok(Some(_)) => {
+                audit_status_denied(&lt, "status_batch", id, &actor, quiet_scope.as_deref()).await;
+                results.push(serde_json::json!({
+                    "id": id, "ok": false, "error": "forbidden", "code": "forbidden",
+                }));
+            }
             Ok(None) => {
                 let res = if is_approval {
                     lt.set_status_with_expectation(
@@ -575,6 +601,7 @@ pub(super) async fn status_batch(
                         target.clone(),
                         &actor,
                         &reason,
+                        None,
                         req.expected_target_pinned,
                         // 提案内容版本逐行给：表里没有这一条 = 不带前置条件
                         req.expected_proposal_versions
@@ -583,7 +610,8 @@ pub(super) async fn status_batch(
                     )
                     .await
                 } else {
-                    lt.set_status(id, target.clone(), &actor, &reason).await
+                    lt.set_status(id, target.clone(), &actor, &reason, quiet_scope.as_deref())
+                        .await
                 };
                 match res {
                     Ok(m) => results.push(serde_json::json!({
@@ -628,17 +656,37 @@ pub(super) async fn set_status(
     //（无副作用读——set_status 不触 last_accessed_at 是检索加权的既有
     // 不变量，不得为授权探查破坏）；三分支 fail-closed（Minor 1）。
     let lt = Arc::clone(&st.lt);
-    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Admin) {
-        Ok(Some(d)) => return d.rest(),
+    let quiet = lt.store.get_memory_quiet(&id).await;
+    // scope 前置条件 = 预取读到的现 scope（#62/#85：apply 前再判的落点，
+    // store 事务内行锁后比对、迁 scope 即 409 零写）；批准在途提案的条目
+    // 不带——apply 事务自有同 scope 守卫（服务层对那条路径带它即拒）
+    let quiet_scope = match &quiet {
+        Ok(Some(m)) => Some(m.scope.clone()),
+        _ => None,
+    };
+    let is_approval = matches!(&quiet, Ok(Some(p)) if proposal_approval_of(p, &target).is_some());
+    match prefetch_denied(quiet, &guard, Role::Admin) {
+        Ok(Some(d)) => {
+            audit_status_denied(&lt, "set_status", &id, &actor, quiet_scope.as_deref()).await;
+            return d.rest();
+        }
         Ok(None) => {}
         Err(e) => return error_response(e),
     }
+    // scope 前置条件只在通用路径有对象（批准在途提案走 apply 事务，其自有
+    // 同 scope 守卫）；两个期望键恒透传——非 approval 路径带键由服务层拒
+    // （400「只对批准在途提案有对象」，既有语义：拒而不静默忽略）
     let res = lt
         .set_status_with_expectation(
             &id,
             target,
             &actor,
             &reason,
+            if is_approval {
+                None
+            } else {
+                quiet_scope.as_deref()
+            },
             req.expected_target_pinned,
             req.expected_proposal_version,
         )
@@ -690,6 +738,7 @@ pub(super) async fn ack_memory(
         }
         Ok(Some(m)) => {
             if let Some(d) = guard.denied(&m.scope, Role::Admin) {
+                audit_status_denied(&lt, "ack", &id, &actor, Some(&m.scope)).await;
                 return d.rest();
             }
         }
@@ -800,8 +849,16 @@ pub(super) async fn rollback(
     let lt = Arc::clone(&st.lt);
     // 缺 id 走原路径（store NotFound → 404 现状保持）；在场才判 403；
     // 预取走无副作用读（同 set_status）；三分支 fail-closed（Minor 1）
-    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Admin) {
-        Ok(Some(d)) => return d.rest(),
+    let quiet = lt.store.get_memory_quiet(&id).await;
+    let quiet_scope = match &quiet {
+        Ok(Some(m)) => Some(m.scope.clone()),
+        _ => None,
+    };
+    match prefetch_denied(quiet, &guard, Role::Admin) {
+        Ok(Some(d)) => {
+            audit_status_denied(&lt, "rollback", &id, &actor, quiet_scope.as_deref()).await;
+            return d.rest();
+        }
         Ok(None) => {}
         Err(e) => return error_response(e),
     };

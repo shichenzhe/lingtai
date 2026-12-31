@@ -33,9 +33,15 @@ async fn archived_row(b: &dyn StoreBackend) -> R<Memory> {
     let mut seed = nm("回滚审计的夹具正文：第一版");
     seed.status = MemoryStatus::Active;
     let m = b.add_memory(&seed).await.map_err(why)?;
-    b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .map_err(why)?;
+    b.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .map_err(why)?;
     Ok(m)
 }
 
@@ -97,7 +103,7 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
         );
 
         // → conflict 再回滚：from_status 记事务内的 conflict，不是写死的 archived
-        b.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+        b.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾", None)
             .await
             .unwrap();
         b.rollback_memory(&m.id, 1, "human:carol", None)
@@ -136,12 +142,18 @@ async fn rollback_lands_one_rolled_back_event_taken_from_the_transaction_across_
             .add_memory(&nm("回滚审计的夹具正文：待审起步"))
             .await
             .unwrap();
-        b.set_status(&p.id, MemoryStatus::Active, "human:alice", "批准")
+        b.set_status(&p.id, MemoryStatus::Active, "human:alice", "批准", None)
             .await
             .unwrap();
-        b.set_status(&p.id, MemoryStatus::Archived, "human:alice", "人工归档")
-            .await
-            .unwrap();
+        b.set_status(
+            &p.id,
+            MemoryStatus::Archived,
+            "human:alice",
+            "人工归档",
+            None,
+        )
+        .await
+        .unwrap();
         b.rollback_memory(&p.id, 1, "human:erin", None)
             .await
             .unwrap();
@@ -181,9 +193,15 @@ async fn rollback_carries_the_previous_row_out_of_the_transaction_across_backend
         b.update_memory(&m.id, &second, "human:alice", "edit")
             .await
             .unwrap();
-        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-            .await
-            .unwrap();
+        b.set_status(
+            &m.id,
+            MemoryStatus::Archived,
+            "human:alice",
+            "人工归档",
+            None,
+        )
+        .await
+        .unwrap();
         let before = b.get_memory_quiet(&m.id).await.unwrap().expect("行在场");
 
         let out = b
@@ -261,7 +279,7 @@ async fn rollback_reports_whether_the_row_has_a_vector_across_backends() {
         assert!(!out.has_vector, "[{name}] 没有向量行：has_vector = false");
 
         b.upsert_vector(&m.id, 2, &[0.25, 0.75]).await.unwrap();
-        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档")
+        b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档", None)
             .await
             .unwrap();
         let target = b.list_versions(&m.id).await.unwrap().len() as i64;

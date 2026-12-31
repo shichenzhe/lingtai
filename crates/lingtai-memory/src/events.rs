@@ -22,6 +22,10 @@ pub const EVENT_MEMORIES_APPROVED: &str = "memories.approved";
 /// 用户写入面自动审后**仍 pending** 的人审介入信号事件 kind：payload 带
 /// memory_id/scope——added 是「等人审」信号非入库流水，自动批不落。
 pub const EVENT_MEMORIES_ADDED: &str = "memories.added";
+/// 状态转移面越权被拒的留痕事件 kind（#62/#85；serve REST 转移族五端点
+/// 403 时落）：payload 带 memory_id/action/scope/needed。审计旁路（落库
+/// 失败仅 warn），被拒请求不改任何记忆行。
+pub const EVENT_MEMORIES_STATUS_DENIED: &str = "memories.status_denied";
 
 // ---- 提案审计事件 kind（单点收口；serve/dream 不另行定义）----
 /// 记忆编辑提案落档的审计事件 kind。

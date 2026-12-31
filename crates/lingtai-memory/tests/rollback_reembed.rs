@@ -315,7 +315,7 @@ async fn rollback_of_a_status_only_revert_skips_the_embedder_and_keeps_the_vecto
     for (name, b) in &h.cases {
         let (_dir, lt) = open(b, Some(embedder_for(&server.uri()))).await;
         let id = write_embedded(&lt, None, T1).await;
-        lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档")
+        lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档", None)
             .await
             .unwrap();
         let target = last_snapshot(&lt, &id).await;
@@ -358,7 +358,7 @@ async fn rollback_of_a_status_only_revert_backfills_a_missing_vector() {
     for (name, b) in &h.cases {
         let (_dir, lt) = open(b, None).await;
         let id = lt.add(mem(T1)).await.unwrap().id;
-        lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档")
+        lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档", None)
             .await
             .unwrap();
         assert!(
@@ -579,7 +579,13 @@ async fn proposal_apply_syncs_the_index_and_lands_the_audit_event_before_waiting
 
         emb.clear();
         emb.hold_for(Duration::from_secs(5));
-        let apply = lt.set_status(&proposal.id, MemoryStatus::Active, "human:bob", "ui: 批准");
+        let apply = lt.set_status(
+            &proposal.id,
+            MemoryStatus::Active,
+            "human:bob",
+            "ui: 批准",
+            None,
+        );
         tokio::pin!(apply);
         // 跑到嵌入端点被打到为止（`biased` + sleep 分支在前的理由见上一条用例的注释）
         while !emb.hit() {
@@ -677,7 +683,13 @@ async fn deprecate_proposal_apply_never_calls_the_embedder() {
             .unwrap();
         emb.clear();
         let out = lt
-            .set_status(&proposal.id, MemoryStatus::Active, "human:bob", "ui: 批准")
+            .set_status(
+                &proposal.id,
+                MemoryStatus::Active,
+                "human:bob",
+                "ui: 批准",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(out.id, id, "[{name}] apply 返回目标行");
@@ -721,7 +733,13 @@ async fn proposal_apply_keeps_the_apply_when_the_reembed_fails() {
         emb.clear();
         emb.set_fail(true);
         let out = lt
-            .set_status(&proposal.id, MemoryStatus::Active, "human:bob", "ui: 批准")
+            .set_status(
+                &proposal.id,
+                MemoryStatus::Active,
+                "human:bob",
+                "ui: 批准",
+                None,
+            )
             .await
             .unwrap_or_else(|e| panic!("[{name}] 重嵌失败不该让应用失败：{e}"));
         emb.set_fail(false);

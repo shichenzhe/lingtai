@@ -600,6 +600,7 @@ async fn memory_edit_memory_deprecate_wire_roundtrip() -> anyhow::Result<()> {
         MemoryStatus::Active,
         "human:hjx",
         "smoke 置 active",
+        None,
     )
     .await?;
 
@@ -668,6 +669,7 @@ async fn memory_edit_memory_deprecate_wire_roundtrip() -> anyhow::Result<()> {
         MemoryStatus::Active,
         "human:hjx",
         "smoke 置 active",
+        None,
     )
     .await?;
 

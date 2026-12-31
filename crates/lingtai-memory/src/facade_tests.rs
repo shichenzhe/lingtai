@@ -378,16 +378,22 @@ async fn set_status_updates_search_immediately() {
     let hits = |lt: &Lingtai| lt.search("pnpm", &MemFilter::default(), 10).unwrap();
     assert_eq!(hits(&lt).len(), 1);
 
-    lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 测试矛盾")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Conflict,
+        "dream",
+        "audit: 测试矛盾",
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         hits(&lt).is_empty(),
         "置 conflict 后不重启，旧索引文档不得继续命中（R-M2-4）"
     );
 
     let back = lt
-        .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复核恢复")
+        .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复核恢复", None)
         .await
         .unwrap();
     assert_eq!(back.status, MemoryStatus::Active);
@@ -430,7 +436,7 @@ async fn versions_of_ascending_and_rollback_restores() {
 
     let v2 = nm("第二版正文：改用 bun");
     lt.update(&m.id, &v2, "human:hjx", "改写").await.unwrap();
-    lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+    lt.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾", None)
         .await
         .unwrap();
 

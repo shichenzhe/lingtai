@@ -156,6 +156,11 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "归档记忆已恢复",
         en: "Archived memory restored",
     },
+    EventKindInfo {
+        kind: lingtai_memory::events::EVENT_MEMORIES_STATUS_DENIED,
+        zh: "状态操作被拒",
+        en: "Status change denied",
+    },
     // ---- memory 提案 / 反馈 / 到期域 ----
     EventKindInfo {
         kind: lingtai_memory::events::EVENT_MEMORY_EDIT_PROPOSED,

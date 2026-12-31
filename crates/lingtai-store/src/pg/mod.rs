@@ -56,7 +56,7 @@ use crate::sqlite::{
     cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid,
     new_ulid, not_archived_msg, parse_snapshot_full, restore_target_status,
     seed_monotonic_event_ulid_db, stale_pinned_msg, stale_proposal_msg, stale_restore_msg,
-    stale_rollback_msg,
+    stale_rollback_msg, stale_scope_msg,
 };
 use lingtai_types::model::{
     ConflictKind, ConflictRecord, ConflictResolution, ConflictStatus, CoreError,

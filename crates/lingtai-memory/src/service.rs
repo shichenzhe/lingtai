@@ -18,8 +18,8 @@ use lingtai_types::reasons;
 
 use crate::events::{
     EVENT_CONFLICT_RESOLVED, EVENT_MEMORIES_ADDED, EVENT_MEMORIES_APPROVED,
-    EVENT_MEMORIES_INVALIDATED, EVENT_MEMORY_DEPRECATE_APPLIED, EVENT_MEMORY_DEPRECATE_PROPOSED,
-    EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED,
+    EVENT_MEMORIES_INVALIDATED, EVENT_MEMORIES_STATUS_DENIED, EVENT_MEMORY_DEPRECATE_APPLIED,
+    EVENT_MEMORY_DEPRECATE_PROPOSED, EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED,
 };
 use crate::hooks::WriteHooks;
 
@@ -168,7 +168,7 @@ impl<'a> MemoryService<'a> {
             // set_status 单点已落 memories.approved（同 payload 三键，
             // M101 去双发——原显式 audit_event 移除）。
             let _active = self
-                .set_status(&mem.id, MemoryStatus::Active, "auto", &reason)
+                .set_status(&mem.id, MemoryStatus::Active, "auto", &reason, None)
                 .await?;
             return Ok(_active);
         }
@@ -226,29 +226,37 @@ impl<'a> MemoryService<'a> {
     /// 即时对检索不可见）；pending 提案行 × target=Active 走单事务 apply
     /// 分支（返回目标行）。转移矩阵文档化单点 = [`MemoryStatus::
     /// transition_allowed`]（archived 逃逸唯一拒绝面；本方法不加运行时
-    /// 守卫——守卫在 store 落库侧条件更新）。
+    /// 守卫——守卫在 store 落库侧条件更新）。`expected_scope` 是调用方
+    /// （REST 转移面）判权时读到的 scope 前置条件，store 事务内行锁后比
+    /// 对——内部系统调用传 None。
     pub async fn set_status(
         &self,
         id: &str,
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> Result<Memory> {
-        self.set_status_with_expectation(id, status, actor, reason, None, None)
+        self.set_status_with_expectation(id, status, actor, reason, expected_scope, None, None)
             .await
     }
 
-    /// [`Self::set_status`] 的知情确认形态：批准在途提案时带「期望目标
-    /// 置顶态」与「期望提案内容版本」（调用方声明的提案行链上最新快照号）
-    /// ——apply 事务内不符答 `Stale`（REST 409），提案与目标都不动；版本
-    /// 负数 → `Invalid`。两个期望只对批准在途提案有对象：其余路径带任一
-    /// → `Invalid`。
+    /// [`Self::set_status`] 的知情确认形态：`expected_scope` 同父方法
+    /// （REST 转移面判权时读到的 scope，store 事务内比对）；批准在途提案
+    /// 时带「期望目标置顶态」与「期望提案内容版本」（调用方声明的提案行
+    /// 链上最新快照号）——apply 事务内不符答 `Stale`（REST 409），提案与
+    /// 目标都不动；版本负数 → `Invalid`。两个期望只对批准在途提案有对象：
+    /// 其余路径带任一 → `Invalid`。
+    /// 8 参（含 self）= 既有两期望 + expected_scope：前置条件族同落一
+    /// 签名比聚参 struct 直白（store 契约 `list_memories_ranged` 同款 allow 有意）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_status_with_expectation(
         &self,
         id: &str,
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
         expected_target_pinned: Option<bool>,
         expected_proposal_version: Option<i64>,
     ) -> Result<Memory> {
@@ -267,6 +275,16 @@ impl<'a> MemoryService<'a> {
             && let Some(p) = self.store.memories().get_memory_quiet(id).await?
             && let Some(kind) = proposal_approval_of(&p, &status)
         {
+            // expected_scope 只对通用路径有对象：apply 事务自有「提案行与目标
+            // 同 scope」守卫（存量伪造行批准 422），带上即拒——不静默忽略
+            if expected_scope.is_some() {
+                return Err(CoreError::Invalid(
+                    "expected_scope applies only to the generic status path; approving a \
+                     pending proposal is scope-guarded by the apply transaction itself"
+                        .into(),
+                )
+                .into());
+            }
             let apply_reason = match kind {
                 ProposalKind::Edit => reasons::EDIT_PROPOSAL_APPLY,
                 ProposalKind::Deprecate => reasons::DEPRECATE_PROPOSAL_APPLY,
@@ -332,7 +350,7 @@ impl<'a> MemoryService<'a> {
         let mem = self
             .store
             .memories()
-            .set_status(id, status, actor, reason)
+            .set_status(id, status, actor, reason, expected_scope)
             .await?;
         self.hooks.sync_index(&mem);
         // 状态变更事件单点（M101）：所有经门面的 status 翻转落白名单流
@@ -696,6 +714,29 @@ impl<'a> MemoryService<'a> {
         if let Err(e) = self.store.events().append_event(&ev).await {
             tracing::warn!(kind = %kind, error = %e, "audit event write failed");
         }
+    }
+
+    /// 状态转移面越权被拒的留痕（#62/#85，审计旁路——同 [`Self::
+    /// audit_event`] 失败仅 warn）：kind 见 [`crate::events::
+    /// EVENT_MEMORIES_STATUS_DENIED`]，payload 点名动作、行、判权时的
+    /// scope 与所需角色，供存量伪造行巡检与越权探测排查。
+    pub async fn record_status_denied(
+        &self,
+        action: &str,
+        memory_id: &str,
+        actor: &str,
+        scope: &str,
+        needed: &str,
+    ) {
+        self.audit_event(
+            EVENT_MEMORIES_STATUS_DENIED,
+            actor,
+            serde_json::json!({
+                "memory_id": memory_id, "action": action,
+                "scope": scope, "needed": needed,
+            }),
+        )
+        .await;
     }
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序。

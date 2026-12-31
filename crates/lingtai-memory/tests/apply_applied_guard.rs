@@ -78,7 +78,7 @@ async fn a_revived_applied_proposal_is_not_approved_through_the_facade() {
         )
         .await
         .unwrap();
-    lt.set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+    lt.set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准", None)
         .await
         .unwrap();
     let applied = events(&lt, "memory.edit_applied").await.len();
@@ -90,7 +90,7 @@ async fn a_revived_applied_proposal_is_not_approved_through_the_facade() {
     assert_eq!(row.status, MemoryStatus::Pending, "夹具：提案行回到在途");
 
     let err = lt
-        .set_status(&p.id, MemoryStatus::Active, "human:bob", "ui: 批准")
+        .set_status(&p.id, MemoryStatus::Active, "human:bob", "ui: 批准", None)
         .await
         .expect_err("复活到在途的提案再批准应被拒");
     assert!(
@@ -110,6 +110,7 @@ async fn a_revived_applied_proposal_is_not_approved_through_the_facade() {
             MemoryStatus::Active,
             "human:bob",
             "ui: 批准",
+            None,
             Some(false),
             None,
         )
@@ -144,7 +145,7 @@ async fn a_revived_applied_deprecation_is_not_approved_through_the_facade() {
         .propose_deprecate(&t.id, "已应用守卫的下线提案理由", "agent")
         .await
         .unwrap();
-    lt.set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+    lt.set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准", None)
         .await
         .unwrap();
     let applied = events(&lt, "memory.deprecate_applied").await.len();
@@ -157,7 +158,7 @@ async fn a_revived_applied_deprecation_is_not_approved_through_the_facade() {
     revive(&dir, &p.id);
 
     let err = lt
-        .set_status(&p.id, MemoryStatus::Active, "human:bob", "ui: 批准")
+        .set_status(&p.id, MemoryStatus::Active, "human:bob", "ui: 批准", None)
         .await
         .expect_err("复活到在途的下线提案再批准应被拒");
     assert!(

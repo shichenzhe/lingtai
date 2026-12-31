@@ -91,6 +91,7 @@ async fn seed_memory(
             status,
             "dream",
             "audit_write: suspect contradiction",
+            None,
         )
         .await
         .unwrap();
@@ -578,6 +579,7 @@ async fn resolve_409_two_forms() {
         MemoryStatus::Archived,
         "human:bob",
         "external archive",
+        None,
     )
     .await
     .unwrap();
@@ -597,6 +599,7 @@ async fn resolve_409_two_forms() {
         MemoryStatus::Archived,
         "human:bob",
         "external archive",
+        None,
     )
     .await
     .unwrap();

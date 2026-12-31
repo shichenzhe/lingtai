@@ -96,13 +96,16 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<Memory>;
 
     /// 仅改状态：同样先落旧行快照，再改 status 与 modified_at（archived
-    /// 守卫同 update_memory 下沉 WHERE）。
+    /// 守卫同 update_memory 下沉 WHERE）。`expected_scope` 是鉴权前置条件
+    /// （批 N 四级遗留的收口）：调用方判权时读到的 scope，快照（行锁内）
+    /// 之后比对、不符 `Stale` 且零写——`None` = 不比对（内部系统调用）。
     async fn set_status(
         &self,
         id: &str,
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<Memory>;
 
     /// 列表查询：`ORDER BY modified_at DESC, id ASC`，limit/offset 走 SQL

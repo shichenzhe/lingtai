@@ -59,13 +59,13 @@ async fn pinned_survives_status_changes() {
         let m = b.add_memory(&v).await.unwrap();
         assert!(m.pinned, "[{name}] 插入时置顶");
 
-        b.set_status(&m.id, MemoryStatus::Conflict, "dream", "test")
+        b.set_status(&m.id, MemoryStatus::Conflict, "dream", "test", None)
             .await
             .unwrap();
         let got = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
         assert!(got.pinned, "[{name}] 置 conflict 不冲置顶位");
 
-        b.set_status(&m.id, MemoryStatus::Active, "human:hjx", "test")
+        b.set_status(&m.id, MemoryStatus::Active, "human:hjx", "test", None)
             .await
             .unwrap();
         let got = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
@@ -333,7 +333,7 @@ async fn apply_precondition_checks_target_pinned() {
             .add_memory(&nm("前置条件验证之前的原始正文"))
             .await
             .unwrap();
-        b.set_status(&m.id, MemoryStatus::Active, "human:hjx", "activate")
+        b.set_status(&m.id, MemoryStatus::Active, "human:hjx", "activate", None)
             .await
             .unwrap();
         // 激活本身就落一条版本快照——「判负零副作用」比的是版本数不变

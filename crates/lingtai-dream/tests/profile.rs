@@ -1290,6 +1290,7 @@ async fn profile_archived_row_skips_without_llm_and_does_not_starve_later_owners
         MemoryStatus::Archived,
         "alice",
         "不再需要画像",
+        None,
     )
     .await
     .unwrap();

@@ -301,6 +301,7 @@ async fn a_restored_rejected_proposal_still_applies() {
             MemoryStatus::Archived,
             "human:rev",
             "rejected by reviewer",
+            None,
         )
         .await
         .unwrap();
@@ -375,6 +376,7 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
             MemoryStatus::Archived,
             "human:rev",
             "rejected by reviewer",
+            None,
         )
         .await
         .unwrap();
@@ -429,6 +431,7 @@ async fn the_guard_answers_after_the_pending_and_pointer_checks() {
             MemoryStatus::Archived,
             "human:rev",
             "target archived",
+            None,
         )
         .await
         .unwrap();
@@ -475,6 +478,7 @@ async fn a_revived_proposal_can_still_be_archived() {
                 MemoryStatus::Archived,
                 "human:rev",
                 "rejected by reviewer",
+                None,
             )
             .await
             .unwrap_or_else(|e| panic!("[{name}] 复活的行可以驳回：{e:#}"));
@@ -530,6 +534,7 @@ async fn generic_store_writes_cannot_forge_the_applied_reason() {
                 MemoryStatus::Archived,
                 "human:bob",
                 PROPOSAL_ROW_ARCHIVED,
+                None,
             )
             .await
             .expect_err(&format!("[{name}] set_status 带保留 reason 应拒")),
@@ -1185,6 +1190,7 @@ async fn the_version_precondition_sits_between_the_proposal_side_and_target_side
             MemoryStatus::Archived,
             "human:rev",
             "target archived",
+            None,
         )
         .await
         .unwrap();

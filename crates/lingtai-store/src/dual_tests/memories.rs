@@ -444,7 +444,7 @@ async fn set_status_snapshots_and_updates() {
     for (name, b) in &h.cases {
         let m = b.add_memory(&nm("v1")).await.unwrap();
         let m2 = b
-            .set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误")
+            .set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误", None)
             .await
             .unwrap();
         assert_eq!(m2.status, MemoryStatus::Active, "[{name}]");
@@ -459,6 +459,79 @@ async fn set_status_snapshots_and_updates() {
     }
 }
 
+/// scope 前置条件（#62/#85）：调用方判权时读到的 scope 与行锁下的现 scope
+/// 比对——相符照常翻转；行已迁 scope 即 `Stale` 且零写（版本链不动、状态
+/// 不变）；`None` 不比对（内部系统调用零漂移）。
+#[tokio::test]
+async fn set_status_expected_scope_precondition() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let m = b.add_memory(&nm("v1")).await.unwrap();
+
+        // 相符：照常翻转
+        let m2 = b
+            .set_status(
+                &m.id,
+                MemoryStatus::Active,
+                "human:hjx",
+                "确认",
+                Some(&m.scope),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m2.status, MemoryStatus::Active, "[{name}]");
+        assert_eq!(
+            b.list_versions(&m.id).await.unwrap().len(),
+            1,
+            "[{name}] 相符翻转落一条快照"
+        );
+
+        // 行被迁 scope（update_memory 快照 +1）后带旧 scope 写 → Stale 零写
+        let mut moved = nm("v1-moved");
+        moved.scope = "team:r3-target".into();
+        moved.status = MemoryStatus::Active;
+        b.update_memory(&m.id, &moved, "human:hjx", "迁 scope")
+            .await
+            .unwrap();
+        let versions = b.list_versions(&m.id).await.unwrap().len();
+        let err = b
+            .set_status(
+                &m.id,
+                MemoryStatus::Archived,
+                "human:hjx",
+                "归档",
+                Some(&m.scope),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Stale(_))),
+            "[{name}] 迁 scope 后带旧 scope 写应 Stale：{err:#}"
+        );
+        assert_eq!(
+            b.list_versions(&m.id).await.unwrap().len(),
+            versions,
+            "[{name}] 判负写不落快照"
+        );
+        let cur = b.get_memory_quiet(&m.id).await.unwrap().unwrap();
+        assert_eq!(cur.status, MemoryStatus::Active, "[{name}] 状态未被改");
+        assert_eq!(cur.scope, "team:r3-target", "[{name}] scope 未被改");
+
+        // 现值相符的写仍放行
+        let m3 = b
+            .set_status(
+                &m.id,
+                MemoryStatus::Archived,
+                "human:hjx",
+                "归档",
+                Some("team:r3-target"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m3.status, MemoryStatus::Archived, "[{name}]");
+    }
+}
+
 /// TOCTOU 收口：archived 守卫在写点原子判定，被拒写连同
 /// 版本快照一并回滚；缺 id 的错误种类保持 NotFound。
 #[tokio::test]
@@ -466,7 +539,7 @@ async fn update_and_set_status_guard_archived_atomically() {
     let h = harness().await;
     for (name, b) in &h.cases {
         let m = b.add_memory(&nm("v1")).await.unwrap();
-        b.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+        b.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档", None)
             .await
             .unwrap();
 
@@ -509,7 +582,7 @@ async fn update_and_set_status_guard_archived_atomically() {
 
         // set_status 同守卫：archived→active 拒；archived→archived 幂等放行
         let err = b
-            .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复活未遂")
+            .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复活未遂", None)
             .await
             .unwrap_err();
         assert!(
@@ -524,7 +597,7 @@ async fn update_and_set_status_guard_archived_atomically() {
             MemoryStatus::Archived,
             "[{name}]"
         );
-        b.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "幂等归档")
+        b.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "幂等归档", None)
             .await
             .unwrap();
 
@@ -541,7 +614,7 @@ async fn update_and_set_status_guard_archived_atomically() {
         );
         assert!(
             matches!(
-                b.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
+                b.set_status("nope", MemoryStatus::Active, "human:hjx", "r", None)
                     .await
                     .unwrap_err()
                     .downcast_ref::<CoreError>(),
@@ -692,7 +765,7 @@ async fn propose_edit_validation_matrix() {
             "[{name}] deprecate 与 edit 同锁互斥"
         );
         // 驳回后可再提案
-        b.set_status(&p1.id, MemoryStatus::Archived, "human:t", "驳回")
+        b.set_status(&p1.id, MemoryStatus::Archived, "human:t", "驳回", None)
             .await
             .unwrap();
         assert!(
@@ -709,7 +782,7 @@ async fn archived_target_rejected_on_propose_and_apply() {
     let h = harness().await;
     for (name, b) in &h.cases {
         let t = active_memory(b.as_ref(), "personal:u1").await;
-        b.set_status(&t.id, MemoryStatus::Archived, "human:t", "归档")
+        b.set_status(&t.id, MemoryStatus::Archived, "human:t", "归档", None)
             .await
             .unwrap();
         assert!(
@@ -727,7 +800,7 @@ async fn archived_target_rejected_on_propose_and_apply() {
             .propose_memory_edit(&t2.id, &patch_of("先提案后归档十个字以上"))
             .await
             .unwrap();
-        b.set_status(&t2.id, MemoryStatus::Archived, "human:t", "归档")
+        b.set_status(&t2.id, MemoryStatus::Archived, "human:t", "归档", None)
             .await
             .unwrap();
         assert!(
@@ -1077,7 +1150,7 @@ async fn versions_and_rollback_restores() {
         b.update_memory(&m.id, &v2, "human:hjx", "改写")
             .await
             .unwrap();
-        b.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+        b.set_status(&m.id, MemoryStatus::Conflict, "dream", "audit: 矛盾", None)
             .await
             .unwrap();
 
@@ -1140,7 +1213,7 @@ async fn get_memory_as_of_equivalent_across_backends() {
             .unwrap();
         nap().await;
         let m3 = b
-            .set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+            .set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档", None)
             .await
             .unwrap();
         let mut u4 = nm("body-v4");
@@ -1328,7 +1401,7 @@ async fn open_proposal_for_resolves_pending_and_clears_after_archive() {
             "[{name}] 在席 pending 提案 → 提案行 id"
         );
         // 提案归档（拒绝路径）→ 无在席提案
-        b.set_status(&p.id, MemoryStatus::Archived, "test", "reject")
+        b.set_status(&p.id, MemoryStatus::Archived, "test", "reject", None)
             .await
             .unwrap_or_else(|e| panic!("[{name}] archive: {e}"));
         assert!(

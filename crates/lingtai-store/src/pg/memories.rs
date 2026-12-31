@@ -227,17 +227,26 @@ impl PgStore {
     }
 
     /// 仅改状态：同 [`StoreBackend::update_memory`] 的快照 + archived 守卫
-    /// 下沉 WHERE（T-C4）。
+    /// 下沉 WHERE（T-C4）。`expected_scope` 前置条件在快照（`FOR UPDATE` 行锁内）
+    /// 之后判：不符 `Stale` 零写——同 [`Self::rollback_memory`] 的先例语义。
     pub(crate) async fn set_status(
         &self,
         id: &str,
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<Memory> {
         let now = Utc::now();
         let mut tx = self.pool.begin().await.context("begin tx for set_status")?;
-        snapshot_old_version(&mut tx, id, actor, reason, now).await?;
+        let snapshotted = snapshot_old_version(&mut tx, id, actor, reason, now).await?;
+        if let Some(expected) = expected_scope
+            && snapshotted.memory.scope != expected
+        {
+            return Err(
+                CoreError::Stale(stale_scope_msg(id, expected, &snapshotted.memory.scope)).into(),
+            );
+        }
         let row = sqlx::query(&format!(
             "UPDATE memories SET status = $1, modified_at = $2 \
              WHERE id = $3 AND NOT (status = 'archived' AND $1::text != 'archived') \

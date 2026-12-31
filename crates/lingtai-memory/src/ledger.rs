@@ -93,7 +93,7 @@ impl<'a> LedgerService<'a> {
                     let mem = self
                         .store
                         .memories()
-                        .set_status(&id, MemoryStatus::Conflict, INVALIDATE_ACTOR, &reason)
+                        .set_status(&id, MemoryStatus::Conflict, INVALIDATE_ACTOR, &reason, None)
                         .await?;
                     self.hooks.sync_index(&mem);
                     invalidated.push(id);

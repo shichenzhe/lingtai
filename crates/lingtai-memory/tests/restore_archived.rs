@@ -41,9 +41,15 @@ async fn add(lt: &Lingtai, status: MemoryStatus) -> Memory {
 /// active → 人工归档 → 归档后编辑一次：链上两条（v1 = 归档前的 active 行、v2 = 编辑前的归档行）。
 async fn archived_with_post_archive_edit(lt: &Lingtai) -> Memory {
     let m = add(lt, MemoryStatus::Active).await;
-    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .unwrap();
     let archived = lt.store.get_memory_quiet(&m.id).await.unwrap().unwrap();
     lt.update(
         &m.id,
@@ -156,7 +162,7 @@ async fn restore_with_expectation_passes_the_expectation_down_and_refuses_negati
     );
 
     // 不带期望值：不比对（再归档一次后恢复）
-    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档")
+    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "再归档", None)
         .await
         .unwrap();
     let out = lt.restore_archived(&m.id, "human:carol").await.unwrap();
@@ -296,7 +302,7 @@ async fn archived_embedded_row(lt: &Lingtai) -> String {
         .unwrap()
         .id;
     lt.embed_memory(&id).await.unwrap();
-    lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档")
+    lt.set_status(&id, MemoryStatus::Archived, "human:hjx", "人工归档", None)
         .await
         .unwrap();
     id

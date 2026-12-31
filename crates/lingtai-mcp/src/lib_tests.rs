@@ -1948,6 +1948,104 @@ mod proposal_auto_review_tests {
         }
     }
 
+    /// #65：直连提案路径响读后的角色复判。guard = Some(非特权身份的授权门)
+    /// 时 gated_target 在响读后按现 scope 复判 Writer——此前角色门只判在
+    /// 工具层那次静默读上，行在两读之间迁 scope 的窄窗里直连落提案而 REST
+    /// `row_for_write` 会拒。窗本身在同步调用内不可注入；本用例直接构造
+    /// 窗后状态（行已在调用者无 Writer 的 scope），复判代码路径与窗内迁移
+    /// 被拒是同一处——拒的是「响读到的现 scope 无 Writer」，与窗内迁移后
+    /// 被拒等价。
+    #[tokio::test]
+    async fn direct_proposal_reread_rechecks_role_gate() {
+        use lingtai_identity::{AuthContext, ScopeGuard};
+        use lingtai_store::backend::Role;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        lt.store
+            .set_acl("team:eng", "alice", Role::Reader)
+            .await
+            .unwrap();
+        lt.store
+            .set_acl("team:eng", "carol", Role::Admin)
+            .await
+            .unwrap();
+        let t = active(&lt, "team:eng").await;
+        let b = backend(&lt, 0.8);
+
+        // alice（reader@team:eng）：owner 门放行（team 域 trusted-operator），
+        // 响读后的角色复判拒——这正是修复前窗里放行、修复后拦截的路径
+        let alice = ScopeGuard::for_identity(
+            lingtai_store::Store::from_arc(lt.store.clone()),
+            Some(AuthContext {
+                user: "alice".into(),
+                is_super: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let err = b
+            .propose_edit_as(
+                &t.id,
+                edit("复判拦截的修正正文，长度足够通过校验"),
+                Some("alice"),
+                Some(&alice),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("身份无权"), "{err}");
+        assert!(
+            lt.store
+                .list_memories(None, None, None, None, None, 50, 0)
+                .await
+                .unwrap()
+                .iter()
+                .all(|m| m.id == t.id),
+            "被拒的提案不落行"
+        );
+
+        // deprecate 同门
+        let err = b
+            .propose_deprecate_as(
+                &t.id,
+                "复判拦截的弃用理由，长度足够通过校验",
+                Some("alice"),
+                Some(&alice),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("身份无权"), "{err}");
+
+        // carol（admin@team:eng）：复判通过照常落提案（pending——team 域无人审策略）
+        let carol = ScopeGuard::for_identity(
+            lingtai_store::Store::from_arc(lt.store.clone()),
+            Some(AuthContext {
+                user: "carol".into(),
+                is_super: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let out = b
+            .propose_edit_as(
+                &t.id,
+                edit("复判放行的修正正文，长度足够通过校验"),
+                Some("carol"),
+                Some(&carol),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending", "team 域留 pending（零漂移）");
+
+        // None guard（超管/无身份信任态）：复判跳过，零漂移
+        let t2 = active(&lt, "team:eng").await;
+        let out = b
+            .propose_edit_as(&t2.id, edit("信任态零漂移的修正正文，长度足够"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out.status, "pending", "信任态直过（零漂移）");
+    }
+
     #[test]
     fn default_scores_of_both_crates_agree() {
         assert_eq!(
@@ -1969,6 +2067,7 @@ mod proposal_auto_review_tests {
                 &t.id,
                 edit("直连面修正后的记忆正文，长度足够通过校验"),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1986,7 +2085,12 @@ mod proposal_auto_review_tests {
         let b = backend(&lt, 0.5).with_judge(Some(Arc::new(Failing)));
         let t = active(&lt, "personal:hjx").await;
         let out = b
-            .propose_edit_as(&t.id, edit("判定器失败的修正正文，长度足够通过校验"), None)
+            .propose_edit_as(
+                &t.id,
+                edit("判定器失败的修正正文，长度足够通过校验"),
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(out.status, "pending");
@@ -1998,6 +2102,7 @@ mod proposal_auto_review_tests {
             .propose_edit_as(
                 &t2.id,
                 edit("无判定器缺省分的修正正文，长度足够通过校验"),
+                None,
                 None,
             )
             .await
@@ -2020,6 +2125,7 @@ mod proposal_auto_review_tests {
                 &t.id,
                 edit("槽内无判定器的修正正文，长度足够通过校验"),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2031,6 +2137,7 @@ mod proposal_auto_review_tests {
             .propose_edit_as(
                 &t2.id,
                 edit("槽内换判定器后的修正正文，长度足够通过校验"),
+                None,
                 None,
             )
             .await
@@ -2050,7 +2157,7 @@ mod proposal_auto_review_tests {
         let team = active(&lt, "team:eng").await;
 
         let out = b
-            .propose_deprecate_as(&mine.id, "直连面弃用理由，长度足够通过校验", None)
+            .propose_deprecate_as(&mine.id, "直连面弃用理由，长度足够通过校验", None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -2059,13 +2166,13 @@ mod proposal_auto_review_tests {
         );
 
         let err = b
-            .propose_deprecate_as(&theirs.id, "越权弃用理由，长度足够通过校验", None)
+            .propose_deprecate_as(&theirs.id, "越权弃用理由，长度足够通过校验", None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("outside operator scope"), "{err}");
 
         let out = b
-            .propose_deprecate_as(&team.id, "团队库弃用理由，长度足够通过校验", None)
+            .propose_deprecate_as(&team.id, "团队库弃用理由，长度足够通过校验", None, None)
             .await
             .unwrap();
         assert_eq!(out.status, "pending");
@@ -2073,7 +2180,7 @@ mod proposal_auto_review_tests {
         let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "hjx", None);
         let plain = active(&lt, "personal:hjx").await;
         let out = b
-            .propose_deprecate_as(&plain.id, "无策略弃用理由，长度足够通过校验", None)
+            .propose_deprecate_as(&plain.id, "无策略弃用理由，长度足够通过校验", None, None)
             .await
             .unwrap();
         assert_eq!(out.status, "pending", "无策略恒 pending（零漂移）");

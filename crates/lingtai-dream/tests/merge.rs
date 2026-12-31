@@ -379,12 +379,19 @@ async fn legacy_merge_candidate_pair_is_not_auto_archived() {
         MemoryStatus::Conflict,
         "dream",
         &format!("merge candidate: ~{}", m1.id),
+        None,
     )
     .await
     .unwrap();
-    lt.set_status(&m2.id, MemoryStatus::Active, "human", "误判：两条各有价值")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m2.id,
+        MemoryStatus::Active,
+        "human",
+        "误判：两条各有价值",
+        None,
+    )
+    .await
+    .unwrap();
 
     // 重扫：存量落款兼容识别 → 整对剔除——不送 LLM、不自动归档早入者、
     // 不进计数、不落事件
@@ -490,14 +497,21 @@ async fn conflict_and_archived_members_do_not_participate() {
         .upsert_vector(&archived.id, 2, &[0.994, 0.1])
         .await
         .unwrap();
-    lt.set_status(&conflict.id, MemoryStatus::Conflict, "tester", "测试置冲突")
-        .await
-        .unwrap();
+    lt.set_status(
+        &conflict.id,
+        MemoryStatus::Conflict,
+        "tester",
+        "测试置冲突",
+        None,
+    )
+    .await
+    .unwrap();
     lt.set_status(
         &archived.id,
         MemoryStatus::Archived,
         "tester",
         "manual: 测试归档",
+        None,
     )
     .await
     .unwrap();

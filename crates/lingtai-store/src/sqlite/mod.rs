@@ -293,5 +293,5 @@ pub(crate) use memories::{
     SnapshotRow, Snapshoted, applied_proposal_final_msg, applied_proposal_reapply_msg,
     cross_scope_proposal_msg, illegal_archived_msg, memory_snapshot_json, not_archived_msg,
     parse_snapshot_full, restore_target_status, stale_pinned_msg, stale_proposal_msg,
-    stale_restore_msg, stale_rollback_msg,
+    stale_restore_msg, stale_rollback_msg, stale_scope_msg,
 };

@@ -102,13 +102,13 @@ async fn graph_hits_matching_linearization_and_status() {
     // 状态流转不滤：溯源记忆 archived 后命中仍在、src_status 标注
     //（pending 先测——archived 是终态，回 pending 走 rollback 面不重测）
     store
-        .set_status(&mem_id, MemoryStatus::Pending, "t", "重审")
+        .set_status(&mem_id, MemoryStatus::Pending, "t", "重审", None)
         .await
         .unwrap();
     let hits = svc.search_graph_hits("postgresql", SCOPE, 1).await.unwrap();
     assert_eq!(hits[0].src_status, "pending");
     store
-        .set_status(&mem_id, MemoryStatus::Archived, "t", "审")
+        .set_status(&mem_id, MemoryStatus::Archived, "t", "审", None)
         .await
         .unwrap();
     let hits = svc.search_graph_hits("postgresql", SCOPE, 1).await.unwrap();
@@ -878,6 +878,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<Memory> {
         lingtai_store::backend::StoreBackend::set_status(
             self.inner.as_ref(),
@@ -885,6 +886,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             status,
             actor,
             reason,
+            expected_scope,
         )
         .await
     }

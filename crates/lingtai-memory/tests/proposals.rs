@@ -79,7 +79,7 @@ async fn propose_writes_audit_events() {
     lt.propose_deprecate(&t.id, "门面废弃理由也够长", "agent")
         .await
         .unwrap_err(); // 单开互斥（edit 先占）
-    lt.set_status(&p.id, MemoryStatus::Archived, "human:r", "驳回")
+    lt.set_status(&p.id, MemoryStatus::Archived, "human:r", "驳回", None)
         .await
         .unwrap();
     let p2 = lt
@@ -106,7 +106,7 @@ async fn set_status_routes_proposal_approval() {
         .await
         .unwrap();
     let returned = lt
-        .set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+        .set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准", None)
         .await
         .unwrap();
     assert_eq!(returned.id, t.id, "apply 返回目标行");
@@ -131,7 +131,7 @@ async fn set_status_routes_proposal_approval() {
         .await
         .unwrap();
     let ok = lt
-        .set_status(&plain.id, MemoryStatus::Active, "human:r", "ui: 批准")
+        .set_status(&plain.id, MemoryStatus::Active, "human:r", "ui: 批准", None)
         .await
         .unwrap();
     assert_eq!(ok.id, plain.id, "普通行原行激活");
@@ -140,7 +140,7 @@ async fn set_status_routes_proposal_approval() {
         .propose_edit(&t.id, &patch("驳回路径提案十个汉字哦"), "agent", "via MCP")
         .await
         .unwrap();
-    lt.set_status(&p2.id, MemoryStatus::Archived, "human:r", "ui: 驳回")
+    lt.set_status(&p2.id, MemoryStatus::Archived, "human:r", "ui: 驳回", None)
         .await
         .unwrap();
     assert_eq!(
@@ -151,6 +151,99 @@ async fn set_status_routes_proposal_approval() {
             .unwrap()
             .body,
         "批准后生效的提案十个字"
+    );
+}
+
+/// expected_scope 的对象面（#62/#85）：通用路径带它 = scope 前置条件
+/// （相符过 / 迁 scope 后 Stale 且零写）；批准在途提案的 apply 分支带它
+/// = 调用方误用即拒（apply 事务自有同 scope 守卫，不静默忽略）。
+#[tokio::test]
+async fn set_status_expected_scope_object_surface() {
+    let dir = tempdir();
+    let lt = lt(&dir);
+
+    // apply 分支带 expected_scope → Invalid，提案与目标都不动
+    let t = active(&lt, "personal:u1").await;
+    let p = lt
+        .propose_edit(&t.id, &patch("批准分支拒scope的提案"), "agent", "via MCP")
+        .await
+        .unwrap();
+    let err = lt
+        .set_status(
+            &p.id,
+            MemoryStatus::Active,
+            "human:rev",
+            "ui: 批准",
+            Some(&p.scope),
+        )
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("expected_scope"), "应点名误用键：{msg}");
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&p.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemoryStatus::Pending,
+        "误用被拒后提案行不动"
+    );
+    assert_eq!(
+        lt.store
+            .get_memory_quiet(&t.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        "原始正文至少十个字符以上",
+        "目标未被应用"
+    );
+
+    // 通用路径：带预取时读到的 scope 正常翻转；迁 scope 后带旧值 Stale
+    let plain = lt
+        .add(NewMemory {
+            status: MemoryStatus::Pending,
+            ..default_episodic("personal:u1")
+        })
+        .await
+        .unwrap();
+    let ok = lt
+        .set_status(
+            &plain.id,
+            MemoryStatus::Active,
+            "human:r",
+            "ui: 批准",
+            Some("personal:u1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.id, plain.id, "scope 相符照常翻转");
+
+    let mut moved = default_episodic("team:r3-target");
+    moved.status = MemoryStatus::Active;
+    let updated = lt
+        .update(&plain.id, &moved, "human:u1", "迁 scope")
+        .await
+        .unwrap();
+    assert_eq!(updated.scope, "team:r3-target");
+    let err = lt
+        .set_status(
+            &plain.id,
+            MemoryStatus::Archived,
+            "human:r",
+            "ui: 归档",
+            Some("personal:u1"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<lingtai_types::model::CoreError>(),
+            Some(lingtai_types::model::CoreError::Stale(_))
+        ),
+        "迁 scope 后带旧 scope 应 Stale：{err:#}"
     );
 }
 
@@ -777,7 +870,7 @@ async fn applied_events_carry_target_pinned() {
         .await
         .unwrap();
     let out = lt
-        .set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+        .set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准", None)
         .await
         .unwrap();
     assert_eq!(out.id, pinned_t.id, "apply 返回目标行");
@@ -793,7 +886,7 @@ async fn applied_events_carry_target_pinned() {
         .await
         .unwrap();
     let out = lt
-        .set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+        .set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准", None)
         .await
         .unwrap();
     assert_eq!(out.status, MemoryStatus::Conflict, "deprecate apply 置冲突");
@@ -827,6 +920,7 @@ async fn applied_events_carry_informed_consent_and_reason() {
         MemoryStatus::Active,
         "human:rev",
         "review batch",
+        None,
         Some(true),
         None,
     )
@@ -854,7 +948,7 @@ async fn applied_events_carry_informed_consent_and_reason() {
         )
         .await
         .unwrap();
-    lt.set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准")
+    lt.set_status(&p.id, MemoryStatus::Active, "human:rev", "ui: 批准", None)
         .await
         .unwrap();
     let applied = events(&lt, "memory.deprecate_applied").await;
@@ -941,7 +1035,13 @@ async fn generic_status_path_rejects_reserved_applied_reason() {
     ] {
         let vers_before = lt.versions_of(id).await.unwrap().len();
         let err = lt
-            .set_status(id, MemoryStatus::Archived, "u1", PROPOSAL_ROW_ARCHIVED)
+            .set_status(
+                id,
+                MemoryStatus::Archived,
+                "u1",
+                PROPOSAL_ROW_ARCHIVED,
+                None,
+            )
             .await
             .expect_err("通用状态路径带保留 reason 应拒");
         assert!(
@@ -960,7 +1060,13 @@ async fn generic_status_path_rejects_reserved_applied_reason() {
     // 正向对照：不带保留 reason 的归档照常，版本链最新一条是调用方 reason——
     // 被驳回的提案行版本链里没有应用快照（详情页不会把它标成已应用）
     let out = lt
-        .set_status(&p.id, MemoryStatus::Archived, "u1", "rejected by reviewer")
+        .set_status(
+            &p.id,
+            MemoryStatus::Archived,
+            "u1",
+            "rejected by reviewer",
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(out.status, MemoryStatus::Archived, "普通 reason 的归档照常");
@@ -1044,6 +1150,7 @@ async fn set_status_with_expectation_guards_target_pinned() {
             MemoryStatus::Active,
             "human:rev",
             "ui: 批准",
+            None,
             Some(true),
             None,
         )
@@ -1062,6 +1169,7 @@ async fn set_status_with_expectation_guards_target_pinned() {
             MemoryStatus::Active,
             "human:rev",
             "ui: 批准",
+            None,
             Some(false),
             None,
         )
@@ -1085,6 +1193,7 @@ async fn set_status_with_expectation_guards_target_pinned() {
             MemoryStatus::Active,
             "human:r",
             "ui: 批准",
+            None,
             Some(false),
             None,
         )
@@ -1141,6 +1250,7 @@ async fn set_status_with_expectation_guards_the_proposal_version() {
             "human:rev",
             "ui: 批准",
             None,
+            None,
             Some(0),
         )
         .await
@@ -1162,6 +1272,7 @@ async fn set_status_with_expectation_guards_the_proposal_version() {
             "human:rev",
             "ui: 批准",
             None,
+            None,
             Some(-1),
         )
         .await
@@ -1180,6 +1291,7 @@ async fn set_status_with_expectation_guards_the_proposal_version() {
             MemoryStatus::Active,
             "human:rev",
             "ui: 批准",
+            None,
             None,
             Some(1),
         )
@@ -1203,6 +1315,7 @@ async fn set_status_with_expectation_guards_the_proposal_version() {
             MemoryStatus::Active,
             "human:r",
             "ui: 批准",
+            None,
             None,
             Some(0),
         )
@@ -1328,7 +1441,7 @@ async fn legacy_forged_cross_scope_proposal_is_rejected_on_approve() {
             .await
             .unwrap();
         let err = lt
-            .set_status(&row.id, MemoryStatus::Active, "attacker", "approve")
+            .set_status(&row.id, MemoryStatus::Active, "attacker", "approve", None)
             .await
             .unwrap_err();
         assert!(

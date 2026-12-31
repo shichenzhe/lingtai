@@ -456,7 +456,7 @@ fn propose_edit_validation_matrix() {
         "deprecate 与 edit 同锁互斥"
     );
     // 驳回后可再提案
-    st.set_status(&p1.id, MemoryStatus::Archived, "human:t", "驳回")
+    st.set_status(&p1.id, MemoryStatus::Archived, "human:t", "驳回", None)
         .unwrap();
     assert!(
         st.propose_memory_edit(&t.id, &patch_of("驳回后新提案十个字以上"))
@@ -469,7 +469,7 @@ fn propose_edit_validation_matrix() {
 fn archived_target_rejected_on_propose_and_apply() {
     let st = tmp_store();
     let t = active_memory(&st, "personal:u1");
-    st.set_status(&t.id, MemoryStatus::Archived, "human:t", "归档")
+    st.set_status(&t.id, MemoryStatus::Archived, "human:t", "归档", None)
         .unwrap();
     assert!(
         matches!(
@@ -484,7 +484,7 @@ fn archived_target_rejected_on_propose_and_apply() {
     let p = st
         .propose_memory_edit(&t2.id, &patch_of("先提案后归档十个字以上"))
         .unwrap();
-    st.set_status(&t2.id, MemoryStatus::Archived, "human:t", "归档")
+    st.set_status(&t2.id, MemoryStatus::Archived, "human:t", "归档", None)
         .unwrap();
     assert!(
         matches!(

@@ -65,12 +65,17 @@ impl StoreBackend for SqliteStore {
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<Memory> {
         let store = self.clone();
         let id = id.to_string();
         let actor = actor.to_string();
         let reason = reason.to_string();
-        on_blocking_pool(move || store.set_status(&id, status, &actor, &reason)).await
+        let expected_scope = expected_scope.map(|s| s.to_string());
+        on_blocking_pool(move || {
+            store.set_status(&id, status, &actor, &reason, expected_scope.as_deref())
+        })
+        .await
     }
 
     async fn list_memories(

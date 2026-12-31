@@ -957,13 +957,16 @@ impl MemoryBackend for RestBackend {
 
     /// 身份感知 edit 提案覆写：rest 形态治理由 serve 端
     /// reader/writer ACL 承担（operator 身份在服务端）——显式委托
-    /// [`Self::propose_edit`]。批 11 起 trait 零缺省实现（spec §5.2
+    /// [`Self::propose_edit`]。`guard` 忽略：角色复判在 serve 端
+    /// `row_for_write`（direct 形态的 #65 窄窗在 rest 面不存在——
+    /// 治理整个在服务端）。批 11 起 trait 零缺省实现（spec §5.2
     /// ——语义与原缺省体逐字节同）。
     async fn propose_edit_as(
         &self,
         target_id: &str,
         patch: ProposalPatch,
         _operator: Option<&str>,
+        _guard: Option<&ScopeGuard>,
     ) -> Result<MemoryDto> {
         self.propose_edit(target_id, patch).await
     }
@@ -975,6 +978,7 @@ impl MemoryBackend for RestBackend {
         target_id: &str,
         reason: &str,
         _operator: Option<&str>,
+        _guard: Option<&ScopeGuard>,
     ) -> Result<MemoryDto> {
         self.propose_deprecate(target_id, reason).await
     }

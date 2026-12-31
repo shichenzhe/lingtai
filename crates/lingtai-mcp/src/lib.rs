@@ -446,7 +446,12 @@ pub trait MemoryBackend: Send + Sync {
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Result<MemoryDto>;
     /// 身份感知 edit 提案：`operator = Some(会话用户名)`
     /// = 非超管会话身份（owner 自查门按会话身份判——本人库可用，
-    /// F-1 缺口闭合）；`None` = 配置 owner 现状。自动审语义同
+    /// F-1 缺口闭合）；`None` = 配置 owner 现状。`guard = Some(非特权
+    /// 身份的授权门)` = 响读后按现 scope 复判角色门（#65：直连提案路径
+    /// 的角色判定此前只判在工具层那次静默读上，行在两读之间迁 scope 的
+    /// 窄窗里直连落提案而 REST `row_for_write` 会拒）；`None` = 超管/
+    /// 无身份信任态（与工具层 `ensure_identity_row` 的直过分支同源）。
+    /// 自动审语义同
     /// [`Self::propose_edit`]；rest 形态显式委托
     /// [`MemoryBackend::propose_edit`]（rest 面治理由 serve 端
     /// reader/writer ACL 承担，本面无额外动作）；批 11 起 trait 方法零
@@ -456,15 +461,18 @@ pub trait MemoryBackend: Send + Sync {
         target_id: &str,
         patch: ProposalPatch,
         operator: Option<&str>,
+        guard: Option<&ScopeGuard>,
     ) -> anyhow::Result<MemoryDto>;
     /// 身份感知 deprecate 提案：自动审语义同 [`Self::propose_deprecate`]；
-    /// rest 形态显式委托 [`MemoryBackend::propose_deprecate`]（治理在 serve
+    /// `guard` 语义同 [`Self::propose_edit_as`]；rest 形态显式委托
+    /// [`MemoryBackend::propose_deprecate`]（治理在 serve
     /// 端——同 [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
     async fn propose_deprecate_as(
         &self,
         target_id: &str,
         reason: &str,
         operator: Option<&str>,
+        guard: Option<&ScopeGuard>,
     ) -> anyhow::Result<MemoryDto>;
     /// （O-4 裁定）事件游标增量读：`after`（事件 ULID）之后的
     /// 增量（ASC 升序，webhook 投递面同一游标原语）；`None` = 从头。
@@ -1102,12 +1110,15 @@ impl MemServer {
         // 非超管身份 → operator=会话用户名（身份感知
         // operator 门——DirectBackend 覆写按会话身份判 owner 域，本人库
         // 提案可用）；超管/None → None（配置 owner 现状）。actor 记
-        // operator 在场时的会话用户名，缺省 "agent"。
+        // operator 在场时的会话用户名，缺省 "agent"。guard 同源：非特权
+        // 身份带下去，响读后按现 scope 复判角色门（#65——静默读与响读
+        // 之间行迁 scope 的窄窗收口）；特权态传 None 与直过分支同语义。
         let operator = identity
             .0
             .as_ref()
             .filter(|m| !m.is_super)
             .map(|m| m.user.as_str());
+        let row_gate = (!guard.is_privileged()).then_some(&guard);
         self.backend
             .propose_edit_as(
                 &p.id,
@@ -1118,6 +1129,7 @@ impl MemServer {
                     confidence: p.confidence,
                 },
                 operator,
+                row_gate,
             )
             .await
             .map(Json)
@@ -1142,14 +1154,15 @@ impl MemServer {
             .await?;
         // operator 接线同 memory_edit（非超管 → 会话用户名；
         // 超管/None → None 配置 owner 现状；actor 记 operator 在场时的
-        // 会话用户名，缺省 "agent"）。
+        // 会话用户名，缺省 "agent"）。row_gate 同 memory_edit（#65）。
         let operator = identity
             .0
             .as_ref()
             .filter(|m| !m.is_super)
             .map(|m| m.user.as_str());
+        let row_gate = (!guard.is_privileged()).then_some(&guard);
         self.backend
-            .propose_deprecate_as(&p.id, &p.reason, operator)
+            .propose_deprecate_as(&p.id, &p.reason, operator, row_gate)
             .await
             .map(Json)
             .map_err(err_data)

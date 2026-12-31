@@ -45,8 +45,10 @@ impl StoreBackend for PgStore {
         status: MemoryStatus,
         actor: &str,
         reason: &str,
+        expected_scope: Option<&str>,
     ) -> anyhow::Result<Memory> {
-        self.set_status(id, status, actor, reason).await
+        self.set_status(id, status, actor, reason, expected_scope)
+            .await
     }
 
     async fn list_memories(

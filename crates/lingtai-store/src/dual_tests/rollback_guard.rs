@@ -20,9 +20,15 @@ async fn archived_row(b: &dyn StoreBackend) -> Memory {
     let mut seed = nm("回滚前置条件的夹具正文：第一版");
     seed.status = MemoryStatus::Active;
     let m = b.add_memory(&seed).await.unwrap();
-    b.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .unwrap();
+    b.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .unwrap();
     m
 }
 
@@ -266,7 +272,7 @@ async fn the_final_guard_needs_the_pointer_and_the_applied_snapshot() {
             .propose_memory_edit(&t.id, &patch_of("终局守卫的夹具：被驳回的提案正文"))
             .await
             .unwrap();
-        b.set_status(&p.id, MemoryStatus::Archived, "human:rev", "驳回")
+        b.set_status(&p.id, MemoryStatus::Archived, "human:rev", "驳回", None)
             .await
             .unwrap();
         let out = b

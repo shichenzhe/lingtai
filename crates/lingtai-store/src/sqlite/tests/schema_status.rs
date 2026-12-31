@@ -166,7 +166,7 @@ fn set_status_snapshots_and_updates() {
     let s = tmp_store();
     let m = s.add_memory(&nm("v1")).unwrap();
     let m2 = s
-        .set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误")
+        .set_status(&m.id, MemoryStatus::Active, "human:hjx", "确认无误", None)
         .unwrap();
     assert_eq!(m2.status, MemoryStatus::Active);
     assert_eq!(m2.body, "v1"); // 只改状态，内容不动
@@ -196,7 +196,7 @@ fn missing_entities_return_none_or_err() {
             .is_err()
     );
     assert!(
-        s.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
+        s.set_status("nope", MemoryStatus::Active, "human:hjx", "r", None)
             .is_err()
     );
 }
@@ -209,7 +209,7 @@ fn missing_entities_return_none_or_err() {
 fn update_and_set_status_guard_archived_atomically() {
     let s = tmp_store();
     let m = s.add_memory(&nm("v1")).unwrap();
-    s.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+    s.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档", None)
         .unwrap();
 
     // 稳态保持：整体更新携带的 status 与行一致（archived→archived）放行
@@ -247,7 +247,7 @@ fn update_and_set_status_guard_archived_atomically() {
 
     // set_status 同守卫：archived→active 拒；archived→archived 幂等放行
     let err = s
-        .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复活未遂")
+        .set_status(&m.id, MemoryStatus::Active, "human:hjx", "复活未遂", None)
         .unwrap_err();
     assert!(matches!(
         err.downcast_ref::<CoreError>(),
@@ -257,7 +257,7 @@ fn update_and_set_status_guard_archived_atomically() {
         s.get_memory(&m.id).unwrap().unwrap().status,
         MemoryStatus::Archived
     );
-    s.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "幂等归档")
+    s.set_status(&m.id, MemoryStatus::Archived, "human:hjx", "幂等归档", None)
         .unwrap();
 
     // 缺 id 的错误种类保持 NotFound（api 层 404 语义的根）
@@ -268,7 +268,7 @@ fn update_and_set_status_guard_archived_atomically() {
         Some(CoreError::NotFound(_))
     ));
     assert!(matches!(
-        s.set_status("nope", MemoryStatus::Active, "human:hjx", "r")
+        s.set_status("nope", MemoryStatus::Active, "human:hjx", "r", None)
             .unwrap_err()
             .downcast_ref::<CoreError>(),
         Some(CoreError::NotFound(_))
@@ -332,7 +332,7 @@ fn get_memory_as_of_intervals_and_boundaries() {
         .update_memory(&m.id, &nm("body-v2"), "human:hjx", "第一次改写")
         .unwrap();
     let m3 = s
-        .set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档")
+        .set_status(&m.id, MemoryStatus::Archived, "human:hjx", "归档", None)
         .unwrap();
     let mut u4 = nm("body-v4");
     u4.status = MemoryStatus::Archived; // 稳态保持：archived→archived 放行

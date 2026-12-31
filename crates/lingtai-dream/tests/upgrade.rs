@@ -398,6 +398,7 @@ async fn legacy_pending_proposal_keeps_delayed_reconciliation_path() {
         MemoryStatus::Active,
         "human:accept",
         "approve legacy proposal",
+        None,
     )
     .await
     .unwrap();
@@ -442,6 +443,7 @@ async fn auto_upgrade_can_be_manually_rejected_and_originals_revived() {
         MemoryStatus::Archived,
         "human:ui",
         "reject: auto-upgrade overturned",
+        None,
     )
     .await
     .unwrap();
@@ -449,7 +451,7 @@ async fn auto_upgrade_can_be_manually_rejected_and_originals_revived() {
     // 原件复活：set_status 被 archived 守卫拒绝（合法流转断言——离开归档态
     // 走 rollback 或恢复转移，不是直接 set_status）
     let err = lt
-        .set_status(&m1.id, MemoryStatus::Active, "human:ui", "revive")
+        .set_status(&m1.id, MemoryStatus::Active, "human:ui", "revive", None)
         .await
         .unwrap_err();
     assert!(
@@ -1487,9 +1489,15 @@ async fn legacy_pending_cross_scope_proposal_is_not_cleaned() {
 
     // 人工批准这枚存量跨库提议之后：提议行所在库（alice）的原件照旧被
     // 对账归档；bob 侧原件不被跨库指针归档（单候选不成簇，不触 LLM）
-    lt.set_status(&legacy.id, MemoryStatus::Active, "alice", "approve legacy")
-        .await
-        .unwrap();
+    lt.set_status(
+        &legacy.id,
+        MemoryStatus::Active,
+        "alice",
+        "approve legacy",
+        None,
+    )
+    .await
+    .unwrap();
     let (_s2, chat2) = chat_returning(UPGRADE_TRUE).await;
     let rep = upgrade_pass(Arc::clone(&lt), &chat2, 50, false)
         .await

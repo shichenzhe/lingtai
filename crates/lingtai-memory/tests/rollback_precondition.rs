@@ -33,9 +33,15 @@ async fn active(lt: &Lingtai) -> Memory {
 /// 归档行）。
 async fn archived_with_post_archive_edit(lt: &Lingtai) -> Memory {
     let m = active(lt).await;
-    lt.set_status(&m.id, MemoryStatus::Archived, "human:alice", "人工归档")
-        .await
-        .unwrap();
+    lt.set_status(
+        &m.id,
+        MemoryStatus::Archived,
+        "human:alice",
+        "人工归档",
+        None,
+    )
+    .await
+    .unwrap();
     let archived = lt.store.get_memory_quiet(&m.id).await.unwrap().unwrap();
     lt.update(
         &m.id,

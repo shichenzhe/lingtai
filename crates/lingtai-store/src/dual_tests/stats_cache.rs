@@ -33,14 +33,14 @@ async fn stats_counts_equivalent_across_backends() {
         proc.type_ = MemoryType::Procedural;
         proc.status = MemoryStatus::Active;
         let m3 = b.add_memory(&proc).await.unwrap();
-        b.set_status(&m3.id, MemoryStatus::Conflict, "dream", "audit: 统计")
+        b.set_status(&m3.id, MemoryStatus::Conflict, "dream", "audit: 统计", None)
             .await
             .unwrap();
         let mut fb = nm("统计丁（feedback）");
         fb.type_ = MemoryType::Feedback;
         fb.status = MemoryStatus::Active;
         let m4 = b.add_memory(&fb).await.unwrap();
-        b.set_status(&m4.id, MemoryStatus::Archived, "human:t", "ui: 归档")
+        b.set_status(&m4.id, MemoryStatus::Archived, "human:t", "ui: 归档", None)
             .await
             .unwrap();
 
