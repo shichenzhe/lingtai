@@ -822,21 +822,13 @@ struct MemoryAddParams {
     /// Optional provenance strings — where this memory came from (a file path, URL, document name or conversation reference). Entries starting with `lt:` are system-owned pointer prefixes and are rejected; never pass them.
     #[serde(default)]
     sources: Option<Vec<String>>,
-    /// 已忽略——置信度由服务端判定（配了模型则模型判定，否则取 0.5），
-    /// 不要自报。保留此参数只为兼容旧调用方。
+    /// Ignored — confidence is judged by the server, not by the caller (a model judge when configured, otherwise a fixed default score). Anything you pass here has no effect; do not set it.
     #[serde(default)]
     confidence: Option<f64>,
-    /// 记忆级 TTL 的可选绝对过期时刻（RFC3339）——
-    /// additive 键（不传 = 永续，既有行为零漂移）；落库前归一（非法
-    /// 形态 invalid_params）。
+    /// Optional absolute expiry instant (RFC3339 with timezone) — after it the memory stops appearing in search and list results (it is hidden, not deleted). Convert relative phrases like "in 3 days" into an absolute timestamp yourself; a value that is not valid RFC3339 is rejected and nothing is saved. Omit for a permanent memory. A body long enough to be auto-split into multiple memories does not carry this field.
     #[serde(default)]
     expires_at: Option<String>,
-    /// （spec §三）可选到期触发时刻（RFC3339）——additive 键
-    /// （不传 = 普通记忆，既有行为零漂移）；落库前归一（`Lingtai::add`
-    /// 单点，非法形态 invalid_params——fail-fast 不静默落普通记忆）。
-    /// 过去时间合法 = 立即触发（不校验必须未来）。direct 形态经
-    /// [`MemoryAddRequest::trigger_at`] 进 `Lingtai::add` 归一；rest 形态
-    /// 纯透传键（serve 端归一）。
+    /// Optional reminder trigger instant (RFC3339 with timezone) — when due, the memory surfaces as a due reminder until it is acknowledged with reminder_ack. Past times are valid and fire immediately. Convert relative phrases like "tomorrow 9 am" into an absolute timestamp yourself; a value that is not valid RFC3339 is rejected and nothing is saved. Omit for a memory that needs no reminder. A body long enough to be auto-split into multiple memories does not carry this field.
     #[serde(default)]
     trigger_at: Option<String>,
     /// When the remembered event happened, or when you learned it

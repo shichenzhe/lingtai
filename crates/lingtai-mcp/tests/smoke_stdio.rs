@@ -100,6 +100,29 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         sources_desc.contains("provenance") && sources_desc.contains("lt:"),
         "memory_add 的 sources 参数须带 description（含 provenance 与保留前缀 lt:）: {add_s}"
     );
+    // 三个可选参数带 Agent 面描述（提示面契约，与 sources 钉同族）：expires_at/trigger_at
+    // 点名 RFC3339 与过期/提醒语义，confidence 点名服务端判定——删描述即红
+    let exp_desc = add_s["properties"]["expires_at"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        exp_desc.contains("RFC3339") && exp_desc.contains("expiry"),
+        "memory_add 的 expires_at 须带 description（含 RFC3339 与 expiry 语义）: {add_s}"
+    );
+    let trg_desc = add_s["properties"]["trigger_at"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        trg_desc.contains("RFC3339") && trg_desc.contains("reminder"),
+        "memory_add 的 trigger_at 须带 description（含 RFC3339 与 reminder 语义）: {add_s}"
+    );
+    let conf_desc = add_s["properties"]["confidence"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        conf_desc.contains("judged by the server"),
+        "memory_add 的 confidence 须带 description（点名服务端判定）: {add_s}"
+    );
     let search_s = schema_of("memory_search");
     assert!(search_s["properties"].get("query").is_some());
     assert!(
