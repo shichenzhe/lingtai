@@ -593,7 +593,7 @@ module.exports = async (ctx) => {
     const all = (await candidates()).sort();
     check(
       "批量添加成员：候选 = 在册用户（带姓名），尚无成员被排除",
-      all.join() === ["carol", "erin", "frank", "grace"].sort().join()
+      all.join() === ["carol", "erin", "frank", "grace", "root"].sort().join()
         && /卡罗尔/.test(await page.textContent('#lt-modal-form [data-multi="users"]')),
       all.join(","),
     );
@@ -622,7 +622,7 @@ module.exports = async (ctx) => {
     );
     await page.click("#btn-add-members");
     await page.waitForSelector("#lt-modal-form[open]");
-    check("批量添加成员：再开时已排除既有成员", (await candidates()).sort().join() === "frank,grace", (await candidates()).join());
+    check("批量添加成员：再开时已排除既有成员", (await candidates()).sort().join() === "frank,grace,root", (await candidates()).join());
     await page.click('#lt-modal-form [data-act="all"]');
     await page.click("#modal-ok");
     await waitClosed();
@@ -647,7 +647,7 @@ module.exports = async (ctx) => {
     const left = (await api("/api/teams/team%3Aplatform/members")).json.map((m) => m.user).sort();
     check(
       "成员：勾选两行批量移除（确认框点名人数），其余保留",
-      !rmDisabled && /2/.test(cfText) && left.join() === "erin,frank",
+      !rmDisabled && /2/.test(cfText) && left.join() === "erin,frank,root",
       JSON.stringify([cfText, left]),
     );
 

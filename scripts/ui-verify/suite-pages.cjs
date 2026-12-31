@@ -8028,7 +8028,11 @@ module.exports = async (ctx) => {
   // 提示页。本段不设 4xx 白名单——/api/me/profile 回 401 即套件转红。
   await scene("boot-profile", [], async () => {
     const page = await newPage(browser, "boot-profile");
-    await page.goto(base + (await codeLoginUrl("root")));
+    // bootstrap 超管 = auth_token 注入身份 default（直注 cookie）——码换发
+    // 身份必带一枚 login-code 令牌（签发即落 user_tokens），令牌表空态
+    // 断言要用无令牌身份
+    await page.context().addCookies([{ name: "lingtai_auth", value: boot, url: base }]);
+    await page.goto(base + "/app/profile");
     await page.waitForSelector(".lt-sider nav");
     await page.goto(base + "/app/profile");
     await page.waitForSelector("#profile-noprofile", { timeout: 15000 }).catch(() => {});
