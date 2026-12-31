@@ -14,7 +14,7 @@ debug = "line-tables-only"
 edition = "2024"
 rust-version = "1.91"
 version = "0.1.0"
-license = "Proprietary"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }

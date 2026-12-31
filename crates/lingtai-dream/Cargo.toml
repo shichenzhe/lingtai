@@ -3,7 +3,7 @@ name = "lingtai-dream"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 # 六 pass 传参 `lt: Arc<Lingtai>`——门面本体迁

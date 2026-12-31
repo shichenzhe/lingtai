@@ -157,4 +157,4 @@ PG / LDAP real-database cases depend on the container matrix (`lingtai-pg17-all`
 
 ## License
 
-[MIT](LICENSE)
+[MIT NC-1.1 (non-commercial)](LICENSE) — free to use, modify and redistribute for non-commercial purposes; commercial use requires a separate written license from the copyright holder. Not an OSI-approved open-source license.
