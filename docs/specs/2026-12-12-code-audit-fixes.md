@@ -250,6 +250,8 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 | 选项 | 做法 | 代价 |
 |---|---|---|
 | T0 不动 | 维持现状，文档里继续写「链接登录」 | 登录 CSRF 与 token 进历史两点留着 |
+
+〔2026-12-31 三轮清账回标〕仓库主人裁定 T0/T2 面的收口落为一次性登录码签名 URL（#20）：`?token=` 本体换发退役、`?code=` 一次性短时效码 + cookie Path 限定、超管按用户签发端点——提交 acda3b86。
 | T1 路径白名单 | 只在 `/login` 与 `/` 这几个路径上认 `?token=`，别处忽略 | 改动小；但现有「任意页面带 token 直接进」的链接会失效，属于行为变更 |
 | T2 一次性登录码 | 链接里不再是长期 token，而是短时效、用一次即废的登录码（`?login_code=`），由 CLI `lingtai login` 之类签发 | 根治：链接泄露的窗口只有几十秒，token 不进历史。要新增签发面与存储，是一个小批次 |
 
@@ -555,6 +557,7 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 ### 遗留
 
 - **R2**：库里的裸会话 id 行（原文未脱敏）墓碑化——要新增一个破坏性的 REST 入口，待裁定。
+  〔2026-12-31 三轮清账回标〕仓库主人裁定一次性 CLI 命令（不设常驻 REST 入口）：`lingtai session purge-legacy-hook-rows`（干跑缺省 + --apply，谓词 -wNNN 尾形零误伤，门面联动收口）——提交 d7fc099a。
 - **E-A、E-C 留给用户手动跑**（要用真模型，本批没跑）。E-A：挂一个超时 1.5 秒预算的 SessionEnd hook、同组里留一个每秒打点的进程，看 `claude -p` 返回后打点停在哪一刻——
   ```bash
   printf '#!/usr/bin/env bash\necho "hook pid=$$ pgid=$(ps -o pgid= -p $$)" >> /tmp/lt-ea.log\n( while true; do date +%%T >> /tmp/lt-ea.log; sleep 1; done ) &\nsleep 5\n' > /tmp/lt-ea-hook.sh && chmod +x /tmp/lt-ea-hook.sh

@@ -119,7 +119,9 @@
 4. `memory_add` 的 `sources` 参数描述（prompt 面，改它须附行为证据）。
 〔2026-12-29 清账回标：已做（清账 ⑤ 组，提交 `cc7f1cdc`）——`memory_add` 的 `sources` 参数带描述（含保留前缀警告）；行为证据：边界场景一组两臂对照 + 服务端守卫守住，写场景基线饱和、量不出增量（testing §2.16 / §2.15）（清账台账 #61）。〕
 5. `/status` 对目标行再判 Admin + 留痕（批 N 四级遗留）。
+   〔2026-12-31 三轮清账回标：仓库主人裁定做——状态转移面对象级再判 Admin + 越权留痕（memories.status_denied），五端点同款；提交 ada9d44f。〕
 6. 批 N 七级规格 §七 的七条不变：保留期豁免按 owner 绑定、存量伪造行巡检与批量处置（等裁定）、pending / conflict 画像行口径、画像探测的前缀共享、画像轮探测与更新之间的窄窗、畸形 4+ 段 scope 与精确相等的交互（修法等裁定）、批 N 六级其余条目。
 7. 网关形态若日后带上非超管身份：工具层的 `needs_row_gate` 按身份判、`ScopeGuard::is_privileged` 按守卫判（`RestBackend::scope_guard` 恒回信任态、不读身份），两者会分叉——`memory_get` 会打两次 REST GET（目标行多触一次），判权仍由 REST 面承担、不漏判。要带身份时先让 `scope_guard` 读身份。
 8. 直连提案路径的角色门只判在工具层那次静默读到的 scope 上（`ensure_identity_row` → `propose_*_as` → `gated_target`）；`gated_target` 响读后的复判只覆盖 owner 门。行从调用者有角色的 scope 迁到无角色的 scope 的窄窗（只经 rollback 还原 scope 触达）里，直连形态仍会落提案，REST `row_for_write` 会拒。要补须把守卫带进后端契约（`propose_*_as` 加参数）。
+   〔2026-12-31 三轮清账回标：仓库主人裁定做——角色门进 store 契约（`propose_edit_as` / `propose_deprecate_as` 加 guard 参，`gated_target` 响读后 `authorize_row` 复判 Role::Writer；窄窗 = 行经 rollback 还原 scope 触达），提交 ada9d44f。〕
 〔2026-12-29 清账回标：需仓库主人裁定——属收紧鉴权（守卫进后端契约、`propose_*_as` 加参），清账口径下安全类不由批会话自裁（清账台账 #65）。〕
