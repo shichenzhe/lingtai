@@ -532,6 +532,8 @@ async fn cluster_candidates(
             // （索引检索不载元数据——dream 面天然含过期行 = 治理全量，
             // 「提炼层长」共识；不设字段免误导），缺省 false 即本义。
             include_expired: false,
+            // dream 相似检索 = 当前有效面（历史回看是检索 wire 的事）
+            historical: false,
         };
         let mut tops: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
         for m in candidates {
