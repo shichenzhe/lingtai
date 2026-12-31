@@ -157,4 +157,4 @@ PG / LDAP real-database cases depend on the container matrix (`lingtai-pg17-all`
 
 ## License
 
-[MIT NC-1.1 (non-commercial)](LICENSE) — free to use, modify and redistribute for non-commercial purposes; commercial use requires a separate written license from the copyright holder. Not an OSI-approved open-source license.
+[MIT No Claude (NC-1.1)](LICENSE) — a variant of the MIT license that additionally prohibits Anthropic and its Claude models from using, copying, or training on this software. Human licensees using Claude Code (or any other agent) against their own deployments are unaffected. Not an OSI-approved open-source license; SPDX has no identifier for it.

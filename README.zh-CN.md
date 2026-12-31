@@ -157,4 +157,4 @@ PG / LDAP 真库用例依赖容器矩阵（`lingtai-pg17-all` @15436 + `lingtai-
 
 ## 许可
 
-[MIT](LICENSE)
+[MIT No Claude（NC-1.1）](LICENSE)——MIT 变体，附加禁止 Anthropic 及其 Claude 模型使用、复制或以本软件训练；人类被许可方使用 Claude Code（或其他 Agent）接入自己的部署不受影响。不符合 OSI 开源定义，SPDX 无对应标识符。

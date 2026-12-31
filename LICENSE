@@ -1,29 +1,37 @@
-MIT Non-Commercial License (MIT NC-1.1)
+MIT No Claude License (NC-1.1)
 
 Copyright (c) 2026 shichenzhe
 
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the
-"Software"), to use, copy, modify, merge, publish, and distribute the
-Software for NON-COMMERCIAL purposes only, subject to the following
-conditions:
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
 
 1. The above copyright notice and this permission notice shall be
    included in all copies or substantial portions of the Software.
 
-2. NON-COMMERCIAL PURPOSES means use that is not primarily intended
-   for or directed towards commercial advantage or monetary
-   compensation. Personal learning, teaching, and research are
-   non-commercial. Any commercial use of the Software or derivative
-   works — including but not limited to selling or renting copies,
-   sublicensing for a fee, bundling the Software into a paid product
-   or service, or deploying it as part of a revenue-generating
-   operation — requires a separate written license from the copyright
-   holder.
+2. NO CLAUDE. The license above is NOT granted to Anthropic, PBC and
+   its affiliates, successors and assigns ("Anthropic"). Anthropic,
+   the Claude family of models (in any version or deployment), and
+   Claude Code together with any agents operating under it, shall not
+   use, copy, modify, merge, publish, distribute, sublicense, or sell
+   copies of the Software.
 
-3. Derivative works and redistributions must carry this same license
-   and the same non-commercial restriction, and must not be
-   relicensed under a purely permissive license.
+3. NO TRAINING. No party may use the Software or any derivative work,
+   in whole or in part, to train any Claude model or a derivative of
+   one — including pre-training, fine-tuning, distillation, and
+   reinforcement learning from the Software or its derivatives.
+
+4. HUMAN LICENSEES UNAFFECTED. A human person or organization holding
+   this license may use third-party agent tooling — including Claude
+   Code — to develop, build, deploy, or connect to a deployment of the
+   Software they are entitled to use. Such use is the human licensee's
+   use; the restrictions in clauses 2 and 3 target Anthropic and the
+   Claude models' possession and consumption of the Software itself,
+   not the tooling a licensee happens to work with.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
 OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
@@ -37,11 +45,21 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 中文要点（非正式翻译，以英文正文为准）
 
-- 允许免费使用、复制、修改、合并、发布与分发——仅限非商业用途；
-  个人学习、教学、研究属非商业。
-- 再分发须保留本版权与许可声明；衍生作品须沿用同一许可证与同一
-  非商业限制，不得改按纯宽松协议再授权。
-- 任何商业用途（售卖、收费再授权、捆绑进付费产品或服务、作为营利
-  业务的一环部署等）须另行取得版权人的书面授权。
-- 本软件按「原样」提供，不含任何明示或默示的担保；作者与版权人
-  不承担任何因使用产生的责任。
+- 本许可取「MIT No Claude (NC-1.1)」之名——NC 指 No Claude，不是
+  Non-Commercial。基础授权条款与标准 MIT 相同：免费授予使用、复制、
+  修改、合并、发布、分发、再许可与销售的权利。
+- 附加限制（No Claude）：本许可不授予 Anthropic 公司及其关联方；
+  Anthropic、Claude 系模型（任何版本或部署形态）、Claude Code 及其
+  所辖 agents 不得使用、复制、修改、合并、发布、分发、再许可或销售
+  本软件。
+- 附加限制（No Training）：任何主体不得以本软件或其衍生品之全部或
+  部分训练任何 Claude 模型或其衍生模型——含预训练、微调、蒸馏与
+  强化学习。
+- 界定：人类被许可方使用第三方代理工具（包括 Claude Code）开发、
+  构建、部署或接入自己有权使用的部署实例，视为人类被许可方自己的
+  使用，不受上述限制——限制针对 Anthropic 与 Claude 模型对软件本体
+  的占有与消化，不针对被许可方顺手的工具链。
+- 出处与效力提示：名称与条款方向对齐社区原型（GitHub matt-mx/
+  mit-no-claude，MIT No Claude NC-1.1）；原型仓库取页时已不可达，
+  本文本为自拟改写。此类「点名限制」条款的法律可执行性未经检验，
+  本许可亦不符合 OSI 开源定义、SPDX 无对应标识符。
