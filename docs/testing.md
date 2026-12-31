@@ -1004,6 +1004,14 @@ The pre-registered verdict rule (written before any arm ran, in the round-3 disp
   - recorded, T365 vs D: net +24 / +9 (flips 48 / 19, band 13.9 / 8.7) — the long half-life is strictly better than the short one on this time structure.
 - **Verdict: the default τ falls to 365** (w_r stays 0.1); `recency_tau_days` default moved 30 → 365, the anchor is `occurred_at` single-key — configuration.md's `search.recency_*` rows and architecture §6.2 carry the readings. hit@5 base rates: W0 939 (0.5691), D 916 (0.5552), T365 940 (0.5697), D-warm 915 (0.5545); hit@20: 1281 / 1274 / 1283 / 1275.
 
+### 2.20 The transcript-channel default gate (2026-12-31)
+
+Pre-registered criteria (round-3 G1 ③): the T-track pipeline must work end to end (segment scoring produces, per-question dump lands), latency within budget, and the memory face must not degrade (the channel is additive by construction — independent `transcript_hits` block, no memory-side reordering). Arms (local omlx embedding, pipeline form `--sow pipeline`: corpus replayed session-by-session → segments → dream encode → warmup → retrieval):
+
+- LoCoMo single-conversation, T vs D (segment scoring vs pointer trace): recall@5 **0.7909 vs 0.3477**, recall@20 0.9915 vs 0.4092, latency p50 24.9 vs 13.0 ms — the segment channel works and dominates on transcript-heavy scope (the M91 reading reproduced on the new instrument);
+- LME ten-question smoke, T vs D paired: hit@5 T 8/8 vs D 7/8 — net +1, flips 1, band 2.0 — **neutral** (the corpus exists to smoke the pipeline, not to judge);
+- verdict: **gate passes** — `[search] transcript_enabled` default flipped false → true (consumption-face census: every consumer sets the value explicitly or phrases it conditionally; static/integrations do not read `transcript_hits`; the additive key's absence/presence are both legal shapes).
+
 ## 3. Full-suite testing standard
 
 ### 3.1 The standard and its entry point

@@ -1005,6 +1005,14 @@ recency 锚点批次留下的那个问题（spec `docs/specs/2026-12-20-recency-
   - 记录性，T365 对 D：净差 +24 / +9（flips 48 / 19，带 13.9 / 8.7）——该时间结构上长半衰严格优于短半衰。
 - **判决：缺省 τ 落 365**（w_r 保持 0.1）；`recency_tau_days` 缺省 30 → 365、锚点改 `occurred_at` 单键——configuration.zh-CN.md 的 `search.recency_*` 行与 architecture.zh-CN.md §6.2 随读数记档。hit@5 基率：W0 939（0.5691）、D 916（0.5552）、T365 940（0.5697）、D-warm 915（0.5545）；hit@20：1281 / 1274 / 1283 / 1275。
 
+### 2.20 transcripts 通道缺省门（2026-12-31）
+
+预登记判据（三轮 G1 ③）：T 轨管线端到端工作（段评分产出、逐题 dump 落盘）、延迟预算内、memory 面不劣化（通道 additive 按构造——独立 `transcript_hits` 块，不动 memory 侧排序）。臂（本机 omlx 嵌入，pipeline 形态 `--sow pipeline`：语料按会话回放→切段→dream encode→warmup→检索）：
+
+- LoCoMo 单会话 T 对 D（段评分对指针回溯）：recall@5 **0.7909 对 0.3477**、recall@20 0.9915 对 0.4092、延迟 p50 24.9 对 13.0 ms——段通道工作且在 transcript 重范围上占优（M91 读数在新仪器下复现）；
+- LME 十题冒烟 T 对 D 配对：hit@5 T 8/8 对 D 7/8——净 +1、flips 1、带 2.0——**中性**（该语料本为管线冒烟而设，不作判决）；
+- 判决：**门过**——`[search] transcript_enabled` 缺省 false→true（消费面普查：全部消费点显式置值或条件式措辞；static/integrations 不读 `transcript_hits`；additive 键缺席/在场皆合法形态）。
+
 ## 3. 全量测试标准
 
 ### 3.1 标准与入口
