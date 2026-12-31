@@ -248,7 +248,9 @@ fn ui_verify_plans_do_not_carry_the_index() {
 
 /// 跑批器自检在 cargo 侧常设：起 `node` 跑 `scripts/ui-verify/run.test.cjs`，按退出码与
 /// 「== n/n passed ==」末行判——纯调度函数的等价回归不必再靠起浏览器的探针抓。node 是
-/// 可选工具链，PATH 上没有时打印跳过（沿 `scripts/ui-verify.sh` 缺工具链退出码 3 的口径）。
+/// 可选工具链：裸 `cargo test`（PATH 上没有 node）打印跳过（沿 `scripts/ui-verify.sh`
+/// 缺工具链退出码 3 的口径）；经全量门跑时恒注入 `LINGTAI_TEST_NODE_REQUIRED=1`，
+/// 缺 node 即响亮红，不静默跳过。
 #[test]
 fn ui_verify_runner_selftest_passes() {
     let script = concat!(
@@ -262,6 +264,14 @@ fn ui_verify_runner_selftest_passes() {
     {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 与 PG/LDAP「env 已设而连不上 = 响亮红」的门同构：经全量门跑时
+            // （恒注入 LINGTAI_TEST_NODE_REQUIRED=1）缺 node 是响亮红，不静默跳过
+            let required = std::env::var("LINGTAI_TEST_NODE_REQUIRED").unwrap_or_default();
+            if !required.is_empty() && required != "0" {
+                panic!(
+                    "PATH 上没有 node——经全量门跑时这是响亮红不是跳过。装 node，或手工跑自检：node scripts/ui-verify/run.test.cjs"
+                );
+            }
             println!(
                 "跳过：PATH 上没有 node——跑批器自检没跑（`node scripts/ui-verify/run.test.cjs` 可手工跑）"
             );

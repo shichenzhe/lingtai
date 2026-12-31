@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lingtai_mcp::{
     DirectBackend, MemServer, MemoryAddRequest, MemoryBackend, MemoryDto, SessionCaptureEvent,
@@ -1073,15 +1074,19 @@ async fn direct_source_view_mixed_kinds_return_both_entries() {
 
 // ---- M41（R-M41-1）：source_view 毒指针 per-entry 错误隔离（底账读失败注入） ----
 
-/// 委托包装（失败注入专用，沿 core lib.rs 测试 TouchFail 先例）：
+/// 委托包装（失败注入 + 响读计数探针，沿 core lib.rs 测试 TouchFail 先例）：
 /// `latest_transcript_for` 命中 `poison_session`、`get_memory` 与
 /// `get_memory_quiet` 命中 `poison_memory_id` → Err（注入口径），其余全量
 /// 转发真实 sqlite 后端——direct 面回溯的「基础设施失败」= 底账读失败
-/// （无 HTTP 层），注入即模拟 rest 面 5xx 的同类。
+/// （无 HTTP 层），注入即模拟 rest 面 5xx 的同类。`get_memory_calls` 是
+/// 行为级响读守卫的探针：直连检索路径（含命中回表）不得触发响读
+/// `get_memory`，计数在后端入口盖住全部拼写与间接调用形态。
 struct TraceFail {
     inner: Arc<dyn lingtai_store::backend::StoreBackend>,
     poison_session: String,
     poison_memory_id: String,
+    /// 响读 `get_memory` 的入口计数（毒针命中与否都计——探针用例不触发毒针）。
+    get_memory_calls: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -1179,6 +1184,8 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         lingtai_store::backend::StoreBackend::add_memory(self.inner.as_ref(), m).await
     }
     async fn get_memory(&self, id: &str) -> anyhow::Result<Option<lingtai_types::model::Memory>> {
+        // 响读守卫探针：入口即计（毒针路径同计——行为级用例的毒针 id 恒不命中）
+        self.get_memory_calls.fetch_add(1, Ordering::SeqCst);
         if id == self.poison_memory_id {
             // 两层链（真实 sqlite 失败的形态——rusqlite 根因在链尾）：
             // entry 消息必须完整透传因果链（M41 T1 评审 Med）
@@ -2361,6 +2368,7 @@ async fn poisoned_backend(poison_session: &str, poison_memory_id: &str) -> Direc
                 inner: real.store.clone(),
                 poison_session: poison_session.to_string(),
                 poison_memory_id: poison_memory_id.to_string(),
+                get_memory_calls: AtomicUsize::new(0),
             }),
         )
         .await
@@ -2441,6 +2449,80 @@ async fn direct_source_view_lte_store_failure_isolated_as_error_entry() {
     assert_eq!(r.sources[1].kind, "memory");
     assert_eq!(r.sources[1].id.as_deref(), Some(orig.id.as_str()));
     assert_eq!(r.sources[1].status, "active");
+}
+
+/// 计数装配（与 poisoned_backend 同形——真实 sqlite 底账 + 包装门面，tantivy
+/// 索引落独立目录避锁重叠）：毒针恒不命中，探针暴露给用例读计数。两个
+/// tempdir 由用例持有（本用例要跑检索，索引目录须活到断言之后——值传递
+/// 会在装配函数返回时被 drop）。
+async fn counting_backend(
+    real_dir: &tempfile::TempDir,
+    wrap_dir: &tempfile::TempDir,
+) -> (DirectBackend, Arc<TraceFail>) {
+    let real = Arc::new(Lingtai::open(real_dir.path()).unwrap());
+    let probe = Arc::new(TraceFail {
+        inner: real.store.clone(),
+        poison_session: "s-never".to_string(),
+        poison_memory_id: "01NEVERNEVERNEVERNEVERNEVER".to_string(),
+        get_memory_calls: AtomicUsize::new(0),
+    });
+    let lt = Arc::new(
+        Lingtai::open_with_backend(
+            wrap_dir.path(),
+            Arc::clone(&probe) as Arc<dyn lingtai_store::backend::StoreBackend>,
+        )
+        .await
+        .unwrap(),
+    );
+    (DirectBackend::with_defaults(lt), probe)
+}
+
+/// 行为级响读守卫（盖源码标记计数的三种盲区——间接调用 / 既有响读包装 /
+/// 补偿式改动）：一次有命中的直连 `memory_search` 不触发后端响读
+/// `get_memory`——检索回表走静默读 `get_memory_quiet`，访问时刻由引擎
+/// 命中回写（`touch_accessed`，另一入口）落库，计数不与异步赛跑；探针在
+/// 后端契约入口，任何拼写与间接形态都绕不过。正向对照：`get` 路径（门面
+/// get → 后端 get_memory）计数 ≥ 1——守卫自身有牙。
+#[tokio::test]
+async fn direct_search_hits_do_not_loud_read_get_memory() {
+    let real_dir = tempfile::tempdir().unwrap();
+    let wrap_dir = tempfile::tempdir().unwrap();
+    let (b, probe) = counting_backend(&real_dir, &wrap_dir).await;
+    let seeded =
+        b.lt.add(NewMemory {
+            type_: Ty::Semantic,
+            scope: "personal:default".into(),
+            title: None,
+            body: "连接池打满要先排查泄漏再扩容".into(),
+            confidence: 0.9,
+            status: St::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+            occurred_at: None,
+            pinned: None,
+        })
+        .await
+        .unwrap();
+    let hits = b.search("连接池打满", None, None).await.unwrap().hits;
+    assert!(
+        !hits.is_empty(),
+        "守卫前提：检索确有命中（命中后的回表路径走到）"
+    );
+    assert_eq!(
+        probe.get_memory_calls.load(Ordering::SeqCst),
+        0,
+        "直连检索（含命中回表）不得触发响读 get_memory——回表走静默读"
+    );
+
+    // 正向对照：get 是已知响读路径（门面 get → 后端 get_memory），计数上得去
+    b.get(&seeded.id).await.unwrap();
+    assert!(
+        probe.get_memory_calls.load(Ordering::SeqCst) >= 1,
+        "正向对照：get 路径应触发响读 get_memory（守卫有牙）"
+    );
 }
 
 /// 零漂移（M34 全局约束 + R-M34-4）：无 lt:e: sources 的响应按 additive 后

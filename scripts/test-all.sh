@@ -92,6 +92,8 @@ trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
 : "${LINGTAI_TEST_PGSEARCH_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test}"
 : "${LINGTAI_TEST_LDAP_URL:=ldap://127.0.0.1:1389}"
 export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_LDAP_URL
+# 全量门对跑批器自检的 node 前置——恒注入：经本脚本跑时缺 node 是响亮红不是跳过（裸 cargo test 不受影响）
+export LINGTAI_TEST_NODE_REQUIRED=1
 
 # 启动守卫（R6-D-②）：宿主 load1>4 时慢用例（tantivy 串行写等）会 IO 饥饿
 # 假死、表象同代码挂死（批 15b 实证）——WARN 建议错峰，非硬失败

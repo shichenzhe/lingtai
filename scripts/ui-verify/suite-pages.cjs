@@ -564,7 +564,7 @@ module.exports = async (ctx) => {
       // 探针那条档案读也扣住（放行时原样通过）：三条读的结束事件都到齐、现探确已被扣住之后才放行它——探在途期间后到的 401 都共用它，
       // 探落定之前谁也导航不了；计数器起算之后的档案读是这一轮的现探（恰一次），多出来的是另起的探
       const profHold = await holdNext(dpage, /\/api\/me\/profile(\?|$)/);
-      // 结束事件只认 requestfinished：读答 401、页面不读响应体的读也走它（批 N 三十七级规格 §一-9 的实测）。requestfailed 是 harness 记进
+      // 结束事件只认 requestfinished：读答 401、页面不读响应体的读也走它（评审规格实测过的口径）。requestfailed 是 harness 记进
       // 报错账的失败读（被中止、拿不到应答），不算「读结束」——单独计数、断言为 0：真走了它，红落在这一条上，不等收尾的「控制台无报错」
       const ENDED_RX = /\/api\/(transcripts\?|users(\?|$)|me\/peers(\?|$))/;
       const ended = { n: 0, failed: 0, on: null, onFail: null };
@@ -628,7 +628,7 @@ module.exports = async (ctx) => {
 
     // 探针违约的另一种（契约：落定值须是带 face 字符串的对象）：把探针换成回 undefined 的那一种，同一份文档里读答 401——违约在控制台报出来、
     // 这条 401 照旧去登录页（不让编程错误把失效的会话留在原地）。报错同样从账里摘掉——摘掉的恰一条、打头的文案对得上。
-    // 修前红在 landed：on401 里读 undefined 的 face 抛 TypeError，这条 401 既不去登录页、也不按失败落地（抛给调用方）。批 N 三十七级
+    // 修前红在 landed：on401 里读 undefined 的 face 抛 TypeError，这条 401 既不去登录页、也不按失败落地（抛给调用方）。
     await scene("probe-malformed", [], async () => {
       const hpage = await newPage(browser, "probe-malformed");
       await hpage.goto(base + `/?token=${rootTok}`);
@@ -2616,8 +2616,8 @@ module.exports = async (ctx) => {
         JSON.stringify({ held: heldD, both: bothD, got: gotD, reads: pr.bag.reads - p9, kept: keptD }));
       await settle();
       // 探出 gone（档案读答 401、/api/stats 也答 401 = 会话已失效）算探成：5 秒内再切回不探，过了再探；探到 gone 不重载。修前也绿——
-      // 这里原有一条「外壳·探出 gone 算探成：5 秒内再切回不探，过了再探（不重载）」——批 N 三十一级把角标那条读改成 401 静默期间写的（夹具把档案与统计都
-      // 答成 401、期望文档不动）。角标读回到 api() 之后（批 N 三十五级），会话失效时切回那一拍就把文档带到登录页，「探出 gone 算探成」不再有
+      // 这里原有一条「外壳·探出 gone 算探成：5 秒内再切回不探，过了再探（不重载）」——角标那条读曾改成 401 静默期间写的（夹具把档案与统计都
+      // 答成 401、期望文档不动）。角标读回到 api() 之后，会话失效时切回那一拍就把文档带到登录页，「探出 gone 算探成」不再有
       // 可观察的行为面（字面仍由守卫钉着）；期望随动的那一条挪到段末——「外壳·会话失效时切回那一拍把页面带到登录页」
 
       // 合盖睡醒：切回那次身份面探不出结论（答 500，不算探过），紧接着的网络恢复会再探一次——探失败不记时刻，这一过得了陈旧度那道门——
@@ -2739,7 +2739,7 @@ module.exports = async (ctx) => {
       await sh4.context().close();
       allow4xx.delete("/api/me/profile");
 
-      // 建文档那一探还在途时回到本页（批 N 三十四级 §七-1）：另起文档——先进一份落 cookie 的文档、等它的建文档那一探落定，再上扣子进
+      // 建文档那一探还在途时回到本页：另起文档——先进一份落 cookie 的文档、等它的建文档那一探落定，再上扣子进
       // /app/memories：这一份文档的档案读一发出就被扣住（过 5 秒仍未落定，face 还是初值 unknown）。上扣子之后撤掉——再来的档案读不扣
       const inflightDoc = async (key) => {
         const pg = await newPage(browser, key);
@@ -2784,7 +2784,7 @@ module.exports = async (ctx) => {
           JSON.stringify({ held: d.held, extra: extra5, keptDuring: kept5, probed: probed5, kept: kept5b, reads: d.bag.reads - d.base }));
         await d.pg.context().close();
       }
-      // 恢复（必探那一路）：同样等它落定之后才发、拿它的结论比——不白重载。必探那一路不看在途与陈旧度，这一半批 N 三十四级没有点到。
+      // 恢复（必探那一路）：同样等它落定之后才发、拿它的结论比——不白重载。必探那一路不看在途与陈旧度，这一半先前的评审没有点到。
       // 修前红在 extra / kept：恢复立刻另起一探、拿初值当结论比，放行之后强制重载
       {
         const d = await inflightDoc("shell-probe-inflight-restore");
@@ -2844,8 +2844,8 @@ module.exports = async (ctx) => {
         JSON.stringify({ reloaded: re7, gone: gone7, lang2 }));
       await settle();
 
-      // 主题在别处切过：恢复与切回都就地重套、不重载。读数容错（批 N 三十四级合并终审的范围外观察④）：变异体之下这一拍可能起一次意外的
-      // 重载（那一批的 SB18 两次都中止在这里）——drain 之后留一拍等可能已发起的导航落定，读页面状态的几步各自兜错
+      // 主题在别处切过：恢复与切回都就地重套、不重载。读数容错（合并终审的范围外观察④）：变异体之下这一拍可能起一次意外的
+      // 重载（先前的变异跑批两次都中止在这里）——drain 之后留一拍等可能已发起的导航落定，读页面状态的几步各自兜错
       await sh.evaluate(() => { localStorage.setItem("lt-theme", "dark"); });
       await mark(sh);
       await restore(sh);
@@ -2869,7 +2869,7 @@ module.exports = async (ctx) => {
         JSON.stringify({ before: cur, theme: t2, kept: keptT2 }));
 
       // 会话已失效时切回（档案与统计都答 401——身份面探出 gone，不重载）：角标那条读答 401，文档被带到登录页——回到本页的两个触发面
-      // （切回 / 恢复）走同一条读，下一条是恢复那一拍。基线（批 N 三十一级 Ruling R-31-10）：这条读静默、文档留在原页
+      // （切回 / 恢复）走同一条读，下一条是恢复那一拍。评审裁定过的基线：这条读静默、文档留在原页
       profStatus = 401; statsStatus = 401;
       allow4xx.add("/api/me/profile"); allow4xx.add("/api/stats"); // 故意触发的 401 不计入「无 4xx-5xx」；文档走掉之后再撤
       await age(sh, 60000);
@@ -2885,7 +2885,7 @@ module.exports = async (ctx) => {
         JSON.stringify({ landed: goneLanded, stats: st.bag.reads - gS, profile: pr.bag.reads - gP }));
 
       // 会话失效时（这一条读答 401）角标那条读把页面带到登录页：它回到 api()，401 经封装的统一处置（去登录只发起一次、先现探身份面）。
-      // 换一份没有登记回到本页重验的文档（设置页）——页面上只有外壳这一条读会答 401。基线（批 N 三十一级 Ruling R-31-10）：这条读静默、
+      // 换一份没有登记回到本页重验的文档（设置页）——页面上只有外壳这一条读会答 401。评审裁定过的基线：这条读静默、
       // 文档还是原来那一份。放在段末：文档会走掉
       await sh.goto(base + "/app/settings");
       await sh.waitForSelector(".lt-sider nav");
@@ -2903,9 +2903,9 @@ module.exports = async (ctx) => {
         landed && st.bag.reads - c4 >= 1,
         JSON.stringify({ landed, reads: st.bag.reads - c4, polls: st.bag.polls }));
 
-      // 会话失效后只剩 30 秒轮询在跑的页面（批 N 三十一级 §七-7 的接回）：换一份没有登记回到本页重验的文档（设置页），不切回、不恢复，
+      // 会话失效后只剩 30 秒轮询在跑的页面（评审接回的用例）：换一份没有登记回到本页重验的文档（设置页），不切回、不恢复，
       // 直接触发轮询那一拍（这份文档里包 setInterval 时留下的回调；时钟先往前拨，过陈旧度那道门）——角标那条读答 401 就走。档案与统计
-      // 都答 401 = 会话真失效（身份面现探出 gone）。基线（批 N 三十一级 Ruling R-31-10）：这条读静默、文档还是原来那一份。放在段末：文档会走掉
+      // 都答 401 = 会话真失效（身份面现探出 gone）。评审裁定过的基线：这条读静默、文档还是原来那一份。放在段末：文档会走掉
       await sh.goto(base + "/app/settings");
       await sh.waitForSelector(".lt-sider nav");
       await drain(sh);
@@ -4249,7 +4249,7 @@ module.exports = async (ctx) => {
     await page.context().close();
   });
 
-  // ---- C2. 置顶面：记忆页开关与筛选 / 详情页开关 / 审核面标记（批 N）----
+  // ---- C2. 置顶面：记忆页开关与筛选 / 详情页开关 / 审核面标记 ----
   await scene("pins-archive-review", [], async () => {
     const patchPin = async (id, on) => {
       const r = await api(`/api/memories/${id}`, {
@@ -5905,7 +5905,7 @@ module.exports = async (ctx) => {
       await dpage.screenshot({ path: path.join(shots, "archive-restore-en.png"), fullPage: true });
       await dpage.context().close();
     }
-    // 10) 审核页批准入口的知情确认（批 N 十一级）：单条批准在途提案 = 详情页
+    // 10) 审核页批准入口的知情确认：单条批准在途提案 = 详情页
     // 同一份确认（点明目标与置顶态、目标置顶转 danger、请求带前置条件键）；
     // 普通待审行不带键；409 提示并重读；批量批准——目标置顶的提案不进批量、
     // 其余提案带「期望未置顶」、确认期间目标被置顶的逐条 stale 并提示
