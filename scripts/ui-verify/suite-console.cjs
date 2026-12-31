@@ -27,13 +27,13 @@ const dialogShape = (page, sel) =>
   }, sel);
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, shots, check, newPage, api, allow4xx, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, scene } = ctx;
+  const { browser, base, boot, shots, check, newPage, api, codeLoginUrl, allow4xx, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, scene } = ctx;
 
-  /** 登录后的页面：?token= 换 cookie，再等指定元素出现。落地页一出来先等它的请求落定再导航走——建文档时并行发出的读（身份探测、
+  /** 登录后的页面：?code= 换 cookie（#20），再等指定元素出现。落地页一出来先等它的请求落定再导航走——建文档时并行发出的读（身份探测、
    *  角标）还在途就被导航中止，会记成 reqfail；等不到上限也照常往下走。 */
   const openApp = async (key, url, waitSel) => {
     const page = await newPage(browser, key);
-    await page.goto(base + `/?token=${boot}`);
+    await page.goto(base + (await codeLoginUrl("root")));
     await page.waitForSelector(".lt-sider nav");
     await drain(page);
     await page.goto(base + url);
@@ -53,7 +53,7 @@ module.exports = async (ctx) => {
       body.sources = sources;
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     });
-    await page.goto(base + `/?token=${boot}`);
+    await page.goto(base + (await codeLoginUrl("root")));
     await page.waitForSelector(".lt-sider nav");
     await page.goto(base + `/app/memories/detail?id=${id}`);
     return page;
@@ -1415,7 +1415,7 @@ module.exports = async (ctx) => {
     must(plain, "user plainx");
     for (const p of ["/api/teams", "/api/projects", "/api/users"]) allow4xx.add(p);
     const p2 = await newPage(browser, "console-teams-plain");
-    await p2.goto(base + `/?token=${plain.json.token}`);
+    await p2.goto(base + (await codeLoginUrl("plainx")));
     await p2.waitForSelector(".lt-sider nav");
     await drain(p2);
     await p2.goto(base + "/app/teams");
@@ -2152,7 +2152,7 @@ module.exports = async (ctx) => {
 
     // 详情页：所有者本人视角
     const own = await newPage(browser, "console-people-owner");
-    await own.goto(base + `/?token=${dana}`);
+    await own.goto(base + (await codeLoginUrl("dana")));
     await own.waitForSelector(".lt-sider nav");
     await own.goto(base + `/app/transcripts/detail?id=${cap.json.id}`);
     await own.waitForSelector(".kv", { timeout: 8000 }).catch(() => {});
@@ -2590,7 +2590,7 @@ module.exports = async (ctx) => {
     const idaTok = ida.status >= 300 ? null : (await api("/api/users/ida/reset-token", { method: "POST" })).json.token;
     const other = await newPage(browser, "console-list-load-403");
     if (idaTok) {
-      await other.goto(base + `/?token=${idaTok}`);
+      await other.goto(base + (await codeLoginUrl("ida")));
       await other.waitForSelector(".lt-sider nav");
       allow4xx.add("/api/users");
       await drain(other);
@@ -2731,7 +2731,7 @@ module.exports = async (ctx) => {
     // 行读答 401（首次加载）：api() 已在跳登录——跳转之前画面与横幅都不动（骨架还在，不出空态「加载失败」、
     // 不出横幅「未登录」）；随后落到登录页。画面取自卸载前的快照
     allow4xx.add(tPath);
-    const t401run = await through401(page, tPath, () => page.goto(base + `/app/transcripts/detail?id=${cap.json.id}`), { reenter: boot });
+    const t401run = await through401(page, tPath, () => page.goto(base + `/app/transcripts/detail?id=${cap.json.id}`), { reenter: "root" });
     allow4xx.delete(tPath);
     check("会话详情首次加载：行读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
       t401run.landed && !!t401run.snap && t401run.snap.path === "/app/transcripts/detail"
@@ -2763,7 +2763,7 @@ module.exports = async (ctx) => {
       JSON.stringify({ settled: h500Settled, ...h500 }));
     // 行读答 401（首次加载）：同会话详情页——跳转之前画面不动，随后落到登录页
     allow4xx.add(hPath);
-    const h401run = await through401(page, hPath, () => page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`), { reenter: boot });
+    const h401run = await through401(page, hPath, () => page.goto(base + `/app/handoffs/detail?id=${handoff.json.id}`), { reenter: "root" });
     allow4xx.delete(hPath);
     check("交接单详情首次加载：行读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
       h401run.landed && !!h401run.snap && h401run.snap.path === "/app/handoffs/detail"
@@ -2857,7 +2857,7 @@ module.exports = async (ctx) => {
       JSON.stringify({ settled: u500Settled, ...u500 }));
     // 令牌清单读答 401（该路径的 GET 一律改写成 401）：跳转之前画面不动（骨架留着、没有横幅），随后落到登录页
     allow4xx.add(uPath);
-    const u401run = await through401(page, uPath, () => page.goto(base + "/app/users/detail?username=hank"), { reenter: boot });
+    const u401run = await through401(page, uPath, () => page.goto(base + "/app/users/detail?username=hank"), { reenter: "root" });
     allow4xx.delete(uPath);
     check("用户详情首次加载：令牌清单读答 401——跳转之前的画面不出「加载失败」也不出横幅（骨架留着），随后落到登录页",
       u401run.landed && !!u401run.snap && u401run.snap.path === "/app/users/detail"
@@ -2865,7 +2865,7 @@ module.exports = async (ctx) => {
       JSON.stringify(u401run));
     // 非超管打开用户详情页：两个读都答 403（真实应答）——空态说「无权查看」，原因在横幅里
     const other = await newPage(browser, "console-detail-load-403");
-    await other.goto(base + `/?token=${gailTok}`);
+    await other.goto(base + (await codeLoginUrl("gail")));
     await other.waitForSelector(".lt-sider nav");
     allow4xx.add("/api/users");
     allow4xx.add(uPath);

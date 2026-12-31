@@ -51,7 +51,7 @@ const settle = (page) =>
   );
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, shots, check, newPage, allow4xx, staticDir, scene } = ctx;
+  const { browser, base, boot, shots, check, newPage, codeLoginUrl, allow4xx, staticDir, scene } = ctx;
   const form = (pairs) => new URLSearchParams(pairs).toString();
 
   // Node 侧请求：手工带 cookie，重定向不跟随（读 3xx 的 Location——页内 fetch
@@ -95,8 +95,9 @@ module.exports = async (ctx) => {
         ...extra,
       });
 
-    async function login(page, token) {
-      await page.goto(base + `/?token=${encodeURIComponent(token)}`);
+    // #20 后 ?token= 换发退役：登录 URL 靠一次性码（参数 = 用户名）
+    async function login(page, username) {
+      await page.goto(base + (await codeLoginUrl(username)));
       await page.waitForSelector(".lt-sider nav");
     }
     // 最近一次回调请求解析出的 URL
@@ -140,10 +141,10 @@ module.exports = async (ctx) => {
         r.status === 302 && /^\/login\?next=%2Foauth%2Fauthorize%3F/.test(r.location || ""),
         `${r.status} ${r.location}`,
       );
-      // bootstrap cookie 直接经 ?token= 换发拿（HTTP 面不开浏览器页）
-      const ex = await fetch(base + `/?token=${boot}`, { redirect: "manual" });
+      // bootstrap cookie 直接经 ?code= 换发拿（HTTP 面不开浏览器页；?token= 已退役）
+      const ex = await fetch(base + (await codeLoginUrl("root")), { redirect: "manual" });
       const superCookie = `lingtai_auth=${/lingtai_auth=([^;]+)/.exec(ex.headers.get("set-cookie") || "")?.[1]}`;
-      check("bootstrap ?token= 换 cookie", ex.status === 302 && !superCookie.endsWith("=undefined"), `${ex.status}`);
+      check("bootstrap ?code= 换 cookie", ex.status === 302 && !superCookie.endsWith("=undefined"), `${ex.status}`);
       r = await req(`/oauth/authorize?${q}`, { cookie: superCookie });
       check("超管 cookie GET /oauth/authorize → 303", r.status === 303, `${r.status}`);
       check("303 目标 = /app/oauth/consent + 原查询串逐字", r.location === `/app/oauth/consent?${q}`, r.location);
@@ -189,7 +190,7 @@ module.exports = async (ctx) => {
     // ---- B. 超管同意（client 名含注入载荷）----
     await scene("oauth-super", [], async () => {
       const page = await newPage(browser, "super");
-      await login(page, rootTok);
+      await login(page, "root");
       await page.goto(`${base}/oauth/authorize?${q}`);
       await settle(page);
       const st = await consentState(page);
@@ -287,7 +288,7 @@ module.exports = async (ctx) => {
     // ---- C. 拒绝 ----
     await scene("oauth-deny", [], async () => {
       const page = await newPage(browser, "deny");
-      await login(page, rootTok);
+      await login(page, "root");
       const q2 = authQuery(plain);
       await page.goto(`${base}/oauth/authorize?${q2}`);
       await settle(page);
@@ -310,7 +311,7 @@ module.exports = async (ctx) => {
     // ---- D. 普通用户（非超管）+ resource indicator ----
     await scene("oauth-normal", [], async () => {
       const page = await newPage(browser, "normal");
-      await login(page, carolTok);
+      await login(page, "carol");
       const q3 = authQuery(plain, { resource: "https://lingtai.test/mcp" });
       await page.goto(`${base}/oauth/authorize?${q3}`);
       await settle(page);
@@ -328,7 +329,7 @@ module.exports = async (ctx) => {
     // ---- E. 失效参数 / 无参数（出错不出表单）----
     await scene("oauth-invalid", [], async () => {
       const page = await newPage(browser, "invalid");
-      await login(page, rootTok);
+      await login(page, "root");
       allow4xx.add("/api/oauth/consent");
       await page.goto(`${base}/app/oauth/consent?${bad}`);
       await settle(page);
@@ -372,7 +373,7 @@ module.exports = async (ctx) => {
     // ---- F. 英文 ----
     await scene("oauth-en", [], async () => {
       const page = await newPage(browser, "en");
-      await login(page, rootTok);
+      await login(page, "root");
       await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
       await page.goto(`${base}/oauth/authorize?${authQuery(plain)}`);
       await settle(page);
@@ -398,10 +399,10 @@ module.exports = async (ctx) => {
     });
 
     // ---- G. 无 JS：壳页给提示，不出表单 ----
-    // 登录态靠 ?token= 换 cookie（纯 HTTP 重定向，不需要 JS）
+    // 登录态靠 ?code= 换 cookie（纯 HTTP 重定向，不需要 JS；?token= 已退役）
     await scene("oauth-nojs", [], async () => {
       const page = await newPage(browser, "nojs", { javaScriptEnabled: false });
-      await page.goto(base + `/?token=${boot}`);
+      await page.goto(base + (await codeLoginUrl("root")));
       await page.waitForURL((url) => url.pathname === "/app/search", { timeout: 15000 });
       await page.goto(`${base}/oauth/authorize?${authQuery(plain)}`);
       check("无 JS：HTTP 303 仍落到同意页", new URL(page.url()).pathname === "/app/oauth/consent", page.url());
@@ -420,7 +421,7 @@ module.exports = async (ctx) => {
     // 全程不设 4xx 白名单：有效凭据的 /api/me/profile 须 200（回 401 即转红）
     await scene("oauth-bootstrap", [], async () => {
       const page = await newPage(browser, "bootstrap");
-      await page.goto(base + `/?token=${boot}`);
+      await page.goto(base + (await codeLoginUrl("root")));
       await page.waitForSelector(".lt-sider nav");
       await page.goto(`${base}/oauth/authorize?${authQuery(plain)}`);
       await settle(page);
@@ -435,20 +436,22 @@ module.exports = async (ctx) => {
       await page.context().close();
     });
 
-    // ---- I. bootstrap-token-only 部署的文档配方：授权 URL 直接附 &token=<bootstrap> ----
+    // ---- I. 文档配方：授权 URL 直接附 &code=<一次性登录码>（#20 后
+    // ?token= 配方退役；?code= 段① 在任意页面消费，authorize 路径同样有效——
+    // 换 cookie 后 302 剥 code、其余查询串原样保留，授权流接着走）----
     await scene("oauth-booturl", [], async () => {
       const page = await newPage(browser, "booturl");
-      await page.goto(`${base}/oauth/authorize?${q}&token=${boot}`);
+      await page.goto(`${base}/oauth/authorize?${q}&code=${encodeURIComponent((await codeLoginUrl("root")).split("code=")[1])}`);
       await settle(page);
       const st = await consentState(page);
       const u = new URL(page.url());
       check(
-        "授权 URL 附 token：换 cookie 后落到同意页，URL 已剥离 token",
-        u.pathname === "/app/oauth/consent" && !u.searchParams.has("token") && u.searchParams.get("state") === STATE,
+        "授权 URL 附 code：换 cookie 后落到同意页，URL 已剥离 code",
+        u.pathname === "/app/oauth/consent" && !u.searchParams.has("code") && u.searchParams.get("state") === STATE,
         page.url().slice(0, 100),
       );
       check(
-        "授权 URL 附 token：同意页渲染（超管警示 + 表单 + 参数保真）",
+        "授权 URL 附 code：同意页渲染（超管警示 + 表单 + 参数保真）",
         st.alerts.some((a) => a.shown && /管理员级权限/.test(a.text)) &&
           st.formShown === true &&
           st.hidden?.state === STATE &&

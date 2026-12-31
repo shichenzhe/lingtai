@@ -33,7 +33,7 @@ const cyState = (page) =>
   });
 
 module.exports = async (ctx) => {
-  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, allowAbort, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf, errors, scene, stage } = ctx;
+  const { browser, base, boot, work, shots, check, newPage, api, codeLoginUrl, allow4xx, allowAbort, serve, drain, until, holdNext, failNext, failGets, waitBanner, snapScript, through401, unauthGets, armUnload, bfcacheBrowser, launchArgsOf, errors, scene, stage } = ctx;
 
   // ---- A. 未登录面 ----
   await scene("a-unauth", [], async () => {
@@ -83,9 +83,9 @@ module.exports = async (ctx) => {
       page.url(),
     );
     check(
-      "登录提示态（zh）：含令牌鉴权指引 / ?token= / 两种请求头",
+      "登录提示态（zh）：含一次性登录码指引 / ?code= / 两种请求头（#20 后 ?token= 指引退役）",
       /令牌鉴权/.test(zh) &&
-        zh.includes("?token=<token>") &&
+        zh.includes("?code=<login-code>") &&
         zh.includes("Authorization: Bearer <token>") &&
         zh.includes("X-Lingtai-Token: <token>"),
       JSON.stringify(zh).slice(0, 500),
@@ -147,7 +147,7 @@ module.exports = async (ctx) => {
   // 空态只认 #page-body 的直接子元素（卡片里嵌套的空态不算），行数是表格的 tbody 行、命中数是检索结果卡
   await stage("list-load", [], async (scene) => {
     const lpage = await newPage(browser, "list-load");
-    await lpage.goto(base + `/?token=${rootTok}`);
+    await lpage.goto(base + (await codeLoginUrl("root")));
     await lpage.waitForSelector(".lt-sider nav");
     await lpage.addInitScript(snapScript()); // 卸载前的画面快照：段内注册一次，之后的每个导航都带
     const lv = (pg) => pg.evaluate(() => {
@@ -295,7 +295,7 @@ module.exports = async (ctx) => {
     await scene("api-timeout", [], async () => {
       const tpage = await newPage(browser, "api-timeout");
       await tpage.clock.install();
-      await tpage.goto(base + `/?token=${rootTok}`);
+      await tpage.goto(base + (await codeLoginUrl("root")));
       await tpage.waitForSelector(".lt-sider nav");
       await drain(tpage);
       const fails = [];
@@ -360,7 +360,7 @@ module.exports = async (ctx) => {
     // 服务端原话在顶部横幅里
     await scene("list-load-403", [], async () => {
       const bobPage = await newPage(browser, "list-load-403");
-      await bobPage.goto(base + `/?token=${bobTok}`);
+      await bobPage.goto(base + (await codeLoginUrl("bob")));
       await bobPage.waitForSelector(".lt-sider nav");
       for (const [name, route, allows] of [
         ["acl", "/app/acl", ["/api/acl", "/api/users", "/api/teams", "/api/projects"]],
@@ -532,7 +532,7 @@ module.exports = async (ctx) => {
         await drain(lpage);
         const before = await lv(lpage);
         allow4xx.add(allow);
-        const run = await through401(lpage, main, () => submit(form), { reenter: rootTok });
+        const run = await through401(lpage, main, () => submit(form), { reenter: "root" });
         allow4xx.delete(allow);
         check(`列表页重取答 401：${name}——跳转之前旧内容留在屏上（带重取遮罩）、不出空态、不出横幅；随后落到登录页`,
           ready && run.landed && !!run.snap && run.snap.path === new URL(route, base).pathname
@@ -548,7 +548,7 @@ module.exports = async (ctx) => {
         ["search", /\/api\/search\?/, "/api/search", `/app/search?q=${encodeURIComponent("列表页")}`],
       ]) {
         allow4xx.add(allow);
-        const run = await through401(lpage, path, () => lpage.goto(base + route), { reenter: rootTok });
+        const run = await through401(lpage, path, () => lpage.goto(base + route), { reenter: "root" });
         allow4xx.delete(allow);
         check(`列表页首次加载答 401：${name}——跳转之前的画面不出「加载失败」也不出横幅（骨架留着）；随后落到登录页`,
           run.landed && !!run.snap && run.snap.path === new URL(route, base).pathname
@@ -574,7 +574,7 @@ module.exports = async (ctx) => {
     // 探在途期间在途位不清，后到的 401 只能共用它；档案读的计数器在三条读被扣住之后就挂上（建文档那一探已落定，不进读数）
     await scene("dedupe-401", [], async () => {
       const dpage = await newPage(browser, "dedupe-401");
-      await dpage.goto(base + `/?token=${rootTok}`);
+      await dpage.goto(base + (await codeLoginUrl("root")));
       await dpage.waitForSelector(".lt-sider nav");
       await drain(dpage);
       const allow = ["/api/transcripts", "/api/users", "/api/me/peers"];
@@ -631,7 +631,7 @@ module.exports = async (ctx) => {
     // 交给收尾的「控制台无报错」。页面上下文里 import 到的 api.js 与页面模块是同一个模块实例（地址都不带查询串）
     await scene("probe-rejects", [], async () => {
       const gpage = await newPage(browser, "probe-rejects");
-      await gpage.goto(base + `/?token=${rootTok}`);
+      await gpage.goto(base + (await codeLoginUrl("root")));
       await gpage.waitForSelector(".lt-sider nav");
       await gpage.goto(base + "/app/memories");
       const ready = await lvLoaded(gpage);
@@ -659,7 +659,7 @@ module.exports = async (ctx) => {
     // 修前红在 landed：on401 里读 undefined 的 face 抛 TypeError，这条 401 既不去登录页、也不按失败落地（抛给调用方）。
     await scene("probe-malformed", [], async () => {
       const hpage = await newPage(browser, "probe-malformed");
-      await hpage.goto(base + `/?token=${rootTok}`);
+      await hpage.goto(base + (await codeLoginUrl("root")));
       await hpage.waitForSelector(".lt-sider nav");
       await hpage.goto(base + "/app/memories");
       const ready = await lvLoaded(hpage);
@@ -682,7 +682,7 @@ module.exports = async (ctx) => {
       await hpage.context().close();
     });
 
-    // L9 检索页首屏（不带 q）：检索框之下是提示卡——不是骨架、不是字面 null（?token= 进来落的就是这一页）。
+    // L9 检索页首屏（不带 q）：检索框之下是提示卡——不是骨架、不是字面 null（?code= 进来落的就是这一页）。
     // 渲染分叉的三支都以 loadView 回 null 为前提：未检索 → 提示卡 / 无命中 / 有命中；第一支写成空分支的话提示卡的赋值
     // 就落在够不着的一支上，页面主体拼出字面 null——首屏此前没有任何断言盖住
     await scene("search-first-screen", [], async () => {
@@ -699,7 +699,7 @@ module.exports = async (ctx) => {
           stray: /\bnull\b/.test(body?.textContent ?? ""),
         };
       });
-      check("检索页首屏：不带 q 打开时页面主体是提示卡（检索框之下恰一张提示卡、没有骨架与命中），没有字面 null——?token= 进来落的就是这一页",
+      check("检索页首屏：不带 q 打开时页面主体是提示卡（检索框之下恰一张提示卡、没有骨架与命中），没有字面 null——?code= 进来落的就是这一页",
         ready && v.q === null && v.cards === 1 && v.hint === 1 && v.skeleton === 0 && v.hits === 0 && !v.stray, JSON.stringify({ ready, ...v }));
     });
 
@@ -814,7 +814,7 @@ module.exports = async (ctx) => {
     // I1 记忆详情页一条：置顶开关触发重读、行读被扣住——同样的读数（详情页的页头没有按钮时从顶栏的语言按钮起按）
     await scene("detail-inert", [], async () => {
       const dpage = await newPage(browser, "detail-inert");
-      await dpage.goto(base + `/?token=${rootTok}`);
+      await dpage.goto(base + (await codeLoginUrl("root")));
       await dpage.waitForSelector(".lt-sider nav");
       const ivRow = await mk("重取期间键盘进不来 · 详情页");
       const ivPath = `/api/memories/${ivRow}`;
@@ -986,7 +986,7 @@ module.exports = async (ctx) => {
     // 留在屏上。重读走后台、不阻塞：输入框里打进去的草稿与焦点都留着、页面主体里的按钮能聚焦；数据没变，放行之后不重画
     await scene("profile-restore", [], async () => {
       const ppage = await newPage(browser, "profile-restore");
-      await ppage.goto(base + `/?token=${rootTok}`);
+      await ppage.goto(base + (await codeLoginUrl("root")));
       await ppage.waitForSelector(".lt-sider nav");
       await ppage.goto(base + "/app/profile");
       const ready = await ppage.waitForFunction(() => !!document.querySelector("#page-body #profile-form"), null, { timeout: 8000 })
@@ -1405,7 +1405,7 @@ module.exports = async (ctx) => {
       const clickRow = (pg, rowSel) => pg.click(rowSel, { timeout: 3000 }).then(() => true, () => false);
       {
         const apage = await newPage(browser, "restore-audit");
-        await apage.goto(base + `/?token=${rootTok}`);
+        await apage.goto(base + (await codeLoginUrl("root")));
         await apage.waitForSelector(".lt-sider nav");
         const ROW = "#page-body tr.rowlink", DET = "#page-body tr[data-detail]";
         const ev = (n) => ({ id: `01AU0AUDIT0000000000000${n}`, at: "2026-12-25T01:02:03Z", kind: "user.created", actor: "root", payload: { n } });
@@ -1472,7 +1472,7 @@ module.exports = async (ctx) => {
       }
       {
         const stpage = await newPage(browser, "restore-stats-runs");
-        await stpage.goto(base + `/?token=${rootTok}`);
+        await stpage.goto(base + (await codeLoginUrl("root")));
         await stpage.waitForSelector(".lt-sider nav");
         const ROW = "#page-body tr[data-run]", DET = "#page-body tr[data-detail]";
         const run = (n, passCount) => ({
@@ -1540,7 +1540,7 @@ module.exports = async (ctx) => {
     // 清单读由路由替身应答（一行 user.created 夹具 × 一页，让「下一页」可点）并记下每次请求的 URL
     await scene("audit-payload-filter", [], async () => {
       const page = await newPage(browser, "audit-payload-filter");
-      await page.goto(base + `/?token=${rootTok}`);
+      await page.goto(base + (await codeLoginUrl("root")));
       await page.waitForSelector(".lt-sider nav");
       const urls = [];
       const ev = (n) => ({ id: `01AU0PAYLOAD000000000000${String(n).padStart(2, "0")}`, at: "2026-12-25T01:02:03Z", kind: "user.created", actor: "root", payload: { n } });
@@ -1617,7 +1617,7 @@ module.exports = async (ctx) => {
     // 提炼产出不重取（那条读恰 0 次新增）、没有横幅；主读的数据变了才跟着多取一次
     await scene("detail-restore", [], async () => {
       const tpage = await newPage(browser, "detail-restore");
-      await tpage.goto(base + `/?token=${rootTok}`);
+      await tpage.goto(base + (await codeLoginUrl("root")));
       await tpage.waitForSelector(".lt-sider nav");
       const trList = await api("/api/transcripts?limit=5&offset=0");
       const trId = Array.isArray(trList.json) ? trList.json[0]?.id ?? null : null;
@@ -1693,7 +1693,7 @@ module.exports = async (ctx) => {
     await scene("restore-401", [], async () => {
       const upage = await newPage(browser, "restore-401");
       await upage.addInitScript(snapScript());
-      await upage.goto(base + `/?token=${rootTok}`);
+      await upage.goto(base + (await codeLoginUrl("root")));
       await upage.waitForSelector(".lt-sider nav");
       await upage.goto(base + "/app/memories");
       const ready = await lvLoaded(upage);
@@ -1714,7 +1714,7 @@ module.exports = async (ctx) => {
     // I3 401 早退的那一帧在恢复时补跑（合成恢复；真实的往返在下面另一个浏览器上）。跳转被用户中止 = 卸载前对话框弹出即取消，
     // 文档留着。两种帧——首次加载答 401 停在骨架上；重取答 401 停在「旧行加遮罩」上（带 inert）
     await scene("unload-401-frames", [], async () => {
-      await lpage.goto(base + `/?token=${rootTok}`);
+      await lpage.goto(base + (await codeLoginUrl("root")));
       await lpage.waitForSelector(".lt-sider nav");
       allow4xx.add("/api/users");
       // 主读先扣着：等页面把卸载前对话框备好，再放行答 401
@@ -1786,7 +1786,7 @@ module.exports = async (ctx) => {
     // 按页面主体的盒子居中，滚到页尾之后它的中心在视口之外——页面不够长的话两种定位都落在视口里，这条断言分不出来
     await scene("list-refetch-view", ["detail-inert"], async () => {
       const spage = await newPage(browser, "list-refetch-view", { viewport: { width: 1280, height: 160 } });
-      await spage.goto(base + `/?token=${rootTok}`);
+      await spage.goto(base + (await codeLoginUrl("root")));
       await spage.waitForSelector(".lt-sider nav");
       await spage.goto(base + "/app/memories");
       const ready = await lvLoaded(spage);
@@ -1830,7 +1830,7 @@ module.exports = async (ctx) => {
       // 视口里它不短（中线 450 在主体里），两种定位都落在主体里，这条断言分不出来。筛选组合「feedback × 已归档 × 置顶」在本套件的
       // 数据里必然为空
       const spage = await newPage(browser, "refetch-spin-short", { viewport: { width: 1280, height: 1200 } });
-      await spage.goto(base + `/?token=${rootTok}`);
+      await spage.goto(base + (await codeLoginUrl("root")));
       await spage.waitForSelector(".lt-sider nav");
       await spage.goto(base + "/app/memories");
       const ready = await lvLoaded(spage);
@@ -1868,7 +1868,7 @@ module.exports = async (ctx) => {
       // 窄视口：量转圈、内容区的内盒（.lt-content 去掉内边距）与侧栏
       const narrow = async (width, key) => {
         const npage = await newPage(browser, key, { viewport: { width, height: 900 } });
-        await npage.goto(base + `/?token=${rootTok}`);
+        await npage.goto(base + (await codeLoginUrl("root")));
         await npage.waitForSelector(".lt-sider nav");
         await npage.goto(base + "/app/memories");
         const ok = await lvLoaded(npage);
@@ -1959,7 +1959,7 @@ module.exports = async (ctx) => {
               return false;
             });
           };
-          const sider = await nav(`/?token=${rootTok}`, "登录导航")
+          const sider = await nav((await codeLoginUrl("root")), "登录导航")
             && await bpage.waitForSelector(".lt-sider nav", { timeout: 8000 }).then(() => true, () => false);
           if (!sider || !(await nav("/app/memories", "去列表页"))) {
             net.stuck = "另一个浏览器的导航没有完成（" + net.at + "）：" + net.log.join(" → ") + "；在途 " + net.live.size + "：" +
@@ -2084,7 +2084,7 @@ module.exports = async (ctx) => {
     // 落地之后收起。用户发起的重取照旧在重读一开始就收起（详情页重读那一条量的）
     await scene("detail-diff-restore", [], async () => {
       const jpage = await newPage(browser, "detail-diff-restore");
-      await jpage.goto(base + `/?token=${rootTok}`);
+      await jpage.goto(base + (await codeLoginUrl("root")));
       await jpage.waitForSelector(".lt-sider nav");
       const jRow = await mk("恢复重验 · 版本对比");
       const jPath = `/api/memories/${jRow}`;
@@ -2124,7 +2124,7 @@ module.exports = async (ctx) => {
     // 前台重取（带遮罩与 inert）——没有被漏下来的票当成后台重验
     await scene("search-ticket", [], async () => {
       const spage = await newPage(browser, "search-ticket");
-      await spage.goto(base + `/?token=${rootTok}`);
+      await spage.goto(base + (await codeLoginUrl("root")));
       await spage.waitForSelector(".lt-sider nav");
       await spage.goto(base + `/app/search?q=${encodeURIComponent("列表页")}`);
       const ready = await spage.waitForFunction(() => document.querySelectorAll("#page-body .lt-hit").length > 0, null, { timeout: 8000 })
@@ -2182,7 +2182,7 @@ module.exports = async (ctx) => {
         ["user-detail", `/app/users/detail?username=${encodeURIComponent(userName)}`, /\/api\/users\/[^/?]+\/tokens(\?|$)/],
       ];
       const vpage = await newPage(browser, "restore-all-pages");
-      await vpage.goto(base + `/?token=${rootTok}`);
+      await vpage.goto(base + (await codeLoginUrl("root")));
       await vpage.waitForSelector(".lt-sider nav");
       const FIRST = "#page-body > *";
       const AGAIN = { review: 2 }; // 恢复之后主读重发几条：缺省一条；审核页一次加载读两段
@@ -2327,7 +2327,7 @@ module.exports = async (ctx) => {
       });
       const st = await reply(sh, RXS, () => ({ status: statsStatus, body: statsBody(pending), hold: holdStats?.promise ?? null }));
       const pr = await reply(sh, RXP, () => ({ status: profStatus, body: who, hold: holdProf?.promise ?? null }));
-      await sh.goto(base + `/?token=${rootTok}`);
+      await sh.goto(base + (await codeLoginUrl("root")));
       await sh.waitForSelector(".lt-sider nav");
       await drain(sh);
       const s0 = st.bag.reads, p0 = pr.bag.reads;
@@ -2694,7 +2694,7 @@ module.exports = async (ctx) => {
       let profStatus2 = 401;
       const pr2 = await reply(sh2, RXP, () => ({ status: profStatus2, body: me("root") }));
       allow4xx.add("/api/me/profile"); // 这一份文档建文档时档案读就是 401（合成信任态）
-      await sh2.goto(base + `/?token=${rootTok}`);
+      await sh2.goto(base + (await codeLoginUrl("root")));
       await sh2.waitForSelector(".lt-sider nav");
       await sh2.goto(base + "/app/memories");
       const ready2 = await lvLoaded(sh2);
@@ -2717,7 +2717,7 @@ module.exports = async (ctx) => {
       let profStatus3 = 500, who3 = me("root");
       const pr3 = await reply(sh3, RXP, () => ({ status: profStatus3, body: who3 }));
       allow4xx.add("/api/me/profile"); // 这一份文档建文档时档案读答 500
-      await sh3.goto(base + `/?token=${rootTok}`);
+      await sh3.goto(base + (await codeLoginUrl("root")));
       await sh3.waitForSelector(".lt-sider nav");
       await drain(sh3);
       const p3b = pr3.bag.reads;
@@ -2748,7 +2748,7 @@ module.exports = async (ctx) => {
       let profStatus4 = 500;
       const pr4 = await reply(sh4, RXP, () => ({ status: profStatus4, body: me("root") }));
       allow4xx.add("/api/me/profile"); // 建文档时档案读答 500
-      await sh4.goto(base + `/?token=${rootTok}`);
+      await sh4.goto(base + (await codeLoginUrl("root")));
       await sh4.waitForSelector(".lt-sider nav");
       await drain(sh4);
       const p4b = pr4.bag.reads;
@@ -2773,7 +2773,7 @@ module.exports = async (ctx) => {
         const pg = await newPage(browser, key);
         let hold = null;
         const pr = await reply(pg, RXP, () => ({ status: 200, body: me("root"), hold: hold?.promise ?? null }));
-        await pg.goto(base + `/?token=${rootTok}`);
+        await pg.goto(base + (await codeLoginUrl("root")));
         await pg.waitForSelector(".lt-sider nav");
         await drain(pg); // 这一份文档的建文档那一探落定（没上扣子）
         const gate = deferred();
@@ -2960,7 +2960,7 @@ module.exports = async (ctx) => {
       let whoD = me("root"), pendingD = 5;
       const stD = await reply(sd, RXS, () => ({ status: 200, body: statsBody(pendingD) }));
       const prD = await reply(sd, RXP, () => ({ status: 200, body: whoD }));
-      await sd.goto(base + `/?token=${rootTok}`);
+      await sd.goto(base + (await codeLoginUrl("root")));
       await sd.waitForSelector(".lt-sider nav");
       await drain(sd);
       const pD = prD.bag.reads;
@@ -3082,7 +3082,7 @@ module.exports = async (ctx) => {
     // 多个替身各登记一次也会互相抢票
     await scene("restore-matrix", [], async () => {
       const kpage = await newPage(browser, "restore-matrix");
-      await kpage.goto(base + `/?token=${rootTok}`);
+      await kpage.goto(base + (await codeLoginUrl("root")));
       await kpage.waitForSelector(".lt-sider nav");
       await kpage.goto(base + "/app/export");
       const kReady = await lvLoaded(kpage);
@@ -3283,7 +3283,7 @@ module.exports = async (ctx) => {
     // 在 K3 的页面级流程里用 fill 量。读数键 A … O 对应规格 §四 的 K2-1 … K2-10
     await scene("visible-matrix", [], async () => {
       const wpage = await newPage(browser, "visible-matrix");
-      await wpage.goto(base + `/?token=${rootTok}`);
+      await wpage.goto(base + (await codeLoginUrl("root")));
       await wpage.waitForSelector(".lt-sider nav");
       await wpage.goto(base + "/app/export");
       const wReady = await lvLoaded(wpage);
@@ -3585,7 +3585,7 @@ module.exports = async (ctx) => {
       // （ERR_ABORTED，登记了「预期中止」不入报错袋）、没有别的失败读；新读落定、页面落的是新读的结果（桩在真实应答上改一行标题）。
       // 修前被顶掉的那次照旧跑完、靠序号丢弃——没有 requestfailed
       const apage = await newPage(browser, "visible-abort");
-      await apage.goto(base + `/?token=${rootTok}`);
+      await apage.goto(base + (await codeLoginUrl("root")));
       await apage.waitForSelector(".lt-sider nav");
       await apage.goto(base + "/app/memories");
       const aReady = await lvLoaded(apage);
@@ -3642,7 +3642,7 @@ module.exports = async (ctx) => {
     await scene("visible-others", [], async () => {
       // 检索页：查询框里打着字（没提交）→ 切回、网络恢复都不重验，打进去的字还在；提交之后（查询框随重画换掉）切回照常重验
       const qpage = await newPage(browser, "visible-draft");
-      await qpage.goto(base + `/?token=${rootTok}`);
+      await qpage.goto(base + (await codeLoginUrl("root")));
       await qpage.waitForSelector(".lt-sider nav");
       await qpage.goto(base + `/app/search?q=${encodeURIComponent("列表页")}`);
       const qReady = await lvLoaded(qpage);
@@ -3680,7 +3680,7 @@ module.exports = async (ctx) => {
       // 方向键在这个无头环境里只开菜单不改值——两条都造不出草稿；按选项首字母这一条改选且 change 事件可信
       const spage = await newPage(browser, "visible-select");
       await spage.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
-      await spage.goto(base + `/?token=${rootTok}`);
+      await spage.goto(base + (await codeLoginUrl("root")));
       await spage.waitForSelector(".lt-sider nav");
       await spage.goto(base + "/app/memories");
       const sReady = await lvLoaded(spage);
@@ -3718,7 +3718,7 @@ module.exports = async (ctx) => {
 
       // Webhook 页：新建模态框（挂在 body 下、在页面主体之外）里打着字 → 切回：清单照常重验一遍，模态框与打进去的字都还在
       const hpage = await newPage(browser, "visible-modal");
-      await hpage.goto(base + `/?token=${rootTok}`);
+      await hpage.goto(base + (await codeLoginUrl("root")));
       await hpage.waitForSelector(".lt-sider nav");
       await hpage.goto(base + "/app/webhooks");
       const hReady = await lvLoaded(hpage);
@@ -3746,7 +3746,7 @@ module.exports = async (ctx) => {
       // 记忆列表页：① 服务端的数据变了 → 切回：落地重画（列表带上新的一条、首行上的标记不在了）；② 重验答 500：旧行留屏、
       // 原因进横幅、没有遮罩；紧接着网络恢复就再试一次
       const cpage = await newPage(browser, "visible-changed");
-      await cpage.goto(base + `/?token=${rootTok}`);
+      await cpage.goto(base + (await codeLoginUrl("root")));
       await cpage.waitForSelector(".lt-sider nav");
       await cpage.goto(base + "/app/memories");
       const MGET = /\/api\/memories\?/;
@@ -3796,7 +3796,7 @@ module.exports = async (ctx) => {
 
       // 记忆列表页：首次加载答 500 → 失败空态留在屏上；撤掉改写之后——紧接着切回就重试（失败不推迟下一次触发）：清单读恰多发一次、行出来了
       const fpage = await newPage(browser, "visible-retry");
-      await fpage.goto(base + `/?token=${rootTok}`);
+      await fpage.goto(base + (await codeLoginUrl("root")));
       await fpage.waitForSelector(".lt-sider nav");
       allow4xx.add("/api/memories"); // 同上：故意触发的首载 500
       const undoBoot = await failGets(fpage, MGET, 500, "首载失败探针");
@@ -3829,7 +3829,7 @@ module.exports = async (ctx) => {
   // 放在后面就跑不到。段内的等待都是软等待——条件不成立落在断言上，不让套件异常中止
   await scene("detail-reload", [], async () => {
     const dpage = await newPage(browser, "detail-reload");
-    await dpage.goto(base + `/?token=${rootTok}`);
+    await dpage.goto(base + (await codeLoginUrl("root")));
     await dpage.waitForSelector(".lt-sider nav");
     const openDetail = async (rid) => {
       await dpage.goto(base + `/app/memories/detail?id=${rid}`);
@@ -3948,7 +3948,7 @@ module.exports = async (ctx) => {
         && raRun2.snap.row && raRun2.snap.skeleton === 0 && raRun2.snap.empty === null && raRun2.snap.refetch && raRun2.snap.banner === "none",
       JSON.stringify(raRun2));
     // 两条 401 流程之后页面停在登录页上——带着令牌回到应用（下面的时序矩阵接着用这个页面）；快照键顺手清掉
-    await dpage.goto(base + `/?token=${rootTok}`);
+    await dpage.goto(base + (await codeLoginUrl("root")));
     await dpage.waitForSelector(".lt-sider nav");
     await dpage.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
 
@@ -4122,9 +4122,9 @@ module.exports = async (ctx) => {
   // ---- B. 超管：侧栏 / 实体页图区 ----
   await scene("super", [], async () => {
     const page = await newPage(browser, "super");
-    await page.goto(base + `/?token=${rootTok}`);
+    await page.goto(base + (await codeLoginUrl("root")));
     await page.waitForSelector(".lt-sider nav");
-    check("?token= 换 cookie 后落静态工作台", page.url().startsWith(base + "/app/search"), page.url());
+    check("?code= 换 cookie 后落静态工作台", page.url().startsWith(base + "/app/search"), page.url());
     await sleep(300);
     const hrefs = await page.$$eval(".lt-sider nav a", (as) => as.map((a) => a.getAttribute("href")));
     check("侧栏含 /app/export", hrefs.includes("/app/export"), hrefs.join(" "));
@@ -4324,7 +4324,7 @@ module.exports = async (ctx) => {
     if (pr2.status >= 300) throw new Error("proposal seed failed " + pr2.status + " " + pr2.text);
 
     const page = await newPage(browser, "pins");
-    await page.goto(base + `/?token=${rootTok}`);
+    await page.goto(base + (await codeLoginUrl("root")));
     await page.waitForSelector(".lt-sider nav");
 
     // 1) 列表页：按钮列在场，甲=primary、乙=非 primary
@@ -4973,7 +4973,7 @@ module.exports = async (ctx) => {
     // 不成立落在断言上（清晰的红），不让套件异常中止
     {
       const dpage = await newPage(browser, "archive-restore");
-      await dpage.goto(base + `/?token=${rootTok}`);
+      await dpage.goto(base + (await codeLoginUrl("root")));
       await dpage.waitForSelector(".lt-sider nav");
       // 详情页写请求与恢复 / 回滚应答的读数：归档行的「恢复」发的是恢复端点（只翻状态位——既不是
       // 回滚也不是状态翻转）；版本链的「回滚到此版」照旧发回滚
@@ -5946,7 +5946,7 @@ module.exports = async (ctx) => {
     if (prPlain.status >= 300) throw new Error("proposal seed failed " + prPlain.status + " " + prPlain.text);
     const plain2 = await mk("审核页 · 普通待审行");
     const rpage = await newPage(browser, "review-approve");
-    await rpage.goto(base + `/?token=${rootTok}`);
+    await rpage.goto(base + (await codeLoginUrl("root")));
     await rpage.waitForSelector(".lt-sider nav");
     const posts = [];
     const gets = [];
@@ -7703,7 +7703,7 @@ module.exports = async (ctx) => {
     run(`INSERT INTO conflicts (id, owner, kind, left_id, right_id, status, evidence, created_at) VALUES ('${CID}','ui-verify','on_write_suspect','${sq(cLeft)}','${sq(cRight)}','open','裁决 · 置顶旧条被新条压过','2026-01-01T00:00:00Z');`);
     await serve.start();
     const qpage = await newPage(browser, "queue");
-    await qpage.goto(base + `/?token=${rootTok}`);
+    await qpage.goto(base + (await codeLoginUrl("root")));
     await qpage.waitForSelector(".lt-sider nav");
     await qpage.goto(base + "/app/review");
     await qpage.waitForSelector(`button[data-qexp="${CID}"]`);
@@ -7739,7 +7739,7 @@ module.exports = async (ctx) => {
   // ---- D. 普通用户 bob ----
   await scene("bob", [], async () => {
     const page = await newPage(browser, "bob");
-    await page.goto(base + `/?token=${bobTok}`);
+    await page.goto(base + (await codeLoginUrl("bob")));
     await page.waitForSelector(".lt-sider nav");
     await page
       .waitForFunction(() => !document.querySelector('.lt-sider nav a[href="/app/export"]'), null, { timeout: 10000 })
@@ -7831,7 +7831,7 @@ module.exports = async (ctx) => {
       notes: [...document.querySelectorAll("#page-body .actions-row [data-role-note]")].map((n) => n.textContent.trim()),
     }));
     const rpage = await newPage(browser, "bob-conflict-root");
-    await rpage.goto(base + `/?token=${rootTok}`);
+    await rpage.goto(base + (await codeLoginUrl("root")));
     await rpage.waitForSelector(".lt-sider nav");
     await rpage.goto(base + `/app/memories/detail?id=${cRow}`);
     await rpage.waitForSelector("#page-body .mem-detail");
@@ -7913,7 +7913,7 @@ module.exports = async (ctx) => {
   // ---- E. 回归：既有页面无 JS 报错且离开骨架态 ----
   await scene("regress", [], async () => {
     const page = await newPage(browser, "regress");
-    await page.goto(base + `/?token=${rootTok}`);
+    await page.goto(base + (await codeLoginUrl("root")));
     await page.waitForSelector(".lt-sider nav");
     for (const p of [
       "/app/search",
@@ -8028,7 +8028,7 @@ module.exports = async (ctx) => {
   // 提示页。本段不设 4xx 白名单——/api/me/profile 回 401 即套件转红。
   await scene("boot-profile", [], async () => {
     const page = await newPage(browser, "boot-profile");
-    await page.goto(base + `/?token=${boot}`);
+    await page.goto(base + (await codeLoginUrl("root")));
     await page.waitForSelector(".lt-sider nav");
     await page.goto(base + "/app/profile");
     await page.waitForSelector("#profile-noprofile", { timeout: 15000 }).catch(() => {});
@@ -8064,7 +8064,7 @@ module.exports = async (ctx) => {
     const AT = "2026-06-15T23:30:00.000000000Z"; // UTC 23:30 = 次日 07:30（UTC+8）
     const LOCAL = "2026-06-16 07:30:00";
     const page = await newPage(browser, "time-local", { timezoneId: "Asia/Shanghai" });
-    await page.goto(base + `/?token=${rootTok}`);
+    await page.goto(base + (await codeLoginUrl("root")));
     await page.waitForSelector(".lt-sider nav");
     const pinned = await page.evaluate((at) => new Date(at).getHours(), AT);
     check("时间显示：夹具前提——浏览器时区钉在 UTC+8", pinned === 7, String(pinned));

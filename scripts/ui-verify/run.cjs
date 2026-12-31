@@ -424,6 +424,41 @@ function makeHarness({ browser, base, check, chromium, unitNow = () => null }) {
     return { status: r.status, json, text };
   }
 
+  /** 一次性登录码登录 URL（#20：`?token=` 换发已退役，`?code=` 是唯一的
+   *  URL 登录通道）。按用户名签一枚新码拼 `/?code=<码>`——码一次性、
+   *  短时效，每次导航各签一枚；签发走超管 REST（POST
+   *  /api/users/{username}/login-code），token 缺省夹具超管。 */
+  async function codeLoginUrl(username, token = BOOT) {
+    // 404（用户行不存在——单 token 模式的 users 表无初始行）→ 以超管权
+    // lazy 建同名管理员再签（"default" 是保留名建不出，调用方须传真名）。
+    let r = await api(
+      `/api/users/${encodeURIComponent(username)}/login-code`,
+      { method: "POST", body: JSON.stringify({}) },
+      token,
+    );
+    if (r.status === 404) {
+      const cr = await api(
+        "/api/users",
+        { method: "POST", body: JSON.stringify({ username, is_admin: true }) },
+        token,
+      );
+      if (cr.status < 300 || cr.status === 409) {
+        r = await api(
+          `/api/users/${encodeURIComponent(username)}/login-code`,
+          { method: "POST", body: JSON.stringify({}) },
+          token,
+        );
+      }
+    }
+    if (r.status !== 201)
+      throw new Error(`login-code mint(${username}) → ${r.status} ${r.text}`);
+    // 落地 /app/search（非根）：签发缺省 path_prefix=/app → 换发 Set-Cookie
+    // 带 Path=/app 限定——goto 根路径拿不到 cookie 会一直跳登录；裸 /app
+    // 不是路由（壳页挂 /app/*）。/app/search 命中 Path、段① 剥参 302 后
+    // 工作台带着 cookie 渲染。
+    return `/app/search?code=${encodeURIComponent(r.json.code)}`;
+  }
+
 
   /** 路由匹配式：字符串拼成 glob（"**" 加路径）；带查询串的路径传正则——glob 里的 ? 是单字符通配。 */
   const toMatch = (path) => (typeof path === "string" ? `**${path}` : path);
@@ -577,14 +612,15 @@ function makeHarness({ browser, base, check, chromium, unitNow = () => null }) {
       .catch(() => null);
     await undo();
     if (reenter) {
-      await page.goto(base + `/?token=${reenter}`);
+      // reenter 是用户名（#20 后登录 URL 靠一次性码，令牌进不了 URL）
+      await page.goto(base + (await codeLoginUrl(reenter)));
       await page.waitForSelector(".lt-sider nav");
       await page.evaluate(() => sessionStorage.removeItem("__ltUiVerifySnap"));
     }
     return { landed, snap };
   };
 
-  return { errors, owners, allow4xx, allowAbort, newPage, api, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser, launchArgsOf };
+  return { errors, owners, allow4xx, allowAbort, newPage, api, codeLoginUrl, check, drain, until, holdNext, unauthGets, failNext, failGets, waitBanner, snapScript, through401, armUnload, bfcacheBrowser, launchArgsOf };
 }
 
 const STATIC_UNIT = "#static"; // sweepStatic 那两条断言的归属（伪单元：不是套件声明出来的）
