@@ -1162,10 +1162,11 @@ async fn users_token_revoke_non_numeric_id_400() {
 
 // ---- #20 签名 URL：一次性登录码（签发门/校验 → `?code=` 换发 → 一次性/过期 → 老 ?token= 退役） ----
 
-/// 全链：超管给 alice 签码（201 + code 一次性可见 + path 回显）→ GET 带
-/// `?code=` 302 + Set-Cookie（值 = 码、Path=签发 path）→ cookie 值即
-/// alice 的合法 token（探针 200）→ 码重放不再换发（落 401 面）；签发落
-/// `user.login_code_issued`、兑换落 `user.login_code_used`（payload 无码）。
+/// 全链：超管给 alice 签码（201 + code 一次性可见；path 参数已退役——
+/// 多余 path 键被忽略）→ GET 带 `?code=` 302 + Set-Cookie（值 = 码、
+/// 恒 Path=/）→ cookie 值即 alice 的合法 token（探针 200）→ 码重放不
+/// 再换发（落 401 面）；签发落 `user.login_code_issued`、兑换落
+/// `user.login_code_used`（payload 无码）。
 #[tokio::test]
 async fn login_code_issued_exchanged_once_and_audited() {
     let dir = DataDir::new();
@@ -1178,38 +1179,40 @@ async fn login_code_issued_exchanged_once_and_audited() {
         &alice_tok,
         "POST",
         "/api/users/alice/login-code",
-        r#"{"path":"/app","ttl_secs":900}"#,
+        r#"{"ttl_secs":900}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "非超管签发 403");
 
-    // 超管签发：path 校验（非 / 开头 400 / 含分号 400 / 含 // 400）
-    for bad in [
-        r#"{"path":"evil.com/x"}"#,
-        r#"{"path":"/a;b"}"#,
-        r#"{"path":"/a//b"}"#,
-    ] {
-        let resp = bearer(&app, BOOTSTRAP, "POST", "/api/users/alice/login-code", bad).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "path 校验 {bad}");
-    }
-
-    // 正常签发：201 + code + path 回显 + expires_at
+    // path 参数已退役：带 path 键的请求照发（键被忽略），响应不回显 path
     let resp = bearer(
         &app,
         BOOTSTRAP,
         "POST",
         "/api/users/alice/login-code",
-        r#"{"path":"/app","ttl_secs":600}"#,
+        r#"{"path":"evil.com/x","ttl_secs":600}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "path 键被忽略照发");
+    assert!(json_body(resp).await["path"].is_null(), "响应无 path 键");
+
+    // 正常签发：201 + code + expires_at
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "POST",
+        "/api/users/alice/login-code",
+        r#"{"ttl_secs":600}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let v = json_body(resp).await;
     assert_eq!(v["username"], "alice");
-    assert_eq!(v["path"], "/app");
+    assert!(v["path"].is_null(), "path 参数已退役、响应无 path 键");
     let code = v["code"].as_str().unwrap().to_string();
     assert!(!code.is_empty(), "code 明文一次性可见");
 
-    // `?code=` 换发：302 + Set-Cookie（lingtai_auth=code、Path=/app）+
+    // `?code=` 换发：302 + Set-Cookie（lingtai_auth=code、恒 Path=/）+
     // Location 剥参回原路径
     let resp = req(
         &app,
@@ -1236,9 +1239,9 @@ async fn login_code_issued_exchanged_once_and_audited() {
         .unwrap_or_default();
     assert!(
         set_cookie.starts_with(&format!(
-            "lingtai_auth={code}; HttpOnly; SameSite=Lax; Path=/app"
+            "lingtai_auth={code}; HttpOnly; SameSite=Lax; Path=/"
         )),
-        "cookie 值 = 码、Path = 签发限定：{set_cookie}"
+        "cookie 值 = 码、恒 Path=/：{set_cookie}"
     );
 
     // cookie 值即 alice 的合法 token（换发后普通通道）
@@ -1279,7 +1282,10 @@ async fn login_code_issued_exchanged_once_and_audited() {
         .find(|e| e["kind"] == "user.login_code_issued")
         .expect("签发审计");
     assert_eq!(issued["payload"]["username"], "alice");
-    assert_eq!(issued["payload"]["path"], "/app");
+    assert!(
+        issued["payload"]["path"].is_null(),
+        "审计 payload 无 path 键"
+    );
     assert!(
         !issued["payload"]
             .as_object()
