@@ -152,3 +152,5 @@
 6. **Webhook 通配不查点边界**（存量，`webhook_sched.rs` 的 `kind_matches`；终审 Minor 7）：订阅 `memories.*` 用 `starts_with(prefix)` 匹配，writer kind `memories2.x` 也会被投递。修法：前缀后要求下一个字符是 `.`；动的是订阅匹配语义，单开一批带行为证据。
 7. **拒绝应答文案指向保留集**（终审 Minor 9）：文案 `kind uses a reserved event domain (<域>): <kind>` 不说保留集在哪看（`GET /api/events/kinds` 的 `domains`）。文案是契约面（冻结契约第 21 条，本批新立）——合并前改是零成本、合并后改是契约修订；合并确认点（2026-12-22）上仓库主人只令「合并」、没有要求改——按缺省不改合入；此后要改属契约修订（冻结契约第 21 条），仍由仓库主人裁。
 8. **新增事件域须同步的面**（终审 Minor 6）：`DOMAINS` 有两重身份——UI 分组与采集面保留集；加域即收紧 `POST /api/capture`，属契约变化，须同步冻结契约条目与写死「16 个域」的现行文档（`docs/api.md` 两语、`docs/deployment.md` 两语的升级须知、`docs/specs/README.md`——终扫 `16 domains` / `16 个域`）。
+
+  〔2026-12-31 二轮清账回标：见台账 #133〕

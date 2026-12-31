@@ -164,6 +164,7 @@ export const loadView = (state, skeleton) => {
 
 ### T0：夹具收进 harness
 
+  〔2026-12-31 二轮清账回标：见台账 #237〕
 - 改动面只有 `scripts/ui-verify/run.cjs`、`suite-pages.cjs`、`suite-console.cjs`（`git diff --stat` 里没有别的文件）。
 - 浏览器级全套 `scripts/ui-verify.sh --build --bin <缓存>/debug/lingtai` 在没改产品代码的尖端上读数不变：963 / 963，没有增减断言。
 

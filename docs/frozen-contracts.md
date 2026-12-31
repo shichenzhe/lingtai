@@ -210,6 +210,7 @@ English | [简体中文](frozen-contracts.zh-CN.md)
   often left stale after a stop; a drain timeout skips the wait, so the
   worst-case stop time stays at the 10 s drain window; a second SIGINT/SIGTERM
   during either stage (drain or write-back wait) still exits immediately.
+30. **The entity source check's counters, an agent-facing /login notice under auth-off, and the three rewritten `memory_add` parameter descriptions** (2026-12-31, the second clearing round): (a) the entity pass's report and its `dream.entity` event payload gain three additive counter keys — `check_blocked_entities` / `check_blocked_relations` / `check_failed` (the write-time source check itself is a fail-open gain, not a gate: a failed judging call stores the candidates and counts `check_failed`; consumers that ignore unknown keys see no change); (b) with auth off entirely, `GET /login` renders a static bilingual notice page with **200** — a behavior change on a browser navigation face (it answered 404 before); no API wire change; (c) the Web UI's 401 handling yields when the user is mid-input (a relogin bar instead of the automatic redirect) and the redirect to `/login` now carries `next` — UI behavior, no wire change; (d) the `memory_add` `inputSchema.properties` descriptions for `confidence` / `expires_at` / `trigger_at` are rewritten from developer notes into agent-facing text — the keys themselves are unchanged, the description strings differ (a client pinning the old text verbatim would notice).
 
 ## Design rulings that survive on merit (do not undo casually)
 

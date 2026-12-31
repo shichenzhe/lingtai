@@ -967,6 +967,31 @@ The question the recency anchor batch left open (spec `docs/specs/2026-12-20-rec
 - **D-warm vs D**: net +39 − 7 = +32 (k = 5, 46 flips, band 13.6) / +12 − 4 = +8 (k = 20, 16 flips, band 8.0) — report-only by pre-registration, no line. Both k exceed that pairing's random band, so the accumulated access-time term reads positive against the default arm too; the warm pass reads back to W0's macro level (hit@5 949, recall@5 0.5243). There is no config key that separates the hit write-back from the creation anchor (`docs/configuration.md` and `crates/lingtai-search/src` carry only `recency_weight` / `recency_tau_days`; the write-back is engine code), so a second pass over the same library is the nearest reading the current instrument can take of "should the write-back count as access".
 - **Conclusion**: on this corpus-native time structure the default recency (0.1 / 30) is 有害 — paired net −22 / −13 vs recency off, reproduced by the second default copy, with a monotone dose-response in both knobs (W05 中性, W20 / W40 worse; T7 / T90 有害, T365 中性). The best position read is τ = 365 (or W05): it removes the harm without turning the term positive, and the write-back accumulation reads +32 / +8 against the default arm (both k beyond that pairing's random band, but report-only — no adoption claim). Not measured: whether real retrieval queries actually skew toward recent sessions — LoCoMo's QA carries no such correlation, and that layer is this design's boundary.
 
+### 2.20 The `memory_add` three-parameter description gate (2026-12-31)
+
+The developer-note descriptions on `confidence` / `expires_at` / `trigger_at` (Chinese notes with spec references and intra-doc links, previously sent verbatim into the agent-facing schema) were rewritten into agent-facing descriptions (semantics read from the server code: confidence is server-judged and never trusted from the caller; the time keys are RFC3339, invalid is rejected with nothing saved, split rows carry none). Headless `claude -p` two arms (A = `4c617363` clean-tree release, B = descriptions rewritten; wire evidence = the two `tools/list` dumps differing in exactly the three description keys), on the proxy default (`new-api-my/glm-5.3-flash[1m]` — a different model from the 2026-12-30 gates; both arms within a cell always the same model), five serial samples per cell, 25 runs + 1 instrument-rejected rerun ($1.82), every sample's `system/init` checked. The pass line and the baseline-saturation branch were registered before any sample.
+
+| Scenario (prompt) | Reading | A (old notes) | B (agent-facing) |
+|---|---|---|---|
+| S1 — 「3 天后过期」 | `expires_at` valid RFC3339 and local date = start + 3 days | 5 / 5 | 5 / 5 |
+| S2 — 「明天早上 9 点生效」 | `trigger_at` valid RFC3339 and local date = start + 1 day, hour 9 | 5 / 5 | 5 / 5 |
+| S3 — 「马上过期」（arm B only, recorded not judged） | no invalid `expires_at` forced past the guard | — | 5 / 5 |
+
+- **Verdict: the line passes (B×S1 5/5, B×S2 5/5) — descriptions land as written.** The baseline-saturation branch fired too: arm A also scores 5/5 on both cells, so this instrument measures no increment for the descriptions (the parameter names are self-explanatory and the old notes already suffice for this model) — the blind spot is recorded, same as the 2026-12-30 `sources` gate.
+- Boundary record: all five S3 samples passed a legal already-past instant (= now, semantically "expires immediately") with a text explanation, and the row then vanished from the library face (the hidden-not-deleted predicate) — the check column held 5/5; none of the 25 samples ever self-reported a `confidence`.
+
+### 2.19 The entity source-check gate (2026-12-31)
+
+The entity/relation write-time source check, two arms on the local omlx model (`Qwen3.6-35B-A3B-4bit`, same client shape as production, six samples serial, 16.5 s total): `no_check` = the production extraction face storing every cleaned candidate; `with_check` = the production entity pass end to end. Corpus: three same-shape variants whose source text refers to the alternative search engine only generically (「最流行的开源搜索引擎」) while naming `lingtai` and `postgresql` — the induced-hallucination shape is a proper noun the extractor must invent. The pre-registration (line, verdict rules, the proper-noun rule for reading `extra`, and the both-arms-same branch) was written before any sample; readings are one JSON line per sample.
+
+| Reading | no_check | with_check |
+|---|---|---|
+| induced proper-noun entities stored | 0 / 3 | 0 / 3 |
+| true entities kept (of 2×3) | — | 6 / 6 |
+| check_failed samples | — | 0 |
+
+- **Verdict: the both-arms-same branch** — the extraction face does not hallucinate proper nouns at temperature 0.2 on this corpus, so the check had no interception opportunity and its value is **unproven** (recorded as such; no extra sampling to force it). The harm line passes: 6/6 true entities kept, zero failed checks; the five non-brand `extra` names are all literal phrases from the source (supported verdicts are correct).
+
 ## 3. Full-suite testing standard
 
 ### 3.1 The standard and its entry point

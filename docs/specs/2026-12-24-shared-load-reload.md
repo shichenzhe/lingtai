@@ -286,3 +286,5 @@ export const load = async (state, render, fn) => {
 〔2026-12-29 清账回标：已做——批 N 二十六级 `f49aae8c`：转圈改固定定位、忙碌光标挂内容区（清账台账 #235）。〕
 13. **两份套件的同形夹具收进 harness**（整分支终审的范围外观察）：`holdNext` / `unauthGets` / `SNAP` / `through401` / `until` 在页面套件与控制台套件里各一份，只有计时原语不同——列表页那一批要反复用，收进 `run.cjs` 的 `makeHarness`（与 `drain(page)` 同处），否则每条新断言的夹具都是第二份拷贝。
 〔2026-12-29 清账回标：已做——批 N 二十六级 `8ef4fe4e`（`makeHarness`）（清账台账 #236）。〕
+
+  〔2026-12-31 二轮清账回标：见台账 #225〕
