@@ -590,7 +590,7 @@ const MIGRATE_V33: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS login_codes (
       id TEXT PRIMARY KEY,
       code_hash TEXT NOT NULL UNIQUE,
-      user TEXT NOT NULL,
+      username TEXT NOT NULL,
       cookie_value TEXT NOT NULL,
       path_prefix TEXT NOT NULL,
       expires_at TIMESTAMPTZ NOT NULL,

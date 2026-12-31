@@ -1701,19 +1701,19 @@ async fn raw_pg(dsn: &str, sql: &str) {
     pool.close().await;
 }
 
-/// 升级须知的 PG 配方锁（docs/deployment.md §4.3）：版本账记 31、`content_hash` 列不在的库被最低
-/// 版本门拒开；按配方补列、记到 32 之后新二进制可用、列在场（存量向量全 NULL = 来历不明）、单行
-/// 账上配方恰好追加一行。在独立新库上跑——它改版本账，进程若在「退回 31」窗口里被杀，共享库会拒连。
+/// 升级须知的 PG 配方锁（docs/deployment.md §4.3）：版本账记 32、`login_codes` 表不在的库被最低
+/// 版本门拒开；按配方建表（DDL 与 MIGRATE_V33 一致——那边改了这里先红）、记到 33 之后新二进制可用、
+/// 表在场、单行账上配方恰好追加一行。在独立新库上跑——它改版本账，进程若在「退回 32」窗口里被杀，共享库会拒连。
 #[tokio::test]
-async fn pg_hand_recipe_books_a_v31_library_to_v32() {
+async fn pg_hand_recipe_books_a_v32_library_to_v33() {
     let Some(base) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
-        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v32 配方锁 PG 用例跳过");
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v33 配方锁 PG 用例跳过");
         return;
     };
     let admin = sqlx::PgPool::connect(&base).await.unwrap();
-    let (db, dsn) = super::pg_connect::fresh_db(&admin, &base, "recipe32").await;
+    let (db, dsn) = super::pg_connect::fresh_db(&admin, &base, "recipe33").await;
     // 用例体不 panic：库由下一行收尾，不成立以 `Err` 返回
-    let outcome = pg_v31_recipe_body(&dsn).await;
+    let outcome = pg_v32_recipe_body(&dsn).await;
     sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
         .execute(&admin)
         .await
@@ -1728,22 +1728,15 @@ async fn connect_tantivy(dsn: &str) -> anyhow::Result<PgStore> {
 }
 
 /// 配方锁的用例体：不成立以 `Err` 返回。
-async fn pg_v31_recipe_body(dsn: &str) -> Result<(), String> {
+async fn pg_v32_recipe_body(dsn: &str) -> Result<(), String> {
     {
         let s = connect_tantivy(dsn)
             .await
             .map_err(|e| format!("夹具：全新库首连应引导到当前版本：{e:#}"))?;
-        let m = s
-            .add_memory(&nm("升级前就有的记忆"))
-            .await
-            .map_err(|e| format!("夹具：{e:#}"))?;
-        s.upsert_vector(&m.id, 2, &[0.6, 0.8])
-            .await
-            .map_err(|e| format!("夹具：{e:#}"))?;
-        // 退回 v31 形态：列不在、版本账 31（全新库的账是单行）
+        // 退回 v32 形态：login_codes 表不在、版本账 32（全新库的账是单行）
         for stmt in [
-            "ALTER TABLE memory_vectors DROP COLUMN content_hash",
-            "UPDATE schema_migrations SET version = 31",
+            "DROP TABLE IF EXISTS login_codes",
+            "UPDATE schema_migrations SET version = 32",
         ] {
             sqlx::query(stmt)
                 .execute(&s.pool)
@@ -1751,40 +1744,46 @@ async fn pg_v31_recipe_body(dsn: &str) -> Result<(), String> {
                 .map_err(|e| format!("夹具：{stmt}：{e:#}"))?;
         }
     }
-    // 停在 v31：拒开（报错点名「库 schema 版本过旧」）
+    // 停在 v32：拒开（报错点名「库 schema 版本过旧」）
     match connect_tantivy(dsn).await {
-        Ok(_) => return Err("v31 库应被最低版本门拒开".into()),
+        Ok(_) => return Err("v32 库应被最低版本门拒开".into()),
         Err(e) if !format!("{e:#}").contains("库 schema 版本过旧") => {
             return Err(format!("拒开的报错应点名「库 schema 版本过旧」：{e:#}"));
         }
         Err(_) => {}
     }
-    // 配方
+    // 配方：建 login_codes（v33 形态）+ 记 33
     raw_pg(
         dsn,
-        "ALTER TABLE memory_vectors ADD COLUMN IF NOT EXISTS content_hash TEXT",
+        "CREATE TABLE IF NOT EXISTS login_codes (
+      id TEXT PRIMARY KEY,
+      code_hash TEXT NOT NULL UNIQUE,
+      username TEXT NOT NULL,
+      cookie_value TEXT NOT NULL,
+      path_prefix TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL
+    )",
     )
     .await;
-    raw_pg(dsn, "INSERT INTO schema_migrations (version) VALUES (32)").await;
+    raw_pg(
+        dsn,
+        "CREATE INDEX IF NOT EXISTS idx_login_codes_open ON login_codes(code_hash) WHERE used_at IS NULL",
+    )
+    .await;
+    raw_pg(dsn, "INSERT INTO schema_migrations (version) VALUES (33)").await;
     let s2 = connect_tantivy(dsn)
         .await
         .map_err(|e| format!("配方记账后新二进制应能连上：{e:#}"))?;
-    let hashes: Vec<Option<String>> =
-        sqlx::query_scalar("SELECT content_hash FROM memory_vectors ORDER BY memory_id")
-            .fetch_all(&s2.pool)
-            .await
-            .map_err(|e| format!("读哈希列：{e:#}"))?;
-    if hashes != vec![None] {
-        return Err(format!("升级前的向量行应还在且不带哈希（实得 {hashes:?}）"));
-    }
-    let stale = s2
-        .stale_vector_ids(10, VECTOR_FP)
-        .await
-        .map_err(|e| format!("掉队扫描：{e:#}"))?;
-    if !stale.is_empty() {
-        return Err(format!(
-            "升级前的向量没有哈希：不该被判掉队（实得 {stale:?}）"
-        ));
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'login_codes')",
+    )
+    .fetch_one(&s2.pool)
+    .await
+    .map_err(|e| format!("查表在位：{e:#}"))?;
+    if !present {
+        return Err("配方补建的表应在场".into());
     }
     let ver_row = sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
         .fetch_one(&s2.pool)

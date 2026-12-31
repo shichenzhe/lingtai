@@ -104,6 +104,17 @@ pub enum MemoryCommand {
 pub enum SessionCommand {
     /// Agent session 历史导入（多 Agent 采集；--dry-run 只打印摘要）
     Ingest(IngestArgs),
+    /// 一次性维护：墓碑化旧版会话结束 hook 直投的裸会话 id 行（原文未
+    ///   脱敏，2026-12-12 审计 R2 存量）——缺省干跑只列不写，--apply 落
+    ///   tombstone（段向量与段索引联动随门面）；须 serve 停机跑
+    PurgeLegacyHookRows {
+        /// serve 配置 TOML（服务端 [storage]；缺省内置默认）
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// 真正落墓碑（缺省只列将清行）
+        #[arg(long)]
+        apply: bool,
+    },
     /// 会话结束 hook 的待发队列（登记 / 唤起后台投递 / 前台投递 / 看状态）
     Flush {
         /// 供 hook 调用：读 stdin 的 hook JSON、登记、起后台投递，随即退出

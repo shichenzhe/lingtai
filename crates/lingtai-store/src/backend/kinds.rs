@@ -60,10 +60,16 @@ pub fn purged_actor(username: &str) -> String {
     format!("human:purged:{}", &hex[..8])
 }
 
+/// reason 类自由文本的抹除占位：哈希无意义（原文即数据），替换保结构
+/// （GitHub ghost / GitLab redacted 同型）——events payload.$.reason 键与
+/// memory_versions.reason 列随抹除改为本值。
+pub const PURGE_REASON_PLACEHOLDER: &str = "purged";
+
 /// events payload.username 白名单 kind 集：`user.*` 族审计事件（payload =
 /// `{"username": <目标用户>, ...}`——用户名随抹除改为 [`purged_actor`] 形态、
-/// `ip` 键删除；无 username 键的跳过）；其余 kind 的 payload **不动**。
-pub const PURGE_PAYLOAD_KINDS: [&str; 10] = [
+/// `ip` 键删除、`reason` 键改 [`PURGE_REASON_PLACEHOLDER`]；无 username 键的
+/// 跳过）；其余 kind 的 payload 只走 actor 列谓词的 $.actor/$.reason 面改动。
+pub const PURGE_PAYLOAD_KINDS: [&str; 12] = [
     "user.created",
     "user.token_reset",
     "user.disabled",
@@ -74,6 +80,8 @@ pub const PURGE_PAYLOAD_KINDS: [&str; 10] = [
     "user.token_issued",
     "user.ldap_login",
     "user.login_failed",
+    "user.login_code_issued",
+    "user.login_code_used",
 ];
 
 /// tombstone 事件 kind：purge 完成（事务提交前）落一条

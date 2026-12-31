@@ -689,6 +689,47 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
         })
         .await
         .unwrap();
+        // 内嵌面（#116）：应用事件形态——actor 列与 payload.$.actor 同为
+        // 操作者、payload.$.reason 是调用方自由文本
+        b.append_event(&NewEvent {
+            kind: "memory.edit_applied".into(),
+            actor: "human:u1".into(),
+            payload: serde_json::json!({
+                "proposal_id": "p1",
+                "target_id": t1.id,
+                "actor": "human:u1",
+                "target_pinned": false,
+                "expected_target_pinned": null,
+                "reason": "review batch 的自定义原文",
+            }),
+        })
+        .await
+        .unwrap();
+        // 状态事件形态：只带 reason（approved/invalidated 族）
+        b.append_event(&NewEvent {
+            kind: "memories.approved".into(),
+            actor: "human:u1".into(),
+            payload: serde_json::json!({ "memory_id": t1.id, "reason": "放行：流程允许" }),
+        })
+        .await
+        .unwrap();
+        // reason 为 JSON null：键在但无信息量——两后端同跳过、不造占位
+        b.append_event(&NewEvent {
+            kind: "memories.invalidated".into(),
+            actor: "human:u1".into(),
+            payload: serde_json::json!({ "memory_id": t1.id, "reason": null }),
+        })
+        .await
+        .unwrap();
+        // G4 白名单新 kind：payload.username = u1、操作者是超管（actor 列
+        // 不是 u1——payload 键判主命中的形态）
+        b.append_event(&NewEvent {
+            kind: "user.login_code_issued".into(),
+            actor: "human:admin".into(),
+            payload: serde_json::json!({ "username": "u1", "path": "/app" }),
+        })
+        .await
+        .unwrap();
         b.create_user("u1", &"a".repeat(64), false, None)
             .await
             .unwrap();
@@ -714,10 +755,10 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
                 entity_aliases: 1,
                 transcripts: 0,
                 handoffs: 0,
-                events_anonymized: 5,
+                events_anonymized: 9,
                 surviving_versions_anonymized: 1,
             },
-            "[{name}] counts 与实删数一致（events 5 = actor 改写 3 + payload 键改写 2）"
+            "[{name}] counts 与实删数一致（events 9 = actor 改写 3 + payload 键改写 2 + 内嵌面 4）"
         );
 
         let bundle = b.export_user_data("u1").await.unwrap();
@@ -749,6 +790,11 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
         assert_eq!(
             tv[0].1, "human:purged:bb82030d",
             "[{name}] 幸存版本链 actor 匿名化"
+        );
+        assert_eq!(
+            tv[0].2.as_deref(),
+            Some("purged"),
+            "[{name}] 幸存版本链 reason 列（操作者原文）改占位"
         );
         assert_eq!(
             b.list_versions(&m4.id).await.unwrap()[0].1,
@@ -865,8 +911,12 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
             "[{name}] user.login_failed 错口令行的 ip 键随抹除删除（客户端地址是个人数据）"
         );
         assert_eq!(
+            cred.payload["reason"], "purged",
+            "[{name}] 白名单行的 reason 键随抹除改占位（服务端枚举也是关于被抹除者的处置记录）"
+        );
+        assert_eq!(
             cred.payload["face"], "rest",
-            "[{name}] 除 username 与 ip 外的键原样"
+            "[{name}] 除 username/ip/reason 外的键原样"
         );
         assert_eq!(
             cred.payload["blocked_by"],
@@ -920,6 +970,62 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
             Some(t1.id.as_str()),
             "[{name}] memory.feedback payload.memory_id 不动"
         );
+        // 内嵌面（#116）：应用事件 payload.$.actor 改哈希、$.reason 改占位
+        let applied = b
+            .list_events_by_kind("memory.edit_applied", 10)
+            .await
+            .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            applied[0].actor, "human:purged:bb82030d",
+            "[{name}] 应用事件 actor 列改写"
+        );
+        assert_eq!(
+            applied[0].payload["actor"], "human:purged:bb82030d",
+            "[{name}] payload 内嵌 $.actor（值谓词 = human:<u>）改哈希形态"
+        );
+        assert_eq!(
+            applied[0].payload["reason"], "purged",
+            "[{name}] payload 内嵌 $.reason（调用方原文）改占位"
+        );
+        assert_eq!(
+            applied[0].payload["proposal_id"], "p1",
+            "[{name}] 应用事件其余键原样"
+        );
+        let approved = b
+            .list_events_by_kind("memories.approved", 10)
+            .await
+            .unwrap();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(
+            approved[0].payload["reason"], "purged",
+            "[{name}] 状态事件 $.reason（只带 reason 的形态）改占位"
+        );
+        let invalidated = b
+            .list_events_by_kind("memories.invalidated", 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            invalidated[0].payload["reason"],
+            serde_json::Value::Null,
+            "[{name}] reason 为 JSON null 的行不造占位（键在但无信息量，两后端同跳过）"
+        );
+        let code = b
+            .list_events_by_kind("user.login_code_issued", 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            code[0].payload["username"], "human:purged:bb82030d",
+            "[{name}] G4 新白名单 kind（login_code_issued）payload.username 改写"
+        );
+        assert_eq!(
+            code[0].actor, "human:admin",
+            "[{name}] login_code_issued actor 列是操作超管——不动"
+        );
+        assert_eq!(
+            code[0].payload["path"], "/app",
+            "[{name}] login_code_issued 其余键原样"
+        );
         assert_eq!(
             created.iter().filter(|e| e.actor == "human:u2").count(),
             1,
@@ -945,7 +1051,7 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
                 "memories": 3, "versions": 1, "vectors": 2, "edges": 1,
                 "entities": 2, "entity_relations": 1, "entity_aliases": 1,
                 "transcripts": 0, "handoffs": 0,
-                "events_anonymized": 5, "surviving_versions_anonymized": 1,
+                "events_anonymized": 9, "surviving_versions_anonymized": 1,
             })),
             "[{name}] tombstone counts 十一键与实删数一致"
         );

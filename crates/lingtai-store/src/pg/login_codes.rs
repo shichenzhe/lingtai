@@ -19,7 +19,7 @@ impl PgStore {
             .context("begin tx for create_login_code")?;
         // 签发顺手清同 user 的过期/已用行（低频管理操作，零新调度——契约注记）
         sqlx::query(
-            "DELETE FROM login_codes WHERE user = $1 AND (used_at IS NOT NULL OR expires_at <= $2)",
+            "DELETE FROM login_codes WHERE username = $1 AND (used_at IS NOT NULL OR expires_at <= $2)",
         )
         .bind(&code.user)
         .bind(now)
@@ -27,7 +27,7 @@ impl PgStore {
         .await
         .context("purge stale login codes")?;
         sqlx::query(
-            "INSERT INTO login_codes (id, code_hash, user, cookie_value, path_prefix, \
+            "INSERT INTO login_codes (id, code_hash, username, cookie_value, path_prefix, \
              expires_at, used_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)",
         )
         .bind(&id)
@@ -88,7 +88,7 @@ impl PgStore {
                 DateTime<Utc>,
             ),
         >(
-            "SELECT id, user, cookie_value, path_prefix, expires_at, used_at, created_at \
+            "SELECT id, username, cookie_value, path_prefix, expires_at, used_at, created_at \
                FROM login_codes WHERE code_hash = $2 AND used_at = $1",
         )
         .bind(now)

@@ -32,7 +32,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | 面 | 数 |
 |---|---|
 | Crate | 12 个（`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`）+ 1 个集成目录 |
-| 核心表 | 19 张（migrations v1..v31、PG 链 v1..v32——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
+| 核心表 | 20 张（migrations v1..v32、PG 链 v1..v33——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 81 个 route 项（101 个 method handler） |
 | Web UI | `/app` 静态工作台（21 页；JS 模块走 REST，无构建链） |
 | MCP | 10 个工具（wire 冻结）+ 可选的原生 skills 面（缺省关） |
@@ -352,7 +352,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 
 ## 3. 数据模型（存什么）
 
-数据模型共十九张核心表：§3.1 给出清单、ER 骨架与权威 DDL，§3.2 是迁移账 v1..v31，§3.3 是记忆生命周期与状态机。原始层的生命周期治理（transcripts 保留、记忆 TTL、不可信隔离、到期触发）随提炼线记在 §7.8。
+数据模型共二十张核心表：§3.1 给出清单、ER 骨架与权威 DDL，§3.2 是迁移账 v1..v32，§3.3 是记忆生命周期与状态机。原始层的生命周期治理（transcripts 保留、记忆 TTL、不可信隔离、到期触发）随提炼线记在 §7.8。
 
 ### 3.1 十九张核心表（SQLite DDL 权威形态，PG 同形）
 
@@ -426,7 +426,8 @@ transcripts (                     -- Agent 会话原文（dream encode 的原料
 events (                          -- 审计流（append-only；仅两类受控变更 =
                                   --   purge 匿名化 UPDATE：actor / 白名单 user.* 族
                                   --   payload.username → human:purged:<sha8(u)>、错口令行
-                                  --   的 ip 键删除（§8.3）——
+                                  --   的 ip 键删除、操作者行 payload 内嵌 $.actor → 同款
+                                  --   哈希与 $.reason → "purged" 占位（§8.3）——
                                   --   与分级保留白名单 DELETE（§7.8——仅 [events_retention]
                                   --   显式列入的 kind 会被清理；其余 kind 永久保留）；不存在其他 UPDATE/DELETE 路径）
   id TEXT PRIMARY KEY, kind TEXT, actor TEXT, payload TEXT, at TEXT NOT NULL
@@ -607,7 +608,7 @@ conflicts (                       -- v22：矛盾裁决队列
 - 回填各轮（`[search] backfill_secs` 调度器、`POST /api/admin/embed-backfill`、`lingtai embed --force` 的逐步调用）带两条进程内状态。**毒行按轮退避**：嵌入恒失败的行（正文被端点拒）按失败次数跳轮再试（1、3、7……轮，`2^fails − 1`，封顶 63），等待期间计入 `backoff` 而不是 `errors`，只有前三次被拒记 `warn`、之后降 `debug`；端点类失败（宕机、超时、5xx、限流、鉴权、维度守卫）不进账、每轮照旧重试——宕机多久，恢复后都不多付一轮；**系统性失败短路**（2026-12-29 起）：与这一行无关的失败——store 的维度守卫答 `VectorDimMismatch`（换了个维度不同的模型）、401 / 403 / 404 / 429——计一次 `errors`、打一条带原因的 `warn` 就带着 `aborted = true` 的报告返回：余下的缺行、掉队扫描、会话段都不试、也不记账（下一轮照常）。它是换模型触发全库重算的刹车——没有它，每轮对全库各调一次嵌入、再各失败一次。5xx / 408 / 链路错误及其它失败可能挑内容，照旧逐行——但整轮共用一个「连续失败」计数（**连续失败刹车**，同日起）：连到第 5 次这样的失败（内容被拒不计入、一次成功清零、退避跳过的行不动它）也打一条带原因的 `warn` 就同样早退（`aborted = true`、不记账、不剪账）——没有它，新端点对每一行都回 5xx 或挂住时，全库每行各付一次调用、一次满额超时，单飞锁期间不放；账按 memory id / transcript id 记、嵌入成功即销、不带 `force` 的手动回填与换 embedder 先清账、本轮没再列出的行轮末剪掉、重启即忘、强制重嵌不走它（那是人的显式动作）——调度器每轮不再为每条毒行付一次嵌入调用与一条 `warn`。**进程内单飞**：一把进程内互斥锁同时守 `backfill_embeddings` 与 `reembed_step`，拿不到锁的调用方立即得到计数全 0、`busy = true` 的报告（REST 对非 `force` 映射成 409、对 `force` 映射成 200 + `busy` + 原样回传的游标；调度器那一轮只是不打日志），调度器与 CLI 撞车不再对同一掉队行各嵌一次——锁的粒度是进程，单写者守卫本来就只允许一个 serve。两后端的游标分页（`memory_ids_after` / `transcripts_without_vector` / `unprocessed_transcripts`）恒为 `id > $1`、`None` 绑空串（id 是服务端生成的 ULID，不会为空）：此前的 `(?) IS NULL OR id > ?` 形态让两个规划器每页都从头扫索引，SQLite 侧由 `EXPLAIN QUERY PLAN` 守卫钉在 `SEARCH … USING INDEX`。
 - PG 全文（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）。tantivy 逃生舱模式跳过 DDL 但版本账照记 9，中途切 pg_search 由 connect 自愈补建。段索引的对应物是 **PG 专属 v24** `idx_transcripts_bm25 ON transcripts USING bm25 ((id::pdb.literal), (content::pdb.jieba), owner, untrusted, session_id)`——同款仅 pg_search 规则；sqlite 段 BM25 形态恒走门面 tantivy `TranscriptIndexer`。
 
-### 3.2 迁移账 v1..v31（PG 链 v1..v32——PG 专属的 v9/v24 只落该侧；v10 起重新对齐，v25 起 PG 链再领先一步）
+### 3.2 迁移账 v1..v32（PG 链 v1..v33——PG 专属的 v9/v24 只落该侧；v10 起重新对齐，v25 起 PG 链再领先一步）
 
 | 版本 | 内容 |
 |---|---|
@@ -642,6 +643,7 @@ conflicts (                       -- v22：矛盾裁决队列
 | v29 | handoffs 加团队池形态（PG 侧落 v30）：`to_user` 去 NOT NULL（可空——池单改携带 `to_team`）+ `to_team` 列（完整 `team:<code>` scope 形态）+ 覆盖池单支的 `idx_handoffs_team(to_team, status)`。SQLite 走 v16 式表重建（ALTER 去不掉 NOT NULL；既有十六列清单一个不落、单事务、`column_exists(to_team)` 守卫幂等）；PG 是一对普通 ALTER。v13 基线本体两后端同落新形态（新库直建新形态，自愈探针重放同形）。存量行全有 `to_user`——零漂移。 |
 | v30 | memories 加 `pinned` 置顶位列（PG 侧落 v31）——人显式置顶的常驻档（见 §3.6）：SQLite `INTEGER NOT NULL DEFAULT 0`、PG `BOOLEAN NOT NULL DEFAULT FALSE`。纯加列、零回填、`column_exists` 守卫幂等（仿 v28——新库基线建表已含该列，自愈探针重放同一 ALTER）；存量行取缺省 0——零漂移；不建索引。 |
 | v31 | 向量内容哈希（PG 侧落 v32）：SQLite 建 `mem_vec_hash` 表（`memory_id` 主键、外键级联删、`content_hash`），PG 给 `memory_vectors` 加可空列 `content_hash`。纯建表 / 加列、零回填——存量向量行不带哈希、按来历不明处理；`table_exists` / 列探针守卫幂等；purge 不必改（外键级联）。语义见 §3.1「向量与索引存储」。 |
+| v32 | 一次性登录码（PG 侧落 v33，2026-12-31）：两侧建 `login_codes` 表（`id` ULID 主键；`code_hash` UNIQUE——只落 SHA-256、码明文不出库；`username`——不叫 `user`，PG 保留字；`cookie_value`；`path_prefix`；PG 侧 `expires_at`/`used_at`/`created_at` 为 TIMESTAMPTZ；`used_at` 非空即焚）+ 部分索引 `idx_login_codes_open`（未焚行）。纯建表、零回填；`table_exists` / 探针守卫幂等。消费面：签名 URL 登录码换发（§9.1）与 `POST /api/users/{u}/login-code`。 |
 
 SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。
 
@@ -663,6 +665,7 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - v29 handoffs to_team（PG v30）：列探针缺失即重放迁移——PG 重放 additive ALTER、SQLite 重放 v16 式表重建（两侧行数据不动；补回的 `to_team` 为 NULL，即定向单）。
 - v30 memories.pinned（PG v31）：列探针缺失即重放 additive ALTER（行数据不动；补回的 `pinned` 取缺省 0，即未置顶）。
 - v31 `mem_vec_hash`（PG v32 `memory_vectors.content_hash`）：表 / 列探针缺失即重放 v31 补建——补回的是空表 / 全 NULL 列，既有向量行自此按「来历不明」处理（回填不动；要全库重记哈希用 `lingtai embed --force`）。
+- v32 `login_codes`（PG v33）：表探针缺失即重放 v32 补建——补回的是空表（码天然短时效，无存量可保）。
 - v17 `user_tokens.expires_at` / v20 `transcripts.purged_at` / v21 `memories.expires_at`（含 `idx_memories_ttl`）/ v22 `transcripts.untrusted` + conflicts 表 / v23 段向量（SQLite `transcript_vec`、PG `transcript_vectors` + HNSW）/ v24 users 档案列 `display_name` / `email`（PG v25）/ v25 `memories.trigger_at` + `fired_at`（含 `idx_memories_due`；PG v26）：列探针缺失即重放 additive ALTER，表探针缺失即重放 CREATE——行数据不动（补回的触发列为 NULL，即该行回落为普通记忆；补建的向量由索引联动回填）。
 - 探针粒度是「表在场」或「列在场」：表在场而索引被单独 DROP 的不会被重建（`idx_edges_dst`、`idx_handoffs_*`、`idx_memories_ttl`、`idx_memories_due` 皆然）——只有 v10 探测自身索引，外加 v9 下的 pg_search 一对。
 - **无探针**（下列位置的对象被 DROP 不自愈）：SQLite v26 / PG v27 的 `idx_events_kind_at` 索引；PG 的 users 档案列（其 v25）；两后端的 `scope_meta.note`。
@@ -827,7 +830,7 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - `/api/users` 族共 11 条路由——九个管理端点（list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens 列表/单枚吊销）+ 按人 export/purge 一对（§8.3）——外加 UI `/app/users` 页，仅超管。
 - 建/重置/login 的 token 一次性返回或经 cookie 下发（明文不落库/日志/事件）。
 - 最后超管行 disable/delete 单语句条件拒绝（409，enable 例外恒放行；PATCH 把含自己在内的最后超管降级 → 409，同款单语句锁）。
-- 十二类 `user.*` 审计事件——created/token_reset/disabled/enabled/deleted/role_changed/token_revoked 携目标 username（role_changed 附 is_admin、token_revoked 附行 id）；登录对 ldap_login/token_issued 携 username + 机器 label（绝不含密码），token_issued 在登录带 TTL 时另携 `expires_in_secs`（钳后生效值；永久 token 不带该键）。另加三类：`user.profile_updated`（自助 `/api/me` PATCH 与超管面共用同 kind——`actor` 字段区分操作方；payload 镜像请求）、`user.login_failed`（两种 payload 形态——节流的无效 token 审计，与每次真做了校验的错口令登录各一条，姿态见上）与 `user.purged`（按人抹除的墓碑事件，§8.3）。
+- 十四类 `user.*` 审计事件——created/token_reset/disabled/enabled/deleted/role_changed/token_revoked 携目标 username（role_changed 附 is_admin、token_revoked 附行 id）；登录对 ldap_login/token_issued 携 username + 机器 label（绝不含密码），token_issued 在登录带 TTL 时另携 `expires_in_secs`（钳后生效值；永久 token 不带该键）。登录码对（2026-12-31，§9.1）：`user.login_code_issued`（超管签发；username + cookie 路径 + 过期时刻）与 `user.login_code_used`（兑换；绝不含码本体）。另加三类：`user.profile_updated`（自助 `/api/me` PATCH 与超管面共用同 kind——`actor` 字段区分操作方；payload 镜像请求）、`user.login_failed`（两种 payload 形态——节流的无效 token 审计，与每次真做了校验的错口令登录各一条，姿态见上）与 `user.purged`（按人抹除的墓碑事件，§8.3）。
 
 ### 4.4 /mcp 直连与工具层授权
 
@@ -1400,8 +1403,9 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - 抹除是**分层**的（GDPR 通行形态）：
   - 个人数据本体**物理删**（`personal:<u>` 子树：记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱；full 档加 transcripts + handoffs；显式级联表序单源在 `purge_ir.rs`——FK 依赖序一份清单两后端循环，方言占位差异经与 §2.1 同一 `Dialect` 消解）；
   - **共享资产不删**（project/team scope 保持——即使源自该用户，晋升后是团队资产）；
-  - events 审计流**purge 恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键（含错口令 `user.login_failed` 行的 `username`；该 kind 不带此键的行跳过）改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）；这些错口令行上的 `ip` 键——`user.*` payload 里唯一带客户端地址的键——删除。匹配的是**被尝试的用户名**：抹除用户 A 触及 `username` 为 A 的行，不管是谁发的——冒用 A 的攻击者留下的行同样丢掉地址，而 A 自己把用户名打成 `aalice` 留下的那行带着 A 的地址却不动（审计行不记发包者的账号——actor 是 `anonymous`——没有可用来按 A 的地址匹配的依据）；
-- 该匿名化 UPDATE 是 **append-only events 表上唯一的 UPDATE 面**（唯一的另一处受控变更是 §7.8 的分级保留 DELETE），§3.1/§8.1 如实记档（GDPR Art.30 处理记录是义务——删审计反而违约）。幸存共享 scope 版本链的 actor 同款匿名化。
+  - events 审计流**purge 恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键（含错口令 `user.login_failed` 行的 `username`；该 kind 不带此键的行跳过）改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）；白名单行上的 `ip` 键——`user.*` payload 里唯一带客户端地址的键——删除。匹配的是**被尝试的用户名**：抹除用户 A 触及 `username` 为 A 的行，不管是谁发的——冒用 A 的攻击者留下的行同样丢掉地址，而 A 自己把用户名打成 `aalice` 留下的那行带着 A 的地址却不动（审计行不记发包者的账号——actor 是 `anonymous`——没有可用来按 A 的地址匹配的依据）；
+  - **payload 内嵌面**（规格 §七-9 裁定，2026-12-31 定稿）：操作者行（events 表 `actor` 列 = `human:<u>`）的 payload 内嵌 `$.actor` 键在值恰为 `human:<u>` 时改写为同款 `human:purged:<sha8>` 哈希（值谓词——精确、不枚举 kind）；payload 内嵌 `$.reason` 键在场且非 JSON null 时改写为固定占位 `"purged"`。自由文本哈希无意义（原文本身就是数据），reason 一律**替换不哈希**——GitHub ghost / GitLab redacted 同型：事件结构稳定、审计读者看得出「曾有 reason、已被抹除」。覆盖面 = 应用事件的调用方 reason（`memory.edit_applied` / `memory.deprecate_applied`——n13 知情批准审计位）、状态事件 reason（`memories.approved` / `memories.invalidated`）与白名单行的服务端枚举 reason（`user.login_failed` 的 `invalid_credentials`）——都是关于被抹除者的处置记录，口径统一（键在场 → 占位），不做会随 kind 增长而漂移的枚举/自由文本分类。同款占位也作用于幸存共享 scope 版本链的 `reason` 列（非 NULL 行——本就没有 reason 的保持没有）；
+- 该匿名化 UPDATE 是 **append-only events 表上唯一的 UPDATE 面**（唯一的另一处受控变更是 §7.8 的分级保留 DELETE），§3.1/§8.1 如实记档（GDPR Art.30 处理记录是义务——删审计反而违约）。幸存共享 scope 版本链的 actor 同款匿名化、非 NULL 的 `reason` 列同改 `"purged"` 占位（上文 n13 内嵌面裁定）。
 - 两档都会顺带清掉该用户的 **owner 键缓存族**，不计入 tombstone：`gen_cache` 中 `l0:o=<u>:` 前缀族的 L0 摘要（表本身已停用——清语句保留，收退役前存量库的残行），以及逐 owner 的 `dream_state` 键（`enc:o:<u>` ∪ 其 `:t:<machine>:<session>` 会话子键、`pf:o:<u>` / `lk:o:<u>` / `ent:o:<u>`）。全局键（历史遗留的 `feedback_cursor` / `decay_cursor` 游标、迁移前遗留键）与记忆 id 族 memo（`ug:`/`nm:`/`mj:`/`pv:`/`gv:`）不动。
 - 事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + 十一键 counts + username_purged）——「抹除发生过」的自证。
 - purge 幂等（空集重跑 = 全 0 计数 + 再落一条 tombstone）且**与删号正交**（不动 users/user_tokens 行——「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`；runbook 见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §6）。

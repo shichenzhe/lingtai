@@ -3,3 +3,4 @@
 
 pub mod flush;
 pub mod ingest;
+pub mod purge_legacy_hook_rows;

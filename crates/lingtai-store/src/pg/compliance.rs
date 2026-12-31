@@ -407,7 +407,18 @@ impl PgStore {
                payload = CASE WHEN kind = ANY($4)
                                   AND jsonb_typeof(payload) = 'object'
                                   AND payload->>'username' = $3::text
-                             THEN jsonb_set(payload - 'ip', '{username}', to_jsonb($2::text))
+                             THEN CASE WHEN payload->>'reason' IS NOT NULL
+                                       THEN jsonb_set(jsonb_set(payload - 'ip', '{username}', to_jsonb($2::text)), '{reason}', to_jsonb($5::text))
+                                       ELSE jsonb_set(payload - 'ip', '{username}', to_jsonb($2::text)) END
+                             WHEN actor = $1::text
+                                  AND jsonb_typeof(payload) = 'object'
+                                  AND (payload->>'actor' = $1::text OR payload->>'reason' IS NOT NULL)
+                             THEN CASE
+                                    WHEN payload->>'actor' = $1::text AND payload->>'reason' IS NOT NULL
+                                      THEN jsonb_set(jsonb_set(payload, '{actor}', to_jsonb($2::text)), '{reason}', to_jsonb($5::text))
+                                    WHEN payload->>'actor' = $1::text
+                                      THEN jsonb_set(payload, '{actor}', to_jsonb($2::text))
+                                    ELSE jsonb_set(payload, '{reason}', to_jsonb($5::text)) END
                              ELSE payload END
              WHERE actor = $1::text
                 OR (kind = ANY($4)
@@ -418,20 +429,24 @@ impl PgStore {
         .bind(&purged)
         .bind(username)
         .bind(&kinds)
+        .bind(PURGE_REASON_PLACEHOLDER)
         .execute(&mut *tx)
         .await
         .context("purge: anonymize events")?
         .rows_affected();
         // ⑧ 幸存版本链匿名化：actor=human:<u> 且所属记忆在场（共享
-        //    scope 未删）——同款 purged 形态；已删版本①步清空、不重复计
+        //    scope 未删）——同款 purged 形态；reason 列（操作者原文）非空
+        //    才改占位（NULL 保 NULL）；已删版本①步清空、不重复计
         let surviving_versions_anonymized = sqlx::query(
-            "UPDATE memory_versions SET actor = $2::text
+            "UPDATE memory_versions SET actor = $2::text,
+                    reason = CASE WHEN reason IS NOT NULL THEN $3::text ELSE reason END
              WHERE actor = $1::text
                AND EXISTS (SELECT 1 FROM memories
                            WHERE memories.id = memory_versions.memory_id)",
         )
         .bind(&human_actor)
         .bind(&purged)
+        .bind(PURGE_REASON_PLACEHOLDER)
         .execute(&mut *tx)
         .await
         .context("purge: anonymize surviving versions")?

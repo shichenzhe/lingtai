@@ -1198,7 +1198,7 @@ fn hand_recipe_books_a_v31_library_to_v32() {
             "CREATE TABLE IF NOT EXISTS login_codes (
       id TEXT PRIMARY KEY,
       code_hash TEXT NOT NULL UNIQUE,
-      user TEXT NOT NULL,
+      username TEXT NOT NULL,
       cookie_value TEXT NOT NULL,
       path_prefix TEXT NOT NULL,
       expires_at TEXT NOT NULL,

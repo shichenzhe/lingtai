@@ -533,11 +533,16 @@ pub trait StoreBackend: Send + Sync {
     /// - 匿名化（两档恒做，幂等）：events `actor = 'human:<u>'` →
     ///   [`purged_actor`] 形态；白名单 kind（[`PURGE_PAYLOAD_KINDS`]）的
     ///   payload.username 键值同改、payload.ip 键删除（非对象 payload /
-    ///   无该键跳过；其余键与其余 kind payload 不动）。**幂等计数语义**：
-    ///   `events_anonymized` 只计实际改写的行（actor 改写 ∪ payload 键
-    ///   改写；WHERE 不含「已是 purged 形态」支——重跑各支零命中、计数
-    ///   恒 0）。幸存记忆（共享 scope 未删）的版本链 `actor = 'human:<u>'`
-    ///   同款匿名化（`surviving_versions_anonymized`；档内已删 versions
+    ///   无该键跳过）。**内嵌面**（#116 口径定稿）：操作者行（actor 列 =
+    ///   `human:<u>`）payload 内嵌 `$.actor`（值谓词 = `human:<u>`）改
+    ///   [`purged_actor`] 同款哈希、payload `$.reason`（键存在且非 JSON
+    ///   null）改 [`PURGE_REASON_PLACEHOLDER`] 占位——reason 是自由文本，
+    ///   哈希无意义、替换保结构（GitHub ghost 同型）；其余键与其余 kind
+    ///   payload 不动。**幂等计数语义**：`events_anonymized` 只计实际改写
+    ///   的行（actor 改写 ∪ payload 键改写；WHERE 不含「已是 purged 形态」
+    ///   支——重跑各支零命中、计数恒 0）。幸存记忆（共享 scope 未删）的
+    ///   版本链 `actor = 'human:<u>'` 同款匿名化、reason 列非空同改占位
+    ///   （`surviving_versions_anonymized`；档内已删 versions
     ///   不重复计）。
     /// - tombstone：事务末 INSERT 事件 [`EVENT_USER_PURGED`]（actor =
     ///   `operator`——调用方传 `human:<admin>` 形态；payload =

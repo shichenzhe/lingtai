@@ -98,6 +98,9 @@ fn main() -> anyhow::Result<()> {
             command: SessionCommand::Ingest(args),
         } => cli::commands::session::ingest::execute(args)?,
         Command::Session {
+            command: SessionCommand::PurgeLegacyHookRows { config, apply },
+        } => cli::commands::session::purge_legacy_hook_rows::execute(config.as_deref(), apply)?,
+        Command::Session {
             command:
                 SessionCommand::Flush {
                     enqueue,

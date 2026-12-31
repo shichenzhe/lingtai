@@ -375,7 +375,12 @@ impl SqliteStore {
             }
         };
         // ⑦ events 匿名化（两档恒做，幂等——单语句 CASE 形态见方法注）：
-        //    payload.username 改写、payload.ip 键删除（键不在时 json_remove 原样返回）
+        //    白名单行 payload.username 改写、payload.ip 键删除（键不在时
+        //    json_remove 原样返回）；操作者行（actor 列 = human:<u>）payload
+        //    内嵌 $.actor（值谓词 = human:<u>）改哈希形态、$.reason（键存在
+        //    且非 JSON null——json_extract 对两者同回 SQL NULL）改占位
+        //    ?4（自由文本不可哈希，GitHub ghost 同型替换；两后端 ->>'/json_extract
+        //    同「键存在且非 JSON null」口径）
         let kinds = PURGE_PAYLOAD_KINDS.join("', '");
         let events_anonymized = tx
             .execute(
@@ -386,7 +391,21 @@ impl SqliteStore {
                                           AND json_valid(payload)
                                           AND json_type(payload) = 'object'
                                           AND json_extract(payload, '$.username') = ?3
-                                     THEN json_set(json_remove(payload, '$.ip'), '$.username', ?2)
+                                     THEN CASE WHEN json_extract(payload, '$.reason') IS NOT NULL
+                                               THEN json_set(json_set(json_remove(payload, '$.ip'), '$.username', ?2), '$.reason', ?4)
+                                               ELSE json_set(json_remove(payload, '$.ip'), '$.username', ?2) END
+                                     WHEN actor = ?1
+                                          AND json_valid(payload)
+                                          AND json_type(payload) = 'object'
+                                          AND (json_extract(payload, '$.actor') = ?1
+                                               OR json_extract(payload, '$.reason') IS NOT NULL)
+                                     THEN CASE
+                                            WHEN json_extract(payload, '$.actor') = ?1
+                                                 AND json_extract(payload, '$.reason') IS NOT NULL
+                                              THEN json_set(json_set(payload, '$.actor', ?2), '$.reason', ?4)
+                                            WHEN json_extract(payload, '$.actor') = ?1
+                                              THEN json_set(payload, '$.actor', ?2)
+                                            ELSE json_set(payload, '$.reason', ?4) END
                                      ELSE payload END
                      WHERE actor = ?1
                         OR (kind IN ('{kinds}')
@@ -394,18 +413,20 @@ impl SqliteStore {
                             AND json_type(payload) = 'object'
                             AND json_extract(payload, '$.username') = ?3)"
                 ),
-                params![human_actor, purged, username],
+                params![human_actor, purged, username, PURGE_REASON_PLACEHOLDER],
             )
             .context("purge: anonymize events")?;
         // ⑧ 幸存版本链匿名化：actor=human:<u> 且所属记忆在场（共享
-        //    scope 未删）——同款 purged 形态；已删版本①步清空、不重复计
+        //    scope 未删）——同款 purged 形态；reason 列（操作者原文）非空
+        //    才改占位（NULL 保 NULL）；已删版本①步清空、不重复计
         let surviving_versions_anonymized = tx
             .execute(
-                "UPDATE memory_versions SET actor = ?2
+                "UPDATE memory_versions SET actor = ?2,
+                        reason = CASE WHEN reason IS NOT NULL THEN ?3 ELSE reason END
                  WHERE actor = ?1
                    AND EXISTS (SELECT 1 FROM memories
                                WHERE memories.id = memory_versions.memory_id)",
-                params![human_actor, purged],
+                params![human_actor, purged, PURGE_REASON_PLACEHOLDER],
             )
             .context("purge: anonymize surviving versions")?;
         // ⑨⑩ owner 键缓存族段（终审小修 I-1/M-1，**两档均清**、行数不计

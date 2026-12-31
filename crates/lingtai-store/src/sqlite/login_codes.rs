@@ -22,11 +22,11 @@ impl SqliteStore {
         let conn = self.inner.conn.lock().unwrap();
         // 签发顺手清同 user 的过期/已用行（低频管理操作，零新调度——契约注记）
         conn.execute(
-            "DELETE FROM login_codes WHERE user = ?1 AND (used_at IS NOT NULL OR expires_at <= ?2)",
+            "DELETE FROM login_codes WHERE username = ?1 AND (used_at IS NOT NULL OR expires_at <= ?2)",
             params![code.user, now],
         )?;
         conn.execute(
-            "INSERT INTO login_codes (id, code_hash, user, cookie_value, path_prefix, \
+            "INSERT INTO login_codes (id, code_hash, username, cookie_value, path_prefix, \
              expires_at, used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
             params![
                 id,
@@ -62,7 +62,7 @@ impl SqliteStore {
             return Ok(None);
         }
         let mut stmt = conn.prepare(
-            "SELECT id, user, cookie_value, path_prefix, expires_at, used_at, created_at \
+            "SELECT id, username, cookie_value, path_prefix, expires_at, used_at, created_at \
                FROM login_codes WHERE code_hash = ?1 AND used_at = ?2",
         )?;
         let mut rows =
