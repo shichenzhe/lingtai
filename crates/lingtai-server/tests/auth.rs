@@ -407,14 +407,14 @@ async fn auth_on_login_code_exchange() {
             code: code.to_string(),
             user: "default".to_string(),
             cookie_value: code.to_string(),
-            path_prefix: "/app".to_string(),
             expires_at: expires,
         })
         .await
         .unwrap();
 
     // 详情页带有效 ?code= → 302 回原路径（code 剥离）+ Set-Cookie 全属性
-    //（Path = 码行限定 /app）
+    //（恒 Path=/——cookie Path 不是安全边界，按码行限定反把壳页 JS 的
+    // /api 调用全打 401；G4 当日修正）
     let detail = format!("/app/memories/detail?id={id}");
     let resp = req(&app, "GET", &format!("{detail}&code={code}"), &[], "").await;
     assert_eq!(resp.status(), StatusCode::FOUND);
@@ -429,8 +429,8 @@ async fn auth_on_login_code_exchange() {
         resp.headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok()),
-        Some(format!("lingtai_auth={code}; HttpOnly; SameSite=Lax; Path=/app").as_str()),
-        "Set-Cookie 值 = 码、Path = 码行限定"
+        Some(format!("lingtai_auth={code}; HttpOnly; SameSite=Lax; Path=/").as_str()),
+        "Set-Cookie 值 = 码、Path=/（全站——两流同形态）"
     );
 
     // 换得的 cookie 能过鉴权（首页 303 = 过门后落静态前端入口）
@@ -513,7 +513,6 @@ async fn auth_on_login_code_exchange_secure_cookie_when_configured() {
             code: code.to_string(),
             user: "default".to_string(),
             cookie_value: code.to_string(),
-            path_prefix: "/".to_string(),
             expires_at: expires,
         })
         .await

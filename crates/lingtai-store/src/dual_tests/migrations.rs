@@ -1760,7 +1760,6 @@ async fn pg_v32_recipe_body(dsn: &str) -> Result<(), String> {
       code_hash TEXT NOT NULL UNIQUE,
       username TEXT NOT NULL,
       cookie_value TEXT NOT NULL,
-      path_prefix TEXT NOT NULL,
       expires_at TIMESTAMPTZ NOT NULL,
       used_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ NOT NULL

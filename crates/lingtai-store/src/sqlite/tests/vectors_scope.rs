@@ -1200,7 +1200,6 @@ fn hand_recipe_books_a_v31_library_to_v32() {
       code_hash TEXT NOT NULL UNIQUE,
       username TEXT NOT NULL,
       cookie_value TEXT NOT NULL,
-      path_prefix TEXT NOT NULL,
       expires_at TEXT NOT NULL,
       used_at TEXT,
       created_at TEXT NOT NULL

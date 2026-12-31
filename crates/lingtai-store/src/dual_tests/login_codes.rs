@@ -8,7 +8,6 @@ fn nm_code(code: &str, user: &str, expires_at: &str) -> NewLoginCode {
         code: code.to_string(),
         user: user.to_string(),
         cookie_value: code.to_string(),
-        path_prefix: "/app".to_string(),
         expires_at: expires_at.to_string(),
     }
 }
@@ -32,7 +31,6 @@ async fn login_codes_consume_once_and_expire() {
         assert!(!row.id.is_empty(), "[{name}] 行带 ULID id");
         assert_eq!(row.user, "alice", "[{name}]");
         assert_eq!(row.cookie_value, "code-a1", "[{name}] cookie 值 = 码");
-        assert_eq!(row.path_prefix, "/app", "[{name}]");
         assert_eq!(row.used_at, None, "[{name}] 未兑换");
 
         // 未命中 / 错码 → None

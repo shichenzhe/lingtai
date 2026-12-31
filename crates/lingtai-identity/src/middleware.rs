@@ -215,7 +215,6 @@ impl AuthStep for TokenExchange {
                     &path,
                     split.rest.as_deref(),
                     &row.cookie_value,
-                    &row.path_prefix,
                     ctx.ids.cookie_secure,
                 ));
             }
@@ -635,14 +634,15 @@ pub fn see_other(location: &str) -> Response {
     resp
 }
 
-/// `?code=` 有效兑换：Set-Cookie（HttpOnly/SameSite=Lax/Path=码行
-/// path_prefix，cookie_secure 开时尾追 Secure）+ 302 回原路径（code 剥离；
+/// `?code=` 有效兑换：Set-Cookie（HttpOnly/SameSite=Lax/`Path=/`——与
+/// `/login` 表单流同一全站形态；cookie Path 只限浏览器发送范围、不是
+/// 安全边界，按码行限定反把壳页 JS 的 /api 调用全打 401——G4 当日
+/// 修正；cookie_secure 开时尾追 Secure）+ 302 回原路径（code 剥离；
 /// `/login` 命中则回首页——已登录不再停提示页）。
 fn exchange_response(
     path: &str,
     rest: Option<&str>,
     cookie_value: &str,
-    cookie_path: &str,
     cookie_secure: bool,
 ) -> Response {
     let location = if path == "/login" {
@@ -654,24 +654,17 @@ fn exchange_response(
         }
     };
     let mut resp = found_redirect(&location);
-    set_auth_cookie_at(&mut resp, cookie_value, cookie_path, cookie_secure);
+    set_auth_cookie(&mut resp, cookie_value, cookie_secure);
     resp
 }
 
 /// 登录 cookie 下发（HttpOnly/SameSite=Lax/Path=/；`cookie_secure` 开时
 /// 尾追 `; Secure`——仅 HTTPS 发送，缺省关时串逐字节不变）：`/login`
-/// 表单登录流（serve 表单壳）用——cookie 参数单一格式权威。token 由服务端
-/// 生成（64 hex，URL/Cookie 安全字符）——from_str 失败仅剩防御位
-///（warn 不阻断）。一次性码换发流（[`exchange_response`]）用
-/// [`set_auth_cookie_at`]（Path 按码行限定）。
+/// 表单登录流（serve 表单壳）与 `?code=` 一次性码换发流共用——cookie
+/// 参数单一格式权威，两流同形态（Path=/ 全站——壳页 JS 的 /api 调用
+/// 才带得上；cookie Path 不是安全边界，按路径限定反弄坏页面）。
 pub fn set_auth_cookie(resp: &mut Response, token: &str, secure: bool) {
-    set_auth_cookie_at(resp, token, "/", secure);
-}
-
-/// [`Self::set_auth_cookie`] 的 Path 变体：`path` 是码行的 cookie 限定前缀
-/// （`?code=` 换发流——码签发时定死的浏览器侧可见范围）。
-pub fn set_auth_cookie_at(resp: &mut Response, token: &str, path: &str, secure: bool) {
-    let mut cookie = format!("{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path={path}");
+    let mut cookie = format!("{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/");
     if secure {
         cookie.push_str("; Secure");
     }

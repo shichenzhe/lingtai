@@ -56,14 +56,12 @@ pub struct AclRow {
 /// login_codes 行的签发入参（#20 一次性登录码）：`code` 为 128bit 随机的
 /// base64url 明文（**只此一次**出现在签发应答里，库存 sha256 hex）；
 /// `cookie_value` 是换发时 Set-Cookie 下发的现值（现状 token 形态——库内
-/// 明文等级与 users.token 列同）；`path_prefix` 是换发 cookie 的 Path
-/// 限定（缺省 `/app`）；`expires_at` RFC3339 UTC（短时效）。
+/// 明文等级与 users.token 列同）；`expires_at` RFC3339 UTC（短时效）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewLoginCode {
     pub code: String,
     pub user: String,
     pub cookie_value: String,
-    pub path_prefix: String,
     pub expires_at: String,
 }
 
@@ -75,7 +73,6 @@ pub struct LoginCodeRow {
     pub id: String,
     pub user: String,
     pub cookie_value: String,
-    pub path_prefix: String,
     pub expires_at: String,
     pub used_at: Option<String>,
     pub created_at: String,

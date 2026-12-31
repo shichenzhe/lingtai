@@ -9,10 +9,9 @@ impl SqliteStore {
             id: r.get(0)?,
             user: r.get(1)?,
             cookie_value: r.get(2)?,
-            path_prefix: r.get(3)?,
-            expires_at: r.get(4)?,
-            used_at: r.get(5)?,
-            created_at: r.get(6)?,
+            expires_at: r.get(3)?,
+            used_at: r.get(4)?,
+            created_at: r.get(5)?,
         })
     }
 
@@ -26,14 +25,13 @@ impl SqliteStore {
             params![code.user, now],
         )?;
         conn.execute(
-            "INSERT INTO login_codes (id, code_hash, username, cookie_value, path_prefix, \
-             expires_at, used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            "INSERT INTO login_codes (id, code_hash, username, cookie_value, \
+             expires_at, used_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
             params![
                 id,
                 login_code_hash(&code.code),
                 code.user,
                 code.cookie_value,
-                code.path_prefix,
                 code.expires_at,
                 now
             ],
@@ -42,7 +40,6 @@ impl SqliteStore {
             id,
             user: code.user.clone(),
             cookie_value: code.cookie_value.clone(),
-            path_prefix: code.path_prefix.clone(),
             expires_at: code.expires_at.clone(),
             used_at: None,
             created_at: now,
@@ -62,7 +59,7 @@ impl SqliteStore {
             return Ok(None);
         }
         let mut stmt = conn.prepare(
-            "SELECT id, username, cookie_value, path_prefix, expires_at, used_at, created_at \
+            "SELECT id, username, cookie_value, expires_at, used_at, created_at \
                FROM login_codes WHERE code_hash = ?1 AND used_at = ?2",
         )?;
         let mut rows =

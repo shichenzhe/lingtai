@@ -305,45 +305,24 @@ pub(super) async fn users_reset_token(
 pub(crate) const USER_EVENT_LOGIN_CODE_ISSUED: &str = "user.login_code_issued";
 
 /// `POST /api/users/{u}/login-code` 的请求体（可选键，空 body 与 `{}` 同义）：
-/// `path` = 换发 cookie 的浏览器侧可见范围（缺省 `/app`——UI 面）；`ttl_secs`
-/// = 码时效（缺省 900、钳 [60, 86400]——URL 里的码过窗即废）。
+/// `ttl_secs` = 码时效（缺省 900、钳 [60, 86400]——URL 里的码过窗即废）。
+/// 旧 `path` 键退役（G4 当日修正：cookie Path 只限浏览器发送范围、不是
+/// 安全边界——`Path=/app` 反而把壳页 JS 的 /api 调用全打 401；换发下发
+/// 恒 `Path=/`）。
 #[derive(Deserialize, Default)]
 struct LoginCodeRequest {
-    #[serde(default)]
-    path: Option<String>,
     #[serde(default)]
     ttl_secs: Option<u64>,
 }
 
-/// 登录码响应：`code` 明文唯一一次可见（库存 sha256）；`path` 回显换发
-/// cookie 的 Path 限定——调用方自拼 `https://<host><path>?code=<code>`
-///（服务端不拼 origin——反代部署的公网地址服务端不可知）。
+/// 登录码响应：`code` 明文唯一一次可见（库存 sha256）——调用方自拼
+/// `https://<host>/?code=<code>`（服务端不拼 origin——反代部署的公网
+/// 地址服务端不可知；换发 cookie 恒 Path=/，任意页面可作落地）。
 #[derive(serde::Serialize)]
 struct LoginCodeDto {
     username: String,
     code: String,
-    path: String,
     expires_at: String,
-}
-
-/// `path` 键校验（Set-Cookie Path 属性值 + 回跳 Location 前缀——两者都
-/// 吃这个串）：`/` 开头、无空白/控制字符、无 `;`（cookie 参数分隔符）、
-/// 无 `//`（防 `Path=//evil` 异站形态）；相对路径段——带 scheme/host 的
-/// 串天然不 `/` 开头即拒。
-fn login_code_path_validate(raw: &str) -> Result<String, String> {
-    let p = raw.trim();
-    if !p.starts_with('/') {
-        return Err("path 必须以 / 开头（相对本站路径段）".into());
-    }
-    if p.chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == ';' || c == '\\')
-    {
-        return Err("path 含空白/控制字符/分号/反斜杠——非法".into());
-    }
-    if p.contains("//") {
-        return Err("path 不得含 //".into());
-    }
-    Ok(p.to_string())
 }
 
 /// POST /api/users/{u}/login-code（#20 签名 URL）：给目标用户签一枚
@@ -377,19 +356,6 @@ pub(super) async fn users_login_code(
             }
         }
     };
-    let path = match req.path.as_deref() {
-        None => "/app".to_string(),
-        Some(p) => match login_code_path_validate(p) {
-            Ok(v) => v,
-            Err(msg) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": msg })),
-                )
-                    .into_response();
-            }
-        },
-    };
     let ttl = req.ttl_secs.unwrap_or(900).clamp(60, 86_400);
     let code = crate::auth::generate_user_token();
     // 码即凭证：同值落 user_tokens（兑换后 cookie 值 = 码 = 普通 token——
@@ -413,7 +379,6 @@ pub(super) async fn users_login_code(
             code: code.clone(),
             user: username.clone(),
             cookie_value: code.clone(),
-            path_prefix: path.clone(),
             expires_at: expires_at.clone(),
         })
         .await
@@ -432,7 +397,6 @@ pub(super) async fn users_login_code(
         &actor,
         serde_json::json!({
             "username": username,
-            "path": row.path_prefix,
             "expires_at": row.expires_at,
         }),
     )
@@ -442,7 +406,6 @@ pub(super) async fn users_login_code(
         Json(LoginCodeDto {
             username,
             code,
-            path: row.path_prefix,
             expires_at: row.expires_at,
         }),
     )

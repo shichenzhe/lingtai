@@ -27,14 +27,13 @@ impl PgStore {
         .await
         .context("purge stale login codes")?;
         sqlx::query(
-            "INSERT INTO login_codes (id, code_hash, username, cookie_value, path_prefix, \
-             expires_at, used_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)",
+            "INSERT INTO login_codes (id, code_hash, username, cookie_value, \
+             expires_at, used_at, created_at) VALUES ($1, $2, $3, $4, $5, NULL, $6)",
         )
         .bind(&id)
         .bind(login_code_hash(&code.code))
         .bind(&code.user)
         .bind(&code.cookie_value)
-        .bind(&code.path_prefix)
         .bind(expires)
         .bind(now)
         .execute(&mut *tx)
@@ -45,7 +44,6 @@ impl PgStore {
             id,
             user: code.user.clone(),
             cookie_value: code.cookie_value.clone(),
-            path_prefix: code.path_prefix.clone(),
             expires_at: code.expires_at.clone(),
             used_at: None,
             created_at: now.to_rfc3339(),
@@ -82,13 +80,12 @@ impl PgStore {
                 String,
                 String,
                 String,
-                String,
                 DateTime<Utc>,
                 Option<DateTime<Utc>>,
                 DateTime<Utc>,
             ),
         >(
-            "SELECT id, username, cookie_value, path_prefix, expires_at, used_at, created_at \
+            "SELECT id, username, cookie_value, expires_at, used_at, created_at \
                FROM login_codes WHERE code_hash = $2 AND used_at = $1",
         )
         .bind(now)
@@ -98,11 +95,10 @@ impl PgStore {
         .context("read consumed login code")?;
         tx.commit().await.context("commit consume_login_code")?;
         Ok(row.map(
-            |(id, user, cookie_value, path_prefix, expires_at, used_at, created_at)| LoginCodeRow {
+            |(id, user, cookie_value, expires_at, used_at, created_at)| LoginCodeRow {
                 id,
                 user,
                 cookie_value,
-                path_prefix,
                 expires_at: expires_at.to_rfc3339(),
                 used_at: used_at.map(|t| t.to_rfc3339()),
                 created_at: created_at.to_rfc3339(),
