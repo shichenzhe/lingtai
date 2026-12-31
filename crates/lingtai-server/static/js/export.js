@@ -37,13 +37,14 @@ $("page-body").innerHTML = `
 </div>`;
 
 // 候选范围 = 有数据的可见范围 ∪ 在册团队 / 项目；不勾 = 导出全部
+// 顶层兜底：范围清单是锦上添花的装配，漏出的异常（选项装配 / DOM 意外）进横幅，不让它成为无人接的拒绝
 (async () => {
   const [teams, projects] = await app.adminLists();
   rememberTeams(teams);
   rememberProjects(projects);
   await loadScopeNames();
   wireMulti($("export-form").querySelector('[data-multi="scope"]'), { options: scopeOptions(scopeChoices()) });
-})();
+})().catch((e) => banner(e?.message ?? String(e)));
 
 $("export-form").onsubmit = async (ev) => {
   ev.preventDefault();

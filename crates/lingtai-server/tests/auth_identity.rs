@@ -239,7 +239,7 @@ async fn multi_token_query_exchange_sets_matched_token_cookie() {
     );
 }
 
-// ---- 关态：无任何 token 配置 = 现状直通（/login 不存在） ----
+// ---- 关态：无任何 token 配置 = 现状直通（/login = 说明页） ----
 
 #[tokio::test]
 async fn no_identities_is_auth_off_current_behavior() {
@@ -256,10 +256,17 @@ async fn no_identities_is_auth_off_current_behavior() {
             .status(),
         StatusCode::OK
     );
-    // /login 路由关态不存在（与 build_router 同一现状）
-    assert_eq!(
-        req(&app, "GET", "/login", &[], "").await.status(),
-        StatusCode::NOT_FOUND
+    // /login 关态 = 说明页（200，与 build_router 同一形态）：该形态没有登录入口，
+    // 页面说明「直接使用即可」，不是 404
+    let resp = req(&app, "GET", "/login", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(
+        body.contains("本部署未启用登录鉴权"),
+        "说明页应有 zh 文案：{body}"
     );
 }
 

@@ -99,4 +99,5 @@ async function load() {
   }
 }
 
-load();
+// 顶层兜底：load 内部已把取数失败落出错态，这里只接漏出的异常（fail 自身或 DOM 意外）——不让它成为无人接的拒绝
+load().catch((e) => console.error("consent load failed", e));

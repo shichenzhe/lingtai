@@ -5,7 +5,7 @@
 // 无档案身份（has_profile=false：配置里的 bootstrap 超管，没有 users 行）
 // 只出说明不出表单；鉴权关闭形态（没有登录身份，/api/me/* 恒 401）同样只出
 // 说明——不走 api() 取数（建文档时探不出结论的文档会走：那时读答 401，api() 现探出
-// 信任态就按失败落地，不去 /login——该形态下是 404）。
+// 信任态就按失败落地，不去 /login——该形态没有登录入口，去了也无济于事）。
 import { $, api, esc, fmtAt, init, message, busy, loadView, toLogin, refetchOnReturn } from "./common.js";
 import { t } from "./i18n.js";
 

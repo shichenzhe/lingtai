@@ -1,6 +1,6 @@
 // 灵台静态前端 · REST 封装（试点基建）
 // 鉴权：same-origin fetch 默认携带 lingtai_auth cookie（已登录无缝）；读答 401 先探身份面——会话已失效去 /login
-// （一次离开只去一次），信任态的「无身份」按普通失败抛。
+// （一次离开只去一次；输入中或模态开着不自动跳、出让路提示条），信任态的「无身份」按普通失败抛。
 // 非 2xx 抛 ApiError：message 取 `HTTP <状态码> <服务端 error>`（页内横幅沿用），
 // 另挂 status / code / field / body——表单模态按 field 把错误落到对应字段下，
 // 按 code（conflict 等）换成本地化文案，页面不必解析 message。
@@ -31,10 +31,15 @@ async function fail(resp) {
 // 导航被取消（卸载前对话框）时复位不了——那之后的读都按「正在跳登录」处置，直到恢复或换一份文档
 let leaving = false;
 addEventListener("pageshow", (e) => { if (e.persisted) leaving = false; });
+// 带回跳地址：next = 当前路径 + 查询串（根路径不带——登录成功缺省落 /，同一处）；只做一层 encodeURIComponent，
+// 开放重定向防护在服务端的白名单（非 / 开头、// 与反斜杠全拒），前端不重复造
 export const toLogin = () => {
   if (leaving) return;
   leaving = true;
-  location.href = "/login";
+  const root = location.pathname === "/" || location.pathname === "/app";
+  const here = root ? "" : `${location.pathname}${location.search}`;
+  const q = here ? `?next=${encodeURIComponent(here)}` : "";
+  location.href = `/login${q}`;
 };
 
 // 身份面探针由外壳注册（依赖方向是 common.js → api.js，这里不 import 它）；没注册时按「有登录身份」处置。
@@ -57,10 +62,46 @@ const probeFace = () => (probing ??= Promise.resolve()
   .catch((e) => { console.error("face probe rejected", e); return { face: "unknown" }; })
   .finally(() => { probing = null; }));
 
-// 读答 401 的处置：先现探一次身份面——鉴权关闭的信任态下 /api/me/* 的 401 只表示「无身份」，该形态下 /login
-// 是 404，不去；其余形态（有登录身份 / 会话已失效 / 探不出结论）去登录页。回 true = 去登录页了
+// 「输入中」的判定：可输入控件聚焦（input/textarea/select/contentEditable）或模态开着（与外壳让路的判定同款）——
+// 此时读答 401 不自动跳（自动导航会把没保存的输入一起丢）
+const typingHere = () => {
+  const el = document.activeElement;
+  return !!el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
+};
+
+// 会话失效的让路提示条（输入中不自动跳登录的形态）：样式与横幅同款（.lt-alert），文案点明未保存的输入会丢失，
+// 「去登录」按钮点了才导航（同一 leaving 单飞）。模态开着时挂进那个 dialog——top layer 之下的 body 挂载会被遮罩
+// 压暗；dialog 关掉时挪回 body 顶层（close 不冒泡，捕获段接）
+let reloginBar = null;
+const placeReloginBar = () => {
+  const dlg = document.querySelector("dialog[open]");
+  if (dlg) dlg.appendChild(reloginBar);
+  else document.body.prepend(reloginBar);
+};
+function showReloginBar() {
+  if (!reloginBar) {
+    reloginBar = document.createElement("div");
+    reloginBar.className = "lt-alert";
+    reloginBar.innerHTML = `<span>⚠</span><span data-text></span><button type="button" class="lt-btn sm" data-go></button>`;
+    reloginBar.querySelector("[data-text]").textContent = t("api.relogin.hint");
+    reloginBar.querySelector("[data-go]").textContent = t("api.relogin.go");
+    reloginBar.querySelector("[data-go]").onclick = () => toLogin();
+    document.addEventListener("close", (e) => {
+      if (e.target instanceof HTMLDialogElement && reloginBar?.parentElement === e.target) placeReloginBar();
+    }, true);
+  }
+  placeReloginBar();
+}
+
+// 读答 401 的处置：先现探一次身份面——鉴权关闭的信任态下 /api/me/* 的 401 只表示「无身份」，该形态没有登录入口，
+// 不去；其余形态（有登录身份 / 会话已失效 / 探不出结论）：输入中不自动跳（出让路提示条，用户点了才走），其余照旧
+// 去登录页。回 true = 这条 401 按「正在跳登录」处置（真跳了，或已出提示条等用户点）
 async function on401() {
   if (faceProbe && (await probeFace()).face === "off") return false;
+  if (typingHere() || document.querySelector("dialog[open]")) {
+    showReloginBar();
+    return true;
+  }
   toLogin();
   return true;
 }
@@ -86,7 +127,7 @@ const rethrow = (e, timed, opts) => {
   throw e;
 };
 
-// 三个入口共用：去了登录页才抛 unauth()；信任态的「无身份」按普通失败抛给调用方
+// 三个入口共用：按「正在跳登录」处置（真跳了，或已出让路提示条）才抛 unauth()；信任态的「无身份」按普通失败抛给调用方
 const reject = async (resp) => {
   if (await on401()) throw unauth();
   await fail(resp);

@@ -153,7 +153,7 @@ pub fn build_router(state: AppState) -> axum::Router {
 /// token 映射超管 "default"，外部语义与原单 token 形态逐字节一致）。
 ///
 /// - `auth_token = None`：**不挂鉴权中间件**——与现状逐字节一致
-///   （零旁路开销；`/login` 路由也不存在）；
+///   （零旁路开销；`/login` 只有说明页，见 [`auth::login_disabled_page`]）；
 /// - `Some(token)`：`/login` 提示页（公开、零数据）入路由 + 鉴权中间件
 ///   挂在最外层（layer 在所有路由注册**之后**添加=最外层，请求先进
 ///   鉴权再进既有 `/api/*` storage 头层/处理器/UI/`/mcp` 的
@@ -165,7 +165,7 @@ pub fn build_router_with_auth(state: AppState, auth_token: Option<String>) -> ax
 /// 组装带多用户 token 身份的完整 router。
 ///
 /// - `identities = None`：**不挂鉴权中间件**——与 [`build_router`] 同一
-///   现状直通（`/login` 路由不存在）；
+///   现状直通（`/login` 只有说明页，[`auth::login_disabled_page`]）；
 /// - `Some(身份表)`：`/login` 提示页入路由 + 鉴权中间件最外层挂载，
 ///   校验通过即注入 [`auth::AuthContext`]（user/is_super）进 request
 ///   extensions——T2/T3 的 scope ACL 判定与 actor 审计消费。
@@ -344,7 +344,14 @@ pub fn build_router_with_identities(
                     rate_limit::anon_limit_mw,
                 ))
         }
-        None => router,
+        None => router
+            // 鉴权关闭的 /login 说明页（200、零数据；见 [`auth::login_disabled_page`]）：
+            // 路由径与 token / LDAP 形态的 login_route 同源（PUBLIC_PATHS 单一权威）——
+            // 该形态没有鉴权中间件，说明页替代 404，别让人以为部署坏了
+            .route(
+                auth::public_path("/login"),
+                axum::routing::get(|| async { auth::login_disabled_page() }),
+            ),
     }
     // HTTP 计数/延迟层最后添加 = 最外层——含 401/404 全量观测
     //（auth 层在内侧短路返回的响应仍经本层计数），route 标签自

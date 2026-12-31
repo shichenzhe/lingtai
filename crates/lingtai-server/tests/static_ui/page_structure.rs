@@ -105,7 +105,7 @@ fn profile_page_handles_rowless_identity() {
 
 /// 鉴权关闭形态（无登录身份，`/api/me/*` 恒 401）的个人设置面：工作台摘掉
 /// 「个人设置」入口；直开 `/app/profile` 显示说明，而不是被 401 分流踢去
-/// `/login`（该形态下是 404）。文案键双语在场（行为面由页面套件锁）。
+/// `/login`（该形态没有登录入口，去了也无济于事）。文案键双语在场（行为面由页面套件锁）。
 #[test]
 fn profile_page_handles_auth_off_state() {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));

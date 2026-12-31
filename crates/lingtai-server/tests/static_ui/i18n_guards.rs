@@ -183,7 +183,6 @@ fn dict_does_not_mix_languages() {
         ("prof.noprofile", "配置键"),
         ("mem.empty.cta", "CLI / MCP 专有名词"),
         ("mem.empty.cmd", "命令示例"),
-        ("mem.f.ttl", "RFC3339 格式名"),
         ("usr.ph.email", "邮箱示例"),
         ("team.ph.pcode", "示例代码"),
         ("wh.hint.extra", "示例通配值"),

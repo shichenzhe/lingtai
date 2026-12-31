@@ -387,4 +387,5 @@ $("page-body").addEventListener("submit", async (ev) => {
 window.addEventListener("hashchange", () => switchTab(tabFromHash()));
 // 进页面即把当前页签记进网址：地址栏复制出去就能直达
 history.replaceState(null, "", `#${state.tab}`);
-reload();
+// 顶层兜底：取数失败已由 reload 内部落横幅，这里只接漏出的意外（渲染 / DOM），不让它成为无人接的拒绝
+reload().catch((e) => banner(e?.message ?? String(e)));

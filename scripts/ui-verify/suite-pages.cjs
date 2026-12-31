@@ -241,9 +241,37 @@ module.exports = async (ctx) => {
         await drain(lpage);
         await undo();
         allow4xx.delete(allow);
-        check(`列表页首次加载答 500：${name}——页面主体是「加载失败」的空态（不是骨架、不是「暂无」），原因在顶部横幅里`,
-          seen && v.empty === "加载失败" && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 500 list load probe",
+        check(`列表页首次加载答 500：${name}——页面主体是「加载失败」的空态（不是骨架、不是「暂无」；失败空态带「重试」按钮，文案以其起头），原因在顶部横幅里`,
+          seen && /^加载失败/.test(v.empty ?? "") && v.skeleton === 0 && v.spinmask === 0 && v.banner === "flex" && v.bannerText === "HTTP 500 list load probe",
           JSON.stringify({ seen, ...v }));
+      }
+      // 失败空态「重试」按钮的点击重入（修前按钮无接线：点击无反应）：users 扣住 500 出空态——点击后清单读恰重发一次
+      // （性能条目计数 +1）、空态还在（读又答 500、失败出口重接线）；夹具撤掉后再点一次——行落地、横幅收起、空态不在
+      {
+        allow4xx.add("/api/users");
+        const undoRetry = await failGets(lpage, "/api/users", 500, "retry probe");
+        await lpage.goto(base + "/app/users");
+        const seen = await waitBanner(lpage, "retry probe");
+        const button = await lpage.waitForFunction(() => !!document.querySelector("#page-body [data-lt-retry]"), null, { timeout: 8000 }).then(() => true, () => false);
+        const reads = () => lpage.evaluate(() => performance.getEntriesByType("resource").filter((r) => r.name.includes("/api/users")).length).catch(() => -1);
+        const before = await reads();
+        const clicked = button ? await lpage.click("#page-body [data-lt-retry]", { timeout: 8000 }).then(() => true, () => false) : false;
+        const reissued = clicked ? await lpage.waitForFunction(
+          (n) => performance.getEntriesByType("resource").filter((r) => r.name.includes("/api/users")).length > n,
+          before, { timeout: 8000 },
+        ).then(() => true, () => false) : false;
+        await drain(lpage);
+        const stillEmpty = await lpage.waitForFunction(() => !!document.querySelector("#page-body [data-lt-retry]"), null, { timeout: 8000 }).then(() => true, () => false);
+        await undoRetry();
+        const healed = stillEmpty ? await lpage.click("#page-body [data-lt-retry]", { timeout: 8000 }).then(() => true, () => false) : false;
+        const landed = healed ? await lpage.waitForFunction(() => document.querySelectorAll("#page-body table tbody tr").length > 0, null, { timeout: 15000 }).then(() => true, () => false) : false;
+        await drain(lpage);
+        const v = await lv(lpage);
+        allow4xx.delete("/api/users");
+        check("失败空态「重试」按钮的点击重入：users 扣住 500 时点击——清单读恰重发一次、空态还在；夹具撤掉后再点——行落地、横幅收起（修前按钮无接线，点击无反应）",
+          seen && button && clicked && reissued && stillEmpty && healed && landed
+            && v.rows > 0 && v.empty === null && v.skeleton === 0 && v.banner === "none",
+          JSON.stringify({ seen, button, clicked, reissued, stillEmpty, healed, landed, before, after: before + 1, ...v }));
       }
       // L2 首次加载答 403（改写）：空态说「无权查看」——有没有登录身份不改变结果，不说「加载失败」；原因在顶部横幅里
       for (const [name, route, main, allow] of LISTS) {
@@ -291,9 +319,9 @@ module.exports = async (ctx) => {
       await hold.undo();
       allowAbort.delete("/api/memories");
       tpage.off("requestfinished", onStats);
-      check("读请求的缺省超时：memories 首次加载的主读扣住、时钟拨过 30 秒——客户端中止这次读，空态「加载失败」、横幅「请求超时」（不是骨架）；恰一次预期的中止、没有别的失败读",
+      check("读请求的缺省超时：memories 首次加载的主读扣住、时钟拨过 30 秒——客户端中止这次读，空态「加载失败」（带「重试」按钮，文案以其起头）、横幅「请求超时」（不是骨架）；恰一次预期的中止、没有别的失败读",
         held && before.skeleton > 0 && before.empty === null && aborted && fails.length === 1 && fails[0] === "/api/memories net::ERR_ABORTED"
-          && seen && after.skeleton === 0 && after.spinmask === 0 && after.empty === "加载失败" && after.banner === "flex" && after.bannerText === "请求超时",
+          && seen && after.skeleton === 0 && after.spinmask === 0 && /^加载失败/.test(after.empty ?? "") && after.banner === "flex" && after.bannerText === "请求超时",
         JSON.stringify({ held, before, aborted, fails, seen, after }));
       // 写请求不设缺省：页面上经同一个封装发一个 POST、扣住、拨过 60 秒——还在途、没报超时；放行之后照常落地（桩应答，不动夹具）
       const MADE = "01APROBE0000000000000000";
@@ -3786,8 +3814,8 @@ module.exports = async (ctx) => {
       await drain(fpage);
       const hv2 = await lv(fpage);
       fgets.off();
-      check("切回本页时重验：首次加载失败的页面自愈——失败空态留在屏上；紧接着切回就重试：清单读恰多发一次、行出来了、横幅收起、没有骨架",
-        bootFailed && f0v.empty === "加载失败" && f0v.skeleton === 0 && healed && fgets.n - f0 === 1 && hv2.rows > 0
+      check("切回本页时重验：首次加载失败的页面自愈——失败空态留在屏上（带「重试」按钮，文案以「加载失败」起头）；紧接着切回就重试：清单读恰多发一次、行出来了、横幅收起、没有骨架",
+        bootFailed && /^加载失败/.test(f0v.empty ?? "") && f0v.skeleton === 0 && healed && fgets.n - f0 === 1 && hv2.rows > 0
           && hv2.empty === null && hv2.skeleton === 0 && hv2.spinmask === 0 && hv2.banner === "none" && !hv2.refetch,
         JSON.stringify({ bootFailed, first: f0v, healed, gets: fgets.n - f0, ...hv2 }));
       await fpage.context().close();
@@ -5788,8 +5816,8 @@ module.exports = async (ctx) => {
       const fail = await goneView();
       await dpage.unroute(`**${failPath}`, failRoute);
       allow4xx.delete(failPath);
-      check("详情页首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
-        failSettled && fail.empty === "加载失败" && fail.skeleton === 0 && fail.banner === "flex" && /HTTP 500/.test(fail.bannerText),
+      check("详情页首次加载：行读答 500——空态说「加载失败」（不说「未找到」；带「重试」按钮，文案以其起头）、骨架不在、原因在顶部横幅里",
+        failSettled && /^加载失败/.test(fail.empty ?? "") && fail.skeleton === 0 && fail.banner === "flex" && /HTTP 500/.test(fail.bannerText),
         JSON.stringify({ settled: failSettled, ...fail }));
 
       // 首次加载行读答 403（把行读应答改写一次——在场但没有读权的行，服务端答的就是 403）：空态说「无权查看」
@@ -8143,7 +8171,7 @@ module.exports = async (ctx) => {
 
   // ---- G. 鉴权关闭形态（没配 auth_token）：无登录身份，也就没有自助面 ----
   // /api/me/* 恒 401 是既有契约（本段只对它放行 4xx）；页面须显示说明而不是
-  // 被 401 分流踢去 /login——该形态下 /login 是 404，用户会落到空白页。
+  // 被 401 分流踢去 /login——该形态没有登录入口（/login 只有说明页），用户被带去也无济于事。
   await scene("authoff", [], async () => {
     await serve.stop();
     serve.authOff = true;
@@ -8172,7 +8200,7 @@ module.exports = async (ctx) => {
     check("鉴权关闭：显示未开启鉴权的说明", /未开启鉴权/.test(zh), zh.slice(0, 80));
     await page.screenshot({ path: path.join(shots, "profile-authoff.png"), fullPage: true });
     // 建文档时探不出结论的文档（建文档那一次档案读答 500 → 结论 unknown：「个人设置」入口还在——夹具前提）在信任态下经 api()
-    // 读到 401：不去 /login（该形态下 404），停在原页、按普通失败落地。基线：被带去 /login。两条都先等建文档那一探落定再撤改写
+    // 读到 401：不去 /login（该形态没有登录入口，/login 只有说明页），停在原页、按普通失败落地。基线：被带去 /login。两条都先等建文档那一探落定再撤改写
     {
       const undoProbe = await failNext(page, "/api/me/profile", 500, "probe down");
       allow4xx.add("/api/me/tokens");

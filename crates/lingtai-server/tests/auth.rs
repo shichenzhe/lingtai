@@ -1,7 +1,7 @@
 //! M8-T1 鉴权中间件 + UI login 流集成测试（oneshot 驱动真实 router，
 //! 与 tests/serve.rs 同一断言口径；tempdir 作 data_dir）。
 //!
-//! 计划矩阵：鉴权关 = 现状全通（零旁路开销，/login 路由不存在）；
+//! 计划矩阵：鉴权关 = 现状全通（零旁路开销，/login = 说明页）；
 //! 开 = ①无凭证 /api/* 与 /mcp 401、UI GET 302→/login、UI POST 401
 //! ②Bearer / X-Lingtai-Token / cookie 三通道各自通过
 //! ③?token= 换 cookie 流（Set-Cookie 属性断言 + 回跳）
@@ -107,7 +107,7 @@ async fn authed_app_with_memory(dir: &Path) -> (axum::Router, String) {
     (build_router_with_auth(state, Some(TOKEN.to_string())), m.id)
 }
 
-// ---- 鉴权关：现状逐行为零漂移（含 /login 路由不存在） ----
+// ---- 鉴权关：现状逐行为零漂移（/login = 说明页，见 auth::login_disabled_page） ----
 
 #[tokio::test]
 async fn auth_off_state_current_behavior_untouched() {
@@ -126,10 +126,18 @@ async fn auth_off_state_current_behavior_untouched() {
             .status(),
         StatusCode::OK
     );
-    // /login 路由关态不存在（404）——新增端点本身也是行为变化，关态不得出现
-    assert_eq!(
-        req(&app, "GET", "/login", &[], "").await.status(),
-        StatusCode::NOT_FOUND
+    // /login 关态 = 说明页（200）：该形态没有登录入口，页面说明「直接使用即可」——
+    // 不让 404 让人以为部署坏了；文案双语随仓库惯例
+    let resp = req(&app, "GET", "/login", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp.into_body()).await;
+    assert!(
+        body.contains("本部署未启用登录鉴权"),
+        "说明页应有 zh 文案：{body}"
+    );
+    assert!(
+        body.contains("Login is not enabled on this deployment"),
+        "说明页应有 en 文案：{body}"
     );
     // POST 无凭证不再是 401（空 body 4xx 属既有提取器行为，但绝非鉴权拒绝）
     let resp = req(

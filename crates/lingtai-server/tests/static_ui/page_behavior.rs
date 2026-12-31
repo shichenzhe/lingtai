@@ -487,9 +487,15 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
     let load = &load[..load.find("\n};\n").expect("函数应有结尾")];
     assert!(
         load.contains(
-            "state.loadError = e;\n    if (!background) settle(); // 后台重验失败：画面不动，原因进横幅\n    banner(e.message);\n    return false;"
+            "const failOut = (e) => {\n    if (e.redirecting || seq !== state.loadSeq) return false;\n    state.loadError = e;\n    if (!background) {\n      settle(); // 后台重验失败：画面不动，原因进横幅\n      // 失败空态的「重试」：重入这一次的加载（同一 render 与取数回调）——首载失败的页面由此自愈\n      $(\"page-body\").querySelector(\"[data-lt-retry]\")?.addEventListener(\"click\", () => { load(state, render, fn); }, { once: true });\n    }\n    banner(e.message);\n    return false;\n  };"
         ),
-        "加载失败须记下错误对象、复位并重渲染，原因写进横幅（空态选文案的依据）；后台重验（bfcache 恢复）失败时画面不动、只出横幅（字面标记：改写时同步这里）：{load}"
+        "加载失败须记下错误对象、复位并重渲染，原因写进横幅（空态选文案的依据）；首载失败的空态带「重试」入口（一次性的重入——点击后要么成功重画、要么失败出口再接一次）；后台重验（bfcache 恢复）失败时画面不动、只出横幅、不接线（字面标记：改写时同步这里）：{load}"
+    );
+    // 取数抛错与序列化抛错走同一个失败出口（序列化失败也带「重试」——两个 catch 各回 failOut）
+    assert_eq!(
+        load.matches("return failOut(e);").count(),
+        2,
+        "失败出口恰两处调用——取数 catch 与序列化 catch（字面标记：改写时同步这里）"
     );
     assert!(
         load.contains("} else {\n    state.loading = true;\n  }\n"),
@@ -499,6 +505,11 @@ fn a_failed_first_load_renders_an_empty_state_instead_of_the_skeleton() {
         common.contains("export const emptyState = (err, notFound = t(\"common.loadfail\")) =>")
             && common.contains("(!err || err.status === 404) ? notFound"),
         "空态文案助手：「未找到」只对没有错误对象与 404 成立——其余失败说「未找到」会误导；缺省的失败文案是 common.loadfail（字面标记：改写时同步这里）"
+    );
+    // 失败分支的「重试」入口（点击的重入接线钉在 load 的失败出口——上一条用例）：403 与「未找到」不带（重试也不变）
+    assert!(
+        common.contains("<div class=\"cta\"><button class=\"lt-btn\" type=\"button\" data-lt-retry>${t(\"common.retry\")}</button></div>"),
+        "空态失败分支须带「重试」按钮（字面标记：改写时同步这里）"
     );
     // ---- 四个详情页：加载经助手；没有定位参数的分支复位并渲染；空态文案经助手（两个键都是静态引用） ----
     for (file, absent, notfound) in [
@@ -705,8 +716,8 @@ fn list_pages_load_through_the_shared_helper() {
 
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     assert!(
-        common.contains(": err.status === 403 ? t(\"common.noperm\") : t(\"common.loadfail\")"),
-        "空态文案助手：403 →「无权查看」，其它失败 →「加载失败」（「未找到」那一句的判据钉在详情页的守卫里）（字面标记：改写时同步这里）"
+        common.contains(": err.status === 403 ? t(\"common.noperm\") : `${t(\"common.loadfail\")}<div class=\"cta\">"),
+        "空态文案助手：403 →「无权查看」，其它失败 →「加载失败」带「重试」入口（按钮字面钉在同文件另一条守卫里；「未找到」那一句的判据也钉在那里）（字面标记：改写时同步这里）"
     );
     assert!(
         body_to_end(&common, "export const loadView = (state, skeleton) => {").contains(
@@ -961,8 +972,8 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
             "正在跳登录（错上带 redirecting——api() 的 401 分流已置跳转）与过期的失败都不落地：不记错误、不渲染、不出横幅；信任态的 401 没有这个标记，照常落地",
         ),
         (
-            "if (seq !== state.loadSeq) return false;\n  const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n",
-            "过期的成功不落地；没过期的先判「返回值与上一次落地逐字相同」——后台重验据它回 \"same\"",
+            "if (seq !== state.loadSeq) return false;\n  let raw;\n  try {\n    raw = JSON.stringify(result ?? {});\n  } catch (e) {\n    // 序列化失败（循环引用 / BigInt）走同一失败出口：不并入 state、原因进横幅\n    return failOut(e);\n  }\n  const same = background && raw === landed.get(state);\n",
+            "过期的成功不落地；没过期的先判「返回值与上一次落地逐字相同」——后台重验据它回 \"same\"；序列化抛出（循环引用 / BigInt）走同一个失败出口（带「重试」接线），不再无人接",
         ),
         (
             "  landedAt.set(state, Date.now());\n  landed.set(state, raw);\n  if (same) return \"same\";",
@@ -1049,10 +1060,10 @@ fn a_reload_keeps_the_old_row_and_drops_stale_completions() {
     // 字面标记先剔注释再数：注释里留着旧写法不算导航（全前端只此一处，另由扫描器那条断言管）
     assert_eq!(
         blank_js_comments(&api)
-            .matches("location.href = \"/login\";")
+            .matches("location.href = `/login${q}`;")
             .count(),
         1,
-        "去登录页的导航只在 toLogin 一处"
+        "去登录页的导航只在 toLogin 一处（带 next 回跳地址的模板串）"
     );
     // 重取遮罩与转圈的样式：遮罩的定位基准在 .lt-refetch 上、画在伪元素上（页面重渲染重写 innerHTML 不会冲掉）；转圈是内容区里常驻的
     // sticky 真元素（#page-body 的前一个兄弟，init() 建外壳时放进 .lt-content），显示由 #page-body 的重取类带出来——横向落在内容区里、
@@ -1298,8 +1309,8 @@ fn a_return_triggers_respect_staleness_and_drafts() {
             "取数在途计入——soft 票据此不顶掉在途的那一次；signal 交给 fn 透传给它这次发出的读",
         ),
         (
-            "    return false;\n  } finally {\n    inflight.set(state, inflight.get(state) - 1);\n  }\n",
-            "取数落定（成功、失败都算）之后减回来",
+            "    return failOut(e);\n  } finally {\n    inflight.set(state, inflight.get(state) - 1);\n  }\n",
+            "取数落定（成功、失败都算）之后减回来——失败走共用的失败出口 failOut（见 a_failed_first_load），finally 照样执行",
         ),
         (
             "  landedAt.set(state, Date.now());\n  landed.set(state, raw);\n  if (same) return \"same\";",
@@ -1377,7 +1388,11 @@ fn a_restore_revalidation_runs_in_the_background() {
             "后台入口不渲染——页面主体里的输入、焦点与展开态留着",
         ),
         (
-            "const raw = JSON.stringify(result ?? {});\n  const same = background && raw === landed.get(state);\n",
+            "  try {\n    raw = JSON.stringify(result ?? {});\n  } catch (e) {\n",
+            "返回值的序列化包在 try 里——循环引用 / BigInt 不再把加载函数的 promise 打成无人接的拒绝",
+        ),
+        (
+            "const same = background && raw === landed.get(state);\n",
             "返回值与上一次落地的逐字比——后台重验据它回 \"same\"",
         ),
         (
@@ -1385,8 +1400,8 @@ fn a_restore_revalidation_runs_in_the_background() {
             "返回值与上一次落地的逐字相同就回 \"same\"——不并入、不重渲染",
         ),
         (
-            "if (!background) settle(); // 后台重验失败：画面不动，原因进横幅\n    banner(e.message);\n    return false;",
-            "后台重验失败只记下错误、出横幅，画面不动",
+            "if (!background) {\n      settle(); // 后台重验失败：画面不动，原因进横幅\n",
+            "后台重验失败只记下错误、出横幅，画面不动（首载失败的「重试」接线在同一分支，另一条用例钉）",
         ),
     ] {
         assert!(

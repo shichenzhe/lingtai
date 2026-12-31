@@ -24,6 +24,8 @@ const EXIT_OK = 0;
 const EXIT_FAIL = 1;
 const EXIT_ERROR = 2;
 const EXIT_SKIP = 3;
+/** main 建好的工作目录（main 外面的顶层异常接不住 main 的局部量——提到模块作用域，异常退出时打保留指针；未建 = null）。 */
+let workDir = null;
 /** 夹具用的 bootstrap 超管 token——任意十六进制串，不是真实凭据。 */
 const BOOT = "0123456789abcdef0123456789abcdef";
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -1040,6 +1042,7 @@ async function main() {
   }
 
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "lingtai-ui-verify-"));
+  workDir = work;
   console.log(`工作目录：${work}`);
   const results = [];
   const missing = []; // 选中却没跑到的断言名（或没命中的正则）
@@ -1178,6 +1181,7 @@ async function main() {
   if (dupNames.length) {
     const uniq = dupNames.filter((n, i) => dupNames.indexOf(n) === i);
     console.log(`== 断言名重复 ${uniq.length} 条（索引没有写、按名选不了）：${uniq.slice(0, 8).join(" | ")} ==`);
+    console.log(`工作目录保留：${work}`);
     process.exit(code);
   }
   if (missing.length) {
@@ -1199,6 +1203,8 @@ if (require.main === module) {
       process.exit(EXIT_ERROR);
     }
     console.error(`脚本自身异常：${e && e.stack || e}`);
+    // 工作目录已建起来（异常在起浏览器之后）就一律保留并打指针——与失败退出的各分支同一待遇
+    if (workDir) console.error(`工作目录保留：${workDir}`);
     process.exit(EXIT_ERROR);
   });
 }

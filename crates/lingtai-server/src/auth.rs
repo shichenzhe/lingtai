@@ -184,6 +184,28 @@ pub(crate) struct LoginPageQuery {
     next: Option<String>,
 }
 
+/// 鉴权关闭部署的 `GET /login` 说明页（200、极简内联 HTML、零数据）：该形态没有登录身份，
+/// /login 不是登录入口——说明「直接使用即可」，别让 404 让人以为部署坏了。文案双语随仓库
+/// 惯例（两段都在页面上，不按请求头挑一种——极简实现不做语言探测）。
+pub(crate) fn login_disabled_page() -> Response {
+    let html = concat!(
+        "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "<title>灵台</title></head><body>",
+        "<h1>本部署未启用登录鉴权</h1>",
+        "<p>无需登录，直接使用即可。</p>",
+        "<hr>",
+        "<p lang=\"en\">Login is not enabled on this deployment — no sign-in required, just use it.</p>",
+        "</body></html>",
+    );
+    (
+        [("cache-control", "no-cache")],
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
+}
+
 /// 登录后回跳地址白名单（防开放重定向）：非空 && 以 `/` 开头 && 不以
 /// `//` 开头 && 不含 `\` && 不含控制字符 → `Some(原值)`。协议相对
 /// `//evil.com`、反斜杠 `\evil.com`（部分浏览器把 `\` 当 `/` 解析成

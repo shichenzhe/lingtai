@@ -330,6 +330,16 @@ function render() {
   }
 }
 
+// RFC3339 → datetime-local 控件值（浏览器时区的 YYYY-MM-DDTHH:mm）：与新建弹框
+// 同款换算的逆向。空值与认不出的串回空串（控件留空）。
+const toLocalInput = (rfc3339) => {
+  if (!rfc3339) return "";
+  const d = new Date(rfc3339);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
 function openEdit() {
   const m = state.m;
   modalForm({
@@ -338,21 +348,31 @@ function openEdit() {
       { name: "title", label: t("mem.f.title"), value: m.title ?? "", placeholder: t("mem.ph.title") },
       { name: "type", label: t("mem.f.type"), type: "select", value: m.type,
         options: Object.entries(TYPE_NAME).map(([v, l]) => [v, l]) },
-      { name: "expires_at", label: t("mem.f.ttl"), value: m.expires_at ?? "", placeholder: t("mem.ph.ttl") },
+      // 到期时间与新建同款（datetime-local → toISOString 归一 UTC）；留空不带键 = 保留现值
+      { name: "expires_at", label: t("mem.f.ttl"), html_type: "datetime-local", hint: t("mem.ph.ttl"), value: toLocalInput(m.expires_at) },
       { name: "tags", label: t("mem.f.tags"), value: (m.tags ?? []).join(",") },
       // 置信度是服务端判定值，编辑面不改（与新建面一致，不给手填）
       { name: "body", label: t("mem.f.body"), type: "textarea", value: m.body, required: true, rows: 8 },
     ],
     onSubmit: async (v, h) => {
+      const body = {
+        title: v.title.trim() || null,
+        type: v.type,
+        tags: v.tags.split(",").map((s) => s.trim()).filter(Boolean),
+        body: v.body,
+      };
+      // 未改动的存量值省键（控件是分钟粒度，回填值与原值换算一致即视为没改）——不把存量值的秒毫秒静默截断；真改了才带 expires_at
+      if (v.expires_at.trim() && toLocalInput(m.expires_at) !== v.expires_at) {
+        const d = new Date(v.expires_at.trim());
+        if (Number.isNaN(d.getTime())) {
+          h.setFieldError("expires_at", t("mem.new.err.time", { f: t("mem.f.ttl") }));
+          return;
+        }
+        body.expires_at = d.toISOString();
+      }
       await api(`/api/memories/${encodeURIComponent(id)}`, {
         method: "PATCH",
-        body: JSON.stringify({
-          title: v.title.trim() || null,
-          type: v.type,
-          expires_at: v.expires_at.trim() || undefined,
-          tags: v.tags.split(",").map((s) => s.trim()).filter(Boolean),
-          body: v.body,
-        }),
+        body: JSON.stringify(body),
       });
       message(t("mem.edit.done"));
       h.close();

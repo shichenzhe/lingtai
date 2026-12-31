@@ -2559,8 +2559,8 @@ module.exports = async (ctx) => {
     await drain(page);
     await undoU();
     allow4xx.delete("/api/users");
-    check("用户页首次加载：清单读答 500——页面主体是「加载失败」的空态（不是骨架、不是「暂无」），原因在顶部横幅里",
-      uSeen && u.empty === "加载失败" && u.skeleton === 0 && u.spinmask === 0 && u.banner === "flex" && u.bannerText === "HTTP 500 list load probe",
+    check("用户页首次加载：清单读答 500——页面主体是「加载失败」的空态（不是骨架、不是「暂无」；失败空态带「重试」按钮，文案以其起头），原因在顶部横幅里",
+      uSeen && /^加载失败/.test(u.empty ?? "") && u.skeleton === 0 && u.spinmask === 0 && u.banner === "flex" && u.bannerText === "HTTP 500 list load probe",
       JSON.stringify({ seen: uSeen, ...u }));
 
     // C3 重取失败留旧行：筛选表单提交起一次重读，清单读答 500 一次——旧行留着（行数不变、没有骨架），原因在顶部横幅里
@@ -2692,8 +2692,8 @@ module.exports = async (ctx) => {
     await drain(page);
     await undoT();
     allow4xx.delete(tPath);
-    check("会话详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
-      t500Settled && t500.empty === "加载失败" && t500.skeleton === 0 && t500.banner === "flex" && /HTTP 500/.test(t500.bannerText),
+    check("会话详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」；带「重试」按钮，文案以其起头）、骨架不在、原因在顶部横幅里",
+      t500Settled && /^加载失败/.test(t500.empty ?? "") && t500.skeleton === 0 && t500.banner === "flex" && /HTTP 500/.test(t500.bannerText),
       JSON.stringify({ settled: t500Settled, ...t500 }));
     // 取到行之后提炼产出卡照旧加载完（主卡先出、附卡后取）：不停在「加载中」——这一条会话没有提炼产出的记忆，
     // 附卡标题是「提炼产出（0）」。加载收进共用助手时这一步挪到了助手返回之后，这条断言钉住它没有被挪丢
@@ -2758,8 +2758,8 @@ module.exports = async (ctx) => {
     await drain(page);
     await undoH();
     allow4xx.delete(hPath);
-    check("交接单详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
-      h500Settled && h500.empty === "加载失败" && h500.skeleton === 0 && h500.banner === "flex" && /HTTP 500/.test(h500.bannerText),
+    check("交接单详情首次加载：行读答 500——空态说「加载失败」（不说「未找到」；带「重试」按钮，文案以其起头）、骨架不在、原因在顶部横幅里",
+      h500Settled && /^加载失败/.test(h500.empty ?? "") && h500.skeleton === 0 && h500.banner === "flex" && /HTTP 500/.test(h500.bannerText),
       JSON.stringify({ settled: h500Settled, ...h500 }));
     // 行读答 401（首次加载）：同会话详情页——跳转之前画面不动，随后落到登录页
     allow4xx.add(hPath);
@@ -2852,8 +2852,8 @@ module.exports = async (ctx) => {
     await drain(page);
     await undoU();
     allow4xx.delete(uPath);
-    check("用户详情首次加载：令牌清单读答 500——空态说「加载失败」（不说「未找到」）、骨架不在、原因在顶部横幅里",
-      u500Settled && u500.empty === "加载失败" && u500.skeleton === 0 && u500.banner === "flex" && /HTTP 500/.test(u500.bannerText),
+    check("用户详情首次加载：令牌清单读答 500——空态说「加载失败」（不说「未找到」；带「重试」按钮，文案以其起头）、骨架不在、原因在顶部横幅里",
+      u500Settled && /^加载失败/.test(u500.empty ?? "") && u500.skeleton === 0 && u500.banner === "flex" && /HTTP 500/.test(u500.bannerText),
       JSON.stringify({ settled: u500Settled, ...u500 }));
     // 令牌清单读答 401（该路径的 GET 一律改写成 401）：跳转之前画面不动（骨架留着、没有横幅），随后落到登录页
     allow4xx.add(uPath);
@@ -2916,8 +2916,8 @@ module.exports = async (ctx) => {
     await drain(page);
     await undoE();
     allow4xx.delete(hPath);
-    check("en：详情页首次加载 500 的空态是「Failed to load」",
-      enSettled && en.empty === "Failed to load", JSON.stringify({ settled: enSettled, ...en }));
+    check("en：详情页首次加载 500 的空态以「Failed to load」起头（失败空态带「重试」按钮，文案以其起头）",
+      enSettled && /^Failed to load/.test(en.empty ?? ""), JSON.stringify({ settled: enSettled, ...en }));
     await page.context().close();
   });
 };

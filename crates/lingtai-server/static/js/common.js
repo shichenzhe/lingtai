@@ -196,12 +196,13 @@ export async function mapLimited(items, limit, fn) {
 }
 
 /* 加载失败的空态：没有错误对象（URL 没带定位参数、或读成功却没有行）与读答 404 →「未找到」，那一句由页面用静态键引用
-   传入（键集守卫只认静态引用）；403 →「无权查看」；其它失败（5xx / 网络失败）→「加载失败」——原因在顶部横幅里，空态
-   不重复它。正在跳登录的 401（错上带 redirecting）在加载助手 load 里早退（画面不动、直接跳登录），到不了这里；信任态的
-   「无身份」没有这个标记，照常落「加载失败」。列表页不传「未找到」——列表端点答 404 是路由错，同说「加载失败」 */
+   传入（键集守卫只认静态引用）；403 →「无权查看」；其它失败（5xx / 网络失败 / 超时）→「加载失败」带「重试」按钮——
+   点击重入当前这一次的加载（接线在加载助手 load 的失败出口），「未找到」与「无权查看」重试也不会变、不带。原因在顶部
+   横幅里，空态不重复它。正在跳登录的 401（错上带 redirecting）在加载助手 load 里早退（画面不动、直接跳登录），到不了
+   这里；信任态的「无身份」没有这个标记，照常落「加载失败」。列表页不传「未找到」——列表端点答 404 是路由错，同说「加载失败」 */
 export const emptyState = (err, notFound = t("common.loadfail")) =>
   `<div class="lt-empty">${(!err || err.status === 404) ? notFound
-    : err.status === 403 ? t("common.noperm") : t("common.loadfail")}</div>`;
+    : err.status === 403 ? t("common.noperm") : `${t("common.loadfail")}<div class="cta"><button class="lt-btn" type="button" data-lt-retry>${t("common.retry")}</button></div>`}</div>`;
 /* 页面主体的加载三态：加载中 → 骨架；首次加载失败（成功加载过之前，没有可留的旧内容）→ 失败空态；其余回 null、页面自己
    画内容。重取失败时 loadError 照样记着——旧内容留屏、原因在横幅里，不出空态 */
 export const loadView = (state, skeleton) => {
@@ -276,8 +277,8 @@ const hasDraft = () => {
 // （遮罩挡指针；inert 让页面主体里的控件聚焦不了、点不到、读屏读不到——页面级的键盘流〔审核页的 j / k、命令面板〕
 // 不受影响；侧栏、顶栏与横幅在页面主体之外，重取期间照常可用）。
 // fn 返回的对象只在这一次仍是最近一次加载时才并入 state：连点起的两次重读里先起的那次，连同它的
-// 错误一起丢弃——fn 要这份保护就把结果返回出来，别直接写 state；返回值须 JSON 兼容（判没变拿它的 JSON 文本比——带循环
-// 引用或 BigInt 的返回值会让那一步抛出，加载函数的 promise 没有人接）。起新加载时中止被顶掉的那次的读：fn 接加载助手给的
+// 错误一起丢弃——fn 要这份保护就把结果返回出来，别直接写 state；返回值须 JSON 兼容（判没变拿它的 JSON 文本比——
+// 带循环引用或 BigInt 的返回值序列化会抛，按加载失败落地）。起新加载时中止被顶掉的那次的读：fn 接加载助手给的
 // signal、透传给它这次发出的读（键变了就中止旧查询——React Query / SWR 的做法），它的拒绝按序号丢弃。fn 抛出时记下错误、复位并重渲染
 // （没有行出空态，有旧行留着旧行，原因在横幅里）；正在跳登录的 401（错上带 redirecting）：画面与横幅都不动——信任态的「无身份」
 // 没有这个标记，照常按失败落地。回这次加载的结果：true 落地并
@@ -320,21 +321,36 @@ export const load = async (state, render, fn) => {
     state.loading = false;
     render();
   };
+  // 失败出口：取数抛错与序列化抛错共用——记下错误、复位重渲染并接「重试」，原因进横幅。正在跳登录
+  // （错上带 redirecting——api() 的 401 分流已置跳转）与过期的失败不落地：不记错误、不渲染、不出横幅
+  const failOut = (e) => {
+    if (e.redirecting || seq !== state.loadSeq) return false;
+    state.loadError = e;
+    if (!background) {
+      settle(); // 后台重验失败：画面不动，原因进横幅
+      // 失败空态的「重试」：重入这一次的加载（同一 render 与取数回调）——首载失败的页面由此自愈
+      $("page-body").querySelector("[data-lt-retry]")?.addEventListener("click", () => { load(state, render, fn); }, { once: true });
+    }
+    banner(e.message);
+    return false;
+  };
   let result;
   inflight.set(state, (inflight.get(state) ?? 0) + 1);
   try {
     result = await fn(ctrl.signal);
   } catch (e) {
-    if (e.redirecting || seq !== state.loadSeq) return false;
-    state.loadError = e;
-    if (!background) settle(); // 后台重验失败：画面不动，原因进横幅
-    banner(e.message);
-    return false;
+    return failOut(e);
   } finally {
     inflight.set(state, inflight.get(state) - 1);
   }
   if (seq !== state.loadSeq) return false;
-  const raw = JSON.stringify(result ?? {});
+  let raw;
+  try {
+    raw = JSON.stringify(result ?? {});
+  } catch (e) {
+    // 序列化失败（循环引用 / BigInt）走同一失败出口：不并入 state、原因进横幅
+    return failOut(e);
+  }
   const same = background && raw === landed.get(state);
   // 数据变了而页面主体里有未提交的输入：不并入、不重画、不记这次落地（下一次恢复 / 切回仍判「变了」再试），只出一句提示
   // （同一页 HELD_NOTICE_MS 内只出一条）——整块重画会把没提交的输入丢掉。只认后台重验：前台加载（用户自己发起的重取）照旧重画，
@@ -695,7 +711,7 @@ function trimMenuForRole(isSuper) {
 // 就没有「本人」，该页只剩说明。DOM 与 MENU 数组双同步（palette 重读数组）。
 
 // 探一次身份面（建文档时与回到本页时各探；api() 读答 401 时也经它现探——注册在下面）：两条读都是原生 fetch 而非
-// api()，不然成环。401 在这里有正常形态：鉴权关闭的信任态无身份（本端点恒 401，且该形态下 /login 是 404）。401 时再探
+// api()，不然成环。401 在这里有正常形态：鉴权关闭的信任态无身份（本端点恒 401，且该形态没有登录入口）。401 时再探
 // /api/stats（身份无关的已认证全局门）：匿名可读 = 鉴权关闭 → off；401 = 会话已失效 → gone；其余失败一律 unknown（信任态全显，降级铁则）
 const probeSelfFace = async () => {
   try {

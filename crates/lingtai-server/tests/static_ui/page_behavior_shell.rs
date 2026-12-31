@@ -362,9 +362,10 @@ fn a_shell_refreshes_on_return() {
     );
 }
 
-/// `api()` 的 401 分流：去登录收成 `api.js` 的一个入口、一次离开只导航一次（bfcache 恢复时复位）；读答 401 先探
-/// 身份面，信任态的不去登录页（该形态下 `/login` 是 404）而按普通失败落地；加载助手认显式的「正在跳登录」标记；
-/// 角标那条读回到 `api()`。深语义见 `docs/specs/2026-12-27-api-401-routing.md` §二——这里只钉字面。
+/// `api()` 的 401 分流：去登录收成 `api.js` 的一个入口、一次离开只导航一次（bfcache 恢复时复位）并带回跳地址 next（根路径
+/// 不带）；读答 401 先探身份面，信任态的不去登录页（该形态没有登录入口，去了也只是说明页）而按普通失败落地；输入中
+/// （可输入控件聚焦或模态开着）不自动跳——出让路提示条、用户点了才走；加载助手认显式的「正在跳登录」标记；角标那条读
+/// 回到 `api()`。深语义见 `docs/specs/2026-12-27-api-401-routing.md` §二——这里只钉字面。
 #[test]
 fn api_401_redirect_is_deduped_and_face_aware() {
     let read = |f: &str| {
@@ -380,13 +381,18 @@ fn api_401_redirect_is_deduped_and_face_aware() {
     let common_code = blank_js_comments(&common);
     let profile = read("profile.js");
     let consent = read("oauth-consent.js");
-    const REDIRECT: &str = "location.href = \"/login\";";
-    // 去登录的单点：判重、置位、导航三步依次——一次离开只导航一次
+    // 去登录的单点：判重、置位、算 next（根路径不带）、导航依次——一次离开只导航一次，回跳地址只编码一层
+    const REDIRECT: &str = "location.href = `/login${q}`;";
     const TO_LOGIN: &str = "export const toLogin = () => {";
     let to_login = body(&code, TO_LOGIN, "\n};\n");
     ordered(
         to_login,
-        &["if (leaving) return;\n", "leaving = true;\n", REDIRECT],
+        &[
+            "if (leaving) return;\n",
+            "leaving = true;\n",
+            "const q = here ? `?next=${encodeURIComponent(here)}` : \"\";\n",
+            REDIRECT,
+        ],
         "toLogin",
     );
     // 去重的状态是模块级的；文档从 bfcache 恢复出来时复位——那份文档又活了，会话仍失效时重验读答 401 要能再去登录页
@@ -404,6 +410,11 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         api.matches("leaving = false;").count(),
         2,
         "状态只在声明时与恢复时是 false——别处再清，同一轮里后到的 401 又会各起一次导航"
+    );
+    assert_eq!(
+        api.matches("toLogin();").count(),
+        2,
+        "去登录的发起恰两处——401 的自动跳与让路提示条的「去登录」按钮，都走 toLogin 的单飞"
     );
     // 全前端脚本里去登录页的导航只此一处（vendor 除外），且正是 toLogin 里导航那一行：先剔注释再找——赋值与 assign / replace、
     // 三种引号、/login 与 /app/login、带查询串或锚点都算（扫描器的自检样例见 login_navigation_scanner_examples）
@@ -433,7 +444,8 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         vec![format!("static/js/api.js@{redirect_at}")],
         "去登录页的导航只许在 api.js 的 toLogin 里——页面模块经 toLogin()"
     );
-    // 401 的处置：先现探身份面，信任态（off）不去登录页；其余去。判定在导航之前。on401 是模块内部的函数，不导出
+    // 401 的处置：先现探身份面，信任态（off）不去登录页；其余形态先看「输入中」——可输入控件聚焦或模态开着不自动跳
+    // （出提示条让用户点了才走），其余去。判定都在导航之前。on401 是模块内部的函数，不导出
     let on_401 = body(&code, "async function on401() {", "\n}\n");
     // 不导出：定义不带 export——同一行或另起一行都算，export default 也算（先剔注释，注释里写着不算）。
     // 计数钉数的是名字出现的次数——export 不带名字，钉不住它；导出块（export { on401 }）与注释里再提都多一次名字，计数钉管
@@ -452,8 +464,8 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         on_401,
         &[
             "if (faceProbe && (await probeFace()).face === \"off\") return false;\n",
+            "if (typingHere() || document.querySelector(\"dialog[open]\")) {\n    showReloginBar();\n",
             "toLogin();\n",
-            "return true;\n",
         ],
         "on401",
     );
@@ -461,6 +473,22 @@ fn api_401_redirect_is_deduped_and_face_aware() {
         on_401.matches("toLogin();").count(),
         1,
         "on401 里去登录只一次"
+    );
+    // 「输入中」的判定：可输入控件清单与 contentEditable 在场（判定在让路与自动跳的分流处）
+    let typing = body(&code, "const typingHere = () => {", "\n};\n");
+    assert!(
+        typing.contains("el.isContentEditable")
+            && typing.contains("[\"INPUT\", \"TEXTAREA\", \"SELECT\"].includes(el.tagName)"),
+        "输入中认 input/textarea/select/contentEditable 与模态（字面标记：改写时同步这里）"
+    );
+    // 让路提示条：横幅同款式样（.lt-alert），文案与「去登录」按钮都有，按钮点了才导航
+    let bar = body(&code, "function showReloginBar() {", "\n}");
+    assert!(
+        bar.contains("reloginBar.className = \"lt-alert\";")
+            && bar.contains("t(\"api.relogin.hint\")")
+            && bar.contains("t(\"api.relogin.go\")")
+            && bar.contains("onclick = () => toLogin();"),
+        "让路提示条：横幅同款 + 双语文案 + 按钮经 toLogin 导航（字面标记：改写时同步这里）"
     );
     // 探针由外壳注册：api.js 不 import common.js（依赖方向是 common.js → api.js）；注册在 probeSelfFace 定义之后
     assert!(
