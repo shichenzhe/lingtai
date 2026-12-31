@@ -50,3 +50,13 @@
 - `270646f8`：testing 两语 §2.20（③ 门读数）。
 - 收尾：本台账成文 + specs README 加行 + 第二轮台账头部补裁定去向提示 + progress.md 终态 + milestones 一行。
 - #6 两语（judge_confidence 行补「自动批准判定不可靠」实测结论）随 G1 提交同笔。
+
+## 收尾门波次（2026-12-31 晚）
+
+浏览器级全套（`--build`，修后脚本 + 修后二进制）**1549/1549 全绿**（两形态 × 三套件：源码树 pages 517 / oauth 59 / console 198、发布替身同数，红 0）。全量门前三趟逐红逐修、第四趟 **ALL PASS**（rc=0，四段 450 秒，110 套件全绿，PG 两路 + LDAP 真库矩阵真跑）：
+
+1. `6f3cd9ef`：`pg_facade::transcript_search_channel_gate_and_hits_across_backends` 锁着 G1 ③ 之前的缺省关旧语义——改显式关形态（通道缺省已开，禁用须显式置 false）。机械门裸跑时该 PG 臂因 DSN 未设静默跳过，全量门恒注入 DSN 才首暴露。
+2. `814947fd`：server `users.rs::login_code_issued_exchanged_once_and_audited` 整段锁着 G4 修正（`5349460a`）之前的 path 契约（path 校验 400 / path 回显 / `Path=/app`）——按退役后契约改写：path 键忽略照发且响应与审计 payload 均无 path 键、Set-Cookie 恒 `Path=/`。前趟全量门 fail-fast 停在先红段，users 段从未真跑到。
+3. 环境补课（非代码）：共享 PG 测试库 `lingtai_test` 的 login_codes 表是 G4 首笔建的旧形态（带 `path_prefix NOT NULL`）——DDL 直改删列对版本账已 v33 的库不生效，migrate 跳过建表，旧列残留；store dual 矩阵两路 PG 都测，第三趟才首暴露。`DROP TABLE login_codes` 让 migrate 重建新形态。
+
+**教训**：未推送直改迁移 DDL 时，已按旧 DDL 建过表的存量库不会自愈（版本账挡住重跑）——须显式 drop 表或补重建配方；fail-fast 全量门每次红点之后的段从未真跑，逐趟剥洋葱期间「机械门当时绿」不可作为漏网面已验的证据。
